@@ -82,6 +82,11 @@ pub trait LiveTitleDrawBackend {
 pub struct LiveTitleFrameCoordinator {
     queued: Option<PendingTitleDrawSubmission>,
     in_flight: Option<InFlightTitleSubmissions>,
+    /// The submitted draw batch owns guest image/sampler leases and other
+    /// frame-scoped resources. Keep it alive until the real queue fence retires.
+    /// On an ambiguous fence failure it remains pinned until coordinator/device
+    /// teardown, rather than destroying VkImages that may still be in use.
+    in_flight_resources: Option<StagedGraphicsDrawBatch>,
 }
 
 impl LiveTitleFrameCoordinator {
@@ -94,7 +99,7 @@ impl LiveTitleFrameCoordinator {
     }
 
     pub fn has_in_flight(&self) -> bool {
-        self.in_flight.is_some()
+        self.in_flight.is_some() || self.in_flight_resources.is_some()
     }
 
     pub fn queued_session_handle(&self) -> Option<u64> {
@@ -125,9 +130,15 @@ impl LiveTitleFrameCoordinator {
             Ok(()) => match backend
                 .complete_submissions(in_flight.session_handle, &in_flight.submission_ids)
             {
-                Ok(fences) => FrameRetireOutcome::Completed {
-                    session_handle: in_flight.session_handle,
-                    fences,
+                Ok(fences) => {
+                    // The exact queue fence signaled and title submission
+                    // acknowledgement committed. Descriptor leases may now
+                    // be released and the texture cache may evict old revisions.
+                    self.in_flight_resources.take();
+                    FrameRetireOutcome::Completed {
+                        session_handle: in_flight.session_handle,
+                        fences,
+                    }
                 },
                 Err(error) => {
                     // The Vulkan fence has signaled, but guest submission
@@ -145,6 +156,9 @@ impl LiveTitleFrameCoordinator {
             Err(fence_error) => {
                 let _ = backend
                     .fail_submissions(in_flight.session_handle, &in_flight.submission_ids);
+                // Do not release in_flight_resources here: a failed wait does
+                // not prove the device stopped referencing its images/samplers.
+                // Retain them until the owning Android window/device is torn down.
                 FrameRetireOutcome::FenceFailed {
                     session_handle: in_flight.session_handle,
                     submission_count: in_flight.submission_ids.len(),
@@ -209,6 +223,7 @@ impl LiveTitleFrameCoordinator {
                 return Err(LiveFrameCoordinatorError::PreviousFrameStillInFlight);
             }
             if let Some(queued) = self.queued.take() {
+                self.in_flight_resources = Some(queued.batch.batch);
                 self.in_flight = Some(InFlightTitleSubmissions {
                     session_handle: queued.session_handle,
                     submission_ids: queued.batch.submission_ids,
