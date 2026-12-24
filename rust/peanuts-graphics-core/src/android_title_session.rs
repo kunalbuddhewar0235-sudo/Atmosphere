@@ -11,12 +11,12 @@ use crate::{
     authenticated_title_runtime::{
         AuthenticatedTitleRuntime, AuthenticatedTitleRuntimeConfig,
         AuthenticatedTitleRuntimeError, PendingDrawStageError, PendingGpuDrawBatch,
-        DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
+        PendingGpuDrawBatchWithUniforms, DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
     },
     guest_process::GuestProcessState,
     guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
     guest_scheduler::GuestSchedulerDisposition,
-    live_gpu_frame_coordinator::LiveTitleDrawBackend,
+    live_gpu_frame_coordinator::{LiveTitleDrawBackend, LiveTitleUniformDrawBackend},
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
     nvdrv::{
         NvDrvDevice, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
@@ -637,6 +637,26 @@ pub fn drain_title_pending_maxwell_draws(
         .map_err(TitleDrawSessionError::Stage)
 }
 
+/// Atomically drain and stage pending Maxwell draws together with their
+/// exact process-owned UBO payloads and descriptor placements.
+pub fn drain_title_pending_maxwell_draws_with_uniforms(
+    session_handle: u64,
+    limits: &GraphicsDeviceLimits,
+) -> Result<Option<PendingGpuDrawBatchWithUniforms>, TitleDrawSessionError> {
+    if session_handle == 0 {
+        return Err(TitleDrawSessionError::InvalidArgument);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TitleDrawSessionError::RegistryPoisoned)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TitleDrawSessionError::SessionNotFound)?;
+    session.runtime
+        .drain_and_stage_pending_maxwell_draws_with_uniforms(limits)
+        .map_err(TitleDrawSessionError::Stage)
+}
+
 /// Retire `submission_ids` on `session_handle` after the real Vulkan fence
 /// has signaled (`vkWaitForFences` returned `Ok(())`).
 pub fn complete_title_gpu_submissions(
@@ -713,6 +733,16 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
         submission_ids: &[u64],
     ) -> Result<(), Self::Error> {
         fail_title_gpu_submissions(session_handle, submission_ids)
+    }
+}
+
+impl LiveTitleUniformDrawBackend for AndroidTitleSessionDrawBackend {
+    fn drain_pending_draws_with_uniforms(
+        &mut self,
+        session_handle: u64,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<Option<PendingGpuDrawBatchWithUniforms>, Self::Error> {
+        drain_title_pending_maxwell_draws_with_uniforms(session_handle, limits)
     }
 }
 

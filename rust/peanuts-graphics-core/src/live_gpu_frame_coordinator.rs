@@ -13,19 +13,28 @@
 //!   sessions, and window teardown cancel uncompleted submissions without
 //!   advancing `min_value`.
 
-use crate::authenticated_title_runtime::PendingGpuDrawBatch;
+use crate::authenticated_title_runtime::{
+    PendingGpuDrawBatch, PendingGpuDrawBatchWithUniforms, StagedGuestUniformBufferBinding,
+};
 use crate::maxwell_vulkan_graphics_pipeline::{GraphicsDeviceLimits, StagedGraphicsDrawBatch};
 use crate::nvhost_syncpoint::NvHostFence;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveFrameCoordinatorError {
     PreviousFrameStillInFlight,
+    WrongQueuedBatchKind,
 }
 
 #[derive(Clone, Debug)]
 pub struct PendingTitleDrawSubmission {
     pub session_handle: u64,
     pub batch: PendingGpuDrawBatch,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingTitleUniformDrawSubmission {
+    pub session_handle: u64,
+    pub batch: PendingGpuDrawBatchWithUniforms,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,9 +87,27 @@ pub trait LiveTitleDrawBackend {
     ) -> Result<(), Self::Error>;
 }
 
+/// Extension port for a backend that can preserve the per-draw UBO payloads.
+/// The default keeps existing backends source-compatible and returns empty UBO metadata.
+pub trait LiveTitleUniformDrawBackend: LiveTitleDrawBackend {
+    fn drain_pending_draws_with_uniforms(
+        &mut self,
+        session_handle: u64,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<Option<PendingGpuDrawBatchWithUniforms>, Self::Error> {
+        self.drain_pending_draws(session_handle, limits).map(|batch| {
+            batch.map(|pending| PendingGpuDrawBatchWithUniforms {
+                pending,
+                uniform_buffers: Vec::new(),
+            })
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct LiveTitleFrameCoordinator {
     queued: Option<PendingTitleDrawSubmission>,
+    uniform_queued: Option<PendingTitleUniformDrawSubmission>,
     in_flight: Option<InFlightTitleSubmissions>,
 }
 
@@ -90,7 +117,7 @@ impl LiveTitleFrameCoordinator {
     }
 
     pub fn has_queued(&self) -> bool {
-        self.queued.is_some()
+        self.queued.is_some() || self.uniform_queued.is_some()
     }
 
     pub fn has_in_flight(&self) -> bool {
@@ -99,6 +126,7 @@ impl LiveTitleFrameCoordinator {
 
     pub fn queued_session_handle(&self) -> Option<u64> {
         self.queued.as_ref().map(|entry| entry.session_handle)
+            .or_else(|| self.uniform_queued.as_ref().map(|entry| entry.session_handle))
     }
 
     pub fn in_flight_session_handle(&self) -> Option<u64> {
@@ -163,6 +191,14 @@ impl LiveTitleFrameCoordinator {
         backend: &mut B,
     ) -> Result<Option<&StagedGraphicsDrawBatch>, B::Error> {
         let active = backend.active_session_handle();
+        if self.uniform_queued.as_ref().is_some_and(|queued| Some(queued.session_handle) != active) {
+            if let Some(stale) = self.uniform_queued.take() {
+                let _ = backend.fail_submissions(stale.session_handle, &stale.batch.pending.submission_ids);
+            }
+        }
+        if self.uniform_queued.is_some() {
+            return Ok(None);
+        }
         if let Some(queued) = &self.queued {
             if Some(queued.session_handle) != active {
                 if let Some(stale) = self.queued.take() {
@@ -184,6 +220,73 @@ impl LiveTitleFrameCoordinator {
         Ok(self.queued.as_ref().map(|entry| &entry.batch.batch))
     }
 
+    /// Return the UBO-aware batch currently queued or drain the next atomic
+    /// batch from the active authenticated title session. The legacy and UBO
+    /// queues are mutually exclusive but share the same fence-retirement state.
+    pub fn prepare_next_batch_with_uniforms<B: LiveTitleUniformDrawBackend>(
+        &mut self,
+        limits: &GraphicsDeviceLimits,
+        backend: &mut B,
+    ) -> Result<Option<(&StagedGraphicsDrawBatch, &[StagedGuestUniformBufferBinding])>, B::Error> {
+        let active = backend.active_session_handle();
+        if self.queued.as_ref().is_some_and(|queued| Some(queued.session_handle) != active) {
+            if let Some(stale) = self.queued.take() {
+                let _ = backend.fail_submissions(stale.session_handle, &stale.batch.submission_ids);
+            }
+        }
+        if self.queued.is_some() {
+            return Ok(None);
+        }
+        if let Some(queued) = &self.uniform_queued {
+            if Some(queued.session_handle) != active {
+                if let Some(stale) = self.uniform_queued.take() {
+                    let _ = backend.fail_submissions(stale.session_handle, &stale.batch.pending.submission_ids);
+                }
+            }
+        }
+        if self.uniform_queued.is_none() {
+            if let Some(session_handle) = active {
+                if let Some(batch) = backend.drain_pending_draws_with_uniforms(session_handle, limits)? {
+                    self.uniform_queued = Some(PendingTitleUniformDrawSubmission { session_handle, batch });
+                }
+            }
+        }
+        Ok(self.uniform_queued.as_ref().map(|entry| {
+            (&entry.batch.pending.batch, entry.batch.uniform_buffers.as_slice())
+        }))
+    }
+
+    /// Record the presentation outcome for the queued UBO-aware batch.
+    pub fn record_uniform_present_result<B: LiveTitleDrawBackend>(
+        &mut self,
+        submitted: bool,
+        retry_if_unsubmitted: bool,
+        backend: &mut B,
+    ) -> Result<(), LiveFrameCoordinatorError> {
+        if self.uniform_queued.is_none() {
+            return if self.queued.is_some() { Err(LiveFrameCoordinatorError::WrongQueuedBatchKind) } else { Ok(()) };
+        }
+        if submitted {
+            if self.in_flight.is_some() {
+                return Err(LiveFrameCoordinatorError::PreviousFrameStillInFlight);
+            }
+            if let Some(queued) = self.uniform_queued.take() {
+                self.in_flight = Some(InFlightTitleSubmissions {
+                    session_handle: queued.session_handle,
+                    submission_ids: queued.batch.pending.submission_ids,
+                });
+            }
+            Ok(())
+        } else if retry_if_unsubmitted {
+            Ok(())
+        } else {
+            if let Some(queued) = self.uniform_queued.take() {
+                let _ = backend.fail_submissions(queued.session_handle, &queued.batch.pending.submission_ids);
+            }
+            Ok(())
+        }
+    }
+
     /// Record the exact outcome of presenting the queued live batch.
     ///
     /// - `submitted == true`: GPU accepted the command buffer with the
@@ -202,7 +305,7 @@ impl LiveTitleFrameCoordinator {
         backend: &mut B,
     ) -> Result<(), LiveFrameCoordinatorError> {
         if self.queued.is_none() {
-            return Ok(());
+            return if self.uniform_queued.is_some() { Err(LiveFrameCoordinatorError::WrongQueuedBatchKind) } else { Ok(()) };
         }
         if submitted {
             if self.in_flight.is_some() {
@@ -241,6 +344,9 @@ impl LiveTitleFrameCoordinator {
         let retired = self.retire_in_flight(wait_for_fence, backend);
         if let Some(queued) = self.queued.take() {
             let _ = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+        }
+        if let Some(queued) = self.uniform_queued.take() {
+            let _ = backend.fail_submissions(queued.session_handle, &queued.batch.pending.submission_ids);
         }
         retired
     }
@@ -330,6 +436,21 @@ mod tests {
             self.runtime
                 .fail_gpu_submissions(submission_ids)
                 .map_err(|err: AuthenticatedTitleRuntimeError| format!("{err:?}"))
+        }
+    }
+
+    impl LiveTitleUniformDrawBackend for SingleRuntimeBackend {
+        fn drain_pending_draws_with_uniforms(
+            &mut self,
+            session_handle: u64,
+            limits: &GraphicsDeviceLimits,
+        ) -> Result<Option<PendingGpuDrawBatchWithUniforms>, Self::Error> {
+            if session_handle != self.handle {
+                return Err("session_not_found".to_owned());
+            }
+            self.runtime
+                .drain_and_stage_pending_maxwell_draws_with_uniforms(limits)
+                .map_err(|err: PendingDrawStageError| format!("{err:?}"))
         }
     }
 
@@ -490,6 +611,40 @@ mod tests {
             .unwrap();
         assert_eq!(reply.result, NvResultCode::Success);
         u32::from_le_bytes(reply.output[20..24].try_into().unwrap())
+    }
+
+    #[test]
+    fn ubo_aware_batch_uses_same_fence_gated_submission_lifecycle() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        let (batch, uniforms) = coord
+            .prepare_next_batch_with_uniforms(&limits, &mut backend)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.draws.len(), 1);
+        assert!(uniforms.is_empty());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+
+        // An unsubmitted out-of-date result retains the exact UBO-aware batch.
+        coord.record_uniform_present_result(false, true, &mut backend).unwrap();
+        assert!(coord.has_queued());
+        assert_eq!(coord.queued_session_handle(), Some(42));
+
+        coord.record_uniform_present_result(true, false, &mut backend).unwrap();
+        assert!(coord.has_in_flight());
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+
+        let retired = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert_eq!(retired, FrameRetireOutcome::Completed {
+            session_handle: 42,
+            fences: vec![NvHostFence { id: 0, value: 1 }],
+        });
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        backend.runtime.stop_and_release().unwrap();
     }
 
     #[test]
