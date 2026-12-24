@@ -1357,6 +1357,50 @@ mod android {
             }
         }
 
+        /// Executes a live guest batch with native vertex/index buffers and
+        /// staged per-draw UBO descriptors. Only UBO ranges are copied to the
+        /// executor upload buffer; the prior frame fence is waited by the
+        /// tracked presentation path before that buffer/pool is reused.
+        pub fn present_graphics_draws_with_native_buffers_and_uniform_buffers_tracked(
+            &mut self,
+            clear_color: [f32; 4],
+            executor: &mut VulkanGraphicsDrawExecutor,
+            batch: &StagedGraphicsDrawBatch,
+            native_buffers: &[crate::maxwell_vulkan_graphics_pipeline::NativeGpuBufferBinding],
+            uniform_buffers: &[StagedGuestUniformBufferBinding],
+        ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
+            let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
+            let status = self.present_frame_with_recorder_tracked(
+                clear_color,
+                |cmd, format, render_pass, extent| {
+                    match executor.record_draws_with_native_buffers_and_uniform_buffers(
+                        cmd, format, render_pass, extent, batch, native_buffers, uniform_buffers,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            let vk_err = match &error {
+                                VulkanGraphicsExecutorError::Vulkan(err) => *err,
+                                _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                            };
+                            executor_error = Some(error);
+                            Err(vk_err)
+                        }
+                    }
+                },
+            );
+            match (status, executor_error) {
+                (Ok(outcome), None) => Ok(outcome),
+                (Err(err), _) => Err(err),
+                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
+                    Err(super::SwapchainPresentError { error, submitted: false })
+                }
+                (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
+                    error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    submitted: false,
+                }),
+            }
+        }
+
         pub fn present_graphics_draws_with_native_buffers_tracked(
             &mut self,
             clear_color: [f32; 4],
