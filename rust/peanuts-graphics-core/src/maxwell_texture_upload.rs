@@ -88,6 +88,7 @@ pub enum TextureUploadError {
     ArithmeticOverflow,
     UnsupportedReductionFilter(TscReductionFilter),
     UnsupportedMagnificationFilter(TscMagFilter),
+    UnsupportedAddressMode(TscAddressMode),
     UnsupportedBorderColor([u32; 4]),
     Vulkan(vk::Result),
     NoCompatibleMemoryType,
@@ -379,18 +380,22 @@ pub fn map_tic_swizzle_to_vk(swizzle: TicSwizzle) -> vk::ComponentSwizzle {
     }
 }
 
-pub fn map_tsc_address_mode_to_vk(mode: TscAddressMode) -> vk::SamplerAddressMode {
-    match mode {
+pub fn map_tsc_address_mode_to_vk(
+    mode: TscAddressMode,
+) -> Result<vk::SamplerAddressMode, TextureUploadError> {
+    Ok(match mode {
         TscAddressMode::Wrap => vk::SamplerAddressMode::REPEAT,
         TscAddressMode::Mirror => vk::SamplerAddressMode::MIRRORED_REPEAT,
         TscAddressMode::ClampToEdge | TscAddressMode::ClampOgl => {
             vk::SamplerAddressMode::CLAMP_TO_EDGE
         }
         TscAddressMode::Border => vk::SamplerAddressMode::CLAMP_TO_BORDER,
-        TscAddressMode::MirrorOnceClampToEdge
-        | TscAddressMode::MirrorOnceBorder
-        | TscAddressMode::MirrorOnceClampOgl => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
-    }
+        unsupported @ (
+            TscAddressMode::MirrorOnceClampToEdge
+            | TscAddressMode::MirrorOnceBorder
+            | TscAddressMode::MirrorOnceClampOgl
+        ) => return Err(TextureUploadError::UnsupportedAddressMode(unsupported)),
+    })
 }
 
 pub fn map_tsc_compare_op_to_vk(func: TscDepthCompareFunc) -> vk::CompareOp {
@@ -460,9 +465,9 @@ pub fn build_vk_sampler_create_info(
         .mag_filter(mag_filter)
         .min_filter(min_filter)
         .mipmap_mode(mipmap_mode)
-        .address_mode_u(map_tsc_address_mode_to_vk(tsc.address_u))
-        .address_mode_v(map_tsc_address_mode_to_vk(tsc.address_v))
-        .address_mode_w(map_tsc_address_mode_to_vk(tsc.address_p))
+        .address_mode_u(map_tsc_address_mode_to_vk(tsc.address_u)?)
+        .address_mode_v(map_tsc_address_mode_to_vk(tsc.address_v)?)
+        .address_mode_w(map_tsc_address_mode_to_vk(tsc.address_p)?)
         .mip_lod_bias(tsc.mip_lod_bias())
         .anisotropy_enable(anisotropy_enable)
         .max_anisotropy(max_anisotropy)
@@ -1819,6 +1824,32 @@ mod tests {
         assert_eq!(sci.mipmap_mode, vk::SamplerMipmapMode::LINEAR);
         assert_eq!(sci.address_mode_u, vk::SamplerAddressMode::REPEAT);
         assert_eq!(sci.border_color, vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+    }
+
+    #[test]
+    fn sampler_mirror_once_modes_fail_closed_without_extension_negotiation() {
+        for mode in [
+            TscAddressMode::MirrorOnceClampToEdge,
+            TscAddressMode::MirrorOnceBorder,
+            TscAddressMode::MirrorOnceClampOgl,
+        ] {
+            assert_eq!(
+                map_tsc_address_mode_to_vk(mode),
+                Err(TextureUploadError::UnsupportedAddressMode(mode)),
+            );
+        }
+        assert_eq!(
+            map_tsc_address_mode_to_vk(TscAddressMode::Wrap),
+            Ok(vk::SamplerAddressMode::REPEAT),
+        );
+        assert_eq!(
+            map_tsc_address_mode_to_vk(TscAddressMode::Mirror),
+            Ok(vk::SamplerAddressMode::MIRRORED_REPEAT),
+        );
+        assert_eq!(
+            map_tsc_address_mode_to_vk(TscAddressMode::Border),
+            Ok(vk::SamplerAddressMode::CLAMP_TO_BORDER),
+        );
     }
 
     #[test]
