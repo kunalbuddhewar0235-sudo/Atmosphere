@@ -519,6 +519,7 @@ mod android {
         graphics_limits: GraphicsDeviceLimits,
         physical_device_name: String,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
+        gpu_memory_manager: Option<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
         swapchain: Option<AndroidVulkanSwapchain>,
         frame_sync: Option<AndroidFrameSync>,
     }
@@ -657,6 +658,7 @@ mod android {
                 graphics_limits,
                 physical_device_name,
                 buffer_memory_backend: Some(buffer_memory_backend),
+                gpu_memory_manager: None,
                 swapchain: None,
                 frame_sync: Some(frame_sync),
             })
@@ -711,6 +713,41 @@ mod android {
                 manager,
                 _device_owner: PhantomData,
             })
+        }
+
+        /// Install one device-owned Tegra GPU memory manager for the lifetime
+        /// of this Vulkan device. Unlike a temporary manager returned by the
+        /// diagnostic helper, this manager remains attached to the device and
+        /// is retired before VkDevice teardown.
+        pub fn create_owned_tegra_gpu_memory_manager(
+            &mut self,
+            gpu_va_base: u64,
+            page_size: u32,
+            page_count: u64,
+            budget_bytes: u64,
+        ) -> Result<(), VulkanAndroidBootstrapError> {
+            if self.gpu_memory_manager.is_some() {
+                return Err(VulkanAndroidBootstrapError::MemoryBackend(
+                    AshVulkanMemoryError::InvalidConfiguration,
+                ));
+            }
+            let manager = create_ash_vulkan_tegra_gpu_memory_manager(
+                Arc::clone(&self.device),
+                self.memory_properties,
+                self.non_coherent_atom_size,
+                gpu_va_base,
+                page_size,
+                page_count,
+                budget_bytes,
+            ).map_err(VulkanAndroidBootstrapError::MemoryBackend)?;
+            self.gpu_memory_manager = Some(manager);
+            Ok(())
+        }
+
+        pub fn tegra_gpu_memory_manager(
+            &self,
+        ) -> Option<&TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>> {
+            self.gpu_memory_manager.as_ref()
         }
 
         /// Creates or replaces the window swapchain and its image views.
@@ -1277,6 +1314,45 @@ mod android {
             }
         }
 
+        pub fn present_graphics_draws_with_native_buffers_tracked(
+            &mut self,
+            clear_color: [f32; 4],
+            executor: &mut VulkanGraphicsDrawExecutor,
+            batch: &StagedGraphicsDrawBatch,
+            native_buffers: &[crate::maxwell_vulkan_graphics_pipeline::NativeGpuBufferBinding],
+        ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
+            let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
+            let status = self.present_frame_with_recorder_tracked(
+                clear_color,
+                |cmd, format, render_pass, extent| {
+                    match executor.record_draws_with_native_buffers(
+                        cmd, format, render_pass, extent, batch, native_buffers,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            let vk_err = match &error {
+                                VulkanGraphicsExecutorError::Vulkan(err) => *err,
+                                _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                            };
+                            executor_error = Some(error);
+                            Err(vk_err)
+                        }
+                    }
+                },
+            );
+            match (status, executor_error) {
+                (Ok(outcome), None) => Ok(outcome),
+                (Err(err), _) => Err(err),
+                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
+                    Err(super::SwapchainPresentError { error, submitted: false })
+                }
+                (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
+                    error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    submitted: false,
+                }),
+            }
+        }
+
         /// Executes one validated, staged Maxwell graphics draw batch inside
         /// the swapchain color render pass and presents via FIFO.
         pub fn present_graphics_draws(
@@ -1295,7 +1371,19 @@ mod android {
     impl Drop for VulkanAndroidDevice {
         fn drop(&mut self) {
             unsafe {
-                let _ = self.device.device_wait_idle();
+                let device_idle = self.device.device_wait_idle().is_ok();
+                // Retire the device-owned native guest resources before destroying
+                // their VkDevice. On device loss, abandon wrappers without issuing
+                // further dispatch calls; VkDevice teardown reclaims native memory.
+                if let Some(manager) = self.gpu_memory_manager.as_mut() {
+                    if device_idle {
+                        let _ = manager.complete_all_after_device_idle();
+                        manager.abandon_backings_for_device_teardown();
+                    } else {
+                        manager.forget_backings_after_device_loss();
+                    }
+                }
+                drop(self.gpu_memory_manager.take());
                 // Swapchain views and the swapchain itself are device children.
                 drop(self.swapchain.take());
                 // All Vulkan children must be destroyed before VkDevice.

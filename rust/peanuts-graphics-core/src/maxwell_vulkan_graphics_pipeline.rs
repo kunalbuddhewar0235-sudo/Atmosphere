@@ -35,8 +35,9 @@ use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
 use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription,
 };
+use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
-use ash::{vk, Device};
+use ash::{vk, vk::Handle, Device};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -168,6 +169,60 @@ pub struct StagedGraphicsDraw {
 pub struct StagedGraphicsDrawBatch {
     pub draws: Vec<StagedGraphicsDraw>,
     pub staging_bytes: Vec<u8>,
+}
+
+/// A fully generation- and revision-qualified native VkBuffer for one guest
+/// vertex/index range. The handle remains valid only while the owning GPU
+/// memory manager allocation is pinned by the associated submission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeGpuBufferBinding {
+    /// Generation-safe native backing identity retained by the GPU memory manager.
+    pub allocation: GpuAllocationIdentity,
+    pub guest_identity: GuestGpuBufferIdentity,
+    pub byte_len: u64,
+    pub content_revision: u64,
+    pub buffer: vk::Buffer,
+    pub buffer_offset: u64,
+    pub backing_byte_len: u64,
+}
+
+impl NativeGpuBufferBinding {
+    /// Construct a binding only from a validated manager allocation and its
+    /// native backend handle. The declared VkBuffer range is the logical size,
+    /// not the larger VkDeviceMemory suballocation reservation.
+    pub fn from_native_parts(
+        allocation: GpuAllocationIdentity,
+        guest_identity: GuestGpuBufferIdentity,
+        byte_len: u64,
+        content_revision: u64,
+        native_handle: u64,
+        buffer_offset: u64,
+        backing_byte_len: u64,
+    ) -> Option<Self> {
+        let end = buffer_offset.checked_add(byte_len)?;
+        if allocation.validate().is_err()
+            || !allocation.access.permits(crate::parallel_runtime_contracts::ResourceAccess::ReadOnly)
+            || byte_len == 0
+            || byte_len > allocation.byte_len
+            || native_handle == 0
+            || end > backing_byte_len
+        {
+            return None;
+        }
+        let buffer = vk::Buffer::from_raw(native_handle);
+        if buffer == vk::Buffer::null() {
+            return None;
+        }
+        Some(Self {
+            allocation,
+            guest_identity,
+            byte_len,
+            content_revision,
+            buffer,
+            buffer_offset,
+            backing_byte_len,
+        })
+    }
 }
 
 /// Aligns `value` up to `alignment` (must be non-zero). Returns `None` on overflow.
@@ -887,6 +942,8 @@ pub enum VulkanGraphicsExecutorError {
     InvalidViewportExtent,
     ArithmeticOverflow,
     MissingGuestShaderForDraw,
+    MissingNativeResourceBinding,
+    InvalidNativeResourceBinding,
 }
 
 impl From<vk::Result> for VulkanGraphicsExecutorError {
@@ -1331,6 +1388,47 @@ impl VulkanGraphicsDrawExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn native_binding_for_upload<'a>(
+        spec: &GuestBufferUploadSpec,
+        bindings: &'a [NativeGpuBufferBinding],
+    ) -> Result<&'a NativeGpuBufferBinding, VulkanGraphicsExecutorError> {
+        let binding = bindings.iter().find(|binding| {
+            binding.guest_identity == spec.identity
+                && binding.byte_len == spec.byte_len
+                && binding.content_revision == spec.content_revision
+        }).ok_or(VulkanGraphicsExecutorError::MissingNativeResourceBinding)?;
+        if binding.allocation.validate().is_err()
+            || !binding.allocation.access.permits(crate::parallel_runtime_contracts::ResourceAccess::ReadOnly)
+            || spec.byte_len > binding.allocation.byte_len
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidNativeResourceBinding);
+        }
+        let end = binding.buffer_offset.checked_add(spec.byte_len)
+            .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+        if binding.buffer == vk::Buffer::null()
+            || spec.byte_len == 0
+            || end > binding.backing_byte_len
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidNativeResourceBinding);
+        }
+        Ok(binding)
+    }
+
+    fn validate_native_batch(
+        batch: &StagedGraphicsDrawBatch,
+        bindings: &[NativeGpuBufferBinding],
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        for draw in &batch.draws {
+            for spec in &draw.plan.vertex_uploads {
+                let _ = Self::native_binding_for_upload(spec, bindings)?;
+            }
+            if let Some(spec) = &draw.plan.index_upload {
+                let _ = Self::native_binding_for_upload(spec, bindings)?;
+            }
+        }
+        Ok(())
+    }
+
     fn record_draws_inner(
         &mut self,
         command_buffer: vk::CommandBuffer,
@@ -1339,6 +1437,7 @@ impl VulkanGraphicsDrawExecutor {
         extent: vk::Extent2D,
         batch: &StagedGraphicsDrawBatch,
         default_guest_shaders: Option<&CompiledGuestGraphicsShaderPair>,
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
     ) -> Result<(), VulkanGraphicsExecutorError> {
         if batch.draws.iter().any(|draw| draw.guest_shaders.is_some())
             && default_guest_shaders.is_none()
@@ -1346,9 +1445,25 @@ impl VulkanGraphicsDrawExecutor {
         {
             return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
         }
-        let required = batch.staging_bytes.len() as u64;
-        self.ensure_upload_capacity(required)?;
-        self.upload_buffer.upload(&batch.staging_bytes)?;
+        // The native-buffer entry point is reserved for authenticated live guest
+        // batches. Bootstrap passthrough shaders are only valid for the explicit
+        // bring-up fixture path and must never stand in for a missing guest shader.
+        if native_buffers.is_some()
+            && batch.draws.iter().any(|draw| draw.guest_shaders.is_none())
+        {
+            return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
+        }
+        // Production guest draws must use the exact native buffers resolved
+        // from the guest allocation manager. The shared staging buffer remains
+        // reserved for explicit bring-up fixtures only.
+        match native_buffers {
+            Some(bindings) => Self::validate_native_batch(batch, bindings)?,
+            None => {
+                let required = batch.staging_bytes.len() as u64;
+                self.ensure_upload_capacity(required)?;
+                self.upload_buffer.upload(&batch.staging_bytes)?;
+            }
+        }
 
         let viewport = [vk::Viewport {
             x: 0.0,
@@ -1412,15 +1527,20 @@ impl VulkanGraphicsDrawExecutor {
             }
             for upload in &draw.plan.vertex_uploads {
                 let binding = u32::from(upload.binding_id.unwrap_or(0));
-                let offset = draw
-                    .upload_offset
-                    .checked_add(upload.staging_offset)
-                    .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                let (buffer, offset) = if let Some(native_buffers) = native_buffers {
+                    let native = Self::native_binding_for_upload(upload, native_buffers)?;
+                    (native.buffer, native.buffer_offset)
+                } else {
+                    let offset = draw.upload_offset
+                        .checked_add(upload.staging_offset)
+                        .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                    (staging_handle, offset)
+                };
                 unsafe {
                     self.device.cmd_bind_vertex_buffers(
                         command_buffer,
                         binding,
-                        &[staging_handle],
+                        &[buffer],
                         &[offset],
                     );
                 }
@@ -1434,14 +1554,19 @@ impl VulkanGraphicsDrawExecutor {
                     .plan
                     .index_type
                     .ok_or(VulkanGraphicsPlanError::MissingIndexBinding)?;
-                let offset = draw
-                    .upload_offset
-                    .checked_add(index_spec.staging_offset)
-                    .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                let (buffer, offset) = if let Some(native_buffers) = native_buffers {
+                    let native = Self::native_binding_for_upload(&index_spec, native_buffers)?;
+                    (native.buffer, native.buffer_offset)
+                } else {
+                    let offset = draw.upload_offset
+                        .checked_add(index_spec.staging_offset)
+                        .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                    (staging_handle, offset)
+                };
                 unsafe {
                     self.device.cmd_bind_index_buffer(
                         command_buffer,
-                        staging_handle,
+                        buffer,
                         offset,
                         index_type,
                     );
@@ -1493,6 +1618,7 @@ impl VulkanGraphicsDrawExecutor {
             extent,
             batch,
             None,
+            None,
         )
     }
 
@@ -1521,6 +1647,33 @@ impl VulkanGraphicsDrawExecutor {
             extent,
             batch,
             Some(guest_shaders),
+            None,
+        )
+    }
+
+    /// Records a production guest draw using generation/revision-qualified
+    /// native VkBuffers. Missing or undersized native resources fail before
+    /// any draw command is recorded; this path never binds the shared staging buffer.
+    pub fn record_draws_with_native_buffers(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        native_buffers: &[NativeGpuBufferBinding],
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        self.record_draws_inner(
+            command_buffer,
+            color_format,
+            render_pass,
+            extent,
+            batch,
+            None,
+            Some(native_buffers),
         )
     }
 }

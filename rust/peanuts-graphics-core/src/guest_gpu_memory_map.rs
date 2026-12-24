@@ -34,11 +34,101 @@ pub struct GuestGpuMemoryObjectInfo {
 /// Exact guest allocation/range identity for a resolved GPU virtual address.
 /// Content revision is returned separately because bytes may change without
 /// changing the mapping identity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct GuestGpuBufferIdentity {
     pub memory_handle: u32,
     pub allocation_generation: u64,
     pub allocation_offset: u64,
+}
+
+/// Cache identity for a guest-buffer snapshot. Guest memory handles and
+/// generations are process-local, so the authenticated title-session handle is
+/// part of the key as well as the exact mapping and byte range.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct GuestGpuUploadCacheKey {
+    session_handle: u64,
+    identity: GuestGpuBufferIdentity,
+    byte_len: u64,
+}
+
+impl GuestGpuUploadCacheKey {
+    pub fn new(
+        session_handle: u64,
+        identity: GuestGpuBufferIdentity,
+        byte_len: u64,
+    ) -> Option<Self> {
+        if session_handle == 0
+            || identity.memory_handle == 0
+            || identity.allocation_generation == 0
+            || byte_len == 0
+            || identity.allocation_offset.checked_add(byte_len).is_none()
+        {
+            return None;
+        }
+        Some(Self { session_handle, identity, byte_len })
+    }
+}
+
+/// Revision-aware cache policy shared by host tests and the Android renderer.
+/// A cached object is reusable only when session, guest mapping, byte length,
+/// and content revision all match exactly.
+pub struct GuestGpuUploadRevisionCache<T> {
+    entries: BTreeMap<GuestGpuUploadCacheKey, (u64, T)>,
+}
+
+impl<T> Default for GuestGpuUploadRevisionCache<T> {
+    fn default() -> Self {
+        Self { entries: BTreeMap::new() }
+    }
+}
+
+impl<T> GuestGpuUploadRevisionCache<T> {
+    pub fn get_if_revision(
+        &self,
+        key: GuestGpuUploadCacheKey,
+        content_revision: u64,
+    ) -> Option<&T> {
+        let (cached_revision, value) = self.entries.get(&key)?;
+        (*cached_revision == content_revision).then_some(value)
+    }
+
+    /// Replaces the prior object for this key and returns it for fence-delayed
+    /// retirement. The caller publishes only fully initialized values.
+    pub fn insert(
+        &mut self,
+        key: GuestGpuUploadCacheKey,
+        content_revision: u64,
+        value: T,
+    ) -> Option<T> {
+        self.entries.insert(key, (content_revision, value))
+            .map(|(_, previous)| previous)
+    }
+
+    pub fn remove_other_sessions(&mut self, session_handle: u64) -> Vec<T> {
+        let stale: Vec<_> = self.entries.keys()
+            .filter(|key| key.session_handle != session_handle)
+            .copied()
+            .collect();
+        stale.into_iter()
+            .filter_map(|key| self.entries.remove(&key).map(|(_, value)| value))
+            .collect()
+    }
+
+    /// Evict one oldest-by-key entry other than the key just inserted.
+    pub fn remove_oldest_except(&mut self, keep: GuestGpuUploadCacheKey) -> Option<T> {
+        let oldest = self.entries.keys()
+            .find(|candidate| **candidate != keep)
+            .copied()?;
+        self.entries.remove(&oldest).map(|(_, value)| value)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -506,6 +596,67 @@ mod tests {
         let map = GuestGpuMemoryMap::new();
         map.add_va_region(0x4000_0000, PAGE_SIZE as u32, 64).unwrap();
         map
+    }
+
+    #[test]
+    fn guest_gpu_upload_cache_reuses_only_exact_session_mapping_range_and_revision() {
+        let identity = GuestGpuBufferIdentity {
+            memory_handle: 7,
+            allocation_generation: 3,
+            allocation_offset: 0x80,
+        };
+        let key = GuestGpuUploadCacheKey::new(101, identity, 0x100).unwrap();
+        let mut cache = GuestGpuUploadRevisionCache::default();
+        assert!(cache.is_empty());
+
+        assert_eq!(cache.insert(key, 11, 0xA0u64), None);
+        assert_eq!(cache.get_if_revision(key, 11), Some(&0xA0));
+        assert_eq!(cache.get_if_revision(key, 12), None);
+
+        // A content revision change is a miss and replacement returns the old
+        // backing token so the caller can keep it pinned until its fence retires.
+        assert_eq!(cache.insert(key, 12, 0xB0), Some(0xA0));
+        assert_eq!(cache.get_if_revision(key, 11), None);
+        assert_eq!(cache.get_if_revision(key, 12), Some(&0xB0));
+
+        // Identical process-local handles in another title session never alias.
+        let other_session = GuestGpuUploadCacheKey::new(202, identity, 0x100).unwrap();
+        assert_eq!(cache.get_if_revision(other_session, 12), None);
+        assert_eq!(cache.insert(other_session, 12, 0xC0), None);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.remove_other_sessions(202), vec![0xB0]);
+        assert!(cache.get_if_revision(key, 12).is_none());
+        assert_eq!(cache.get_if_revision(other_session, 12), Some(&0xC0));
+    }
+
+    #[test]
+    fn guest_gpu_upload_cache_key_rejects_invalid_and_distinct_ranges() {
+        let identity = GuestGpuBufferIdentity {
+            memory_handle: 9,
+            allocation_generation: 4,
+            allocation_offset: 0x100,
+        };
+        assert!(GuestGpuUploadCacheKey::new(0, identity, 16).is_none());
+        assert!(GuestGpuUploadCacheKey::new(1, identity, 0).is_none());
+        assert!(GuestGpuUploadCacheKey::new(1, GuestGpuBufferIdentity {
+            memory_handle: 0,
+            ..identity
+        }, 16).is_none());
+
+        let first = GuestGpuUploadCacheKey::new(1, identity, 16).unwrap();
+        let second = GuestGpuUploadCacheKey::new(1, identity, 32).unwrap();
+        let third = GuestGpuUploadCacheKey::new(1, GuestGpuBufferIdentity {
+            allocation_offset: 0x110,
+            ..identity
+        }, 16).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, third);
+
+        let mut cache = GuestGpuUploadRevisionCache::default();
+        cache.insert(first, 1, 10u32);
+        cache.insert(second, 1, 20u32);
+        assert_eq!(cache.remove_oldest_except(second), Some(10));
+        assert_eq!(cache.get_if_revision(second, 1), Some(&20));
     }
 
     #[test]
