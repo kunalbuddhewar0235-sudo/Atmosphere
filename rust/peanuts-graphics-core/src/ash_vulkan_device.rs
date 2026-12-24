@@ -99,6 +99,25 @@ pub fn choose_composite_alpha(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SwapchainAttachmentPlan {
+    color_attachment_index: u32,
+    depth_attachment_index: Option<u32>,
+}
+
+impl SwapchainAttachmentPlan {
+    fn new(enable_depth: bool) -> Self {
+        Self {
+            color_attachment_index: 0,
+            depth_attachment_index: enable_depth.then_some(1),
+        }
+    }
+
+    fn attachment_count(self) -> usize {
+        1 + usize::from(self.depth_attachment_index.is_some())
+    }
+}
+
 pub struct SwapchainInfo {
     pub format: vk::Format,
     pub color_space: vk::ColorSpaceKHR,
@@ -980,7 +999,8 @@ mod android {
 
             // Create the render pass matching the swapchain color attachment and
             // optional depth/stencil attachment.
-            let mut attachments = Vec::with_capacity(if depth_target.is_some() { 2 } else { 1 });
+            let attachment_plan = SwapchainAttachmentPlan::new(depth_target.is_some());
+            let mut attachments = Vec::with_capacity(attachment_plan.attachment_count());
             attachments.push(
                 vk::AttachmentDescription::default()
                     .format(surface_format.format)
@@ -1006,15 +1026,15 @@ mod android {
                 );
             }
             let color_reference = vk::AttachmentReference::default()
-                .attachment(0)
+                .attachment(attachment_plan.color_attachment_index)
                 .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-            let depth_reference = vk::AttachmentReference::default()
-                .attachment(1)
-                .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             let mut subpass = vk::SubpassDescription::default()
                 .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
                 .color_attachments(std::slice::from_ref(&color_reference));
-            if depth_target.is_some() {
+            if let Some(depth_attachment_index) = attachment_plan.depth_attachment_index {
+                let depth_reference = vk::AttachmentReference::default()
+                    .attachment(depth_attachment_index)
+                    .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 subpass = subpass.depth_stencil_attachment(&depth_reference);
             }
             let (dst_stage_mask, dst_access_mask) = if depth_target.is_some() {
@@ -1056,10 +1076,14 @@ mod android {
 
             let mut framebuffers = Vec::with_capacity(image_views.len());
             for view in image_views.iter().copied() {
-                let mut fb_attachments = Vec::with_capacity(if depth_target.is_some() { 2 } else { 1 });
+                let mut fb_attachments =
+                    Vec::with_capacity(attachment_plan.attachment_count());
                 fb_attachments.push(view);
-                if let Some(depth) = depth_target.as_ref() {
-                    fb_attachments.push(depth.image_view());
+                if let Some(depth_attachment_index) = attachment_plan.depth_attachment_index {
+                    debug_assert_eq!(depth_attachment_index as usize, fb_attachments.len());
+                    if let Some(depth) = depth_target.as_ref() {
+                        fb_attachments.push(depth.image_view());
+                    }
                 }
                 let framebuffer_info = vk::FramebufferCreateInfo::default()
                     .render_pass(render_pass)
@@ -1729,6 +1753,19 @@ mod tests {
             Some(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED)
         );
         assert_eq!(choose_composite_alpha(vk::CompositeAlphaFlagsKHR::empty()), None);
+    }
+
+    #[test]
+    fn depth_attachment_uses_consistent_render_pass_and_framebuffer_slot() {
+        let color_only = SwapchainAttachmentPlan::new(false);
+        assert_eq!(color_only.color_attachment_index, 0);
+        assert_eq!(color_only.depth_attachment_index, None);
+        assert_eq!(color_only.attachment_count(), 1);
+
+        let with_depth = SwapchainAttachmentPlan::new(true);
+        assert_eq!(with_depth.color_attachment_index, 0);
+        assert_eq!(with_depth.depth_attachment_index, Some(1));
+        assert_eq!(with_depth.attachment_count(), 2);
     }
 
     #[test]
