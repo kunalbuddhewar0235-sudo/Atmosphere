@@ -1000,6 +1000,8 @@ impl AuthenticatedTitleRuntime {
                 plan,
                 upload_offset,
                 guest_shaders: guest_shaders.map(|(_, pair)| pair),
+                render_state: description.render_state,
+                render_target_state: description.render_target_state,
             });
         }
 
