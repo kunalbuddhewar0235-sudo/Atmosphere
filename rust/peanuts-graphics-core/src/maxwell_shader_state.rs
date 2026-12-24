@@ -338,20 +338,8 @@ mod tests {
 
     #[test]
     fn resolves_unique_constant_buffer_bind_group_by_shader_slot() {
-        let mut state = MaxwellShaderSubchannelState::default();
         let group_one = BIND + BIND_STRIDE + 0x10;
         let group_three = BIND + 3 * BIND_STRIDE + 0x10;
-        assert_eq!(apply_one(
-            &mut MaxwellShaderStateCapture { subchannels: {
-                let mut subchannels = [MaxwellShaderSubchannelState::default(); 8];
-                subchannels[0] = state;
-                subchannels
-            }},
-            0,
-            group_one,
-            1 | (17 << 4),
-        ), APPLY_RECOGNIZED);
-        assert_eq!(state.constant_buffer_bind_group_for_shader_slot(17), None);
         let mut capture = MaxwellShaderStateCapture::default();
         assert_eq!(apply_one(&mut capture, 0, group_one, 1 | (17 << 4)), APPLY_RECOGNIZED);
         assert_eq!(apply_one(&mut capture, 0, group_three, 1 | (19 << 4)), APPLY_RECOGNIZED);
