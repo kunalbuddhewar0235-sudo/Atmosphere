@@ -127,6 +127,29 @@ pub struct MaxwellShaderSubchannelState {
     pub constbuf_upload: MaxwellConstbufUploadState,
 }
 
+impl MaxwellShaderSubchannelState {
+    /// Finds the unique enabled B197 bind group targeting a shader slot.
+    ///
+    /// The returned index is the bind-group method-array position, not a
+    /// guest constant-buffer bank or GPU virtual address. Ambiguous duplicate
+    /// shader-slot mappings fail closed and return None.
+    pub fn constant_buffer_bind_group_for_shader_slot(
+        &self,
+        shader_slot: u8,
+    ) -> Option<usize> {
+        let mut match_index = None;
+        for (group_index, binding) in self.constant_buffers.iter().enumerate() {
+            if binding.enabled() && binding.shader_slot() == shader_slot {
+                if match_index.is_some() {
+                    return None;
+                }
+                match_index = Some(group_index);
+            }
+        }
+        match_index
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellShaderStateCapture {
@@ -311,6 +334,40 @@ mod tests {
         assert_eq!(apply_one(&mut state, 0, SET_PROGRAM, 1 | (7 << 4)), APPLY_INVALID_STAGE_ID);
         assert_eq!(state.subchannels[0].program_region.address, 0);
         assert!(!state.subchannels[0].stages[0].config_valid);
+    }
+
+    #[test]
+    fn resolves_unique_constant_buffer_bind_group_by_shader_slot() {
+        let mut state = MaxwellShaderSubchannelState::default();
+        let group_one = BIND + BIND_STRIDE + 0x10;
+        let group_three = BIND + 3 * BIND_STRIDE + 0x10;
+        assert_eq!(apply_one(
+            &mut MaxwellShaderStateCapture { subchannels: {
+                let mut subchannels = [MaxwellShaderSubchannelState::default(); 8];
+                subchannels[0] = state;
+                subchannels
+            }},
+            0,
+            group_one,
+            1 | (17 << 4),
+        ), APPLY_RECOGNIZED);
+        assert_eq!(state.constant_buffer_bind_group_for_shader_slot(17), None);
+        let mut capture = MaxwellShaderStateCapture::default();
+        assert_eq!(apply_one(&mut capture, 0, group_one, 1 | (17 << 4)), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut capture, 0, group_three, 1 | (19 << 4)), APPLY_RECOGNIZED);
+        let subchannel = capture.subchannels[0];
+        assert_eq!(subchannel.constant_buffer_bind_group_for_shader_slot(17), Some(1));
+        assert_eq!(subchannel.constant_buffer_bind_group_for_shader_slot(19), Some(3));
+        assert_eq!(subchannel.constant_buffer_bind_group_for_shader_slot(4), None);
+        assert_eq!(apply_one(&mut capture, 0, group_three, 1 | (17 << 4)), APPLY_RECOGNIZED);
+        assert_eq!(
+            capture.subchannels[0].constant_buffer_bind_group_for_shader_slot(17),
+            None,
+        );
+        assert_eq!(
+            capture.subchannels[0].constant_buffer_bind_group_for_shader_slot(19),
+            None,
+        );
     }
 
     #[test]
