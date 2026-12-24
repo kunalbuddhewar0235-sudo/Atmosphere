@@ -87,6 +87,7 @@ pub enum TextureUploadError {
     SourceBufferTooSmall { required: usize, provided: usize },
     ArithmeticOverflow,
     UnsupportedReductionFilter(TscReductionFilter),
+    UnsupportedMagnificationFilter(TscMagFilter),
     UnsupportedBorderColor([u32; 4]),
     Vulkan(vk::Result),
     NoCompatibleMemoryType,
@@ -417,7 +418,10 @@ pub fn build_vk_sampler_create_info(
     }
     let mag_filter = match tsc.mag_filter {
         TscMagFilter::Point => vk::Filter::NEAREST,
-        TscMagFilter::Linear | TscMagFilter::Vcaa4Tap | TscMagFilter::Vcaa8Tap => vk::Filter::LINEAR,
+        TscMagFilter::Linear => vk::Filter::LINEAR,
+        unsupported @ (TscMagFilter::Vcaa4Tap | TscMagFilter::Vcaa8Tap) => {
+            return Err(TextureUploadError::UnsupportedMagnificationFilter(unsupported));
+        }
     };
     let min_filter = match tsc.min_filter {
         TscMinFilter::Point => vk::Filter::NEAREST,
@@ -1815,6 +1819,24 @@ mod tests {
         assert_eq!(sci.mipmap_mode, vk::SamplerMipmapMode::LINEAR);
         assert_eq!(sci.address_mode_u, vk::SamplerAddressMode::REPEAT);
         assert_eq!(sci.border_color, vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+    }
+
+    #[test]
+    fn sampler_vcaa_magnification_modes_fail_closed_instead_of_becoming_linear() {
+        let caps = TextureDeviceCapabilities::vulkan_1_1_adreno_baseline();
+        for (raw, expected) in [
+            (TscMagFilter::Vcaa4Tap as u32, TscMagFilter::Vcaa4Tap),
+            (TscMagFilter::Vcaa8Tap as u32, TscMagFilter::Vcaa8Tap),
+        ] {
+            let mut words = tsc_linear_repeat([0.0, 0.0, 0.0, 0.0]);
+            words[1] = (words[1] & !0x7) | raw;
+            let descriptor = MaxwellTscDescriptor::parse_words(&words).unwrap();
+            assert!(matches!(
+                build_vk_sampler_create_info(&descriptor, &caps),
+                Err(TextureUploadError::UnsupportedMagnificationFilter(actual))
+                    if actual == expected
+            ));
+        }
     }
 
     #[test]
