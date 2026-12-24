@@ -391,9 +391,6 @@ fn prepare_native_gpu_submission(
     active: &mut ActiveVulkanWindow,
     batch: &StagedGraphicsDrawBatch,
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
-    if batch.draws.is_empty() {
-        return Ok(Vec::new());
-    }
     let session_handle = active.frame_coordinator.queued_session_handle()
         .filter(|handle| *handle != 0)
         .ok_or_else(|| "production guest draw rejected: queued batch has no authenticated title session".to_owned())?;
@@ -414,6 +411,10 @@ fn prepare_native_gpu_submission(
     }
 
     active.guest_buffer_upload_cache.retire_other_sessions(session_handle);
+    if batch.draws.is_empty() {
+        active.guest_buffer_upload_cache.collect_retired(manager);
+        return Ok(Vec::new());
+    }
     let bindings = native_bindings_for_batch(
         manager, &mut active.guest_buffer_upload_cache, session_handle, batch,
     )?;
