@@ -81,13 +81,19 @@ impl MaxwellShaderStageBinding {
     }
 }
 
+/// Stable C-compatible constant-buffer binding record. Selector address,
+/// length and mapping details are stored in the separate Rust-owned snapshot.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellConstantBufferBinding {
     pub raw_config: u32,
     pub valid: bool,
-    /// Selector snapshot taken when BIND_GROUP_CONSTANT_BUFFER is written.
-    /// A later selector update must not retroactively change this binding.
+}
+
+/// Selector state captured at the exact BIND_GROUP_CONSTANT_BUFFER method.
+/// Kept outside the 8-byte C-compatible binding record.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaxwellConstantBufferResourceSnapshot {
     pub selector_address: u64,
     pub selector_size: u32,
     pub selector_upper_valid: bool,
@@ -136,17 +142,16 @@ pub struct MaxwellTexturePoolState {
     pub bindless_texture_valid: bool,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellShaderSubchannelState {
     pub program_region: MaxwellShaderProgramRegion,
     pub stages: [MaxwellShaderStageBinding; MAXWELL_SHADER_STAGE_SLOTS],
     pub constant_buffers: [MaxwellConstantBufferBinding; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
+    pub constant_buffer_resources: [MaxwellConstantBufferResourceSnapshot; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
     pub constbuf_upload: MaxwellConstbufUploadState,
     pub texture_pools: MaxwellTexturePoolState,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellShaderStateCapture {
     pub subchannels: [MaxwellShaderSubchannelState; 8],
@@ -243,11 +248,14 @@ pub(crate) fn apply_one(
         let Some(binding) = s.constant_buffers.get_mut(slot) else { return APPLY_UNHANDLED; };
         binding.raw_config = value;
         binding.valid = true;
-        binding.selector_address = s.constbuf_upload.selector_address;
-        binding.selector_size = s.constbuf_upload.selector_size;
-        binding.selector_upper_valid = s.constbuf_upload.selector_upper_valid;
-        binding.selector_lower_valid = s.constbuf_upload.selector_lower_valid;
-        binding.selector_size_valid = s.constbuf_upload.selector_size_valid;
+        let Some(resource) = s.constant_buffer_resources.get_mut(slot) else {
+            return APPLY_UNHANDLED;
+        };
+        resource.selector_address = s.constbuf_upload.selector_address;
+        resource.selector_size = s.constbuf_upload.selector_size;
+        resource.selector_upper_valid = s.constbuf_upload.selector_upper_valid;
+        resource.selector_lower_valid = s.constbuf_upload.selector_lower_valid;
+        resource.selector_size_valid = s.constbuf_upload.selector_size_valid;
         return APPLY_RECOGNIZED;
     }
 
@@ -387,6 +395,7 @@ mod tests {
         assert_eq!(apply_one(&mut state, 0, binding_method, 1 | (17 << 4)), APPLY_RECOGNIZED);
         assert!(state.subchannels[0].constant_buffers[4].enabled());
         assert_eq!(state.subchannels[0].constant_buffers[4].index(), 17);
+        assert_eq!(state.subchannels[0].constant_buffer_resources[4].selector_size, 0);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_SIZE, 64);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS, 0x1);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS + 4, 0x2000);
@@ -398,5 +407,9 @@ mod tests {
         assert_eq!(upload.load_offset, 16);
         assert_eq!(upload.data[1], 0xdead_beef);
         assert_eq!(upload.data_valid_mask, 2);
+        let resource = state.subchannels[0].constant_buffer_resources[4];
+        assert_eq!(resource.selector_size, 64);
+        assert_eq!(resource.selector_address, 0x1_0000_2000);
+        assert!(resource.selector_upper_valid && resource.selector_lower_valid && resource.selector_size_valid);
     }
 }
