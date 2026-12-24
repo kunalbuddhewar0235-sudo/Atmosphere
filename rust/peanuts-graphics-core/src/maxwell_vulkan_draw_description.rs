@@ -42,8 +42,6 @@ pub trait GuestGpuMemoryReader {
     ) -> Result<u64, Self::Error>;
 }
 
-}
-
 /// Writable counterpart used only after the Vulkan fence has completed.
 /// Implementations must revalidate the exact mapping generation and content
 /// revision, then publish the newly written guest-memory revision.
