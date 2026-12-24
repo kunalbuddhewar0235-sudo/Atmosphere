@@ -63,6 +63,8 @@ pub struct GraphicsDeviceLimits {
     pub max_framebuffer_width: u32,
     pub max_framebuffer_height: u32,
     pub non_coherent_atom_size: u64,
+    pub min_uniform_buffer_offset_alignment: u64,
+    pub max_uniform_buffer_range: u32,
     pub supports_uint8_index: bool,
     pub supports_triangle_fan: bool,
 }
@@ -79,6 +81,8 @@ impl GraphicsDeviceLimits {
             max_framebuffer_width: 4096,
             max_framebuffer_height: 4096,
             non_coherent_atom_size: 256,
+            min_uniform_buffer_offset_alignment: 256,
+            max_uniform_buffer_range: 16_384,
             supports_uint8_index: false,
             supports_triangle_fan: true,
         }
@@ -98,6 +102,8 @@ impl GraphicsDeviceLimits {
             max_framebuffer_width: limits.max_framebuffer_width,
             max_framebuffer_height: limits.max_framebuffer_height,
             non_coherent_atom_size: limits.non_coherent_atom_size.max(1),
+            min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment.max(1),
+            max_uniform_buffer_range: limits.max_uniform_buffer_range,
             supports_uint8_index,
             supports_triangle_fan,
         }
@@ -123,6 +129,10 @@ pub enum VulkanGraphicsPlanError {
     IncompatibleBootstrapShaderInput,
     IncompatibleGuestShaderInput,
     UnsupportedDescriptorBindings,
+    MissingConstantBuffer(u8),
+    DuplicateConstantBufferBinding(u8),
+    UnexpectedConstantBuffer(u8),
+    ConstantBufferTooSmall { binding: u8, provided: usize, required: u64 },
     GuestMemoryChanged,
     StagingBufferTooSmall,
 }
@@ -687,6 +697,68 @@ pub fn stage_draw_buffers<R: GuestGpuMemoryReader>(
         copy_checked_slice(index_spec, reader, staging)?;
     }
     Ok(())
+}
+
+
+/// Guest constant-buffer bytes bound to Maxwell bank `binding` (Vulkan set 0).
+#[derive(Clone, Copy, Debug)]
+pub struct GuestConstantBufferUpload<'a> {
+    pub binding: u8,
+    pub bytes: &'a [u8],
+}
+
+/// Validated offset and byte length of one staged uniform buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StagedUniformBufferBinding {
+    pub binding: u8,
+    pub offset: u64,
+    pub range: u64,
+}
+
+/// Plans aligned UBO placements after the vertex/index upload region.
+/// Rejects missing, duplicate, unexpected, undersized and over-limit banks.
+pub fn plan_constant_buffer_uploads(
+    required_cbufs: &BTreeMap<u8, u64>,
+    uploads: &[GuestConstantBufferUpload<'_>],
+    base_offset: u64,
+    limits: &GraphicsDeviceLimits,
+) -> Result<(Vec<StagedUniformBufferBinding>, u64), VulkanGraphicsPlanError> {
+    let mut seen: BTreeMap<u8, &[u8]> = BTreeMap::new();
+    for upload in uploads {
+        if !required_cbufs.contains_key(&upload.binding) {
+            return Err(VulkanGraphicsPlanError::UnexpectedConstantBuffer(upload.binding));
+        }
+        if seen.insert(upload.binding, upload.bytes).is_some() {
+            return Err(VulkanGraphicsPlanError::DuplicateConstantBufferBinding(upload.binding));
+        }
+    }
+
+    let alignment = limits.min_uniform_buffer_offset_alignment.max(DRAW_STAGING_ALIGNMENT_BYTES);
+    let mut cursor = base_offset;
+    let mut placements = Vec::with_capacity(required_cbufs.len());
+    for (&binding, &required_bytes) in required_cbufs {
+        let bytes = seen.get(&binding).copied()
+            .ok_or(VulkanGraphicsPlanError::MissingConstantBuffer(binding))?;
+        if (bytes.len() as u64) < required_bytes || bytes.is_empty() {
+            return Err(VulkanGraphicsPlanError::ConstantBufferTooSmall {
+                binding, provided: bytes.len(), required: required_bytes.max(1),
+            });
+        }
+        if bytes.len() > limits.max_uniform_buffer_range as usize {
+            return Err(VulkanGraphicsPlanError::DeviceLimitExceeded("maxUniformBufferRange"));
+        }
+        let offset = align_up_u64(cursor, alignment)
+            .ok_or(VulkanGraphicsPlanError::ArithmeticOverflow)?;
+        let range = u64::try_from(bytes.len())
+            .map_err(|_| VulkanGraphicsPlanError::ArithmeticOverflow)?;
+        cursor = offset.checked_add(range)
+            .ok_or(VulkanGraphicsPlanError::ArithmeticOverflow)?;
+        if cursor > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
+            return Err(VulkanGraphicsPlanError::UploadBudgetExceeded);
+        }
+        placements.push(StagedUniformBufferBinding { binding, offset, range });
+    }
+    Ok((placements, cursor))
 }
 
 /// Builds a deterministic pipeline cache key binding draw input layout,
@@ -1950,6 +2022,42 @@ mod tests {
             CompiledGuestGraphicsShaderPair::from_gm20b_programs(&vs_bytes, &fs_bytes).unwrap();
         // Union across VS (0x20 -> vec4 2 -> 48 bytes) and FS (0x40 -> vec4 4 -> 80 bytes).
         assert_eq!(pair.constant_buffers.get(&1), Some(&80));
+    }
+
+
+    #[test]
+    fn constant_buffer_upload_planner_aligns_and_rejects_invalid_banks() {
+        let mut required = BTreeMap::new();
+        required.insert(1, 16);
+        required.insert(3, 32);
+        let uploads = [
+            GuestConstantBufferUpload { binding: 1, bytes: &[0u8; 16] },
+            GuestConstantBufferUpload { binding: 3, bytes: &[0u8; 48] },
+        ];
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let (placements, end) = plan_constant_buffer_uploads(&required, &uploads, 17, &limits).unwrap();
+        assert_eq!(placements, vec![
+            StagedUniformBufferBinding { binding: 1, offset: 256, range: 16 },
+            StagedUniformBufferBinding { binding: 3, offset: 512, range: 48 },
+        ]);
+        assert_eq!(end, 560);
+        assert_eq!(
+            plan_constant_buffer_uploads(&required, &uploads[..1], 0, &limits),
+            Err(VulkanGraphicsPlanError::MissingConstantBuffer(3))
+        );
+        let duplicate = [
+            uploads[0],
+            GuestConstantBufferUpload { binding: 1, bytes: &[0u8; 16] },
+        ];
+        assert_eq!(
+            plan_constant_buffer_uploads(&required, &duplicate, 0, &limits),
+            Err(VulkanGraphicsPlanError::DuplicateConstantBufferBinding(1))
+        );
+        let unexpected = [GuestConstantBufferUpload { binding: 7, bytes: &[0u8; 16] }];
+        assert_eq!(
+            plan_constant_buffer_uploads(&required, &unexpected, 0, &limits),
+            Err(VulkanGraphicsPlanError::UnexpectedConstantBuffer(7))
+        );
     }
 
     #[test]
