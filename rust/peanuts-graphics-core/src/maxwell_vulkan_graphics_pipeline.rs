@@ -529,6 +529,9 @@ pub struct CompiledGuestGraphicsShaderPair {
     pub fragment_digest: [u8; 32],
     pub vertex_inputs: BTreeMap<u8, [bool; 4]>,
     pub constant_buffers: BTreeMap<u8, u64>,
+    /// Reflected sampled-texture descriptor indices; true means all shader
+    /// accesses to the slot use explicit LOD zero.
+    pub textures: BTreeMap<u16, bool>,
 }
 
 impl CompiledGuestGraphicsShaderPair {
@@ -562,6 +565,11 @@ impl CompiledGuestGraphicsShaderPair {
             let entry = constant_buffers.entry(idx).or_insert(0);
             *entry = (*entry).max(info.min_bytes());
         }
+        let mut textures: BTreeMap<u16, bool> = BTreeMap::new();
+        for (&slot, &info) in vs_ir.textures.iter().chain(fs_ir.textures.iter()) {
+            let entry = textures.entry(slot).or_insert(info.explicit_lod_only);
+            *entry &= info.explicit_lod_only;
+        }
 
         Ok(Self {
             vertex_spirv,
@@ -570,6 +578,7 @@ impl CompiledGuestGraphicsShaderPair {
             fragment_digest,
             vertex_inputs: vs_ir.vertex_inputs,
             constant_buffers,
+            textures,
         })
     }
 }
@@ -1487,7 +1496,7 @@ impl VulkanGraphicsDrawExecutor {
             let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
             let (vertex_module, vertex_digest, fragment_module, fragment_digest) =
                 if let Some(pair) = guest_pair {
-                    if !pair.constant_buffers.is_empty() {
+                    if !pair.constant_buffers.is_empty() || !pair.textures.is_empty() {
                         return Err(VulkanGraphicsPlanError::UnsupportedDescriptorBindings.into());
                     }
                     validate_draw_inputs_for_guest_shaders(&draw.plan, pair)?;
