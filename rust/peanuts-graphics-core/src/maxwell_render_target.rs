@@ -88,7 +88,7 @@ pub struct GuestDepthTargetDescription {
     pub compare_op: vk::CompareOp,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct GuestStencilDescription {
     pub enabled: bool,
     pub two_sided: bool,
@@ -96,7 +96,7 @@ pub struct GuestStencilDescription {
     pub back: vk::StencilOpState,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct GuestRenderTargetDescription {
     pub color: GuestColorTargetDescription,
     pub depth: Option<GuestDepthTargetDescription>,
@@ -400,6 +400,9 @@ mod tests {
                 array_pitch: raw(1024), layer_offset: raw(0),
             };
         }
-        assert_eq!(translate_render_targets(&state, &MaxwellRenderTargetState::default()), Err(RenderTargetTranslationError::MultipleColorTargetsUnsupported));
+        assert!(matches!(
+            translate_render_targets(&state, &MaxwellRenderTargetState::default()),
+            Err(RenderTargetTranslationError::MultipleColorTargetsUnsupported)
+        ));
     }
 }

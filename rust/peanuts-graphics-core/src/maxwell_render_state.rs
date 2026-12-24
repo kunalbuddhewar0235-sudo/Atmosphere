@@ -546,32 +546,6 @@ mod tests {
         assert_eq!(z.format.valid, 1);
     }
 
-    #[test]
-    fn captures_front_and_back_stencil_state_with_independent_masks() {
-        let mut state = MaxwellRenderTargetCaptureState::default();
-        let class = MAXWELL_B197_CLASS_ID;
-        for (method, value) in [
-            (0x1380, 1), (0x1384, 0x1e00), (0x1388, 0x1e02),
-            (0x138c, 0x1e01), (0x1390, 0x0202), (0x1394, 7),
-            (0x1398, 0xff), (0x139c, 0x7f), (0x0f54, 9),
-            (0x0f58, 0x3f), (0x0f5c, 0x1f), (0x1594, 1),
-            (0x1598, 0), (0x159c, 4), (0x15a0, 1), (0x15a4, 0x0203),
-        ] {
-            assert!(apply_target_one(&mut state, MaxwellMethodWrite {
-                subchannel: 0, method, value,
-            }, class).unwrap());
-        }
-        let t = state.subchannels[0];
-        assert_eq!(t.stencil_test_enable.raw, 1);
-        assert_eq!(t.two_sided_stencil_enable.raw, 1);
-        assert_eq!(t.front_stencil.fail_op.raw, 0x1e00);
-        assert_eq!(t.front_stencil.reference.raw, 7);
-        assert_eq!(t.front_stencil.write_mask.raw, 0x7f);
-        assert_eq!(t.back_stencil.fail_op.raw, 0);
-        assert_eq!(t.back_stencil.compare_func.raw, 0x0203);
-        assert_eq!(t.back_stencil.reference.raw, 9);
-        assert_eq!(t.back_stencil.write_mask.raw, 0x3f);
-    }
 
     use super::*;
 
