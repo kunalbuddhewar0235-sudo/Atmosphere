@@ -532,6 +532,52 @@ mod tests {
     }
 
     #[test]
+    fn color_target_switching_a_to_b_to_a_preserves_independent_registers() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        bind_class(&mut state, 0);
+
+        // Target A (slot 0), then target B (slot 1), then switch back to A.
+        // The final A write must not overwrite B's independently captured state.
+        apply_one(&mut state, write(0, 0x0808, 1280)).unwrap();
+        apply_one(&mut state, write(0, 0x080c, 720)).unwrap();
+        apply_one(&mut state, write(0, 0x0848, 640)).unwrap();
+        apply_one(&mut state, write(0, 0x084c, 360)).unwrap();
+        apply_one(&mut state, write(0, 0x0808, 1920)).unwrap();
+
+        let targets = &state.subchannels[0].color_targets;
+        assert_eq!(targets[0].width, RawMethodValue { raw: 1920, valid: 1 });
+        assert_eq!(targets[0].height, RawMethodValue { raw: 720, valid: 1 });
+        assert_eq!(targets[1].width, RawMethodValue { raw: 640, valid: 1 });
+        assert_eq!(targets[1].height, RawMethodValue { raw: 360, valid: 1 });
+    }
+
+    #[test]
+    fn captures_all_eight_color_target_slots_without_aliasing() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        bind_class(&mut state, 0);
+
+        for index in 0..8u16 {
+            let base = 0x0800 + index * 0x40;
+            apply_one(
+                &mut state,
+                write(0, base + 0x08, 320 + u32::from(index) * 16),
+            )
+            .unwrap();
+            apply_one(
+                &mut state,
+                write(0, base + 0x0c, 240 + u32::from(index) * 8),
+            )
+            .unwrap();
+        }
+
+        for (index, target) in state.subchannels[0].color_targets.iter().enumerate() {
+            let index = index as u32;
+            assert_eq!(target.width, RawMethodValue { raw: 320 + index * 16, valid: 1 });
+            assert_eq!(target.height, RawMethodValue { raw: 240 + index * 8, valid: 1 });
+        }
+    }
+
+    #[test]
     fn ffi_batch_success_preserves_raw_values_and_report_counts() {
         let mut state = MaxwellRenderStateCaptureState::default();
         let writes = [
