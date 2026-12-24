@@ -10,11 +10,17 @@ use crate::maxwell_render_state::{
     RawDepthTargetState, RawStencilFaceState,
 };
 use ash::vk;
+use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use crate::maxwell_vulkan_draw_description::{GuestGpuMemoryReader, GuestGpuMemoryWriter};
+use crate::maxwell_texture_upload::{ImageLevelFormatInfo, deswizzle_block_linear_2d, swizzle_block_linear_2d};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RenderTargetTranslationError {
     NoColorTarget,
-    MultipleColorTargetsUnsupported,
+    InvalidColorPitch(u32),
+    UnsupportedColorLayers(u32),
+    ColorTargetBudgetExceeded,
+    AllocationFailure,
     IncompleteColorTarget,
     InvalidColorAddress,
     InvalidColorExtent,
@@ -28,6 +34,7 @@ pub enum RenderTargetTranslationError {
     UnsupportedStencilOperation(u32),
     IncompleteStencilState,
     InvalidDepthBlockSize(u32),
+    OverlappingTargetRanges,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,11 +103,114 @@ pub struct GuestStencilDescription {
     pub back: vk::StencilOpState,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct GuestRenderTargetDescription {
-    pub color: GuestColorTargetDescription,
+    pub colors: Vec<GuestColorTargetDescription>,
     pub depth: Option<GuestDepthTargetDescription>,
     pub stencil: Option<GuestStencilDescription>,
+}
+
+pub const MAX_GUEST_COLOR_TARGETS: usize = 8;
+pub const MAX_GUEST_COLOR_TARGET_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_GUEST_COLOR_TARGET_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+
+fn surface_format_info(format: GuestColorFormatInfo) -> crate::maxwell_texture_upload::ImageLevelFormatInfo {
+    crate::maxwell_texture_upload::ImageLevelFormatInfo {
+        vk_format: format.vk_format,
+        block_width: 1,
+        block_height: 1,
+        bytes_per_block: usize::from(format.bytes_per_pixel),
+        is_compressed: false,
+        is_depth: false,
+    }
+}
+
+impl GuestColorTargetDescription {
+    /// Exact guest allocation span consumed by the render-target surface.
+    /// Only single-layer 2D surfaces are accepted until array/3D target
+    /// bindings are available from the guest render-target state.
+    pub fn required_backing_bytes(&self) -> Result<usize, RenderTargetTranslationError> {
+        if self.third_dimension.unwrap_or(1) != 1 || self.layer_offset != 0 {
+            return Err(RenderTargetTranslationError::UnsupportedColorLayers(
+                self.third_dimension.unwrap_or(1),
+            ));
+        }
+        let info = surface_format_info(self.format);
+        let required = match self.layout {
+            GuestSurfaceLayout::BlockLinear {
+                gobs_per_block_width,
+                gobs_per_block_height,
+                gobs_per_block_depth,
+                third_dimension_is_depth,
+            } => {
+                if gobs_per_block_depth != 1 || third_dimension_is_depth {
+                    return Err(RenderTargetTranslationError::UnsupportedColorLayers(
+                        self.third_dimension.unwrap_or(1),
+                    ));
+                }
+                info.block_linear_level_bytes(
+                    self.width, self.height,
+                    gobs_per_block_width, gobs_per_block_height,
+                ).map_err(|_| RenderTargetTranslationError::ColorTargetBudgetExceeded)?.2
+            }
+            GuestSurfaceLayout::Pitch { pitch_bytes, third_dimension_is_depth } => {
+                if third_dimension_is_depth {
+                    return Err(RenderTargetTranslationError::UnsupportedColorLayers(
+                        self.third_dimension.unwrap_or(1),
+                    ));
+                }
+                let (row_bytes, rows, linear_total) = info.linear_level_bytes(self.width, self.height)
+                    .map_err(|_| RenderTargetTranslationError::InvalidColorExtent)?;
+                let pitch = usize::try_from(pitch_bytes)
+                    .map_err(|_| RenderTargetTranslationError::InvalidColorPitch(pitch_bytes))?;
+                if pitch < row_bytes || pitch & 31 != 0 {
+                    return Err(RenderTargetTranslationError::InvalidColorPitch(pitch_bytes));
+                }
+                let bytes = pitch.checked_mul(rows)
+                    .ok_or(RenderTargetTranslationError::ColorTargetBudgetExceeded)?;
+                if bytes < linear_total {
+                    return Err(RenderTargetTranslationError::InvalidColorPitch(pitch_bytes));
+                }
+                bytes
+            }
+        };
+        if required == 0 || required > MAX_GUEST_COLOR_TARGET_BYTES {
+            return Err(RenderTargetTranslationError::ColorTargetBudgetExceeded);
+        }
+        Ok(required)
+    }
+}
+
+impl GuestDepthTargetDescription {
+    pub fn required_backing_bytes(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<usize, RenderTargetTranslationError> {
+        if width == 0 || height == 0 || self.block_depth_gobs != 1 {
+            return Err(RenderTargetTranslationError::InvalidDepthBlockSize(
+                u32::from(self.block_depth_gobs),
+            ));
+        }
+        let info = crate::maxwell_texture_upload::ImageLevelFormatInfo {
+            vk_format: self.format.vk_format,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_block: usize::from(self.format.bytes_per_pixel),
+            is_compressed: false,
+            is_depth: true,
+        };
+        let bytes = info.block_linear_level_bytes(
+            width,
+            height,
+            self.block_width_gobs,
+            self.block_height_gobs,
+        ).map_err(|_| RenderTargetTranslationError::ColorTargetBudgetExceeded)?.2;
+        if bytes == 0 || bytes > MAX_GUEST_COLOR_TARGET_BYTES {
+            return Err(RenderTargetTranslationError::ColorTargetBudgetExceeded);
+        }
+        Ok(bytes)
+    }
 }
 
 pub fn map_color_format(raw: u32) -> Result<GuestColorFormatInfo, RenderTargetTranslationError> {
@@ -268,7 +378,7 @@ fn depth_target(
     let gw = (raw.block_size.raw & 0xf) as u8;
     let gh = ((raw.block_size.raw >> 4) & 0xf) as u8;
     let gd = ((raw.block_size.raw >> 8) & 0xf) as u8;
-    if gw > 5 || gh > 5 || gd > 5 {
+    if gw > 5 || gh > 5 || gd > 5 || gd != 0 {
         return Err(RenderTargetTranslationError::InvalidDepthBlockSize(raw.block_size.raw));
     }
     let compare_op = if raw.depth_test_enable.valid != 0 && raw.depth_test_enable.raw & 1 != 0 {
@@ -308,25 +418,69 @@ const fn map_color_format_const_sentinel() -> vk::Format {
     vk::Format::A8B8G8R8_UNORM_PACK32
 }
 
+fn ranges_overlap(a_start: u64, a_len: usize, b_start: u64, b_len: usize) -> bool {
+    let Some(a_end) = a_start.checked_add(a_len as u64) else { return true; };
+    let Some(b_end) = b_start.checked_add(b_len as u64) else { return true; };
+    a_start < b_end && b_start < a_end
+}
+
 pub fn translate_render_targets(
     state: &MaxwellRenderStateSnapshot,
     target_state: &MaxwellRenderTargetState,
 ) -> Result<GuestRenderTargetDescription, RenderTargetTranslationError> {
-    let mut selected = None;
+    let mut colors = Vec::new();
+    colors.try_reserve_exact(MAX_GUEST_COLOR_TARGETS)
+        .map_err(|_| RenderTargetTranslationError::AllocationFailure)?;
+    let mut total_backing = 0usize;
     for (index, raw) in state.color_targets.iter().copied().enumerate() {
-        if raw.format.valid != 0 && raw.format.raw & 0xff != 0 {
-            if selected.is_some() {
-                return Err(RenderTargetTranslationError::MultipleColorTargetsUnsupported);
-            }
-            selected = Some(color_target(index, raw)?);
+        if raw.format.valid == 0 || raw.format.raw & 0xff == 0 {
+            continue;
         }
+        let color = color_target(index, raw)?;
+        let required = color.required_backing_bytes()?;
+        if colors.iter().any(|existing: &GuestColorTargetDescription| {
+            existing.required_backing_bytes().map_or(true, |existing_len| {
+                ranges_overlap(existing.gpu_address, existing_len, color.gpu_address, required)
+            })
+        }) {
+            return Err(RenderTargetTranslationError::OverlappingTargetRanges);
+        }
+        total_backing = total_backing.checked_add(required)
+            .ok_or(RenderTargetTranslationError::ColorTargetBudgetExceeded)?;
+        if total_backing > MAX_GUEST_COLOR_TARGET_TOTAL_BYTES {
+            return Err(RenderTargetTranslationError::ColorTargetBudgetExceeded);
+        }
+        if let Some(first) = colors.first() {
+            if first.width != color.width || first.height != color.height {
+                return Err(RenderTargetTranslationError::InvalidColorExtent);
+            }
+        }
+        colors.push(color);
     }
-    let color = selected.ok_or(RenderTargetTranslationError::NoColorTarget)?;
+    if colors.is_empty() {
+        return Err(RenderTargetTranslationError::NoColorTarget);
+    }
+
     let depth = if target_state.depth_target.format.valid != 0 {
         Some(depth_target(target_state.depth_target)?)
     } else {
         None
     };
+    if let Some(zeta) = depth {
+        let required = zeta.required_backing_bytes(colors[0].width, colors[0].height)?;
+        if colors.iter().any(|color| {
+            color.required_backing_bytes().map_or(true, |color_len| {
+                ranges_overlap(color.gpu_address, color_len, zeta.gpu_address, required)
+            })
+        }) {
+            return Err(RenderTargetTranslationError::OverlappingTargetRanges);
+        }
+        total_backing = total_backing.checked_add(required)
+            .ok_or(RenderTargetTranslationError::ColorTargetBudgetExceeded)?;
+        if total_backing > MAX_GUEST_COLOR_TARGET_TOTAL_BYTES {
+            return Err(RenderTargetTranslationError::ColorTargetBudgetExceeded);
+        }
+    }
     let stencil = if target_state.stencil_test_enable.valid != 0 && target_state.stencil_test_enable.raw & 1 != 0 {
         if depth.is_none() || !depth.unwrap().format.has_stencil {
             return Err(RenderTargetTranslationError::IncompleteStencilState);
@@ -335,14 +489,310 @@ pub fn translate_render_targets(
         let two_sided = target_state.two_sided_stencil_enable.valid != 0
             && target_state.two_sided_stencil_enable.raw & 1 != 0;
         let back = if two_sided { build_stencil_face(target_state.back_stencil)? } else { front };
-        Some(GuestStencilDescription {
-            enabled: true,
-            two_sided,
-            front,
-            back,
-        })
+        Some(GuestStencilDescription { enabled: true, two_sided, front, back })
     } else { None };
-    Ok(GuestRenderTargetDescription { color, depth, stencil })
+    Ok(GuestRenderTargetDescription { colors, depth, stencil })
+}
+
+#[derive(Debug)]
+pub enum GuestRenderTargetMemoryError<E> {
+    GuestMemory(E),
+    GuestMemoryChanged,
+    AllocationFailure,
+    Translation(RenderTargetTranslationError),
+    TextureUpload(crate::maxwell_texture_upload::TextureUploadError),
+    LengthMismatch,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuestColorTargetMemorySnapshot {
+    pub target: GuestColorTargetDescription,
+    pub identity: GuestGpuBufferIdentity,
+    pub content_revision: u64,
+    pub linear_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuestDepthTargetMemorySnapshot {
+    pub target: GuestDepthTargetDescription,
+    pub identity: GuestGpuBufferIdentity,
+    pub content_revision: u64,
+    pub linear_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuestRenderTargetMemorySnapshot {
+    pub colors: Vec<GuestColorTargetMemorySnapshot>,
+    pub depth: Option<GuestDepthTargetMemorySnapshot>,
+}
+
+fn color_surface_format(target: &GuestColorTargetDescription) -> ImageLevelFormatInfo {
+    ImageLevelFormatInfo {
+        vk_format: target.format.vk_format,
+        block_width: 1,
+        block_height: 1,
+        bytes_per_block: usize::from(target.format.bytes_per_pixel),
+        is_compressed: false,
+        is_depth: false,
+    }
+}
+
+fn depth_surface_format(target: &GuestDepthTargetDescription) -> ImageLevelFormatInfo {
+    ImageLevelFormatInfo {
+        vk_format: target.format.vk_format,
+        block_width: 1,
+        block_height: 1,
+        bytes_per_block: usize::from(target.format.bytes_per_pixel),
+        is_compressed: false,
+        is_depth: true,
+    }
+}
+
+fn unpack_guest_surface(
+    guest_bytes: &[u8],
+    width: u32,
+    height: u32,
+    layout: GuestSurfaceLayout,
+    info: ImageLevelFormatInfo,
+) -> Result<Vec<u8>, crate::maxwell_texture_upload::TextureUploadError> {
+    let (row_bytes, rows, linear_size) = info.linear_level_bytes(width, height)?;
+    if linear_size > MAX_GUEST_COLOR_TARGET_BYTES {
+        return Err(crate::maxwell_texture_upload::TextureUploadError::UploadBudgetExceeded);
+    }
+    let mut linear = Vec::new();
+    linear.try_reserve_exact(linear_size)
+        .map_err(|_| crate::maxwell_texture_upload::TextureUploadError::UploadBudgetExceeded)?;
+    linear.resize(linear_size, 0);
+    match layout {
+        GuestSurfaceLayout::BlockLinear {
+            gobs_per_block_width,
+            gobs_per_block_height,
+            gobs_per_block_depth,
+            third_dimension_is_depth,
+        } => {
+            if gobs_per_block_depth != 1 || third_dimension_is_depth {
+                return Err(crate::maxwell_texture_upload::TextureUploadError::InvalidBlockDimensions);
+            }
+            deswizzle_block_linear_2d(
+                guest_bytes, info, width, height,
+                gobs_per_block_width, gobs_per_block_height, &mut linear,
+            )?;
+        }
+        GuestSurfaceLayout::Pitch { pitch_bytes, third_dimension_is_depth } => {
+            if third_dimension_is_depth {
+                return Err(crate::maxwell_texture_upload::TextureUploadError::InvalidBlockDimensions);
+            }
+            let pitch = usize::try_from(pitch_bytes)
+                .map_err(|_| crate::maxwell_texture_upload::TextureUploadError::ArithmeticOverflow)?;
+            if pitch < row_bytes || pitch & 31 != 0 {
+                return Err(crate::maxwell_texture_upload::TextureUploadError::InvalidPitchAlignment(pitch_bytes));
+            }
+            let required = pitch.checked_mul(rows)
+                .ok_or(crate::maxwell_texture_upload::TextureUploadError::ArithmeticOverflow)?;
+            if guest_bytes.len() != required {
+                return Err(crate::maxwell_texture_upload::TextureUploadError::SourceBufferTooSmall {
+                    required, provided: guest_bytes.len(),
+                });
+            }
+            for row in 0..rows {
+                let src = row.checked_mul(pitch)
+                    .ok_or(crate::maxwell_texture_upload::TextureUploadError::ArithmeticOverflow)?;
+                let dst = row.checked_mul(row_bytes)
+                    .ok_or(crate::maxwell_texture_upload::TextureUploadError::ArithmeticOverflow)?;
+                linear[dst..dst + row_bytes].copy_from_slice(&guest_bytes[src..src + row_bytes]);
+            }
+        }
+    }
+    Ok(linear)
+}
+
+fn pack_guest_surface(
+    linear_bytes: &[u8],
+    width: u32,
+    height: u32,
+    layout: GuestSurfaceLayout,
+    info: ImageLevelFormatInfo,
+) -> Result<Vec<u8>, crate::maxwell_texture_upload::TextureUploadError> {
+    let (row_bytes, rows, linear_size) = info.linear_level_bytes(width, height)?;
+    if linear_bytes.len() != linear_size {
+        return Err(crate::maxwell_texture_upload::TextureUploadError::SourceBufferTooSmall {
+            required: linear_size, provided: linear_bytes.len(),
+        });
+    }
+    let mut guest_bytes = Vec::new();
+    match layout {
+        GuestSurfaceLayout::BlockLinear {
+            gobs_per_block_width,
+            gobs_per_block_height,
+            gobs_per_block_depth,
+            third_dimension_is_depth,
+        } => {
+            if gobs_per_block_depth != 1 || third_dimension_is_depth {
+                return Err(crate::maxwell_texture_upload::TextureUploadError::InvalidBlockDimensions);
+            }
+            swizzle_block_linear_2d(
+                linear_bytes, info, width, height,
+                gobs_per_block_width, gobs_per_block_height, &mut guest_bytes,
+            )?;
+        }
+        GuestSurfaceLayout::Pitch { pitch_bytes, third_dimension_is_depth } => {
+            if third_dimension_is_depth {
+                return Err(crate::maxwell_texture_upload::TextureUploadError::InvalidBlockDimensions);
+            }
+            let pitch = usize::try_from(pitch_bytes)
+                .map_err(|_| crate::maxwell_texture_upload::TextureUploadError::ArithmeticOverflow)?;
+            if pitch < row_bytes || pitch & 31 != 0 {
+                return Err(crate::maxwell_texture_upload::TextureUploadError::InvalidPitchAlignment(pitch_bytes));
+            }
+            let total = pitch.checked_mul(rows)
+                .ok_or(crate::maxwell_texture_upload::TextureUploadError::ArithmeticOverflow)?;
+            if total == 0 || total > MAX_GUEST_COLOR_TARGET_BYTES {
+                return Err(crate::maxwell_texture_upload::TextureUploadError::UploadBudgetExceeded);
+            }
+            guest_bytes.try_reserve_exact(total)
+                .map_err(|_| crate::maxwell_texture_upload::TextureUploadError::UploadBudgetExceeded)?;
+            guest_bytes.resize(total, 0);
+            for row in 0..rows {
+                let src = row.checked_mul(row_bytes)
+                    .ok_or(crate::maxwell_texture_upload::TextureUploadError::ArithmeticOverflow)?;
+                let dst = row.checked_mul(pitch)
+                    .ok_or(crate::maxwell_texture_upload::TextureUploadError::ArithmeticOverflow)?;
+                guest_bytes[dst..dst + row_bytes].copy_from_slice(&linear_bytes[src..src + row_bytes]);
+            }
+        }
+    }
+    Ok(guest_bytes)
+}
+
+/// Capture an exact guest color surface for a Vulkan attachment upload.
+pub fn read_guest_color_target_snapshot<R: GuestGpuMemoryReader>(
+    target: GuestColorTargetDescription,
+    reader: &R,
+) -> Result<GuestColorTargetMemorySnapshot, GuestRenderTargetMemoryError<R::Error>> {
+    let byte_len = target.required_backing_bytes()
+        .map_err(GuestRenderTargetMemoryError::Translation)?;
+    let (identity, expected_revision) = reader.identity_and_revision(target.gpu_address, byte_len)
+        .map_err(GuestRenderTargetMemoryError::GuestMemory)?;
+    let mut guest_bytes = Vec::new();
+    guest_bytes.try_reserve_exact(byte_len)
+        .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
+    guest_bytes.resize(byte_len, 0);
+    let observed_revision = reader.read_with_identity_and_revision(
+        target.gpu_address, identity, &mut guest_bytes,
+    ).map_err(GuestRenderTargetMemoryError::GuestMemory)?;
+    if observed_revision != expected_revision {
+        return Err(GuestRenderTargetMemoryError::GuestMemoryChanged);
+    }
+    let linear_bytes = unpack_guest_surface(
+        &guest_bytes, target.width, target.height, target.layout, color_surface_format(&target),
+    ).map_err(GuestRenderTargetMemoryError::TextureUpload)?;
+    Ok(GuestColorTargetMemorySnapshot { target, identity, content_revision: observed_revision, linear_bytes })
+}
+
+/// Re-encode Vulkan color readback in the original guest layout and commit it
+/// only when the target's mapping and initial content revision are unchanged.
+pub fn write_back_guest_color_target_snapshot<W: GuestGpuMemoryWriter>(
+    snapshot: &GuestColorTargetMemorySnapshot,
+    linear_bytes: &[u8],
+    writer: &mut W,
+) -> Result<u64, GuestRenderTargetMemoryError<W::Error>> {
+    let guest_bytes = pack_guest_surface(
+        linear_bytes, snapshot.target.width, snapshot.target.height,
+        snapshot.target.layout, color_surface_format(&snapshot.target),
+    ).map_err(GuestRenderTargetMemoryError::TextureUpload)?;
+    let required = snapshot.target.required_backing_bytes()
+        .map_err(GuestRenderTargetMemoryError::Translation)?;
+    if guest_bytes.len() != required {
+        return Err(GuestRenderTargetMemoryError::LengthMismatch);
+    }
+    writer.write_with_expected_identity_and_revision(
+        snapshot.target.gpu_address, snapshot.identity, snapshot.content_revision, &guest_bytes,
+    ).map_err(GuestRenderTargetMemoryError::GuestMemory)
+}
+
+/// Capture the Zeta surface using the validated color-target extent.
+pub fn read_guest_depth_target_snapshot<R: GuestGpuMemoryReader>(
+    target: GuestDepthTargetDescription,
+    width: u32,
+    height: u32,
+    reader: &R,
+) -> Result<GuestDepthTargetMemorySnapshot, GuestRenderTargetMemoryError<R::Error>> {
+    let byte_len = target.required_backing_bytes(width, height)
+        .map_err(GuestRenderTargetMemoryError::Translation)?;
+    let (identity, expected_revision) = reader.identity_and_revision(target.gpu_address, byte_len)
+        .map_err(GuestRenderTargetMemoryError::GuestMemory)?;
+    let mut guest_bytes = Vec::new();
+    guest_bytes.try_reserve_exact(byte_len)
+        .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
+    guest_bytes.resize(byte_len, 0);
+    let observed_revision = reader.read_with_identity_and_revision(
+        target.gpu_address, identity, &mut guest_bytes,
+    ).map_err(GuestRenderTargetMemoryError::GuestMemory)?;
+    if observed_revision != expected_revision {
+        return Err(GuestRenderTargetMemoryError::GuestMemoryChanged);
+    }
+    let layout = GuestSurfaceLayout::BlockLinear {
+        gobs_per_block_width: target.block_width_gobs,
+        gobs_per_block_height: target.block_height_gobs,
+        gobs_per_block_depth: target.block_depth_gobs,
+        third_dimension_is_depth: false,
+    };
+    let linear_bytes = unpack_guest_surface(
+        &guest_bytes, width, height, layout, depth_surface_format(&target),
+    ).map_err(GuestRenderTargetMemoryError::TextureUpload)?;
+    Ok(GuestDepthTargetMemorySnapshot { target, identity, content_revision: observed_revision, linear_bytes })
+}
+
+/// Re-pack Zeta readback into guest GOB layout after the Vulkan fence completes.
+/// This helper does not perform VkImage copies or assume a combined-aspect copy.
+pub fn write_back_guest_depth_target_snapshot<W: GuestGpuMemoryWriter>(
+    snapshot: &GuestDepthTargetMemorySnapshot,
+    width: u32,
+    height: u32,
+    linear_bytes: &[u8],
+    writer: &mut W,
+) -> Result<u64, GuestRenderTargetMemoryError<W::Error>> {
+    let layout = GuestSurfaceLayout::BlockLinear {
+        gobs_per_block_width: snapshot.target.block_width_gobs,
+        gobs_per_block_height: snapshot.target.block_height_gobs,
+        gobs_per_block_depth: snapshot.target.block_depth_gobs,
+        third_dimension_is_depth: false,
+    };
+    let guest_bytes = pack_guest_surface(
+        linear_bytes, width, height, layout, depth_surface_format(&snapshot.target),
+    ).map_err(GuestRenderTargetMemoryError::TextureUpload)?;
+    let required = snapshot.target.required_backing_bytes(width, height)
+        .map_err(GuestRenderTargetMemoryError::Translation)?;
+    if guest_bytes.len() != required {
+        return Err(GuestRenderTargetMemoryError::LengthMismatch);
+    }
+    writer.write_with_expected_identity_and_revision(
+        snapshot.target.gpu_address, snapshot.identity, snapshot.content_revision, &guest_bytes,
+    ).map_err(GuestRenderTargetMemoryError::GuestMemory)
+}
+
+/// Read every active color target in slot order, plus the optional Zeta target.
+/// The returned snapshots are normalized but no Vulkan images are allocated.
+pub fn read_guest_render_target_memory<R: GuestGpuMemoryReader>(
+    desc: &GuestRenderTargetDescription,
+    reader: &R,
+) -> Result<GuestRenderTargetMemorySnapshot, GuestRenderTargetMemoryError<R::Error>> {
+    if desc.colors.is_empty() || desc.colors.len() > MAX_GUEST_COLOR_TARGETS {
+        return Err(GuestRenderTargetMemoryError::Translation(RenderTargetTranslationError::NoColorTarget));
+    }
+    let mut colors = Vec::new();
+    colors.try_reserve_exact(desc.colors.len())
+        .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
+    for target in &desc.colors {
+        colors.push(read_guest_color_target_snapshot(*target, reader)?);
+    }
+    let depth = match desc.depth {
+        Some(target) => Some(read_guest_depth_target_snapshot(
+            target, desc.colors[0].width, desc.colors[0].height, reader,
+        )?),
+        None => None,
+    };
+    Ok(GuestRenderTargetMemorySnapshot { colors, depth })
 }
 
 #[cfg(test)]
@@ -351,6 +801,82 @@ mod tests {
     use crate::maxwell_render_state::{RawDepthTargetState, RawMethodValue};
 
     fn raw(value: u32) -> RawMethodValue { RawMethodValue { raw: value, valid: 1 } }
+
+    #[test]
+    fn guest_color_surface_pack_unpack_roundtrips_pitch_padding_and_gob_layout() {
+        let info = ImageLevelFormatInfo {
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_block: 4,
+            is_compressed: false,
+            is_depth: false,
+        };
+        let width = 17;
+        let height = 9;
+        let (_, _, linear_size) = info.linear_level_bytes(width, height).unwrap();
+        let linear: Vec<u8> = (0..linear_size)
+            .map(|index| (index as u8).wrapping_mul(29))
+            .collect();
+
+        let pitch = GuestSurfaceLayout::Pitch {
+            pitch_bytes: 96,
+            third_dimension_is_depth: false,
+        };
+        let pitched = pack_guest_surface(&linear, width, height, pitch, info).unwrap();
+        assert_eq!(pitched.len(), 96 * height as usize);
+        assert_eq!(unpack_guest_surface(&pitched, width, height, pitch, info).unwrap(), linear);
+
+        let block_linear = GuestSurfaceLayout::BlockLinear {
+            gobs_per_block_width: 1,
+            gobs_per_block_height: 2,
+            gobs_per_block_depth: 1,
+            third_dimension_is_depth: false,
+        };
+        let swizzled = pack_guest_surface(&linear, width, height, block_linear, info).unwrap();
+        assert_eq!(
+            unpack_guest_surface(&swizzled, width, height, block_linear, info).unwrap(),
+            linear
+        );
+    }
+
+    #[test]
+    fn guest_color_surface_pack_unpack_roundtrips_pitch_padding_and_gob_layout() {
+        let info = ImageLevelFormatInfo {
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_block: 4,
+            is_compressed: false,
+            is_depth: false,
+        };
+        let width = 17;
+        let height = 9;
+        let (_, _, linear_size) = info.linear_level_bytes(width, height).unwrap();
+        let linear: Vec<u8> = (0..linear_size)
+            .map(|index| (index as u8).wrapping_mul(29))
+            .collect();
+
+        let pitch = GuestSurfaceLayout::Pitch {
+            pitch_bytes: 96,
+            third_dimension_is_depth: false,
+        };
+        let pitched = pack_guest_surface(&linear, width, height, pitch, info).unwrap();
+        assert_eq!(pitched.len(), 96 * height as usize);
+        assert_eq!(unpack_guest_surface(&pitched, width, height, pitch, info).unwrap(), linear);
+
+        let block_linear = GuestSurfaceLayout::BlockLinear {
+            gobs_per_block_width: 1,
+            gobs_per_block_height: 2,
+            gobs_per_block_depth: 1,
+            third_dimension_is_depth: false,
+        };
+        let swizzled = pack_guest_surface(&linear, width, height, block_linear, info).unwrap();
+        assert_eq!(
+            unpack_guest_surface(&swizzled, width, height, block_linear, info).unwrap(),
+            linear
+        );
+    }
 
     #[test]
     fn maps_documented_color_and_depth_formats_and_compare_ops() {
@@ -383,10 +909,10 @@ mod tests {
             ..MaxwellRenderTargetState::default()
         };
         let result = translate_render_targets(&state, &target_state).unwrap();
-        assert_eq!(result.color.gpu_address, 0x1_0000_1000);
-        assert_eq!(result.color.width, 1280);
-        assert_eq!(result.color.height, 720);
-        assert_eq!(result.color.layout, GuestSurfaceLayout::BlockLinear {
+        assert_eq!(result.colors[0].gpu_address, 0x1_0000_1000);
+        assert_eq!(result.colors[0].width, 1280);
+        assert_eq!(result.colors[0].height, 720);
+        assert_eq!(result.colors[0].layout, GuestSurfaceLayout::BlockLinear {
             gobs_per_block_width: 1,
             gobs_per_block_height: 8,
             gobs_per_block_depth: 1,
@@ -428,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_ambiguous_multiple_color_targets_and_non_color_stencil() {
+    fn translates_multiple_b197_color_target_slots_and_rejects_mismatched_extents() {
         let mut state = MaxwellRenderStateSnapshot::default();
         for i in 0..2 {
             state.color_targets[i] = RawColorTargetState {
@@ -438,9 +964,38 @@ mod tests {
                 array_pitch: raw(1024), layer_offset: raw(0),
             };
         }
+        let translated = translate_render_targets(&state, &MaxwellRenderTargetState::default()).unwrap();
+        assert_eq!(translated.colors.len(), 2);
+        assert_eq!(translated.colors[0].index, 0);
+        assert_eq!(translated.colors[1].index, 1);
+        state.color_targets[1].height = raw(32);
         assert!(matches!(
             translate_render_targets(&state, &MaxwellRenderTargetState::default()),
-            Err(RenderTargetTranslationError::MultipleColorTargetsUnsupported)
+            Err(RenderTargetTranslationError::InvalidColorExtent)
         ));
+    }
+
+    #[test]
+    fn computes_exact_bounded_pitch_and_block_linear_color_surface_spans() {
+        let target = GuestColorTargetDescription {
+            index: 0, gpu_address: 0x4000, width: 128, height: 64,
+            format: map_color_format(0xd5).unwrap(),
+            layout: GuestSurfaceLayout::Pitch { pitch_bytes: 512, third_dimension_is_depth: false },
+            third_dimension: Some(1), array_pitch: 512, layer_offset: 0,
+        };
+        assert_eq!(target.required_backing_bytes(), Ok(32_768));
+        let block_linear = GuestColorTargetDescription {
+            layout: GuestSurfaceLayout::BlockLinear {
+                gobs_per_block_width: 1, gobs_per_block_height: 8,
+                gobs_per_block_depth: 1, third_dimension_is_depth: false,
+            },
+            array_pitch: 0, ..target
+        };
+        assert_eq!(block_linear.required_backing_bytes(), Ok(32_768));
+        let invalid = GuestColorTargetDescription {
+            layout: GuestSurfaceLayout::Pitch { pitch_bytes: 256, third_dimension_is_depth: false },
+            ..target
+        };
+        assert_eq!(invalid.required_backing_bytes(), Err(RenderTargetTranslationError::InvalidColorPitch(256)));
     }
 }

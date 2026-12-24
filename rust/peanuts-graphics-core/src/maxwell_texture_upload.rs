@@ -535,6 +535,78 @@ pub fn deswizzle_block_linear_2d(
     Ok(())
 }
 
+/// Inverse of `deswizzle_block_linear_2d`: packs tightly-pitched linear
+/// texel/block rows into the exact Tegra X1 block-linear GOB byte layout.
+/// Padding bytes in the final GOBs are zeroed deterministically.
+pub fn swizzle_block_linear_2d(
+    src: &[u8],
+    info: ImageLevelFormatInfo,
+    width: u32,
+    height: u32,
+    gobs_per_block_width: u8,
+    gobs_per_block_height: u8,
+    dst: &mut Vec<u8>,
+) -> Result<(), TextureUploadError> {
+    let (row_bytes, blocks_y, linear_total) = info.linear_level_bytes(width, height)?;
+    if src.len() < linear_total {
+        return Err(TextureUploadError::SourceBufferTooSmall {
+            required: linear_total,
+            provided: src.len(),
+        });
+    }
+    if linear_total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+        return Err(TextureUploadError::UploadBudgetExceeded);
+    }
+    let (gobs_x, _, swizzled_total) = info.block_linear_level_bytes(
+        width, height, gobs_per_block_width, gobs_per_block_height,
+    )?;
+    if swizzled_total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+        return Err(TextureUploadError::UploadBudgetExceeded);
+    }
+    let bw = usize::from(gobs_per_block_width);
+    let bh = usize::from(gobs_per_block_height);
+    let blocks_per_row = gobs_x.div_ceil(bw);
+    let block_bytes = bw.checked_mul(bh)
+        .and_then(|v| v.checked_mul(TEGRA_GOB_SIZE_BYTES))
+        .ok_or(TextureUploadError::ArithmeticOverflow)?;
+    dst.clear();
+    dst.resize(swizzled_total, 0);
+
+    for y in 0..blocks_y {
+        let gob_y = y / TEGRA_GOB_HEIGHT_ROWS;
+        let block_y = gob_y / bh;
+        let gob_y_in_block = gob_y % bh;
+        let src_row_start = y.checked_mul(row_bytes)
+            .ok_or(TextureUploadError::ArithmeticOverflow)?;
+        let mut x_byte = 0usize;
+        while x_byte < row_bytes {
+            let gob_x = x_byte / TEGRA_GOB_WIDTH_BYTES;
+            let block_x = gob_x / bw;
+            let gob_x_in_block = gob_x % bw;
+            let gob_base = block_y.checked_mul(blocks_per_row)
+                .and_then(|v| v.checked_add(block_x))
+                .and_then(|v| v.checked_mul(block_bytes))
+                .and_then(|v| v.checked_add((gob_y_in_block * bw + gob_x_in_block) * TEGRA_GOB_SIZE_BYTES))
+                .ok_or(TextureUploadError::ArithmeticOverflow)?;
+            let dst_off = gob_base.checked_add(tegra_gob_inner_offset(x_byte, y))
+                .ok_or(TextureUploadError::ArithmeticOverflow)?;
+            let chunk = (16 - (x_byte & 15)).min(row_bytes - x_byte);
+            let dst_end = dst_off.checked_add(chunk)
+                .ok_or(TextureUploadError::ArithmeticOverflow)?;
+            let src_off = src_row_start.checked_add(x_byte)
+                .ok_or(TextureUploadError::ArithmeticOverflow)?;
+            let src_end = src_off.checked_add(chunk)
+                .ok_or(TextureUploadError::ArithmeticOverflow)?;
+            if dst_end > dst.len() || src_end > src.len() {
+                return Err(TextureUploadError::ArithmeticOverflow);
+            }
+            dst[dst_off..dst_end].copy_from_slice(&src[src_off..src_end]);
+            x_byte += chunk;
+        }
+    }
+    Ok(())
+}
+
 /// Returns the exact bounded guest-memory span required by a TIC 2D
 /// base level before any image allocation or copy occurs.
 pub fn required_tic_2d_level0_source_bytes(
@@ -1592,6 +1664,27 @@ mod tests {
         assert_eq!(sci.mipmap_mode, vk::SamplerMipmapMode::LINEAR);
         assert_eq!(sci.address_mode_u, vk::SamplerAddressMode::REPEAT);
         assert_eq!(sci.border_color, vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+    }
+
+    #[test]
+    fn block_linear_swizzle_is_exact_inverse_of_deswizzle_for_tail_and_gob_padding() {
+        let info = ImageLevelFormatInfo {
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            block_width: 1,
+            block_height: 1,
+            bytes_per_block: 4,
+            is_compressed: false,
+            is_depth: false,
+        };
+        for (width, height, bw, bh) in [(17, 9, 1, 2), (128, 64, 2, 4), (3, 2, 1, 1)] {
+            let (_, _, linear_len) = info.linear_level_bytes(width, height).unwrap();
+            let linear: Vec<u8> = (0..linear_len).map(|i| (i as u8).wrapping_mul(37)).collect();
+            let mut swizzled = Vec::new();
+            swizzle_block_linear_2d(&linear, info, width, height, bw, bh, &mut swizzled).unwrap();
+            let mut round_trip = Vec::new();
+            deswizzle_block_linear_2d(&swizzled, info, width, height, bw, bh, &mut round_trip).unwrap();
+            assert_eq!(round_trip, linear, "extent {width}x{height} gob {bw}x{bh}");
+        }
     }
 
     #[test]

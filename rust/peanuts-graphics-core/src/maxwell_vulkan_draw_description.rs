@@ -48,6 +48,7 @@ pub trait GuestGpuMemoryWriter: GuestGpuMemoryReader {
         &mut self,
         gpu_va: u64,
         expected: GuestGpuBufferIdentity,
+        expected_revision: u64,
         input: &[u8],
     ) -> Result<u64, Self::Error>;
 }

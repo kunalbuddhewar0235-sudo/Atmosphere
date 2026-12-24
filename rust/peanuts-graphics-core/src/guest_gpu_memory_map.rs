@@ -141,6 +141,7 @@ pub enum GuestGpuMemoryMapError {
     MemoryObjectNotFound,
     StaleMemoryObject,
     StaleMappingIdentity,
+    StaleContentRevision { expected: u64, actual: u64 },
     AddressSpace(GpuAddressSpaceError),
     GuestMemory(MemoryError),
 }
@@ -271,7 +272,8 @@ impl GuestGpuMemoryMap {
         if memory_handle == 0
             || byte_len == 0
             || guest_cpu_base.checked_add(byte_len).is_none()
-            || !access.permits(ResourceAccess::ReadOnly)
+            || (!access.permits(ResourceAccess::ReadOnly)
+                && !access.permits(ResourceAccess::WriteOnly))
         {
             return Err(GuestGpuMemoryMapError::InvalidArgument);
         }
@@ -283,7 +285,7 @@ impl GuestGpuMemoryMap {
         }
         let read_len = usize::try_from(byte_len)
             .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
-        let guest_region_identity = guest_memory.region_identity(guest_cpu_base, read_len)?;
+        let guest_region_identity = guest_memory.mapped_region_identity(guest_cpu_base, read_len)?;
         if access.permits(ResourceAccess::ReadOnly) {
             guest_memory.read_revision(guest_cpu_base, read_len)?;
         }
@@ -430,6 +432,7 @@ impl GuestGpuMemoryMap {
         guest_memory: &mut GuestMemory,
         gpu_va: u64,
         expected: GuestGpuBufferIdentity,
+        expected_revision: u64,
         input: &[u8],
     ) -> Result<u64, GuestGpuMemoryMapError> {
         if input.is_empty() {
@@ -446,14 +449,24 @@ impl GuestGpuMemoryMap {
         if actual != expected {
             return Err(GuestGpuMemoryMapError::StaleMappingIdentity);
         }
-        if guest_memory.region_identity(guest_cpu_address, input.len())? != object.guest_region_identity {
+        if guest_memory.mapped_region_identity(guest_cpu_address, input.len())? != object.guest_region_identity {
             return Err(GuestGpuMemoryMapError::GuestMemory(crate::guest_memory::MemoryError::StaleMappingIdentity));
         }
-        guest_memory.write(guest_cpu_address, input)?;
-        Ok(guest_memory.read_revision_in_region(
+        let actual_revision = guest_memory.mapped_region_revision(
             object.guest_region_identity,
             guest_cpu_address,
             input.len(),
+        )?;
+        if actual_revision != expected_revision {
+            return Err(GuestGpuMemoryMapError::StaleContentRevision {
+                expected: expected_revision,
+                actual: actual_revision,
+            });
+        }
+        Ok(guest_memory.write_with_revision_in_region(
+            object.guest_region_identity,
+            guest_cpu_address,
+            input,
         )?)
     }
 
@@ -662,10 +675,28 @@ mod tests {
             read_only_map.write_with_expected_identity_and_revision(
                 &mut memory, read_va,
                 GuestGpuBufferIdentity { memory_handle: 31, allocation_generation: read_only.generation, allocation_offset: 0 },
+                0,
                 &[1, 2, 3, 4],
             ),
             Err(GuestGpuMemoryMapError::AccessDenied)
         );
+
+        let mut write_only_map = map();
+        let write_only = write_only_map.register_guest_memory(
+            33, 0x1000, PAGE_SIZE as u64, ResourceAccess::WriteOnly, &memory,
+        ).unwrap();
+        let write_only_va = write_only_map.reserve_gpu_va(1, PAGE_SIZE as u32, PAGE_SIZE as u64).unwrap();
+        write_only_map.map_buffer_at(write_only, 0, PAGE_SIZE as u64, write_only_va).unwrap();
+        let write_only_identity = GuestGpuBufferIdentity {
+            memory_handle: 33,
+            allocation_generation: write_only.generation,
+            allocation_offset: 0,
+        };
+        let guest_region = memory.mapped_region_identity(0x1000, 4).unwrap();
+        let write_only_revision = memory.mapped_region_revision(guest_region, 0x1000, 4).unwrap();
+        write_only_map.write_with_expected_identity_and_revision(
+            &mut memory, write_only_va, write_only_identity, write_only_revision, &[4, 3, 2, 1],
+        ).unwrap();
 
         let mut write_map = map();
         let writable = write_map.register_guest_memory(
@@ -678,8 +709,9 @@ mod tests {
             allocation_generation: writable.generation,
             allocation_offset: 0,
         };
+        let initial_revision = memory.read_revision(0x1000, 4).unwrap();
         let revision = write_map.write_with_expected_identity_and_revision(
-            &mut memory, write_va, expected, &[0xde, 0xad, 0xbe, 0xef],
+            &mut memory, write_va, expected, initial_revision, &[0xde, 0xad, 0xbe, 0xef],
         ).unwrap();
         let mut bytes = [0u8; 4];
         memory.read(0x1000, &mut bytes).unwrap();
@@ -691,10 +723,25 @@ mod tests {
         let stale = GuestGpuBufferIdentity { allocation_generation: writable.generation + 1, ..expected };
         assert_eq!(
             write_map.write_with_expected_identity_and_revision(
-                &mut memory, write_va, stale, &[0, 0, 0, 0],
+                &mut memory, write_va, stale, revision, &[0, 0, 0, 0],
             ),
             Err(GuestGpuMemoryMapError::StaleMappingIdentity)
         );
+        memory.write(0x1000, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+        let current_revision = memory.read_revision(0x1000, 4).unwrap();
+        assert_ne!(current_revision, revision);
+        assert_eq!(
+            write_map.write_with_expected_identity_and_revision(
+                &mut memory, write_va, expected, revision, &[0; 4],
+            ),
+            Err(GuestGpuMemoryMapError::StaleContentRevision {
+                expected: revision,
+                actual: current_revision,
+            })
+        );
+        let mut unchanged = [0u8; 4];
+        memory.read(0x1000, &mut unchanged).unwrap();
+        assert_eq!(unchanged, [0x11, 0x22, 0x33, 0x44]);
     }
 
 

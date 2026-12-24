@@ -640,13 +640,14 @@ impl AuthenticatedTitleRuntime {
         &mut self,
         guest_gpu_va: u64,
         expected: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+        expected_revision: u64,
         input: &[u8],
     ) -> Result<u64, AuthenticatedTitleRuntimeError> {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.write_guest_gpu_memory_with_expected_identity(
-            &self.token, guest_gpu_va, expected, input,
+            &self.token, guest_gpu_va, expected, expected_revision, input,
         )?)
     }
 
@@ -1705,8 +1706,9 @@ impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryWriter for Authentica
         &mut self,
         guest_gpu_va: u64,
         expected: GuestGpuBufferIdentity,
+        expected_revision: u64,
         input: &[u8],
     ) -> Result<u64, Self::Error> {
-        self.write_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, input)
+        self.write_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, expected_revision, input)
     }
 }

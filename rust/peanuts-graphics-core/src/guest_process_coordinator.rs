@@ -1261,6 +1261,7 @@ impl GuestProcessSessionCoordinator {
         token: &GuestProcessToken,
         guest_gpu_va: u64,
         expected: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+        expected_revision: u64,
         input: &[u8],
     ) -> Result<u64, GuestProcessCoordinatorError> {
         if input.is_empty() {
@@ -1276,7 +1277,7 @@ impl GuestProcessSessionCoordinator {
                 GuestProcessError::AddressSpaceNotOwned,
             ))?;
         Ok(record.gpu_memory_map.write_with_expected_identity_and_revision(
-            memory, guest_gpu_va, expected, input,
+            memory, guest_gpu_va, expected, expected_revision, input,
         )?)
     }
 
