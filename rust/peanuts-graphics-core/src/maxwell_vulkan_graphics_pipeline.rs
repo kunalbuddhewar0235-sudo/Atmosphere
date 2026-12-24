@@ -2187,10 +2187,10 @@ impl VulkanGraphicsDrawExecutor {
     }
 
     fn validate_native_batch(
-        batch: &StagedGraphicsDrawBatch,
+        batch: StagedGraphicsDrawBatchView<'_>,
         bindings: &[NativeGpuBufferBinding],
     ) -> Result<(), VulkanGraphicsExecutorError> {
-        for draw in &batch.draws {
+        for draw in batch.draws {
             for spec in &draw.plan.vertex_uploads {
                 let _ = Self::native_binding_for_upload(spec, bindings)?;
             }
@@ -2276,7 +2276,7 @@ impl VulkanGraphicsDrawExecutor {
             {
                 return Err(VulkanGraphicsExecutorError::GuestDepthFormatMismatch);
             }
-            for draw in &batch.draws {
+            for draw in batch.draws {
                 let target = draw.render_target.as_ref()
                     .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
                 let memory = draw.render_target_memory.as_ref()
@@ -2338,7 +2338,7 @@ impl VulkanGraphicsDrawExecutor {
         }
 
         let staging_handle = self.upload_buffer.buffer;
-        for draw in &batch.draws {
+        for draw in batch.draws {
             let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
             let (vertex_module, vertex_digest, fragment_module, fragment_digest) =
                 if let Some(pair) = guest_pair {
@@ -2596,7 +2596,7 @@ impl VulkanGraphicsDrawExecutor {
             &[color_format],
             render_pass,
             extent,
-            batch,
+            StagedGraphicsDrawBatchView::from(batch),
             Some(guest_shaders),
             None,
             None,
@@ -2624,7 +2624,7 @@ impl VulkanGraphicsDrawExecutor {
             &[color_format],
             render_pass,
             extent,
-            batch,
+            StagedGraphicsDrawBatchView::from(batch),
             None,
             Some(native_buffers),
             None,
