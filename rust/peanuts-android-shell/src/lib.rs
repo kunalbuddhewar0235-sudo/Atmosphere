@@ -492,7 +492,7 @@ fn reconcile_guest_gpu_cache_session(
 #[cfg(target_os = "android")]
 fn retire_active_frame(
     active: &mut ActiveVulkanWindow,
-    backend: &mut AndroidTitleSessionDrawBackend<'_>,
+    backend: &mut AndroidTitleSessionDrawBackend,
 ) -> FrameRetireOutcome {
     let outcome = active.frame_coordinator.retire_in_flight(
         || active._gpu.wait_for_in_flight_frame(),
@@ -621,7 +621,7 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
 #[cfg(target_os = "android")]
 fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
     if let Some(active) = active_vulkan_window.as_mut() {
-        let mut backend = AndroidTitleSessionDrawBackend { texture_cache: None };
+        let mut backend = AndroidTitleSessionDrawBackend;
         let outcome = finish_active_frame(active, &mut backend);
         log_retire_outcome(outcome);
     }
@@ -776,25 +776,67 @@ pub fn android_main(app: AndroidApp) {
                         if width == 0 || height == 0 {
                             return None;
                         }
-                        let mut retirement_backend = AndroidTitleSessionDrawBackend { texture_cache: None };
-                log_retire_outcome(retire_active_frame(active, &mut retirement_backend));
+                        let mut backend = AndroidTitleSessionDrawBackend;
+                        log_retire_outcome(retire_active_frame(active, &mut backend));
+                        let err = active
+                            ._gpu
+                            .create_or_resize_swapchain(width, height)
+                            .err()
+                            .map(|error| format!("{error:?}"));
+                        // create_or_resize_swapchain calls device_wait_idle before replacing
+                        // or dropping the old render pass; clear stale pipelines only once idle.
+                        if err.is_none() || active._gpu.swapchain_info().is_none() {
+                            if let Some(executor) = active.graphics_executor.as_mut() {
+                                executor.clear_pipelines();
+                            }
+                        }
+                        err
+                    });
+                    if let Some(error) = resize_error {
+                        eprintln!("Peanuts Vulkan swapchain resize failed: {error}");
+                    }
+                }
+                PollEvent::Main(MainEvent::InputAvailable) => {
+                    if let Ok(mut input_events) = app.input_events_iter() {
+                        while input_events.next(|_input| {
+                            input_events_seen = input_events_seen.saturating_add(1);
+                            InputStatus::Unhandled
+                        }) {}
+                    }
+                }
+                PollEvent::Main(MainEvent::Destroy) => {
+                    shutdown_active_window(&mut active_vulkan_window);
+                    destroy_requested = true;
+                }
+                PollEvent::Wake | PollEvent::Timeout => {}
+                _ => {}
+            }
+        });
+
+        // FIFO presentation remains controlled by the Android surface; the
+        // short event-pump wait is only input/lifecycle responsiveness, not a
+        // guest FPS override. When an authenticated title session queues
+        // Maxwell draws, they execute through the tracked Vulkan path and
+        // advance nvdrv syncpoints only after vkWaitForFences succeeds. When
+        // idle, draws the bootstrap Maxwell-decoded indexed triangle (or clear
+        // fallback) without touching any title syncpoints.
+        if let Some(active) = active_vulkan_window.as_mut() {
+            if active._gpu.swapchain_info().is_some() {
+                let clear = [0.012, 0.020, 0.035, 1.0];
+                let mut backend = AndroidTitleSessionDrawBackend;
+                        log_retire_outcome(retire_active_frame(active, &mut backend));
                 reconcile_guest_gpu_cache_session(active, active_title_session_handle());
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
                 let mut live_stage_failed = false;
-                // Resolve guest TIC/TSC descriptors while draining the title
-                // queue. The texture-cache borrow ends before native buffer
-                // pinning and Vulkan submission.
-                let prepared_batch = {
-                    let (frame_coordinator, texture_cache) =
-                        (&mut active.frame_coordinator, active.texture_cache.as_mut());
-                    let mut stage_backend = AndroidTitleSessionDrawBackend { texture_cache };
-                    frame_coordinator
-                        .prepare_next_batch(&graphics_limits, &mut stage_backend)
-                        .map(|batch| batch.cloned())
-                };
-                let live_present = match prepared_batch {
+                let live_present = match active
+                    .frame_coordinator
+                    .prepare_next_batch(&graphics_limits, &mut backend)
+                {
                     Ok(Some(live_batch)) => {
+                        // Detach the staged batch from the coordinator borrow so
+                        // the shell can safely update native GPU pins/cache state.
+                        let live_batch = live_batch.clone();
                         if active.in_flight_gpu_memory_submission_serial.is_some()
                             || active.frame_coordinator.has_in_flight()
                         {
@@ -842,7 +884,7 @@ pub fn android_main(app: AndroidApp) {
                             settle_native_gpu_submission(active, outcome.submitted, retry);
                             if let Err(error) = active
                                 .frame_coordinator
-                                .record_present_result(outcome.submitted, retry, &mut retirement_backend)
+                                .record_present_result(outcome.submitted, retry, &mut backend)
                             {
                                 eprintln!("Peanuts frame coordinator error: {error:?}");
                             }
@@ -862,7 +904,7 @@ pub fn android_main(app: AndroidApp) {
                             settle_native_gpu_submission(active, error.submitted, false);
                             if let Err(coord_err) = active
                                 .frame_coordinator
-                                .record_present_result(error.submitted, false, &mut retirement_backend)
+                                .record_present_result(error.submitted, false, &mut backend)
                             {
                                 eprintln!("Peanuts frame coordinator error: {coord_err:?}");
                             }
@@ -872,7 +914,7 @@ pub fn android_main(app: AndroidApp) {
                             settle_native_gpu_submission(active, false, false);
                             if let Err(coord_err) = active
                                 .frame_coordinator
-                                .record_present_result(false, false, &mut retirement_backend)
+                                .record_present_result(false, false, &mut backend)
                             {
                                 eprintln!("Peanuts frame coordinator error: {coord_err:?}");
                             }
@@ -904,7 +946,7 @@ pub fn android_main(app: AndroidApp) {
                     let width = active._window.width().max(0) as u32;
                     let height = active._window.height().max(0) as u32;
                     if width > 0 && height > 0 {
-                        log_retire_outcome(retire_active_frame(active, &mut retirement_backend));
+                        log_retire_outcome(retire_active_frame(active, &mut backend));
                         let result = active._gpu.create_or_resize_swapchain(width, height);
                         if result.is_ok() || active._gpu.swapchain_info().is_none() {
                             if let Some(executor) = active.graphics_executor.as_mut() {
