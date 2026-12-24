@@ -17,10 +17,12 @@
 //!
 //! SCOPE BOUNDARY:
 //! Predicated GM20B Vertex/Fragment programs with structured `if`/`else`/`do-while`,
-//! uniform constant buffers (`set = 0, binding = bank`), and 2D sampled textures
-//! (`set = 1, binding = slot`) execute end-to-end here; guest depth/stencil render
-//! targets, live `VkImage` cache orchestration inside `ash_vulkan_device.rs`, and
-//! `TLD`/`TXQ` remain upcoming Step 4d work.
+//! uniform constant buffers (`set = 0, binding = bank`), 2D sampled textures
+//! (`set = 1, binding = slot`), and depth-test/write pipeline state execute here.
+//! The Android shell supplies a swapchain color attachment and optional depth
+//! attachment. Translating guest color-target registers into guest-owned Vulkan
+//! color images, including multiple simultaneous render targets, remains a gap;
+//! this must not be mistaken for full NVN render-target support.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
@@ -2680,6 +2682,64 @@ mod tests {
             base,
             compute_pipeline_cache_key(42, vk::Format::B8G8R8A8_UNORM, [1; 32], [9; 32])
         );
+    }
+
+    #[test]
+    fn pipeline_cache_key_binds_depth_attachment_state() {
+        let args = (
+            42,
+            vk::Format::B8G8R8A8_UNORM,
+            [1; 32],
+            [2; 32],
+            &[][..],
+            &[][..],
+        );
+        let no_depth = compute_pipeline_cache_key_full(
+            args.0, args.1, args.2, args.3, args.4, args.5, None,
+        );
+        let depth_enabled = compute_pipeline_cache_key_full(
+            args.0,
+            args.1,
+            args.2,
+            args.3,
+            args.4,
+            args.5,
+            Some(GraphicsPipelineDepthState {
+                depth_test_enable: true,
+                depth_write_enable: true,
+                compare_op: vk::CompareOp::LESS_OR_EQUAL,
+            }),
+        );
+        let depth_test_disabled = compute_pipeline_cache_key_full(
+            args.0,
+            args.1,
+            args.2,
+            args.3,
+            args.4,
+            args.5,
+            Some(GraphicsPipelineDepthState {
+                depth_test_enable: false,
+                depth_write_enable: true,
+                compare_op: vk::CompareOp::LESS_OR_EQUAL,
+            }),
+        );
+        let different_compare = compute_pipeline_cache_key_full(
+            args.0,
+            args.1,
+            args.2,
+            args.3,
+            args.4,
+            args.5,
+            Some(GraphicsPipelineDepthState {
+                depth_test_enable: true,
+                depth_write_enable: true,
+                compare_op: vk::CompareOp::LESS,
+            }),
+        );
+
+        assert_ne!(no_depth, depth_enabled);
+        assert_ne!(depth_enabled, depth_test_disabled);
+        assert_ne!(depth_enabled, different_compare);
     }
 
     #[test]
