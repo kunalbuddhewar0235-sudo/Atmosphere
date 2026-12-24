@@ -25,6 +25,8 @@ use peanuts_graphics_core::live_gpu_frame_coordinator::{
     FrameRetireOutcome, LiveTitleFrameCoordinator,
 };
 #[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_texture_upload::VulkanTextureCache;
+#[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_sm53_fadd::{
@@ -568,6 +570,9 @@ struct ActiveVulkanWindow {
     frame_coordinator: LiveTitleFrameCoordinator,
     graphics_executor: Option<VulkanGraphicsDrawExecutor>,
     bringup_batch: Option<StagedGraphicsDrawBatch>,
+    // Dropped before _gpu: cache-owned command pools/images/samplers are
+    // children of this window's VkDevice.
+    texture_cache: Option<VulkanTextureCache>,
     guest_buffer_upload_cache: GuestGpuUploadCache,
     next_gpu_memory_submission_serial: u64,
     pending_gpu_memory_submission_serial: Option<u64>,
@@ -701,6 +706,16 @@ pub fn android_main(app: AndroidApp) {
                                         None
                                     }
                                 };
+                                let texture_cache = match gpu.create_texture_cache() {
+                                    Ok(cache) => {
+                                        eprintln!("Peanuts Vulkan guest texture cache initialized with device-reported format/filter capabilities");
+                                        Some(cache)
+                                    }
+                                    Err(error) => {
+                                        eprintln!("Peanuts Vulkan guest texture cache unavailable; textured guest draws remain rejected: {error:?}");
+                                        None
+                                    }
+                                };
                                 let initial_upload = bringup_batch
                                     .as_ref()
                                     .map_or(4096, |batch| batch.staging_bytes.len() as u64);
@@ -717,6 +732,7 @@ pub fn android_main(app: AndroidApp) {
                                     frame_coordinator: LiveTitleFrameCoordinator::new(),
                                     graphics_executor,
                                     bringup_batch,
+                                    texture_cache,
                                     guest_buffer_upload_cache: GuestGpuUploadCache::default(),
                                     next_gpu_memory_submission_serial: 1,
                                     pending_gpu_memory_submission_serial: None,
