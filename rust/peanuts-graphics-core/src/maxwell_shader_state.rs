@@ -99,6 +99,10 @@ pub struct MaxwellConstantBufferResourceSnapshot {
     pub selector_upper_valid: bool,
     pub selector_lower_valid: bool,
     pub selector_size_valid: bool,
+    pub inline_load_offset: u32,
+    pub inline_load_offset_valid: bool,
+    pub inline_data: [u32; MAXWELL_SHADER_CONSTANT_BUFFER_DATA_WORDS],
+    pub inline_data_valid_mask: u16,
 }
 
 impl MaxwellConstantBufferBinding {
@@ -256,6 +260,10 @@ pub(crate) fn apply_one(
         resource.selector_upper_valid = s.constbuf_upload.selector_upper_valid;
         resource.selector_lower_valid = s.constbuf_upload.selector_lower_valid;
         resource.selector_size_valid = s.constbuf_upload.selector_size_valid;
+        resource.inline_load_offset = s.constbuf_upload.load_offset;
+        resource.inline_load_offset_valid = s.constbuf_upload.load_offset_valid;
+        resource.inline_data = s.constbuf_upload.data;
+        resource.inline_data_valid_mask = s.constbuf_upload.data_valid_mask;
         return APPLY_RECOGNIZED;
     }
 
@@ -325,6 +333,15 @@ pub(crate) fn apply_one(
         LOAD_CONSTBUF_OFFSET => {
             s.constbuf_upload.load_offset = value & 0xffff;
             s.constbuf_upload.load_offset_valid = true;
+            for resource in &mut s.constant_buffer_resources {
+                if resource.selector_upper_valid
+                    && resource.selector_lower_valid
+                    && resource.selector_address == s.constbuf_upload.selector_address
+                {
+                    resource.inline_load_offset = s.constbuf_upload.load_offset;
+                    resource.inline_load_offset_valid = true;
+                }
+            }
             APPLY_RECOGNIZED
         }
         x if (LOAD_CONSTBUF_DATA..LOAD_CONSTBUF_DATA + 4 * MAXWELL_SHADER_CONSTANT_BUFFER_DATA_WORDS as u16)
@@ -333,6 +350,15 @@ pub(crate) fn apply_one(
             let index = usize::from((x - LOAD_CONSTBUF_DATA) / 4);
             s.constbuf_upload.data[index] = value;
             s.constbuf_upload.data_valid_mask |= 1u16 << index;
+            for resource in &mut s.constant_buffer_resources {
+                if resource.selector_upper_valid
+                    && resource.selector_lower_valid
+                    && resource.selector_address == s.constbuf_upload.selector_address
+                {
+                    resource.inline_data[index] = value;
+                    resource.inline_data_valid_mask |= 1u16 << index;
+                }
+            }
             APPLY_RECOGNIZED
         }
         _ => APPLY_UNHANDLED,
@@ -392,13 +418,13 @@ mod tests {
     fn captures_constant_buffer_stage_binding_and_upload_words() {
         let mut state = MaxwellShaderStateCapture::default();
         let binding_method = BIND + 4 * BIND_STRIDE + 0x10;
-        assert_eq!(apply_one(&mut state, 0, binding_method, 1 | (17 << 4)), APPLY_RECOGNIZED);
-        assert!(state.subchannels[0].constant_buffers[4].enabled());
-        assert_eq!(state.subchannels[0].constant_buffers[4].index(), 17);
-        assert_eq!(state.subchannels[0].constant_buffer_resources[4].selector_size, 0);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_SIZE, 64);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS, 0x1);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS + 4, 0x2000);
+        assert_eq!(apply_one(&mut state, 0, binding_method, 1 | (17 << 4)), APPLY_RECOGNIZED);
+        assert!(state.subchannels[0].constant_buffers[4].enabled());
+        assert_eq!(state.subchannels[0].constant_buffers[4].index(), 17);
+        assert_eq!(state.subchannels[0].constant_buffer_resources[4].selector_size, 64);
         apply_one(&mut state, 0, LOAD_CONSTBUF_OFFSET, 16);
         apply_one(&mut state, 0, LOAD_CONSTBUF_DATA + 4, 0xdead_beef);
         let upload = state.subchannels[0].constbuf_upload;
@@ -411,5 +437,9 @@ mod tests {
         assert_eq!(resource.selector_size, 64);
         assert_eq!(resource.selector_address, 0x1_0000_2000);
         assert!(resource.selector_upper_valid && resource.selector_lower_valid && resource.selector_size_valid);
+        assert_eq!(resource.inline_load_offset, 16);
+        assert!(resource.inline_load_offset_valid);
+        assert_eq!(resource.inline_data[1], 0xdead_beef);
+        assert_eq!(resource.inline_data_valid_mask, 2);
     }
 }

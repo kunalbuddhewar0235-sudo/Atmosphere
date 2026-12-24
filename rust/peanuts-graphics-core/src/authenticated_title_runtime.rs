@@ -863,11 +863,6 @@ impl AuthenticatedTitleRuntime {
         pair: &CompiledGuestGraphicsShaderPair,
         limits: &GraphicsDeviceLimits,
     ) -> Result<Vec<(u8, Vec<u8>)>, PendingDrawStageError> {
-        if event.shader_state.constbuf_upload.data_valid_mask != 0 {
-            // Inline LOAD_CONSTBUF_DATA writes are not yet reconstructed into
-            // the staged bank image. Never silently render with stale bank data.
-            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
-        }
         let mut result = Vec::new();
         result.try_reserve_exact(pair.constant_buffers.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
@@ -918,6 +913,37 @@ impl AuthenticatedTitleRuntime {
             if observed_revision != expected_revision {
                 return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
             }
+            let resource = selected
+                .map(|_| ())
+                .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            let snapshot = event.shader_state.constant_buffers.iter().enumerate()
+                .find(|(slot, binding)| {
+                    binding.enabled()
+                        && binding.index() == bank
+                        && event.shader_state.constant_buffer_resources[*slot].selector_address == gpu_va
+                })
+                .map(|(slot, _)| event.shader_state.constant_buffer_resources[slot])
+                .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            if snapshot.inline_data_valid_mask != 0 {
+                if !snapshot.inline_load_offset_valid {
+                    return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+                }
+                let base = usize::try_from(snapshot.inline_load_offset)
+                    .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+                for word in 0..MAXWELL_SHADER_CONSTANT_BUFFER_DATA_WORDS {
+                    if snapshot.inline_data_valid_mask & (1u16 << word) == 0 {
+                        continue;
+                    }
+                    let offset = base.checked_add(word.checked_mul(4)
+                        .ok_or(PendingDrawStageError::AllocationFailure)?)
+                        .ok_or(PendingDrawStageError::AllocationFailure)?;
+                    let end = offset.checked_add(4).ok_or(PendingDrawStageError::AllocationFailure)?;
+                    let target = bytes.get_mut(offset..end)
+                        .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+                    target.copy_from_slice(&snapshot.inline_data[word].to_le_bytes());
+                }
+            }
+            let _ = resource;
             result.push((bank, bytes));
         }
         Ok(result)
