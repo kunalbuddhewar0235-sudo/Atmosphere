@@ -15,7 +15,9 @@ use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAnd
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use peanuts_graphics_core::guest_gpu_memory_map::{
+    GuestGpuBufferIdentity, GuestGpuUploadCacheKey, GuestGpuUploadRevisionCache,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::live_gpu_frame_coordinator::{
     FrameRetireOutcome, LiveTitleFrameCoordinator,
@@ -42,8 +44,6 @@ use peanuts_graphics_core::parallel_runtime_contracts::{
 use peanuts_graphics_core::tegra_gpu_memory::{
     GpuAllocationIdentity, GpuMemoryError, TegraGpuMemoryManager,
 };
-#[cfg(target_os = "android")]
-use std::collections::BTreeMap;
 #[cfg(target_os = "android")]
 use std::time::Duration;
 #[cfg(target_os = "android")]
@@ -171,28 +171,13 @@ fn smoke_test_sm53_fadd_batched_compute(
 #[cfg(target_os = "android")]
 const MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES: usize = 256;
 
-#[cfg(target_os = "android")]
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct GuestGpuUploadCacheKey {
-    session_handle: u64,
-    identity: GuestGpuBufferIdentity,
-    byte_len: u64,
-}
-
-#[cfg(target_os = "android")]
-#[derive(Clone, Copy, Debug)]
-struct GuestGpuUploadCacheEntry {
-    content_revision: u64,
-    allocation: GpuAllocationIdentity,
-}
-
-/// Native VkBuffer cache keyed by the complete guest mapping identity and byte
-/// range. A changed content revision always produces a newly uploaded backing;
-/// the previous backing is only released after its submission fence retires.
+/// Native VkBuffer cache keyed by the shared, host-tested session/mapping/revision
+/// policy. A changed revision publishes a fresh backing only after full upload
+/// and native-range validation; previous backings retire after their fence.
 #[cfg(target_os = "android")]
 #[derive(Default)]
 struct GuestGpuUploadCache {
-    entries: BTreeMap<GuestGpuUploadCacheKey, GuestGpuUploadCacheEntry>,
+    revisions: GuestGpuUploadRevisionCache<GpuAllocationIdentity>,
     retired: Vec<GpuAllocationIdentity>,
 }
 
@@ -214,23 +199,22 @@ impl GuestGpuUploadCache {
         if session_handle == 0 {
             return Err("guest GPU upload is missing an authenticated title session".to_owned());
         }
-        let key = GuestGpuUploadCacheKey { session_handle, identity, byte_len };
-        if let Some(existing) = self.entries.get(&key).copied() {
-            if existing.content_revision == content_revision {
-                let resolved = manager.resolve_native_gpu_address(
-                    existing.allocation.gpu_virtual_address,
-                    byte_len,
-                    ResourceAccess::ReadOnly,
-                ).map_err(|error| format!("cached native guest buffer validation failed: {error:?}"))?;
-                if resolved.allocation != existing.allocation
-                    || resolved.allocation_offset != 0
-                    || resolved.requested_bytes != byte_len
-                    || resolved.contiguous_bytes < byte_len
-                {
-                    return Err("cached native guest buffer no longer covers the exact uploaded range".to_owned());
-                }
-                return Ok(existing.allocation);
+        let key = GuestGpuUploadCacheKey::new(session_handle, identity, byte_len)
+            .ok_or_else(|| "guest GPU upload cache key is invalid".to_owned())?;
+        if let Some(existing) = self.revisions.get_if_revision(key, content_revision).copied() {
+            let resolved = manager.resolve_native_gpu_address(
+                existing.gpu_virtual_address,
+                byte_len,
+                ResourceAccess::ReadOnly,
+            ).map_err(|error| format!("cached native guest buffer validation failed: {error:?}"))?;
+            if resolved.allocation != existing
+                || resolved.allocation_offset != 0
+                || resolved.requested_bytes != byte_len
+                || resolved.contiguous_bytes < byte_len
+            {
+                return Err("cached native guest buffer no longer covers the exact uploaded range".to_owned());
             }
+            return Ok(existing);
         }
 
         // Build a replacement off to the side. It is not published in the
@@ -263,32 +247,19 @@ impl GuestGpuUploadCache {
             return Err("new native guest buffer does not cover the exact guest upload".to_owned());
         }
 
-        if let Some(previous) = self.entries.insert(key, GuestGpuUploadCacheEntry {
-            content_revision,
-            allocation,
-        }) {
-            self.retired.push(previous.allocation);
+        if let Some(previous) = self.revisions.insert(key, content_revision, allocation) {
+            self.retired.push(previous);
         }
-        if self.entries.len() > MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES {
-            if let Some(oldest_key) = self.entries.keys().find(|candidate| **candidate != key).copied() {
-                if let Some(oldest) = self.entries.remove(&oldest_key) {
-                    self.retired.push(oldest.allocation);
-                }
+        if self.revisions.len() > MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES {
+            if let Some(oldest) = self.revisions.remove_oldest_except(key) {
+                self.retired.push(oldest);
             }
         }
         Ok(allocation)
     }
 
     fn retire_other_sessions(&mut self, session_handle: u64) {
-        let stale_keys: Vec<_> = self.entries.keys()
-            .filter(|key| key.session_handle != session_handle)
-            .copied()
-            .collect();
-        for key in stale_keys {
-            if let Some(entry) = self.entries.remove(&key) {
-                self.retired.push(entry.allocation);
-            }
-        }
+        self.retired.extend(self.revisions.remove_other_sessions(session_handle));
     }
 
     fn collect_retired(
