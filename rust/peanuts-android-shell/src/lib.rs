@@ -496,6 +496,7 @@ fn reconcile_guest_gpu_cache_session(
         if let Some(cache) = active.texture_cache.as_mut() {
             cache.clear();
         }
+        active._gpu.clear_guest_render_target_cache();
         active.texture_cache_session_handle = current_session;
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {

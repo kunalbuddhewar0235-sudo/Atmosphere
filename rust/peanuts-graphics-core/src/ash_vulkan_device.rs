@@ -197,7 +197,8 @@ mod android {
         TextureDeviceCapabilities, TextureUploadError, VulkanTextureCache,
     };
     use crate::maxwell_render_target::{
-        GuestDepthFormatInfo, GuestRenderTargetMemorySnapshot,
+        GuestColorTargetDescription, GuestDepthFormatInfo, GuestDepthTargetDescription,
+        GuestRenderTargetMemorySnapshot,
     };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
     use super::GuestRenderTargetReadback;
@@ -398,6 +399,29 @@ mod android {
         }
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct GuestDepthStorageKey {
+        gpu_address: u64,
+        format: GuestDepthFormatInfo,
+        block_width_gobs: u8,
+        block_height_gobs: u8,
+        block_depth_gobs: u8,
+        array_pitch: u32,
+    }
+
+    impl From<GuestDepthTargetDescription> for GuestDepthStorageKey {
+        fn from(target: GuestDepthTargetDescription) -> Self {
+            Self {
+                gpu_address: target.gpu_address,
+                format: target.format,
+                block_width_gobs: target.block_width_gobs,
+                block_height_gobs: target.block_height_gobs,
+                block_depth_gobs: target.block_depth_gobs,
+                array_pitch: target.array_pitch,
+            }
+        }
+    }
+
     struct GuestTargetFrameResources {
         device: Arc<Device>,
         color: OwnedGuestColorTarget,
@@ -408,12 +432,17 @@ mod android {
         transfer_memory: vk::DeviceMemory,
         transfer_size: vk::DeviceSize,
         extent: vk::Extent2D,
+        color_target: GuestColorTargetDescription,
+        depth_storage: Option<GuestDepthStorageKey>,
+        initialized: bool,
         color_len: usize,
         depth_info: Option<GuestDepthFormatInfo>,
         depth_offset: usize,
         depth_copy_len: usize,
         stencil_offset: usize,
         stencil_copy_len: usize,
+        depth_upload_bytes: Vec<u8>,
+        stencil_upload_bytes: Vec<u8>,
     }
 
     fn align_transfer_offset(value: usize) -> Option<usize> {
@@ -431,11 +460,13 @@ mod android {
         }
     }
 
-    fn split_guest_depth_transfer(
+    fn split_guest_depth_transfer_into(
         info: GuestDepthFormatInfo,
         input: &[u8],
         pixels: usize,
-    ) -> Result<(Vec<u8>, Vec<u8>), vk::Result> {
+        depth: &mut Vec<u8>,
+        stencil: &mut Vec<u8>,
+    ) -> Result<(), vk::Result> {
         let depth_bytes_per_pixel = depth_aspect_bytes(info.vk_format)
             .ok_or(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)?;
         let depth_len = if info.has_depth {
@@ -460,8 +491,8 @@ mod android {
         if input.len() != expected_len {
             return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
         }
-        let mut depth = Vec::new();
-        let mut stencil = Vec::new();
+        depth.clear();
+        stencil.clear();
         depth.try_reserve_exact(depth_len).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
         stencil.try_reserve_exact(stencil_len).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
         if info.has_depth && info.has_stencil {
@@ -484,10 +515,95 @@ mod android {
         } else {
             return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
         }
+        Ok(())
+    }
+
+    fn split_guest_depth_transfer(
+        info: GuestDepthFormatInfo,
+        input: &[u8],
+        pixels: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>), vk::Result> {
+        let mut depth = Vec::new();
+        let mut stencil = Vec::new();
+        split_guest_depth_transfer_into(info, input, pixels, &mut depth, &mut stencil)?;
         Ok((depth, stencil))
     }
 
     impl GuestTargetFrameResources {
+        fn target_matches(&self, snapshot: &GuestRenderTargetMemorySnapshot) -> bool {
+            if snapshot.colors.len() != 1 || self.color_target != snapshot.colors[0].target {
+                return false;
+            }
+            self.depth_storage
+                == snapshot.depth.as_ref().map(|depth| GuestDepthStorageKey::from(depth.target))
+        }
+
+        fn update_upload_data(
+            &mut self,
+            snapshot: &GuestRenderTargetMemorySnapshot,
+        ) -> Result<(), vk::Result> {
+            if !self.target_matches(snapshot) {
+                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+            }
+            let color_bytes = &snapshot.colors[0].linear_bytes;
+            if color_bytes.len() != self.color_len {
+                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+            }
+            let pixels = usize::try_from(
+                u64::from(self.extent.width) * u64::from(self.extent.height),
+            ).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            match (self.depth_info, snapshot.depth.as_ref()) {
+                (Some(info), Some(depth)) => {
+                    if depth.target.format != info {
+                        return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+                    }
+                    split_guest_depth_transfer_into(
+                        info,
+                        &depth.linear_bytes,
+                        pixels,
+                        &mut self.depth_upload_bytes,
+                        &mut self.stencil_upload_bytes,
+                    )?;
+                }
+                (None, None) => {
+                    self.depth_upload_bytes.clear();
+                    self.stencil_upload_bytes.clear();
+                }
+                _ => return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT),
+            }
+            if self.depth_upload_bytes.len() != self.depth_copy_len
+                || self.stencil_upload_bytes.len() != self.stencil_copy_len
+            {
+                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+            }
+
+            let mapped = unsafe {
+                self.device.map_memory(
+                    self.transfer_memory, 0, self.transfer_size, vk::MemoryMapFlags::empty(),
+                )?
+            };
+            let destination = mapped.cast::<u8>();
+            unsafe {
+                core::ptr::copy_nonoverlapping(color_bytes.as_ptr(), destination, self.color_len);
+                if self.depth_copy_len != 0 {
+                    core::ptr::copy_nonoverlapping(
+                        self.depth_upload_bytes.as_ptr(),
+                        destination.add(self.depth_offset),
+                        self.depth_copy_len,
+                    );
+                }
+                if self.stencil_copy_len != 0 {
+                    core::ptr::copy_nonoverlapping(
+                        self.stencil_upload_bytes.as_ptr(),
+                        destination.add(self.stencil_offset),
+                        self.stencil_copy_len,
+                    );
+                }
+                self.device.unmap_memory(self.transfer_memory);
+            }
+            Ok(())
+        }
+
         fn create(
             device: Arc<Device>,
             memory_properties: &vk::PhysicalDeviceMemoryProperties,
@@ -570,12 +686,18 @@ mod android {
                 transfer_memory: vk::DeviceMemory::null(),
                 transfer_size,
                 extent,
+                color_target: target,
+                depth_storage: snapshot.depth.as_ref()
+                    .map(|depth| GuestDepthStorageKey::from(depth.target)),
+                initialized: false,
                 color_len,
                 depth_info,
                 depth_offset,
                 depth_copy_len,
                 stencil_offset,
                 stencil_copy_len,
+                depth_upload_bytes: depth_data,
+                stencil_upload_bytes: stencil_data,
             };
 
             let mut attachments = Vec::with_capacity(if resources.depth.is_some() { 2 } else { 1 });
@@ -675,10 +797,18 @@ mod android {
                 let destination = mapped.cast::<u8>();
                 core::ptr::copy_nonoverlapping(color_snapshot.linear_bytes.as_ptr(), destination, color_len);
                 if depth_copy_len != 0 {
-                    core::ptr::copy_nonoverlapping(depth_data.as_ptr(), destination.add(depth_offset), depth_copy_len);
+                    core::ptr::copy_nonoverlapping(
+                        resources.depth_upload_bytes.as_ptr(),
+                        destination.add(depth_offset),
+                        depth_copy_len,
+                    );
                 }
                 if stencil_copy_len != 0 {
-                    core::ptr::copy_nonoverlapping(stencil_data.as_ptr(), destination.add(stencil_offset), stencil_copy_len);
+                    core::ptr::copy_nonoverlapping(
+                        resources.stencil_upload_bytes.as_ptr(),
+                        destination.add(stencil_offset),
+                        stencil_copy_len,
+                    );
                 }
                 device.unmap_memory(resources.transfer_memory);
             }
@@ -687,8 +817,38 @@ mod android {
 
         fn record_upload(&self, command_buffer: vk::CommandBuffer) {
             unsafe {
+                let (old_layout, source_access, source_stage) = if self.initialized {
+                    (
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::PipelineStageFlags::TRANSFER,
+                    )
+                } else {
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::AccessFlags::empty(),
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                    )
+                };
+                let host_to_transfer = [vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(self.transfer_buffer)
+                    .offset(0)
+                    .size(self.transfer_size)];
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &host_to_transfer,
+                    &[],
+                );
                 let color_to_dst = [vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .old_layout(old_layout)
                     .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -697,9 +857,10 @@ mod android {
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .base_mip_level(0).level_count(1)
                         .base_array_layer(0).layer_count(1))
+                    .src_access_mask(source_access)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
                 self.device.cmd_pipeline_barrier(
-                    command_buffer, vk::PipelineStageFlags::TOP_OF_PIPE,
+                    command_buffer, source_stage,
                     vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(),
                     &[], &[], &color_to_dst,
                 );
@@ -716,9 +877,10 @@ mod android {
                             .aspect_mask(aspects)
                             .base_mip_level(0).level_count(1)
                             .base_array_layer(0).layer_count(1))
+                        .src_access_mask(source_access)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
                     self.device.cmd_pipeline_barrier(
-                        command_buffer, vk::PipelineStageFlags::TOP_OF_PIPE,
+                        command_buffer, source_stage,
                         vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(),
                         &[], &[], &barrier,
                     );
@@ -1098,6 +1260,7 @@ mod android {
         swapchain: Option<AndroidVulkanSwapchain>,
         frame_sync: Option<AndroidFrameSync>,
         in_flight_guest_target: Option<GuestTargetFrameResources>,
+        cached_guest_target: Option<GuestTargetFrameResources>,
     }
 
     impl VulkanAndroidDevice {
@@ -1255,6 +1418,7 @@ mod android {
                 swapchain: None,
                 frame_sync: Some(frame_sync),
                 in_flight_guest_target: None,
+                cached_guest_target: None,
             })
         }
 
@@ -1658,6 +1822,10 @@ mod android {
         }
 
         /// Returns guest pixels only after the frame fence has signaled.
+        pub fn clear_guest_render_target_cache(&mut self) {
+            drop(self.cached_guest_target.take());
+        }
+
         pub fn take_completed_guest_target_readback(
             &mut self,
         ) -> Result<Option<GuestRenderTargetReadback>, vk::Result> {
@@ -1667,7 +1835,11 @@ mod android {
             self.wait_for_in_flight_frame()?;
             let resources = self.in_flight_guest_target.take()
                 .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
-            resources.readback().map(Some)
+            let readback = resources.readback()?;
+            if let Some(previous) = self.cached_guest_target.replace(resources) {
+                drop(previous);
+            }
+            Ok(Some(readback))
         }
 
         /// Acquires one FIFO swapchain image, clears the color attachment,
@@ -1996,9 +2168,15 @@ mod android {
                     return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
                 }
             }
-            let resources = GuestTargetFrameResources::create(
-                Arc::clone(&self.device), &self.memory_properties, snapshot,
-            ).map_err(unsubmitted)?;
+            let mut resources = match self.cached_guest_target.take() {
+                Some(mut cached) if cached.target_matches(snapshot) => {
+                    cached.update_upload_data(snapshot).map_err(unsubmitted)?;
+                    cached
+                }
+                Some(_) | None => GuestTargetFrameResources::create(
+                    Arc::clone(&self.device), &self.memory_properties, snapshot,
+                ).map_err(unsubmitted)?,
+            };
 
             let frame_sync = self.frame_sync.as_mut()
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
@@ -2213,6 +2391,7 @@ mod android {
                 let recovery = frame_sync.recover_after_acquire_failure();
                 return Err(unsubmitted(recovery.err().unwrap_or(error)));
             }
+            resources.initialized = true;
             self.in_flight_guest_target = Some(resources);
 
             let swapchains = [swapchain.handle];
@@ -2273,6 +2452,7 @@ mod android {
                 // Guest render targets and transfer buffers are frame-owned
                 // children of VkDevice; device idle above makes their teardown safe.
                 drop(self.in_flight_guest_target.take());
+                drop(self.cached_guest_target.take());
                 // Swapchain views and the swapchain itself are device children.
                 drop(self.swapchain.take());
                 // All Vulkan children must be destroyed before VkDevice.
