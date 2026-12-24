@@ -20,6 +20,7 @@ pub mod maxwell_pushbuffer;
 pub mod maxwell_render_state;
 pub mod maxwell_b_state_core;
 pub mod maxwell_command_processor;
+pub(crate) mod maxwell_constant_buffer_descriptor;
 pub mod maxwell_draw_validation;
 pub mod maxwell_vertex_format;
 pub mod maxwell_shader_ir;
