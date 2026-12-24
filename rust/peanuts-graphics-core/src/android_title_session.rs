@@ -18,6 +18,7 @@ use crate::{
     guest_scheduler::GuestSchedulerDisposition,
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
+    maxwell_texture_upload::VulkanTextureCache,
     nvdrv::{
         NvDrvDevice, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
     },
@@ -637,6 +638,26 @@ pub fn drain_title_pending_maxwell_draws(
         .map_err(TitleDrawSessionError::Stage)
 }
 
+pub fn drain_title_pending_maxwell_draws_with_texture_cache(
+    session_handle: u64,
+    limits: &GraphicsDeviceLimits,
+    texture_cache: &mut VulkanTextureCache,
+) -> Result<Option<PendingGpuDrawBatch>, TitleDrawSessionError> {
+    if session_handle == 0 {
+        return Err(TitleDrawSessionError::InvalidArgument);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TitleDrawSessionError::RegistryPoisoned)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TitleDrawSessionError::SessionNotFound)?;
+    session
+        .runtime
+        .drain_and_stage_pending_maxwell_draws_with_texture_cache(limits, texture_cache)
+        .map_err(TitleDrawSessionError::Stage)
+}
+
 /// Retire `submission_ids` on `session_handle` after the real Vulkan fence
 /// has signaled (`vkWaitForFences` returned `Ok(())`).
 pub fn complete_title_gpu_submissions(
@@ -680,11 +701,13 @@ pub fn fail_title_gpu_submissions(
 }
 
 /// Production `LiveTitleDrawBackend` backed by the single-active-title session
-/// registry.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AndroidTitleSessionDrawBackend;
+/// registry. The texture cache is borrowed only while a queued batch is drained;
+/// image/sampler leases move into that batch and survive until fence retirement.
+pub struct AndroidTitleSessionDrawBackend<'a> {
+    pub texture_cache: Option<&'a mut VulkanTextureCache>,
+}
 
-impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
+impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend<'_> {
     type Error = TitleDrawSessionError;
 
     fn active_session_handle(&self) -> Option<u64> {
@@ -696,7 +719,12 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
         session_handle: u64,
         limits: &GraphicsDeviceLimits,
     ) -> Result<Option<PendingGpuDrawBatch>, Self::Error> {
-        drain_title_pending_maxwell_draws(session_handle, limits)
+        match self.texture_cache.as_deref_mut() {
+            Some(cache) => drain_title_pending_maxwell_draws_with_texture_cache(
+                session_handle, limits, cache,
+            ),
+            None => drain_title_pending_maxwell_draws(session_handle, limits),
+        }
     }
 
     fn complete_submissions(
