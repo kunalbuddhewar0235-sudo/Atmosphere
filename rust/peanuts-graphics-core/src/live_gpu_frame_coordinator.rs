@@ -429,6 +429,21 @@ mod tests {
         }
     }
 
+    impl LiveTitleUniformDrawBackend for SingleRuntimeBackend {
+        fn drain_pending_draws_with_uniforms(
+            &mut self,
+            session_handle: u64,
+            limits: &GraphicsDeviceLimits,
+        ) -> Result<Option<PendingGpuDrawBatchWithUniforms>, Self::Error> {
+            if session_handle != self.handle {
+                return Err("session_not_found".to_owned());
+            }
+            self.runtime
+                .drain_and_stage_pending_maxwell_draws_with_uniforms(limits)
+                .map_err(|err: PendingDrawStageError| format!("{err:?}"))
+        }
+    }
+
     fn setup_runtime_with_triangle() -> (SingleRuntimeBackend, u32, [u8; 8]) {
         let fixture = MaxwellBringupTriangleFixture::new();
         let vertex_cpu_va = 0x10_000u64;
@@ -586,6 +601,40 @@ mod tests {
             .unwrap();
         assert_eq!(reply.result, NvResultCode::Success);
         u32::from_le_bytes(reply.output[20..24].try_into().unwrap())
+    }
+
+    #[test]
+    fn ubo_aware_batch_uses_same_fence_gated_submission_lifecycle() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        let (batch, uniforms) = coord
+            .prepare_next_batch_with_uniforms(&limits, &mut backend)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.draws.len(), 1);
+        assert!(uniforms.is_empty());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+
+        // An unsubmitted out-of-date result retains the exact UBO-aware batch.
+        coord.record_uniform_present_result(false, true, &mut backend).unwrap();
+        assert!(coord.has_queued());
+        assert_eq!(coord.queued_session_handle(), Some(42));
+
+        coord.record_uniform_present_result(true, false, &mut backend).unwrap();
+        assert!(coord.has_in_flight());
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+
+        let retired = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert_eq!(retired, FrameRetireOutcome::Completed {
+            session_handle: 42,
+            fences: vec![NvHostFence { id: 0, value: 1 }],
+        });
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        backend.runtime.stop_and_release().unwrap();
     }
 
     #[test]
