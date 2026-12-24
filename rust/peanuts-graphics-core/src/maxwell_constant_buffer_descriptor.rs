@@ -192,15 +192,15 @@ mod tests {
         guest_memory.write(0x1020, &[0x5a; 32]).unwrap();
 
         let mut gpu_map = GuestGpuMemoryMap::new();
-        gpu_map.add_va_region(0x4000_0000, PAGE_SIZE as u32, 64).unwrap();
+        gpu_map.add_va_region(0x4000_0000, (PAGE_SIZE * 2) as u32, 64).unwrap();
         let object = gpu_map.register_guest_memory(
             7, 0x1000, (PAGE_SIZE * 2) as u64, ResourceAccess::ReadOnly, &guest_memory,
         ).unwrap();
-        let gpu_va = gpu_map.reserve_gpu_va(1, PAGE_SIZE as u32, PAGE_SIZE as u64).unwrap();
-        gpu_map.map_buffer_at(object, 0x20, 32, gpu_va).unwrap();
+        let gpu_va = gpu_map.reserve_gpu_va(2, PAGE_SIZE as u32, PAGE_SIZE as u64).unwrap();
+        gpu_map.map_buffer_at(object, 0, (PAGE_SIZE * 2) as u64, gpu_va).unwrap();
 
         let range = GuestConstantBufferDescriptorRange {
-            binding: 17, source_group: 3, gpu_address: gpu_va, byte_len: 32,
+            binding: 17, source_group: 3, gpu_address: gpu_va + 0x20, byte_len: 32,
         };
         let read = read_guest_constant_buffer(&gpu_map, &guest_memory, range).unwrap();
         assert_eq!(read.range, range);
