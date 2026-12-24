@@ -574,6 +574,9 @@ impl A64Cpu {
         if crate::a64_ext::try_execute_ext(self, memory, instruction, next_pc)? {
             return Ok(None);
         }
+        if crate::a64_simd_lse::try_execute_simd_lse(self, memory, instruction, next_pc)? {
+            return Ok(None);
+        }
 
         // LDR literal W/X and LDRSW X.
         if instruction & 0x3B00_0000 == 0x1800_0000 {

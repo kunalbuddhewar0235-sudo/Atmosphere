@@ -108,6 +108,7 @@ pub mod guest_process_runtime;
 pub mod authenticated_title_runtime;
 pub mod a64_cpu;
 pub mod a64_ext;
+pub mod a64_simd_lse;
 pub mod a64_fp;
 pub mod horizon_svc;
 pub mod guest_sync_abi;
@@ -253,6 +254,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && mod0::abi_self_check()
             && horizon_svc::abi_self_check()
             && a64_ext::abi_self_check()
+            && a64_simd_lse::abi_self_check()
             && guest_sync_abi::GuestSyncSvcAbi::abi_self_check()
             && guest_sync_runtime::GuestSyncRuntime::abi_self_check()
             && guest_handles::GuestHandleTable::abi_self_check()
