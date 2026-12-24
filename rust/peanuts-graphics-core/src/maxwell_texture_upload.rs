@@ -1725,6 +1725,10 @@ mod tests {
         let (_, _, m0_lin) = info.linear_level_bytes(32, 16).unwrap();
         let (_, _, m1_lin) = info.linear_level_bytes(16, 8).unwrap();
         let swizzled = vec![0x3Cu8; m0_swiz + m1_swiz];
+        assert_eq!(
+            required_tic_2d_mipchain_bytes(&tic, &caps).unwrap(),
+            m0_swiz + m1_swiz,
+        );
         let mut linear = Vec::new();
         let (out_info, regions) =
             prepare_tic_2d_mipchain_upload(&tic, &swizzled, &caps, &mut linear).unwrap();
@@ -1747,6 +1751,10 @@ mod tests {
         let one_d = MaxwellTicDescriptor::parse_words(&one_d_w).unwrap();
         assert_eq!(
             prepare_tic_2d_mipchain_upload(&one_d, &swizzled, &caps, &mut linear).unwrap_err(),
+            TextureUploadError::UnsupportedTextureType(TicTextureType::OneDBuffer)
+        );
+        assert_eq!(
+            required_tic_2d_mipchain_bytes(&one_d, &caps).unwrap_err(),
             TextureUploadError::UnsupportedTextureType(TicTextureType::OneDBuffer)
         );
     }
