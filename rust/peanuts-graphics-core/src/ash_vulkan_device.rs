@@ -1028,14 +1028,18 @@ mod android {
             let color_reference = vk::AttachmentReference::default()
                 .attachment(attachment_plan.color_attachment_index)
                 .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            // Keep the depth reference alive until render-pass creation because
+            // ash's SubpassDescription builder retains a borrowed pointer.
+            let depth_reference = attachment_plan.depth_attachment_index.map(|index| {
+                vk::AttachmentReference::default()
+                    .attachment(index)
+                    .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            });
             let mut subpass = vk::SubpassDescription::default()
                 .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
                 .color_attachments(std::slice::from_ref(&color_reference));
-            if let Some(depth_attachment_index) = attachment_plan.depth_attachment_index {
-                let depth_reference = vk::AttachmentReference::default()
-                    .attachment(depth_attachment_index)
-                    .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-                subpass = subpass.depth_stencil_attachment(&depth_reference);
+            if let Some(depth_reference) = depth_reference.as_ref() {
+                subpass = subpass.depth_stencil_attachment(depth_reference);
             }
             let (dst_stage_mask, dst_access_mask) = if depth_target.is_some() {
                 (
