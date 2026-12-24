@@ -2257,77 +2257,129 @@ mod android {
             native_buffers: &[crate::maxwell_vulkan_graphics_pipeline::NativeGpuBufferBinding],
         ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
             let unsubmitted = |error| super::SwapchainPresentError { error, submitted: false };
-            if self.in_flight_guest_target.is_some() {
+            if !self.in_flight_guest_targets.is_empty() {
                 return Err(unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED));
             }
-            let first = batch.draws.first()
-                .ok_or_else(|| unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT))?;
-            let target = first.render_target.as_ref()
-                .ok_or_else(|| unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))?;
-            let snapshot = first.render_target_memory.as_ref()
-                .ok_or_else(|| unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT))?;
-            if target.colors.is_empty()
-                || target.colors.len() != snapshot.colors.len()
-                || target.colors.iter().zip(&snapshot.colors)
-                    .any(|(target, memory)| *target != memory.target)
-                || target.depth != snapshot.depth.as_ref().map(|depth| depth.target)
-            {
-                return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+            if batch.draws.is_empty() {
+                return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+            }
+
+            // Each draw points at the exact snapshot captured at its command
+            // boundary. Build an ordered table of unique snapshots and retain
+            // an index for every draw; this preserves A -> B -> A render-pass
+            // ordering while allocating one native attachment set per unique A/B.
+            let mut target_snapshots = Vec::<Arc<GuestRenderTargetMemorySnapshot>>::new();
+            let mut draw_target_indices = Vec::<usize>::new();
+            target_snapshots.try_reserve_exact(batch.draws.len())
+                .map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
+            draw_target_indices.try_reserve_exact(batch.draws.len())
+                .map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
+            for draw in &batch.draws {
+                let target = draw.render_target.as_ref()
+                    .ok_or_else(|| unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))?;
+                let snapshot = draw.render_target_memory.as_ref()
+                    .ok_or_else(|| unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT))?;
+                if target.colors.is_empty()
+                    || target.colors.len() != snapshot.colors.len()
+                    || target.colors.iter().zip(&snapshot.colors)
+                        .any(|(target, memory)| *target != memory.target)
+                    || target.depth != snapshot.depth.as_ref().map(|depth| depth.target)
+                {
+                    return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                }
+                let index = match target_snapshots.iter()
+                    .position(|existing| Arc::ptr_eq(existing, snapshot))
+                {
+                    Some(index) => index,
+                    None => {
+                        let index = target_snapshots.len();
+                        target_snapshots.push(Arc::clone(snapshot));
+                        index
+                    }
+                };
+                draw_target_indices.push(index);
             }
 
             let swapchain = self.swapchain.as_ref()
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
-            let max_color_attachments = unsafe {
-                self.instance.get_physical_device_properties(self.physical_device)
-            }.limits.max_color_attachments as usize;
-            let required_color_attachment_count = target.colors.iter()
-                .map(|color| usize::from(color.index) + 1)
-                .max().unwrap_or(0);
-            if required_color_attachment_count == 0
-                || required_color_attachment_count > max_color_attachments
-            {
-                return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
-            }
             if !swapchain.supports_transfer_dst {
                 return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
             }
-            for color in &target.colors {
-                let color_features = unsafe {
-                    self.instance.get_physical_device_format_properties(
-                        self.physical_device, color.format.vk_format,
-                    ).optimal_tiling_features
-                };
-                if !color_features.contains(
-                    vk::FormatFeatureFlags::COLOR_ATTACHMENT
-                        | vk::FormatFeatureFlags::TRANSFER_SRC
-                        | vk::FormatFeatureFlags::TRANSFER_DST,
-                ) {
+            let max_color_attachments = unsafe {
+                self.instance.get_physical_device_properties(self.physical_device)
+            }.limits.max_color_attachments as usize;
+
+            // Validate every distinct attachment set before allocating Vulkan
+            // objects or beginning command recording.
+            for snapshot in &target_snapshots {
+                let target = snapshot.colors.first()
+                    .ok_or_else(|| unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))?.target;
+                let required_color_attachment_count = snapshot.colors.iter()
+                    .map(|color| usize::from(color.target.index) + 1)
+                    .max().unwrap_or(0);
+                if required_color_attachment_count == 0
+                    || required_color_attachment_count > max_color_attachments
+                {
+                    return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                }
+                for color in &snapshot.colors {
+                    let color_features = unsafe {
+                        self.instance.get_physical_device_format_properties(
+                            self.physical_device, color.target.format.vk_format,
+                        ).optimal_tiling_features
+                    };
+                    if !color_features.contains(
+                        vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                            | vk::FormatFeatureFlags::TRANSFER_SRC
+                            | vk::FormatFeatureFlags::TRANSFER_DST,
+                    ) {
+                        return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                    }
+                }
+                if let Some(depth) = snapshot.depth.as_ref() {
+                    let features = unsafe {
+                        self.instance.get_physical_device_format_properties(
+                            self.physical_device, depth.target.format.vk_format,
+                        ).optimal_tiling_features
+                    };
+                    if !features.contains(
+                        vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+                            | vk::FormatFeatureFlags::TRANSFER_SRC
+                            | vk::FormatFeatureFlags::TRANSFER_DST,
+                    ) {
+                        return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                    }
+                }
+                if snapshot.colors.iter().any(|color| {
+                    color.target.width != target.width || color.target.height != target.height
+                }) {
                     return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
                 }
             }
-            if let Some(depth) = snapshot.depth.as_ref() {
-                let features = unsafe {
-                    self.instance.get_physical_device_format_properties(
-                        self.physical_device, depth.target.format.vk_format,
-                    ).optimal_tiling_features
-                };
-                if !features.contains(
-                    vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
-                        | vk::FormatFeatureFlags::TRANSFER_SRC
-                        | vk::FormatFeatureFlags::TRANSFER_DST,
-                ) {
-                    return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
-                }
-            }
-            let mut resources = match self.cached_guest_target.take() {
-                Some(mut cached) if cached.target_matches(snapshot) => {
+
+            // Take matching cached target sets or create them. The per-frame
+            // working set is bounded by the staging layer's 128 MiB attachment
+            // snapshot budget; excess long-lived cache entries are evicted on
+            // fence retirement.
+            let mut resources = Vec::<GuestTargetFrameResources>::new();
+            resources.try_reserve_exact(target_snapshots.len())
+                .map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
+            for snapshot in &target_snapshots {
+                let cached_index = self.cached_guest_targets.iter()
+                    .position(|cached| cached.target_matches(snapshot));
+                let resource = if let Some(index) = cached_index {
+                    let mut cached = self.cached_guest_targets.remove(index);
                     cached.update_upload_data(snapshot).map_err(unsubmitted)?;
                     cached
-                }
-                Some(_) | None => GuestTargetFrameResources::create(
-                    Arc::clone(&self.device), &self.memory_properties, snapshot,
-                ).map_err(unsubmitted)?,
-            };
+                } else {
+                    GuestTargetFrameResources::create(
+                        Arc::clone(&self.device),
+                        &self.memory_properties,
+                        snapshot,
+                    ).map_err(unsubmitted)?
+                };
+                resources.push(resource);
+            }
 
             let frame_sync = self.frame_sync.as_mut()
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
@@ -2355,64 +2407,105 @@ mod android {
                 Some(image) => image,
                 None => {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)));
+                    return Err(unsubmitted(recovery.err()
+                        .unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)));
                 }
             };
             let render_finished = match swapchain.render_finished_semaphores.get(image_index as usize).copied() {
                 Some(semaphore) => semaphore,
                 None => {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)));
+                    return Err(unsubmitted(recovery.err()
+                        .unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)));
                 }
             };
             if let Err(error) = unsafe {
-                self.device.reset_command_pool(frame_sync.command_pool, vk::CommandPoolResetFlags::empty())
+                self.device.reset_command_pool(
+                    frame_sync.command_pool,
+                    vk::CommandPoolResetFlags::empty(),
+                )
             } {
                 let recovery = frame_sync.recover_after_acquire_failure();
                 return Err(unsubmitted(recovery.err().unwrap_or(error)));
             }
             if let Err(error) = unsafe {
-                self.device.begin_command_buffer(frame_sync.command_buffer, &vk::CommandBufferBeginInfo::default())
+                self.device.begin_command_buffer(
+                    frame_sync.command_buffer,
+                    &vk::CommandBufferBeginInfo::default(),
+                )
             } {
                 let recovery = frame_sync.recover_after_acquire_failure();
                 return Err(unsubmitted(recovery.err().unwrap_or(error)));
             }
 
-            resources.record_upload(frame_sync.command_buffer);
-            let render_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(resources.render_pass)
-                .framebuffer(resources.framebuffer)
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: resources.extent,
-                });
-            unsafe {
-                self.device.cmd_begin_render_pass(
-                    frame_sync.command_buffer, &render_begin, vk::SubpassContents::INLINE,
-                );
+            // Upload each unique guest surface once, then execute contiguous
+            // target-specific draw ranges in original guest command order.
+            for resource in &resources {
+                resource.record_upload(frame_sync.command_buffer);
             }
-            let depth_format = resources.depth_info.map(|info| info.vk_format);
-            let draw_result = executor.record_draws_with_native_buffers_for_guest_target(
-                frame_sync.command_buffer,
-                &resources.color_formats,
-                depth_format,
-                resources.render_pass,
-                resources.extent,
-                batch,
-                native_buffers,
-            );
-            unsafe { self.device.cmd_end_render_pass(frame_sync.command_buffer); }
-            if let Err(error) = draw_result {
-                let error_code = match error {
-                    VulkanGraphicsExecutorError::Vulkan(result) => result,
-                    _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
-                };
-                let _ = unsafe { self.device.end_command_buffer(frame_sync.command_buffer) };
-                let recovery = frame_sync.recover_after_acquire_failure();
-                return Err(unsubmitted(recovery.err().unwrap_or(error_code)));
+            let mut used_target_sets = vec![false; resources.len()];
+            let mut final_target_index = None;
+            let mut start = 0usize;
+            while start < batch.draws.len() {
+                let target_index = draw_target_indices[start];
+                let mut end = start + 1;
+                while end < batch.draws.len()
+                    && draw_target_indices[end] == target_index
+                {
+                    end += 1;
+                }
+                let resource = resources.get(target_index)
+                    .ok_or_else(|| unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT))?;
+                if used_target_sets[target_index] {
+                    resource.record_resume_attachment(frame_sync.command_buffer);
+                }
+                let render_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(resource.render_pass)
+                    .framebuffer(resource.framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: resource.extent,
+                    });
+                unsafe {
+                    self.device.cmd_begin_render_pass(
+                        frame_sync.command_buffer,
+                        &render_begin,
+                        vk::SubpassContents::INLINE,
+                    );
+                }
+                let depth_format = resource.depth_info.map(|info| info.vk_format);
+                let draw_result = executor.record_draws_with_native_buffers_for_guest_target_range(
+                    frame_sync.command_buffer,
+                    &resource.color_formats,
+                    depth_format,
+                    resource.render_pass,
+                    resource.extent,
+                    batch,
+                    start..end,
+                    native_buffers,
+                );
+                unsafe { self.device.cmd_end_render_pass(frame_sync.command_buffer); }
+                if let Err(error) = draw_result {
+                    let error_code = match error {
+                        VulkanGraphicsExecutorError::Vulkan(result) => result,
+                        _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    };
+                    let _ = unsafe { self.device.end_command_buffer(frame_sync.command_buffer) };
+                    let recovery = frame_sync.recover_after_acquire_failure();
+                    return Err(unsubmitted(recovery.err().unwrap_or(error_code)));
+                }
+                used_target_sets[target_index] = true;
+                final_target_index = Some(target_index);
+                start = end;
             }
 
-            resources.record_readback(frame_sync.command_buffer);
+            for (resource, used) in resources.iter().zip(&used_target_sets) {
+                if !used {
+                    return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+                }
+                resource.record_readback(frame_sync.command_buffer);
+            }
+
             let swapchain_range = vk::ImageSubresourceRange::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .base_mip_level(0).level_count(1)
@@ -2435,9 +2528,12 @@ mod android {
                 );
             }
 
-            let source_extent = resources.extent;
+            let source_resource = resources.get(final_target_index
+                .ok_or_else(|| unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT))?)
+                .ok_or_else(|| unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT))?;
+            let source_extent = source_resource.extent;
             let destination_extent = swapchain.info.extent;
-            let presentation_color = resources.colors.first()
+            let presentation_color = source_resource.colors.first()
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))?;
             if presentation_color.format() == swapchain.info.format && source_extent == destination_extent {
                 let region = [vk::ImageCopy::default()
@@ -2447,7 +2543,11 @@ mod android {
                     .dst_subresource(vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .mip_level(0).base_array_layer(0).layer_count(1))
-                    .extent(vk::Extent3D { width: source_extent.width, height: source_extent.height, depth: 1 })];
+                    .extent(vk::Extent3D {
+                        width: source_extent.width,
+                        height: source_extent.height,
+                        depth: 1,
+                    })];
                 unsafe {
                     self.device.cmd_copy_image(
                         frame_sync.command_buffer,
@@ -2474,7 +2574,8 @@ mod android {
                 {
                     let _ = unsafe { self.device.end_command_buffer(frame_sync.command_buffer) };
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)));
+                    return Err(unsubmitted(recovery.err()
+                        .unwrap_or(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)));
                 }
                 let region = [vk::ImageBlit::default()
                     .src_subresource(vk::ImageSubresourceLayers::default()
@@ -2482,14 +2583,22 @@ mod android {
                         .mip_level(0).base_array_layer(0).layer_count(1))
                     .src_offsets([
                         vk::Offset3D { x: 0, y: 0, z: 0 },
-                        vk::Offset3D { x: source_extent.width as i32, y: source_extent.height as i32, z: 1 },
+                        vk::Offset3D {
+                            x: source_extent.width as i32,
+                            y: source_extent.height as i32,
+                            z: 1,
+                        },
                     ])
                     .dst_subresource(vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .mip_level(0).base_array_layer(0).layer_count(1))
                     .dst_offsets([
                         vk::Offset3D { x: 0, y: 0, z: 0 },
-                        vk::Offset3D { x: destination_extent.width as i32, y: destination_extent.height as i32, z: 1 },
+                        vk::Offset3D {
+                            x: destination_extent.width as i32,
+                            y: destination_extent.height as i32,
+                            z: 1,
+                        },
                     ])];
                 unsafe {
                     self.device.cmd_blit_image(
@@ -2544,8 +2653,10 @@ mod android {
                 let recovery = frame_sync.recover_after_acquire_failure();
                 return Err(unsubmitted(recovery.err().unwrap_or(error)));
             }
-            resources.initialized = true;
-            self.in_flight_guest_target = Some(resources);
+            for resource in &mut resources {
+                resource.initialized = true;
+            }
+            self.in_flight_guest_targets = resources;
 
             let swapchains = [swapchain.handle];
             let image_indices = [image_index];
@@ -2559,7 +2670,8 @@ mod android {
             } {
                 Ok(suboptimal) => suboptimal,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(super::SwapchainPresentOutcome {
-                    status: super::SwapchainPresentStatus::OutOfDate, submitted: true,
+                    status: super::SwapchainPresentStatus::OutOfDate,
+                    submitted: true,
                 }),
                 Err(error) => return Err(super::SwapchainPresentError { error, submitted: true }),
             };
@@ -2569,19 +2681,6 @@ mod android {
                 super::SwapchainPresentStatus::Presented
             };
             Ok(super::SwapchainPresentOutcome { status, submitted: true })
-        }
-
-        /// Executes one validated, staged Maxwell graphics draw batch inside
-        /// the swapchain color render pass and presents via FIFO.
-        pub fn present_graphics_draws(
-            &mut self,
-            clear_color: [f32; 4],
-            executor: &mut VulkanGraphicsDrawExecutor,
-            batch: &StagedGraphicsDrawBatch,
-        ) -> Result<super::SwapchainPresentStatus, vk::Result> {
-            self.present_graphics_draws_tracked(clear_color, executor, batch)
-                .map(|outcome| outcome.status)
-                .map_err(|err| err.error)
         }
 
     }
