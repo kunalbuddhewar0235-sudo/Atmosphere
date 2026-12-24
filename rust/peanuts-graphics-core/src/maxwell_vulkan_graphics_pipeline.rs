@@ -912,6 +912,7 @@ impl MaxwellBringupTriangleFixture {
                 plan,
                 upload_offset: 0,
                 guest_shaders: None,
+                uniform_buffers: Vec::new(),
                 render_state: events[0].render_state,
                 render_target_state: events[0].render_target_state,
             }],
