@@ -838,6 +838,80 @@ pub fn prepare_tic_2d_mipchain_upload(
     }
 }
 
+/// Returns the exact byte extent consumed from a guest 2D TIC image allocation,
+/// including every declared mip level. This is shared by the runtime's
+/// generation/revision-checked reader and the texture uploader so a descriptor
+/// can never cause an unbounded or guessed guest-memory read.
+pub fn required_tic_2d_mipchain_bytes(
+    tic: &MaxwellTicDescriptor,
+    caps: &TextureDeviceCapabilities,
+) -> Result<usize, TextureUploadError> {
+    if !matches!(tic.texture_type, TicTextureType::TwoD | TicTextureType::TwoDNoMipmap) {
+        return Err(TextureUploadError::UnsupportedTextureType(tic.texture_type));
+    }
+    if tic.multisample_count_raw != 0 {
+        return Err(TextureUploadError::UnsupportedMultisampleCount(tic.multisample_count_raw));
+    }
+    if tic.width == 0 || tic.height == 0
+        || tic.width > caps.max_image_dimension_2d
+        || tic.height > caps.max_image_dimension_2d
+    {
+        return Err(TextureUploadError::DimensionLimitExceeded {
+            width: tic.width,
+            height: tic.height,
+            max: caps.max_image_dimension_2d,
+        });
+    }
+    let info = map_tic_format_to_vk(tic, caps)?;
+    let levels = if tic.texture_type == TicTextureType::TwoDNoMipmap {
+        1usize
+    } else {
+        usize::from(tic.max_mip_level).checked_add(1)
+            .ok_or(TextureUploadError::ArithmeticOverflow)?
+    };
+    let total = match tic.layout {
+        TicMemoryLayout::OneDBuffer => {
+            return Err(TextureUploadError::UnsupportedTextureType(TicTextureType::OneDBuffer));
+        }
+        TicMemoryLayout::Pitch { pitch_bytes } => {
+            if levels != 1 {
+                return Err(TextureUploadError::InvalidBlockDimensions);
+            }
+            let (row_bytes, blocks_y, _) = info.linear_level_bytes(tic.width, tic.height)?;
+            let pitch = usize::try_from(pitch_bytes).map_err(|_| TextureUploadError::ArithmeticOverflow)?;
+            if pitch < row_bytes || pitch & 31 != 0 {
+                return Err(TextureUploadError::InvalidPitchAlignment(pitch_bytes));
+            }
+            pitch.checked_mul(blocks_y).ok_or(TextureUploadError::ArithmeticOverflow)?
+        }
+        TicMemoryLayout::BlockLinear {
+            gobs_per_block_width,
+            gobs_per_block_height,
+            ..
+        } => {
+            let mut total = 0usize;
+            for level in 0..levels {
+                let width = (tic.width >> level).max(1);
+                let height = (tic.height >> level).max(1);
+                let (_, blocks_y, _) = info.linear_level_bytes(width, height)?;
+                let mip_gbh = mip_gob_height(gobs_per_block_height, blocks_y);
+                let (_, _, bytes) = info.block_linear_level_bytes(
+                    width, height, gobs_per_block_width, mip_gbh,
+                )?;
+                total = total.checked_add(bytes).ok_or(TextureUploadError::ArithmeticOverflow)?;
+                if total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+                    return Err(TextureUploadError::UploadBudgetExceeded);
+                }
+            }
+            total
+        }
+    };
+    if total == 0 || total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+        return Err(TextureUploadError::UploadBudgetExceeded);
+    }
+    Ok(total)
+}
+
 fn find_memory_type_index(
     props: &vk::PhysicalDeviceMemoryProperties,
     type_bits: u32,
@@ -1005,6 +1079,17 @@ impl GuestTextureImageLease {
     pub fn content_revision(&self) -> u64 { self.inner.content_revision }
 }
 
+impl core::fmt::Debug for GuestTextureImageLease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GuestTextureImageLease")
+            .field("image_view", &self.inner.image_view)
+            .field("format", &self.inner.format)
+            .field("mip_levels", &self.inner.mip_levels)
+            .field("content_revision", &self.inner.content_revision)
+            .finish()
+    }
+}
+
 /// A frame-owned sampler reference that delays VkSampler destruction until
 /// the last descriptor bundle releases its lease.
 #[derive(Clone)]
@@ -1014,6 +1099,14 @@ pub struct GuestTextureSamplerLease {
 
 impl GuestTextureSamplerLease {
     pub fn sampler(&self) -> vk::Sampler { self.inner.sampler }
+}
+
+impl core::fmt::Debug for GuestTextureSamplerLease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GuestTextureSamplerLease")
+            .field("sampler", &self.inner.sampler)
+            .finish()
+    }
 }
 
 impl Drop for OwnedGuestImage {
