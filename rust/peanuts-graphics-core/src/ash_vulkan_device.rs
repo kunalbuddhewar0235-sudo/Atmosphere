@@ -843,6 +843,25 @@ mod android {
                         );
                     }
                 }
+                // Make the color/depth/stencil transfer writes available to
+                // subsequent host reads after the submission fence signals.
+                let host_read_barrier = [vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(self.transfer_buffer)
+                    .offset(0)
+                    .size(self.transfer_size)];
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &host_read_barrier,
+                    &[],
+                );
             }
         }
 
