@@ -219,7 +219,7 @@ pub struct StagedGraphicsDraw {
     /// Validated B197 attachment descriptors captured at the draw boundary.
     pub render_target: Option<GuestRenderTargetDescription>,
     /// Revision-qualified guest attachment contents captured before GPU execution.
-    pub render_target_memory: Option<GuestRenderTargetMemorySnapshot>,
+    pub render_target_memory: Option<Arc<GuestRenderTargetMemorySnapshot>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1890,7 +1890,7 @@ impl VulkanGraphicsDrawExecutor {
             {
                 return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
             }
-            if first_target.stencil.is_some()
+            if first_target.stencil.is_some_and(|stencil| stencil.enabled)
                 && !first_depth.is_some_and(|depth| depth.format.has_stencil)
             {
                 return Err(VulkanGraphicsExecutorError::GuestDepthFormatMismatch);
@@ -1903,7 +1903,7 @@ impl VulkanGraphicsDrawExecutor {
                 if target.colors.len() != 1 || memory.colors.len() != 1
                     || target.colors[0] != first_color
                     || target.depth != first_depth
-                    || memory != first_memory
+                    || !Arc::ptr_eq(memory, first_memory)
                 {
                     return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
                 }

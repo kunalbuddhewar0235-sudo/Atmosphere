@@ -103,6 +103,7 @@ pub enum PendingDrawStageError {
     UnsupportedGuestShaderResources,
     RenderTargetTranslation(RenderTargetTranslationError),
     GuestRenderTargetMemory(String),
+    UnsupportedGuestRenderTargetBatch,
     AllocationFailure,
 }
 
@@ -1195,7 +1196,7 @@ impl AuthenticatedTitleRuntime {
         let mut uniform_bindings = Vec::new();
         let mut sampled_textures_for_draw = Vec::new();
         let mut render_targets: Vec<Option<GuestRenderTargetDescription>> = Vec::new();
-        let mut render_target_memory: Vec<Option<GuestRenderTargetMemorySnapshot>> = Vec::new();
+        let mut render_target_memory: Vec<Option<std::sync::Arc<GuestRenderTargetMemorySnapshot>>> = Vec::new();
         plans.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         offsets.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         shader_pairs.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
@@ -1208,6 +1209,13 @@ impl AuthenticatedTitleRuntime {
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment
             .max(DRAW_STAGING_ALIGNMENT_BYTES)
             .max(1);
+        // One bounded surface snapshot is shared by all draws that target the
+        // same guest attachments. Do not duplicate full framebuffer bytes for
+        // every draw in a title batch.
+        let mut target_memory_cache: Option<(
+            GuestRenderTargetDescription,
+            std::sync::Arc<GuestRenderTargetMemorySnapshot>,
+        )> = None;
 
         for event in events {
             // Capture the actual guest attachment backing at the same state
@@ -1220,10 +1228,35 @@ impl AuthenticatedTitleRuntime {
                 let target = translate_render_targets(
                     &event.render_state, &event.render_target_state,
                 ).map_err(PendingDrawStageError::RenderTargetTranslation)?;
-                let memory = read_guest_render_target_memory(&target, self)
-                    .map_err(|error| PendingDrawStageError::GuestRenderTargetMemory(format!("{error:?}")))?;
+                let memory = if let Some((cached, snapshot)) = target_memory_cache.as_ref() {
+                    let same_depth_storage = match (cached.depth, target.depth) {
+                        (Some(left), Some(right)) => {
+                            left.gpu_address == right.gpu_address
+                                && left.format == right.format
+                                && left.block_width_gobs == right.block_width_gobs
+                                && left.block_height_gobs == right.block_height_gobs
+                                && left.block_depth_gobs == right.block_depth_gobs
+                                && left.array_pitch == right.array_pitch
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if cached.colors != target.colors || !same_depth_storage {
+                        return Err(PendingDrawStageError::UnsupportedGuestRenderTargetBatch);
+                    }
+                    std::sync::Arc::clone(snapshot)
+                } else {
+                    let snapshot = read_guest_render_target_memory(&target, self)
+                        .map_err(|error| PendingDrawStageError::GuestRenderTargetMemory(format!("{error:?}")))?;
+                    let snapshot = std::sync::Arc::new(snapshot);
+                    target_memory_cache = Some((target.clone(), std::sync::Arc::clone(&snapshot)));
+                    snapshot
+                };
                 (Some(target), Some(memory))
             } else {
+                if target_memory_cache.is_some() {
+                    return Err(PendingDrawStageError::UnsupportedGuestRenderTargetBatch);
+                }
                 (None, None)
             };
             let description = build_maxwell_vulkan_draw_description(event, self)
@@ -1275,6 +1308,10 @@ impl AuthenticatedTitleRuntime {
             render_targets.push(render_target);
             render_target_memory.push(target_memory);
             total_bytes = next_total;
+        }
+
+        if target_memory_cache.is_some() && render_target_memory.iter().any(Option::is_none) {
+            return Err(PendingDrawStageError::UnsupportedGuestRenderTargetBatch);
         }
 
         let total_usize = usize::try_from(total_bytes)

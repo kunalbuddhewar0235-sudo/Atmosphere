@@ -465,7 +465,14 @@ mod android {
             let stride = if info.vk_format == vk::Format::D24_UNORM_S8_UINT { 4 } else { 8 };
             for texel in input.chunks_exact(stride) {
                 depth.extend_from_slice(&texel[..depth_bytes_per_pixel]);
-                stencil.push(texel[depth_bytes_per_pixel]);
+                // D24S8 stores depth and stencil in one four-byte texel:
+                // the stencil byte replaces the undefined high byte on readback.
+                let stencil_offset = if info.vk_format == vk::Format::D24_UNORM_S8_UINT {
+                    3
+                } else {
+                    4
+                };
+                stencil.push(texel[stencil_offset]);
             }
         } else if info.has_depth {
             depth.extend_from_slice(input);
@@ -837,43 +844,69 @@ mod android {
         }
 
         fn readback(&self) -> Result<GuestRenderTargetReadback, vk::Result> {
+            let pixels = usize::try_from(
+                u64::from(self.extent.width) * u64::from(self.extent.height),
+            ).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            let depth_capacity = if let Some(info) = self.depth_info {
+                if !info.has_depth && !info.has_stencil {
+                    return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+                }
+                if info.has_depth && info.has_stencil
+                    && !matches!(info.vk_format, vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT)
+                {
+                    return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+                }
+                Some(pixels.checked_mul(usize::from(info.bytes_per_pixel))
+                    .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?)
+            } else {
+                None
+            };
+
+            // Reserve before mapping so every error path after map_memory can
+            // unmap the coherent staging allocation normally.
+            let mut color_bytes = Vec::new();
+            color_bytes.try_reserve_exact(self.color_len)
+                .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            let mut depth_output = Vec::new();
+            if let Some(capacity) = depth_capacity {
+                depth_output.try_reserve_exact(capacity)
+                    .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            }
             let mapped = unsafe {
                 self.device.map_memory(self.transfer_memory, 0, self.transfer_size, vk::MemoryMapFlags::empty())?
             };
             let raw = unsafe {
                 std::slice::from_raw_parts(mapped.cast::<u8>(), self.transfer_size as usize)
             };
-            let color_bytes = raw[..self.color_len].to_vec();
+            color_bytes.extend_from_slice(&raw[..self.color_len]);
             let depth_bytes = if let Some(info) = self.depth_info {
-                let pixels = usize::try_from(
-                    u64::from(self.extent.width) * u64::from(self.extent.height),
-                ).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
                 let depth_part = &raw[self.depth_offset..self.depth_offset + self.depth_copy_len];
                 let stencil_part = &raw[self.stencil_offset..self.stencil_offset + self.stencil_copy_len];
-                let mut output = Vec::with_capacity(
-                    pixels.checked_mul(usize::from(info.bytes_per_pixel))
-                        .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?,
-                );
                 if info.has_depth && info.has_stencil {
-                    let stride = usize::from(info.bytes_per_pixel);
-                    let depth_stride = depth_aspect_bytes(info.vk_format)
-                        .ok_or(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)?;
-                    for pixel in 0..pixels {
-                        output.extend_from_slice(&depth_part[pixel * depth_stride..(pixel + 1) * depth_stride]);
-                        output.push(stencil_part[pixel]);
-                        if stride > depth_stride + 1 {
-                            output.resize(output.len() + stride - depth_stride - 1, 0);
+                    match info.vk_format {
+                        vk::Format::D24_UNORM_S8_UINT => {
+                            for pixel in 0..pixels {
+                                let offset = pixel * 4;
+                                depth_output.extend_from_slice(&depth_part[offset..offset + 4]);
+                                depth_output[offset + 3] = stencil_part[pixel];
+                            }
                         }
+                        vk::Format::D32_SFLOAT_S8_UINT => {
+                            for pixel in 0..pixels {
+                                let offset = pixel * 4;
+                                depth_output.extend_from_slice(&depth_part[offset..offset + 4]);
+                                depth_output.push(stencil_part[pixel]);
+                                depth_output.extend_from_slice(&[0, 0, 0]);
+                            }
+                        }
+                        _ => unreachable!("combined depth/stencil format validated before mapping"),
                     }
                 } else if info.has_depth {
-                    output.extend_from_slice(depth_part);
-                } else if info.has_stencil {
-                    output.extend_from_slice(stencil_part);
+                    depth_output.extend_from_slice(depth_part);
                 } else {
-                    unsafe { self.device.unmap_memory(self.transfer_memory); }
-                    return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+                    depth_output.extend_from_slice(stencil_part);
                 }
-                Some(output)
+                Some(depth_output)
             } else {
                 None
             };
