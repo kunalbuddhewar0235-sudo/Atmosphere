@@ -59,7 +59,7 @@ pub const MAX_DESCRIPTOR_POOL_SETS: u32 = 128;
 pub const MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS: u32 = 512;
 pub const MAX_DESCRIPTOR_POOL_SAMPLED_IMAGES: u32 = 512;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 3;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 4;
 
 /// Guest Maxwell depth/stencil state baked into the compatible graphics pipeline.
 #[derive(Clone, Copy, Debug)]
@@ -802,9 +802,9 @@ fn hash_stencil_state(hash: &mut Sha256, state: vk::StencilOpState) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn compute_pipeline_cache_key_full(
+pub fn compute_pipeline_cache_key_full_for_color_formats(
     compatibility_key: u64,
-    color_format: vk::Format,
+    color_formats: &[vk::Format],
     depth_format: Option<vk::Format>,
     vertex_shader_digest: [u8; 32],
     fragment_shader_digest: [u8; 32],
@@ -815,7 +815,10 @@ pub fn compute_pipeline_cache_key_full(
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
     hash.update(&compatibility_key.to_le_bytes());
-    hash.update(&color_format.as_raw().to_le_bytes());
+    hash.update(&(color_formats.len() as u32).to_le_bytes());
+    for format in color_formats {
+        hash.update(&format.as_raw().to_le_bytes());
+    }
     hash.update(&depth_format.unwrap_or(vk::Format::UNDEFINED).as_raw().to_le_bytes());
     hash.update(&vertex_shader_digest);
     hash.update(&fragment_shader_digest);
@@ -833,6 +836,29 @@ pub fn compute_pipeline_cache_key_full(
         None => hash.update(&[0]),
     }
     hash.finalize()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pipeline_cache_key_full(
+    compatibility_key: u64,
+    color_format: vk::Format,
+    depth_format: Option<vk::Format>,
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+    depth_state: Option<GraphicsPipelineDepthState>,
+) -> [u8; 32] {
+    compute_pipeline_cache_key_full_for_color_formats(
+        compatibility_key,
+        &[color_format],
+        depth_format,
+        vertex_shader_digest,
+        fragment_shader_digest,
+        uniform_bindings,
+        texture_slots,
+        depth_state,
+    )
 }
 
 fn compute_pipeline_cache_key_with_all_descriptors(
@@ -1638,7 +1664,7 @@ impl VulkanGraphicsDrawExecutor {
     fn ensure_pipeline(
         &mut self,
         plan: &VulkanDrawCommandPlan,
-        color_format: vk::Format,
+        color_formats: &[vk::Format],
         render_pass: vk::RenderPass,
         vertex_module: vk::ShaderModule,
         vertex_digest: [u8; 32],
@@ -1651,8 +1677,11 @@ impl VulkanGraphicsDrawExecutor {
         depth_format: Option<vk::Format>,
         depth_state: Option<GraphicsPipelineDepthState>,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
-        let key = compute_pipeline_cache_key_full(
-            plan.compatibility_key, color_format, depth_format, vertex_digest,
+        if color_formats.is_empty() {
+            return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+        }
+        let key = compute_pipeline_cache_key_full_for_color_formats(
+            plan.compatibility_key, color_formats, depth_format, vertex_digest,
             fragment_digest, uniform_bindings, texture_slots, depth_state,
         );
         if let Some(existing) = self.pipelines.get(&key) {
@@ -1707,11 +1736,20 @@ impl VulkanGraphicsDrawExecutor {
                 .front(state.front)
                 .back(state.back)
         });
-        let color_blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(false)];
+        // Preserve the shader's RT0..RT7 locations, including unused holes.
+        let color_blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> =
+            color_formats.iter().map(|format| {
+                let write_mask = if *format == vk::Format::UNDEFINED {
+                    vk::ColorComponentFlags::empty()
+                } else {
+                    vk::ColorComponentFlags::RGBA
+                };
+                vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(write_mask)
+                    .blend_enable(false)
+            }).collect();
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
-            .attachments(&color_blend_attachment);
+            .attachments(&color_blend_attachments);
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
@@ -1840,7 +1878,7 @@ impl VulkanGraphicsDrawExecutor {
     fn record_draws_inner(
         &mut self,
         command_buffer: vk::CommandBuffer,
-        color_format: vk::Format,
+        color_formats: &[vk::Format],
         render_pass: vk::RenderPass,
         extent: vk::Extent2D,
         batch: &StagedGraphicsDrawBatch,
@@ -1863,9 +1901,12 @@ impl VulkanGraphicsDrawExecutor {
         {
             return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
         }
-        // Live guest draws must execute against the captured guest attachment,
-        // never the Android swapchain image. This initial real-image path supports
-        // one color target; MRT remains rejected until all outputs are bound.
+        // Live guest draws execute against the captured guest attachment
+        // set. The color format vector is indexed by Maxwell RT location and
+        // retains holes so SPIR-V Location decorations are never compacted.
+        if color_formats.is_empty() || color_formats.len() > 8 {
+            return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+        }
         if native_buffers.is_some() {
             if !guest_render_target_pass {
                 return Err(VulkanGraphicsExecutorError::GuestRenderTargetPathRequired);
@@ -1876,19 +1917,33 @@ impl VulkanGraphicsDrawExecutor {
                 .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
             let first_memory = first.render_target_memory.as_ref()
                 .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
-            if first_target.colors.len() != 1 || first_memory.colors.len() != 1 {
-                return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
-            }
-            let first_color = first_target.colors[0];
-            let first_depth = first_target.depth;
-            if first_color.format.vk_format != color_format
-                || first_color.width != extent.width
-                || first_color.height != extent.height
-                || first_memory.colors[0].target != first_color
-                || first_memory.colors[0].linear_bytes.is_empty()
-                || first_depth.map(|depth| depth.format.vk_format) != depth_attachment_format
+            if first_target.colors.is_empty()
+                || first_target.colors.len() != first_memory.colors.len()
+                || first_target.colors.len() > 8
             {
                 return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+            }
+            let expected_format_count = first_target.colors.iter()
+                .map(|target| usize::from(target.index) + 1)
+                .max().unwrap_or(0);
+            if expected_format_count != color_formats.len() {
+                return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+            }
+            let first_depth = first_target.depth;
+            for (target, memory) in first_target.colors.iter().zip(&first_memory.colors) {
+                let slot = usize::from(target.index);
+                if slot >= color_formats.len()
+                    || color_formats[slot] != target.format.vk_format
+                    || memory.target != *target
+                    || target.width != extent.width
+                    || target.height != extent.height
+                    || memory.linear_bytes.is_empty()
+                {
+                    return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+                }
+            }
+            if first_depth.map(|depth| depth.format.vk_format) != depth_attachment_format {
+                return Err(VulkanGraphicsExecutorError::GuestDepthFormatMismatch);
             }
             if first_target.stencil.is_some_and(|stencil| stencil.enabled)
                 && !first_depth.is_some_and(|depth| depth.format.has_stencil)
@@ -1912,8 +1967,7 @@ impl VulkanGraphicsDrawExecutor {
                     (None, None) => true,
                     _ => false,
                 };
-                if target.colors.len() != 1 || memory.colors.len() != 1
-                    || target.colors[0] != first_color
+                if target.colors != first_target.colors
                     || !same_depth_storage
                     || !Arc::ptr_eq(memory, first_memory)
                 {
@@ -2015,7 +2069,7 @@ impl VulkanGraphicsDrawExecutor {
             };
             let (pipeline_layout, pipeline) = self.ensure_pipeline(
                 &draw.plan,
-                color_format,
+                color_formats,
                 render_pass,
                 vertex_module,
                 vertex_digest,
@@ -2165,7 +2219,7 @@ impl VulkanGraphicsDrawExecutor {
         }
         self.record_draws_inner(
             command_buffer,
-            color_format,
+            &[color_format],
             render_pass,
             extent,
             batch,
@@ -2196,7 +2250,7 @@ impl VulkanGraphicsDrawExecutor {
         }
         self.record_draws_inner(
             command_buffer,
-            color_format,
+            &[color_format],
             render_pass,
             extent,
             batch,
@@ -2224,7 +2278,7 @@ impl VulkanGraphicsDrawExecutor {
         }
         self.record_draws_inner(
             command_buffer,
-            color_format,
+            &[color_format],
             render_pass,
             extent,
             batch,
@@ -2240,7 +2294,7 @@ impl VulkanGraphicsDrawExecutor {
     pub fn record_draws_with_native_buffers_for_guest_target(
         &mut self,
         command_buffer: vk::CommandBuffer,
-        color_format: vk::Format,
+        color_formats: &[vk::Format],
         depth_attachment_format: Option<vk::Format>,
         render_pass: vk::RenderPass,
         extent: vk::Extent2D,
@@ -2251,7 +2305,7 @@ impl VulkanGraphicsDrawExecutor {
             return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
         }
         self.record_draws_inner(
-            command_buffer, color_format, render_pass, extent, batch, None,
+            command_buffer, color_formats, render_pass, extent, batch, None,
             Some(native_buffers), depth_attachment_format, true,
         )
     }
