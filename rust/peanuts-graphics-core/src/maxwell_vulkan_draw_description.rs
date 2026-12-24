@@ -493,6 +493,7 @@ mod tests {
     }
     impl GuestGpuMemoryReader for FakeReader {
         type Error = ();
+        fn session_identity(&self) -> (u64, u64) { (1, 1) }
         fn identity_and_revision(&self, gpu_va: u64, byte_len: usize) -> Result<(GuestGpuBufferIdentity,u64),Self::Error> {
             let len = byte_len as u64;
             let a = self.allocations.iter().find(|a| {

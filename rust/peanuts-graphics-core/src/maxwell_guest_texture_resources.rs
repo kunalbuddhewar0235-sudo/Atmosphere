@@ -155,6 +155,7 @@ pub fn read_guest_texture_descriptor_pairs<R: GuestGpuMemoryReader>(
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestTextureLevel0Upload {
     pub descriptor_index: GuestTextureDescriptorIndex,
+    pub session_identity: (u64, u64),
     pub source_identity: GuestGpuBufferIdentity,
     pub source_revision: u64,
     pub format: crate::maxwell_texture_upload::ImageLevelFormatInfo,
@@ -172,6 +173,13 @@ pub fn read_guest_texture_level0<R: GuestGpuMemoryReader>(
     use crate::maxwell_texture_upload::{
         prepare_tic_2d_level0_upload, required_tic_2d_level0_source_bytes,
     };
+    let session_identity = reader.session_identity();
+    if session_identity != descriptor.session_identity
+        || session_identity.0 == 0
+        || session_identity.1 == 0
+    {
+        return Err(GuestTextureResourceError::InvalidSessionIdentity);
+    }
     let required = required_tic_2d_level0_source_bytes(&descriptor.tic, caps)
         .map_err(GuestTextureResourceError::TextureUpload)?;
     let (identity, expected_revision) = reader
@@ -192,7 +200,7 @@ pub fn read_guest_texture_level0<R: GuestGpuMemoryReader>(
         .map_err(GuestTextureResourceError::TextureUpload)?;
     Ok(GuestTextureLevel0Upload {
         descriptor_index: descriptor.index,
-        session_identity: descriptor.session_identity,
+        session_identity,
         source_identity: identity,
         source_revision: observed_revision,
         format,

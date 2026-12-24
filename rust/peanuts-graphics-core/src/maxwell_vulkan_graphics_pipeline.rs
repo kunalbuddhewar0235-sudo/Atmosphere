@@ -1146,6 +1146,8 @@ impl SliceGpuMemoryReader<'_> {
 impl GuestGpuMemoryReader for SliceGpuMemoryReader<'_> {
     type Error = ();
 
+    fn session_identity(&self) -> (u64, u64) { (1, 1) }
+
     fn identity_and_revision(
         &self,
         gpu_va: u64,
