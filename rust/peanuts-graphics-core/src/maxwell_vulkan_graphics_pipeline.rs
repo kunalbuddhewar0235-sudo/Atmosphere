@@ -1427,6 +1427,7 @@ pub enum VulkanGraphicsExecutorError {
     DescriptorLayoutCacheFull,
     UnsupportedGuestRenderTarget,
     UnsupportedGuestLogicOp(u32),
+    GuestLogicOpFeatureUnavailable,
     InconsistentGuestLogicOpState,
     UnsupportedGuestBlendFactor(u32),
     UnsupportedGuestBlendOperation(u32),
@@ -1651,6 +1652,7 @@ impl Drop for StagingUploadBuffer {
 /// Must be dropped **before** its originating `VkDevice` is destroyed.
 pub struct VulkanGraphicsDrawExecutor {
     device: Arc<Device>,
+    supports_logic_op: bool,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     non_coherent_atom_size: u64,
     vertex_module: vk::ShaderModule,
@@ -1674,6 +1676,22 @@ impl VulkanGraphicsDrawExecutor {
         memory_properties: vk::PhysicalDeviceMemoryProperties,
         non_coherent_atom_size: u64,
         initial_upload_capacity: u64,
+    ) -> Result<Self, VulkanGraphicsExecutorError> {
+        Self::create_with_logic_op_support(
+            device,
+            memory_properties,
+            non_coherent_atom_size,
+            initial_upload_capacity,
+            false,
+        )
+    }
+
+    pub fn create_with_logic_op_support(
+        device: Arc<Device>,
+        memory_properties: vk::PhysicalDeviceMemoryProperties,
+        non_coherent_atom_size: u64,
+        initial_upload_capacity: u64,
+        supports_logic_op: bool,
     ) -> Result<Self, VulkanGraphicsExecutorError> {
         let pair = emit_bootstrap_graphics_shader_pair()?;
         let vertex_digest = spirv_digest(&pair.vertex);
@@ -1731,6 +1749,7 @@ impl VulkanGraphicsDrawExecutor {
 
         Ok(Self {
             device,
+            supports_logic_op,
             memory_properties,
             non_coherent_atom_size: non_coherent_atom_size.max(1),
             vertex_module,
@@ -2001,6 +2020,9 @@ impl VulkanGraphicsDrawExecutor {
                 || state.logic_op != logic_state.logic_op
         }) {
             return Err(VulkanGraphicsExecutorError::InconsistentGuestLogicOpState);
+        }
+        if logic_state.logic_op_enable && !self.supports_logic_op {
+            return Err(VulkanGraphicsExecutorError::GuestLogicOpFeatureUnavailable);
         }
         let key = compute_pipeline_cache_key_full_for_color_formats_and_blend(
             plan.compatibility_key, color_formats, depth_format, vertex_digest,
