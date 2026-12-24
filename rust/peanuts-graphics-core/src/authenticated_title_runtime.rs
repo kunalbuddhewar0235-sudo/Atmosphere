@@ -29,14 +29,20 @@ use crate::maxwell_vulkan_draw_description::{
 };
 use crate::maxwell_vulkan_graphics_pipeline::{
     align_up_u64, build_vulkan_draw_command_plan, stage_draw_buffers, GraphicsDeviceLimits,
-    StagedGraphicsDraw, StagedGraphicsDrawBatch, StagedUniformBufferBinding,
-    VulkanGraphicsPlanError,
+    StagedGraphicsDraw, StagedGraphicsDrawBatch, StagedSampledTextureBinding,
+    StagedUniformBufferBinding, VulkanGraphicsPlanError,
     CompiledGuestGraphicsShaderPair, Gm20bShaderCompileError,
     DRAW_STAGING_ALIGNMENT_BYTES, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
 use crate::maxwell_guest_shader_program::{
     read_guest_maxwell_shader_program, read_guest_maxwell_shader_program_to_exit,
     GuestMaxwellShaderImageError, GuestMaxwellShaderProgramImage,
+};
+use crate::maxwell_texture_desc::{
+    MaxwellTicDescriptor, MAXWELL_TEX_DESCRIPTOR_BYTES, MAXWELL_TEX_DESCRIPTOR_WORDS,
+};
+use crate::maxwell_texture_upload::{
+    required_tic_2d_mipchain_bytes, TextureUploadError, VulkanTextureCache,
 };
 use crate::nvhost_syncpoint::NvHostFence;
 use crate::parallel_runtime_contracts::ResourceAccess;
@@ -857,6 +863,136 @@ impl AuthenticatedTitleRuntime {
         Ok(candidate)
     }
 
+    fn read_guest_texture_descriptor_words(
+        &self,
+        gpu_va: u64,
+    ) -> Result<([u32; MAXWELL_TEX_DESCRIPTOR_WORDS], GuestGpuBufferIdentity, u64), PendingDrawStageError> {
+        let (identity, expected_revision) = self
+            .identity_and_revision(gpu_va, MAXWELL_TEX_DESCRIPTOR_BYTES)
+            .map_err(PendingDrawStageError::Runtime)?;
+        let mut bytes = [0u8; MAXWELL_TEX_DESCRIPTOR_BYTES];
+        let observed_revision = self
+            .read_with_identity_and_revision(gpu_va, identity, &mut bytes)
+            .map_err(PendingDrawStageError::Runtime)?;
+        if observed_revision != expected_revision {
+            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+        }
+        let mut words = [0u32; MAXWELL_TEX_DESCRIPTOR_WORDS];
+        for (index, word) in words.iter_mut().enumerate() {
+            let start = index.checked_mul(4)
+                .ok_or(PendingDrawStageError::AllocationFailure)?;
+            let end = start.checked_add(4)
+                .ok_or(PendingDrawStageError::AllocationFailure)?;
+            let raw: [u8; 4] = bytes.get(start..end)
+                .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?
+                .try_into()
+                .map_err(|_| PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            *word = u32::from_le_bytes(raw);
+        }
+        Ok((words, identity, observed_revision))
+    }
+
+    fn read_guest_sampled_textures_for_draw(
+        &self,
+        event: &MaxwellDrawEvent,
+        pair: &CompiledGuestGraphicsShaderPair,
+        cache: &mut VulkanTextureCache,
+    ) -> Result<Vec<StagedSampledTextureBinding>, PendingDrawStageError> {
+        if pair.textures.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pools = event.shader_state.texture_pools;
+        if !pools.header_address_upper_valid
+            || !pools.header_address_lower_valid
+            || !pools.header_maximum_index_valid
+            || !pools.sampler_address_upper_valid
+            || !pools.sampler_address_lower_valid
+            || !pools.sampler_maximum_index_valid
+            || pools.header_address == 0
+            || pools.sampler_address == 0
+            || pools.header_address > ((1u64 << 40) - 1)
+            || pools.sampler_address > ((1u64 << 40) - 1)
+        {
+            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+        }
+
+        let mut staged = Vec::new();
+        staged.try_reserve_exact(pair.textures.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let capabilities = cache.capabilities();
+        for &slot in pair.textures.keys() {
+            // The current decoded non-bindless TEX/TEXS/TLD/TXQ immediate
+            // exposes one 13-bit texture slot. That slot indexes the separate
+            // TIC header and TSC sampler pools; their base addresses and
+            // bounds are resolved independently, never conflated.
+            let descriptor_offset = u64::from(slot)
+                .checked_mul(MAXWELL_TEX_DESCRIPTOR_BYTES as u64)
+                .ok_or(PendingDrawStageError::AllocationFailure)?;
+            if u32::from(slot) > pools.header_maximum_index
+                || u32::from(slot) > pools.sampler_maximum_index
+            {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
+            let tic_gpu_va = pools.header_address.checked_add(descriptor_offset)
+                .ok_or(PendingDrawStageError::AllocationFailure)?;
+            let tsc_gpu_va = pools.sampler_address.checked_add(descriptor_offset)
+                .ok_or(PendingDrawStageError::AllocationFailure)?;
+            if tic_gpu_va > ((1u64 << 40) - 1)
+                || tsc_gpu_va > ((1u64 << 40) - 1)
+                || tic_gpu_va & 31 != 0
+                || tsc_gpu_va & 31 != 0
+            {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
+
+            let (tic_words, _tic_identity, _tic_revision) =
+                self.read_guest_texture_descriptor_words(tic_gpu_va)?;
+            let (tsc_words, _tsc_identity, _tsc_revision) =
+                self.read_guest_texture_descriptor_words(tsc_gpu_va)?;
+            let tic = MaxwellTicDescriptor::parse_words(&tic_words)
+                .map_err(|_| PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            let image_bytes_len = required_tic_2d_mipchain_bytes(&tic, &capabilities)
+                .map_err(|_| PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            if image_bytes_len == 0 || image_bytes_len > MAX_GRAPHICS_DRAW_UPLOAD_BYTES as usize {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
+            let (image_identity, image_revision) = self
+                .identity_and_revision(tic.gpu_address, image_bytes_len)
+                .map_err(PendingDrawStageError::Runtime)?;
+            let mut guest_image_bytes = Vec::new();
+            guest_image_bytes.try_reserve_exact(image_bytes_len)
+                .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+            guest_image_bytes.resize(image_bytes_len, 0);
+            let observed_image_revision = self
+                .read_with_identity_and_revision(tic.gpu_address, image_identity, &mut guest_image_bytes)
+                .map_err(PendingDrawStageError::Runtime)?;
+            if observed_image_revision != image_revision {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
+
+            // Cache revision includes title owner, allocation identity and
+            // live content revision. This prevents identical TIC descriptors
+            // from aliasing textures belonging to a different process/mapping.
+            use core::hash::{Hash, Hasher};
+            let mut revision_hasher = std::collections::hash_map::DefaultHasher::new();
+            self.token.session_identity().hash(&mut revision_hasher);
+            image_identity.memory_handle.hash(&mut revision_hasher);
+            image_identity.allocation_generation.hash(&mut revision_hasher);
+            image_identity.allocation_offset.hash(&mut revision_hasher);
+            image_revision.hash(&mut revision_hasher);
+            let cache_revision = revision_hasher.finish();
+
+            let image = cache
+                .get_or_upload_image_2d_leased(tic_words, cache_revision, &guest_image_bytes)
+                .map_err(|_| PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            let sampler = cache
+                .get_or_create_sampler_leased(tsc_words)
+                .map_err(|_| PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            staged.push(StagedSampledTextureBinding { slot, image, sampler });
+        }
+        Ok(staged)
+    }
+
     fn read_guest_constant_buffers_for_draw(
         &self,
         event: &MaxwellDrawEvent,
@@ -998,12 +1134,6 @@ impl AuthenticatedTitleRuntime {
             &vertex.image,
             &fragment.image,
         ).map_err(PendingDrawStageError::GuestShaderTranslation)?;
-        if !compiled.textures.is_empty() {
-            // Sampled textures remain fail-closed until TIC/TSC resolution,
-            // image/sampler cache leases and per-draw descriptor sets are all
-            // retained through the exact submitted frame fence.
-            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
-        }
         Ok(Some((key, std::sync::Arc::new(compiled))))
     }
 
@@ -1018,6 +1148,22 @@ impl AuthenticatedTitleRuntime {
     pub fn drain_and_stage_pending_maxwell_draws(
         &mut self,
         limits: &GraphicsDeviceLimits,
+    ) -> Result<Option<PendingGpuDrawBatch>, PendingDrawStageError> {
+        self.drain_and_stage_pending_maxwell_draws_inner(limits, None)
+    }
+
+    pub fn drain_and_stage_pending_maxwell_draws_with_texture_cache(
+        &mut self,
+        limits: &GraphicsDeviceLimits,
+        texture_cache: &mut VulkanTextureCache,
+    ) -> Result<Option<PendingGpuDrawBatch>, PendingDrawStageError> {
+        self.drain_and_stage_pending_maxwell_draws_inner(limits, Some(texture_cache))
+    }
+
+    fn drain_and_stage_pending_maxwell_draws_inner(
+        &mut self,
+        limits: &GraphicsDeviceLimits,
+        mut texture_cache: Option<&mut VulkanTextureCache>,
     ) -> Result<Option<PendingGpuDrawBatch>, PendingDrawStageError> {
         if self.released {
             return Err(PendingDrawStageError::Runtime(
@@ -1041,11 +1187,13 @@ impl AuthenticatedTitleRuntime {
         let mut shader_pairs = Vec::new();
         let mut cbuf_uploads = Vec::new();
         let mut uniform_bindings = Vec::new();
+        let mut sampled_textures_for_draw = Vec::new();
         plans.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         offsets.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         shader_pairs.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         cbuf_uploads.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         uniform_bindings.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        sampled_textures_for_draw.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut total_bytes = 0u64;
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment
             .max(DRAW_STAGING_ALIGNMENT_BYTES)
@@ -1065,6 +1213,14 @@ impl AuthenticatedTitleRuntime {
             let uploads = match guest_shaders.as_ref() {
                 Some((_, pair)) => self.read_guest_constant_buffers_for_draw(event, pair, limits)?,
                 None => Vec::new(),
+            };
+            let sampled_textures = match guest_shaders.as_ref() {
+                Some((_, pair)) if !pair.textures.is_empty() => {
+                    let cache = texture_cache.as_deref_mut()
+                        .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+                    self.read_guest_sampled_textures_for_draw(event, pair, cache)?
+                }
+                _ => Vec::new(),
             };
             let mut placements = Vec::new();
             placements.try_reserve_exact(uploads.len())
@@ -1089,6 +1245,7 @@ impl AuthenticatedTitleRuntime {
             shader_pairs.push(guest_shaders);
             cbuf_uploads.push(uploads);
             uniform_bindings.push(placements);
+            sampled_textures_for_draw.push(sampled_textures);
             total_bytes = next_total;
         }
 
@@ -1140,6 +1297,7 @@ impl AuthenticatedTitleRuntime {
                 upload_offset,
                 guest_shaders: shader_pairs[index].as_ref().map(|(_, pair)| std::sync::Arc::clone(pair)),
                 uniform_buffers: uniform_bindings[index].clone(),
+                sampled_textures: sampled_textures_for_draw[index].clone(),
                 render_state: events[index].render_state,
                 render_target_state: events[index].render_target_state,
             });
