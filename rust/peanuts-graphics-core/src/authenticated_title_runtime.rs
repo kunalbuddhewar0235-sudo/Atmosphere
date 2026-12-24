@@ -707,6 +707,25 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    /// Commit all guest render-target outputs from one completed Vulkan
+    /// submission as a single validated GuestMemory write transaction.
+    pub fn write_guest_gpu_memory_batch_with_expected_identity(
+        &mut self,
+        writes: &[(
+            u64,
+            crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+            u64,
+            &[u8],
+        )],
+    ) -> Result<Vec<u64>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.write_guest_gpu_memory_batch_with_expected_identity(
+            &self.token, writes,
+        )?)
+    }
+
     /// Open one NvDrv device in this authenticated title's process-owned
     /// descriptor namespace. Guest HIPC and the Android ABI share this table.
     pub fn nvdrv_open(
