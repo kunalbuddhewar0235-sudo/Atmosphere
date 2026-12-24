@@ -34,6 +34,8 @@ pub struct BasicBlockCacheStats {
     pub fast_ops: u64,
     pub fallback_ops: u64,
     pub hot_blocks: u64,
+    pub jit_blocks_compiled: u64,
+    pub jit_ops: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,26 +171,43 @@ impl DecodedInst {
     }
 }
 
-#[derive(Clone, Debug)]
+use crate::a64_jit_arm64::{compile_block_to_arm64, JitContext, JitExecSlab, JIT_SLAB_BYTES};
+
+type JitEntryFn = extern "C" fn(*mut JitContext, u64) -> u64;
+
 struct CachedBlock {
     start_pc: u64,
     byte_len: usize,
     memory_version: u64,
+    raw_words: Vec<u32>,
     insts: Vec<DecodedInst>,
     exec_count: u64,
     marked_hot: bool,
+    jit_attempted: bool,
+    jit_fn: Option<(JitEntryFn, bool)>, // (entry, clears_reservation_on_exit)
 }
 
-#[derive(Clone, Debug, Default)]
 pub struct A64BlockCache {
     blocks: HashMap<u64, CachedBlock>,
     insertion_order: Vec<u64>,
+    jit_slab: Option<JitExecSlab>,
     stats: BasicBlockCacheStats,
+}
+
+impl Default for A64BlockCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl A64BlockCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            blocks: HashMap::new(),
+            insertion_order: Vec::new(),
+            jit_slab: JitExecSlab::new(JIT_SLAB_BYTES),
+            stats: BasicBlockCacheStats::default(),
+        }
     }
 
     pub fn stats(&self) -> BasicBlockCacheStats {
@@ -206,10 +225,13 @@ impl A64BlockCache {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.insertion_order.clear();
+        if let Some(slab) = self.jit_slab.as_mut() {
+            slab.reset();
+        }
     }
 
     /// Execute at most `instruction_budget` guest instructions using the
-    /// revision-validated basic-block decode cache.
+    /// revision-validated basic-block decode cache and optional ARM64 W^X JIT.
     pub fn run_slice(
         &mut self,
         cpu: &mut A64Cpu,
@@ -253,12 +275,59 @@ impl A64BlockCache {
                 self.stats.hits = self.stats.hits.saturating_add(1);
             }
 
-            let block = self.blocks.get_mut(&pc).expect("block just inserted or validated");
-            block.exec_count = block.exec_count.saturating_add(1);
-            if !block.marked_hot && block.exec_count >= HOT_BLOCK_THRESHOLD {
-                block.marked_hot = true;
-                self.stats.hot_blocks = self.stats.hot_blocks.saturating_add(1);
+            let mut jit_to_run: Option<(JitEntryFn, bool, u32)> = None;
+            {
+                let block = self.blocks.get_mut(&pc).expect("block just inserted or validated");
+                block.exec_count = block.exec_count.saturating_add(1);
+                if !block.marked_hot && block.exec_count >= HOT_BLOCK_THRESHOLD {
+                    block.marked_hot = true;
+                    self.stats.hot_blocks = self.stats.hot_blocks.saturating_add(1);
+                }
+                if block.marked_hot && !block.jit_attempted {
+                    block.jit_attempted = true;
+                    if let Some(slab) = self.jit_slab.as_mut() {
+                        if let Some(compiled) = compile_block_to_arm64(block.start_pc, &block.raw_words) {
+                            if let Some(entry) = slab.install(&compiled.words) {
+                                block.jit_fn = Some((entry, compiled.clears_reservation_on_exit));
+                                self.stats.jit_blocks_compiled =
+                                    self.stats.jit_blocks_compiled.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                if let Some((entry, clears_res)) = block.jit_fn {
+                    jit_to_run = Some((entry, clears_res, block.insts.len() as u32));
+                }
             }
+
+            if let Some((entry, clears_res, guest_len)) = jit_to_run {
+                if remaining >= u64::from(guest_len) {
+                    let mut ctx = JitContext {
+                        x: cpu.state.x,
+                        sp: cpu.state.sp,
+                        pc: cpu.state.pc,
+                        pstate: u64::from(cpu.state.pstate),
+                        executed: 0,
+                    };
+                    let executed = entry(&mut ctx, remaining);
+                    if executed > 0 {
+                        cpu.state.x = ctx.x;
+                        cpu.state.sp = ctx.sp;
+                        cpu.state.pc = ctx.pc;
+                        cpu.state.pstate = ctx.pstate as u32;
+                        cpu.executed_instructions =
+                            cpu.executed_instructions.saturating_add(executed);
+                        self.stats.jit_ops = self.stats.jit_ops.saturating_add(executed);
+                        remaining = remaining.saturating_sub(executed);
+                        if clears_res {
+                            cpu.clear_exclusive_state();
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let block = self.blocks.get(&pc).expect("block present");
             let block_start = block.start_pc;
             let block_end = block_start.saturating_add(block.byte_len as u64);
 
@@ -297,6 +366,15 @@ impl A64BlockCache {
         if drop_count == 0 {
             return;
         }
+        // Reset JIT slab and clear all stored entry pointers before removing blocks
+        // so evicted slab space can be reclaimed with zero dangling function pointers.
+        if let Some(slab) = self.jit_slab.as_mut() {
+            slab.reset();
+            for block in self.blocks.values_mut() {
+                block.jit_fn = None;
+                block.jit_attempted = false;
+            }
+        }
         for key in self.insertion_order.drain(..drop_count) {
             if self.blocks.remove(&key).is_some() {
                 self.stats.evictions = self.stats.evictions.saturating_add(1);
@@ -309,11 +387,12 @@ impl A64BlockCache {
             .read_revision(start_pc, 4)
             .map_err(CpuFault::Memory)?;
         let mut insts = Vec::with_capacity(16);
+        let mut raw_words = Vec::with_capacity(16);
         let mut cur_pc = start_pc;
 
         while insts.len() < MAX_BLOCK_LEN {
             let byte_len_if_added = (insts.len() + 1) * 4;
-            if insts.len() > 0 {
+            if !insts.is_empty() {
                 // Keep every cached block within one contiguous GuestMemory region
                 // so a single `read_revision` validates the entire block.
                 match memory.read_revision(start_pc, byte_len_if_added) {
@@ -341,6 +420,7 @@ impl A64BlockCache {
             };
             let decoded = decode_fast(raw, cur_pc, next_pc);
             let done = decoded.is_terminator();
+            raw_words.push(raw);
             insts.push(decoded);
             cur_pc = next_pc;
             if done {
@@ -356,9 +436,12 @@ impl A64BlockCache {
             start_pc,
             byte_len,
             memory_version,
+            raw_words,
             insts,
             exec_count: 0,
             marked_hot: false,
+            jit_attempted: false,
+            jit_fn: None,
         })
     }
 }
