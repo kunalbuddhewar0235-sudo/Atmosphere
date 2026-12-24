@@ -36,6 +36,9 @@ pub struct BasicBlockCacheStats {
     pub hot_blocks: u64,
     pub jit_blocks_compiled: u64,
     pub jit_ops: u64,
+    pub jit_chain_jumps: u64,
+    pub jit_mem_fault_exits: u64,
+    pub jit_smc_exits: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,7 +174,10 @@ impl DecodedInst {
     }
 }
 
-use crate::a64_jit_arm64::{compile_block_to_arm64, JitContext, JitExecSlab, JIT_SLAB_BYTES};
+use crate::a64_jit_arm64::{
+    compile_block_to_arm64, jit_mem_read, jit_mem_write, JitContext, JitExecSlab, JIT_EXIT_MEMORY_FAULT,
+    JIT_EXIT_MISALIGNED_PC, JIT_EXIT_OK, JIT_EXIT_SMC_WRITE, JIT_SLAB_BYTES,
+};
 
 type JitEntryFn = extern "C" fn(*mut JitContext, u64) -> u64;
 
@@ -185,12 +191,14 @@ struct CachedBlock {
     marked_hot: bool,
     jit_attempted: bool,
     jit_fn: Option<(JitEntryFn, bool)>, // (entry, clears_reservation_on_exit)
+    chain_next_pc: Option<u64>,
 }
 
 pub struct A64BlockCache {
     blocks: HashMap<u64, CachedBlock>,
     insertion_order: Vec<u64>,
     jit_slab: Option<JitExecSlab>,
+    last_executed_pc: Option<u64>,
     stats: BasicBlockCacheStats,
 }
 
@@ -206,6 +214,7 @@ impl A64BlockCache {
             blocks: HashMap::new(),
             insertion_order: Vec::new(),
             jit_slab: JitExecSlab::new(JIT_SLAB_BYTES),
+            last_executed_pc: None,
             stats: BasicBlockCacheStats::default(),
         }
     }
@@ -225,13 +234,15 @@ impl A64BlockCache {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.insertion_order.clear();
+        self.last_executed_pc = None;
         if let Some(slab) = self.jit_slab.as_mut() {
             slab.reset();
         }
     }
 
     /// Execute at most `instruction_budget` guest instructions using the
-    /// revision-validated basic-block decode cache and optional ARM64 W^X JIT.
+    /// revision-validated basic-block decode cache and optional ARM64 W^X JIT
+    /// with direct multi-block chaining.
     pub fn run_slice(
         &mut self,
         cpu: &mut A64Cpu,
@@ -243,6 +254,14 @@ impl A64BlockCache {
             let pc = cpu.state.pc;
             if pc & 3 != 0 {
                 return CpuExit::Fault(CpuFault::MisalignedProgramCounter);
+            }
+
+            if let Some(prev_pc) = self.last_executed_pc {
+                if prev_pc != pc {
+                    if let Some(prev) = self.blocks.get_mut(&prev_pc) {
+                        prev.chain_next_pc = Some(pc);
+                    }
+                }
             }
 
             let cache_hit = if let Some(block) = self.blocks.get(&pc) {
@@ -300,7 +319,7 @@ impl A64BlockCache {
                 }
             }
 
-            if let Some((entry, clears_res, guest_len)) = jit_to_run {
+            if let Some((mut entry, mut clears_res, guest_len)) = jit_to_run {
                 if remaining >= u64::from(guest_len) {
                     let mut ctx = JitContext {
                         x: cpu.state.x,
@@ -308,24 +327,114 @@ impl A64BlockCache {
                         pc: cpu.state.pc,
                         pstate: u64::from(cpu.state.pstate),
                         executed: 0,
+                        exit_reason: JIT_EXIT_OK,
+                        mem_ptr: 0,
+                        mem_read_fn: jit_mem_read as *const () as usize as u64,
+                        mem_write_fn: jit_mem_write as *const () as usize as u64,
                     };
-                    let executed = entry(&mut ctx, remaining);
-                    if executed > 0 {
-                        cpu.state.x = ctx.x;
-                        cpu.state.sp = ctx.sp;
-                        cpu.state.pc = ctx.pc;
-                        cpu.state.pstate = ctx.pstate as u32;
+                    let mut cur_pc = pc;
+                    let mut any_clears_res = false;
+                    let mut handled_exit: Option<CpuExit> = None;
+
+                    loop {
+                        ctx.exit_reason = JIT_EXIT_OK;
+                        ctx.mem_ptr = (memory as *mut GuestMemory) as usize as u64;
+                        let executed = entry(&mut ctx, remaining);
                         cpu.executed_instructions =
                             cpu.executed_instructions.saturating_add(executed);
                         self.stats.jit_ops = self.stats.jit_ops.saturating_add(executed);
                         remaining = remaining.saturating_sub(executed);
-                        if clears_res {
-                            cpu.clear_exclusive_state();
+                        if clears_res && ctx.exit_reason == JIT_EXIT_OK {
+                            any_clears_res = true;
                         }
+                        self.last_executed_pc = Some(cur_pc);
+
+                        match ctx.exit_reason {
+                            JIT_EXIT_OK => {
+                                if executed == 0 {
+                                    break;
+                                }
+                                let next_pc = ctx.pc;
+                                let chain_target = self
+                                    .blocks
+                                    .get(&cur_pc)
+                                    .and_then(|b| b.chain_next_pc)
+                                    .filter(|&t| t == next_pc);
+                                if let Some(target_pc) = chain_target {
+                                    if let Some(next_blk) = self.blocks.get(&target_pc) {
+                                        if let Some((next_entry, next_clears)) = next_blk.jit_fn {
+                                            let next_len = next_blk.insts.len() as u32;
+                                            let rev_ok = memory
+                                                .read_revision(next_blk.start_pc, next_blk.byte_len)
+                                                .is_ok_and(|rev| rev == next_blk.memory_version);
+                                            if rev_ok && remaining >= u64::from(next_len) {
+                                                self.stats.jit_chain_jumps =
+                                                    self.stats.jit_chain_jumps.saturating_add(1);
+                                                cur_pc = target_pc;
+                                                entry = next_entry;
+                                                clears_res = next_clears;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            JIT_EXIT_MISALIGNED_PC => {
+                                handled_exit =
+                                    Some(CpuExit::Fault(CpuFault::MisalignedProgramCounter));
+                                break;
+                            }
+                            JIT_EXIT_MEMORY_FAULT => {
+                                self.stats.jit_mem_fault_exits =
+                                    self.stats.jit_mem_fault_exits.saturating_add(1);
+                                break;
+                            }
+                            JIT_EXIT_SMC_WRITE => {
+                                self.stats.jit_smc_exits =
+                                    self.stats.jit_smc_exits.saturating_add(1);
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+
+                    cpu.state.x = ctx.x;
+                    cpu.state.sp = ctx.sp;
+                    cpu.state.pc = ctx.pc;
+                    cpu.state.pstate = ctx.pstate as u32;
+                    if any_clears_res {
+                        cpu.clear_exclusive_state();
+                    }
+                    if let Some(exit) = handled_exit {
+                        return exit;
+                    }
+                    if ctx.exit_reason == JIT_EXIT_MEMORY_FAULT {
+                        // Re-execute exact faulting instruction via interpreter for typed MemoryError.
+                        if let Ok(raw) = memory.fetch_u32(cpu.state.pc) {
+                            match cpu.execute_one(memory, raw) {
+                                Ok(Some(exit)) => {
+                                    cpu.executed_instructions =
+                                        cpu.executed_instructions.saturating_add(1);
+                                    return exit;
+                                }
+                                Ok(None) => {
+                                    cpu.executed_instructions =
+                                        cpu.executed_instructions.saturating_add(1);
+                                    remaining = remaining.saturating_sub(1);
+                                    continue;
+                                }
+                                Err(fault) => return CpuExit::Fault(fault),
+                            }
+                        }
+                    }
+                    if ctx.exit_reason != JIT_EXIT_OK || ctx.executed > 0 {
                         continue;
                     }
                 }
             }
+
+            self.last_executed_pc = Some(pc);
 
             let block = self.blocks.get(&pc).expect("block present");
             let block_start = block.start_pc;
@@ -442,6 +551,7 @@ impl A64BlockCache {
             marked_hot: false,
             jit_attempted: false,
             jit_fn: None,
+            chain_next_pc: None,
         })
     }
 }
