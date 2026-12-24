@@ -9,9 +9,9 @@
 //! - `min_value` advances ONLY when `retire_in_flight` confirms that the
 //!   Vulkan fence signaled (`vkWaitForFences` returned `Ok(())`).
 //! - Pre-submit `OutOfDate` preserves the queued batch for retry after
-//!   swapchain recreation; unrecoverable record errors, fence errors, stale
-//!   sessions, and window teardown cancel uncompleted submissions without
-//!   advancing `min_value`.
+//!   swapchain recreation; unrecoverable record errors, stale sessions, and
+//!   window teardown cancel unsubmitted work. Failed fence waits retain
+//!   in-flight ownership until a successful wait proves GPU completion.
 
 use crate::authenticated_title_runtime::PendingGpuDrawBatch;
 use crate::maxwell_vulkan_graphics_pipeline::{GraphicsDeviceLimits, StagedGraphicsDrawBatch};
@@ -609,20 +609,30 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Submit succeeds, then fence wait fails -> cancels without advancing min_value.
+        // A failed fence wait is not proof of GPU quiescence: retain the
+        // in-flight submission and its pending syncpoint for a later retry.
         coord.record_present_result(true, false, &mut backend).unwrap();
         let failed = coord.retire_in_flight(|| Err("ERROR_DEVICE_LOST"), &mut backend);
         assert!(matches!(failed, FrameRetireOutcome::FenceFailed { submission_count: 1, .. }));
+        assert!(coord.has_in_flight());
+        assert_eq!(coord.in_flight_session_handle(), Some(42));
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Unrecoverable record error cancels queued batch without wedging the loop.
-        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        // A later successful fence wait is the only operation that retires it.
+        let retried = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(retried, FrameRetireOutcome::Completed { session_handle: 42, .. }));
+        assert!(!coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // Unrecoverable pre-submit record failure cancels a fresh queued batch.
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
         assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
         coord.record_present_result(false, false, &mut backend).unwrap();
         assert!(!coord.has_queued());
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
         backend.runtime.stop_and_release().unwrap();
     }
