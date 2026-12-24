@@ -1281,6 +1281,31 @@ impl GuestProcessSessionCoordinator {
         )?)
     }
 
+    /// Commit several render-target outputs as one GuestMemory transaction.
+    /// All guest GPU allocation identities and region revisions are validated
+    /// before any attachment bytes are changed.
+    pub fn write_guest_gpu_memory_batch_with_expected_identity(
+        &mut self,
+        token: &GuestProcessToken,
+        writes: &[(
+            u64,
+            crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+            u64,
+            &[u8],
+        )],
+    ) -> Result<Vec<u64>, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space_mut()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(record.gpu_memory_map.write_many_with_expected_identity_and_revision(
+            memory, writes,
+        )?)
+    }
+
     /// Decode one guest FIFO_DMA pushbuffer into process-owned B197 draw and
     /// render state. The returned writes remain ordered for the subsequent
     /// GPU-method/launch decoder. This does not imply that unknown methods are
