@@ -140,9 +140,18 @@ impl LiveTitleFrameCoordinator {
                     session_handle: in_flight.session_handle,
                     fences,
                 },
-                Err(error) => FrameRetireOutcome::BackendError {
-                    session_handle: in_flight.session_handle,
-                    error: format!("{error:?}"),
+                Err(error) => {
+                    // The Vulkan fence has signaled, but the title backend did
+                    // not commit the corresponding syncpoint completion. Keep
+                    // the exact submission IDs so teardown or a later frame
+                    // can retry; dropping this record would strand the guest
+                    // fence permanently.
+                    let outcome = FrameRetireOutcome::BackendError {
+                        session_handle: in_flight.session_handle,
+                        error: format!("{error:?}"),
+                    };
+                    self.in_flight = Some(in_flight);
+                    outcome
                 },
             },
             Err(fence_error) => {
@@ -523,6 +532,41 @@ mod tests {
             .unwrap();
         assert_eq!(reply.result, NvResultCode::Success);
         u32::from_le_bytes(reply.output[20..24].try_into().unwrap())
+    }
+
+    #[test]
+    fn backend_completion_error_preserves_in_flight_for_retry() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        coord.record_present_result(true, false, &mut backend).unwrap();
+
+        // Simulate a transient title-session/backend lookup failure after the
+        // real Vulkan fence has already signaled.
+        backend.handle = 43;
+        let failed = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(failed, FrameRetireOutcome::BackendError { .. }));
+        assert!(coord.has_in_flight());
+        assert_eq!(coord.in_flight_session_handle(), Some(42));
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+
+        // Once the backend is available again, retrying the same completion
+        // retires the original submission exactly once.
+        backend.handle = 42;
+        let completed = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert_eq!(
+            completed,
+            FrameRetireOutcome::Completed {
+                session_handle: 42,
+                fences: vec![NvHostFence { id: 0, value: 1 }],
+            }
+        );
+        assert!(!coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        backend.runtime.stop_and_release().unwrap();
     }
 
     #[test]
