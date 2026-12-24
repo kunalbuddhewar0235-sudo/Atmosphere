@@ -288,11 +288,12 @@ pub(crate) fn apply_target_one(
         0x179c => Some(&mut target.layer),
         _ => None,
     };
+    let recognized = field.is_some();
     if let Some(field) = field {
         assign(field, write.value);
     }
     state.write_count += 1;
-    Ok(field.is_some())
+    Ok(recognized)
 }
 
 pub(crate) fn apply_one(
