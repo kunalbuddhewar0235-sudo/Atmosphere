@@ -21,8 +21,8 @@ use crate::{
     maxwell_texture_upload::VulkanTextureCache,
     maxwell_render_target::{
         GuestRenderTargetMemorySnapshot,
-        write_back_guest_color_target_snapshot,
-        write_back_guest_depth_target_snapshot,
+        encode_guest_color_target_snapshot,
+        encode_guest_depth_target_snapshot,
     },
     nvdrv::{
         NvDrvDevice, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
@@ -817,20 +817,55 @@ pub fn write_back_title_guest_render_target_memory(
     }
     let mut sessions = registry().lock().map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
     let session = sessions.get_mut(&session_handle).ok_or(TITLE_SESSION_NOT_FOUND)?;
+
+    // Encode every attachment first. GuestMemory revisions are scoped to the
+    // containing logical region, not individual nvmap objects; committing one
+    // attachment at a time would therefore stale the other outputs captured
+    // from that same region.
+    let mut encoded = Vec::<(u64, GuestGpuBufferIdentity, u64, Vec<u8>)>::new();
+    encoded.try_reserve_exact(snapshot.colors.len() + usize::from(snapshot.depth.is_some()))
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
     for (target, output) in snapshot.colors.iter().zip(color_outputs) {
-        write_back_guest_color_target_snapshot(target, output, &mut session.runtime)
+        let expected_len = target.target.required_backing_bytes()
             .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+        let bytes = encode_guest_color_target_snapshot(target, output)
+            .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+        if bytes.len() != expected_len {
+            return Err(TITLE_SESSION_RUNTIME_FAILED);
+        }
+        encoded.push((
+            target.target.gpu_address,
+            target.identity,
+            target.content_revision,
+            bytes,
+        ));
     }
     if let (Some(target), Some(output)) = (snapshot.depth.as_ref(), depth_output) {
         let color = snapshot.colors.first().ok_or(TITLE_SESSION_INVALID_ARGUMENT)?;
-        write_back_guest_depth_target_snapshot(
-            target,
-            color.target.width,
-            color.target.height,
-            output,
-            &mut session.runtime,
-        ).map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+        let width = color.target.width;
+        let height = color.target.height;
+        let expected_len = target.target.required_backing_bytes(width, height)
+            .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+        let bytes = encode_guest_depth_target_snapshot(target, width, height, output)
+            .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+        if bytes.len() != expected_len {
+            return Err(TITLE_SESSION_RUNTIME_FAILED);
+        }
+        encoded.push((
+            target.target.gpu_address,
+            target.identity,
+            target.content_revision,
+            bytes,
+        ));
     }
+
+    let writes: Vec<_> = encoded.iter()
+        .map(|(gpu_va, identity, revision, bytes)| {
+            (*gpu_va, *identity, *revision, bytes.as_slice())
+        })
+        .collect();
+    session.runtime.write_guest_gpu_memory_batch_with_expected_identity(&writes)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
     Ok(())
 }
 
