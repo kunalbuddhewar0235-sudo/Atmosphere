@@ -34,6 +34,44 @@ pub const MAX_TEXTURE_DESCRIPTOR_POOL_SETS: u32 = 64;
 /// Upper bound on per-frame `COMBINED_IMAGE_SAMPLER` descriptors.
 pub const MAX_TEXTURE_DESCRIPTOR_POOL_SAMPLERS: u32 = 256;
 
+/// Exact layout and visibility contract for guest texture upload.
+///
+/// The destination stage includes both shader stages because translated GM20B
+/// programs may issue explicit-LOD texture reads from either vertex or fragment
+/// shaders. Keeping this as a pure plan makes layout/access/stage regressions
+/// testable without requiring a physical Vulkan device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ImageLayoutTransition {
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    source_stage: vk::PipelineStageFlags,
+    destination_stage: vk::PipelineStageFlags,
+    source_access: vk::AccessFlags,
+    destination_access: vk::AccessFlags,
+}
+
+fn guest_texture_upload_transitions() -> [ImageLayoutTransition; 2] {
+    [
+        ImageLayoutTransition {
+            old_layout: vk::ImageLayout::UNDEFINED,
+            new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            source_stage: vk::PipelineStageFlags::TOP_OF_PIPE,
+            destination_stage: vk::PipelineStageFlags::TRANSFER,
+            source_access: vk::AccessFlags::empty(),
+            destination_access: vk::AccessFlags::TRANSFER_WRITE,
+        },
+        ImageLayoutTransition {
+            old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            source_stage: vk::PipelineStageFlags::TRANSFER,
+            destination_stage: vk::PipelineStageFlags::VERTEX_SHADER
+                | vk::PipelineStageFlags::FRAGMENT_SHADER,
+            source_access: vk::AccessFlags::TRANSFER_WRITE,
+            destination_access: vk::AccessFlags::SHADER_READ,
+        },
+    ]
+}
+
 /// Device texture/sampler feature flags used to gate TIC/TSC translation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextureDeviceCapabilities {
@@ -1231,23 +1269,26 @@ impl VulkanTextureCache {
                 base_array_layer: 0,
                 layer_count: 1,
             };
+            let [to_dst_transition, to_read_transition] =
+                guest_texture_upload_transitions();
             let to_dst = [vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .old_layout(to_dst_transition.old_layout)
+                .new_layout(to_dst_transition.new_layout)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(image)
                 .subresource_range(range)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+                .src_access_mask(to_dst_transition.source_access)
+                .dst_access_mask(to_dst_transition.destination_access)];
             let to_read = [vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .old_layout(to_read_transition.old_layout)
+                .new_layout(to_read_transition.new_layout)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(image)
                 .subresource_range(range)
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                .src_access_mask(to_read_transition.source_access)
+                .dst_access_mask(to_read_transition.destination_access)];
             let fence = unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }
                 .map_err(|e| {
                     unsafe {
@@ -1263,8 +1304,8 @@ impl VulkanTextureCache {
                 self.device.begin_command_buffer(cmd, &begin)?;
                 self.device.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
+                    to_dst_transition.source_stage,
+                    to_dst_transition.destination_stage,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
@@ -1279,8 +1320,8 @@ impl VulkanTextureCache {
                 );
                 self.device.cmd_pipeline_barrier(
                     cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    to_read_transition.source_stage,
+                    to_read_transition.destination_stage,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
@@ -1586,6 +1627,26 @@ mod tests {
             prepare_tic_2d_mipchain_upload(&one_d, &swizzled, &caps, &mut linear).unwrap_err(),
             TextureUploadError::UnsupportedTextureType(TicTextureType::OneDBuffer)
         );
+    }
+
+    #[test]
+    fn sampled_image_layout_transitions_synchronize_vertex_and_fragment_reads() {
+        let [to_transfer, to_sample] = guest_texture_upload_transitions();
+
+        assert_eq!(to_transfer.old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(to_transfer.new_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        assert_eq!(to_transfer.source_stage, vk::PipelineStageFlags::TOP_OF_PIPE);
+        assert_eq!(to_transfer.destination_stage, vk::PipelineStageFlags::TRANSFER);
+        assert_eq!(to_transfer.source_access, vk::AccessFlags::empty());
+        assert_eq!(to_transfer.destination_access, vk::AccessFlags::TRANSFER_WRITE);
+
+        assert_eq!(to_sample.old_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        assert_eq!(to_sample.new_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(to_sample.source_stage, vk::PipelineStageFlags::TRANSFER);
+        assert!(to_sample.destination_stage.contains(vk::PipelineStageFlags::VERTEX_SHADER));
+        assert!(to_sample.destination_stage.contains(vk::PipelineStageFlags::FRAGMENT_SHADER));
+        assert_eq!(to_sample.source_access, vk::AccessFlags::TRANSFER_WRITE);
+        assert_eq!(to_sample.destination_access, vk::AccessFlags::SHADER_READ);
     }
 
     #[test]
