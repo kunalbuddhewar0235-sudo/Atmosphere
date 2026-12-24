@@ -1,4 +1,4 @@
-//! Switch GM20B (SM53) straight-line graphics shader decoder and IR lowering.
+//! Switch GM20B (SM53) graphics shader decoder and IR lowering.
 //!
 //! Supported instruction encodings are transcribed verbatim from the
 //! MIT-licensed `envytools/envydis/gm107.c` reference table (with `FADD`/`FADD32I`
@@ -7,15 +7,22 @@
 //! No GPL-3.0 code is used.
 //!
 //! SCOPE BOUNDARY:
-//! Accepts single-block straight-line Vertex and Fragment programs using:
+//! Accepts single-block predicated Vertex and Fragment programs using:
 //! `NOP`, unconditional `EXIT` (with optional trailing `NOP` / self-`BRA` pad),
 //! `ALD` (VS generic inputs), `AST` (VS position & generic outputs),
 //! `IPA` (FS `pass`, `multiply`, `constant` — rejecting `sc`, `centroid`, `offset`, `idx`),
 //! `MOV` (reg / cbuf / s20), `MOV32I`,
 //! `FADD` / `FADD32I`, `FMUL` (reg / cbuf / f20) / `FMUL32I`,
-//! `FFMA` (reg / cbuf_r / cbuf_m / f20; `FFMA32I` intentionally excluded).
-//! Every unknown opcode, non-PT predicate, `.CC`, non-RN rounding mode,
-//! unsupported SPH feature, or branch control flow fails closed.
+//! `FFMA` (reg / cbuf_r / cbuf_m / f20; `FFMA32I` excluded),
+//! `MUFU` (`cos`, `sin`, `ex2`, `lg2`, `rcp`, `rsq`, `sqrt`),
+//! `FMNMX` (reg / cbuf / f20), `F2F` (`f32 -> f32` rounding/abs/neg/sat),
+//! `IADD` (reg / cbuf / s20) / `IADD32I`, `IMUL` (low 32-bit, reg / cbuf / s20),
+//! `LOP` (`and`/`or`/`xor`/`pass_b`, reg / cbuf / s20),
+//! `FSETP` (reg / cbuf / f20), `ISETP` (reg / cbuf / s20),
+//! `SEL` (reg / cbuf / s20), predicated `KIL` (FS fragment discard), and
+//! `@P0..P6` / `@!P0..P6` per-instruction guards on ALU/MOV/SEL/FSETP/ISETP/KIL.
+//! Every unknown opcode, `.CC`, unverified modifier, unsupported SPH feature,
+//! or general branch control flow fails closed.
 
 use crate::maxwell_shader_instruction::MaxwellShaderInstructionWord;
 use crate::maxwell_shader_ir::ShaderStage;
@@ -44,6 +51,9 @@ const NOP_MASK: u64 = 0xfff8_0000_0000_0000;
 
 const EXIT_VALUE: u64 = 0xe300_0000_0000_0000;
 const EXIT_MASK: u64 = 0xfff0_0000_0000_0000;
+
+const KIL_VALUE: u64 = 0xe330_0000_0000_0000;
+const KIL_MASK: u64 = 0xfff0_0000_0000_0000;
 
 const BRA_REL_VALUE: u64 = 0xe240_0000_0000_0000;
 const BRA_REL_MASK: u64 = 0xfff0_0000_0000_0020;
@@ -81,6 +91,45 @@ const FFMA_CBUF_M_VALUE: u64 = 0x4980_0000_0000_0000;
 const FFMA_CBUF_MASK: u64 = 0xff80_0000_0000_0000;
 const FFMA_F20_VALUE: u64 = 0x3280_0000_0000_0000;
 const FFMA_F20_MASK: u64 = 0xfe80_0000_0000_0000;
+
+const MUFU_VALUE: u64 = 0x5080_0000_0000_0000;
+const MUFU_MASK: u64 = 0xfff8_0000_0000_0000;
+
+const FMNMX_REG_VALUE: u64 = 0x5c60_0000_0000_0000;
+const FMNMX_CBUF_VALUE: u64 = 0x4c60_0000_0000_0000;
+const FMNMX_F20_VALUE: u64 = 0x3860_0000_0000_0000;
+
+const F2F_REG_VALUE: u64 = 0x5ca8_0000_0000_0000;
+const F2F_CBUF_VALUE: u64 = 0x4ca8_0000_0000_0000;
+const F2F_F20_VALUE: u64 = 0x38a8_0000_0000_0000;
+
+const SEL_REG_VALUE: u64 = 0x5ca0_0000_0000_0000;
+const SEL_CBUF_VALUE: u64 = 0x4ca0_0000_0000_0000;
+const SEL_S20_VALUE: u64 = 0x38a0_0000_0000_0000;
+
+const IADD_REG_VALUE: u64 = 0x5c10_0000_0000_0000;
+const IADD_CBUF_VALUE: u64 = 0x4c10_0000_0000_0000;
+const IADD_S20_VALUE: u64 = 0x3810_0000_0000_0000;
+const IADD32I_VALUE: u64 = 0x1c00_0000_0000_0000;
+const IADD32I_MASK: u64 = 0xfe80_0000_0000_0000;
+
+const IMUL_REG_VALUE: u64 = 0x5c38_0000_0000_0000;
+const IMUL_CBUF_VALUE: u64 = 0x4c38_0000_0000_0000;
+const IMUL_S20_VALUE: u64 = 0x3838_0000_0000_0000;
+
+const LOP_REG_VALUE: u64 = 0x5c40_0000_0000_0000;
+const LOP_CBUF_VALUE: u64 = 0x4c40_0000_0000_0000;
+const LOP_S20_VALUE: u64 = 0x3840_0000_0000_0000;
+
+const FSETP_REG_VALUE: u64 = 0x5bb0_0000_0000_0000;
+const FSETP_CBUF_VALUE: u64 = 0x4bb0_0000_0000_0000;
+const FSETP_F20_VALUE: u64 = 0x36b0_0000_0000_0000;
+const SETP_REG_CBUF_MASK: u64 = 0xfff0_0000_0000_0000;
+const SETP_IMM20_MASK: u64 = 0xfef0_0000_0000_0000;
+
+const ISETP_REG_VALUE: u64 = 0x5b60_0000_0000_0000;
+const ISETP_CBUF_VALUE: u64 = 0x4b60_0000_0000_0000;
+const ISETP_S20_VALUE: u64 = 0x3660_0000_0000_0000;
 
 const COND_AL: u8 = 0x0f;
 
@@ -123,10 +172,38 @@ fn decode_f20_bits(raw: u64) -> u32 {
 }
 
 #[inline]
+fn decode_s20_bits(raw: u64) -> u32 {
+    let low = ((raw >> 20) & 0x7ffff) as u32;
+    let high = ((raw >> 56) & 1) as u32;
+    sign_extend_20(low | (high << 19)) as u32
+}
+
+#[inline]
 fn decode_cbuf_ref(raw: u64) -> (u8, i32) {
     let index = ((raw >> 34) & 0x1f) as u8;
     let offset = sign_extend_14(((raw >> 20) & 0x3fff) as u16) * 4;
     (index, offset)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Gm20bPredRef {
+    pub index: u8,
+    pub inverted: bool,
+}
+
+impl Gm20bPredRef {
+    pub const PT: Self = Self {
+        index: MAXWELL_PT,
+        inverted: false,
+    };
+
+    pub const fn is_always_true(self) -> bool {
+        self.index == MAXWELL_PT && !self.inverted
+    }
+
+    pub const fn is_always_false(self) -> bool {
+        self.index == MAXWELL_PT && self.inverted
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,6 +238,83 @@ pub enum Gm20bIpaMode {
     PerspectiveMultiply { w_reg: u8 },
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bMufuOp {
+    Cos = 0,
+    Sin = 1,
+    Ex2 = 2,
+    Lg2 = 3,
+    Rcp = 4,
+    Rsq = 5,
+    Sqrt = 8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bF2fRound {
+    None,
+    RoundEven,
+    Floor,
+    Ceil,
+    Trunc,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bLopOp {
+    And,
+    Or,
+    Xor,
+    PassB,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bBoolCombine {
+    And,
+    Or,
+    Xor,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bFloatCmp {
+    False = 0,
+    Lt = 1,
+    Eq = 2,
+    Le = 3,
+    Gt = 4,
+    Ne = 5,
+    Ge = 6,
+    Num = 7,
+    Nan = 8,
+    Ltu = 9,
+    Equ = 10,
+    Leu = 11,
+    Gtu = 12,
+    Neu = 13,
+    Geu = 14,
+    True = 15,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bIntCmp {
+    False = 0,
+    Lt = 1,
+    Eq = 2,
+    Le = 3,
+    Gt = 4,
+    Ne = 5,
+    Ge = 6,
+    True = 7,
+}
+
+/// Validated GM20B graphics instruction wrapped in its Maxwell predicate guard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Gm20bGuardedOp {
+    pub guard: Gm20bPredRef,
+    pub op: Gm20bGraphicsOp,
+}
+
 /// Validated straight-line GM20B graphics instruction lowered from raw SM53 words.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gm20bGraphicsOp {
@@ -191,6 +345,8 @@ pub enum Gm20bGraphicsOp {
         mode: Gm20bIpaMode,
         saturate: bool,
     },
+    /// Fragment discard (`KIL`). Guarded by `Gm20bGuardedOp.guard`.
+    Kill,
     /// Full 32-bit `MOV` / `MOV32I`.
     Mov { dst: u8, src: Gm20bOperand },
     /// `FADD` / `FADD32I` (RN rounding only).
@@ -214,6 +370,78 @@ pub enum Gm20bGraphicsOp {
         b: Gm20bFloatSrc,
         c: Gm20bFloatSrc,
         saturate: bool,
+    },
+    /// `MUFU` single-precision special function.
+    Mufu {
+        dst: u8,
+        op: Gm20bMufuOp,
+        src: Gm20bFloatSrc,
+        saturate: bool,
+    },
+    /// `FMNMX` (`min_pred ? min(a, b) : max(a, b)`).
+    FMnMx {
+        dst: u8,
+        a: Gm20bFloatSrc,
+        b: Gm20bFloatSrc,
+        min_pred: Gm20bPredRef,
+    },
+    /// `F2F` `f32 -> f32` rounding / abs / neg / sat.
+    F2f {
+        dst: u8,
+        src: Gm20bFloatSrc,
+        round: Gm20bF2fRound,
+        saturate: bool,
+    },
+    /// 32-bit wrapping `IADD` / `IADD32I` with optional per-source two's-complement negation.
+    IAdd {
+        dst: u8,
+        a: Gm20bOperand,
+        a_neg: bool,
+        b: Gm20bOperand,
+        b_neg: bool,
+    },
+    /// 32-bit low-word `IMUL`.
+    IMul {
+        dst: u8,
+        a: Gm20bOperand,
+        b: Gm20bOperand,
+    },
+    /// 32-bit bitwise `LOP` (`and`/`or`/`xor`/`pass_b`).
+    Lop {
+        dst: u8,
+        op: Gm20bLopOp,
+        a: Gm20bOperand,
+        a_inv: bool,
+        b: Gm20bOperand,
+        b_inv: bool,
+    },
+    /// `FSETP` writing `p_dst` / `q_dst` predicate registers (`7 = PT` discarded).
+    FSetp {
+        p_dst: u8,
+        q_dst: u8,
+        cmp: Gm20bFloatCmp,
+        combine: Gm20bBoolCombine,
+        comb_pred: Gm20bPredRef,
+        a: Gm20bFloatSrc,
+        b: Gm20bFloatSrc,
+    },
+    /// `ISETP` writing `p_dst` / `q_dst` predicate registers (`7 = PT` discarded).
+    ISetp {
+        p_dst: u8,
+        q_dst: u8,
+        cmp: Gm20bIntCmp,
+        signed: bool,
+        combine: Gm20bBoolCombine,
+        comb_pred: Gm20bPredRef,
+        a: Gm20bOperand,
+        b: Gm20bOperand,
+    },
+    /// `SEL` (`pred ? a : b`).
+    Sel {
+        dst: u8,
+        a: Gm20bOperand,
+        b: Gm20bOperand,
+        pred: Gm20bPredRef,
     },
 }
 
@@ -242,7 +470,7 @@ pub struct Gm20bFragmentInput {
 pub struct Gm20bGraphicsIr {
     pub stage: ShaderStage,
     pub sph: MaxwellSphHeader,
-    pub ops: Vec<Gm20bGraphicsOp>,
+    pub ops: Vec<Gm20bGuardedOp>,
     /// Vertex generic inputs actually read (`location -> component mask`).
     pub vertex_inputs: BTreeMap<u8, [bool; 4]>,
     /// Vertex `BuiltIn Position` components written by `AST`.
@@ -315,13 +543,71 @@ fn validate_cbuf(
     Ok(word_offset)
 }
 
+fn extract_pred_guard(raw: u64) -> Gm20bPredRef {
+    Gm20bPredRef {
+        index: ((raw >> 16) & 0x7) as u8,
+        inverted: bit(raw, 19),
+    }
+}
+
+fn pred39_ref(raw: u64) -> Gm20bPredRef {
+    Gm20bPredRef {
+        index: ((raw >> 39) & 0x7) as u8,
+        inverted: bit(raw, 42),
+    }
+}
+
 fn require_pt_predicate(slot_index: usize, raw: u64) -> Result<(), Gm20bDecodeError> {
-    let pred = ((raw >> 16) & 0x7) as u8;
-    let inv = bit(raw, 19);
-    if pred != MAXWELL_PT || inv {
+    if !extract_pred_guard(raw).is_always_true() {
         return Err(Gm20bDecodeError::PredicatedInstruction { slot_index, raw });
     }
     Ok(())
+}
+
+fn decode_bool_combine(slot_index: usize, raw: u64) -> Result<Gm20bBoolCombine, Gm20bDecodeError> {
+    match (raw >> 45) & 0x3 {
+        0 => Ok(Gm20bBoolCombine::And),
+        1 => Ok(Gm20bBoolCombine::Or),
+        2 => Ok(Gm20bBoolCombine::Xor),
+        _ => Err(Gm20bDecodeError::UnsupportedModifier {
+            slot_index,
+            detail: "setp_bool_combine",
+        }),
+    }
+}
+
+fn decode_float_cmp(raw: u64) -> Gm20bFloatCmp {
+    match ((raw >> 48) & 0xf) as u8 {
+        0 => Gm20bFloatCmp::False,
+        1 => Gm20bFloatCmp::Lt,
+        2 => Gm20bFloatCmp::Eq,
+        3 => Gm20bFloatCmp::Le,
+        4 => Gm20bFloatCmp::Gt,
+        5 => Gm20bFloatCmp::Ne,
+        6 => Gm20bFloatCmp::Ge,
+        7 => Gm20bFloatCmp::Num,
+        8 => Gm20bFloatCmp::Nan,
+        9 => Gm20bFloatCmp::Ltu,
+        10 => Gm20bFloatCmp::Equ,
+        11 => Gm20bFloatCmp::Leu,
+        12 => Gm20bFloatCmp::Gtu,
+        13 => Gm20bFloatCmp::Neu,
+        14 => Gm20bFloatCmp::Geu,
+        _ => Gm20bFloatCmp::True,
+    }
+}
+
+fn decode_int_cmp(raw: u64) -> Gm20bIntCmp {
+    match ((raw >> 49) & 0x7) as u8 {
+        0 => Gm20bIntCmp::False,
+        1 => Gm20bIntCmp::Lt,
+        2 => Gm20bIntCmp::Eq,
+        3 => Gm20bIntCmp::Le,
+        4 => Gm20bIntCmp::Gt,
+        5 => Gm20bIntCmp::Ne,
+        6 => Gm20bIntCmp::Ge,
+        _ => Gm20bIntCmp::True,
+    }
 }
 
 fn parse_attr_offset(
@@ -414,7 +700,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
     if sph.does_fp64 {
         return Err(Gm20bDecodeError::UnsupportedSphFeature("does_fp64"));
     }
-    if sph.kills_pixels {
+    if sph.kills_pixels && stage != ShaderStage::Fragment {
         return Err(Gm20bDecodeError::UnsupportedSphFeature("kills_pixels"));
     }
     if sph.stream_out_mask != 0 {
@@ -560,11 +846,14 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 mask[usize::from(c)] = true;
             }
             if dst != MAXWELL_RZ {
-                ops.push(Gm20bGraphicsOp::LoadVertexGeneric {
-                    dst,
-                    location,
-                    first_component,
-                    count,
+                ops.push(Gm20bGuardedOp {
+                    guard: Gm20bPredRef::PT,
+                    op: Gm20bGraphicsOp::LoadVertexGeneric {
+                        dst,
+                        location,
+                        first_component,
+                        count,
+                    },
                 });
             }
             continue;
@@ -640,7 +929,10 @@ pub fn decode_and_lower_gm20b_graphics_program(
                     }
                 }
             }
-            ops.push(Gm20bGraphicsOp::StoreVertexOutput { src, target, count });
+            ops.push(Gm20bGuardedOp {
+                guard: Gm20bPredRef::PT,
+                op: Gm20bGraphicsOp::StoreVertexOutput { src, target, count },
+            });
             continue;
         }
 
@@ -699,10 +991,13 @@ pub fn decode_and_lower_gm20b_graphics_program(
                         });
                     }
                     reads_frag_coord = true;
-                    ops.push(Gm20bGraphicsOp::LoadFragCoord {
-                        dst,
-                        component: first_component,
-                        saturate,
+                    ops.push(Gm20bGuardedOp {
+                        guard: Gm20bPredRef::PT,
+                        op: Gm20bGraphicsOp::LoadFragCoord {
+                            dst,
+                            component: first_component,
+                            saturate,
+                        },
                     });
                 }
                 Gm20bAttrTarget::Generic {
@@ -767,35 +1062,69 @@ pub fn decode_and_lower_gm20b_graphics_program(
                         });
                     }
                     entry.components[usize::from(first_component)] = true;
-                    ops.push(Gm20bGraphicsOp::InterpolateGeneric {
-                        dst,
-                        location,
-                        component: first_component,
-                        mode,
-                        saturate,
+                    ops.push(Gm20bGuardedOp {
+                        guard: Gm20bPredRef::PT,
+                        op: Gm20bGraphicsOp::InterpolateGeneric {
+                            dst,
+                            location,
+                            component: first_component,
+                            mode,
+                            saturate,
+                        },
                     });
                 }
             }
             continue;
         }
 
+        if (raw & KIL_MASK) == KIL_VALUE {
+            if stage != ShaderStage::Fragment {
+                return Err(Gm20bDecodeError::InvalidStageOpcode {
+                    slot_index,
+                    stage,
+                    opcode: "KIL",
+                });
+            }
+            if !sph.kills_pixels {
+                return Err(Gm20bDecodeError::SphIoMismatch {
+                    slot_index,
+                    detail: "kil_without_sph_kills_pixels",
+                });
+            }
+            let cond = (raw & 0x1f) as u8;
+            if cond != COND_AL {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "kil_cond_code",
+                });
+            }
+            ops.push(Gm20bGuardedOp {
+                guard: extract_pred_guard(raw),
+                op: Gm20bGraphicsOp::Kill,
+            });
+            continue;
+        }
+
+        let guard = extract_pred_guard(raw);
+
         if (raw & MOV_REG_MASK) == MOV_REG_VALUE {
-            require_pt_predicate(slot_index, raw)?;
             if ((raw >> 39) & 0xf) != 0xf {
                 return Err(Gm20bDecodeError::UnsupportedModifier {
                     slot_index,
                     detail: "mov_partial_lane_mask",
                 });
             }
-            ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
-                src: Gm20bOperand::Register(((raw >> 20) & 0xff) as u8),
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::Mov {
+                    dst: (raw & 0xff) as u8,
+                    src: Gm20bOperand::Register(((raw >> 20) & 0xff) as u8),
+                },
             });
             continue;
         }
 
         if (raw & MOV_CBUF_MASK) == MOV_CBUF_VALUE {
-            require_pt_predicate(slot_index, raw)?;
             if ((raw >> 39) & 0xf) != 0xf {
                 return Err(Gm20bDecodeError::UnsupportedModifier {
                     slot_index,
@@ -804,42 +1133,397 @@ pub fn decode_and_lower_gm20b_graphics_program(
             }
             let (index, byte_offset) = decode_cbuf_ref(raw);
             let word_offset = validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
-            ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
-                src: Gm20bOperand::ConstantBuffer { index, word_offset },
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::Mov {
+                    dst: (raw & 0xff) as u8,
+                    src: Gm20bOperand::ConstantBuffer { index, word_offset },
+                },
             });
             continue;
         }
 
         if (raw & MOV_S20_MASK) == MOV_S20_VALUE {
-            require_pt_predicate(slot_index, raw)?;
             if ((raw >> 39) & 0xf) != 0xf {
                 return Err(Gm20bDecodeError::UnsupportedModifier {
                     slot_index,
                     detail: "mov_partial_lane_mask",
                 });
             }
-            let low = ((raw >> 20) & 0x7ffff) as u32;
-            let high = ((raw >> 56) & 1) as u32;
-            let signed = sign_extend_20(low | (high << 19));
-            ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
-                src: Gm20bOperand::FloatBits(signed as u32),
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::Mov {
+                    dst: (raw & 0xff) as u8,
+                    src: Gm20bOperand::FloatBits(decode_s20_bits(raw)),
+                },
             });
             continue;
         }
 
         if (raw & MOV32I_MASK) == MOV32I_VALUE {
-            require_pt_predicate(slot_index, raw)?;
             if ((raw >> 12) & 0xf) != 0xf {
                 return Err(Gm20bDecodeError::UnsupportedModifier {
                     slot_index,
                     detail: "mov32i_partial_lane_mask",
                 });
             }
-            ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
-                src: Gm20bOperand::FloatBits(((raw >> 20) & 0xffff_ffff) as u32),
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::Mov {
+                    dst: (raw & 0xff) as u8,
+                    src: Gm20bOperand::FloatBits(((raw >> 20) & 0xffff_ffff) as u32),
+                },
+            });
+            continue;
+        }
+
+        if (raw & MUFU_MASK) == MUFU_VALUE {
+            let mufu_op = match ((raw >> 20) & 0xf) as u8 {
+                0 => Gm20bMufuOp::Cos,
+                1 => Gm20bMufuOp::Sin,
+                2 => Gm20bMufuOp::Ex2,
+                3 => Gm20bMufuOp::Lg2,
+                4 => Gm20bMufuOp::Rcp,
+                5 => Gm20bMufuOp::Rsq,
+                8 => Gm20bMufuOp::Sqrt,
+                _ => {
+                    return Err(Gm20bDecodeError::UnsupportedModifier {
+                        slot_index,
+                        detail: "mufu_op",
+                    });
+                }
+            };
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::Mufu {
+                    dst: (raw & 0xff) as u8,
+                    op: mufu_op,
+                    src: Gm20bFloatSrc {
+                        operand: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                        abs: bit(raw, 46),
+                        negate: bit(raw, 48),
+                    },
+                    saturate: bit(raw, 50),
+                },
+            });
+            continue;
+        }
+
+        if (raw & MOV_REG_MASK) == FMNMX_REG_VALUE
+            || (raw & MOV_CBUF_MASK) == FMNMX_CBUF_VALUE
+            || (raw & MOV_S20_MASK) == FMNMX_F20_VALUE
+        {
+            if bit(raw, 47) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "fmnmx_cc",
+                });
+            }
+            uses_ftz |= bit(raw, 44);
+            let b_operand = if (raw & MOV_REG_MASK) == FMNMX_REG_VALUE {
+                Gm20bOperand::Register(((raw >> 20) & 0xff) as u8)
+            } else if (raw & MOV_CBUF_MASK) == FMNMX_CBUF_VALUE {
+                let (index, byte_offset) = decode_cbuf_ref(raw);
+                let word_offset =
+                    validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
+                Gm20bOperand::ConstantBuffer { index, word_offset }
+            } else {
+                Gm20bOperand::FloatBits(decode_f20_bits(raw))
+            };
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::FMnMx {
+                    dst: (raw & 0xff) as u8,
+                    a: Gm20bFloatSrc {
+                        operand: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                        abs: bit(raw, 46),
+                        negate: bit(raw, 48),
+                    },
+                    b: Gm20bFloatSrc {
+                        operand: b_operand,
+                        abs: bit(raw, 49),
+                        negate: bit(raw, 45),
+                    },
+                    min_pred: pred39_ref(raw),
+                },
+            });
+            continue;
+        }
+
+        if (raw & MOV_REG_MASK) == F2F_REG_VALUE
+            || (raw & MOV_CBUF_MASK) == F2F_CBUF_VALUE
+            || (raw & MOV_S20_MASK) == F2F_F20_VALUE
+        {
+            let dst_ty = (raw >> 8) & 3;
+            let src_ty = (raw >> 10) & 3;
+            if dst_ty != 2 || src_ty != 2 || bit(raw, 47) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "f2f_type_or_cc",
+                });
+            }
+            let round = match ((raw >> 39) & 3) | (u64::from(bit(raw, 42)) << 2) {
+                0 | 3 => Gm20bF2fRound::None,
+                4 => Gm20bF2fRound::RoundEven,
+                5 => Gm20bF2fRound::Floor,
+                6 => Gm20bF2fRound::Ceil,
+                7 => Gm20bF2fRound::Trunc,
+                _ => {
+                    return Err(Gm20bDecodeError::UnsupportedModifier {
+                        slot_index,
+                        detail: "f2f_round_mode",
+                    });
+                }
+            };
+            uses_ftz |= bit(raw, 44);
+            let src_operand = if (raw & MOV_REG_MASK) == F2F_REG_VALUE {
+                Gm20bOperand::Register(((raw >> 20) & 0xff) as u8)
+            } else if (raw & MOV_CBUF_MASK) == F2F_CBUF_VALUE {
+                let (index, byte_offset) = decode_cbuf_ref(raw);
+                let word_offset =
+                    validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
+                Gm20bOperand::ConstantBuffer { index, word_offset }
+            } else {
+                Gm20bOperand::FloatBits(decode_f20_bits(raw))
+            };
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::F2f {
+                    dst: (raw & 0xff) as u8,
+                    src: Gm20bFloatSrc {
+                        operand: src_operand,
+                        abs: bit(raw, 49),
+                        negate: bit(raw, 45),
+                    },
+                    round,
+                    saturate: bit(raw, 50),
+                },
+            });
+            continue;
+        }
+
+        if (raw & MOV_REG_MASK) == SEL_REG_VALUE
+            || (raw & MOV_CBUF_MASK) == SEL_CBUF_VALUE
+            || (raw & MOV_S20_MASK) == SEL_S20_VALUE
+        {
+            let b_operand = if (raw & MOV_REG_MASK) == SEL_REG_VALUE {
+                Gm20bOperand::Register(((raw >> 20) & 0xff) as u8)
+            } else if (raw & MOV_CBUF_MASK) == SEL_CBUF_VALUE {
+                let (index, byte_offset) = decode_cbuf_ref(raw);
+                let word_offset =
+                    validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
+                Gm20bOperand::ConstantBuffer { index, word_offset }
+            } else {
+                Gm20bOperand::FloatBits(decode_s20_bits(raw))
+            };
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::Sel {
+                    dst: (raw & 0xff) as u8,
+                    a: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                    b: b_operand,
+                    pred: pred39_ref(raw),
+                },
+            });
+            continue;
+        }
+
+        if (raw & MOV_REG_MASK) == IADD_REG_VALUE
+            || (raw & MOV_CBUF_MASK) == IADD_CBUF_VALUE
+            || (raw & MOV_S20_MASK) == IADD_S20_VALUE
+        {
+            if bit(raw, 50) || bit(raw, 43) || bit(raw, 47) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "iadd_sat_x_or_cc",
+                });
+            }
+            let b_operand = if (raw & MOV_REG_MASK) == IADD_REG_VALUE {
+                Gm20bOperand::Register(((raw >> 20) & 0xff) as u8)
+            } else if (raw & MOV_CBUF_MASK) == IADD_CBUF_VALUE {
+                let (index, byte_offset) = decode_cbuf_ref(raw);
+                let word_offset =
+                    validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
+                Gm20bOperand::ConstantBuffer { index, word_offset }
+            } else {
+                Gm20bOperand::FloatBits(decode_s20_bits(raw))
+            };
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::IAdd {
+                    dst: (raw & 0xff) as u8,
+                    a: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                    a_neg: bit(raw, 49),
+                    b: b_operand,
+                    b_neg: bit(raw, 48),
+                },
+            });
+            continue;
+        }
+
+        if (raw & IADD32I_MASK) == IADD32I_VALUE {
+            if bit(raw, 54) || bit(raw, 53) || bit(raw, 52) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "iadd32i_sat_x_or_cc",
+                });
+            }
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::IAdd {
+                    dst: (raw & 0xff) as u8,
+                    a: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                    a_neg: bit(raw, 56),
+                    b: Gm20bOperand::FloatBits(((raw >> 20) & 0xffff_ffff) as u32),
+                    b_neg: false,
+                },
+            });
+            continue;
+        }
+
+        if (raw & MOV_REG_MASK) == IMUL_REG_VALUE
+            || (raw & MOV_CBUF_MASK) == IMUL_CBUF_VALUE
+            || (raw & MOV_S20_MASK) == IMUL_S20_VALUE
+        {
+            if bit(raw, 39) || bit(raw, 47) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "imul_hi_or_cc",
+                });
+            }
+            let b_operand = if (raw & MOV_REG_MASK) == IMUL_REG_VALUE {
+                Gm20bOperand::Register(((raw >> 20) & 0xff) as u8)
+            } else if (raw & MOV_CBUF_MASK) == IMUL_CBUF_VALUE {
+                let (index, byte_offset) = decode_cbuf_ref(raw);
+                let word_offset =
+                    validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
+                Gm20bOperand::ConstantBuffer { index, word_offset }
+            } else {
+                Gm20bOperand::FloatBits(decode_s20_bits(raw))
+            };
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::IMul {
+                    dst: (raw & 0xff) as u8,
+                    a: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                    b: b_operand,
+                },
+            });
+            continue;
+        }
+
+        if (raw & MOV_REG_MASK) == LOP_REG_VALUE
+            || (raw & MOV_CBUF_MASK) == LOP_CBUF_VALUE
+            || (raw & MOV_S20_MASK) == LOP_S20_VALUE
+        {
+            if bit(raw, 43) || bit(raw, 47) || ((raw >> 44) & 3) != 0 || ((raw >> 48) & 7) != u64::from(MAXWELL_PT) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "lop_modifier",
+                });
+            }
+            let lop_op = match (raw >> 41) & 3 {
+                0 => Gm20bLopOp::And,
+                1 => Gm20bLopOp::Or,
+                2 => Gm20bLopOp::Xor,
+                _ => Gm20bLopOp::PassB,
+            };
+            let b_operand = if (raw & MOV_REG_MASK) == LOP_REG_VALUE {
+                Gm20bOperand::Register(((raw >> 20) & 0xff) as u8)
+            } else if (raw & MOV_CBUF_MASK) == LOP_CBUF_VALUE {
+                let (index, byte_offset) = decode_cbuf_ref(raw);
+                let word_offset =
+                    validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
+                Gm20bOperand::ConstantBuffer { index, word_offset }
+            } else {
+                Gm20bOperand::FloatBits(decode_s20_bits(raw))
+            };
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::Lop {
+                    dst: (raw & 0xff) as u8,
+                    op: lop_op,
+                    a: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                    a_inv: bit(raw, 39),
+                    b: b_operand,
+                    b_inv: bit(raw, 40),
+                },
+            });
+            continue;
+        }
+
+        if (raw & SETP_REG_CBUF_MASK) == FSETP_REG_VALUE
+            || (raw & SETP_REG_CBUF_MASK) == FSETP_CBUF_VALUE
+            || (raw & SETP_IMM20_MASK) == FSETP_F20_VALUE
+        {
+            let combine = decode_bool_combine(slot_index, raw)?;
+            uses_ftz |= bit(raw, 47);
+            let b_operand = if (raw & SETP_REG_CBUF_MASK) == FSETP_REG_VALUE {
+                Gm20bOperand::Register(((raw >> 20) & 0xff) as u8)
+            } else if (raw & SETP_REG_CBUF_MASK) == FSETP_CBUF_VALUE {
+                let (index, byte_offset) = decode_cbuf_ref(raw);
+                let word_offset =
+                    validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
+                Gm20bOperand::ConstantBuffer { index, word_offset }
+            } else {
+                Gm20bOperand::FloatBits(decode_f20_bits(raw))
+            };
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::FSetp {
+                    p_dst: ((raw >> 3) & 0x7) as u8,
+                    q_dst: (raw & 0x7) as u8,
+                    cmp: decode_float_cmp(raw),
+                    combine,
+                    comb_pred: pred39_ref(raw),
+                    a: Gm20bFloatSrc {
+                        operand: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                        abs: bit(raw, 7),
+                        negate: bit(raw, 43),
+                    },
+                    b: Gm20bFloatSrc {
+                        operand: b_operand,
+                        abs: bit(raw, 44),
+                        negate: bit(raw, 6),
+                    },
+                },
+            });
+            continue;
+        }
+
+        if (raw & SETP_REG_CBUF_MASK) == ISETP_REG_VALUE
+            || (raw & SETP_REG_CBUF_MASK) == ISETP_CBUF_VALUE
+            || (raw & SETP_IMM20_MASK) == ISETP_S20_VALUE
+        {
+            if bit(raw, 43) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "isetp_x",
+                });
+            }
+            let combine = decode_bool_combine(slot_index, raw)?;
+            let b_operand = if (raw & SETP_REG_CBUF_MASK) == ISETP_REG_VALUE {
+                Gm20bOperand::Register(((raw >> 20) & 0xff) as u8)
+            } else if (raw & SETP_REG_CBUF_MASK) == ISETP_CBUF_VALUE {
+                let (index, byte_offset) = decode_cbuf_ref(raw);
+                let word_offset =
+                    validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
+                Gm20bOperand::ConstantBuffer { index, word_offset }
+            } else {
+                Gm20bOperand::FloatBits(decode_s20_bits(raw))
+            };
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::ISetp {
+                    p_dst: ((raw >> 3) & 0x7) as u8,
+                    q_dst: (raw & 0x7) as u8,
+                    cmp: decode_int_cmp(raw),
+                    signed: bit(raw, 48),
+                    combine,
+                    comb_pred: pred39_ref(raw),
+                    a: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                    b: b_operand,
+                },
             });
             continue;
         }
@@ -848,7 +1532,6 @@ pub fn decode_and_lower_gm20b_graphics_program(
             || (raw & FMUL_CBUF_MASK) == FMUL_CBUF_VALUE
             || (raw & FMUL_F20_MASK) == FMUL_F20_VALUE
         {
-            require_pt_predicate(slot_index, raw)?;
             let ftz_mode = (raw >> 44) & 3;
             let scale = (raw >> 41) & 7;
             let rounding = (raw >> 39) & 3;
@@ -869,25 +1552,27 @@ pub fn decode_and_lower_gm20b_graphics_program(
             } else {
                 Gm20bOperand::FloatBits(decode_f20_bits(raw))
             };
-            ops.push(Gm20bGraphicsOp::FMul {
-                dst: (raw & 0xff) as u8,
-                a: Gm20bFloatSrc {
-                    operand: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
-                    abs: false,
-                    negate: false,
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::FMul {
+                    dst: (raw & 0xff) as u8,
+                    a: Gm20bFloatSrc {
+                        operand: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                        abs: false,
+                        negate: false,
+                    },
+                    b: Gm20bFloatSrc {
+                        operand: b_operand,
+                        abs: false,
+                        negate: bit(raw, 48),
+                    },
+                    saturate: bit(raw, 50),
                 },
-                b: Gm20bFloatSrc {
-                    operand: b_operand,
-                    abs: false,
-                    negate: bit(raw, 48),
-                },
-                saturate: bit(raw, 50),
             });
             continue;
         }
 
         if (raw & FMUL32I_MASK) == FMUL32I_VALUE {
-            require_pt_predicate(slot_index, raw)?;
             let ftz_mode = (raw >> 53) & 3;
             if ftz_mode > 1 || bit(raw, 52) {
                 return Err(Gm20bDecodeError::UnsupportedModifier {
@@ -896,19 +1581,22 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 });
             }
             uses_ftz |= ftz_mode == 1;
-            ops.push(Gm20bGraphicsOp::FMul {
-                dst: (raw & 0xff) as u8,
-                a: Gm20bFloatSrc {
-                    operand: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
-                    abs: false,
-                    negate: false,
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::FMul {
+                    dst: (raw & 0xff) as u8,
+                    a: Gm20bFloatSrc {
+                        operand: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                        abs: false,
+                        negate: false,
+                    },
+                    b: Gm20bFloatSrc {
+                        operand: Gm20bOperand::FloatBits(((raw >> 20) & 0xffff_ffff) as u32),
+                        abs: false,
+                        negate: false,
+                    },
+                    saturate: bit(raw, 55),
                 },
-                b: Gm20bFloatSrc {
-                    operand: Gm20bOperand::FloatBits(((raw >> 20) & 0xffff_ffff) as u32),
-                    abs: false,
-                    negate: false,
-                },
-                saturate: bit(raw, 55),
             });
             continue;
         }
@@ -918,7 +1606,6 @@ pub fn decode_and_lower_gm20b_graphics_program(
             || (raw & FFMA_CBUF_MASK) == FFMA_CBUF_M_VALUE
             || (raw & FFMA_F20_MASK) == FFMA_F20_VALUE
         {
-            require_pt_predicate(slot_index, raw)?;
             let ftz_mode = (raw >> 53) & 3;
             let rounding = (raw >> 51) & 3;
             if ftz_mode > 1 || rounding != 0 || bit(raw, 47) {
@@ -955,24 +1642,27 @@ pub fn decode_and_lower_gm20b_graphics_program(
                     Gm20bOperand::Register(((raw >> 39) & 0xff) as u8),
                 )
             };
-            ops.push(Gm20bGraphicsOp::FFma {
-                dst: (raw & 0xff) as u8,
-                a: Gm20bFloatSrc {
-                    operand: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
-                    abs: false,
-                    negate: false,
+            ops.push(Gm20bGuardedOp {
+                guard,
+                op: Gm20bGraphicsOp::FFma {
+                    dst: (raw & 0xff) as u8,
+                    a: Gm20bFloatSrc {
+                        operand: Gm20bOperand::Register(((raw >> 8) & 0xff) as u8),
+                        abs: false,
+                        negate: false,
+                    },
+                    b: Gm20bFloatSrc {
+                        operand: b_op,
+                        abs: false,
+                        negate: bit(raw, 48),
+                    },
+                    c: Gm20bFloatSrc {
+                        operand: c_op,
+                        abs: false,
+                        negate: bit(raw, 49),
+                    },
+                    saturate: bit(raw, 50),
                 },
-                b: Gm20bFloatSrc {
-                    operand: b_op,
-                    abs: false,
-                    negate: bit(raw, 48),
-                },
-                c: Gm20bFloatSrc {
-                    operand: c_op,
-                    abs: false,
-                    negate: bit(raw, 49),
-                },
-                saturate: bit(raw, 50),
             });
             continue;
         }
@@ -985,9 +1675,6 @@ pub fn decode_and_lower_gm20b_graphics_program(
             raw,
         };
         if let Ok(decoded) = decode_sm53_fadd(inst_word) {
-            if decoded.predicate != MAXWELL_PT || decoded.predicate_inverted {
-                return Err(Gm20bDecodeError::PredicatedInstruction { slot_index, raw });
-            }
             if decoded.update_condition_codes || decoded.rounding_mode.unwrap_or(0) != 0 {
                 return Err(Gm20bDecodeError::UnsupportedModifier {
                     slot_index,
@@ -1007,19 +1694,25 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 }
                 MaxwellSm53FAddSource2::Immediate32 { bits } => Gm20bOperand::FloatBits(bits),
             };
-            ops.push(Gm20bGraphicsOp::FAdd {
-                dst: decoded.destination,
-                a: Gm20bFloatSrc {
-                    operand: Gm20bOperand::Register(decoded.source1),
-                    abs: decoded.source1_modifiers.absolute,
-                    negate: decoded.source1_modifiers.negate,
+            ops.push(Gm20bGuardedOp {
+                guard: Gm20bPredRef {
+                    index: decoded.predicate,
+                    inverted: decoded.predicate_inverted,
                 },
-                b: Gm20bFloatSrc {
-                    operand: b_operand,
-                    abs: decoded.source2_modifiers.absolute,
-                    negate: decoded.source2_modifiers.negate,
+                op: Gm20bGraphicsOp::FAdd {
+                    dst: decoded.destination,
+                    a: Gm20bFloatSrc {
+                        operand: Gm20bOperand::Register(decoded.source1),
+                        abs: decoded.source1_modifiers.absolute,
+                        negate: decoded.source1_modifiers.negate,
+                    },
+                    b: Gm20bFloatSrc {
+                        operand: b_operand,
+                        abs: decoded.source2_modifiers.absolute,
+                        negate: decoded.source2_modifiers.negate,
+                    },
+                    saturate: decoded.saturate.unwrap_or(false),
                 },
-                saturate: decoded.saturate.unwrap_or(false),
             });
             continue;
         }
@@ -1234,6 +1927,108 @@ pub mod encode {
                 | (u64::from(c) << 39),
         )
     }
+
+    pub fn with_pred(inst: u64, pred: u8, inverted: bool) -> u64 {
+        let cleared = inst & !(0xfu64 << 16);
+        cleared | (u64::from(pred & 7) << 16) | (u64::from(inverted) << 19)
+    }
+
+    pub fn mufu(dst: u8, src: u8, op: Gm20bMufuOp, sat: bool) -> u64 {
+        with_pt(
+            MUFU_VALUE
+                | u64::from(dst)
+                | (u64::from(src) << 8)
+                | (u64::from(op as u8) << 20)
+                | (u64::from(sat) << 50),
+        )
+    }
+
+    pub fn fmnmx_reg(dst: u8, a: u8, b: u8, pred: u8, pred_inv: bool) -> u64 {
+        with_pt(
+            FMNMX_REG_VALUE
+                | u64::from(dst)
+                | (u64::from(a) << 8)
+                | (u64::from(b) << 20)
+                | (u64::from(pred & 7) << 39)
+                | (u64::from(pred_inv) << 42),
+        )
+    }
+
+    pub fn f2f_f32_reg(dst: u8, src: u8, round_bits: u64, sat: bool) -> u64 {
+        with_pt(
+            F2F_REG_VALUE
+                | u64::from(dst)
+                | (2u64 << 8)
+                | (2u64 << 10)
+                | (u64::from(src) << 20)
+                | ((round_bits & 3) << 39)
+                | (((round_bits >> 2) & 1) << 42)
+                | (u64::from(sat) << 50),
+        )
+    }
+
+    pub fn sel_reg(dst: u8, a: u8, b: u8, pred: u8, pred_inv: bool) -> u64 {
+        with_pt(
+            SEL_REG_VALUE
+                | u64::from(dst)
+                | (u64::from(a) << 8)
+                | (u64::from(b) << 20)
+                | (u64::from(pred & 7) << 39)
+                | (u64::from(pred_inv) << 42),
+        )
+    }
+
+    pub fn iadd_reg(dst: u8, a: u8, b: u8) -> u64 {
+        with_pt(IADD_REG_VALUE | u64::from(dst) | (u64::from(a) << 8) | (u64::from(b) << 20))
+    }
+
+    pub fn iadd32i(dst: u8, a: u8, imm: u32) -> u64 {
+        with_pt(IADD32I_VALUE | u64::from(dst) | (u64::from(a) << 8) | (u64::from(imm) << 20))
+    }
+
+    pub fn imul_reg(dst: u8, a: u8, b: u8) -> u64 {
+        with_pt(IMUL_REG_VALUE | u64::from(dst) | (u64::from(a) << 8) | (u64::from(b) << 20))
+    }
+
+    pub fn lop_reg(dst: u8, op: u8, a: u8, b: u8) -> u64 {
+        with_pt(
+            LOP_REG_VALUE
+                | u64::from(dst)
+                | (u64::from(a) << 8)
+                | (u64::from(b) << 20)
+                | (u64::from(op & 3) << 41)
+                | (u64::from(MAXWELL_PT) << 48),
+        )
+    }
+
+    pub fn fsetp_reg(p_dst: u8, q_dst: u8, cmp: Gm20bFloatCmp, a: u8, b: u8) -> u64 {
+        with_pt(
+            FSETP_REG_VALUE
+                | u64::from(q_dst & 7)
+                | (u64::from(p_dst & 7) << 3)
+                | (u64::from(a) << 8)
+                | (u64::from(b) << 20)
+                | (u64::from(MAXWELL_PT) << 39)
+                | (u64::from(cmp as u8) << 48),
+        )
+    }
+
+    pub fn isetp_reg(p_dst: u8, q_dst: u8, cmp: Gm20bIntCmp, signed: bool, a: u8, b: u8) -> u64 {
+        with_pt(
+            ISETP_REG_VALUE
+                | u64::from(q_dst & 7)
+                | (u64::from(p_dst & 7) << 3)
+                | (u64::from(a) << 8)
+                | (u64::from(b) << 20)
+                | (u64::from(MAXWELL_PT) << 39)
+                | (u64::from(signed) << 48)
+                | (u64::from(cmp as u8) << 49),
+        )
+    }
+
+    pub fn kil_pred(pred: u8, inverted: bool) -> u64 {
+        with_pred(KIL_VALUE | u64::from(COND_AL), pred, inverted)
+    }
 }
 
 /// Builds a verified passthrough GM20B Vertex + Fragment shader program pair matching
@@ -1410,6 +2205,61 @@ mod tests {
             decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &bad_cbuf),
             Err(Gm20bDecodeError::ConstantBufferOutOfRange { .. })
         ));
+    }
+
+    #[test]
+    fn decodes_step_4b_opcodes_and_rejects_kil_without_sph_flag() {
+        let mut fs_in = [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        fs_in[0] = [SphInterpMode::ScreenLinear; 4];
+        let mut fs_out = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        fs_out[0] = [true; 4];
+        let mut fs_sph = MaxwellSphHeader::pixel_with_io([false; 4], fs_in, fs_out, false);
+        let insts = [
+            encode::ipa(0, ATTR_OFFSET_GENERIC_BASE, 0, MAXWELL_RZ, false),
+            encode::mufu(1, 0, Gm20bMufuOp::Sqrt, true),
+            encode::fmnmx_reg(2, 0, 1, MAXWELL_PT, false),
+            encode::f2f_f32_reg(3, 2, 5, false), // floor
+            encode::fsetp_reg(0, MAXWELL_PT, Gm20bFloatCmp::Lt, 0, 1),
+            encode::kil_pred(0, false),
+            encode::iadd_reg(4, 0, 1),
+            encode::iadd32i(5, 4, 7),
+            encode::imul_reg(6, 4, 5),
+            encode::lop_reg(7, 0, 5, 6), // AND
+            encode::isetp_reg(1, 2, Gm20bIntCmp::Ne, false, 6, 7),
+            encode::sel_reg(0, 1, 2, 1, false),
+            encode::with_pred(encode::mov_reg(3, 0), 2, true),
+            encode::exit_al(),
+        ];
+
+        // KIL without sph.kills_pixels must fail closed.
+        let no_flag = encode::pack_program(&fs_sph, &insts);
+        assert!(matches!(
+            decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &no_flag),
+            Err(Gm20bDecodeError::SphIoMismatch {
+                detail: "kil_without_sph_kills_pixels",
+                ..
+            })
+        ));
+
+        fs_sph.kills_pixels = true;
+        let ok = encode::pack_program(&fs_sph, &insts);
+        let ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &ok).unwrap();
+        assert_eq!(ir.ops.len(), 13);
+        assert_eq!(ir.ops[5].op, Gm20bGraphicsOp::Kill);
+        assert_eq!(
+            ir.ops[5].guard,
+            Gm20bPredRef {
+                index: 0,
+                inverted: false,
+            }
+        );
+        assert_eq!(
+            ir.ops[12].guard,
+            Gm20bPredRef {
+                index: 2,
+                inverted: true,
+            }
+        );
     }
 
     #[test]

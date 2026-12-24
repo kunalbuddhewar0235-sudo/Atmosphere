@@ -16,8 +16,9 @@
 //!   Fragment out  location 0: vec4<f32> color attachment 0
 
 use crate::maxwell_gm20b_graphics::{
-    Gm20bAttrTarget, Gm20bFloatSrc, Gm20bGraphicsIr, Gm20bGraphicsOp, Gm20bIpaMode, Gm20bOperand,
-    MAXWELL_RZ,
+    Gm20bAttrTarget, Gm20bBoolCombine, Gm20bF2fRound, Gm20bFloatCmp, Gm20bFloatSrc,
+    Gm20bGraphicsIr, Gm20bGraphicsOp, Gm20bIntCmp, Gm20bIpaMode, Gm20bLopOp, Gm20bMufuOp,
+    Gm20bOperand, Gm20bPredRef, MAXWELL_RZ,
 };
 use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
@@ -35,6 +36,7 @@ const OP_ENTRY_POINT: u16 = 15;
 const OP_EXECUTION_MODE: u16 = 16;
 const OP_CAPABILITY: u16 = 17;
 const OP_TYPE_VOID: u16 = 19;
+const OP_TYPE_BOOL: u16 = 20;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
@@ -42,6 +44,8 @@ const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_STRUCT: u16 = 30;
 const OP_TYPE_POINTER: u16 = 32;
 const OP_TYPE_FUNCTION: u16 = 33;
+const OP_CONSTANT_TRUE: u16 = 41;
+const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_FUNCTION: u16 = 54;
 const OP_FUNCTION_END: u16 = 56;
@@ -53,15 +57,68 @@ const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_BITCAST: u16 = 124;
+const OP_SNEGATE: u16 = 126;
 const OP_FNEGATE: u16 = 127;
+const OP_IADD: u16 = 128;
 const OP_FADD: u16 = 129;
+const OP_IMUL: u16 = 132;
 const OP_FMUL: u16 = 133;
+const OP_FDIV: u16 = 136;
+const OP_ORDERED: u16 = 162;
+const OP_UNORDERED: u16 = 163;
+const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
+const OP_LOGICAL_NOT: u16 = 168;
+const OP_SELECT: u16 = 169;
+const OP_IEQUAL: u16 = 170;
+const OP_INOT_EQUAL: u16 = 171;
+const OP_UGREATER_THAN: u16 = 172;
+const OP_SGREATER_THAN: u16 = 173;
+const OP_UGREATER_THAN_EQUAL: u16 = 174;
+const OP_SGREATER_THAN_EQUAL: u16 = 175;
+const OP_ULESS_THAN: u16 = 176;
+const OP_SLESS_THAN: u16 = 177;
+const OP_ULESS_THAN_EQUAL: u16 = 178;
+const OP_SLESS_THAN_EQUAL: u16 = 179;
+const OP_FORD_EQUAL: u16 = 180;
+const OP_FUNORD_EQUAL: u16 = 181;
+const OP_FORD_NOT_EQUAL: u16 = 182;
+const OP_FUNORD_NOT_EQUAL: u16 = 183;
+const OP_FORD_LESS_THAN: u16 = 184;
+const OP_FUNORD_LESS_THAN: u16 = 185;
+const OP_FORD_GREATER_THAN: u16 = 186;
+const OP_FUNORD_GREATER_THAN: u16 = 187;
+const OP_FORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_FUNORD_LESS_THAN_EQUAL: u16 = 189;
+const OP_FORD_GREATER_THAN_EQUAL: u16 = 190;
+const OP_FUNORD_GREATER_THAN_EQUAL: u16 = 191;
+const OP_BITWISE_OR: u16 = 197;
+const OP_BITWISE_XOR: u16 = 198;
+const OP_BITWISE_AND: u16 = 199;
+const OP_NOT: u16 = 200;
+const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
 
+const GLSL_STD_450_ROUND_EVEN: u32 = 2;
+const GLSL_STD_450_TRUNC: u32 = 3;
 const GLSL_STD_450_FABS: u32 = 4;
+const GLSL_STD_450_FLOOR: u32 = 8;
+const GLSL_STD_450_CEIL: u32 = 9;
+const GLSL_STD_450_SIN: u32 = 13;
+const GLSL_STD_450_COS: u32 = 14;
+const GLSL_STD_450_EXP2: u32 = 29;
+const GLSL_STD_450_LOG2: u32 = 30;
+const GLSL_STD_450_SQRT: u32 = 31;
+const GLSL_STD_450_INVERSE_SQRT: u32 = 32;
 const GLSL_STD_450_FCLAMP: u32 = 43;
 const GLSL_STD_450_FMA: u32 = 50;
+const GLSL_STD_450_NMIN: u32 = 79;
+const GLSL_STD_450_NMAX: u32 = 80;
 
 const CAPABILITY_SHADER: u32 = 1;
 const ADDRESSING_MODEL_LOGICAL: u32 = 0;
@@ -296,6 +353,7 @@ struct Gm20bSpirvBuilder {
     globals: Vec<u32>,
     body: Vec<u32>,
     void_ty: u32,
+    bool_ty: u32,
     u32_ty: u32,
     f32_ty: u32,
     vec4_ty: u32,
@@ -304,12 +362,15 @@ struct Gm20bSpirvBuilder {
     ptr_out_vec4: Option<u32>,
     ptr_out_f32: Option<u32>,
     ptr_uni_f32: Option<u32>,
+    bool_consts: [Option<u32>; 2],
     u32_consts: BTreeMap<u32, u32>,
     f32_consts: BTreeMap<u32, u32>,
     cbuf_struct_types: BTreeMap<u32, u32>,
     cbuf_vars: BTreeMap<u8, u32>,
     glsl_ext: Option<u32>,
-    regs: [Option<u32>; 255],
+    /// Tracks `(value_id, is_f32)` so integer/logic ops avoid redundant bitcasts.
+    regs: [Option<(u32, bool)>; 255],
+    preds: [Option<u32>; 7],
     entry_interface: Vec<u32>,
 }
 
@@ -323,13 +384,15 @@ impl Gm20bSpirvBuilder {
         };
         let glsl_ext = if needs_glsl { Some(alloc()?) } else { None };
         let void_ty = alloc()?;
+        let bool_ty = alloc()?;
         let u32_ty = alloc()?;
         let f32_ty = alloc()?;
         let vec4_ty = alloc()?;
         let fn_ty = alloc()?;
 
-        let mut types_scalars = Vec::with_capacity(24);
+        let mut types_scalars = Vec::with_capacity(28);
         emit(&mut types_scalars, OP_TYPE_VOID, &[void_ty]);
+        emit(&mut types_scalars, OP_TYPE_BOOL, &[bool_ty]);
         emit(&mut types_scalars, OP_TYPE_INT, &[u32_ty, 32, 0]);
         emit(&mut types_scalars, OP_TYPE_FLOAT, &[f32_ty, 32]);
         emit(&mut types_scalars, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
@@ -344,6 +407,7 @@ impl Gm20bSpirvBuilder {
             globals: Vec::new(),
             body: Vec::new(),
             void_ty,
+            bool_ty,
             u32_ty,
             f32_ty,
             vec4_ty,
@@ -352,12 +416,14 @@ impl Gm20bSpirvBuilder {
             ptr_out_vec4: None,
             ptr_out_f32: None,
             ptr_uni_f32: None,
+            bool_consts: [None; 2],
             u32_consts: BTreeMap::new(),
             f32_consts: BTreeMap::new(),
             cbuf_struct_types: BTreeMap::new(),
             cbuf_vars: BTreeMap::new(),
             glsl_ext,
             regs: [None; 255],
+            preds: [None; 7],
             entry_interface: Vec::new(),
         })
     }
@@ -365,6 +431,21 @@ impl Gm20bSpirvBuilder {
     fn alloc(&mut self) -> Result<u32, SpirvEmitError> {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).ok_or(SpirvEmitError::TooManyIds)?;
+        Ok(id)
+    }
+
+    fn const_bool(&mut self, value: bool) -> Result<u32, SpirvEmitError> {
+        let slot = usize::from(value);
+        if let Some(id) = self.bool_consts[slot] {
+            return Ok(id);
+        }
+        let id = self.alloc()?;
+        emit(
+            &mut self.constants,
+            if value { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE },
+            &[self.bool_ty, id],
+        );
+        self.bool_consts[slot] = Some(id);
         Ok(id)
     }
 
@@ -457,53 +538,152 @@ impl Gm20bSpirvBuilder {
         Ok(())
     }
 
-    fn reg_load(&mut self, reg: u8) -> Result<u32, SpirvEmitError> {
+    fn bitcast(&mut self, target_ty: u32, val: u32) -> Result<u32, SpirvEmitError> {
+        let out = self.alloc()?;
+        emit(&mut self.body, OP_BITCAST, &[target_ty, out, val]);
+        Ok(out)
+    }
+
+    fn reg_load_f32(&mut self, reg: u8) -> Result<u32, SpirvEmitError> {
         if reg == MAXWELL_RZ {
             return self.const_f32_bits(0);
         }
-        if let Some(id) = self.regs[usize::from(reg)] {
-            return Ok(id);
-        }
-        let zero = self.const_f32_bits(0)?;
-        Ok(zero)
-    }
-
-    fn reg_store(&mut self, reg: u8, value: u32) {
-        if reg != MAXWELL_RZ {
-            self.regs[usize::from(reg)] = Some(value);
+        match self.regs[usize::from(reg)] {
+            Some((id, true)) => Ok(id),
+            Some((id, false)) => self.bitcast(self.f32_ty, id),
+            None => self.const_f32_bits(0),
         }
     }
 
-    fn load_operand(&mut self, operand: Gm20bOperand) -> Result<u32, SpirvEmitError> {
+    fn reg_load_u32(&mut self, reg: u8) -> Result<u32, SpirvEmitError> {
+        if reg == MAXWELL_RZ {
+            return self.const_u32(0);
+        }
+        match self.regs[usize::from(reg)] {
+            Some((id, false)) => Ok(id),
+            Some((id, true)) => self.bitcast(self.u32_ty, id),
+            None => self.const_u32(0),
+        }
+    }
+
+    fn pred_load(&mut self, pred: Gm20bPredRef) -> Result<u32, SpirvEmitError> {
+        if pred.is_always_true() {
+            return self.const_bool(true);
+        }
+        if pred.is_always_false() {
+            return self.const_bool(false);
+        }
+        let raw_val = match self.preds[usize::from(pred.index & 7)] {
+            Some(id) => id,
+            None => self.const_bool(false)?,
+        };
+        if pred.inverted {
+            let out = self.alloc()?;
+            emit(&mut self.body, OP_LOGICAL_NOT, &[self.bool_ty, out, raw_val]);
+            Ok(out)
+        } else {
+            Ok(raw_val)
+        }
+    }
+
+    fn reg_store_guarded(
+        &mut self,
+        reg: u8,
+        value: u32,
+        is_f32: bool,
+        guard: Gm20bPredRef,
+    ) -> Result<(), SpirvEmitError> {
+        if reg == MAXWELL_RZ || guard.is_always_false() {
+            return Ok(());
+        }
+        let final_val = if guard.is_always_true() {
+            value
+        } else {
+            let cond = self.pred_load(guard)?;
+            let old = if is_f32 {
+                self.reg_load_f32(reg)?
+            } else {
+                self.reg_load_u32(reg)?
+            };
+            let ty = if is_f32 { self.f32_ty } else { self.u32_ty };
+            let out = self.alloc()?;
+            emit(&mut self.body, OP_SELECT, &[ty, out, cond, value, old]);
+            out
+        };
+        self.regs[usize::from(reg)] = Some((final_val, is_f32));
+        Ok(())
+    }
+
+    fn pred_store_guarded(
+        &mut self,
+        pred_idx: u8,
+        value: u32,
+        guard: Gm20bPredRef,
+    ) -> Result<(), SpirvEmitError> {
+        if pred_idx >= 7 || guard.is_always_false() {
+            return Ok(());
+        }
+        let final_val = if guard.is_always_true() {
+            value
+        } else {
+            let cond = self.pred_load(guard)?;
+            let old = match self.preds[usize::from(pred_idx)] {
+                Some(id) => id,
+                None => self.const_bool(false)?,
+            };
+            let out = self.alloc()?;
+            emit(&mut self.body, OP_SELECT, &[self.bool_ty, out, cond, value, old]);
+            out
+        };
+        self.preds[usize::from(pred_idx)] = Some(final_val);
+        Ok(())
+    }
+
+    fn load_cbuf_f32(&mut self, index: u8, word_offset: u32) -> Result<u32, SpirvEmitError> {
+        let Some(&cbuf_var) = self.cbuf_vars.get(&index) else {
+            return Err(SpirvEmitError::ConstantBufferOutOfRange {
+                index,
+                byte_offset: (word_offset as i32) * 4,
+            });
+        };
+        let ptr_f32 = self.ptr_type_uni_f32()?;
+        let member_zero = self.const_u32(0)?;
+        let vec4_idx = self.const_u32(word_offset / 4)?;
+        let comp_idx = self.const_u32(word_offset % 4)?;
+        let ptr = self.alloc()?;
+        emit(
+            &mut self.body,
+            OP_ACCESS_CHAIN,
+            &[ptr_f32, ptr, cbuf_var, member_zero, vec4_idx, comp_idx],
+        );
+        let loaded = self.alloc()?;
+        emit(&mut self.body, OP_LOAD, &[self.f32_ty, loaded, ptr]);
+        Ok(loaded)
+    }
+
+    fn load_operand_f32(&mut self, operand: Gm20bOperand) -> Result<u32, SpirvEmitError> {
         match operand {
-            Gm20bOperand::Register(reg) => self.reg_load(reg),
+            Gm20bOperand::Register(reg) => self.reg_load_f32(reg),
             Gm20bOperand::FloatBits(bits) => self.const_f32_bits(bits),
             Gm20bOperand::ConstantBuffer { index, word_offset } => {
-                let Some(&cbuf_var) = self.cbuf_vars.get(&index) else {
-                    return Err(SpirvEmitError::ConstantBufferOutOfRange {
-                        index,
-                        byte_offset: (word_offset as i32) * 4,
-                    });
-                };
-                let ptr_f32 = self.ptr_type_uni_f32()?;
-                let member_zero = self.const_u32(0)?;
-                let vec4_idx = self.const_u32(word_offset / 4)?;
-                let comp_idx = self.const_u32(word_offset % 4)?;
-                let ptr = self.alloc()?;
-                emit(
-                    &mut self.body,
-                    OP_ACCESS_CHAIN,
-                    &[ptr_f32, ptr, cbuf_var, member_zero, vec4_idx, comp_idx],
-                );
-                let loaded = self.alloc()?;
-                emit(&mut self.body, OP_LOAD, &[self.f32_ty, loaded, ptr]);
-                Ok(loaded)
+                self.load_cbuf_f32(index, word_offset)
+            }
+        }
+    }
+
+    fn load_operand_u32(&mut self, operand: Gm20bOperand) -> Result<u32, SpirvEmitError> {
+        match operand {
+            Gm20bOperand::Register(reg) => self.reg_load_u32(reg),
+            Gm20bOperand::FloatBits(bits) => self.const_u32(bits),
+            Gm20bOperand::ConstantBuffer { index, word_offset } => {
+                let f = self.load_cbuf_f32(index, word_offset)?;
+                self.bitcast(self.u32_ty, f)
             }
         }
     }
 
     fn load_float_src(&mut self, src: Gm20bFloatSrc) -> Result<u32, SpirvEmitError> {
-        let mut val = self.load_operand(src.operand)?;
+        let mut val = self.load_operand_f32(src.operand)?;
         if src.abs {
             let glsl = self.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
             let out = self.alloc()?;
@@ -533,25 +713,44 @@ impl Gm20bSpirvBuilder {
         );
         Ok(out)
     }
+
+    fn combine_bool(
+        &mut self,
+        combine: Gm20bBoolCombine,
+        lhs: u32,
+        rhs: u32,
+    ) -> Result<u32, SpirvEmitError> {
+        let opcode = match combine {
+            Gm20bBoolCombine::And => OP_LOGICAL_AND,
+            Gm20bBoolCombine::Or => OP_LOGICAL_OR,
+            Gm20bBoolCombine::Xor => OP_LOGICAL_NOT_EQUAL,
+        };
+        let out = self.alloc()?;
+        emit(&mut self.body, opcode, &[self.bool_ty, out, lhs, rhs]);
+        Ok(out)
+    }
 }
 
-/// Emits validated SPIR-V 1.3 for a verified single-block Switch GM20B Vertex
-/// or Fragment program IR produced by `maxwell_gm20b_graphics`.
+/// Emits validated SPIR-V 1.3 for a verified single-block predicated Switch GM20B
+/// Vertex or Fragment program IR produced by `maxwell_gm20b_graphics`.
 pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModule, SpirvEmitError> {
     if !matches!(ir.stage, ShaderStage::Vertex | ShaderStage::Fragment) {
         return Err(SpirvEmitError::UnsupportedStage(ir.stage));
     }
 
-    let needs_glsl = ir.ops.iter().any(|op| match op {
-        Gm20bGraphicsOp::FAdd { a, b, saturate, .. } => {
-            *saturate || a.abs || b.abs
+    let needs_glsl = ir.ops.iter().any(|g| match g.op {
+        Gm20bGraphicsOp::FAdd { a, b, saturate, .. }
+        | Gm20bGraphicsOp::FMul { a, b, saturate, .. } => saturate || a.abs || b.abs,
+        Gm20bGraphicsOp::FFma { .. } | Gm20bGraphicsOp::FMnMx { .. } => true,
+        Gm20bGraphicsOp::Mufu { op, src, saturate, .. } => {
+            op != Gm20bMufuOp::Rcp || src.abs || saturate
         }
-        Gm20bGraphicsOp::FMul { a, b, saturate, .. } => {
-            *saturate || a.abs || b.abs
+        Gm20bGraphicsOp::F2f { src, round, saturate, .. } => {
+            round != Gm20bF2fRound::None || src.abs || saturate
         }
-        Gm20bGraphicsOp::FFma { .. } => true,
+        Gm20bGraphicsOp::FSetp { a, b, .. } => a.abs || b.abs,
         Gm20bGraphicsOp::LoadFragCoord { saturate, .. }
-        | Gm20bGraphicsOp::InterpolateGeneric { saturate, .. } => *saturate,
+        | Gm20bGraphicsOp::InterpolateGeneric { saturate, .. } => saturate,
         _ => false,
     });
 
@@ -658,8 +857,12 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     let mut vs_generic_vals: BTreeMap<u8, [Option<u32>; 4]> = BTreeMap::new();
     let mut frag_coord_w: Option<u32> = None;
 
-    for op in &ir.ops {
-        match *op {
+    for guarded in &ir.ops {
+        let guard = guarded.guard;
+        if guard.is_always_false() {
+            continue;
+        }
+        match guarded.op {
             Gm20bGraphicsOp::LoadVertexGeneric {
                 dst,
                 location,
@@ -673,7 +876,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                     let comp = u32::from(first_component + i);
                     let extracted = b.alloc()?;
                     emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.f32_ty, extracted, vec_val, comp]);
-                    b.reg_store(dst + i, extracted);
+                    b.reg_store_guarded(dst + i, extracted, true, guard)?;
                 }
             }
             Gm20bGraphicsOp::StoreVertexOutput { src, target, count } => {
@@ -681,7 +884,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                     let val = if src == MAXWELL_RZ {
                         b.const_f32_bits(0)?
                     } else {
-                        b.reg_load(src + i)?
+                        b.reg_load_f32(src + i)?
                     };
                     match target {
                         Gm20bAttrTarget::Position { first_component } => {
@@ -710,7 +913,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                     &[b.f32_ty, extracted, fc, u32::from(component)],
                 );
                 let res = b.maybe_saturate(extracted, saturate)?;
-                b.reg_store(dst, res);
+                b.reg_store_guarded(dst, res, true, guard)?;
             }
             Gm20bGraphicsOp::InterpolateGeneric {
                 dst,
@@ -760,7 +963,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                         let scaled = b.alloc()?;
                         emit(&mut b.body, OP_FMUL, &[b.f32_ty, scaled, base_val, rcp_w]);
                         emit(&mut b.annotations, OP_DECORATE, &[scaled, DECORATION_NO_CONTRACTION]);
-                        let w_val = b.reg_load(w_reg)?;
+                        let w_val = b.reg_load_f32(w_reg)?;
                         let mul = b.alloc()?;
                         emit(&mut b.body, OP_FMUL, &[b.f32_ty, mul, scaled, w_val]);
                         emit(&mut b.annotations, OP_DECORATE, &[mul, DECORATION_NO_CONTRACTION]);
@@ -768,11 +971,24 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                     }
                 };
                 let res = b.maybe_saturate(interp_val, saturate)?;
-                b.reg_store(dst, res);
+                b.reg_store_guarded(dst, res, true, guard)?;
+            }
+            Gm20bGraphicsOp::Kill => {
+                if ir.stage != ShaderStage::Fragment {
+                    return Err(SpirvEmitError::UnsupportedOperation);
+                }
+                let cond = b.pred_load(guard)?;
+                let kill_lbl = b.alloc()?;
+                let merge_lbl = b.alloc()?;
+                emit(&mut b.body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
+                emit(&mut b.body, OP_BRANCH_CONDITIONAL, &[cond, kill_lbl, merge_lbl]);
+                emit(&mut b.body, OP_LABEL, &[kill_lbl]);
+                emit(&mut b.body, OP_KILL, &[]);
+                emit(&mut b.body, OP_LABEL, &[merge_lbl]);
             }
             Gm20bGraphicsOp::Mov { dst, src } => {
-                let val = b.load_operand(src)?;
-                b.reg_store(dst, val);
+                let val = b.load_operand_f32(src)?;
+                b.reg_store_guarded(dst, val, true, guard)?;
             }
             Gm20bGraphicsOp::FAdd { dst, a, b: rhs, saturate } => {
                 let a_id = b.load_float_src(a)?;
@@ -781,7 +997,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 emit(&mut b.body, OP_FADD, &[b.f32_ty, sum, a_id, b_id]);
                 emit(&mut b.annotations, OP_DECORATE, &[sum, DECORATION_NO_CONTRACTION]);
                 let res = b.maybe_saturate(sum, saturate)?;
-                b.reg_store(dst, res);
+                b.reg_store_guarded(dst, res, true, guard)?;
             }
             Gm20bGraphicsOp::FMul { dst, a, b: rhs, saturate } => {
                 let a_id = b.load_float_src(a)?;
@@ -790,7 +1006,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 emit(&mut b.body, OP_FMUL, &[b.f32_ty, prod, a_id, b_id]);
                 emit(&mut b.annotations, OP_DECORATE, &[prod, DECORATION_NO_CONTRACTION]);
                 let res = b.maybe_saturate(prod, saturate)?;
-                b.reg_store(dst, res);
+                b.reg_store_guarded(dst, res, true, guard)?;
             }
             Gm20bGraphicsOp::FFma {
                 dst,
@@ -811,7 +1027,254 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 );
                 emit(&mut b.annotations, OP_DECORATE, &[fma, DECORATION_NO_CONTRACTION]);
                 let res = b.maybe_saturate(fma, saturate)?;
-                b.reg_store(dst, res);
+                b.reg_store_guarded(dst, res, true, guard)?;
+            }
+            Gm20bGraphicsOp::Mufu { dst, op, src, saturate } => {
+                let x = b.load_float_src(src)?;
+                let raw_out = if op == Gm20bMufuOp::Rcp {
+                    let one = b.const_f32_bits(1.0_f32.to_bits())?;
+                    let div = b.alloc()?;
+                    emit(&mut b.body, OP_FDIV, &[b.f32_ty, div, one, x]);
+                    emit(&mut b.annotations, OP_DECORATE, &[div, DECORATION_NO_CONTRACTION]);
+                    div
+                } else {
+                    let glsl = b.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
+                    let ext_op = match op {
+                        Gm20bMufuOp::Cos => GLSL_STD_450_COS,
+                        Gm20bMufuOp::Sin => GLSL_STD_450_SIN,
+                        Gm20bMufuOp::Ex2 => GLSL_STD_450_EXP2,
+                        Gm20bMufuOp::Lg2 => GLSL_STD_450_LOG2,
+                        Gm20bMufuOp::Rsq => GLSL_STD_450_INVERSE_SQRT,
+                        Gm20bMufuOp::Sqrt => GLSL_STD_450_SQRT,
+                        Gm20bMufuOp::Rcp => unreachable!(),
+                    };
+                    let out = b.alloc()?;
+                    emit(&mut b.body, OP_EXT_INST, &[b.f32_ty, out, glsl, ext_op, x]);
+                    out
+                };
+                let res = b.maybe_saturate(raw_out, saturate)?;
+                b.reg_store_guarded(dst, res, true, guard)?;
+            }
+            Gm20bGraphicsOp::FMnMx {
+                dst,
+                a,
+                b: rhs,
+                min_pred,
+            } => {
+                let a_id = b.load_float_src(a)?;
+                let b_id = b.load_float_src(rhs)?;
+                let glsl = b.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
+                let res = if min_pred.is_always_true() {
+                    let out = b.alloc()?;
+                    emit(&mut b.body, OP_EXT_INST, &[b.f32_ty, out, glsl, GLSL_STD_450_NMIN, a_id, b_id]);
+                    out
+                } else if min_pred.is_always_false() {
+                    let out = b.alloc()?;
+                    emit(&mut b.body, OP_EXT_INST, &[b.f32_ty, out, glsl, GLSL_STD_450_NMAX, a_id, b_id]);
+                    out
+                } else {
+                    let mn = b.alloc()?;
+                    emit(&mut b.body, OP_EXT_INST, &[b.f32_ty, mn, glsl, GLSL_STD_450_NMIN, a_id, b_id]);
+                    let mx = b.alloc()?;
+                    emit(&mut b.body, OP_EXT_INST, &[b.f32_ty, mx, glsl, GLSL_STD_450_NMAX, a_id, b_id]);
+                    let sel_p = b.pred_load(min_pred)?;
+                    let out = b.alloc()?;
+                    emit(&mut b.body, OP_SELECT, &[b.f32_ty, out, sel_p, mn, mx]);
+                    out
+                };
+                b.reg_store_guarded(dst, res, true, guard)?;
+            }
+            Gm20bGraphicsOp::F2f { dst, src, round, saturate } => {
+                let x = b.load_float_src(src)?;
+                let rounded = match round {
+                    Gm20bF2fRound::None => x,
+                    Gm20bF2fRound::RoundEven => {
+                        let glsl = b.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
+                        let out = b.alloc()?;
+                        emit(&mut b.body, OP_EXT_INST, &[b.f32_ty, out, glsl, GLSL_STD_450_ROUND_EVEN, x]);
+                        out
+                    }
+                    Gm20bF2fRound::Floor => {
+                        let glsl = b.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
+                        let out = b.alloc()?;
+                        emit(&mut b.body, OP_EXT_INST, &[b.f32_ty, out, glsl, GLSL_STD_450_FLOOR, x]);
+                        out
+                    }
+                    Gm20bF2fRound::Ceil => {
+                        let glsl = b.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
+                        let out = b.alloc()?;
+                        emit(&mut b.body, OP_EXT_INST, &[b.f32_ty, out, glsl, GLSL_STD_450_CEIL, x]);
+                        out
+                    }
+                    Gm20bF2fRound::Trunc => {
+                        let glsl = b.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
+                        let out = b.alloc()?;
+                        emit(&mut b.body, OP_EXT_INST, &[b.f32_ty, out, glsl, GLSL_STD_450_TRUNC, x]);
+                        out
+                    }
+                };
+                let res = b.maybe_saturate(rounded, saturate)?;
+                b.reg_store_guarded(dst, res, true, guard)?;
+            }
+            Gm20bGraphicsOp::IAdd { dst, a, a_neg, b: rhs, b_neg } => {
+                let mut a_id = b.load_operand_u32(a)?;
+                if a_neg {
+                    let neg = b.alloc()?;
+                    emit(&mut b.body, OP_SNEGATE, &[b.u32_ty, neg, a_id]);
+                    a_id = neg;
+                }
+                let mut b_id = b.load_operand_u32(rhs)?;
+                if b_neg {
+                    let neg = b.alloc()?;
+                    emit(&mut b.body, OP_SNEGATE, &[b.u32_ty, neg, b_id]);
+                    b_id = neg;
+                }
+                let sum = b.alloc()?;
+                emit(&mut b.body, OP_IADD, &[b.u32_ty, sum, a_id, b_id]);
+                b.reg_store_guarded(dst, sum, false, guard)?;
+            }
+            Gm20bGraphicsOp::IMul { dst, a, b: rhs } => {
+                let a_id = b.load_operand_u32(a)?;
+                let b_id = b.load_operand_u32(rhs)?;
+                let prod = b.alloc()?;
+                emit(&mut b.body, OP_IMUL, &[b.u32_ty, prod, a_id, b_id]);
+                b.reg_store_guarded(dst, prod, false, guard)?;
+            }
+            Gm20bGraphicsOp::Lop { dst, op, a, a_inv, b: rhs, b_inv } => {
+                let mut a_id = b.load_operand_u32(a)?;
+                if a_inv {
+                    let out = b.alloc()?;
+                    emit(&mut b.body, OP_NOT, &[b.u32_ty, out, a_id]);
+                    a_id = out;
+                }
+                let mut b_id = b.load_operand_u32(rhs)?;
+                if b_inv {
+                    let out = b.alloc()?;
+                    emit(&mut b.body, OP_NOT, &[b.u32_ty, out, b_id]);
+                    b_id = out;
+                }
+                let res = match op {
+                    Gm20bLopOp::PassB => b_id,
+                    Gm20bLopOp::And => {
+                        let out = b.alloc()?;
+                        emit(&mut b.body, OP_BITWISE_AND, &[b.u32_ty, out, a_id, b_id]);
+                        out
+                    }
+                    Gm20bLopOp::Or => {
+                        let out = b.alloc()?;
+                        emit(&mut b.body, OP_BITWISE_OR, &[b.u32_ty, out, a_id, b_id]);
+                        out
+                    }
+                    Gm20bLopOp::Xor => {
+                        let out = b.alloc()?;
+                        emit(&mut b.body, OP_BITWISE_XOR, &[b.u32_ty, out, a_id, b_id]);
+                        out
+                    }
+                };
+                b.reg_store_guarded(dst, res, false, guard)?;
+            }
+            Gm20bGraphicsOp::FSetp {
+                p_dst,
+                q_dst,
+                cmp,
+                combine,
+                comb_pred,
+                a,
+                b: rhs,
+            } => {
+                let a_id = b.load_float_src(a)?;
+                let b_id = b.load_float_src(rhs)?;
+                let cmp_id = match cmp {
+                    Gm20bFloatCmp::False => b.const_bool(false)?,
+                    Gm20bFloatCmp::True => b.const_bool(true)?,
+                    other => {
+                        let opcode = match other {
+                            Gm20bFloatCmp::Lt => OP_FORD_LESS_THAN,
+                            Gm20bFloatCmp::Eq => OP_FORD_EQUAL,
+                            Gm20bFloatCmp::Le => OP_FORD_LESS_THAN_EQUAL,
+                            Gm20bFloatCmp::Gt => OP_FORD_GREATER_THAN,
+                            Gm20bFloatCmp::Ne => OP_FORD_NOT_EQUAL,
+                            Gm20bFloatCmp::Ge => OP_FORD_GREATER_THAN_EQUAL,
+                            Gm20bFloatCmp::Num => OP_ORDERED,
+                            Gm20bFloatCmp::Nan => OP_UNORDERED,
+                            Gm20bFloatCmp::Ltu => OP_FUNORD_LESS_THAN,
+                            Gm20bFloatCmp::Equ => OP_FUNORD_EQUAL,
+                            Gm20bFloatCmp::Leu => OP_FUNORD_LESS_THAN_EQUAL,
+                            Gm20bFloatCmp::Gtu => OP_FUNORD_GREATER_THAN,
+                            Gm20bFloatCmp::Neu => OP_FUNORD_NOT_EQUAL,
+                            Gm20bFloatCmp::Geu => OP_FUNORD_GREATER_THAN_EQUAL,
+                            Gm20bFloatCmp::False | Gm20bFloatCmp::True => unreachable!(),
+                        };
+                        let out = b.alloc()?;
+                        emit(&mut b.body, opcode, &[b.bool_ty, out, a_id, b_id]);
+                        out
+                    }
+                };
+                let c_id = b.pred_load(comb_pred)?;
+                if p_dst < 7 {
+                    let p_val = b.combine_bool(combine, cmp_id, c_id)?;
+                    b.pred_store_guarded(p_dst, p_val, guard)?;
+                }
+                if q_dst < 7 {
+                    let inv = b.alloc()?;
+                    emit(&mut b.body, OP_LOGICAL_NOT, &[b.bool_ty, inv, cmp_id]);
+                    let q_val = b.combine_bool(combine, inv, c_id)?;
+                    b.pred_store_guarded(q_dst, q_val, guard)?;
+                }
+            }
+            Gm20bGraphicsOp::ISetp {
+                p_dst,
+                q_dst,
+                cmp,
+                signed,
+                combine,
+                comb_pred,
+                a,
+                b: rhs,
+            } => {
+                let a_id = b.load_operand_u32(a)?;
+                let b_id = b.load_operand_u32(rhs)?;
+                let cmp_id = match cmp {
+                    Gm20bIntCmp::False => b.const_bool(false)?,
+                    Gm20bIntCmp::True => b.const_bool(true)?,
+                    other => {
+                        let opcode = match (other, signed) {
+                            (Gm20bIntCmp::Eq, _) => OP_IEQUAL,
+                            (Gm20bIntCmp::Ne, _) => OP_INOT_EQUAL,
+                            (Gm20bIntCmp::Lt, true) => OP_SLESS_THAN,
+                            (Gm20bIntCmp::Lt, false) => OP_ULESS_THAN,
+                            (Gm20bIntCmp::Le, true) => OP_SLESS_THAN_EQUAL,
+                            (Gm20bIntCmp::Le, false) => OP_ULESS_THAN_EQUAL,
+                            (Gm20bIntCmp::Gt, true) => OP_SGREATER_THAN,
+                            (Gm20bIntCmp::Gt, false) => OP_UGREATER_THAN,
+                            (Gm20bIntCmp::Ge, true) => OP_SGREATER_THAN_EQUAL,
+                            (Gm20bIntCmp::Ge, false) => OP_UGREATER_THAN_EQUAL,
+                            (Gm20bIntCmp::False | Gm20bIntCmp::True, _) => unreachable!(),
+                        };
+                        let out = b.alloc()?;
+                        emit(&mut b.body, opcode, &[b.bool_ty, out, a_id, b_id]);
+                        out
+                    }
+                };
+                let c_id = b.pred_load(comb_pred)?;
+                if p_dst < 7 {
+                    let p_val = b.combine_bool(combine, cmp_id, c_id)?;
+                    b.pred_store_guarded(p_dst, p_val, guard)?;
+                }
+                if q_dst < 7 {
+                    let inv = b.alloc()?;
+                    emit(&mut b.body, OP_LOGICAL_NOT, &[b.bool_ty, inv, cmp_id]);
+                    let q_val = b.combine_bool(combine, inv, c_id)?;
+                    b.pred_store_guarded(q_dst, q_val, guard)?;
+                }
+            }
+            Gm20bGraphicsOp::Sel { dst, a, b: rhs, pred } => {
+                let cond = b.pred_load(pred)?;
+                let a_id = b.load_operand_f32(a)?;
+                let b_id = b.load_operand_f32(rhs)?;
+                let out = b.alloc()?;
+                emit(&mut b.body, OP_SELECT, &[b.f32_ty, out, cond, a_id, b_id]);
+                b.reg_store_guarded(dst, out, true, guard)?;
             }
         }
     }
@@ -855,7 +1318,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 let mut ids = [0u32; 4];
                 for c in 0..4 {
                     ids[c] = match comps[c] {
-                        Some(gpr) => b.reg_load(gpr)?,
+                        Some(gpr) => b.reg_load_f32(gpr)?,
                         None => b.const_f32_bits(0)?,
                     };
                 }
@@ -868,7 +1331,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 emit(&mut b.body, OP_STORE, &[var, vec_val]);
             }
             if let (Some(var), Some(depth_gpr)) = (out_depth_var, ir.fragment_depth_register) {
-                let depth_val = b.reg_load(depth_gpr)?;
+                let depth_val = b.reg_load_f32(depth_gpr)?;
                 emit(&mut b.body, OP_STORE, &[var, depth_val]);
             }
         }
@@ -964,6 +1427,7 @@ mod tests {
     use super::*;
     use crate::maxwell_gm20b_graphics::{
         build_gm20b_passthrough_program_pair, decode_and_lower_gm20b_graphics_program, encode,
+        MAXWELL_PT,
     };
     use crate::maxwell_sph::{
         MaxwellSphHeader, ATTR_OFFSET_GENERIC_BASE, ATTR_OFFSET_POSITION_BASE,
@@ -1131,6 +1595,77 @@ mod tests {
         assert!(decs.iter().any(|d| d.len() == 3 && d[1] == DECORATION_BUILT_IN && d[2] == BUILT_IN_FRAG_COORD));
         assert!(decs.iter().any(|d| d.len() == 3 && d[1] == DECORATION_BUILT_IN && d[2] == BUILT_IN_FRAG_DEPTH));
         validate_with_spirv_tools(&fs_spv, "gm20b-fs-perspective-flat-depth").unwrap();
+    }
+
+    #[test]
+    fn gm20b_step_4b_alu_predication_and_kil_emit_valid_spirv() {
+        let mut fs_in = [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        fs_in[0] = [SphInterpMode::ScreenLinear; 4];
+        let mut fs_out = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        fs_out[0] = [true; 4];
+        let mut fs_sph = MaxwellSphHeader::pixel_with_io([false; 4], fs_in, fs_out, false);
+        fs_sph.kills_pixels = true;
+        let fs_bytes = encode::pack_program(
+            &fs_sph,
+            &[
+                encode::ipa(0, ATTR_OFFSET_GENERIC_BASE, 0, MAXWELL_RZ, false),
+                encode::ipa(1, ATTR_OFFSET_GENERIC_BASE + 4, 0, MAXWELL_RZ, false),
+                encode::ipa(2, ATTR_OFFSET_GENERIC_BASE + 8, 0, MAXWELL_RZ, false),
+                encode::ipa(3, ATTR_OFFSET_GENERIC_BASE + 12, 0, MAXWELL_RZ, false),
+                // MUFU ops
+                encode::mufu(4, 0, Gm20bMufuOp::Cos, false),
+                encode::mufu(5, 1, Gm20bMufuOp::Sin, false),
+                encode::mufu(6, 2, Gm20bMufuOp::Ex2, false),
+                encode::mufu(7, 4, Gm20bMufuOp::Lg2, false),
+                encode::mufu(8, 5, Gm20bMufuOp::Rcp, false),
+                encode::mufu(9, 6, Gm20bMufuOp::Rsq, false),
+                encode::mufu(10, 7, Gm20bMufuOp::Sqrt, true),
+                // FMNMX: min (PT), max (!PT), predicated (P0)
+                encode::fsetp_reg(0, 1, Gm20bFloatCmp::Lt, 0, 1),
+                encode::fmnmx_reg(11, 8, 9, MAXWELL_PT, false),
+                encode::fmnmx_reg(12, 8, 9, MAXWELL_PT, true),
+                encode::fmnmx_reg(13, 11, 12, 0, false),
+                // F2F rounding modes
+                encode::f2f_f32_reg(14, 13, 4, false), // round
+                encode::f2f_f32_reg(15, 14, 5, false), // floor
+                encode::f2f_f32_reg(16, 15, 6, false), // ceil
+                encode::f2f_f32_reg(17, 16, 7, true),  // trunc.sat
+                // Integer / bitwise + ISETP + SEL
+                encode::iadd_reg(18, 0, 1),
+                encode::iadd32i(19, 18, 7),
+                encode::imul_reg(20, 18, 19),
+                encode::lop_reg(21, 0, 19, 20), // AND
+                encode::lop_reg(22, 1, 21, 18), // OR
+                encode::lop_reg(23, 2, 22, 20), // XOR
+                encode::isetp_reg(2, 3, Gm20bIntCmp::Gt, true, 20, 23),
+                encode::isetp_reg(4, MAXWELL_PT, Gm20bIntCmp::Ne, false, 21, 22),
+                encode::sel_reg(0, 10, 17, 2, false),
+                // Predicated ALU/MOV and predicated KIL discard
+                encode::with_pred(encode::fadd_reg(1, 1, 4), 0, false),
+                encode::with_pred(encode::mov_reg(2, 13), 4, true),
+                encode::kil_pred(0, false),
+                encode::exit_al(),
+            ],
+        );
+        let fs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs_bytes).unwrap();
+        let fs_spv = emit_gm20b_graphics_spirv(&fs_ir).unwrap();
+        assert_eq!(fs_spv.validate(), Ok(()));
+        assert_eq!(find_opcodes(fs_spv.words(), OP_SELECTION_MERGE).len(), 1);
+        assert_eq!(find_opcodes(fs_spv.words(), OP_BRANCH_CONDITIONAL).len(), 1);
+        assert_eq!(find_opcodes(fs_spv.words(), OP_KILL).len(), 1);
+        assert!(!find_opcodes(fs_spv.words(), OP_BITCAST).is_empty());
+        assert!(!find_opcodes(fs_spv.words(), OP_SELECT).is_empty());
+        assert!(!find_opcodes(fs_spv.words(), OP_EXT_INST).is_empty());
+        assert!(!find_opcodes(fs_spv.words(), OP_FDIV).is_empty());
+        assert!(!find_opcodes(fs_spv.words(), OP_IADD).is_empty());
+        assert!(!find_opcodes(fs_spv.words(), OP_IMUL).is_empty());
+        assert!(!find_opcodes(fs_spv.words(), OP_BITWISE_AND).is_empty());
+        assert!(!find_opcodes(fs_spv.words(), OP_BITWISE_OR).is_empty());
+        assert!(!find_opcodes(fs_spv.words(), OP_BITWISE_XOR).is_empty());
+        // Check merge target label exists and every emitted ID header stays bounded.
+        let merge_target = find_opcodes(fs_spv.words(), OP_SELECTION_MERGE)[0][0];
+        assert!(find_opcodes(fs_spv.words(), OP_LABEL).iter().any(|l| l[0] == merge_target));
+        validate_with_spirv_tools(&fs_spv, "gm20b-fs-step4b-alu-pred-kil").unwrap();
     }
 
     #[test]
