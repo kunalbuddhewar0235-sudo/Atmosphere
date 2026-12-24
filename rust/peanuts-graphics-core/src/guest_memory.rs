@@ -2319,6 +2319,65 @@ mod tests {
         assert_eq!(memory.read_u64(0x1000).unwrap(), 11);
     }
     #[test]
+    fn batched_gpu_attachment_writeback_shares_one_region_revision() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let identity = memory.region_identity(0x1000, 4).unwrap();
+        let initial_revision = memory.read_revision(0x1000, 4).unwrap();
+        let red = [0x11, 0x22, 0x33, 0x44];
+        let blue = [0xaa, 0xbb, 0xcc, 0xdd];
+        let writes = [
+            (identity, 0x1000, initial_revision, red.as_slice()),
+            (identity, 0x1100, initial_revision, blue.as_slice()),
+        ];
+
+        let revisions = memory
+            .write_many_with_expected_revision_in_regions(&writes)
+            .unwrap();
+        assert_eq!(revisions, vec![initial_revision + 1; 2]);
+        assert_eq!(memory.read_revision(0x1000, 4).unwrap(), initial_revision + 1);
+        let mut observed_red = [0; 4];
+        let mut observed_blue = [0; 4];
+        memory.read(0x1000, &mut observed_red).unwrap();
+        memory.read(0x1100, &mut observed_blue).unwrap();
+        assert_eq!(observed_red, red);
+        assert_eq!(observed_blue, blue);
+    }
+
+    #[test]
+    fn batched_gpu_attachment_writeback_rejects_stale_or_overlapping_ranges_atomically() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x5a; PAGE_SIZE])).unwrap();
+        let identity = memory.region_identity(0x1000, 8).unwrap();
+        let revision = memory.read_revision(0x1000, 8).unwrap();
+        let first = [1, 2, 3, 4];
+        let second = [5, 6, 7, 8];
+
+        let stale = [
+            (identity, 0x1000, revision, first.as_slice()),
+            (identity, 0x1100, revision + 1, second.as_slice()),
+        ];
+        assert_eq!(
+            memory.write_many_with_expected_revision_in_regions(&stale),
+            Err(MemoryError::StaleMappingIdentity),
+        );
+
+        let overlapping = [
+            (identity, 0x1000, revision, first.as_slice()),
+            (identity, 0x1002, revision, second.as_slice()),
+        ];
+        assert_eq!(
+            memory.write_many_with_expected_revision_in_regions(&overlapping),
+            Err(MemoryError::InvalidInput),
+        );
+
+        let mut observed = [0; 8];
+        memory.read(0x1000, &mut observed).unwrap();
+        assert_eq!(observed, [0x5a; 8]);
+        assert_eq!(memory.read_revision(0x1000, 8).unwrap(), revision);
+    }
+
+    #[test]
     fn remapping_same_guest_address_gets_a_new_region_identity() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
         memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x11; 4])).unwrap();
