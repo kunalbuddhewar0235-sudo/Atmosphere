@@ -1253,6 +1253,34 @@ impl GuestProcessSessionCoordinator {
         )?)
     }
 
+    /// Write one exact GPU-mapped guest range only when the allocation
+    /// identity and content revision still match the snapshot captured before
+    /// Vulkan rendering. The process-owned GuestMemory write bumps its revision.
+    pub fn write_guest_gpu_memory_with_expected_identity(
+        &mut self,
+        token: &GuestProcessToken,
+        guest_gpu_va: u64,
+        expected: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+        expected_revision: u64,
+        input: &[u8],
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        if input.is_empty() {
+            return Err(GuestProcessCoordinatorError::GpuMemoryMap(
+                GuestGpuMemoryMapError::InvalidArgument,
+            ));
+        }
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space_mut()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(record.gpu_memory_map.write_with_expected_identity_and_revision(
+            memory, guest_gpu_va, expected, expected_revision, input,
+        )?)
+    }
+
     /// Decode one guest FIFO_DMA pushbuffer into process-owned B197 draw and
     /// render state. The returned writes remain ordered for the subsequent
     /// GPU-method/launch decoder. This does not imply that unknown methods are
