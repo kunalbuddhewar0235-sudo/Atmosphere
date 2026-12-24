@@ -676,6 +676,23 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    /// Write a GPU-backed guest surface after its real Vulkan fence completes.
+    /// Both mapping generation and source revision are revalidated atomically.
+    pub fn write_guest_gpu_memory_with_expected_identity(
+        &mut self,
+        guest_gpu_va: u64,
+        expected: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+        expected_revision: u64,
+        input: &[u8],
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.write_guest_gpu_memory_with_expected_identity(
+            &self.token, guest_gpu_va, expected, expected_revision, input,
+        )?)
+    }
+
     /// Open one NvDrv device in this authenticated title's process-owned
     /// descriptor namespace. Guest HIPC and the Android ABI share this table.
     pub fn nvdrv_open(
@@ -1790,6 +1807,10 @@ pub(crate) mod tests {
 impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for AuthenticatedTitleRuntime {
     type Error = AuthenticatedTitleRuntimeError;
 
+    fn session_identity(&self) -> (u64, u64) {
+        self.token.session_identity()
+    }
+
     fn identity_and_revision(
         &self,
         guest_gpu_va: u64,
@@ -1805,6 +1826,20 @@ impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for Authentica
         output: &mut [u8],
     ) -> Result<u64, Self::Error> {
         self.read_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, output)
+    }
+}
+
+impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryWriter for AuthenticatedTitleRuntime {
+    fn write_with_expected_identity_and_revision(
+        &mut self,
+        guest_gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        expected_revision: u64,
+        input: &[u8],
+    ) -> Result<u64, Self::Error> {
+        self.write_guest_gpu_memory_with_expected_identity(
+            guest_gpu_va, expected, expected_revision, input,
+        )
     }
 }
 
