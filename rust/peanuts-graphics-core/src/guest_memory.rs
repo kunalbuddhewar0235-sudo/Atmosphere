@@ -1771,6 +1771,82 @@ impl GuestMemory {
         self.write(address, &value.to_le_bytes())?;
         Ok(true)
     }
+
+    /// Naturally aligned exclusive read supporting 1, 2, 4, 8, or 16-byte
+    /// AArch64 `LDXR*`/`LDAXR*`/`LDXP`/`LDAXP` accesses against one mapping's
+    /// monotonic `write_version`.
+    pub fn load_exclusive_bytes(
+        &self,
+        address: u64,
+        out: &mut [u8],
+    ) -> Result<u64, MemoryError> {
+        let len = out.len();
+        if !matches!(len, 1 | 2 | 4 | 8 | 16) || (address & ((len as u64) - 1)) != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        if let Some((base, region_offset)) =
+            self.single_span_region(address, len, true, false, false)?
+        {
+            self.copy_region_range(base, region_offset, out)?;
+            let version = self
+                .regions
+                .get(&base)
+                .ok_or(MemoryError::MissingMapping)?
+                .write_version;
+            return Ok(version);
+        }
+        let spans = self.range_regions(address, len, true, false, false)?;
+        if spans.len() != 1 {
+            return Err(MemoryError::InvalidInput);
+        }
+        self.copy_from_spans(&spans, out)?;
+        let (base, _, _) = spans[0];
+        let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+        Ok(region.write_version)
+    }
+
+    /// Naturally aligned exclusive write supporting 1, 2, 4, 8, or 16-byte
+    /// AArch64 `STXR*`/`STLXR*`/`STXP`/`STLXP` accesses; succeeds only when
+    /// `write_version` matches `expected_version`.
+    pub fn store_exclusive_bytes(
+        &mut self,
+        address: u64,
+        expected_version: u64,
+        bytes: &[u8],
+    ) -> Result<bool, MemoryError> {
+        let len = bytes.len();
+        if !matches!(len, 1 | 2 | 4 | 8 | 16) || (address & ((len as u64) - 1)) != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        if let Some((base, region_offset)) =
+            self.single_span_region(address, len, false, true, false)?
+        {
+            let version = self
+                .regions
+                .get(&base)
+                .ok_or(MemoryError::MissingMapping)?
+                .write_version;
+            if version != expected_version {
+                return Ok(false);
+            }
+            if self.write_existing_region_range(base, region_offset, bytes)? {
+                return Ok(true);
+            }
+            self.write(address, bytes)?;
+            return Ok(true);
+        }
+        let spans = self.range_regions(address, len, false, true, false)?;
+        if spans.len() != 1 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let (base, _, _) = spans[0];
+        let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+        if region.write_version != expected_version {
+            return Ok(false);
+        }
+        self.write(address, bytes)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

@@ -52,13 +52,13 @@ impl A64State {
     fn read_x(&self, register: u32) -> u64 {
         if register == 31 { 0 } else { self.x[register as usize] }
     }
-    fn write_x(&mut self, register: u32, value: u64, is_64: bool) {
+    pub(crate) fn write_x(&mut self, register: u32, value: u64, is_64: bool) {
         if register != 31 {
             self.x[register as usize] = if is_64 { value } else { value as u32 as u64 };
         }
     }
 
-    fn read_general(&self, register: u32, is_64: bool, allow_sp: bool) -> u64 {
+    pub(crate) fn read_general(&self, register: u32, is_64: bool, allow_sp: bool) -> u64 {
         if register == 31 {
             if allow_sp { self.sp } else { 0 }
         } else if is_64 {
@@ -68,7 +68,7 @@ impl A64State {
         }
     }
 
-    fn write_general(&mut self, register: u32, value: u64, is_64: bool, allow_sp: bool) {
+    pub(crate) fn write_general(&mut self, register: u32, value: u64, is_64: bool, allow_sp: bool) {
         let value = if is_64 { value } else { u64::from(value as u32) };
         if register == 31 {
             if allow_sp { self.sp = value; }
@@ -77,7 +77,7 @@ impl A64State {
         }
     }
 
-    fn set_nzcv(&mut self, result: u64, carry: bool, overflow: bool, is_64: bool) {
+    pub(crate) fn set_nzcv(&mut self, result: u64, carry: bool, overflow: bool, is_64: bool) {
         let sign_bit = if is_64 { 1u64 << 63 } else { 1u64 << 31 };
         let mask = width_mask(is_64);
         let result = result & mask;
@@ -89,7 +89,7 @@ impl A64State {
         self.pstate = (self.pstate & 0x0fff_ffff) | flags;
     }
 
-    fn arithmetic(
+    pub(crate) fn arithmetic(
         &mut self,
         left: u64,
         right: u64,
@@ -124,12 +124,12 @@ impl A64State {
 struct Reservation { address: u64, write_version: u64 }
 
 
-fn sign_extend(value: u64, bits: u32) -> i64 {
+pub(crate) fn sign_extend(value: u64, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((value << shift) as i64) >> shift
 }
 
-fn width_mask(is_64: bool) -> u64 {
+pub(crate) fn width_mask(is_64: bool) -> u64 {
     if is_64 { u64::MAX } else { u64::from(u32::MAX) }
 }
 
@@ -169,7 +169,7 @@ fn shift_operand(value: u64, shift_type: u32, amount: u32, is_64: bool) -> Optio
     Some((result, carry))
 }
 
-fn condition_passed(condition: u32, pstate: u32) -> bool {
+pub(crate) fn condition_passed(condition: u32, pstate: u32) -> bool {
     let negative = pstate & (1 << 31) != 0;
     let zero = pstate & (1 << 30) != 0;
     let carry = pstate & (1 << 29) != 0;
@@ -216,6 +216,14 @@ impl A64Cpu {
     }
 
     pub fn clear_exclusive_state(&mut self) { self.reservation = None; }
+
+    pub(crate) fn set_exclusive_reservation(&mut self, address: u64, write_version: u64) {
+        self.reservation = Some(Reservation { address, write_version });
+    }
+
+    pub(crate) fn take_exclusive_reservation(&mut self) -> Option<(u64, u64)> {
+        self.reservation.take().map(|r| (r.address, r.write_version))
+    }
 
     /// Execute at most instruction_budget guest instructions.
     pub fn run_slice(&mut self, memory: &mut GuestMemory, instruction_budget: u64) -> CpuExit {
@@ -556,6 +564,14 @@ impl A64Cpu {
             }
             self.state.write_general(instruction & 0x1f, result, is_64, false);
             self.state.pc = next_pc;
+            return Ok(None);
+        }
+
+        // Extended Step 7a AArch64 encodings (bitmask/bitfield/EXTR, extended
+        // ADD/SUB, ADC/SBC, CCMN/CCMP, UDIV/SDIV/shifts/1-src, 64-bit mul-high,
+        // barriers/hints/DC ZVA/counters, signed loads, LDNP/STNP, SIMD/FP
+        // load/store, and full acquire/release/exclusive).
+        if crate::a64_ext::try_execute_ext(self, memory, instruction, next_pc)? {
             return Ok(None);
         }
 
