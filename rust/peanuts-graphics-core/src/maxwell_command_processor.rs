@@ -52,7 +52,7 @@ struct MaxwellConstantBufferDescriptorSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct MaxwellDrawDescriptorSnapshot {
+pub(crate) struct MaxwellDrawDescriptorSnapshot {
     subchannel: u8,
     groups: [MaxwellConstantBufferDescriptorSnapshot; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
 }
@@ -557,6 +557,43 @@ mod draw_event_tests {
         assert_eq!(first.shader_state.stages[0].num_registers, 32);
         assert_eq!(processor.shader_state.subchannels[0].stages[0].offset, 0x2000);
         assert_eq!(processor.render_state.subchannels[0].color_targets[0].width.raw, 800);
+    }
+
+    #[test]
+    fn draw_descriptor_snapshots_preserve_selector_state_at_each_bind_and_draw() {
+        let mut processor = MaxwellCommandProcessorState::new();
+        processor.scratch_writes = vec![
+            write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(0x1618, 4),
+            write(0x2380, 64),
+            write(0x2384, 1),
+            write(0x2388, 0x2000),
+            write(0x2410, 1 | (17 << 4)),
+            write(0x0d74, 0),
+            write(0x0d78, 3),
+            write(0x2380, 128),
+            write(0x2384, 2),
+            write(0x2388, 0x4000),
+            write(0x2410, 1 | (19 << 4)),
+            write(0x0d74, 3),
+            write(0x0d78, 3),
+        ];
+
+        processor.commit_decoded_writes(14).unwrap();
+        assert_eq!(processor.draw_descriptor_snapshots.len(), 2);
+        let first = processor.draw_descriptor_snapshots[0].groups[0];
+        let second = processor.draw_descriptor_snapshots[1].groups[0];
+
+        assert_eq!(first.raw_config, 1 | (17 << 4));
+        assert_eq!(first.selector_size, 64);
+        assert_eq!(first.selector_address, 0x1_0000_2000);
+        assert!(first.selector_size_valid);
+        assert!(first.selector_upper_valid && first.selector_lower_valid);
+        assert_eq!(second.raw_config, 1 | (19 << 4));
+        assert_eq!(second.selector_size, 128);
+        assert_eq!(second.selector_address, 0x2_0000_4000);
+        assert!(second.selector_size_valid);
+        assert!(second.selector_upper_valid && second.selector_lower_valid);
     }
 
     #[test]
