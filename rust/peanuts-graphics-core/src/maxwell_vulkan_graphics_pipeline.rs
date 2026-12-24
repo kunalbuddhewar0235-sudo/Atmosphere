@@ -2354,19 +2354,19 @@ impl VulkanGraphicsDrawExecutor {
                     })
                 }),
                 if let Some(pair) = guest_pair {
-                    translate_guest_color_blend_states(
+                    &translate_guest_color_blend_states(
                         draw.render_target_state.color_blend,
                         &pair.fragment_color_outputs,
                         color_formats,
                     )?
                 } else {
-                    color_formats.iter().map(|format| {
+                    &color_formats.iter().map(|format| {
                         if *format == vk::Format::UNDEFINED {
                             GraphicsPipelineColorBlendState::unused()
                         } else {
                             GraphicsPipelineColorBlendState::default_for_active_target()
                         }
-                    }).collect()
+                    }).collect::<Vec<_>>()
                 },
             )?;
             unsafe {

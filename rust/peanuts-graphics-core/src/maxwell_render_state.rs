@@ -327,53 +327,55 @@ pub(crate) fn apply_target_one(
     }
 
     let target = &mut state.subchannels[usize::from(write.subchannel)];
-    // Maxwell blend equations and component write masks are stored in
-    // independent method banks. Keep raw payloads untouched until Vulkan
-    // pipeline translation.
-    let color_blend_field = match write.method {
-        0x0f90 => Some(&mut target.color_blend.color_mask_common),
-        0x12e4 => Some(&mut target.color_blend.per_target_enabled),
-        0x19c4 => Some(&mut target.color_blend.logic_op_enable),
-        0x19c8 => Some(&mut target.color_blend.logic_op),
-        0x1340 => Some(&mut target.color_blend.common_equation.color_operation),
-        0x1344 => Some(&mut target.color_blend.common_equation.source_color_factor),
-        0x1348 => Some(&mut target.color_blend.common_equation.destination_color_factor),
-        0x134c => Some(&mut target.color_blend.common_equation.alpha_operation),
-        0x1350 => Some(&mut target.color_blend.common_equation.source_alpha_factor),
-        0x1358 => Some(&mut target.color_blend.common_equation.destination_alpha_factor),
-        _ => None,
-    };
-    let mut color_blend_field = color_blend_field;
-    if color_blend_field.is_none() && (0x1360..0x1380).contains(&write.method) {
-        let index = usize::from((write.method - 0x1360) / 4);
-        color_blend_field = target.color_blend.targets.get_mut(index)
-            .map(|entry| &mut entry.blend_enable);
-    }
-    if color_blend_field.is_none() && (0x1a00..0x1a20).contains(&write.method) {
-        let index = usize::from((write.method - 0x1a00) / 4);
-        color_blend_field = target.color_blend.targets.get_mut(index)
-            .map(|entry| &mut entry.color_mask);
-    }
-    if color_blend_field.is_none() && (0x1e04..0x1efc).contains(&write.method) {
+    // Decode the destination first, then borrow exactly one field. This avoids
+    // overlapping mutable borrows when selecting per-target equation banks.
+    let blend_target = if (0x1360..0x1380).contains(&write.method) {
+        Some((usize::from((write.method - 0x1360) / 4), 0u8))
+    } else if (0x1a00..0x1a20).contains(&write.method) {
+        Some((usize::from((write.method - 0x1a00) / 4), 1u8))
+    } else if (0x1e04..0x1efc).contains(&write.method) {
         let relative = usize::from(write.method - 0x1e00);
-        let index = relative / 0x20;
-        let slot = relative % 0x20;
-        if let Some(entry) = target.color_blend.targets.get_mut(index) {
-            color_blend_field = match slot {
-                0x04 => Some(&mut entry.equation.color_operation),
-                0x08 => Some(&mut entry.equation.source_color_factor),
-                0x0c => Some(&mut entry.equation.destination_color_factor),
-                0x10 => Some(&mut entry.equation.alpha_operation),
-                0x14 => Some(&mut entry.equation.source_alpha_factor),
-                0x18 => Some(&mut entry.equation.destination_alpha_factor),
-                _ => None,
-            };
+        Some((relative / 0x20, (relative % 0x20 / 4) as u8 + 2))
+    } else {
+        None
+    };
+    if let Some((index, field_kind)) = blend_target {
+        let entry = target.color_blend.targets.get_mut(index);
+        let field = entry.and_then(|entry| match field_kind {
+            0 => Some(&mut entry.blend_enable),
+            1 => Some(&mut entry.color_mask),
+            3 => Some(&mut entry.equation.color_operation),
+            4 => Some(&mut entry.equation.source_color_factor),
+            5 => Some(&mut entry.equation.destination_color_factor),
+            6 => Some(&mut entry.equation.alpha_operation),
+            7 => Some(&mut entry.equation.source_alpha_factor),
+            8 => Some(&mut entry.equation.destination_alpha_factor),
+            _ => None,
+        });
+        if let Some(field) = field {
+            assign(field, write.value);
+            state.write_count += 1;
+            return Ok(true);
         }
-    }
-    if let Some(field) = color_blend_field {
-        assign(field, write.value);
-        state.write_count += 1;
-        return Ok(true);
+    } else {
+        let field = match write.method {
+            0x0f90 => Some(&mut target.color_blend.color_mask_common),
+            0x12e4 => Some(&mut target.color_blend.per_target_enabled),
+            0x19c4 => Some(&mut target.color_blend.logic_op_enable),
+            0x19c8 => Some(&mut target.color_blend.logic_op),
+            0x1340 => Some(&mut target.color_blend.common_equation.color_operation),
+            0x1344 => Some(&mut target.color_blend.common_equation.source_color_factor),
+            0x1348 => Some(&mut target.color_blend.common_equation.destination_color_factor),
+            0x134c => Some(&mut target.color_blend.common_equation.alpha_operation),
+            0x1350 => Some(&mut target.color_blend.common_equation.source_alpha_factor),
+            0x1358 => Some(&mut target.color_blend.common_equation.destination_alpha_factor),
+            _ => None,
+        };
+        if let Some(field) = field {
+            assign(field, write.value);
+            state.write_count += 1;
+            return Ok(true);
+        }
     }
 
     let field = match write.method {
