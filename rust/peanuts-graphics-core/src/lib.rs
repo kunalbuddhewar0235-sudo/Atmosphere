@@ -175,6 +175,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && resource_registry::abi_self_check()
             && maxwell_pushbuffer::abi_self_check()
             && maxwell_render_state::abi_self_check()
+            && maxwell_render_target::abi_self_check()
             && maxwell_b_state_core::abi_self_check()
             && maxwell_command_processor::abi_self_check()
             && maxwell_draw_validation::abi_self_check()

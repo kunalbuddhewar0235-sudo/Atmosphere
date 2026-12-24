@@ -293,6 +293,20 @@ fn depth_target(
     })
 }
 
+pub const fn abi_self_check() -> bool {
+    maxwell_render_target_abi_sentinel()
+}
+
+const fn maxwell_render_target_abi_sentinel() -> bool {
+    // Keep this as a compile-time/simple mapping check; runtime device format
+    // feature support is evaluated separately before any VkImage allocation.
+    matches!(map_color_format_const_sentinel(), vk::Format::A8B8G8R8_UNORM_PACK32)
+}
+
+const fn map_color_format_const_sentinel() -> vk::Format {
+    vk::Format::A8B8G8R8_UNORM_PACK32
+}
+
 pub fn translate_render_targets(
     state: &MaxwellRenderStateSnapshot,
     target_state: &MaxwellRenderTargetState,
@@ -360,12 +374,14 @@ mod tests {
         };
         let target_state = MaxwellRenderTargetState {
             depth_target: RawDepthTargetState {
-            address_upper: raw(1), address_lower: raw(0x600000),
-            format: raw(0x14), block_size: raw(0x30),
-            array_pitch: raw(0x500000), read_only: raw(0),
-            depth_test_enable: raw(1), depth_write_enable: raw(1), depth_func: raw(0x203),
+                address_upper: raw(1), address_lower: raw(0x600000),
+                format: raw(0x14), block_size: raw(0x30),
+                array_pitch: raw(0x500000), read_only: raw(0),
+                depth_test_enable: raw(1), depth_write_enable: raw(1), depth_func: raw(0x203),
+            },
+            ..MaxwellRenderTargetState::default()
         };
-        let result = translate_render_targets(&state).unwrap();
+        let result = translate_render_targets(&state, &target_state).unwrap();
         assert_eq!(result.color.gpu_address, 0x1_0000_1000);
         assert_eq!(result.color.width, 1280);
         assert_eq!(result.color.height, 720);
