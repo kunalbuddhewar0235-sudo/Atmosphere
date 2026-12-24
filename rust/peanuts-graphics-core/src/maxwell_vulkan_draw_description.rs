@@ -22,6 +22,10 @@ pub const MAXIMUM_VERTEX_BINDINGS: usize = 16;
 pub trait GuestGpuMemoryReader {
     type Error;
 
+    /// Stable owner identity for cache and lease isolation. Production title
+    /// runtimes override this with the manager/process token pair.
+    fn session_identity(&self) -> (u64, u64) { (0, 0) }
+
     fn identity_and_revision(
         &self,
         gpu_va: u64,
@@ -35,6 +39,21 @@ pub trait GuestGpuMemoryReader {
         gpu_va: u64,
         expected: GuestGpuBufferIdentity,
         output: &mut [u8],
+    ) -> Result<u64, Self::Error>;
+}
+
+}
+
+/// Writable counterpart used only after the Vulkan fence has completed.
+/// Implementations must revalidate the exact mapping generation and content
+/// revision, then publish the newly written guest-memory revision.
+pub trait GuestGpuMemoryWriter: GuestGpuMemoryReader {
+    fn write_with_expected_identity_and_revision(
+        &mut self,
+        gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        expected_revision: u64,
+        input: &[u8],
     ) -> Result<u64, Self::Error>;
 }
 
