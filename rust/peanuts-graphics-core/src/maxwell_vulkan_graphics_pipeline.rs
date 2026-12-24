@@ -952,39 +952,53 @@ fn map_guest_blend_operation(field: RawMethodValue) -> Result<vk::BlendOp, Vulka
 }
 
 fn map_guest_blend_factor(field: RawMethodValue) -> Result<vk::BlendFactor, VulkanGraphicsExecutorError> {
-    if field.valid == 0 || field.raw == 0 {
+    if field.valid == 0 {
         return Ok(vk::BlendFactor::ONE);
     }
-    let raw = if field.raw & 0x4000 != 0 {
-        field.raw & !0x4000
-    } else {
-        field.raw
-    };
-    let mapped = match raw {
-        1 | 0x300 => vk::BlendFactor::ZERO,
-        2 | 0x301 => vk::BlendFactor::ONE,
-        3 | 0x302 => vk::BlendFactor::SRC_COLOR,
-        4 | 0x303 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
-        5 | 0x304 => vk::BlendFactor::SRC_ALPHA,
-        6 | 0x305 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
-        7 | 0x306 => vk::BlendFactor::DST_ALPHA,
-        8 | 0x307 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
-        9 | 0x308 => vk::BlendFactor::DST_COLOR,
-        10 | 0x309 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
-        11 | 0x30a => vk::BlendFactor::SRC_ALPHA_SATURATE,
-        // Constant factors require NVN blend-constant registers and dynamic
-        // BLEND_CONSTANTS state, which this sidecar does not capture yet.
-        14 | 15 | 0x8001..=0x8004 => {
-            return Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(field.raw));
-        }
-        // Dual-source factors require the dualSrcBlend device feature and
-        // matching SPIR-V secondary outputs. Fail closed until enabled.
-        16..=19 | 0x8900..=0x8903 | 0x88f9..=0x88fb => {
-            return Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(field.raw));
-        }
-        other => return Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(other)),
-    };
-    Ok(mapped)
+    if field.raw & 0x4000 != 0 {
+        // OpenGL enumerants are tagged by Maxwell bit 14. Do not conflate
+        // GL's 0x300-series values with the D3D-style 1-based numbering.
+        return match field.raw & !0x4000 {
+            0 => Ok(vk::BlendFactor::ZERO),
+            1 => Ok(vk::BlendFactor::ONE),
+            0x300 => Ok(vk::BlendFactor::SRC_COLOR),
+            0x301 => Ok(vk::BlendFactor::ONE_MINUS_SRC_COLOR),
+            0x302 => Ok(vk::BlendFactor::SRC_ALPHA),
+            0x303 => Ok(vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
+            0x304 => Ok(vk::BlendFactor::DST_ALPHA),
+            0x305 => Ok(vk::BlendFactor::ONE_MINUS_DST_ALPHA),
+            0x306 => Ok(vk::BlendFactor::DST_COLOR),
+            0x307 => Ok(vk::BlendFactor::ONE_MINUS_DST_COLOR),
+            0x308 => Ok(vk::BlendFactor::SRC_ALPHA_SATURATE),
+            // Constant factors require captured blend constants and dynamic
+            // VK_DYNAMIC_STATE_BLEND_CONSTANTS.
+            0x8001..=0x8004 => Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(field.raw)),
+            // Dual-source blending requires the device feature and secondary outputs.
+            0x8900..=0x8903 | 0x88f9..=0x88fb | 0x8589 => {
+                Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(field.raw))
+            }
+            other => Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(other)),
+        };
+    }
+    match field.raw {
+        0 => Ok(vk::BlendFactor::ONE),
+        1 => Ok(vk::BlendFactor::ZERO),
+        2 => Ok(vk::BlendFactor::ONE),
+        3 => Ok(vk::BlendFactor::SRC_COLOR),
+        4 => Ok(vk::BlendFactor::ONE_MINUS_SRC_COLOR),
+        5 => Ok(vk::BlendFactor::SRC_ALPHA),
+        6 => Ok(vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
+        7 => Ok(vk::BlendFactor::DST_ALPHA),
+        8 => Ok(vk::BlendFactor::ONE_MINUS_DST_ALPHA),
+        9 => Ok(vk::BlendFactor::DST_COLOR),
+        10 => Ok(vk::BlendFactor::ONE_MINUS_DST_COLOR),
+        11 => Ok(vk::BlendFactor::SRC_ALPHA_SATURATE),
+        // Constant factors require captured blend constants and dynamic state.
+        14 | 15 => Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(field.raw)),
+        // Dual-source factors require the device feature and secondary outputs.
+        16..=19 => Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(field.raw)),
+        other => Err(VulkanGraphicsExecutorError::UnsupportedGuestBlendFactor(other)),
+    }
 }
 
 fn guest_color_mask_to_vk(raw: RawMethodValue) -> vk::ColorComponentFlags {
