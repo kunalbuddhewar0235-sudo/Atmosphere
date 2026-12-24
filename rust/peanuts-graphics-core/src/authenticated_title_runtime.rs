@@ -24,12 +24,13 @@ use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
 };
 use crate::maxwell_vulkan_draw_description::{
-    build_maxwell_vulkan_draw_description, MaxwellVulkanDrawDescription,
+    build_maxwell_vulkan_draw_description, GuestGpuMemoryReader, MaxwellVulkanDrawDescription,
     MaxwellVulkanDrawDescriptionError,
 };
 use crate::maxwell_vulkan_graphics_pipeline::{
     align_up_u64, build_vulkan_draw_command_plan, stage_draw_buffers, GraphicsDeviceLimits,
-    StagedGraphicsDraw, StagedGraphicsDrawBatch, VulkanGraphicsPlanError,
+    StagedGraphicsDraw, StagedGraphicsDrawBatch, StagedUniformBufferBinding,
+    VulkanGraphicsPlanError,
     CompiledGuestGraphicsShaderPair, Gm20bShaderCompileError,
     DRAW_STAGING_ALIGNMENT_BYTES, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
@@ -856,6 +857,72 @@ impl AuthenticatedTitleRuntime {
         Ok(candidate)
     }
 
+    fn read_guest_constant_buffers_for_draw(
+        &self,
+        event: &MaxwellDrawEvent,
+        pair: &CompiledGuestGraphicsShaderPair,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<Vec<(u8, Vec<u8>)>, PendingDrawStageError> {
+        if event.shader_state.constbuf_upload.data_valid_mask != 0 {
+            // Inline LOAD_CONSTBUF_DATA writes are not yet reconstructed into
+            // the staged bank image. Never silently render with stale bank data.
+            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+        }
+        let mut result = Vec::new();
+        result.try_reserve_exact(pair.constant_buffers.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        for (&bank, &required_bytes) in &pair.constant_buffers {
+            if required_bytes == 0
+                || required_bytes > u64::from(limits.max_uniform_buffer_range)
+                || required_bytes > MAX_GRAPHICS_DRAW_UPLOAD_BYTES
+            {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
+            let mut selected: Option<(u64, u32)> = None;
+            for (slot, binding) in event.shader_state.constant_buffers.iter().enumerate() {
+                if !binding.enabled() || binding.index() != bank {
+                    continue;
+                }
+                let resource = event.shader_state.constant_buffer_resources[slot];
+                if !resource.selector_upper_valid
+                    || !resource.selector_lower_valid
+                    || !resource.selector_size_valid
+                    || resource.selector_address == 0
+                    || resource.selector_size == 0
+                    || u64::from(resource.selector_size) < required_bytes
+                    || resource.selector_address > ((1u64 << 40) - 1)
+                {
+                    return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+                }
+                match selected {
+                    None => selected = Some((resource.selector_address, resource.selector_size)),
+                    Some((address, size))
+                        if address == resource.selector_address && size == resource.selector_size => {}
+                    Some(_) => return Err(PendingDrawStageError::UnsupportedGuestShaderResources),
+                }
+            }
+            let (gpu_va, _selector_size) = selected
+                .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            let byte_len = usize::try_from(required_bytes)
+                .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+            let (identity, expected_revision) = self
+                .identity_and_revision(gpu_va, byte_len)
+                .map_err(PendingDrawStageError::Runtime)?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(byte_len)
+                .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+            bytes.resize(byte_len, 0);
+            let observed_revision = self
+                .read_with_identity_and_revision(gpu_va, identity, &mut bytes)
+                .map_err(PendingDrawStageError::Runtime)?;
+            if observed_revision != expected_revision {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
+            result.push((bank, bytes));
+        }
+        Ok(result)
+    }
+
     fn guest_graphics_shader_pair_for_draw(
         &self,
         event: &MaxwellDrawEvent,
@@ -909,11 +976,10 @@ impl AuthenticatedTitleRuntime {
             &vertex.image,
             &fragment.image,
         ).map_err(PendingDrawStageError::GuestShaderTranslation)?;
-        if !compiled.constant_buffers.is_empty() || !compiled.textures.is_empty() {
-            // Shader translation and resource reflection are available, but the
-            // live per-draw Vulkan descriptor resolver is not yet connected.
-            // Keep this fail-closed until buffers, TIC/TSC memory and frame-held
-            // image/sampler leases are all supplied to the same submitted draw.
+        if !compiled.textures.is_empty() {
+            // Sampled textures remain fail-closed until TIC/TSC resolution,
+            // image/sampler cache leases and per-draw descriptor sets are all
+            // retained through the exact submitted frame fence.
             return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
         }
         Ok(Some((key, std::sync::Arc::new(compiled))))
@@ -949,14 +1015,19 @@ impl AuthenticatedTitleRuntime {
         }
 
         let mut plans = Vec::new();
-        plans
-            .try_reserve_exact(events.len())
-            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-        let mut total_bytes = 0u64;
         let mut offsets = Vec::new();
-        offsets
-            .try_reserve_exact(events.len())
-            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut shader_pairs = Vec::new();
+        let mut cbuf_uploads = Vec::new();
+        let mut uniform_bindings = Vec::new();
+        plans.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        offsets.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        shader_pairs.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        cbuf_uploads.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        uniform_bindings.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut total_bytes = 0u64;
+        let uniform_alignment = limits.min_uniform_buffer_offset_alignment
+            .max(DRAW_STAGING_ALIGNMENT_BYTES)
+            .max(1);
 
         for event in events {
             let description = build_maxwell_vulkan_draw_description(event, self)
@@ -964,61 +1035,91 @@ impl AuthenticatedTitleRuntime {
             let plan = build_vulkan_draw_command_plan(&description, limits)
                 .map_err(PendingDrawStageError::Plan)?;
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
-                .ok_or(PendingDrawStageError::Plan(
-                    VulkanGraphicsPlanError::ArithmeticOverflow,
-                ))?;
-            let next_total = aligned_offset
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let mut next_total = aligned_offset
                 .checked_add(plan.total_staging_bytes)
-                .ok_or(PendingDrawStageError::Plan(
-                    VulkanGraphicsPlanError::ArithmeticOverflow,
-                ))?;
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
+            let uploads = match guest_shaders.as_ref() {
+                Some((_, pair)) => self.read_guest_constant_buffers_for_draw(event, pair, limits)?,
+                None => Vec::new(),
+            };
+            let mut placements = Vec::new();
+            placements.try_reserve_exact(uploads.len())
+                .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+            for (binding, bytes) in &uploads {
+                let range = u64::try_from(bytes.len())
+                    .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+                let offset = align_up_u64(next_total, uniform_alignment)
+                    .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+                next_total = offset.checked_add(range)
+                    .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+                if next_total > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
+                    return Err(PendingDrawStageError::Plan(VulkanGraphicsPlanError::UploadBudgetExceeded));
+                }
+                placements.push(StagedUniformBufferBinding { binding: *binding, offset, range });
+            }
             if next_total > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
-                return Err(PendingDrawStageError::Plan(
-                    VulkanGraphicsPlanError::UploadBudgetExceeded,
-                ));
+                return Err(PendingDrawStageError::Plan(VulkanGraphicsPlanError::UploadBudgetExceeded));
             }
             offsets.push(aligned_offset);
             plans.push(plan);
+            shader_pairs.push(guest_shaders);
+            cbuf_uploads.push(uploads);
+            uniform_bindings.push(placements);
             total_bytes = next_total;
         }
 
         let total_usize = usize::try_from(total_bytes)
             .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
         let mut staging_bytes = Vec::new();
-        staging_bytes
-            .try_reserve_exact(total_usize)
+        staging_bytes.try_reserve_exact(total_usize)
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         staging_bytes.resize(total_usize, 0);
 
         let mut staged_draws = Vec::new();
-        staged_draws
-            .try_reserve_exact(plans.len())
+        staged_draws.try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut shader_cache_updates = Vec::new();
-        shader_cache_updates
-            .try_reserve_exact(plans.len())
+        shader_cache_updates.try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
-        for ((plan, upload_offset), event) in plans
-            .into_iter()
-            .zip(offsets.into_iter())
-            .zip(events.iter())
-        {
-            let start = upload_offset as usize;
-            let len = plan.total_staging_bytes as usize;
-            let end = start + len;
+        for index in 0..plans.len() {
+            let plan = plans[index].clone();
+            let upload_offset = offsets[index];
+            let start = usize::try_from(upload_offset)
+                .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+            let len = usize::try_from(plan.total_staging_bytes)
+                .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+            let end = start.checked_add(len)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
             stage_draw_buffers(&plan, self, &mut staging_bytes[start..end])
                 .map_err(PendingDrawStageError::Plan)?;
-            let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
-            if let Some((key, pair)) = guest_shaders.as_ref() {
+            for ((binding, bytes), placement) in cbuf_uploads[index]
+                .iter()
+                .zip(uniform_bindings[index].iter())
+            {
+                if *binding != placement.binding || bytes.len() as u64 != placement.range {
+                    return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+                }
+                let offset = usize::try_from(placement.offset)
+                    .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+                let finish = offset.checked_add(bytes.len())
+                    .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+                let destination = staging_bytes.get_mut(offset..finish)
+                    .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::UploadBudgetExceeded))?;
+                destination.copy_from_slice(bytes);
+            }
+            if let Some((key, pair)) = shader_pairs[index].as_ref() {
                 shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
             }
             staged_draws.push(StagedGraphicsDraw {
                 plan,
                 upload_offset,
-                guest_shaders: guest_shaders.map(|(_, pair)| pair),
-                render_state: event.render_state,
-                render_target_state: event.render_target_state,
+                guest_shaders: shader_pairs[index].as_ref().map(|(_, pair)| std::sync::Arc::clone(pair)),
+                uniform_buffers: uniform_bindings[index].clone(),
+                render_state: events[index].render_state,
+                render_target_state: events[index].render_target_state,
             });
         }
 
