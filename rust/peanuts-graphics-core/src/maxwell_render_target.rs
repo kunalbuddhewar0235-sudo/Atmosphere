@@ -664,6 +664,45 @@ fn pack_guest_surface(
     Ok(guest_bytes)
 }
 
+/// Encode Vulkan color readback into the original guest layout without
+/// writing it. Callers can aggregate several encoded attachments and commit
+/// them through one GuestMemory transaction.
+pub fn encode_guest_color_target_snapshot(
+    snapshot: &GuestColorTargetMemorySnapshot,
+    linear_bytes: &[u8],
+) -> Result<Vec<u8>, crate::maxwell_texture_upload::TextureUploadError> {
+    pack_guest_surface(
+        linear_bytes,
+        snapshot.target.width,
+        snapshot.target.height,
+        snapshot.target.layout,
+        color_surface_format(&snapshot.target),
+    )
+}
+
+/// Encode depth/stencil readback into the original guest Zeta block-linear
+/// layout without writing it.
+pub fn encode_guest_depth_target_snapshot(
+    snapshot: &GuestDepthTargetMemorySnapshot,
+    width: u32,
+    height: u32,
+    linear_bytes: &[u8],
+) -> Result<Vec<u8>, crate::maxwell_texture_upload::TextureUploadError> {
+    let layout = GuestSurfaceLayout::BlockLinear {
+        gobs_per_block_width: snapshot.target.block_width_gobs,
+        gobs_per_block_height: snapshot.target.block_height_gobs,
+        gobs_per_block_depth: snapshot.target.block_depth_gobs,
+        third_dimension_is_depth: false,
+    };
+    pack_guest_surface(
+        linear_bytes,
+        width,
+        height,
+        layout,
+        depth_surface_format(&snapshot.target),
+    )
+}
+
 /// Capture an exact guest color surface for a Vulkan attachment upload.
 pub fn read_guest_color_target_snapshot<R: GuestGpuMemoryReader>(
     target: GuestColorTargetDescription,
