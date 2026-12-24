@@ -176,6 +176,8 @@ pub struct StagedGraphicsDrawBatch {
 /// memory manager allocation is pinned by the associated submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeGpuBufferBinding {
+    /// Generation-safe native backing identity retained by the GPU memory manager.
+    pub allocation: GpuAllocationIdentity,
     pub guest_identity: GuestGpuBufferIdentity,
     pub byte_len: u64,
     pub content_revision: u64,
