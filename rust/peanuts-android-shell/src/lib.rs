@@ -13,6 +13,10 @@ use peanuts_graphics_core::android_title_session::AndroidTitleSessionDrawBackend
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
 #[cfg(target_os = "android")]
+use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::guest_gpu_memory_map::GuestGpuBufferIdentity;
+#[cfg(target_os = "android")]
 use peanuts_graphics_core::live_gpu_frame_coordinator::{
     FrameRetireOutcome, LiveTitleFrameCoordinator,
 };
@@ -26,10 +30,20 @@ use peanuts_graphics_core::maxwell_sm53_fadd::{
 use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
-    MaxwellBringupTriangleFixture, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
+    GuestBufferUploadSpec, MaxwellBringupTriangleFixture, NativeGpuBufferBinding,
+    StagedGraphicsDrawBatch, StagedGraphicsDraw, VulkanGraphicsDrawExecutor,
+    MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::parallel_runtime_contracts::ResourceAccess;
+use peanuts_graphics_core::parallel_runtime_contracts::{
+    GpuWorkKind, PreparedGpuSubmission, ResourceAccess,
+};
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::tegra_gpu_memory::{
+    GpuAllocationIdentity, GpuMemoryError, TegraGpuMemoryManager,
+};
+#[cfg(target_os = "android")]
+use std::collections::BTreeMap;
 #[cfg(target_os = "android")]
 use std::time::Duration;
 #[cfg(target_os = "android")]
@@ -71,16 +85,19 @@ fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<()
         if readback.as_slice() != payload {
             return Err("Vulkan buffer readback did not match the written bytes".to_owned());
         }
-        let resolved = manager.resolve_gpu_address(
+        let resolved = manager.resolve_native_gpu_address(
             allocation.gpu_virtual_address,
             allocation.byte_len,
             ResourceAccess::ReadWrite,
-        ).map_err(|error| format!("generation-qualified GPU VA resolve: {error:?}"))?;
+        ).map_err(|error| format!("generation-qualified native GPU VA resolve: {error:?}"))?;
         if resolved.allocation != allocation
             || resolved.allocation_offset != 0
+            || resolved.requested_bytes != allocation.byte_len
             || resolved.contiguous_bytes < allocation.byte_len
+            || resolved.native_handle == 0
+            || resolved.native_byte_len < allocation.byte_len
         {
-            return Err("GPU VA resolve returned a different allocation generation/range".to_owned());
+            return Err("native GPU VA resolve returned a different allocation generation/range/backing".to_owned());
         }
         manager.release(allocation)
             .map_err(|error| format!("Vulkan allocation release: {error:?}"))?;
@@ -152,12 +169,364 @@ fn smoke_test_sm53_fadd_batched_compute(
 }
 
 #[cfg(target_os = "android")]
+const MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES: usize = 256;
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct GuestGpuUploadCacheKey {
+    identity: GuestGpuBufferIdentity,
+    byte_len: u64,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug)]
+struct GuestGpuUploadCacheEntry {
+    content_revision: u64,
+    allocation: GpuAllocationIdentity,
+}
+
+/// Native VkBuffer cache keyed by the complete guest mapping identity and byte
+/// range. A changed content revision always produces a newly uploaded backing;
+/// the previous backing is only released after its submission fence retires.
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct GuestGpuUploadCache {
+    entries: BTreeMap<GuestGpuUploadCacheKey, GuestGpuUploadCacheEntry>,
+    retired: Vec<GpuAllocationIdentity>,
+}
+
+#[cfg(target_os = "android")]
+impl GuestGpuUploadCache {
+    fn upload_or_reuse(
+        &mut self,
+        manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        identity: GuestGpuBufferIdentity,
+        content_revision: u64,
+        bytes: &[u8],
+    ) -> Result<GpuAllocationIdentity, String> {
+        if bytes.is_empty() || bytes.len() as u64 > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
+            return Err("guest GPU upload range is empty or exceeds the bounded upload budget".to_owned());
+        }
+        let byte_len = u64::try_from(bytes.len())
+            .map_err(|_| "guest GPU upload length does not fit u64".to_owned())?;
+        let key = GuestGpuUploadCacheKey { identity, byte_len };
+        if let Some(existing) = self.entries.get(&key).copied() {
+            if existing.content_revision == content_revision {
+                let resolved = manager.resolve_native_gpu_address(
+                    existing.allocation.gpu_virtual_address,
+                    byte_len,
+                    ResourceAccess::ReadOnly,
+                ).map_err(|error| format!("cached native guest buffer validation failed: {error:?}"))?;
+                if resolved.allocation != existing.allocation
+                    || resolved.allocation_offset != 0
+                    || resolved.requested_bytes != byte_len
+                    || resolved.contiguous_bytes < byte_len
+                {
+                    return Err("cached native guest buffer no longer covers the exact uploaded range".to_owned());
+                }
+                return Ok(existing.allocation);
+            }
+        }
+
+        // Build a replacement off to the side. It is not published in the
+        // revision cache until the entire upload and native-range validation pass.
+        let allocation = manager.allocate(byte_len, 16, ResourceAccess::ReadOnly)
+            .map_err(|error| format!("native guest buffer allocation failed: {error:?}"))?;
+        if let Err(error) = manager.write_cpu(allocation, 0, bytes) {
+            let _ = manager.release(allocation);
+            return Err(format!("native guest buffer upload failed: {error:?}"));
+        }
+        let resolved = match manager.resolve_native_gpu_address(
+            allocation.gpu_virtual_address,
+            byte_len,
+            ResourceAccess::ReadOnly,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let _ = manager.release(allocation);
+                return Err(format!("new native guest buffer validation failed: {error:?}"));
+            }
+        };
+        if resolved.allocation != allocation
+            || resolved.allocation_offset != 0
+            || resolved.requested_bytes != byte_len
+            || resolved.contiguous_bytes < byte_len
+            || resolved.native_handle == 0
+            || resolved.native_byte_len < byte_len
+        {
+            let _ = manager.release(allocation);
+            return Err("new native guest buffer does not cover the exact guest upload".to_owned());
+        }
+
+        if let Some(previous) = self.entries.insert(key, GuestGpuUploadCacheEntry {
+            content_revision,
+            allocation,
+        }) {
+            self.retired.push(previous.allocation);
+        }
+        if self.entries.len() > MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES {
+            if let Some(oldest_key) = self.entries.keys().find(|candidate| **candidate != key).copied() {
+                if let Some(oldest) = self.entries.remove(&oldest_key) {
+                    self.retired.push(oldest.allocation);
+                }
+            }
+        }
+        Ok(allocation)
+    }
+
+    fn collect_retired(
+        &mut self,
+        manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+    ) {
+        let retired = core::mem::take(&mut self.retired);
+        for allocation in retired {
+            match manager.release(allocation) {
+                Ok(()) | Err(GpuMemoryError::StaleAllocation) => {}
+                Err(GpuMemoryError::AllocationInUse) => self.retired.push(allocation),
+                Err(error) => {
+                    eprintln!("Peanuts deferred native GPU buffer release failed: {error:?}");
+                    self.retired.push(allocation);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn append_native_binding(
+    manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+    cache: &mut GuestGpuUploadCache,
+    batch: &StagedGraphicsDrawBatch,
+    draw: &StagedGraphicsDraw,
+    spec: &GuestBufferUploadSpec,
+    output: &mut Vec<NativeGpuBufferBinding>,
+) -> Result<(), String> {
+    let staging_offset = draw.upload_offset.checked_add(spec.staging_offset)
+        .ok_or_else(|| "guest buffer staging offset overflow".to_owned())?;
+    let start = usize::try_from(staging_offset)
+        .map_err(|_| "guest buffer staging offset exceeds host address width".to_owned())?;
+    let length = usize::try_from(spec.byte_len)
+        .map_err(|_| "guest buffer length exceeds host address width".to_owned())?;
+    let end = start.checked_add(length)
+        .ok_or_else(|| "guest buffer staging range overflow".to_owned())?;
+    let bytes = batch.staging_bytes.get(start..end)
+        .ok_or_else(|| "guest buffer staging range exceeds the verified snapshot".to_owned())?;
+
+    let allocation = cache.upload_or_reuse(
+        manager, spec.identity, spec.content_revision, bytes,
+    )?;
+    let resolved = manager.resolve_native_gpu_address(
+        allocation.gpu_virtual_address,
+        spec.byte_len,
+        ResourceAccess::ReadOnly,
+    ).map_err(|error| format!("production native guest range resolution failed: {error:?}"))?;
+    if resolved.allocation != allocation
+        || resolved.allocation_offset != 0
+        || resolved.requested_bytes != spec.byte_len
+        || resolved.contiguous_bytes < spec.byte_len
+    {
+        return Err("production native guest range did not validate against the exact allocation".to_owned());
+    }
+    let binding = NativeGpuBufferBinding::from_native_parts(
+        allocation,
+        spec.identity,
+        spec.byte_len,
+        spec.content_revision,
+        resolved.native_handle,
+        resolved.allocation_offset,
+        allocation.byte_len,
+    ).ok_or_else(|| "production native VkBuffer binding rejected an invalid range/handle".to_owned())?;
+    if !output.iter().any(|existing| {
+        existing.guest_identity == binding.guest_identity
+            && existing.byte_len == binding.byte_len
+            && existing.content_revision == binding.content_revision
+            && existing.allocation == binding.allocation
+    }) {
+        output.push(binding);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn native_bindings_for_batch(
+    manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+    cache: &mut GuestGpuUploadCache,
+    batch: &StagedGraphicsDrawBatch,
+) -> Result<Vec<NativeGpuBufferBinding>, String> {
+    let mut bindings = Vec::new();
+    bindings.try_reserve(batch.draws.len().saturating_mul(2))
+        .map_err(|_| "native GPU binding list allocation failed".to_owned())?;
+    for draw in &batch.draws {
+        for spec in &draw.plan.vertex_uploads {
+            append_native_binding(manager, cache, batch, draw, spec, &mut bindings)?;
+        }
+        if let Some(spec) = draw.plan.index_upload.as_ref() {
+            append_native_binding(manager, cache, batch, draw, spec, &mut bindings)?;
+        }
+    }
+    Ok(bindings)
+}
+
+#[cfg(target_os = "android")]
+fn prepare_native_gpu_submission(
+    active: &mut ActiveVulkanWindow,
+    batch: &StagedGraphicsDrawBatch,
+) -> Result<Vec<NativeGpuBufferBinding>, String> {
+    if batch.draws.is_empty() {
+        return Ok(Vec::new());
+    }
+    let manager = active._gpu.tegra_gpu_memory_manager()
+        .ok_or_else(|| "production guest draw rejected: device-owned native GPU memory manager is unavailable".to_owned())?;
+    let bindings = native_bindings_for_batch(
+        manager, &mut active.guest_buffer_upload_cache, batch,
+    )?;
+    if bindings.is_empty() {
+        return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
+    }
+    if active.pending_gpu_memory_submission_serial.is_none() {
+        let mut resource_ids: Vec<u64> = bindings.iter()
+            .map(|binding| binding.allocation.resource_id)
+            .collect();
+        resource_ids.sort_unstable();
+        resource_ids.dedup();
+        let serial = active.next_gpu_memory_submission_serial;
+        if serial == 0 {
+            return Err("native GPU submission serial space exhausted".to_owned());
+        }
+        let command_count = u32::try_from(batch.draws.len())
+            .map_err(|_| "guest draw count exceeds GPU submission ABI".to_owned())?;
+        let submission = PreparedGpuSubmission {
+            serial,
+            frame_sequence: serial,
+            kind: GpuWorkKind::Draw,
+            command_count,
+            resource_ids,
+        };
+        manager.prepare_submission(&submission, &[])
+            .map_err(|error| format!("native GPU resource pin/flush preparation failed: {error:?}"))?;
+        active.pending_gpu_memory_submission_serial = Some(serial);
+    }
+    Ok(bindings)
+}
+
+#[cfg(target_os = "android")]
+fn settle_native_gpu_submission(
+    active: &mut ActiveVulkanWindow,
+    submitted: bool,
+    retry_unsubmitted: bool,
+) {
+    if !submitted && retry_unsubmitted {
+        return;
+    }
+    let Some(serial) = active.pending_gpu_memory_submission_serial.take() else {
+        return;
+    };
+    let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
+        eprintln!("Native GPU manager disappeared with a prepared submission {serial}");
+        active.in_flight_gpu_memory_submission_serial = Some(serial);
+        return;
+    };
+    if submitted {
+        match manager.commit_submission(serial) {
+            Ok(()) => {
+                active.in_flight_gpu_memory_submission_serial = Some(serial);
+                active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
+            }
+            Err(error) => {
+                eprintln!("Native GPU submission {serial} commit failed after queue acceptance: {error:?}");
+                active.in_flight_gpu_memory_submission_serial = Some(serial);
+            }
+        }
+    } else if let Err(error) = manager.cancel_submission(serial) {
+        eprintln!("Unsubmitted native GPU submission {serial} cancellation failed: {error:?}");
+        active.in_flight_gpu_memory_submission_serial = Some(serial);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn retire_active_frame(
+    active: &mut ActiveVulkanWindow,
+    backend: &mut AndroidTitleSessionDrawBackend,
+) -> FrameRetireOutcome {
+    let outcome = active.frame_coordinator.retire_in_flight(
+        || active._gpu.wait_for_in_flight_frame(),
+        backend,
+    );
+    if matches!(
+        &outcome,
+        FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. }
+    ) {
+        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
+            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+                match manager.complete_submission(serial) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("Native GPU submission {serial} fence retirement failed: {error:?}");
+                        active.in_flight_gpu_memory_submission_serial = Some(serial);
+                    }
+                }
+            } else {
+                active.in_flight_gpu_memory_submission_serial = Some(serial);
+            }
+        }
+    }
+    if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+        active.guest_buffer_upload_cache.collect_retired(manager);
+    }
+    outcome
+}
+
+#[cfg(target_os = "android")]
+fn finish_active_frame(
+    active: &mut ActiveVulkanWindow,
+    backend: &mut AndroidTitleSessionDrawBackend,
+) -> FrameRetireOutcome {
+    let outcome = active.frame_coordinator.finish_and_cancel_all(
+        || active._gpu.wait_for_in_flight_frame(),
+        backend,
+    );
+    if matches!(
+        &outcome,
+        FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. }
+    ) {
+        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
+            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+                match manager.complete_submission(serial) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("Native GPU submission {serial} shutdown retirement failed: {error:?}");
+                        active.in_flight_gpu_memory_submission_serial = Some(serial);
+                    }
+                }
+            } else {
+                active.in_flight_gpu_memory_submission_serial = Some(serial);
+            }
+        }
+    }
+    if let Some(serial) = active.pending_gpu_memory_submission_serial.take() {
+        if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+            if let Err(error) = manager.cancel_submission(serial) {
+                eprintln!("Queued native GPU submission {serial} shutdown cancellation failed: {error:?}");
+            }
+        }
+    }
+    if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+        active.guest_buffer_upload_cache.collect_retired(manager);
+    }
+    outcome
+}
+
+#[cfg(target_os = "android")]
 struct ActiveVulkanWindow {
     // Field drop order matters: destroy pipelines/shaders/upload buffer
     // before VulkanAndroidDevice destroys VkDevice and releases NativeWindow.
     frame_coordinator: LiveTitleFrameCoordinator,
     graphics_executor: Option<VulkanGraphicsDrawExecutor>,
     bringup_batch: Option<StagedGraphicsDrawBatch>,
+    guest_buffer_upload_cache: GuestGpuUploadCache,
+    next_gpu_memory_submission_serial: u64,
+    pending_gpu_memory_submission_serial: Option<u64>,
+    in_flight_gpu_memory_submission_serial: Option<u64>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -190,10 +559,8 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
 fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
     if let Some(active) = active_vulkan_window.as_mut() {
         let mut backend = AndroidTitleSessionDrawBackend;
-        log_retire_outcome(active.frame_coordinator.finish_and_cancel_all(
-            || active._gpu.wait_for_in_flight_frame(),
-            &mut backend,
-        ));
+        let outcome = finish_active_frame(active, &mut backend);
+        log_retire_outcome(outcome);
     }
     drop(active_vulkan_window.take());
 }
@@ -220,6 +587,17 @@ pub fn android_main(app: AndroidApp) {
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
                         match unsafe { VulkanAndroidDevice::create(window.ptr().cast()) } {
                             Ok(mut gpu) => {
+                                // The production guest draw path owns native vertex/index
+                                // VkBuffers here. Its 1 GiB budget is bounded and populated lazily.
+                                let guest_gpu_budget = 1024u64 * 1024 * 1024;
+                                if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
+                                    0x4000_0000,
+                                    4096,
+                                    guest_gpu_budget / 4096,
+                                    guest_gpu_budget,
+                                ) {
+                                    eprintln!("Peanuts native guest GPU memory manager unavailable: {error:?}");
+                                }
                                 match smoke_test_tegra_gpu_memory_ownership(&gpu) {
                                     Ok(()) => eprintln!(
                                         "Peanuts Rust Tegra GPU backing/VA lifecycle smoke passed"
@@ -293,6 +671,10 @@ pub fn android_main(app: AndroidApp) {
                                     frame_coordinator: LiveTitleFrameCoordinator::new(),
                                     graphics_executor,
                                     bringup_batch,
+                                    guest_buffer_upload_cache: GuestGpuUploadCache::default(),
+                                    next_gpu_memory_submission_serial: 1,
+                                    pending_gpu_memory_submission_serial: None,
+                                    in_flight_gpu_memory_submission_serial: None,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -320,10 +702,7 @@ pub fn android_main(app: AndroidApp) {
                             return None;
                         }
                         let mut backend = AndroidTitleSessionDrawBackend;
-                        log_retire_outcome(active.frame_coordinator.retire_in_flight(
-                            || active._gpu.wait_for_in_flight_frame(),
-                            &mut backend,
-                        ));
+                        log_retire_outcome(retire_active_frame(active, &mut backend));
                         let err = active
                             ._gpu
                             .create_or_resize_swapchain(width, height)
@@ -370,10 +749,7 @@ pub fn android_main(app: AndroidApp) {
             if active._gpu.swapchain_info().is_some() {
                 let clear = [0.012, 0.020, 0.035, 1.0];
                 let mut backend = AndroidTitleSessionDrawBackend;
-                log_retire_outcome(active.frame_coordinator.retire_in_flight(
-                    || active._gpu.wait_for_in_flight_frame(),
-                    &mut backend,
-                ));
+                        log_retire_outcome(retire_active_frame(active, &mut backend));
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
                 let live_present = match active
@@ -381,18 +757,33 @@ pub fn android_main(app: AndroidApp) {
                     .prepare_next_batch(&graphics_limits, &mut backend)
                 {
                     Ok(Some(live_batch)) => {
-                        let result = match active.graphics_executor.as_mut() {
-                            Some(executor) => Some(active._gpu.present_graphics_draws_tracked(
-                                clear,
-                                executor,
-                                live_batch,
-                            )),
-                            None if live_batch.draws.is_empty() => {
-                                Some(active._gpu.present_clear_frame_tracked(clear))
+                        if active.in_flight_gpu_memory_submission_serial.is_some()
+                            && !active.frame_coordinator.has_in_flight()
+                        {
+                            eprintln!("Peanuts guest GPU submission remains pinned after an unretired fence; live draws are paused");
+                            Some(None)
+                        } else {
+                            match prepare_native_gpu_submission(active, live_batch) {
+                                Ok(native_bindings) => {
+                                    let result = match active.graphics_executor.as_mut() {
+                                        Some(executor) => Some(
+                                            active._gpu.present_graphics_draws_with_native_buffers_tracked(
+                                                clear, executor, live_batch, &native_bindings,
+                                            )
+                                        ),
+                                        None if live_batch.draws.is_empty() => {
+                                            Some(active._gpu.present_clear_frame_tracked(clear))
+                                        }
+                                        None => None,
+                                    };
+                                    Some(result)
+                                }
+                                Err(error) => {
+                                    eprintln!("Peanuts native guest GPU preparation rejected the draw batch: {error}");
+                                    Some(None)
+                                }
                             }
-                            None => None,
-                        };
-                        Some(result)
+                        }
                     }
                     Ok(None) => None,
                     Err(error) => {
@@ -409,6 +800,7 @@ pub fn android_main(app: AndroidApp) {
                                     SwapchainPresentStatus::OutOfDate
                                         | SwapchainPresentStatus::Suboptimal
                                 );
+                            settle_native_gpu_submission(active, outcome.submitted, retry);
                             if let Err(error) = active
                                 .frame_coordinator
                                 .record_present_result(outcome.submitted, retry, &mut backend)
@@ -428,6 +820,7 @@ pub fn android_main(app: AndroidApp) {
                                 "Peanuts Vulkan live frame submission/presentation failed: {:?}",
                                 error.error
                             );
+                            settle_native_gpu_submission(active, error.submitted, false);
                             if let Err(coord_err) = active
                                 .frame_coordinator
                                 .record_present_result(error.submitted, false, &mut backend)
@@ -436,7 +829,8 @@ pub fn android_main(app: AndroidApp) {
                             }
                         }
                         None => {
-                            eprintln!("Peanuts Vulkan graphics executor unavailable for live draws");
+                            eprintln!("Peanuts Vulkan graphics executor unavailable or native GPU resources could not be prepared");
+                            settle_native_gpu_submission(active, false, false);
                             if let Err(coord_err) = active
                                 .frame_coordinator
                                 .record_present_result(false, false, &mut backend)
@@ -469,10 +863,7 @@ pub fn android_main(app: AndroidApp) {
                     let width = active._window.width().max(0) as u32;
                     let height = active._window.height().max(0) as u32;
                     if width > 0 && height > 0 {
-                        log_retire_outcome(active.frame_coordinator.retire_in_flight(
-                            || active._gpu.wait_for_in_flight_frame(),
-                            &mut backend,
-                        ));
+                        log_retire_outcome(retire_active_frame(active, &mut backend));
                         let result = active._gpu.create_or_resize_swapchain(width, height);
                         if result.is_ok() || active._gpu.swapchain_info().is_none() {
                             if let Some(executor) = active.graphics_executor.as_mut() {
