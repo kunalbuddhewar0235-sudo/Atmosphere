@@ -1174,6 +1174,33 @@ impl GuestProcessSessionCoordinator {
         Ok(record.gpu_memory_map.read_with_revision(memory, guest_gpu_va, output)?)
     }
 
+    /// Copy one exact process-owned GPU mapping and capture its allocation
+    /// identity plus content revision in the same GuestMemory read operation.
+    /// This prevents descriptor staging from pairing bytes with a revision or
+    /// allocation generation observed by a separate, racy lookup.
+    pub fn read_guest_gpu_memory_with_identity_and_revision(
+        &self,
+        token: &GuestProcessToken,
+        guest_gpu_va: u64,
+        output: &mut [u8],
+    ) -> Result<(crate::guest_gpu_memory_map::GuestGpuBufferIdentity, u64), GuestProcessCoordinatorError> {
+        if output.is_empty() {
+            return Err(GuestProcessCoordinatorError::GpuMemoryMap(
+                GuestGpuMemoryMapError::InvalidArgument,
+            ));
+        }
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(record.gpu_memory_map.read_with_identity_and_revision(
+            memory, guest_gpu_va, output,
+        )?)
+    }
+
     pub fn guest_gpu_memory_readable_contiguous_extent(
         &self,
         token: &GuestProcessToken,
@@ -2295,13 +2322,16 @@ mod tests {
 
         let mut first_bytes = [0u8; 4];
         let mut second_bytes = [0u8; 4];
-        let first_revision = coordinator.read_guest_gpu_memory_with_revision(
+        let (first_identity, first_revision) = coordinator.read_guest_gpu_memory_with_identity_and_revision(
             &first, 0x4000_0000, &mut first_bytes,
         ).unwrap();
         let second_revision = coordinator.read_guest_gpu_memory_with_revision(
             &second, 0x4000_0000, &mut second_bytes,
         ).unwrap();
 
+        assert_eq!(first_identity.memory_handle, 7);
+        assert_eq!(first_identity.allocation_generation, 1);
+        assert_eq!(first_identity.allocation_offset, 0);
         assert_eq!(first_bytes, [0x11, 0x22, 0x33, 0x44]);
         assert_eq!(second_bytes, [0xaa, 0xbb, 0xcc, 0xdd]);
         assert!(first_revision > 0);
@@ -2310,6 +2340,12 @@ mod tests {
             coordinator.guest_gpu_memory_revision(&first, 0x4000_0000, 4),
             Ok(first_revision)
         );
+        assert!(matches!(
+            coordinator.read_guest_gpu_memory_with_identity_and_revision(
+                &first, 0x4000_2000, &mut first_bytes,
+            ),
+            Err(GuestProcessCoordinatorError::GpuMemoryMap(_))
+        ));
         assert_eq!(
             coordinator.read_guest_gpu_memory_with_revision(
                 &first, 0x4000_2000, &mut first_bytes,

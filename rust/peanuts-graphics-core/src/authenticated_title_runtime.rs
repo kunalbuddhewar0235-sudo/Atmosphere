@@ -621,6 +621,21 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    /// Copy a process-owned GPU range while capturing its allocation identity
+    /// and content revision atomically with the bytes.
+    pub fn read_guest_gpu_memory_with_identity_and_revision(
+        &self,
+        guest_gpu_va: u64,
+        output: &mut [u8],
+    ) -> Result<(GuestGpuBufferIdentity, u64), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.read_guest_gpu_memory_with_identity_and_revision(
+            &self.token, guest_gpu_va, output,
+        )?)
+    }
+
     /// Return one exact title GPU mapping's maximum contiguous readable range.
     /// This length is never accepted as shader length; the GM20B reader stops
     /// at a verified unconditional EXIT within the returned bound.
