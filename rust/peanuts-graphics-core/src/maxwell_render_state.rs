@@ -394,7 +394,6 @@ pub(crate) fn apply_target_one(
         0x12cc => Some(&mut target.depth_target.depth_test_enable),
         0x12e8 => Some(&mut target.depth_target.depth_write_enable),
         0x130c => Some(&mut target.depth_target.depth_func),
-        0x1380 => Some(&mut target.stencil_test_enable),
         0x1384 => Some(&mut target.front_stencil.fail_op),
         0x1388 => Some(&mut target.front_stencil.depth_fail_op),
         0x138c => Some(&mut target.front_stencil.pass_op),

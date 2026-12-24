@@ -1026,8 +1026,11 @@ pub fn translate_guest_color_blend_states(
             raw.logic_op.raw,
         ));
     }
+    // When the selector register has not yet been written, retain the
+    // explicitly captured per-target equations. An explicit zero selects
+    // the common equation bank; a nonzero value selects each RT bank.
     let use_per_target_equations =
-        raw.per_target_enabled.valid != 0 && raw.per_target_enabled.raw != 0;
+        raw.per_target_enabled.valid == 0 || raw.per_target_enabled.raw != 0;
     let common_mask = raw.color_mask_common.valid != 0 && raw.color_mask_common.raw != 0;
     let mut states = Vec::with_capacity(color_formats.len());
     for (slot, format) in color_formats.iter().copied().enumerate() {
