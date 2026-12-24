@@ -622,8 +622,8 @@ mod draw_event_tests {
         assert_eq!(second.groups[0].selector_size, 128);
         assert_eq!(second.groups[1].raw_config, 0);
         assert!(second.groups[1].valid);
-        assert_eq!(second.groups[1].selector_address, 0x2_0000_3000);
-        assert_eq!(second.groups[1].selector_size, 32);
+        assert_eq!(second.groups[1].selector_address, 0x3_0000_4000);
+        assert_eq!(second.groups[1].selector_size, 128);
     }
 
     #[test]
