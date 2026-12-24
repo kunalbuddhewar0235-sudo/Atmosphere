@@ -18,14 +18,41 @@ use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::guest_sync_runtime::GuestSyncRuntime;
 use crate::hid_input::HidInputSnapshot;
 use crate::hid_shared_memory::{HidSharedMemory, HidSharedMemoryError, HID_SHARED_MEMORY_SIZE};
+use crate::horizon_am::{
+    AmServiceState, AF_CMD_GET_DESIRED_LANGUAGE, AF_CMD_GET_PSEUDO_DEVICE_ID,
+    AF_CMD_NOTIFY_RUNNING, APPLET_FOCUS_STATE_IN_FOCUS, APPLET_OE_CMD_OPEN_APPLICATION_PROXY,
+    APPLET_OPERATION_MODE_HANDHELD, APPLET_PERFORMANCE_MODE_NORMAL, CSG_CMD_GET_CURRENT_FOCUS_STATE,
+    CSG_CMD_GET_EVENT_HANDLE, CSG_CMD_GET_OPERATION_MODE, CSG_CMD_GET_PERFORMANCE_MODE,
+    CSG_CMD_RECEIVE_MESSAGE, IAPP_PROXY_CMD_GET_APPLICATION_FUNCTIONS,
+    IAPP_PROXY_CMD_GET_COMMON_STATE_GETTER, IAPP_PROXY_CMD_GET_SELF_CONTROLLER,
+    IAPP_PROXY_CMD_GET_WINDOW_CONTROLLER, RESULT_AM_NO_MESSAGES, SC_CMD_CREATE_MANAGED_DISPLAY_LAYER,
+    SC_CMD_EXIT, SC_CMD_LOCK_EXIT, SC_CMD_SET_FOCUS_HANDLING_MODE,
+    SC_CMD_SET_OPERATION_MODE_CHANGED_NOTIFICATION, SC_CMD_SET_OUT_OF_FOCUS_SUSPENDING_ENABLED,
+    SC_CMD_SET_PERFORMANCE_MODE_CHANGED_NOTIFICATION, SC_CMD_UNLOCK_EXIT,
+    WC_CMD_ACQUIRE_FOREGROUND_RIGHTS, WC_CMD_GET_APPLET_RESOURCE_USER_ID,
+};
+use crate::horizon_fsp::{
+    FspServiceState, FSP_CMD_OPEN_DATA_STORAGE_BY_CURRENT_PROCESS, FSP_CMD_SET_CURRENT_PROCESS,
+    ISTORAGE_CMD_GET_SIZE, ISTORAGE_CMD_READ, RESULT_FS_OUT_OF_RANGE,
+    RESULT_FS_TARGET_NOT_FOUND,
+};
 use crate::horizon_svc::{
     GuestSvcContext, GuestSvcDisposition, GuestSvcResult, HorizonMemorySvcResult,
+};
+use crate::horizon_vi::{
+    ViServiceState, DEFAULT_HANDHELD_HEIGHT, DEFAULT_HANDHELD_WIDTH,
+    VI_DISP_CMD_CLOSE_DISPLAY, VI_DISP_CMD_CLOSE_LAYER, VI_DISP_CMD_GET_DISPLAY_RESOLUTION,
+    VI_DISP_CMD_GET_DISPLAY_VSYNC_EVENT, VI_DISP_CMD_GET_RELAY_SERVICE,
+    VI_DISP_CMD_OPEN_DISPLAY, VI_DISP_CMD_OPEN_LAYER, VI_DISP_CMD_SET_LAYER_SCALING_MODE,
+    VI_ROOT_CMD_GET_DISPLAY_SERVICE_APP,
 };
 use crate::nvdrv::{
     NvDrvDevice, NvDrvError, NvDrvManager, NvDrvMemoryApi, NvDrvReply, NvResultCode,
     MAX_NVHOST_GPFIFO_INLINE_BYTES,
 };
 use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
+use crate::romfs::{RomFsError, RomFsSource, MAX_ROMFS_READ_BYTES};
+use std::sync::Arc;
 
 const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
 const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
@@ -46,8 +73,8 @@ const HIPC_CMIF_CONTROL_WITH_CONTEXT: u16 = 7;
 const CMIF_SFCI: u32 = 0x4943_4653;
 const CMIF_SFCO: u32 = 0x4F43_4653;
 
-const MAXIMUM_SESSIONS: usize = 16;
-const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
+const MAXIMUM_SESSIONS: usize = 32;
+const MAXIMUM_DOMAIN_OBJECTS: usize = 16;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
 const MAXIMUM_MAPPED_BUFFERS: usize = 4;
 const MAXIMUM_COPY_HANDLES: usize = 4;
@@ -93,6 +120,17 @@ enum IpcServiceKind {
     Hid = 1,
     AppletResource = 2,
     NvDrv = 3,
+    FspSrv = 4,
+    FspStorage = 5,
+    AppletOe = 6,
+    ApplicationProxy = 7,
+    CommonStateGetter = 8,
+    SelfController = 9,
+    WindowController = 10,
+    ApplicationFunctions = 11,
+    ViU = 12,
+    ViAppDisplay = 13,
+    ViBinderRelay = 14,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +254,9 @@ pub struct GuestIpcRuntime {
     touch_height: u32,
     npad_state_index: usize,
     npad_style_update_events: [Option<(u32, u32)>; 10], // per-Npad writable/readable pairs
+    fsp: FspServiceState,
+    am: AmServiceState,
+    vi: ViServiceState,
 }
 
 impl Default for GuestIpcRuntime {
@@ -239,6 +280,9 @@ impl GuestIpcRuntime {
             touch_height: 720,
             npad_state_index: 0,
             npad_style_update_events: [None; 10],
+            fsp: FspServiceState::new(),
+            am: AmServiceState::new(),
+            vi: ViServiceState::new(),
         }
     }
 
@@ -474,6 +518,91 @@ impl GuestIpcRuntime {
             .map_err(HorizonIpcError::Synchronization)
     }
 
+    pub fn attach_romfs(&mut self, source: Arc<dyn RomFsSource>) -> Result<(), RomFsError> {
+        self.fsp.attach_romfs(source)
+    }
+
+    pub fn fsp_state(&self) -> &FspServiceState {
+        &self.fsp
+    }
+
+    pub fn am_state(&self) -> &AmServiceState {
+        &self.am
+    }
+
+    pub fn vi_state(&self) -> &ViServiceState {
+        &self.vi
+    }
+
+    pub fn signal_vi_vsync(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) -> Result<(), HorizonIpcError> {
+        self.vi.vsync_count = self.vi.vsync_count.wrapping_add(1);
+        if let Some((write_handle, _read_handle)) = self.vi.vsync_event {
+            if process.handle_object(write_handle).is_ok() {
+                let res = sync_runtime.signal_event(process, write_handle);
+                if res != GuestSyncSvcResult::Success {
+                    return Err(HorizonIpcError::Synchronization(res));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn acquire_event_alias(
+        slot: &mut Option<(u32, u32)>,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) -> Result<u32, HorizonIpcError> {
+        if let Some((write_handle, read_handle)) = *slot {
+            if process.handle_object(read_handle).is_ok()
+                && process.handle_object(write_handle).is_ok()
+            {
+                return sync_runtime
+                    .duplicate_handle(process, read_handle)
+                    .map_err(HorizonIpcError::Synchronization);
+            }
+            if process.handle_object(write_handle).is_ok() {
+                let _ = sync_runtime.close_handle(process, write_handle);
+            }
+            *slot = None;
+        }
+        let (write_handle, anchor_read_handle) = sync_runtime
+            .create_event_pair(process, true)
+            .map_err(HorizonIpcError::Synchronization)?;
+        *slot = Some((write_handle, anchor_read_handle));
+        sync_runtime
+            .duplicate_handle(process, anchor_read_handle)
+            .map_err(HorizonIpcError::Synchronization)
+    }
+
+    fn issue_service_object(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+        domain: bool,
+        target: IpcServiceKind,
+        output_domain_ids: &mut [u32; 1],
+        output_domain_count: &mut usize,
+        output_handle: &mut Option<(u32, bool)>,
+    ) -> Result<(), HorizonIpcError> {
+        if domain {
+            let entry = self
+                .sessions
+                .get_mut(session_index)
+                .and_then(Option::as_mut)
+                .ok_or(HorizonIpcError::InvalidHandle)?;
+            output_domain_ids[0] = entry.add_domain_object(target)?;
+            *output_domain_count = 1;
+        } else {
+            let (_, handle) = self.insert_session(process, target)?;
+            *output_handle = Some((handle, false));
+        }
+        Ok(())
+    }
+
     pub fn reconcile_closed_handles(
         &mut self,
         process: &mut GuestProcessSession,
@@ -481,6 +610,15 @@ impl GuestIpcRuntime {
     ) {
         self.prune_orphaned_sessions(process);
         for event in &mut self.npad_style_update_events {
+            let Some((write_handle, read_handle)) = *event else { continue; };
+            if process.handle_object(read_handle).is_err() {
+                if process.handle_object(write_handle).is_ok() {
+                    let _ = sync_runtime.close_handle(process, write_handle);
+                }
+                *event = None;
+            }
+        }
+        for event in [&mut self.am.message_event, &mut self.vi.vsync_event] {
             let Some((write_handle, read_handle)) = *event else { continue; };
             if process.handle_object(read_handle).is_err() {
                 if process.handle_object(write_handle).is_ok() {
@@ -881,10 +1019,28 @@ impl GuestIpcRuntime {
         };
 
         let service = self.session_object_service(session_index, domain_object_id)?;
-        if service != IpcServiceKind::NvDrv
-            && (request.send_count != 0 || request.receive_count != 0
-                || request.copy_count != 0 || request.move_count != 0)
-        {
+        let descriptors_allowed = match service {
+            IpcServiceKind::NvDrv => true,
+            IpcServiceKind::AppletOe => {
+                request.send_count == 0
+                    && request.receive_count == 0
+                    && request.copy_count <= 1
+                    && request.move_count == 0
+            }
+            IpcServiceKind::FspStorage | IpcServiceKind::ViAppDisplay => {
+                request.send_count == 0
+                    && request.receive_count <= 1
+                    && request.copy_count == 0
+                    && request.move_count == 0
+            }
+            _ => {
+                request.send_count == 0
+                    && request.receive_count == 0
+                    && request.copy_count == 0
+                    && request.move_count == 0
+            }
+        };
+        if !descriptors_allowed {
             return Err(HorizonIpcError::UnsupportedMessage);
         }
         let cmif_offset = header_offset;
@@ -930,6 +1086,9 @@ impl GuestIpcRuntime {
                     let target = match name {
                         "hid" | "hid:sys" => Some(IpcServiceKind::Hid),
                         "nvdrv" => Some(IpcServiceKind::NvDrv),
+                        "fsp-srv" => Some(IpcServiceKind::FspSrv),
+                        "appletOE" => Some(IpcServiceKind::AppletOe),
+                        "vi:u" => Some(IpcServiceKind::ViU),
                         _ => None,
                     };
                     if let Some(target) = target {
@@ -1171,6 +1330,327 @@ impl GuestIpcRuntime {
                     process, request, command_id, payload,
                     gpu_memory_map, maxwell, &mut body, &mut body_len,
                 )?;
+            }
+            IpcServiceKind::FspSrv => match command_id {
+                FSP_CMD_SET_CURRENT_PROCESS => {
+                    if request.has_pid {
+                        self.fsp.process_initialized = true;
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                FSP_CMD_OPEN_DATA_STORAGE_BY_CURRENT_PROCESS => {
+                    if !self.fsp.has_romfs() {
+                        result = RESULT_FS_TARGET_NOT_FOUND;
+                    } else {
+                        self.issue_service_object(
+                            process, session_index, domain, IpcServiceKind::FspStorage,
+                            &mut output_domain_ids, &mut output_domain_count, &mut output_handle,
+                        )?;
+                    }
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::FspStorage => match command_id {
+                ISTORAGE_CMD_READ => {
+                    if payload.len() < 16 || request.receive_count != 1 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        let offset = read_u64(payload, 0)
+                            .ok_or(HorizonIpcError::InvalidMessage)? as i64;
+                        let read_size = read_u64(payload, 8)
+                            .ok_or(HorizonIpcError::InvalidMessage)?;
+                        let buf = request.receive_buffers[0];
+                        if buf.address == 0
+                            || read_size > buf.size
+                            || read_size > MAX_ROMFS_READ_BYTES as u64
+                        {
+                            result = RESULT_FS_OUT_OF_RANGE;
+                        } else {
+                            let mut tmp = vec![0u8; read_size as usize];
+                            match self.fsp.read_romfs_storage(offset, &mut tmp) {
+                                Ok(()) => {
+                                    let wrote = process.address_space_mut().is_some_and(|memory| {
+                                        memory.write(buf.address, &tmp).is_ok()
+                                    });
+                                    if !wrote {
+                                        result = RESULT_FS_OUT_OF_RANGE;
+                                    }
+                                }
+                                Err(rc) => result = rc,
+                            }
+                        }
+                    }
+                }
+                ISTORAGE_CMD_GET_SIZE => match self.fsp.romfs_storage_size() {
+                    Some(sz) => {
+                        write_u64(&mut body, 0, sz);
+                        body_len = 8;
+                    }
+                    None => result = RESULT_FS_TARGET_NOT_FOUND,
+                },
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::AppletOe => match command_id {
+                APPLET_OE_CMD_OPEN_APPLICATION_PROXY => {
+                    if request.has_pid && request.copy_count == 1 {
+                        let h = request.copy_handles[0];
+                        if h == CUR_PROCESS_HANDLE || process.handle_object(h).is_ok() {
+                            self.issue_service_object(
+                                process, session_index, domain, IpcServiceKind::ApplicationProxy,
+                                &mut output_domain_ids, &mut output_domain_count, &mut output_handle,
+                            )?;
+                        } else {
+                            result = RESULT_NOT_SUPPORTED;
+                        }
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::ApplicationProxy => match command_id {
+                IAPP_PROXY_CMD_GET_COMMON_STATE_GETTER => {
+                    self.issue_service_object(
+                        process, session_index, domain, IpcServiceKind::CommonStateGetter,
+                        &mut output_domain_ids, &mut output_domain_count, &mut output_handle,
+                    )?;
+                }
+                IAPP_PROXY_CMD_GET_SELF_CONTROLLER => {
+                    self.issue_service_object(
+                        process, session_index, domain, IpcServiceKind::SelfController,
+                        &mut output_domain_ids, &mut output_domain_count, &mut output_handle,
+                    )?;
+                }
+                IAPP_PROXY_CMD_GET_WINDOW_CONTROLLER => {
+                    self.issue_service_object(
+                        process, session_index, domain, IpcServiceKind::WindowController,
+                        &mut output_domain_ids, &mut output_domain_count, &mut output_handle,
+                    )?;
+                }
+                IAPP_PROXY_CMD_GET_APPLICATION_FUNCTIONS => {
+                    self.issue_service_object(
+                        process, session_index, domain, IpcServiceKind::ApplicationFunctions,
+                        &mut output_domain_ids, &mut output_domain_count, &mut output_handle,
+                    )?;
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::CommonStateGetter => match command_id {
+                CSG_CMD_GET_EVENT_HANDLE => {
+                    let h = Self::acquire_event_alias(
+                        &mut self.am.message_event,
+                        process,
+                        sync_runtime,
+                    )?;
+                    if self.am.has_messages() {
+                        if let Some((wh, _)) = self.am.message_event {
+                            let _ = sync_runtime.signal_event(process, wh);
+                        }
+                    }
+                    output_handle = Some((h, true));
+                }
+                CSG_CMD_RECEIVE_MESSAGE => match self.am.pop_message() {
+                    Some(msg) => {
+                        write_u32(&mut body, 0, msg);
+                        body_len = 4;
+                    }
+                    None => result = RESULT_AM_NO_MESSAGES,
+                },
+                CSG_CMD_GET_OPERATION_MODE => {
+                    body[0] = APPLET_OPERATION_MODE_HANDHELD;
+                    body_len = 1;
+                }
+                CSG_CMD_GET_PERFORMANCE_MODE => {
+                    write_u32(&mut body, 0, APPLET_PERFORMANCE_MODE_NORMAL);
+                    body_len = 4;
+                }
+                CSG_CMD_GET_CURRENT_FOCUS_STATE => {
+                    body[0] = APPLET_FOCUS_STATE_IN_FOCUS;
+                    body_len = 1;
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::SelfController => match command_id {
+                SC_CMD_EXIT => {
+                    self.am.exit_requested = true;
+                }
+                SC_CMD_LOCK_EXIT => {
+                    self.am.exit_lock_count = self.am.exit_lock_count.saturating_add(1);
+                }
+                SC_CMD_UNLOCK_EXIT => {
+                    self.am.exit_lock_count = self.am.exit_lock_count.saturating_sub(1);
+                }
+                SC_CMD_SET_OPERATION_MODE_CHANGED_NOTIFICATION => {
+                    if !payload.is_empty() {
+                        self.am.operation_mode_notify = payload[0] != 0;
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                SC_CMD_SET_PERFORMANCE_MODE_CHANGED_NOTIFICATION => {
+                    if !payload.is_empty() {
+                        self.am.performance_mode_notify = payload[0] != 0;
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                SC_CMD_SET_FOCUS_HANDLING_MODE => {
+                    if payload.len() >= 3 {
+                        self.am.focus_handling_flags = [
+                            payload[0] != 0,
+                            payload[1] != 0,
+                            payload[2] != 0,
+                        ];
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                SC_CMD_SET_OUT_OF_FOCUS_SUSPENDING_ENABLED => {
+                    if !payload.is_empty() {
+                        self.am.out_of_focus_suspending = payload[0] != 0;
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                SC_CMD_CREATE_MANAGED_DISPLAY_LAYER => {
+                    write_u64(&mut body, 0, self.am.managed_layer_id);
+                    body_len = 8;
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::WindowController => match command_id {
+                WC_CMD_GET_APPLET_RESOURCE_USER_ID => {
+                    write_u64(&mut body, 0, self.am.aruid);
+                    body_len = 8;
+                }
+                WC_CMD_ACQUIRE_FOREGROUND_RIGHTS => {
+                    self.am.foreground_acquired = true;
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::ApplicationFunctions => match command_id {
+                AF_CMD_GET_DESIRED_LANGUAGE => {
+                    write_u64(&mut body, 0, self.am.desired_language);
+                    body_len = 8;
+                }
+                AF_CMD_NOTIFY_RUNNING => {
+                    self.am.notified_running = true;
+                    body[0] = 1;
+                    body_len = 1;
+                }
+                AF_CMD_GET_PSEUDO_DEVICE_ID => {
+                    body[..16].copy_from_slice(&self.am.pseudo_device_id);
+                    body_len = 16;
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::ViU => match command_id {
+                VI_ROOT_CMD_GET_DISPLAY_SERVICE_APP => {
+                    let policy = if payload.len() >= 4 {
+                        read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?
+                    } else {
+                        0
+                    };
+                    if policy == 0 {
+                        self.issue_service_object(
+                            process, session_index, domain, IpcServiceKind::ViAppDisplay,
+                            &mut output_domain_ids, &mut output_domain_count, &mut output_handle,
+                        )?;
+                    } else {
+                        result = RESULT_NOT_SUPPORTED;
+                    }
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            IpcServiceKind::ViAppDisplay => match command_id {
+                VI_DISP_CMD_GET_RELAY_SERVICE => {
+                    self.issue_service_object(
+                        process, session_index, domain, IpcServiceKind::ViBinderRelay,
+                        &mut output_domain_ids, &mut output_domain_count, &mut output_handle,
+                    )?;
+                }
+                VI_DISP_CMD_OPEN_DISPLAY => {
+                    if payload.len() < 64 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        match self.vi.open_display(&payload[..64]) {
+                            Ok(id) => {
+                                write_u64(&mut body, 0, id);
+                                body_len = 8;
+                            }
+                            Err(rc) => result = rc,
+                        }
+                    }
+                }
+                VI_DISP_CMD_CLOSE_DISPLAY => {
+                    if payload.len() < 8 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        let id = read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                        if let Err(rc) = self.vi.close_display(id) {
+                            result = rc;
+                        }
+                    }
+                }
+                VI_DISP_CMD_GET_DISPLAY_RESOLUTION => {
+                    if payload.len() < 8 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        let id = read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                        if id == crate::horizon_vi::DEFAULT_DISPLAY_ID && self.vi.display_open {
+                            write_u64(&mut body, 0, DEFAULT_HANDHELD_WIDTH as u64);
+                            write_u64(&mut body, 8, DEFAULT_HANDHELD_HEIGHT as u64);
+                            body_len = 16;
+                        } else {
+                            result = crate::horizon_vi::RESULT_VI_NOT_FOUND;
+                        }
+                    }
+                }
+                // Honest fail-closed until Step 6b implements real nvnflinger Parcel output.
+                VI_DISP_CMD_OPEN_LAYER => {
+                    result = RESULT_NOT_SUPPORTED;
+                }
+                VI_DISP_CMD_CLOSE_LAYER => {
+                    if payload.len() < 8 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        let layer_id = read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                        if let Err(rc) = self.vi.close_layer(layer_id) {
+                            result = rc;
+                        }
+                    }
+                }
+                VI_DISP_CMD_SET_LAYER_SCALING_MODE => {
+                    if payload.len() < 16 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        let mode = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                        self.vi.scaling_mode = mode;
+                    }
+                }
+                VI_DISP_CMD_GET_DISPLAY_VSYNC_EVENT => {
+                    if payload.len() < 8 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        let id = read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                        if id == crate::horizon_vi::DEFAULT_DISPLAY_ID && self.vi.display_open {
+                            let h = Self::acquire_event_alias(
+                                &mut self.vi.vsync_event,
+                                process,
+                                sync_runtime,
+                            )?;
+                            output_handle = Some((h, true));
+                        } else {
+                            result = crate::horizon_vi::RESULT_VI_NOT_FOUND;
+                        }
+                    }
+                }
+                _ => result = RESULT_NOT_SUPPORTED,
+            },
+            // Explicit fail-closed until Step 6b implements IHOSBinderDriver/nvnflinger parcels.
+            IpcServiceKind::ViBinderRelay => {
+                result = RESULT_NOT_SUPPORTED;
             }
         }
 
@@ -1499,8 +1979,8 @@ impl GuestIpcRuntime {
     }
 
     pub fn abi_self_check() -> bool {
-        MAXIMUM_SESSIONS == 16
-            && MAXIMUM_DOMAIN_OBJECTS == 8
+        MAXIMUM_SESSIONS == 32
+            && MAXIMUM_DOMAIN_OBJECTS == 16
             && MAXIMUM_MAPPED_BUFFERS == 4
             && HIPC_MESSAGE_SIZE == 0x100
             && CMIF_HEADER_SIZE == 0x10
@@ -1844,6 +2324,279 @@ mod copy_handle_descriptor_tests {
 
     fn memory_write_bad_path(process: &mut GuestProcessSession, address: u64, bytes: &[u8]) {
         process.address_space_mut().unwrap().write(address, bytes).unwrap();
+    }
+
+    fn call_cmif_raw(
+        runtime: &mut GuestIpcRuntime,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+        gpu_memory_map: &mut GuestGpuMemoryMap,
+        maxwell: &mut MaxwellCommandProcessorState,
+        session_handle: u32,
+        cmd_id: u32,
+        payload: &[u8],
+        has_pid: bool,
+        copy_handles: &[u32],
+        receive_buffers: &[GuestIpcMappedBuffer],
+    ) -> CmifReply {
+        let mut raw = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut raw, 0, CMIF_SFCI);
+        write_u32(&mut raw, 8, cmd_id);
+        raw[CMIF_HEADER_SIZE..CMIF_HEADER_SIZE + payload.len()].copy_from_slice(payload);
+        let mut req = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw,
+            raw_len: CMIF_HEADER_SIZE + payload.len(),
+            has_pid,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: copy_handles.len(),
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: receive_buffers.len(),
+        };
+        for (i, &h) in copy_handles.iter().enumerate() {
+            req.copy_handles[i] = h;
+        }
+        for (i, &b) in receive_buffers.iter().enumerate() {
+            req.receive_buffers[i] = b;
+        }
+        let session_obj = match process.handle_object(session_handle).unwrap() {
+            GuestHandleObject::Session { object_id } => object_id,
+            other => panic!("expected session handle, got {other:?}"),
+        };
+        let session_index = runtime
+            .sessions
+            .iter()
+            .position(|slot| slot.is_some_and(|entry| entry.object_id == session_obj))
+            .unwrap();
+        runtime
+            .dispatch_cmif(process, session_index, &req, sync_runtime, gpu_memory_map, maxwell)
+            .unwrap()
+    }
+
+    fn cmif_result(reply: &CmifReply) -> u64 {
+        read_u64(&reply.raw, 8).unwrap()
+    }
+
+    fn sm_get_service(
+        runtime: &mut GuestIpcRuntime,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+        gpu_memory_map: &mut GuestGpuMemoryMap,
+        maxwell: &mut MaxwellCommandProcessorState,
+        sm_handle: u32,
+        name: &str,
+    ) -> u32 {
+        let mut payload = [0u8; 8];
+        payload[..name.len()].copy_from_slice(name.as_bytes());
+        let reply = call_cmif_raw(
+            runtime, process, sync_runtime, gpu_memory_map, maxwell,
+            sm_handle, 1, &payload, false, &[], &[],
+        );
+        assert_eq!(cmif_result(&reply), RESULT_SUCCESS, "sm::GetService({name}) failed");
+        reply.output_handle.expect("expected move handle").0
+    }
+
+    #[test]
+    fn serves_fsp_srv_applet_oe_and_vi_u_over_cmif() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+        use crate::horizon_am::{APPLET_MESSAGE_FOCUS_STATE_CHANGED, RESULT_AM_NO_MESSAGES};
+        use crate::romfs::build_test_romfs;
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x50_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x77).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut runtime = GuestIpcRuntime::new();
+
+        let (_, sm) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+
+        // 1. fsp-srv + RomFS IStorage
+        let fsp = sm_get_service(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            sm, "fsp-srv",
+        );
+        // Fails closed before RomFS is attached.
+        let missing = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            fsp, FSP_CMD_OPEN_DATA_STORAGE_BY_CURRENT_PROCESS, &[], false, &[], &[],
+        );
+        assert_eq!(cmif_result(&missing), RESULT_FS_TARGET_NOT_FOUND);
+
+        let romfs_bytes = build_test_romfs(&[("boot.bin", b"SwitchRomFS!")]);
+        runtime.attach_romfs(Arc::new(romfs_bytes.clone())).unwrap();
+        let init_fs = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            fsp, FSP_CMD_SET_CURRENT_PROCESS, &[0; 8], true, &[], &[],
+        );
+        assert_eq!(cmif_result(&init_fs), RESULT_SUCCESS);
+        let open_storage = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            fsp, FSP_CMD_OPEN_DATA_STORAGE_BY_CURRENT_PROCESS, &[], false, &[], &[],
+        );
+        assert_eq!(cmif_result(&open_storage), RESULT_SUCCESS);
+        let storage = open_storage.output_handle.unwrap().0;
+
+        let get_sz = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            storage, ISTORAGE_CMD_GET_SIZE, &[], false, &[], &[],
+        );
+        assert_eq!(cmif_result(&get_sz), RESULT_SUCCESS);
+        assert_eq!(read_u64(&get_sz.raw, 16), Some(romfs_bytes.len() as u64));
+
+        let mut read_payload = [0u8; 16];
+        write_u64(&mut read_payload, 0, 0);
+        write_u64(&mut read_payload, 8, 8);
+        let rx_buf = [GuestIpcMappedBuffer { address: 0x50_000, size: 64 }];
+        let read_reply = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            storage, ISTORAGE_CMD_READ, &read_payload, false, &[], &rx_buf,
+        );
+        assert_eq!(cmif_result(&read_reply), RESULT_SUCCESS);
+        let mut out = [0u8; 8];
+        process.address_space().unwrap().read(0x50_000, &mut out).unwrap();
+        assert_eq!(u64::from_le_bytes(out), 0x50);
+
+        // 2. appletOE + IApplicationProxy + sub-interfaces
+        let am = sm_get_service(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            sm, "appletOE",
+        );
+        let proxy_reply = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            am, APPLET_OE_CMD_OPEN_APPLICATION_PROXY, &[0; 8], true, &[CUR_PROCESS_HANDLE], &[],
+        );
+        assert_eq!(cmif_result(&proxy_reply), RESULT_SUCCESS);
+        let proxy = proxy_reply.output_handle.unwrap().0;
+
+        let csg = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            proxy, IAPP_PROXY_CMD_GET_COMMON_STATE_GETTER, &[], false, &[], &[],
+        ).output_handle.unwrap().0;
+        let op = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            csg, CSG_CMD_GET_OPERATION_MODE, &[], false, &[], &[],
+        );
+        assert_eq!(op.raw[16], APPLET_OPERATION_MODE_HANDHELD);
+        let focus = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            csg, CSG_CMD_GET_CURRENT_FOCUS_STATE, &[], false, &[], &[],
+        );
+        assert_eq!(focus.raw[16], APPLET_FOCUS_STATE_IN_FOCUS);
+        let msg_evt = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            csg, CSG_CMD_GET_EVENT_HANDLE, &[], false, &[], &[],
+        );
+        assert!(msg_evt.output_handle.unwrap().1);
+        let msg1 = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            csg, CSG_CMD_RECEIVE_MESSAGE, &[], false, &[], &[],
+        );
+        assert_eq!(read_u32(&msg1.raw, 16), Some(APPLET_MESSAGE_FOCUS_STATE_CHANGED));
+        let msg2 = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            csg, CSG_CMD_RECEIVE_MESSAGE, &[], false, &[], &[],
+        );
+        assert_eq!(cmif_result(&msg2), RESULT_AM_NO_MESSAGES);
+
+        let sc = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            proxy, IAPP_PROXY_CMD_GET_SELF_CONTROLLER, &[], false, &[], &[],
+        ).output_handle.unwrap().0;
+        call_cmif_raw(&mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell, sc, SC_CMD_LOCK_EXIT, &[], false, &[], &[]);
+        assert_eq!(runtime.am_state().exit_lock_count, 1);
+        call_cmif_raw(&mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell, sc, SC_CMD_UNLOCK_EXIT, &[], false, &[], &[]);
+        assert_eq!(runtime.am_state().exit_lock_count, 0);
+        let layer = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            sc, SC_CMD_CREATE_MANAGED_DISPLAY_LAYER, &[], false, &[], &[],
+        );
+        assert_eq!(read_u64(&layer.raw, 16), Some(1));
+
+        let wc = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            proxy, IAPP_PROXY_CMD_GET_WINDOW_CONTROLLER, &[], false, &[], &[],
+        ).output_handle.unwrap().0;
+        let aruid = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            wc, WC_CMD_GET_APPLET_RESOURCE_USER_ID, &[], false, &[], &[],
+        );
+        assert_eq!(read_u64(&aruid.raw, 16), Some(1));
+
+        let af = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            proxy, IAPP_PROXY_CMD_GET_APPLICATION_FUNCTIONS, &[], false, &[], &[],
+        ).output_handle.unwrap().0;
+        let lang = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            af, AF_CMD_GET_DESIRED_LANGUAGE, &[], false, &[], &[],
+        );
+        assert_eq!(read_u64(&lang.raw, 16), Some(u64::from_le_bytes(*b"en-US\0\0\0")));
+        let running = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            af, AF_CMD_NOTIFY_RUNNING, &[], false, &[], &[],
+        );
+        assert_eq!(running.raw[16], 1);
+        assert!(runtime.am_state().notified_running);
+
+        // 3. vi:u + IApplicationDisplayService + vsync event + honest OpenLayer fail-closed
+        let vi = sm_get_service(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            sm, "vi:u",
+        );
+        let disp_srv = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            vi, VI_ROOT_CMD_GET_DISPLAY_SERVICE_APP, &0u32.to_le_bytes(), false, &[], &[],
+        ).output_handle.unwrap().0;
+        let mut disp_name = [0u8; 64];
+        disp_name[..7].copy_from_slice(b"Default");
+        let open_disp = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            disp_srv, VI_DISP_CMD_OPEN_DISPLAY, &disp_name, false, &[], &[],
+        );
+        assert_eq!(cmif_result(&open_disp), RESULT_SUCCESS);
+        let disp_id = read_u64(&open_disp.raw, 16).unwrap();
+        assert_eq!(disp_id, 1);
+
+        let res_reply = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            disp_srv, VI_DISP_CMD_GET_DISPLAY_RESOLUTION, &disp_id.to_le_bytes(), false, &[], &[],
+        );
+        assert_eq!(read_u64(&res_reply.raw, 16), Some(1280));
+        assert_eq!(read_u64(&res_reply.raw, 24), Some(720));
+
+        let vsync = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            disp_srv, VI_DISP_CMD_GET_DISPLAY_VSYNC_EVENT, &disp_id.to_le_bytes(), false, &[], &[],
+        );
+        assert_eq!(cmif_result(&vsync), RESULT_SUCCESS);
+        assert!(vsync.output_handle.unwrap().1);
+        runtime.signal_vi_vsync(&mut process, &mut sync_runtime).unwrap();
+        assert_eq!(runtime.vi_state().vsync_count, 1);
+
+        let open_layer = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            disp_srv, VI_DISP_CMD_OPEN_LAYER, &[0u8; 80], false, &[], &rx_buf,
+        );
+        assert_eq!(cmif_result(&open_layer), RESULT_NOT_SUPPORTED);
+
+        let close_disp = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            disp_srv, VI_DISP_CMD_CLOSE_DISPLAY, &disp_id.to_le_bytes(), false, &[], &[],
+        );
+        assert_eq!(cmif_result(&close_disp), RESULT_SUCCESS);
+        assert!(!runtime.vi_state().display_open);
     }
 }
 
