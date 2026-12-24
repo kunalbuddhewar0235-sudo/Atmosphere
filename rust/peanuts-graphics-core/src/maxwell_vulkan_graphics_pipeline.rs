@@ -1054,6 +1054,7 @@ impl Drop for OwnedCachedShaderModule {
 
 struct OwnedGraphicsPipeline {
     device: Arc<Device>,
+    descriptor_set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
 }
@@ -1066,6 +1067,9 @@ impl Drop for OwnedGraphicsPipeline {
             }
             if self.layout != vk::PipelineLayout::null() {
                 self.device.destroy_pipeline_layout(self.layout, None);
+            }
+            if self.descriptor_set_layout != vk::DescriptorSetLayout::null() {
+                self.device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             }
         }
     }
@@ -1121,7 +1125,7 @@ impl StagingUploadBuffer {
         }
         let buffer_info = vk::BufferCreateInfo::default()
             .size(capacity)
-            .usage(vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER)
+            .usage(vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { device.create_buffer(&buffer_info, None)? };
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
@@ -1347,6 +1351,7 @@ impl VulkanGraphicsDrawExecutor {
         vertex_digest: [u8; 32],
         fragment_module: vk::ShaderModule,
         fragment_digest: [u8; 32],
+        constant_buffers: &BTreeMap<u8, u64>,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
         let key = compute_pipeline_cache_key(
             plan.compatibility_key,
@@ -1398,9 +1403,30 @@ impl VulkanGraphicsDrawExecutor {
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
-        let layout = unsafe {
-            self.device
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)?
+        let descriptor_bindings: Vec<_> = constant_buffers
+            .keys()
+            .map(|&binding| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(u32::from(binding))
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            })
+            .collect();
+        let descriptor_set_layout_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .bindings(&descriptor_bindings);
+        let descriptor_set_layout = unsafe {
+            self.device.create_descriptor_set_layout(&descriptor_set_layout_info, None)?
+        };
+        let set_layouts = [descriptor_set_layout];
+        let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts);
+        let layout = match unsafe { self.device.create_pipeline_layout(&pipeline_layout_info, None) } {
+            Ok(layout) => layout,
+            Err(error) => {
+                unsafe { self.device.destroy_descriptor_set_layout(descriptor_set_layout, None); }
+                return Err(error.into());
+            }
         };
         let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
@@ -1420,7 +1446,10 @@ impl VulkanGraphicsDrawExecutor {
         } {
             Ok(mut created) => created.remove(0),
             Err((_, error)) => {
-                unsafe { self.device.destroy_pipeline_layout(layout, None); }
+                unsafe {
+                    self.device.destroy_pipeline_layout(layout, None);
+                    self.device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                }
                 return Err(error.into());
             }
         };
@@ -1428,6 +1457,7 @@ impl VulkanGraphicsDrawExecutor {
             key,
             OwnedGraphicsPipeline {
                 device: Arc::clone(&self.device),
+                descriptor_set_layout,
                 layout,
                 pipeline,
             },
@@ -1589,6 +1619,7 @@ impl VulkanGraphicsDrawExecutor {
                 vertex_digest,
                 fragment_module,
                 fragment_digest,
+                guest_pair.map_or(&BTreeMap::new(), |pair| &pair.constant_buffers),
             )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
