@@ -509,22 +509,23 @@ fn reconcile_guest_gpu_cache_session(
 fn retire_guest_render_target_before_syncpoints(
     active: &mut ActiveVulkanWindow,
 ) -> Option<Result<(), String>> {
-    let snapshot = active.in_flight_render_target_snapshot.take()?;
+    let snapshots = active.in_flight_render_target_snapshots.take()?;
     let session_handle = active.in_flight_render_target_session_handle.take();
     let result = (|| {
         let session_handle = session_handle
             .ok_or_else(|| "guest render-target session handle was not retained".to_owned())?;
         active._gpu.wait_for_in_flight_frame()
             .map_err(|error| format!("guest render-target fence wait failed: {error:?}"))?;
-        let readback = active._gpu.take_completed_guest_target_readback()
+        let readbacks = active._gpu.take_completed_guest_target_readbacks()
             .map_err(|error| format!("guest render-target readback failed: {error:?}"))?
-            .ok_or_else(|| "guest render-target readback was missing after submission".to_owned())?;
-        let color_outputs = readback.color_outputs;
+            .ok_or_else(|| "guest render-target readbacks were missing after submission".to_owned())?;
+        if readbacks.len() != snapshots.len() {
+            return Err("guest render-target readback/snapshot count mismatch".to_owned());
+        }
         write_back_title_guest_render_target_memory(
             session_handle,
-            &snapshot,
-            &color_outputs,
-            readback.depth_bytes.as_deref(),
+            &snapshots,
+            &readbacks,
         ).map_err(|_| "guest render-target memory writeback rejected stale or invalid backing".to_owned())
     })();
     if let Err(error) = &result {
@@ -558,14 +559,21 @@ fn retain_guest_render_target_for_submission(
     active: &mut ActiveVulkanWindow,
     batch: &StagedGraphicsDrawBatch,
 ) {
-    if let Some(snapshot) = batch.draws.first()
-        .and_then(|draw| draw.render_target_memory.as_ref())
-    {
+    let mut snapshots = Vec::<std::sync::Arc<GuestRenderTargetMemorySnapshot>>::new();
+    for draw in &batch.draws {
+        let Some(snapshot) = draw.render_target_memory.as_ref() else {
+            continue;
+        };
+        if !snapshots.iter().any(|existing| std::sync::Arc::ptr_eq(existing, snapshot)) {
+            snapshots.push(std::sync::Arc::clone(snapshot));
+        }
+    }
+    if !snapshots.is_empty() {
         active.in_flight_render_target_session_handle =
             active.frame_coordinator.queued_session_handle()
                 .or(active.pending_gpu_memory_session_handle);
-        active.in_flight_render_target_snapshot =
-            Some(metadata_only_render_target_snapshot(snapshot));
+        active.in_flight_render_target_snapshots =
+            snapshots.iter().map(|snapshot| metadata_only_render_target_snapshot(snapshot)).collect();
     }
 }
 
@@ -682,7 +690,7 @@ struct ActiveVulkanWindow {
     pending_gpu_memory_session_handle: Option<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
     in_flight_render_target_session_handle: Option<u64>,
-    in_flight_render_target_snapshot: Option<GuestRenderTargetMemorySnapshot>,
+    in_flight_render_target_snapshots: Option<Vec<GuestRenderTargetMemorySnapshot>>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -845,7 +853,7 @@ pub fn android_main(app: AndroidApp) {
                                     pending_gpu_memory_session_handle: None,
                                     in_flight_gpu_memory_submission_serial: None,
                                     in_flight_render_target_session_handle: None,
-                                    in_flight_render_target_snapshot: None,
+                                    in_flight_render_target_snapshots: None,
                                     _gpu: gpu,
                                     _window: window,
                                 });
