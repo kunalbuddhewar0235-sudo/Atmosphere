@@ -90,6 +90,32 @@ pub struct LiveTitleFrameCoordinator {
 }
 
 impl LiveTitleFrameCoordinator {
+    /// Retain only Vulkan image/sampler leases after command recording.
+    /// Vertex/index/UBO CPU staging bytes, SPIR-V IR, and initial guest
+    /// attachment snapshots have already been consumed by the recorded
+    /// command buffer. Keeping them until the fence would unnecessarily
+    /// multiply peak RAM on Android. The executor/device/native-memory owners
+    /// retain the actual GPU resources independently.
+    fn trim_submitted_cpu_payload(batch: &mut StagedGraphicsDrawBatch) {
+        // Replace rather than merely clear so the large backing allocation is
+        // returned to the allocator before the GPU frame spends time in flight.
+        batch.staging_bytes = Vec::new();
+        for draw in &mut batch.draws {
+            draw.plan.bindings.clear();
+            draw.plan.attributes.clear();
+            draw.plan.vertex_uploads.clear();
+            draw.plan.index_upload = None;
+            draw.guest_shaders = None;
+            draw.uniform_buffers.clear();
+            draw.render_state = Default::default();
+            draw.render_target_state = Default::default();
+            draw.render_target = None;
+            draw.render_target_memory = None;
+            // sampled_textures intentionally remains populated: its leases own
+            // VkImageView/VkSampler objects referenced by the submitted sets.
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -223,7 +249,9 @@ impl LiveTitleFrameCoordinator {
                 return Err(LiveFrameCoordinatorError::PreviousFrameStillInFlight);
             }
             if let Some(queued) = self.queued.take() {
-                self.in_flight_resources = Some(queued.batch.batch);
+                let mut retained_resources = queued.batch.batch;
+                Self::trim_submitted_cpu_payload(&mut retained_resources);
+                self.in_flight_resources = Some(retained_resources);
                 self.in_flight = Some(InFlightTitleSubmissions {
                     session_handle: queued.session_handle,
                     submission_ids: queued.batch.submission_ids,
