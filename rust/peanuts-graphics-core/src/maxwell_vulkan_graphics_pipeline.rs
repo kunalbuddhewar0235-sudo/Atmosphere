@@ -198,7 +198,13 @@ impl NativeGpuBufferBinding {
         backing_byte_len: u64,
     ) -> Option<Self> {
         let end = buffer_offset.checked_add(byte_len)?;
-        if byte_len == 0 || native_handle == 0 || end > backing_byte_len {
+        if allocation.validate().is_err()
+            || !allocation.access.permits(crate::parallel_runtime_contracts::ResourceAccess::ReadOnly)
+            || byte_len == 0
+            || byte_len > allocation.byte_len
+            || native_handle == 0
+            || end > backing_byte_len
+        {
             return None;
         }
         let buffer = vk::Buffer::from_raw(native_handle);
@@ -1389,6 +1395,12 @@ impl VulkanGraphicsDrawExecutor {
                 && binding.byte_len == spec.byte_len
                 && binding.content_revision == spec.content_revision
         }).ok_or(VulkanGraphicsExecutorError::MissingNativeResourceBinding)?;
+        if binding.allocation.validate().is_err()
+            || !binding.allocation.access.permits(crate::parallel_runtime_contracts::ResourceAccess::ReadOnly)
+            || spec.byte_len > binding.allocation.byte_len
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidNativeResourceBinding);
+        }
         let end = binding.buffer_offset.checked_add(spec.byte_len)
             .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
         if binding.buffer == vk::Buffer::null()
