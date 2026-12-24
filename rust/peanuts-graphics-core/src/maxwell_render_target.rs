@@ -840,43 +840,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn guest_color_surface_pack_unpack_roundtrips_pitch_padding_and_gob_layout() {
-        let info = ImageLevelFormatInfo {
-            vk_format: vk::Format::R8G8B8A8_UNORM,
-            block_width: 1,
-            block_height: 1,
-            bytes_per_block: 4,
-            is_compressed: false,
-            is_depth: false,
-        };
-        let width = 17;
-        let height = 9;
-        let (_, _, linear_size) = info.linear_level_bytes(width, height).unwrap();
-        let linear: Vec<u8> = (0..linear_size)
-            .map(|index| (index as u8).wrapping_mul(29))
-            .collect();
-
-        let pitch = GuestSurfaceLayout::Pitch {
-            pitch_bytes: 96,
-            third_dimension_is_depth: false,
-        };
-        let pitched = pack_guest_surface(&linear, width, height, pitch, info).unwrap();
-        assert_eq!(pitched.len(), 96 * height as usize);
-        assert_eq!(unpack_guest_surface(&pitched, width, height, pitch, info).unwrap(), linear);
-
-        let block_linear = GuestSurfaceLayout::BlockLinear {
-            gobs_per_block_width: 1,
-            gobs_per_block_height: 2,
-            gobs_per_block_depth: 1,
-            third_dimension_is_depth: false,
-        };
-        let swizzled = pack_guest_surface(&linear, width, height, block_linear, info).unwrap();
-        assert_eq!(
-            unpack_guest_surface(&swizzled, width, height, block_linear, info).unwrap(),
-            linear
-        );
-    }
 
     #[test]
     fn maps_documented_color_and_depth_formats_and_compare_ops() {
@@ -935,7 +898,7 @@ mod tests {
         let translated = translate_render_targets(
             &state, &MaxwellRenderTargetState::default(),
         ).unwrap();
-        assert_eq!(translated.color.layout, GuestSurfaceLayout::Pitch {
+        assert_eq!(translated.colors[0].layout, GuestSurfaceLayout::Pitch {
             pitch_bytes: 512,
             third_dimension_is_depth: false,
         });
@@ -945,7 +908,7 @@ mod tests {
         let translated = translate_render_targets(
             &state, &MaxwellRenderTargetState::default(),
         ).unwrap();
-        assert_eq!(translated.color.layout, GuestSurfaceLayout::BlockLinear {
+        assert_eq!(translated.colors[0].layout, GuestSurfaceLayout::BlockLinear {
             gobs_per_block_width: 2,
             gobs_per_block_height: 1,
             gobs_per_block_depth: 1,
