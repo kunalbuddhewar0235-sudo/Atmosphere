@@ -220,7 +220,8 @@ fn color_target(
         return Err(RenderTargetTranslationError::InvalidColorExtent);
     }
     let format = map_color_format(raw.format.raw)?;
-    let layout = match raw.memory_layout.raw & 1 {
+    // B197 SET_COLOR_TARGET_MEMORY_LAYOUT is bit 12; bits 0..11 encode GOB geometry.
+    let layout = match (raw.memory_layout.raw >> 12) & 1 {
         0 => {
             let gw = (raw.memory_layout.raw & 0xf) as u8;
             let gh = ((raw.memory_layout.raw >> 4) & 0xf) as u8;
@@ -385,8 +386,45 @@ mod tests {
         assert_eq!(result.color.gpu_address, 0x1_0000_1000);
         assert_eq!(result.color.width, 1280);
         assert_eq!(result.color.height, 720);
+        assert_eq!(result.color.layout, GuestSurfaceLayout::BlockLinear {
+            gobs_per_block_width: 1,
+            gobs_per_block_height: 8,
+            gobs_per_block_depth: 1,
+            third_dimension_is_depth: false,
+        });
         assert_eq!(result.depth.unwrap().gpu_address, 0x1_0060_0000);
         assert!(result.stencil.is_none());
+    }
+
+    #[test]
+    fn layout_selector_uses_b197_bit_12_not_gob_block_width_bit_zero() {
+        let mut state = MaxwellRenderStateSnapshot::default();
+        state.color_targets[0] = RawColorTargetState {
+            address_upper: raw(0), address_lower: raw(0x2000),
+            width: raw(128), height: raw(64), format: raw(0xd5),
+            // Layout = PITCH at bit 12; low GOB bits stay zero.
+            memory_layout: raw(0x1000), third_dimension: raw(1),
+            array_pitch: raw(512), layer_offset: raw(0),
+        };
+        let translated = translate_render_targets(
+            &state, &MaxwellRenderTargetState::default(),
+        ).unwrap();
+        assert_eq!(translated.color.layout, GuestSurfaceLayout::Pitch {
+            pitch_bytes: 512,
+            third_dimension_is_depth: false,
+        });
+
+        // Setting only bit 0 changes block width, not the layout selector.
+        state.color_targets[0].memory_layout = raw(0x0001);
+        let translated = translate_render_targets(
+            &state, &MaxwellRenderTargetState::default(),
+        ).unwrap();
+        assert_eq!(translated.color.layout, GuestSurfaceLayout::BlockLinear {
+            gobs_per_block_width: 2,
+            gobs_per_block_height: 1,
+            gobs_per_block_depth: 1,
+            third_dimension_is_depth: false,
+        });
     }
 
     #[test]
