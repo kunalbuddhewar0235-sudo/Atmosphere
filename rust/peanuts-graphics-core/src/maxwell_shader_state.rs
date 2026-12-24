@@ -86,8 +86,21 @@ impl MaxwellConstantBufferBinding {
         self.valid && (self.raw_config & 1) != 0
     }
 
-    pub const fn index(&self) -> u8 {
+    /// Shader constant-buffer slot selected by the B197 bind-group method.
+    ///
+    /// The method-array position identifies the bind group; bits 8:4 in its
+    /// value identify the shader slot. These are distinct namespaces and must
+    /// not be treated as the guest memory bank or GPU virtual address.
+    pub const fn shader_slot(&self) -> u8 {
         ((self.raw_config >> 4) & 0x1f) as u8
+    }
+
+    /// Compatibility alias for the historical accessor name.
+    ///
+    /// Prefer shader_slot because this value is not a guest bank index and
+    /// does not identify the bind-group method-array position.
+    pub const fn index(&self) -> u8 {
+        self.shader_slot()
     }
 }
 
@@ -306,6 +319,9 @@ mod tests {
         let binding_method = BIND + 4 * BIND_STRIDE + 0x10;
         assert_eq!(apply_one(&mut state, 0, binding_method, 1 | (17 << 4)), APPLY_RECOGNIZED);
         assert!(state.subchannels[0].constant_buffers[4].enabled());
+        // Array position 4 is the bind-group method index; the encoded
+        // shader-slot field is 17. Neither value is a guest memory bank.
+        assert_eq!(state.subchannels[0].constant_buffers[4].shader_slot(), 17);
         assert_eq!(state.subchannels[0].constant_buffers[4].index(), 17);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_SIZE, 64);
         apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS, 0x1);
