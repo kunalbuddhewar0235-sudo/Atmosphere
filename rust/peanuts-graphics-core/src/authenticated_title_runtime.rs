@@ -913,9 +913,6 @@ impl AuthenticatedTitleRuntime {
             if observed_revision != expected_revision {
                 return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
             }
-            let resource = selected
-                .map(|_| ())
-                .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
             let snapshot = event.shader_state.constant_buffers.iter().enumerate()
                 .find(|(slot, binding)| {
                     binding.enabled()
@@ -930,7 +927,7 @@ impl AuthenticatedTitleRuntime {
                 }
                 let base = usize::try_from(snapshot.inline_load_offset)
                     .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-                for word in 0..MAXWELL_SHADER_CONSTANT_BUFFER_DATA_WORDS {
+                for word in 0..crate::maxwell_shader_state::MAXWELL_SHADER_CONSTANT_BUFFER_DATA_WORDS {
                     if snapshot.inline_data_valid_mask & (1u16 << word) == 0 {
                         continue;
                     }
@@ -943,7 +940,6 @@ impl AuthenticatedTitleRuntime {
                     target.copy_from_slice(&snapshot.inline_data[word].to_le_bytes());
                 }
             }
-            let _ = resource;
             result.push((bank, bytes));
         }
         Ok(result)
