@@ -273,6 +273,23 @@ pub struct StagedGraphicsDrawBatch {
     pub staging_bytes: Vec<u8>,
 }
 
+/// Zero-copy view used to record a contiguous render-target segment while
+/// keeping all draws' UBO bytes in the parent batch's shared upload buffer.
+#[derive(Clone, Copy)]
+struct StagedGraphicsDrawBatchView<'a> {
+    draws: &'a [StagedGraphicsDraw],
+    staging_bytes: &'a [u8],
+}
+
+impl<'a> From<&'a StagedGraphicsDrawBatch> for StagedGraphicsDrawBatchView<'a> {
+    fn from(batch: &'a StagedGraphicsDrawBatch) -> Self {
+        Self {
+            draws: &batch.draws,
+            staging_bytes: &batch.staging_bytes,
+        }
+    }
+}
+
 /// A fully generation- and revision-qualified native VkBuffer for one guest
 /// vertex/index range. The handle remains valid only while the owning GPU
 /// memory manager allocation is pinned by the associated submission.
@@ -2190,7 +2207,7 @@ impl VulkanGraphicsDrawExecutor {
         color_formats: &[vk::Format],
         render_pass: vk::RenderPass,
         extent: vk::Extent2D,
-        batch: &StagedGraphicsDrawBatch,
+        batch: StagedGraphicsDrawBatchView<'_>,
         default_guest_shaders: Option<&CompiledGuestGraphicsShaderPair>,
         native_buffers: Option<&[NativeGpuBufferBinding]>,
         depth_attachment_format: Option<vk::Format>,
@@ -2548,7 +2565,7 @@ impl VulkanGraphicsDrawExecutor {
             &[color_format],
             render_pass,
             extent,
-            batch,
+            StagedGraphicsDrawBatchView::from(batch),
             None,
             None,
             None,
@@ -2615,8 +2632,46 @@ impl VulkanGraphicsDrawExecutor {
         )
     }
 
-    /// Records authenticated guest draws into their actual off-screen
-    /// color/depth target using the target-compatible render pass.
+    /// Records a contiguous range of authenticated guest draws into one
+    /// render-target pass. All per-draw staging offsets still address the
+    /// parent batch's one upload buffer; no frame-sized staging copy is made.
+    pub fn record_draws_with_native_buffers_for_guest_target_range(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_formats: &[vk::Format],
+        depth_attachment_format: Option<vk::Format>,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        draw_range: core::ops::Range<usize>,
+        native_buffers: &[NativeGpuBufferBinding],
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        let draws = batch.draws.get(draw_range)
+            .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
+        if draws.is_empty() {
+            return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+        }
+        self.record_draws_inner(
+            command_buffer,
+            color_formats,
+            render_pass,
+            extent,
+            StagedGraphicsDrawBatchView {
+                draws,
+                staging_bytes: &batch.staging_bytes,
+            },
+            None,
+            Some(native_buffers),
+            depth_attachment_format,
+            true,
+        )
+    }
+
+    /// Records the entire authenticated guest batch when it targets one
+    /// attachment set. Multi-target batches use the range entry point above.
     pub fn record_draws_with_native_buffers_for_guest_target(
         &mut self,
         command_buffer: vk::CommandBuffer,
@@ -2627,12 +2682,15 @@ impl VulkanGraphicsDrawExecutor {
         batch: &StagedGraphicsDrawBatch,
         native_buffers: &[NativeGpuBufferBinding],
     ) -> Result<(), VulkanGraphicsExecutorError> {
-        if extent.width == 0 || extent.height == 0 {
-            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
-        }
-        self.record_draws_inner(
-            command_buffer, color_formats, render_pass, extent, batch, None,
-            Some(native_buffers), depth_attachment_format, true,
+        self.record_draws_with_native_buffers_for_guest_target_range(
+            command_buffer,
+            color_formats,
+            depth_attachment_format,
+            render_pass,
+            extent,
+            batch,
+            0..batch.draws.len(),
+            native_buffers,
         )
     }
 }
