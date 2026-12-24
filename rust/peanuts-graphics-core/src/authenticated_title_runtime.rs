@@ -35,6 +35,7 @@ use crate::maxwell_vulkan_graphics_pipeline::{
     align_up_u64, build_vulkan_draw_command_plan, stage_draw_buffers, GraphicsDeviceLimits,
     StagedGraphicsDraw, StagedGraphicsDrawBatch, VulkanGraphicsPlanError,
     CompiledGuestGraphicsShaderPair, Gm20bShaderCompileError,
+    GuestConstantBufferUpload, StagedUniformBufferBinding, plan_constant_buffer_uploads,
     DRAW_STAGING_ALIGNMENT_BYTES, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
 use crate::maxwell_guest_shader_program::{
@@ -119,6 +120,102 @@ pub struct ResolvedGuestUniformBuffer {
 pub struct PendingDrawUniformBufferPreview {
     pub buffers: Vec<ResolvedGuestUniformBuffer>,
     pub total_bytes: usize,
+}
+
+/// One UBO's final location in the shared per-batch staging allocation.
+/// Guest allocation identity and revision remain attached for submission checks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StagedGuestUniformBufferBinding {
+    pub draw_index: usize,
+    pub binding: u8,
+    pub source_group: u8,
+    pub gpu_address: u64,
+    pub identity: GuestGpuBufferIdentity,
+    pub content_revision: u64,
+    pub offset: u64,
+    pub range: u64,
+}
+
+impl PendingDrawUniformBufferPreview {
+    /// Append the already-resolved UBO bytes after existing vertex/index data.
+    /// Requirements are keyed by draw index and shader-visible binding. The
+    /// planner enforces device alignment/range limits and the shared 16 MiB cap.
+    /// This method is CPU-only: it does not consume draws or submit Vulkan work.
+    pub fn append_to_staging(
+        &self,
+        required_by_draw: &std::collections::BTreeMap<usize, std::collections::BTreeMap<u8, u64>>,
+        limits: &GraphicsDeviceLimits,
+        staging_bytes: &mut Vec<u8>,
+    ) -> Result<Vec<StagedGuestUniformBufferBinding>, PendingDrawStageError> {
+        let mut result = Vec::new();
+        let mut cursor = u64::try_from(staging_bytes.len())
+            .map_err(|_| PendingDrawStageError::GuestConstantBufferReadFailed)?;
+        if cursor > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
+            return Err(PendingDrawStageError::GuestConstantBufferReadFailed);
+        }
+
+        for (&draw_index, required) in required_by_draw {
+            let mut uploads = Vec::new();
+            for buffer in self.buffers.iter().filter(|buffer| buffer.draw_index == draw_index) {
+                uploads.try_reserve(1)
+                    .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+                uploads.push(GuestConstantBufferUpload {
+                    binding: buffer.binding,
+                    bytes: &buffer.bytes,
+                });
+            }
+            let (placements, end) = plan_constant_buffer_uploads(
+                required,
+                &uploads,
+                cursor,
+                limits,
+            ).map_err(PendingDrawStageError::Plan)?;
+            let end_usize = usize::try_from(end)
+                .map_err(|_| PendingDrawStageError::GuestConstantBufferReadFailed)?;
+            if end_usize > MAX_GRAPHICS_DRAW_UPLOAD_BYTES as usize {
+                return Err(PendingDrawStageError::Plan(VulkanGraphicsPlanError::UploadBudgetExceeded));
+            }
+            staging_bytes.try_reserve(end_usize.saturating_sub(staging_bytes.len()))
+                .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+            staging_bytes.resize(end_usize, 0);
+
+            for placement in placements {
+                let source = self.buffers.iter().find(|buffer| {
+                    buffer.draw_index == draw_index && buffer.binding == placement.binding
+                }).ok_or(PendingDrawStageError::GuestConstantBufferReadFailed)?;
+                let start = usize::try_from(placement.offset)
+                    .map_err(|_| PendingDrawStageError::GuestConstantBufferReadFailed)?;
+                let len = usize::try_from(placement.range)
+                    .map_err(|_| PendingDrawStageError::GuestConstantBufferReadFailed)?;
+                let end = start.checked_add(len)
+                    .ok_or(PendingDrawStageError::GuestConstantBufferReadFailed)?;
+                let target = staging_bytes.get_mut(start..end)
+                    .ok_or(PendingDrawStageError::GuestConstantBufferReadFailed)?;
+                if source.bytes.len() != len {
+                    return Err(PendingDrawStageError::GuestConstantBufferReadFailed);
+                }
+                target.copy_from_slice(&source.bytes);
+                result.try_reserve(1)
+                    .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+                result.push(StagedGuestUniformBufferBinding {
+                    draw_index,
+                    binding: placement.binding,
+                    source_group: source.source_group,
+                    gpu_address: source.gpu_address,
+                    identity: source.identity,
+                    content_revision: source.content_revision,
+                    offset: placement.offset,
+                    range: placement.range,
+                });
+            }
+            cursor = end;
+        }
+
+        if result.len() != self.buffers.len() {
+            return Err(PendingDrawStageError::GuestConstantBufferReadFailed);
+        }
+        Ok(result)
+    }
 }
 
 /// Validated, staged Maxwell draw batch paired with the `nvdrv` submission IDs
