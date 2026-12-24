@@ -892,7 +892,11 @@ impl AuthenticatedTitleRuntime {
             &vertex.image,
             &fragment.image,
         ).map_err(PendingDrawStageError::GuestShaderTranslation)?;
-        if !compiled.constant_buffers.is_empty() {
+        if !compiled.constant_buffers.is_empty() || !compiled.textures.is_empty() {
+            // Shader translation and resource reflection are available, but the
+            // live per-draw Vulkan descriptor resolver is not yet connected.
+            // Keep this fail-closed until buffers, TIC/TSC memory and frame-held
+            // image/sampler leases are all supplied to the same submitted draw.
             return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
         }
         Ok(Some((key, std::sync::Arc::new(compiled))))
