@@ -762,6 +762,45 @@ pub fn signal_title_vi_vsync(session_handle: u64) -> Result<(), i32> {
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
+/// Attach a host `AudrenAudioSink` (Android AAudio) to `session_handle`'s
+/// `audren:u` service state. Serialized by the session registry mutex.
+pub fn attach_title_audio_sink(
+    session_handle: u64,
+    sink: Box<dyn crate::horizon_audren::AudrenAudioSink>,
+) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .attach_audio_sink(sink)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Detach and drop any host `AudrenAudioSink` bound to `session_handle` so
+/// window termination cleanly stops and closes AAudio.
+pub fn detach_title_audio_sink(session_handle: u64) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .detach_audio_sink()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
 pub fn copy_guest_gpu_memory_with_revision(
     session_handle: u64,
     guest_gpu_va: u64,

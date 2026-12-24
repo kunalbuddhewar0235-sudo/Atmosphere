@@ -592,6 +592,17 @@ impl GuestIpcRuntime {
         &self.audren
     }
 
+    pub fn attach_audio_sink(
+        &mut self,
+        sink: Box<dyn crate::horizon_audren::AudrenAudioSink>,
+    ) {
+        self.audren.attach_audio_sink(sink);
+    }
+
+    pub fn detach_audio_sink(&mut self) {
+        self.audren.detach_audio_sink();
+    }
+
     pub fn signal_vi_vsync(
         &mut self,
         process: &mut GuestProcessSession,
@@ -1895,15 +1906,20 @@ impl GuestIpcRuntime {
                     } else {
                         let in_buf = request.send_buffers[0];
                         let out_buf = request.receive_buffers[0];
-                        let read_cap = (in_buf.size as usize).min(64 * 1024);
+                        let read_cap = (in_buf.size as usize).min(128 * 1024);
                         if read_cap < AUDREN_UPDATE_HEADER_BYTES {
                             result = RESULT_NOT_SUPPORTED;
                         } else {
                             let in_bytes = read_guest_mapped_buffer(process, in_buf, read_cap)?;
-                            match self
-                                .audren
-                                .process_request_update(&in_bytes, out_buf.size as usize)
-                            {
+                            let update_res = {
+                                let mem = process.address_space();
+                                self.audren.process_request_update_with_memory(
+                                    &in_bytes,
+                                    out_buf.size as usize,
+                                    mem,
+                                )
+                            };
+                            match update_res {
                                 Ok(out_hdr) => {
                                     let wrote =
                                         process.address_space_mut().is_some_and(|memory| {

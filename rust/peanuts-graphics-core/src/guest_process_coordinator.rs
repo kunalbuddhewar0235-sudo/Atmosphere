@@ -1383,6 +1383,29 @@ impl GuestProcessSessionCoordinator {
             .map_err(GuestProcessCoordinatorError::Ipc)
     }
 
+    pub fn attach_audio_sink(
+        &mut self,
+        token: &GuestProcessToken,
+        sink: Box<dyn crate::horizon_audren::AudrenAudioSink>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.attach_audio_sink(sink);
+        Ok(())
+    }
+
+    pub fn detach_audio_sink(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.detach_audio_sink();
+        Ok(())
+    }
+
     /// Capture one Maxwell shader launch from this exact process's GPU VA
     /// space. The caller supplies real Maxwell registers from the command
     /// processor; AArch64 guest thread registers are a different register file.

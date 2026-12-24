@@ -100,6 +100,9 @@ pub trait AudrenAudioSink: Send {
     fn submit_pcm_i16_stereo(&mut self, samples: &[i16]) -> Result<(), ()>;
 }
 
+use crate::audren_mixer::AudrenMixer;
+use crate::guest_memory::GuestMemory;
+
 pub struct AudrenServiceState {
     pub active_param: Option<AudioRendererParameter>,
     pub work_buffer_size: u64,
@@ -107,6 +110,8 @@ pub struct AudrenServiceState {
     pub rendering_time_limit_percent: i32,
     pub system_event: Option<(u32, u32)>,
     pub update_count: u64,
+    pub mixer: AudrenMixer,
+    audio_sink: Option<Box<dyn AudrenAudioSink>>,
 }
 
 impl Default for AudrenServiceState {
@@ -124,7 +129,17 @@ impl AudrenServiceState {
             rendering_time_limit_percent: 100,
             system_event: None,
             update_count: 0,
+            mixer: AudrenMixer::new(),
+            audio_sink: None,
         }
+    }
+
+    pub fn attach_audio_sink(&mut self, sink: Box<dyn AudrenAudioSink>) {
+        self.audio_sink = Some(sink);
+    }
+
+    pub fn detach_audio_sink(&mut self) {
+        self.audio_sink = None;
     }
 
     pub fn open_renderer(
@@ -140,6 +155,7 @@ impl AudrenServiceState {
         self.work_buffer_size = supplied_work_buffer_size;
         self.running = false;
         self.update_count = 0;
+        self.mixer.reset();
         Ok(())
     }
 
@@ -151,10 +167,20 @@ impl AudrenServiceState {
         }
     }
 
-    /// Validate an `AudioRendererUpdateDataHeader` and write an honest output
-    /// header reflecting zero synthetic samples rendered (until AAudio mixes
-    /// real voices).
+    /// Validate an `AudioRendererUpdateDataHeader` without guest memory access.
     pub fn process_request_update(&mut self, input: &[u8], out_len: usize) -> Result<Vec<u8>, u64> {
+        self.process_request_update_with_memory(input, out_len, None)
+    }
+
+    /// Validate an `AudioRendererUpdateDataHeader`, mix real guest voices from
+    /// `memory` when `running`, and submit stereo `i16` frames to any attached
+    /// `AudrenAudioSink` (Android AAudio).
+    pub fn process_request_update_with_memory(
+        &mut self,
+        input: &[u8],
+        out_len: usize,
+        memory: Option<&GuestMemory>,
+    ) -> Result<Vec<u8>, u64> {
         if input.len() < AUDREN_UPDATE_HEADER_BYTES || out_len < AUDREN_UPDATE_HEADER_BYTES {
             return Err(RESULT_AUDREN_INVALID_INPUT);
         }
@@ -165,10 +191,12 @@ impl AudrenServiceState {
             return Err(RESULT_AUDREN_INVALID_INPUT);
         }
         self.update_count = self.update_count.saturating_add(1);
-        let mut out = vec![0u8; AUDREN_UPDATE_HEADER_BYTES];
-        out[0..4].copy_from_slice(&revision.to_le_bytes());
-        out[60..64].copy_from_slice(&(AUDREN_UPDATE_HEADER_BYTES as u32).to_le_bytes());
-        Ok(out)
+        let sink_ref = self
+            .audio_sink
+            .as_deref_mut()
+            .map(|s| s as &mut dyn AudrenAudioSink);
+        self.mixer
+            .process_update(self.active_param, self.running, input, out_len, memory, sink_ref)
     }
 }
 

@@ -101,6 +101,7 @@ pub mod horizon_am;
 pub mod horizon_vi;
 pub mod horizon_nvnflinger;
 pub mod horizon_audren;
+pub mod audren_mixer;
 pub mod horizon_sys_services;
 pub mod elf_loader;
 pub mod guest_elf_runtime;
@@ -186,6 +187,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && horizon_vi::abi_self_check()
             && horizon_nvnflinger::abi_self_check()
             && horizon_audren::abi_self_check()
+            && audren_mixer::abi_self_check()
             && horizon_sys_services::abi_self_check()
             && elf_loader::abi_self_check()
             && guest_elf_runtime::abi_self_check()

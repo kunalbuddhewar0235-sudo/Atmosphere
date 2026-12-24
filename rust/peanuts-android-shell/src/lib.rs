@@ -4,12 +4,18 @@
 //! instance/surface/device. Swapchain creation, UI, rendering and SAF remain
 //! separate integration stages.
 
+mod aaudio_sink;
+
+#[cfg(target_os = "android")]
+use aaudio_sink::AAudioOutputSink;
 #[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::android_title_session::AndroidTitleSessionDrawBackend;
+use peanuts_graphics_core::android_title_session::{
+    attach_title_audio_sink, detach_title_audio_sink, AndroidTitleSessionDrawBackend,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
 #[cfg(target_os = "android")]
@@ -162,8 +168,55 @@ struct ActiveVulkanWindow {
     graphics_executor: Option<VulkanGraphicsDrawExecutor>,
     texture_cache: Option<VulkanTextureCache>,
     bringup_batch: Option<StagedGraphicsDrawBatch>,
+    audio_sink: Option<AAudioOutputSink>,
+    audio_open_failed: bool,
+    attached_audio_session: Option<u64>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
+}
+
+#[cfg(target_os = "android")]
+fn sync_active_audio_sink(
+    active: &mut ActiveVulkanWindow,
+    session_handle: Option<u64>,
+) {
+    let Some(handle) = session_handle else {
+        active.attached_audio_session = None;
+        return;
+    };
+    if active.attached_audio_session == Some(handle) {
+        return;
+    }
+    if active.audio_sink.is_none() && !active.audio_open_failed {
+        match AAudioOutputSink::open(48_000) {
+            Ok(sink) => {
+                eprintln!(
+                    "Peanuts AAudio initialized: {} Hz stereo i16 (shared, low-latency)",
+                    peanuts_graphics_core::horizon_audren::AudrenAudioSink::sample_rate(&sink),
+                );
+                active.audio_sink = Some(sink);
+            }
+            Err(error) => {
+                eprintln!("Peanuts AAudio initialization failed: {error}");
+                active.audio_open_failed = true;
+                return;
+            }
+        }
+    }
+    if let Some(sink) = active.audio_sink.take() {
+        match attach_title_audio_sink(handle, Box::new(sink)) {
+            Ok(()) => {
+                active.attached_audio_session = Some(handle);
+                eprintln!("Peanuts AAudio sink attached to title session {handle}");
+            }
+            Err(status) => {
+                eprintln!(
+                    "Peanuts AAudio sink attach failed for title session {handle}: status {status}"
+                );
+                active.attached_audio_session = None;
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -193,6 +246,14 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
 #[cfg(target_os = "android")]
 fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
     if let Some(active) = active_vulkan_window.as_mut() {
+        if let Some(handle) = active.attached_audio_session.take() {
+            if let Err(status) = detach_title_audio_sink(handle) {
+                eprintln!(
+                    "Peanuts AAudio sink detach failed for title session {handle}: status {status}"
+                );
+            }
+        }
+        drop(active.audio_sink.take());
         let mut backend = AndroidTitleSessionDrawBackend;
         log_retire_outcome(active.frame_coordinator.finish_and_cancel_all(
             || active._gpu.wait_for_in_flight_frame(),
@@ -299,6 +360,19 @@ pub fn android_main(app: AndroidApp) {
                                         None
                                     }
                                 };
+                                let (audio_sink, audio_open_failed) = match AAudioOutputSink::open(48_000) {
+                                    Ok(sink) => {
+                                        eprintln!(
+                                            "Peanuts AAudio initialized: {} Hz stereo i16 (shared, low-latency)",
+                                            peanuts_graphics_core::horizon_audren::AudrenAudioSink::sample_rate(&sink),
+                                        );
+                                        (Some(sink), false)
+                                    }
+                                    Err(error) => {
+                                        eprintln!("Peanuts AAudio initialization failed: {error}");
+                                        (None, true)
+                                    }
+                                };
                                 // Keep the device/window pair alive even when initial
                                 // swapchain negotiation fails; a later resize may retry.
                                 active_vulkan_window = Some(ActiveVulkanWindow {
@@ -306,6 +380,9 @@ pub fn android_main(app: AndroidApp) {
                                     graphics_executor,
                                     texture_cache,
                                     bringup_batch,
+                                    audio_sink,
+                                    audio_open_failed,
+                                    attached_audio_session: None,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -380,9 +457,10 @@ pub fn android_main(app: AndroidApp) {
         // idle, draws the bootstrap Maxwell-decoded indexed triangle (or clear
         // fallback) without touching any title syncpoints.
         if let Some(active) = active_vulkan_window.as_mut() {
+            let mut backend = AndroidTitleSessionDrawBackend;
+            sync_active_audio_sink(active, backend.active_session_handle());
             if active._gpu.swapchain_info().is_some() {
                 let clear = [0.012, 0.020, 0.035, 1.0];
-                let mut backend = AndroidTitleSessionDrawBackend;
                 log_retire_outcome(active.frame_coordinator.retire_in_flight(
                     || active._gpu.wait_for_in_flight_frame(),
                     &mut backend,

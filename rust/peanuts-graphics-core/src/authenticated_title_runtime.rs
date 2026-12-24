@@ -1052,6 +1052,25 @@ impl AuthenticatedTitleRuntime {
         Ok(())
     }
 
+    pub fn attach_audio_sink(
+        &mut self,
+        sink: Box<dyn crate::horizon_audren::AudrenAudioSink>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.attach_audio_sink(&self.token, sink)?;
+        Ok(())
+    }
+
+    pub fn detach_audio_sink(&mut self) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.detach_audio_sink(&self.token)?;
+        Ok(())
+    }
+
     /// Publish Maxwell shader state supplied by the guest GPU command decoder.
     /// CPU AArch64 thread state is intentionally not converted into shader GPRs.
     pub fn create_maxwell_shader_execution_context(
