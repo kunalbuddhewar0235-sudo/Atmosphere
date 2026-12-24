@@ -44,6 +44,11 @@ impl GuestProcessToken {
     pub fn process_id(&self) -> u64 {
         self.process_id
     }
+
+    /// Owner-qualified identity for per-title GPU resource/cache isolation.
+    pub fn session_identity(&self) -> (u64, u64) {
+        (self.manager_identity, self.process_id)
+    }
 }
 
 #[derive(Default)]
