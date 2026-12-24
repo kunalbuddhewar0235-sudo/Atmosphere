@@ -1498,6 +1498,76 @@ impl GuestMemory {
         self.read_revision(address, input.len())
     }
 
+    /// Atomically commit several GPU render-target writes that were captured
+    /// from the same process-memory snapshot. Revisions are region-scoped, so
+    /// validating and applying each attachment independently would cause the
+    /// first write to stale the remaining attachments in that same region.
+    ///
+    /// Every mapping identity and source revision is checked before backing
+    /// pages or bytes are changed. All writes then share one revision increment
+    /// per touched GuestMemory region.
+    pub fn write_many_with_expected_revision_in_regions(
+        &mut self,
+        writes: &[(GuestMemoryRegionIdentity, u64, u64, &[u8])],
+    ) -> Result<Vec<u64>, MemoryError> {
+        if writes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut total_bytes = 0usize;
+        let mut spans = Vec::<(u64, usize, usize)>::new();
+        let mut input = Vec::<u8>::new();
+        let mut ranges = Vec::<(GuestMemoryRegionIdentity, u64, u64)>::new();
+        ranges.try_reserve_exact(writes.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+
+        for (expected_region, address, expected_revision, bytes) in writes {
+            if bytes.is_empty() {
+                return Err(MemoryError::InvalidInput);
+            }
+            let end = address.checked_add(
+                u64::try_from(bytes.len()).map_err(|_| MemoryError::AddressOverflow)?,
+            ).ok_or(MemoryError::AddressOverflow)?;
+            if self.region_identity(*address, bytes.len())? != *expected_region
+                || self.read_revision(*address, bytes.len())? != *expected_revision
+            {
+                return Err(MemoryError::StaleMappingIdentity);
+            }
+            if ranges.iter().any(|(region, start, previous_end)| {
+                *region == *expected_region && *address < *previous_end && *start < end
+            }) {
+                return Err(MemoryError::InvalidInput);
+            }
+            ranges.push((*expected_region, *address, end));
+
+            total_bytes = total_bytes.checked_add(bytes.len())
+                .ok_or(MemoryError::AllocationFailure)?;
+            let mut write_spans = self.range_regions(*address, bytes.len(), false, true, false)?;
+            spans.try_reserve(write_spans.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            spans.append(&mut write_spans);
+        }
+
+        input.try_reserve_exact(total_bytes)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for (_, _, _, bytes) in writes {
+            input.extend_from_slice(bytes);
+        }
+
+        // write_spans performs the backing-page budget check and allocates all
+        // missing pages before copying any input, then increments each touched
+        // region revision exactly once.
+        self.write_spans(spans, &input)?;
+
+        let mut revisions = Vec::new();
+        revisions.try_reserve_exact(writes.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for (_, address, _, bytes) in writes {
+            revisions.push(self.read_revision(*address, bytes.len())?);
+        }
+        Ok(revisions)
+    }
+
     pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
         if let Some((base, region_offset)) =
             self.single_span_region(address, output.len(), true, false, false)?
