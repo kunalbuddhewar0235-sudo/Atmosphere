@@ -528,12 +528,12 @@ fn retire_active_frame(
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
-    if matches!(
-        &outcome,
-        FrameRetireOutcome::Idle
-            | FrameRetireOutcome::Completed { .. }
-            | FrameRetireOutcome::BackendError { .. }
-    ) {
+    let descriptors_are_safe_to_reset = match &outcome {
+        FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. } => true,
+        FrameRetireOutcome::Idle => !active.frame_coordinator.has_in_flight(),
+        FrameRetireOutcome::FenceFailed { .. } => false,
+    };
+    if descriptors_are_safe_to_reset {
         if let Some(executor) = active.graphics_executor.as_mut() {
             if let Err(error) = executor.reset_frame_descriptors() {
                 eprintln!("Peanuts Vulkan descriptor retirement failed: {error:?}");
