@@ -10,7 +10,8 @@ use ash::vk;
 /// Pixel output read from a guest render target after its Vulkan submission fence.
 #[derive(Clone, Debug)]
 pub struct GuestRenderTargetReadback {
-    pub color_bytes: Vec<u8>,
+    /// Active guest color-target readbacks in the captured target-list order.
+    pub color_outputs: Vec<Vec<u8>>,
     pub depth_bytes: Option<Vec<u8>>,
 }
 
@@ -424,7 +425,12 @@ mod android {
 
     struct GuestTargetFrameResources {
         device: Arc<Device>,
-        color: OwnedGuestColorTarget,
+        colors: Vec<OwnedGuestColorTarget>,
+        color_targets: Vec<GuestColorTargetDescription>,
+        /// Vulkan color formats indexed by Maxwell RT location, retaining holes.
+        color_formats: Vec<vk::Format>,
+        color_offsets: Vec<usize>,
+        color_lengths: Vec<usize>,
         depth: Option<OwnedDepthStencilTarget>,
         render_pass: vk::RenderPass,
         framebuffer: vk::Framebuffer,
@@ -432,10 +438,8 @@ mod android {
         transfer_memory: vk::DeviceMemory,
         transfer_size: vk::DeviceSize,
         extent: vk::Extent2D,
-        color_target: GuestColorTargetDescription,
         depth_storage: Option<GuestDepthStorageKey>,
         initialized: bool,
-        color_len: usize,
         depth_info: Option<GuestDepthFormatInfo>,
         depth_offset: usize,
         depth_copy_len: usize,
@@ -531,11 +535,11 @@ mod android {
 
     impl GuestTargetFrameResources {
         fn target_matches(&self, snapshot: &GuestRenderTargetMemorySnapshot) -> bool {
-            if snapshot.colors.len() != 1 || self.color_target != snapshot.colors[0].target {
-                return false;
-            }
-            self.depth_storage
-                == snapshot.depth.as_ref().map(|depth| GuestDepthStorageKey::from(depth.target))
+            snapshot.colors.len() == self.color_targets.len()
+                && self.color_targets.iter().zip(&snapshot.colors)
+                    .all(|(expected, observed)| *expected == observed.target)
+                && self.depth_storage
+                    == snapshot.depth.as_ref().map(|depth| GuestDepthStorageKey::from(depth.target))
         }
 
         fn update_upload_data(
@@ -545,10 +549,19 @@ mod android {
             if !self.target_matches(snapshot) {
                 return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
             }
-            let color_bytes = &snapshot.colors[0].linear_bytes;
-            if color_bytes.len() != self.color_len {
-                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+            for (index, color) in snapshot.colors.iter().enumerate() {
+                let required = usize::try_from(
+                    u64::from(color.target.width) * u64::from(color.target.height),
+                ).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?
+                    .checked_mul(usize::from(color.target.format.bytes_per_pixel))
+                    .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+                if color.linear_bytes.len() != required
+                    || color.linear_bytes.len() != self.color_lengths[index]
+                {
+                    return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+                }
             }
+
             let pixels = usize::try_from(
                 u64::from(self.extent.width) * u64::from(self.extent.height),
             ).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
@@ -558,11 +571,8 @@ mod android {
                         return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
                     }
                     split_guest_depth_transfer_into(
-                        info,
-                        &depth.linear_bytes,
-                        pixels,
-                        &mut self.depth_upload_bytes,
-                        &mut self.stencil_upload_bytes,
+                        info, &depth.linear_bytes, pixels,
+                        &mut self.depth_upload_bytes, &mut self.stencil_upload_bytes,
                     )?;
                 }
                 (None, None) => {
@@ -578,13 +588,17 @@ mod android {
             }
 
             let mapped = unsafe {
-                self.device.map_memory(
-                    self.transfer_memory, 0, self.transfer_size, vk::MemoryMapFlags::empty(),
-                )?
+                self.device.map_memory(self.transfer_memory, 0, self.transfer_size, vk::MemoryMapFlags::empty())?
             };
             let destination = mapped.cast::<u8>();
             unsafe {
-                core::ptr::copy_nonoverlapping(color_bytes.as_ptr(), destination, self.color_len);
+                for (index, color) in snapshot.colors.iter().enumerate() {
+                    core::ptr::copy_nonoverlapping(
+                        color.linear_bytes.as_ptr(),
+                        destination.add(self.color_offsets[index]),
+                        self.color_lengths[index],
+                    );
+                }
                 if self.depth_copy_len != 0 {
                     core::ptr::copy_nonoverlapping(
                         self.depth_upload_bytes.as_ptr(),
@@ -609,62 +623,92 @@ mod android {
             memory_properties: &vk::PhysicalDeviceMemoryProperties,
             snapshot: &GuestRenderTargetMemorySnapshot,
         ) -> Result<Self, vk::Result> {
-            if snapshot.colors.len() != 1 {
+            if snapshot.colors.is_empty() || snapshot.colors.len() > 8 {
                 return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
             }
-            let color_snapshot = &snapshot.colors[0];
-            let target = color_snapshot.target;
-            if target.width == 0 || target.height == 0 {
+            let first_target = snapshot.colors[0].target;
+            if first_target.width == 0 || first_target.height == 0 {
                 return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
             }
-            let pixels = usize::try_from(
-                u64::from(target.width) * u64::from(target.height),
-            ).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
-            let expected_color = pixels.checked_mul(usize::from(target.format.bytes_per_pixel))
-                .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
-            if expected_color == 0 || color_snapshot.linear_bytes.len() != expected_color {
-                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+            let highest_slot = snapshot.colors.iter().map(|color| color.target.index)
+                .max().ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+            let mut color_formats = vec![vk::Format::UNDEFINED; usize::from(highest_slot) + 1];
+            let mut seen_slots = [false; 8];
+            let mut colors = Vec::new();
+            let mut color_targets = Vec::new();
+            let mut color_offsets = Vec::new();
+            let mut color_lengths = Vec::new();
+            colors.try_reserve_exact(snapshot.colors.len()).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            color_targets.try_reserve_exact(snapshot.colors.len()).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            color_offsets.try_reserve_exact(snapshot.colors.len()).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            color_lengths.try_reserve_exact(snapshot.colors.len()).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+
+            let extent = vk::Extent2D { width: first_target.width, height: first_target.height };
+            let mut transfer_len = 0usize;
+            for snapshot_color in &snapshot.colors {
+                let target = snapshot_color.target;
+                let slot = usize::from(target.index);
+                if slot >= color_formats.len() || seen_slots[slot]
+                    || target.width != extent.width || target.height != extent.height
+                {
+                    return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+                }
+                seen_slots[slot] = true;
+                color_formats[slot] = target.format.vk_format;
+                let expected = usize::try_from(
+                    u64::from(target.width) * u64::from(target.height),
+                ).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?
+                    .checked_mul(usize::from(target.format.bytes_per_pixel))
+                    .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+                if expected == 0 || snapshot_color.linear_bytes.len() != expected {
+                    return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+                }
+                transfer_len = align_transfer_offset(transfer_len)
+                    .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+                color_offsets.push(transfer_len);
+                color_lengths.push(expected);
+                transfer_len = transfer_len.checked_add(expected)
+                    .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+                let image = OwnedGuestColorTarget::create(
+                    Arc::clone(&device), memory_properties, extent, target.format.vk_format,
+                ).map_err(|error| match error {
+                    TextureUploadError::Vulkan(result) => result,
+                    _ => vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
+                })?;
+                colors.push(image);
+                color_targets.push(target);
             }
 
             let (depth_info, depth_data, stencil_data) = if let Some(depth_snapshot) = snapshot.depth.as_ref() {
                 let info = depth_snapshot.target.format;
+                let pixels = usize::try_from(
+                    u64::from(extent.width) * u64::from(extent.height),
+                ).map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
                 let expected = pixels.checked_mul(usize::from(info.bytes_per_pixel))
                     .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
                 if depth_snapshot.linear_bytes.len() != expected {
                     return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
                 }
-                let (depth, stencil) = split_guest_depth_transfer(
-                    info, &depth_snapshot.linear_bytes, pixels,
-                )?;
+                let (depth, stencil) = split_guest_depth_transfer(info, &depth_snapshot.linear_bytes, pixels)?;
                 (Some(info), depth, stencil)
             } else {
                 (None, Vec::new(), Vec::new())
             };
-
-            let color_len = color_snapshot.linear_bytes.len();
-            let depth_offset = align_transfer_offset(color_len)
+            let depth_offset = align_transfer_offset(transfer_len)
                 .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
             let depth_copy_len = depth_data.len();
-            let stencil_offset = align_transfer_offset(
-                depth_offset.checked_add(depth_copy_len)
-                    .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?,
-            ).ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            transfer_len = depth_offset.checked_add(depth_copy_len)
+                .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            let stencil_offset = align_transfer_offset(transfer_len)
+                .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
             let stencil_copy_len = stencil_data.len();
-            let transfer_len = stencil_offset.checked_add(stencil_copy_len)
+            transfer_len = stencil_offset.checked_add(stencil_copy_len)
                 .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
             let transfer_size = u64::try_from(transfer_len)
                 .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
             if transfer_size == 0 || transfer_size > 128 * 1024 * 1024 {
                 return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
             }
-
-            let extent = vk::Extent2D { width: target.width, height: target.height };
-            let color = OwnedGuestColorTarget::create(
-                Arc::clone(&device), memory_properties, extent, target.format.vk_format,
-            ).map_err(|error| match error {
-                TextureUploadError::Vulkan(result) => result,
-                _ => vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
-            })?;
             let depth = if let Some(info) = depth_info {
                 Some(OwnedDepthStencilTarget::create(
                     Arc::clone(&device), memory_properties, extent, info.vk_format,
@@ -678,7 +722,11 @@ mod android {
 
             let mut resources = Self {
                 device: Arc::clone(&device),
-                color,
+                colors,
+                color_targets,
+                color_formats,
+                color_offsets,
+                color_lengths,
                 depth,
                 render_pass: vk::RenderPass::null(),
                 framebuffer: vk::Framebuffer::null(),
@@ -686,11 +734,8 @@ mod android {
                 transfer_memory: vk::DeviceMemory::null(),
                 transfer_size,
                 extent,
-                color_target: target,
-                depth_storage: snapshot.depth.as_ref()
-                    .map(|depth| GuestDepthStorageKey::from(depth.target)),
+                depth_storage: snapshot.depth.as_ref().map(|depth| GuestDepthStorageKey::from(depth.target)),
                 initialized: false,
-                color_len,
                 depth_info,
                 depth_offset,
                 depth_copy_len,
@@ -700,16 +745,20 @@ mod android {
                 stencil_upload_bytes: stencil_data,
             };
 
-            let mut attachments = Vec::with_capacity(if resources.depth.is_some() { 2 } else { 1 });
-            attachments.push(vk::AttachmentDescription::default()
-                .format(resources.color.format())
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL));
+            let mut attachments = Vec::with_capacity(
+                resources.colors.len() + usize::from(resources.depth.is_some()),
+            );
+            for color in &resources.colors {
+                attachments.push(vk::AttachmentDescription::default()
+                    .format(color.format())
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL));
+            }
             if let Some(info) = resources.depth_info {
                 attachments.push(vk::AttachmentDescription::default()
                     .format(info.vk_format)
@@ -721,15 +770,22 @@ mod android {
                     .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                     .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL));
             }
-            let color_reference = vk::AttachmentReference::default()
-                .attachment(0)
-                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+
+            let mut color_attachment_indices = vec![vk::ATTACHMENT_UNUSED; resources.color_formats.len()];
+            for (attachment_index, target) in resources.color_targets.iter().enumerate() {
+                color_attachment_indices[usize::from(target.index)] = attachment_index as u32;
+            }
+            let color_references: Vec<vk::AttachmentReference> = color_attachment_indices.iter()
+                .map(|&attachment| vk::AttachmentReference::default()
+                    .attachment(attachment)
+                    .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL))
+                .collect();
             let depth_reference = vk::AttachmentReference::default()
-                .attachment(1)
+                .attachment(resources.colors.len() as u32)
                 .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             let mut subpass = vk::SubpassDescription::default()
                 .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                .color_attachments(std::slice::from_ref(&color_reference));
+                .color_attachments(&color_references);
             if resources.depth.is_some() {
                 subpass = subpass.depth_stencil_attachment(&depth_reference);
             }
@@ -762,7 +818,9 @@ mod android {
                 .dependencies(&dependencies);
             resources.render_pass = unsafe { device.create_render_pass(&render_pass_info, None)? };
 
-            let mut views = vec![resources.color.image_view()];
+            let mut views: Vec<vk::ImageView> = resources.colors.iter()
+                .map(OwnedGuestColorTarget::image_view)
+                .collect();
             if let Some(depth) = resources.depth.as_ref() {
                 views.push(depth.image_view());
             }
@@ -795,7 +853,13 @@ mod android {
                 device.bind_buffer_memory(resources.transfer_buffer, resources.transfer_memory, 0)?;
                 let mapped = device.map_memory(resources.transfer_memory, 0, transfer_size, vk::MemoryMapFlags::empty())?;
                 let destination = mapped.cast::<u8>();
-                core::ptr::copy_nonoverlapping(color_snapshot.linear_bytes.as_ptr(), destination, color_len);
+                for (index, color) in snapshot.colors.iter().enumerate() {
+                    core::ptr::copy_nonoverlapping(
+                        color.linear_bytes.as_ptr(),
+                        destination.add(resources.color_offsets[index]),
+                        resources.color_lengths[index],
+                    );
+                }
                 if depth_copy_len != 0 {
                     core::ptr::copy_nonoverlapping(
                         resources.depth_upload_bytes.as_ptr(),
@@ -839,64 +903,58 @@ mod android {
                     .offset(0)
                     .size(self.transfer_size)];
                 self.device.cmd_pipeline_barrier(
-                    command_buffer,
-                    vk::PipelineStageFlags::HOST,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &host_to_transfer,
-                    &[],
+                    command_buffer, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(), &[], &host_to_transfer, &[],
                 );
-                let color_to_dst = [vk::ImageMemoryBarrier::default()
-                    .old_layout(old_layout)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(self.color.image())
-                    .subresource_range(vk::ImageSubresourceRange::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .base_mip_level(0).level_count(1)
-                        .base_array_layer(0).layer_count(1))
-                    .src_access_mask(source_access)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+
+                let color_to_dst: Vec<vk::ImageMemoryBarrier> = self.colors.iter()
+                    .map(|color| vk::ImageMemoryBarrier::default()
+                        .old_layout(old_layout).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(color.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .base_mip_level(0).level_count(1).base_array_layer(0).layer_count(1))
+                        .src_access_mask(source_access)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE))
+                    .collect();
                 self.device.cmd_pipeline_barrier(
-                    command_buffer, source_stage,
-                    vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(),
-                    &[], &[], &color_to_dst,
+                    command_buffer, source_stage, vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(), &[], &[], &color_to_dst,
                 );
                 if let (Some(depth), Some(info)) = (self.depth.as_ref(), self.depth_info) {
                     let aspects = (if info.has_depth { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::empty() })
                         | (if info.has_stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::empty() });
                     let barrier = [vk::ImageMemoryBarrier::default()
-                        .old_layout(vk::ImageLayout::UNDEFINED)
-                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .old_layout(old_layout).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(depth.image())
                         .subresource_range(vk::ImageSubresourceRange::default()
-                            .aspect_mask(aspects)
-                            .base_mip_level(0).level_count(1)
+                            .aspect_mask(aspects).base_mip_level(0).level_count(1)
                             .base_array_layer(0).layer_count(1))
                         .src_access_mask(source_access)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
                     self.device.cmd_pipeline_barrier(
-                        command_buffer, source_stage,
-                        vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(),
-                        &[], &[], &barrier,
+                        command_buffer, source_stage, vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(), &[], &[], &barrier,
                     );
                 }
 
                 let extent = vk::Extent3D { width: self.extent.width, height: self.extent.height, depth: 1 };
-                let color_region = [vk::BufferImageCopy::default()
-                    .buffer_offset(0)
-                    .image_subresource(vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(0).base_array_layer(0).layer_count(1))
-                    .image_extent(extent)];
-                self.device.cmd_copy_buffer_to_image(
-                    command_buffer, self.transfer_buffer, self.color.image(),
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL, &color_region,
-                );
+                for (index, color) in self.colors.iter().enumerate() {
+                    let region = [vk::BufferImageCopy::default()
+                        .buffer_offset(self.color_offsets[index] as u64)
+                        .image_subresource(vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0).base_array_layer(0).layer_count(1))
+                        .image_extent(extent)];
+                    self.device.cmd_copy_buffer_to_image(
+                        command_buffer, self.transfer_buffer, color.image(),
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region,
+                    );
+                }
                 if let (Some(depth), Some(info)) = (self.depth.as_ref(), self.depth_info) {
                     if info.has_depth {
                         let region = [vk::BufferImageCopy::default()
@@ -905,10 +963,7 @@ mod android {
                                 .aspect_mask(vk::ImageAspectFlags::DEPTH)
                                 .mip_level(0).base_array_layer(0).layer_count(1))
                             .image_extent(extent)];
-                        self.device.cmd_copy_buffer_to_image(
-                            command_buffer, self.transfer_buffer, depth.image(),
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region,
-                        );
+                        self.device.cmd_copy_buffer_to_image(command_buffer, self.transfer_buffer, depth.image(), vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
                     }
                     if info.has_stencil {
                         let region = [vk::BufferImageCopy::default()
@@ -917,27 +972,25 @@ mod android {
                                 .aspect_mask(vk::ImageAspectFlags::STENCIL)
                                 .mip_level(0).base_array_layer(0).layer_count(1))
                             .image_extent(extent)];
-                        self.device.cmd_copy_buffer_to_image(
-                            command_buffer, self.transfer_buffer, depth.image(),
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region,
-                        );
+                        self.device.cmd_copy_buffer_to_image(command_buffer, self.transfer_buffer, depth.image(), vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
                     }
                 }
-                let color_to_attachment = [vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(self.color.image())
-                    .subresource_range(vk::ImageSubresourceRange::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .base_mip_level(0).level_count(1)
-                        .base_array_layer(0).layer_count(1))
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+
+                let color_to_attachment: Vec<vk::ImageMemoryBarrier> = self.colors.iter()
+                    .map(|color| vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(color.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .base_mip_level(0).level_count(1).base_array_layer(0).layer_count(1))
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE))
+                    .collect();
                 self.device.cmd_pipeline_barrier(
-                    command_buffer, vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    command_buffer, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                     vk::DependencyFlags::empty(), &[], &[], &color_to_attachment,
                 );
                 if let (Some(depth), Some(info)) = (self.depth.as_ref(), self.depth_info) {
@@ -950,17 +1003,14 @@ mod android {
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(depth.image())
                         .subresource_range(vk::ImageSubresourceRange::default()
-                            .aspect_mask(aspects)
-                            .base_mip_level(0).level_count(1)
+                            .aspect_mask(aspects).base_mip_level(0).level_count(1)
                             .base_array_layer(0).layer_count(1))
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                         .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)];
                     self.device.cmd_pipeline_barrier(
-                        command_buffer,
-                        vk::PipelineStageFlags::TRANSFER,
+                        command_buffer, vk::PipelineStageFlags::TRANSFER,
                         vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                        vk::DependencyFlags::empty(),
-                        &[], &[], &barrier,
+                        vk::DependencyFlags::empty(), &[], &[], &barrier,
                     );
                 }
             }
@@ -969,16 +1019,18 @@ mod android {
         fn record_readback(&self, command_buffer: vk::CommandBuffer) {
             unsafe {
                 let extent = vk::Extent3D { width: self.extent.width, height: self.extent.height, depth: 1 };
-                let color_region = [vk::BufferImageCopy::default()
-                    .buffer_offset(0)
-                    .image_subresource(vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(0).base_array_layer(0).layer_count(1))
-                    .image_extent(extent)];
-                self.device.cmd_copy_image_to_buffer(
-                    command_buffer, self.color.image(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.transfer_buffer, &color_region,
-                );
+                for (index, color) in self.colors.iter().enumerate() {
+                    let region = [vk::BufferImageCopy::default()
+                        .buffer_offset(self.color_offsets[index] as u64)
+                        .image_subresource(vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0).base_array_layer(0).layer_count(1))
+                        .image_extent(extent)];
+                    self.device.cmd_copy_image_to_buffer(
+                        command_buffer, color.image(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        self.transfer_buffer, &region,
+                    );
+                }
                 if let (Some(depth), Some(info)) = (self.depth.as_ref(), self.depth_info) {
                     if info.has_depth {
                         let region = [vk::BufferImageCopy::default()
@@ -987,10 +1039,7 @@ mod android {
                                 .aspect_mask(vk::ImageAspectFlags::DEPTH)
                                 .mip_level(0).base_array_layer(0).layer_count(1))
                             .image_extent(extent)];
-                        self.device.cmd_copy_image_to_buffer(
-                            command_buffer, depth.image(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            self.transfer_buffer, &region,
-                        );
+                        self.device.cmd_copy_image_to_buffer(command_buffer, depth.image(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.transfer_buffer, &region);
                     }
                     if info.has_stencil {
                         let region = [vk::BufferImageCopy::default()
@@ -999,30 +1048,18 @@ mod android {
                                 .aspect_mask(vk::ImageAspectFlags::STENCIL)
                                 .mip_level(0).base_array_layer(0).layer_count(1))
                             .image_extent(extent)];
-                        self.device.cmd_copy_image_to_buffer(
-                            command_buffer, depth.image(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            self.transfer_buffer, &region,
-                        );
+                        self.device.cmd_copy_image_to_buffer(command_buffer, depth.image(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL, self.transfer_buffer, &region);
                     }
                 }
-                // Make the color/depth/stencil transfer writes available to
-                // subsequent host reads after the submission fence signals.
                 let host_read_barrier = [vk::BufferMemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::HOST_READ)
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .buffer(self.transfer_buffer)
-                    .offset(0)
-                    .size(self.transfer_size)];
+                    .buffer(self.transfer_buffer).offset(0).size(self.transfer_size)];
                 self.device.cmd_pipeline_barrier(
-                    command_buffer,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &host_read_barrier,
-                    &[],
+                    command_buffer, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(), &[], &host_read_barrier, &[],
                 );
             }
         }
@@ -1045,12 +1082,15 @@ mod android {
             } else {
                 None
             };
-
-            // Reserve before mapping so every error path after map_memory can
-            // unmap the coherent staging allocation normally.
-            let mut color_bytes = Vec::new();
-            color_bytes.try_reserve_exact(self.color_len)
+            let mut color_outputs = Vec::new();
+            color_outputs.try_reserve_exact(self.color_lengths.len())
                 .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            for length in &self.color_lengths {
+                let mut output = Vec::new();
+                output.try_reserve_exact(*length)
+                    .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+                color_outputs.push(output);
+            }
             let mut depth_output = Vec::new();
             if let Some(capacity) = depth_capacity {
                 depth_output.try_reserve_exact(capacity)
@@ -1059,10 +1099,12 @@ mod android {
             let mapped = unsafe {
                 self.device.map_memory(self.transfer_memory, 0, self.transfer_size, vk::MemoryMapFlags::empty())?
             };
-            let raw = unsafe {
-                std::slice::from_raw_parts(mapped.cast::<u8>(), self.transfer_size as usize)
-            };
-            color_bytes.extend_from_slice(&raw[..self.color_len]);
+            let raw = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), self.transfer_size as usize) };
+            for (index, output) in color_outputs.iter_mut().enumerate() {
+                output.extend_from_slice(&raw[
+                    self.color_offsets[index]..self.color_offsets[index] + self.color_lengths[index]
+                ]);
+            }
             let depth_bytes = if let Some(info) = self.depth_info {
                 let depth_part = &raw[self.depth_offset..self.depth_offset + self.depth_copy_len];
                 let stencil_part = &raw[self.stencil_offset..self.stencil_offset + self.stencil_copy_len];
@@ -1095,7 +1137,7 @@ mod android {
                 None
             };
             unsafe { self.device.unmap_memory(self.transfer_memory); }
-            Ok(GuestRenderTargetReadback { color_bytes, depth_bytes })
+            Ok(GuestRenderTargetReadback { color_outputs, depth_bytes })
         }
     }
 
