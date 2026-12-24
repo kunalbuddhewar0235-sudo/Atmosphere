@@ -911,6 +911,37 @@ struct OwnedGuestImage {
     image_view: vk::ImageView,
     format: vk::Format,
     mip_levels: u32,
+    content_revision: u64,
+}
+
+/// A frame-owned image reference. Clones keep the VkImage and VkImageView
+/// alive even after cache revision replacement or cache clearing.
+#[derive(Clone)]
+pub struct GuestTextureImageLease {
+    inner: Arc<OwnedGuestImage>,
+}
+
+impl GuestTextureImageLease {
+    pub fn image_view(&self) -> vk::ImageView { self.inner.image_view }
+    pub fn format(&self) -> vk::Format { self.inner.format }
+    pub fn mip_levels(&self) -> u32 { self.inner.mip_levels }
+    pub fn content_revision(&self) -> u64 { self.inner.content_revision }
+}
+
+struct OwnedGuestSampler {
+    device: Arc<Device>,
+    sampler: vk::Sampler,
+}
+
+/// A frame-owned sampler reference that delays VkSampler destruction until
+/// the last descriptor bundle releases its lease.
+#[derive(Clone)]
+pub struct GuestTextureSamplerLease {
+    inner: Arc<OwnedGuestSampler>,
+}
+
+impl GuestTextureSamplerLease {
+    pub fn sampler(&self) -> vk::Sampler { self.inner.sampler }
 }
 
 impl Drop for OwnedGuestImage {
@@ -953,8 +984,10 @@ pub struct VulkanTextureCache {
     graphics_queue: vk::Queue,
     command_pool: vk::CommandPool,
     caps: TextureDeviceCapabilities,
-    images: BTreeMap<([u32; 8], u64), OwnedGuestImage>,
-    samplers: BTreeMap<[u32; 8], OwnedGuestSampler>,
+    // One current content revision per TIC. Submitted draws keep old revisions
+    // alive through GuestTextureImageLease until their frame fence completes.
+    images: BTreeMap<[u32; 8], Arc<OwnedGuestImage>>,
+    samplers: BTreeMap<[u32; 8], Arc<OwnedGuestSampler>>,
     scratch_linear: Vec<u8>,
 }
 
@@ -990,48 +1023,76 @@ impl VulkanTextureCache {
         self.samplers.len()
     }
 
+    /// Clears cache ownership. Any image/sampler still leased by a submitted
+    /// frame remains alive until that frame releases the lease after its fence.
     pub fn clear(&mut self) {
         self.images.clear();
         self.samplers.clear();
     }
 
-    pub fn get_or_create_sampler(
+    fn evict_unleased_sampler(&mut self) -> bool {
+        let victim = self.samplers.iter()
+            .find(|(_, value)| Arc::strong_count(value) == 1)
+            .map(|(key, _)| *key);
+        victim.is_some_and(|key| self.samplers.remove(&key).is_some())
+    }
+
+    fn evict_unleased_image(&mut self) -> bool {
+        let victim = self.images.iter()
+            .find(|(_, value)| Arc::strong_count(value) == 1)
+            .map(|(key, _)| *key);
+        victim.is_some_and(|key| self.images.remove(&key).is_some())
+    }
+
+    pub fn get_or_create_sampler_leased(
         &mut self,
         tsc_words: [u32; 8],
-    ) -> Result<vk::Sampler, TextureUploadError> {
+    ) -> Result<GuestTextureSamplerLease, TextureUploadError> {
         if let Some(existing) = self.samplers.get(&tsc_words) {
-            return Ok(existing.sampler);
+            return Ok(GuestTextureSamplerLease { inner: Arc::clone(existing) });
         }
-        if self.samplers.len() >= MAX_CACHED_GUEST_SAMPLERS {
+        if self.samplers.len() >= MAX_CACHED_GUEST_SAMPLERS && !self.evict_unleased_sampler() {
             return Err(TextureUploadError::SamplerCacheFull);
         }
         let tsc = MaxwellTscDescriptor::parse_words(&tsc_words)
             .map_err(|_| TextureUploadError::InvalidBlockDimensions)?;
         let sci = build_vk_sampler_create_info(&tsc, &self.caps)?;
         let sampler = unsafe { self.device.create_sampler(&sci, None)? };
-        self.samplers.insert(
-            tsc_words,
-            OwnedGuestSampler {
-                device: Arc::clone(&self.device),
-                sampler,
-            },
-        );
-        Ok(sampler)
+        let owner = Arc::new(OwnedGuestSampler {
+            device: Arc::clone(&self.device),
+            sampler,
+        });
+        self.samplers.insert(tsc_words, Arc::clone(&owner));
+        Ok(GuestTextureSamplerLease { inner: owner })
     }
 
-    /// Uploads a 2D guest texture (including all mip levels) into a cached
-    /// `OPTIMAL` `VkImage` keyed by `(tic_words, content_revision)`.
-    pub fn get_or_upload_image_2d(
+    pub fn get_or_create_sampler(
+        &mut self,
+        tsc_words: [u32; 8],
+    ) -> Result<vk::Sampler, TextureUploadError> {
+        Ok(self.get_or_create_sampler_leased(tsc_words)?.sampler())
+    }
+
+    /// Upload a 2D guest texture and return a lease suitable for retaining with
+    /// the frame's descriptor sets until the actual submit fence completes.
+    /// A changed content revision replaces the current cache entry for the TIC;
+    /// old images survive only while a submitted frame still holds a lease.
+    pub fn get_or_upload_image_2d_leased(
         &mut self,
         tic_words: [u32; 8],
         content_revision: u64,
         guest_bytes: &[u8],
-    ) -> Result<(vk::ImageView, vk::Format, u32), TextureUploadError> {
-        let key = (tic_words, content_revision);
-        if let Some(existing) = self.images.get(&key) {
-            return Ok((existing.image_view, existing.format, existing.mip_levels));
+    ) -> Result<GuestTextureImageLease, TextureUploadError> {
+        if let Some(existing) = self.images.get(&tic_words) {
+            if existing.content_revision == content_revision {
+                return Ok(GuestTextureImageLease { inner: Arc::clone(existing) });
+            }
         }
-        if self.images.len() >= MAX_CACHED_GUEST_TEXTURES {
+        let replacing_revision = self.images.contains_key(&tic_words);
+        if !replacing_revision
+            && self.images.len() >= MAX_CACHED_GUEST_TEXTURES
+            && !self.evict_unleased_image()
+        {
             return Err(TextureUploadError::TextureCacheFull);
         }
         let tic = MaxwellTicDescriptor::parse_words(&tic_words)
@@ -1252,18 +1313,31 @@ impl VulkanTextureCache {
         }
 
         let (image, memory, image_view) = upload_res?;
-        self.images.insert(
-            key,
-            OwnedGuestImage {
-                device: Arc::clone(&self.device),
-                image,
-                memory,
-                image_view,
-                format: info.vk_format,
-                mip_levels,
-            },
-        );
-        Ok((image_view, info.vk_format, mip_levels))
+        let owner = Arc::new(OwnedGuestImage {
+            device: Arc::clone(&self.device),
+            image,
+            memory,
+            image_view,
+            format: info.vk_format,
+            mip_levels,
+            content_revision,
+        });
+        // Replacing the map entry releases cache ownership of the previous
+        // revision, but any in-flight frame lease keeps its Vulkan handles alive.
+        self.images.insert(tic_words, Arc::clone(&owner));
+        Ok(GuestTextureImageLease { inner: owner })
+    }
+
+    /// Compatibility accessor for callers that have an explicit device-idle
+    /// or same-frame lease boundary. Gameplay code should prefer the leased form.
+    pub fn get_or_upload_image_2d(
+        &mut self,
+        tic_words: [u32; 8],
+        content_revision: u64,
+        guest_bytes: &[u8],
+    ) -> Result<(vk::ImageView, vk::Format, u32), TextureUploadError> {
+        let lease = self.get_or_upload_image_2d_leased(tic_words, content_revision, guest_bytes)?;
+        Ok((lease.image_view(), lease.format(), lease.mip_levels()))
     }
 }
 
