@@ -1228,13 +1228,14 @@ impl AuthenticatedTitleRuntime {
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment
             .max(DRAW_STAGING_ALIGNMENT_BYTES)
             .max(1);
-        // One bounded surface snapshot is shared by all draws that target the
-        // same guest attachments. Do not duplicate full framebuffer bytes for
-        // every draw in a title batch.
-        let mut target_memory_cache: Option<(
+        // A separate revision-qualified snapshot is retained for each unique
+        // attachment set. Repeated draws to one set share its backing image;
+        // switching to another set no longer rejects the whole GPFIFO batch.
+        let mut target_memory_cache: Vec<(
             GuestRenderTargetDescription,
             std::sync::Arc<GuestRenderTargetMemorySnapshot>,
-        )> = None;
+        )> = Vec::new();
+        let mut total_unique_target_bytes = 0usize;
 
         for event in events {
             // Capture the actual guest attachment backing at the same state
@@ -1265,7 +1266,7 @@ impl AuthenticatedTitleRuntime {
                 if total_backing_bytes > 128 * 1024 * 1024 {
                     return Err(PendingDrawStageError::AllocationFailure);
                 }
-                let memory = if let Some((cached, snapshot)) = target_memory_cache.as_ref() {
+                let cached_snapshot = target_memory_cache.iter().find(|(cached, _)| {
                     let same_depth_storage = match (cached.depth, target.depth) {
                         (Some(left), Some(right)) => {
                             left.gpu_address == right.gpu_address
@@ -1278,20 +1279,28 @@ impl AuthenticatedTitleRuntime {
                         (None, None) => true,
                         _ => false,
                     };
-                    if cached.colors != target.colors || !same_depth_storage {
-                        return Err(PendingDrawStageError::UnsupportedGuestRenderTargetBatch);
-                    }
+                    cached.colors == target.colors && same_depth_storage
+                });
+                let memory = if let Some((_, snapshot)) = cached_snapshot {
                     std::sync::Arc::clone(snapshot)
                 } else {
+                    total_unique_target_bytes = total_unique_target_bytes
+                        .checked_add(total_backing_bytes)
+                        .ok_or(PendingDrawStageError::AllocationFailure)?;
+                    if total_unique_target_bytes > 128 * 1024 * 1024 {
+                        return Err(PendingDrawStageError::AllocationFailure);
+                    }
                     let snapshot = read_guest_render_target_memory(&target, self)
                         .map_err(|error| PendingDrawStageError::GuestRenderTargetMemory(format!("{error:?}")))?;
                     let snapshot = std::sync::Arc::new(snapshot);
-                    target_memory_cache = Some((target.clone(), std::sync::Arc::clone(&snapshot)));
+                    target_memory_cache.try_reserve(1)
+                        .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+                    target_memory_cache.push((target.clone(), std::sync::Arc::clone(&snapshot)));
                     snapshot
                 };
                 (Some(target), Some(memory))
             } else {
-                if target_memory_cache.is_some() {
+                if !target_memory_cache.is_empty() {
                     return Err(PendingDrawStageError::UnsupportedGuestRenderTargetBatch);
                 }
                 (None, None)
@@ -1347,7 +1356,7 @@ impl AuthenticatedTitleRuntime {
             total_bytes = next_total;
         }
 
-        if target_memory_cache.is_some() && render_target_memory.iter().any(Option::is_none) {
+        if !target_memory_cache.is_empty() && render_target_memory.iter().any(Option::is_none) {
             return Err(PendingDrawStageError::UnsupportedGuestRenderTargetBatch);
         }
 
