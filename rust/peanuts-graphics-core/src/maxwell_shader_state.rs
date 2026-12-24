@@ -106,44 +106,6 @@ impl MaxwellConstantBufferBinding {
     }
 }
 
-/// Guest memory selected for one B197 bind-group and shader constant-buffer bank.
-///
-/// Selector registers are global scratch state: this snapshot is taken when
-/// the corresponding bind-group method is written, before later selector
-/// writes can change the address or size.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct MaxwellConstantBufferDescriptor {
-    pub raw_config: u32,
-    pub gpu_va: u64,
-    pub byte_len: u32,
-    pub valid: bool,
-    pub selector_valid: bool,
-}
-
-impl MaxwellConstantBufferDescriptor {
-    pub const fn shader_slot(&self) -> u8 {
-        ((self.raw_config >> 4) & 0x1f) as u8
-    }
-
-    pub const fn enabled(&self) -> bool {
-        self.valid && (self.raw_config & 1) != 0
-            && self.selector_valid && self.byte_len != 0
-    }
-
-    /// Returns the checked guest GPU-VA range as (base, byte length).
-    pub fn guest_range(&self) -> Option<(u64, u32)> {
-        if !self.enabled() {
-            return None;
-        }
-        let end = self.gpu_va.checked_add(u64::from(self.byte_len))?;
-        if self.gpu_va == 0 || end == 0 || end - 1 > MAX_GUEST_GPU_VA {
-            return None;
-        }
-        Some((self.gpu_va, self.byte_len))
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellConstbufUploadState {
@@ -164,27 +126,7 @@ pub struct MaxwellShaderSubchannelState {
     pub program_region: MaxwellShaderProgramRegion,
     pub stages: [MaxwellShaderStageBinding; MAXWELL_SHADER_STAGE_SLOTS],
     pub constant_buffers: [MaxwellConstantBufferBinding; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
-    pub constant_buffer_descriptors: [[MaxwellConstantBufferDescriptor; MAXWELL_SHADER_CONSTANT_BUFFER_BANKS]; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
     pub constbuf_upload: MaxwellConstbufUploadState,
-}
-
-impl MaxwellShaderSubchannelState {
-    /// Checks whether one stage-specific B197 bind group targets a shader slot.
-    ///
-    /// The caller selects the bind-group method-array position for the active
-    /// shader stage. The same shader slot may validly appear in different
-    /// stage groups, so this method never searches globally or treats such
-    /// cross-stage reuse as ambiguous.
-    pub fn constant_buffer_group_targets_shader_slot(
-        &self,
-        group_index: usize,
-        shader_slot: u8,
-    ) -> bool {
-        self.constant_buffer_descriptors
-            .get(group_index)
-            .and_then(|group| group.get(usize::from(shader_slot)))
-            .is_some_and(|descriptor| descriptor.enabled() && descriptor.shader_slot() == shader_slot)
-    }
 }
 
 #[repr(C)]
@@ -285,29 +227,6 @@ pub(crate) fn apply_one(
         binding.raw_config = value;
         binding.valid = true;
 
-        let shader_slot = ((value >> 4) & 0x1f) as usize;
-        let Some(descriptor_slot) = s.constant_buffer_descriptors
-            .get_mut(slot)
-            .and_then(|group| group.get_mut(shader_slot))
-        else {
-            return APPLY_INVALID_CONSTANT_BUFFER_SLOT;
-        };
-        let selector_valid = (value & 1) != 0
-            && s.constbuf_upload.selector_size_valid
-            && s.constbuf_upload.selector_size != 0
-            && s.constbuf_upload.selector_upper_valid
-            && s.constbuf_upload.selector_lower_valid;
-        let descriptor = MaxwellConstantBufferDescriptor {
-            raw_config: value,
-            gpu_va: s.constbuf_upload.selector_address,
-            byte_len: s.constbuf_upload.selector_size,
-            valid: true,
-            selector_valid,
-        };
-        if descriptor.guest_range().is_none() && selector_valid {
-            return APPLY_INVALID_ADDRESS;
-        }
-        *descriptor_slot = descriptor;
         return APPLY_RECOGNIZED;
     }
 
@@ -351,7 +270,6 @@ pub(crate) fn apply_one(
 pub const fn abi_self_check() -> bool {
     MAXWELL_SHADER_STAGE_SLOTS == 6
         && MAXWELL_SHADER_CONSTANT_BUFFER_STAGES == 5
-        && MAXWELL_SHADER_CONSTANT_BUFFER_BANKS == 18
         && MAXWELL_SHADER_CONSTANT_BUFFER_DATA_WORDS == 16
         && core::mem::size_of::<MaxwellShaderProgramRegion>() == 16
         && core::mem::size_of::<MaxwellShaderStageBinding>() == 16
@@ -399,56 +317,22 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_selector_range_per_stage_group_and_shader_bank() {
+    fn captures_constant_buffer_group_and_five_bit_shader_slot_separately() {
         let group_one = BIND + BIND_STRIDE + 0x10;
         let group_three = BIND + 3 * BIND_STRIDE + 0x10;
         let mut capture = MaxwellShaderStateCapture::default();
 
-        // Selector A/B/C precede each bind method. Each bind retains its own
-        // range even when the global selector changes for the next bank.
-        apply_one(&mut capture, 0, CONSTBUF_SELECTOR_SIZE, 64);
-        apply_one(&mut capture, 0, CONSTBUF_SELECTOR_ADDRESS, 0x1);
-        apply_one(&mut capture, 0, CONSTBUF_SELECTOR_ADDRESS + 4, 0x2000);
-        assert_eq!(apply_one(&mut capture, 0, group_one, 1 | (2 << 4)), APPLY_RECOGNIZED);
-
-        apply_one(&mut capture, 0, CONSTBUF_SELECTOR_SIZE, 128);
-        apply_one(&mut capture, 0, CONSTBUF_SELECTOR_ADDRESS, 0x2);
-        apply_one(&mut capture, 0, CONSTBUF_SELECTOR_ADDRESS + 4, 0x4000);
-        assert_eq!(apply_one(&mut capture, 0, group_one, 1 | (3 << 4)), APPLY_RECOGNIZED);
-
-        // The same bank may be bound independently in another shader group.
-        assert_eq!(apply_one(&mut capture, 0, group_three, 1 | (2 << 4)), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut capture, 0, group_one, 1 | (17 << 4)), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut capture, 0, group_three, 1 | (17 << 4)), APPLY_RECOGNIZED);
         let subchannel = capture.subchannels[0];
-        assert!(subchannel.constant_buffer_group_targets_shader_slot(1, 2));
-        assert!(subchannel.constant_buffer_group_targets_shader_slot(1, 3));
-        assert!(subchannel.constant_buffer_group_targets_shader_slot(3, 2));
-        assert!(!subchannel.constant_buffer_group_targets_shader_slot(1, 4));
-        assert!(!subchannel.constant_buffer_group_targets_shader_slot(5, 2));
+        assert!(subchannel.constant_buffers[1].enabled());
+        assert!(subchannel.constant_buffers[3].enabled());
+        assert_eq!(subchannel.constant_buffers[1].shader_slot(), 17);
+        assert_eq!(subchannel.constant_buffers[3].shader_slot(), 17);
 
-        let first = subchannel.constant_buffer_descriptors[1][2];
-        let second = subchannel.constant_buffer_descriptors[1][3];
-        assert_eq!(first.guest_range(), Some((0x1_0000_2000, 64)));
-        assert_eq!(second.guest_range(), Some((0x2_0000_4000, 128)));
-
-        // Disabling a bank invalidates only that group/bank pair.
-        assert_eq!(apply_one(&mut capture, 0, group_one, 3 << 4), APPLY_RECOGNIZED);
-        assert!(!capture.subchannels[0].constant_buffer_group_targets_shader_slot(1, 3));
-        assert!(capture.subchannels[0].constant_buffer_group_targets_shader_slot(1, 2));
-    }
-
-    #[test]
-    fn rejects_invalid_constant_buffer_slot_and_unresolved_enabled_selector() {
-        let mut capture = MaxwellShaderStateCapture::default();
-        let group = BIND + 0x10;
-        assert_eq!(
-            apply_one(&mut capture, 0, group, 1 | (18 << 4)),
-            APPLY_INVALID_CONSTANT_BUFFER_SLOT,
-        );
-        assert_eq!(
-            apply_one(&mut capture, 0, group, 1 | (2 << 4)),
-            APPLY_RECOGNIZED,
-        );
-        assert!(!capture.subchannels[0].constant_buffer_group_targets_shader_slot(0, 2));
+        assert_eq!(apply_one(&mut capture, 0, group_one, 17 << 4), APPLY_RECOGNIZED);
+        assert!(!capture.subchannels[0].constant_buffers[1].enabled());
+        assert!(capture.subchannels[0].constant_buffers[3].enabled());
     }
 
     #[test]
@@ -462,8 +346,6 @@ mod tests {
         assert!(state.subchannels[0].constant_buffers[4].enabled());
         assert_eq!(state.subchannels[0].constant_buffers[4].shader_slot(), 17);
         assert_eq!(state.subchannels[0].constant_buffers[4].index(), 17);
-        let descriptor = state.subchannels[0].constant_buffer_descriptors[4][17];
-        assert_eq!(descriptor.guest_range(), Some((0x1_0000_2000, 64)));
         apply_one(&mut state, 0, LOAD_CONSTBUF_OFFSET, 16);
         apply_one(&mut state, 0, LOAD_CONSTBUF_DATA + 4, 0xdead_beef);
         let upload = state.subchannels[0].constbuf_upload;
