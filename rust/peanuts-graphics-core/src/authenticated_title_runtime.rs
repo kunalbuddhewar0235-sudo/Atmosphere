@@ -21,7 +21,11 @@ use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
 };
 use crate::maxwell_command_processor::{
-    MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
+    MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawDescriptorSnapshot, MaxwellDrawEvent,
+};
+use crate::maxwell_constant_buffer_descriptor::{
+    plan_guest_constant_buffer_descriptor_ranges, GuestConstantBufferDescriptorError,
+    MAX_GUEST_CONSTANT_BUFFER_UPLOAD_BYTES,
 };
 use crate::maxwell_vulkan_draw_description::{
     build_maxwell_vulkan_draw_description, MaxwellVulkanDrawDescription,
@@ -90,7 +94,31 @@ pub enum PendingDrawStageError {
     GuestShaderTranslation(Gm20bShaderCompileError),
     GuestShaderStageConfiguration,
     UnsupportedGuestShaderResources,
+    GuestConstantBufferDescriptor(GuestConstantBufferDescriptorError),
+    GuestConstantBufferReadFailed,
     AllocationFailure,
+}
+
+/// One guest UBO range copied for a particular pending draw. The bytes are
+/// paired with the exact process allocation identity and revision observed
+/// during the copy; consumers must retain these qualifiers through submission.
+#[derive(Clone, Debug)]
+pub struct ResolvedGuestUniformBuffer {
+    pub draw_index: usize,
+    pub binding: u8,
+    pub source_group: u8,
+    pub gpu_address: u64,
+    pub identity: GuestGpuBufferIdentity,
+    pub content_revision: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// Read-only preview of verified UBO data for pending draws. Creating this
+/// value never consumes draw events or nvdrv submission IDs.
+#[derive(Clone, Debug)]
+pub struct PendingDrawUniformBufferPreview {
+    pub buffers: Vec<ResolvedGuestUniformBuffer>,
+    pub total_bytes: usize,
 }
 
 /// Validated, staged Maxwell draw batch paired with the `nvdrv` submission IDs
@@ -907,10 +935,68 @@ impl AuthenticatedTitleRuntime {
             &vertex.image,
             &fragment.image,
         ).map_err(PendingDrawStageError::GuestShaderTranslation)?;
-        if !compiled.constant_buffers.is_empty() {
-            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
-        }
         Ok(Some((key, std::sync::Arc::new(compiled))))
+    }
+
+    /// Resolve and copy all shader-required guest UBO ranges for pending draws.
+    /// This is a non-consuming preflight: draw events and nvdrv submissions stay
+    /// queued if any descriptor, mapping, allocation, or read is invalid.
+    pub fn preview_pending_maxwell_draw_uniform_buffers(
+        &self,
+    ) -> Result<PendingDrawUniformBufferPreview, PendingDrawStageError> {
+        if self.released {
+            return Err(PendingDrawStageError::Runtime(
+                AuthenticatedTitleRuntimeError::Released,
+            ));
+        }
+        let paired = self.coordinator.maxwell_draw_events_with_descriptors(&self.token)
+            .map_err(|error| PendingDrawStageError::Runtime(error.into()))?;
+        let mut buffers = Vec::new();
+        let mut total_bytes = 0usize;
+
+        for (draw_index, (event, descriptor_snapshot)) in paired.iter().enumerate() {
+            let Some((_, shader_pair)) = self.guest_graphics_shader_pair_for_draw(event)? else {
+                continue;
+            };
+            if shader_pair.constant_buffers.is_empty() {
+                continue;
+            }
+            let ranges = plan_guest_constant_buffer_descriptor_ranges(
+                &descriptor_snapshot.groups,
+                &shader_pair.constant_buffers,
+            ).map_err(PendingDrawStageError::GuestConstantBufferDescriptor)?;
+
+            for range in ranges {
+                let byte_len = usize::try_from(range.byte_len)
+                    .map_err(|_| PendingDrawStageError::GuestConstantBufferReadFailed)?;
+                let next_total = total_bytes.checked_add(byte_len)
+                    .ok_or(PendingDrawStageError::GuestConstantBufferReadFailed)?;
+                if byte_len == 0 || next_total > MAX_GUEST_CONSTANT_BUFFER_UPLOAD_BYTES {
+                    return Err(PendingDrawStageError::GuestConstantBufferReadFailed);
+                }
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(byte_len)
+                    .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+                bytes.resize(byte_len, 0);
+                let (identity, content_revision) = self
+                    .read_guest_gpu_memory_with_identity_and_revision(range.gpu_address, &mut bytes)
+                    .map_err(|_| PendingDrawStageError::GuestConstantBufferReadFailed)?;
+                buffers.try_reserve(1)
+                    .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+                buffers.push(ResolvedGuestUniformBuffer {
+                    draw_index,
+                    binding: range.binding,
+                    source_group: range.source_group,
+                    gpu_address: range.gpu_address,
+                    identity,
+                    content_revision,
+                    bytes,
+                });
+                total_bytes = next_total;
+            }
+        }
+
+        Ok(PendingDrawUniformBufferPreview { buffers, total_bytes })
     }
 
     /// Atomically validate, plan, and stage every pending Maxwell draw event
