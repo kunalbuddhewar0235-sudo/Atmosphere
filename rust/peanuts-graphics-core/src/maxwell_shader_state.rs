@@ -415,6 +415,27 @@ mod tests {
     }
 
     #[test]
+    fn captures_independent_tic_and_tsc_pool_addresses_and_bounds() {
+        let mut state = MaxwellShaderStateCapture::default();
+        assert_eq!(apply_one(&mut state, 0, SET_TEX_HEADER_POOL_A, 0x12), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut state, 0, SET_TEX_HEADER_POOL_B, 0x0345_6000), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut state, 0, SET_TEX_HEADER_POOL_C, 0x1fff), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut state, 0, SET_TEX_SAMPLER_POOL_A, 0x08), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut state, 0, SET_TEX_SAMPLER_POOL_B, 0x0123_4000), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut state, 0, SET_TEX_SAMPLER_POOL_C, 0x0fff), APPLY_RECOGNIZED);
+
+        let pools = state.subchannels[0].texture_pools;
+        assert_eq!(pools.header_address, 0x12_0345_6000);
+        assert_eq!(pools.header_maximum_index, 0x1fff);
+        assert!(pools.header_address_upper_valid && pools.header_address_lower_valid);
+        assert!(pools.header_maximum_index_valid);
+        assert_eq!(pools.sampler_address, 0x08_0123_4000);
+        assert_eq!(pools.sampler_maximum_index, 0x0fff);
+        assert!(pools.sampler_address_upper_valid && pools.sampler_address_lower_valid);
+        assert!(pools.sampler_maximum_index_valid);
+    }
+
+    #[test]
     fn captures_constant_buffer_stage_binding_and_upload_words() {
         let mut state = MaxwellShaderStateCapture::default();
         let binding_method = BIND + 4 * BIND_STRIDE + 0x10;
