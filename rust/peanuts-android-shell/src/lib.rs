@@ -519,7 +519,7 @@ fn retire_guest_render_target_before_syncpoints(
         let readback = active._gpu.take_completed_guest_target_readback()
             .map_err(|error| format!("guest render-target readback failed: {error:?}"))?
             .ok_or_else(|| "guest render-target readback was missing after submission".to_owned())?;
-        let color_outputs = [readback.color_bytes];
+        let color_outputs = readback.color_outputs;
         write_back_title_guest_render_target_memory(
             session_handle,
             &snapshot,

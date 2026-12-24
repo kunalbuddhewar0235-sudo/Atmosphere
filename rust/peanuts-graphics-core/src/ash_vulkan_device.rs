@@ -2172,8 +2172,10 @@ mod android {
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))?;
             let snapshot = first.render_target_memory.as_ref()
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT))?;
-            if target.colors.len() != 1 || snapshot.colors.len() != 1
-                || target.colors[0] != snapshot.colors[0].target
+            if target.colors.is_empty()
+                || target.colors.len() != snapshot.colors.len()
+                || target.colors.iter().zip(&snapshot.colors)
+                    .any(|(target, memory)| *target != memory.target)
                 || target.depth != snapshot.depth.as_ref().map(|depth| depth.target)
             {
                 return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
@@ -2184,17 +2186,19 @@ mod android {
             if !swapchain.supports_transfer_dst {
                 return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
             }
-            let color_features = unsafe {
-                self.instance.get_physical_device_format_properties(
-                    self.physical_device, target.colors[0].format.vk_format,
-                ).optimal_tiling_features
-            };
-            if !color_features.contains(
-                vk::FormatFeatureFlags::COLOR_ATTACHMENT
-                    | vk::FormatFeatureFlags::TRANSFER_SRC
-                    | vk::FormatFeatureFlags::TRANSFER_DST,
-            ) {
-                return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+            for color in &target.colors {
+                let color_features = unsafe {
+                    self.instance.get_physical_device_format_properties(
+                        self.physical_device, color.format.vk_format,
+                    ).optimal_tiling_features
+                };
+                if !color_features.contains(
+                    vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                        | vk::FormatFeatureFlags::TRANSFER_SRC
+                        | vk::FormatFeatureFlags::TRANSFER_DST,
+                ) {
+                    return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                }
             }
             if let Some(depth) = snapshot.depth.as_ref() {
                 let features = unsafe {
@@ -2285,7 +2289,7 @@ mod android {
             let depth_format = resources.depth_info.map(|info| info.vk_format);
             let draw_result = executor.record_draws_with_native_buffers_for_guest_target(
                 frame_sync.command_buffer,
-                resources.color.format(),
+                &resources.color_formats,
                 depth_format,
                 resources.render_pass,
                 resources.extent,
@@ -2328,7 +2332,9 @@ mod android {
 
             let source_extent = resources.extent;
             let destination_extent = swapchain.info.extent;
-            if resources.color.format() == swapchain.info.format && source_extent == destination_extent {
+            let presentation_color = resources.colors.first()
+                .ok_or_else(|| unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED))?;
+            if presentation_color.format() == swapchain.info.format && source_extent == destination_extent {
                 let region = [vk::ImageCopy::default()
                     .src_subresource(vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -2340,7 +2346,7 @@ mod android {
                 unsafe {
                     self.device.cmd_copy_image(
                         frame_sync.command_buffer,
-                        resources.color.image(),
+                        presentation_color.image(),
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -2350,7 +2356,7 @@ mod android {
             } else {
                 let source_features = unsafe {
                     self.instance.get_physical_device_format_properties(
-                        self.physical_device, resources.color.format(),
+                        self.physical_device, presentation_color.format(),
                     ).optimal_tiling_features
                 };
                 let destination_features = unsafe {
@@ -2383,7 +2389,7 @@ mod android {
                 unsafe {
                     self.device.cmd_blit_image(
                         frame_sync.command_buffer,
-                        resources.color.image(),
+                        presentation_color.image(),
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
