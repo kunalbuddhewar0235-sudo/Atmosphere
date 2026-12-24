@@ -89,9 +89,6 @@ pub struct MaxwellRenderStateSnapshot {
     pub object_class: u16,
     pub reserved: u16,
     pub color_targets: [RawColorTargetState; 8],
-    /// Raw B197 Zeta (depth/stencil) target methods, preserved per draw.
-    /// No Vulkan target is created until address, format and layout are validated.
-    pub depth_target: RawDepthTargetState,
     pub viewport_transforms: [RawViewportTransformState; 16],
     pub viewport_clips: [RawViewportClipState; 16],
     pub window_clips: [RawWindowClipState; 8],
@@ -106,6 +103,20 @@ pub struct MaxwellRenderStateSnapshot {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellRenderStateCaptureState {
     pub subchannels: [MaxwellRenderStateSnapshot; 8],
+    pub write_count: u64,
+}
+
+/// Rust-only B197 Zeta (depth/stencil) state. It is deliberately kept outside
+/// MaxwellRenderStateSnapshot so the established C++ ABI size and offsets do
+/// not change as Vulkan render-target support evolves.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaxwellRenderTargetState {
+    pub depth_target: RawDepthTargetState,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaxwellRenderTargetCaptureState {
+    pub subchannels: [MaxwellRenderTargetState; 8],
     pub write_count: u64,
 }
 
@@ -154,25 +165,6 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
             0x20 => &mut target.layer_offset,
             _ => return false,
         };
-        assign(field, value);
-        return true;
-    }
-
-    // B197 Zeta target address/format/layout and dimensions.
-    let depth_field = match method {
-        0x0fe0 => Some(&mut state.depth_target.address_upper),
-        0x0fe4 => Some(&mut state.depth_target.address_lower),
-        0x0fe8 => Some(&mut state.depth_target.format),
-        0x0fec => Some(&mut state.depth_target.block_size),
-        0x0ff0 => Some(&mut state.depth_target.array_pitch),
-        0x1228 => Some(&mut state.depth_target.width),
-        0x122c => Some(&mut state.depth_target.height),
-        0x1230 => Some(&mut state.depth_target.depth_or_array_control),
-        0x1538 => Some(&mut state.depth_target.select),
-        0x179c => Some(&mut state.depth_target.layer),
-        _ => None,
-    };
-    if let Some(field) = depth_field {
         assign(field, value);
         return true;
     }
@@ -263,6 +255,44 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
     };
     assign(field, value);
     true
+}
+
+/// Applies the raw B197 Zeta target methods to the Rust-only sidecar.
+/// The caller gates writes on the active B197 class binding and commits this
+/// sidecar transaction together with the existing C-ABI render snapshot.
+pub(crate) fn apply_target_one(
+    state: &mut MaxwellRenderTargetCaptureState,
+    write: MaxwellMethodWrite,
+) -> Result<bool, CaptureError> {
+    if usize::from(write.subchannel) >= state.subchannels.len()
+        || write.method > 0x7ffc
+        || write.method & 3 != 0
+    {
+        return Err(CaptureError::InvalidMethodWrite);
+    }
+    if state.write_count == u64::MAX {
+        return Err(CaptureError::WriteCountOverflow);
+    }
+
+    let target = &mut state.subchannels[usize::from(write.subchannel)].depth_target;
+    let field = match write.method {
+        0x0fe0 => Some(&mut target.address_upper),
+        0x0fe4 => Some(&mut target.address_lower),
+        0x0fe8 => Some(&mut target.format),
+        0x0fec => Some(&mut target.block_size),
+        0x0ff0 => Some(&mut target.array_pitch),
+        0x1228 => Some(&mut target.width),
+        0x122c => Some(&mut target.height),
+        0x1230 => Some(&mut target.depth_or_array_control),
+        0x1538 => Some(&mut target.select),
+        0x179c => Some(&mut target.layer),
+        _ => None,
+    };
+    if let Some(field) = field {
+        assign(field, write.value);
+    }
+    state.write_count += 1;
+    Ok(field.is_some())
 }
 
 pub(crate) fn apply_one(
