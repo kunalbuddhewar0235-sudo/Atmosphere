@@ -194,7 +194,7 @@ mod android {
     use super::{
         choose_composite_alpha, choose_swapchain_image_count,
         queue_supports_graphics_compute_present, select_surface_extent,
-        select_surface_format, SwapchainInfo,
+        select_surface_format, SwapchainAttachmentPlan, SwapchainInfo,
     };
     use crate::ash_vulkan_memory::{
         create_ash_vulkan_tegra_gpu_memory_manager,
