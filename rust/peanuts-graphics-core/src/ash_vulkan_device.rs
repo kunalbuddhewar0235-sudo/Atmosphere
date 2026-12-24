@@ -181,12 +181,14 @@ mod android {
         create_ash_vulkan_tegra_gpu_memory_manager,
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
     };
+    use crate::maxwell_live_draw_resources::StagedGuestDrawResources;
     use crate::maxwell_texture_upload::{
         OwnedDepthStencilTarget, TextureDeviceCapabilities, TextureUploadError,
         VulkanTextureCache,
     };
     use crate::maxwell_vulkan_graphics_pipeline::{
-        GraphicsDeviceLimits, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
+        FrameDrawResourceBinding, GraphicsDeviceLimits, GuestConstantBufferUpload,
+        GuestSampledTextureBinding, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
         VulkanGraphicsExecutorError,
     };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
@@ -1477,6 +1479,150 @@ mod android {
             self.present_graphics_draws_tracked(clear_color, executor, batch)
                 .map(|outcome| outcome.status)
                 .map_err(|err| err.error)
+        }
+
+        /// Pre-uploads any guest textures/samplers via `texture_cache`, validates
+        /// depth-attachment compatibility, records every draw in `batch` with
+        /// its individual guest shaders/UBOs/textures/depth state in one
+        /// non-overlapping staging pass, submits with `in_flight_fence`, and
+        /// presents via FIFO.
+        pub fn present_graphics_draws_with_resources_tracked(
+            &mut self,
+            clear_color: [f32; 4],
+            executor: &mut VulkanGraphicsDrawExecutor,
+            mut texture_cache: Option<&mut VulkanTextureCache>,
+            batch: &StagedGraphicsDrawBatch,
+            draw_resources: &[Option<StagedGuestDrawResources>],
+        ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
+            let unsubmitted = |error: vk::Result| super::SwapchainPresentError {
+                error,
+                submitted: false,
+            };
+            if draw_resources.len() != batch.draws.len() {
+                return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+            }
+            let needs_depth = draw_resources
+                .iter()
+                .any(|entry| entry.as_ref().is_some_and(|res| res.depth_state.is_some()));
+            if needs_depth && self.swapchain_depth_format().is_none() {
+                return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+            }
+
+            let mut uploaded_textures: Vec<Vec<GuestSampledTextureBinding>> =
+                Vec::with_capacity(draw_resources.len());
+            for res_opt in draw_resources {
+                let mut bindings = Vec::new();
+                if let Some(res) = res_opt {
+                    if !res.textures.is_empty() {
+                        let cache = texture_cache
+                            .as_deref_mut()
+                            .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+                        bindings.reserve(res.textures.len());
+                        for tex in &res.textures {
+                            let (image_view, _format, _mips) = cache
+                                .get_or_upload_image_2d(
+                                    tex.tic_words,
+                                    tex.content_revision,
+                                    &tex.guest_bytes,
+                                )
+                                .map_err(|err| match err {
+                                    TextureUploadError::Vulkan(r) => unsubmitted(r),
+                                    TextureUploadError::NoCompatibleMemoryType
+                                    | TextureUploadError::TextureCacheFull
+                                    | TextureUploadError::SamplerCacheFull
+                                    | TextureUploadError::UploadBudgetExceeded => {
+                                        unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+                                    }
+                                    _ => unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
+                                })?;
+                            let sampler = cache
+                                .get_or_create_sampler(tex.tsc_words)
+                                .map_err(|err| match err {
+                                    TextureUploadError::Vulkan(r) => unsubmitted(r),
+                                    TextureUploadError::SamplerCacheFull => {
+                                        unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+                                    }
+                                    _ => unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
+                                })?;
+                            bindings.push(GuestSampledTextureBinding {
+                                slot: tex.slot,
+                                image_view,
+                                sampler,
+                                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            });
+                        }
+                    }
+                }
+                uploaded_textures.push(bindings);
+            }
+
+            let cbuf_vecs: Vec<Vec<GuestConstantBufferUpload<'_>>> = draw_resources
+                .iter()
+                .map(|res_opt| match res_opt {
+                    Some(res) => res
+                        .constant_buffers
+                        .iter()
+                        .map(|cb| GuestConstantBufferUpload {
+                            binding: cb.binding,
+                            bytes: cb.bytes.as_slice(),
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                })
+                .collect();
+            let per_draw: Vec<Option<FrameDrawResourceBinding<'_>>> = draw_resources
+                .iter()
+                .enumerate()
+                .map(|(i, res_opt)| {
+                    res_opt.as_ref().map(|res| FrameDrawResourceBinding {
+                        guest_shaders: &res.shaders,
+                        constant_buffers: &cbuf_vecs[i],
+                        textures: &uploaded_textures[i],
+                        depth_state: res.depth_state,
+                    })
+                })
+                .collect();
+
+            let limits = self.graphics_limits;
+            let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
+            let status = self.present_frame_with_recorder_tracked(
+                clear_color,
+                |cmd, format, render_pass, extent| {
+                    match executor.record_frame_draws_with_resources(
+                        cmd,
+                        format,
+                        render_pass,
+                        extent,
+                        batch,
+                        &limits,
+                        &per_draw,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            let vk_err = match &error {
+                                VulkanGraphicsExecutorError::Vulkan(err) => *err,
+                                _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                            };
+                            executor_error = Some(error);
+                            Err(vk_err)
+                        }
+                    }
+                },
+            );
+            match (status, executor_error) {
+                (Ok(outcome), None) => Ok(outcome),
+                (Err(err), _) => Err(err),
+                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
+                    Err(super::SwapchainPresentError {
+                        error,
+                        submitted: false,
+                    })
+                }
+                (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
+                    error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    submitted: false,
+                }),
+            }
         }
 
     }

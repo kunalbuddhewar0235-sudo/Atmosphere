@@ -625,6 +625,86 @@ pub const fn mip_gob_height(base_gbh: u8, blocks_y: usize) -> u8 {
     gbh
 }
 
+/// Computes the exact guest source byte length required for all mip levels
+/// (`0..=tic.max_mip_level`) of a 2D texture while enforcing format/feature
+/// checks and the `MAX_SINGLE_TEXTURE_UPLOAD_BYTES` linear staging budget.
+pub fn compute_tic_2d_mipchain_source_bytes(
+    tic: &MaxwellTicDescriptor,
+    caps: &TextureDeviceCapabilities,
+) -> Result<usize, TextureUploadError> {
+    if !matches!(
+        tic.texture_type,
+        TicTextureType::TwoD | TicTextureType::TwoDNoMipmap
+    ) {
+        return Err(TextureUploadError::UnsupportedTextureType(tic.texture_type));
+    }
+    if tic.multisample_count_raw != 0 {
+        return Err(TextureUploadError::UnsupportedMultisampleCount(
+            tic.multisample_count_raw,
+        ));
+    }
+    if tic.width > caps.max_image_dimension_2d || tic.height > caps.max_image_dimension_2d {
+        return Err(TextureUploadError::DimensionLimitExceeded {
+            width: tic.width,
+            height: tic.height,
+            max: caps.max_image_dimension_2d,
+        });
+    }
+    let info = map_tic_format_to_vk(tic, caps)?;
+    let level_count = if tic.texture_type == TicTextureType::TwoDNoMipmap {
+        1usize
+    } else {
+        usize::from(tic.max_mip_level) + 1
+    };
+    match tic.layout {
+        TicMemoryLayout::Pitch { pitch_bytes } => {
+            if level_count != 1 {
+                return Err(TextureUploadError::InvalidBlockDimensions);
+            }
+            let (row_bytes, blocks_y, linear_total) = info.linear_level_bytes(tic.width, tic.height)?;
+            if linear_total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+                return Err(TextureUploadError::UploadBudgetExceeded);
+            }
+            let pitch = pitch_bytes as usize;
+            if pitch < row_bytes || (pitch & 31) != 0 {
+                return Err(TextureUploadError::InvalidPitchAlignment(pitch_bytes));
+            }
+            pitch
+                .checked_mul(blocks_y)
+                .ok_or(TextureUploadError::ArithmeticOverflow)
+        }
+        TicMemoryLayout::BlockLinear {
+            gobs_per_block_width,
+            gobs_per_block_height,
+            ..
+        } => {
+            let mut src_total = 0usize;
+            let mut lin_total = 0usize;
+            for lvl in 0..level_count {
+                let mip_w = (tic.width >> lvl).max(1);
+                let mip_h = (tic.height >> lvl).max(1);
+                let (_, blocks_y, linear_size) = info.linear_level_bytes(mip_w, mip_h)?;
+                lin_total = lin_total
+                    .checked_add(linear_size)
+                    .ok_or(TextureUploadError::ArithmeticOverflow)?;
+                if lin_total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+                    return Err(TextureUploadError::UploadBudgetExceeded);
+                }
+                let gbh = mip_gob_height(gobs_per_block_height, blocks_y);
+                let (_, _, swiz_size) =
+                    info.block_linear_level_bytes(mip_w, mip_h, gobs_per_block_width, gbh)?;
+                src_total = src_total
+                    .checked_add(swiz_size)
+                    .ok_or(TextureUploadError::ArithmeticOverflow)?;
+            }
+            Ok(src_total)
+        }
+        TicMemoryLayout::OneDBuffer => Err(TextureUploadError::UnsupportedTextureType(
+            TicTextureType::OneDBuffer,
+        )),
+    }
+}
+
 /// Deswizzles every mip level (`0..=tic.max_mip_level`) of a 2D texture into
 /// `linear_out` and returns exact `vk::BufferImageCopy` regions ready for
 /// `vkCmdCopyBufferToImage`.

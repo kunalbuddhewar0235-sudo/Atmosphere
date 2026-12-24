@@ -25,6 +25,7 @@ pub mod maxwell_vertex_format;
 pub mod maxwell_shader_ir;
 pub mod maxwell_shader_program;
 pub mod maxwell_shader_state;
+pub mod maxwell_pipeline_state;
 pub mod maxwell_guest_shader_program;
 pub mod maxwell_vulkan_draw_description;
 pub mod maxwell_shader_execution_context;
@@ -39,6 +40,7 @@ pub mod maxwell_shader_spirv;
 pub mod maxwell_graphics_spirv;
 pub mod maxwell_texture_desc;
 pub mod maxwell_texture_upload;
+pub mod maxwell_live_draw_resources;
 pub mod maxwell_vulkan_graphics_pipeline;
 pub mod maxwell_vulkan_shader;
 pub mod maxwell_vulkan_shader_cache;
@@ -179,6 +181,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_shader_ir::abi_self_check()
             && maxwell_shader_program::abi_self_check()
             && maxwell_shader_state::abi_self_check()
+            && maxwell_pipeline_state::abi_self_check()
             && maxwell_guest_shader_program::abi_self_check()
             && maxwell_vulkan_draw_description::abi_self_check()
             && maxwell_shader_execution_context::MaxwellShaderExecutionContext::abi_self_check()
@@ -193,6 +196,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_graphics_spirv::abi_self_check()
             && maxwell_texture_desc::abi_self_check()
             && maxwell_texture_upload::abi_self_check()
+            && maxwell_live_draw_resources::abi_self_check()
             && maxwell_vulkan_graphics_pipeline::abi_self_check()
             && maxwell_vulkan_shader::abi_self_check()
             && maxwell_vulkan_shader_cache::abi_self_check()

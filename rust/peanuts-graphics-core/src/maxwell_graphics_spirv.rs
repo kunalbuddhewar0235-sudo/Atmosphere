@@ -1890,7 +1890,7 @@ pub fn abi_self_check() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::maxwell_gm20b_graphics::{
         build_gm20b_passthrough_program_pair, decode_and_lower_gm20b_graphics_program, encode,
@@ -1901,7 +1901,7 @@ mod tests {
         MAXWELL_COLOR_TARGET_COUNT, MAXWELL_GENERIC_ATTR_COUNT,
     };
 
-    fn validate_with_spirv_tools(module: &SpirvShaderModule, label: &str) -> Result<(), String> {
+    pub(crate) fn validate_with_spirv_tools(module: &SpirvShaderModule, label: &str) -> Result<(), String> {
         use std::{
             env, fs,
             process::Command,

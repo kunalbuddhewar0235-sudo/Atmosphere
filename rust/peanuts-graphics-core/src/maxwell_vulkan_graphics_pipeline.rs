@@ -773,6 +773,15 @@ pub struct GuestSampledTextureBinding {
     pub image_layout: vk::ImageLayout,
 }
 
+/// Per-draw bound guest shaders, UBOs, combined image-samplers, and optional
+/// depth state for `VulkanGraphicsDrawExecutor::record_frame_draws_with_resources`.
+pub struct FrameDrawResourceBinding<'a> {
+    pub guest_shaders: &'a CompiledGuestGraphicsShaderPair,
+    pub constant_buffers: &'a [GuestConstantBufferUpload<'a>],
+    pub textures: &'a [GuestSampledTextureBinding],
+    pub depth_state: Option<GraphicsPipelineDepthState>,
+}
+
 /// Validates that `provided_slots` exactly covers every texture slot required
 /// by a compiled guest shader pair (sorted output for deterministic layout keys).
 pub fn validate_texture_slots(
@@ -2137,6 +2146,282 @@ impl VulkanGraphicsDrawExecutor {
             textures,
             depth_state,
         )
+    }
+
+    /// Uploads vertex/index bytes plus every draw's UBOs into a single
+    /// non-overlapping staging buffer pass, resets the per-frame descriptor pool
+    /// once, and records all draws with their individual guest shaders,
+    /// `set = 0` UBOs, `set = 1` combined image-samplers, and depth state.
+    ///
+    /// Draws with `None` in `per_draw` use the bootstrap passthrough shaders
+    /// and are validated via `validate_bootstrap_passthrough_inputs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame_draws_with_resources(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        if per_draw.len() != batch.draws.len() {
+            return Err(VulkanGraphicsExecutorError::Plan(
+                VulkanGraphicsPlanError::MissingVertexBindings,
+            ));
+        }
+
+        // Caller guarantees the single in-flight frame fence has signaled.
+        self.reset_frame_descriptors()?;
+
+        struct PreparedDraw {
+            vs_mod: vk::ShaderModule,
+            vs_digest: [u8; 32],
+            fs_mod: vk::ShaderModule,
+            fs_digest: [u8; 32],
+            cbuf_placements: Vec<StagedUniformBufferBinding>,
+            texture_slots: Vec<u16>,
+            depth_state: Option<GraphicsPipelineDepthState>,
+        }
+
+        let mut cursor = batch.staging_bytes.len() as u64;
+        let mut prepared = Vec::with_capacity(batch.draws.len());
+        let mut cbuf_writes: Vec<(StagedUniformBufferBinding, &[u8])> = Vec::new();
+        for (draw, res_opt) in batch.draws.iter().zip(per_draw.iter()) {
+            if let Some(res) = res_opt {
+                validate_draw_inputs_for_guest_shaders(&draw.plan, res.guest_shaders)?;
+                let (cbuf_placements, next_cursor) = plan_constant_buffer_uploads(
+                    &res.guest_shaders.constant_buffers,
+                    res.constant_buffers,
+                    cursor,
+                    limits,
+                )?;
+                cursor = next_cursor;
+                for placement in &cbuf_placements {
+                    let upload = res
+                        .constant_buffers
+                        .iter()
+                        .find(|u| u.binding == placement.binding)
+                        .ok_or(VulkanGraphicsPlanError::MissingConstantBuffer(
+                            placement.binding,
+                        ))?;
+                    cbuf_writes.push((*placement, upload.bytes));
+                }
+                let provided_slots: Vec<u16> = res.textures.iter().map(|t| t.slot).collect();
+                let texture_slots =
+                    validate_texture_slots(&res.guest_shaders.textures, &provided_slots)?;
+                let (vs_mod, vs_digest) = self.get_or_create_guest_shader_module(
+                    &res.guest_shaders.vertex_spirv,
+                    res.guest_shaders.vertex_digest,
+                )?;
+                let (fs_mod, fs_digest) = self.get_or_create_guest_shader_module(
+                    &res.guest_shaders.fragment_spirv,
+                    res.guest_shaders.fragment_digest,
+                )?;
+                prepared.push(PreparedDraw {
+                    vs_mod,
+                    vs_digest,
+                    fs_mod,
+                    fs_digest,
+                    cbuf_placements,
+                    texture_slots,
+                    depth_state: res.depth_state,
+                });
+            } else {
+                validate_bootstrap_passthrough_inputs(&draw.plan)?;
+                prepared.push(PreparedDraw {
+                    vs_mod: self.vertex_module,
+                    vs_digest: self.vertex_digest,
+                    fs_mod: self.fragment_module,
+                    fs_digest: self.fragment_digest,
+                    cbuf_placements: Vec::new(),
+                    texture_slots: Vec::new(),
+                    depth_state: None,
+                });
+            }
+        }
+
+        let total_upload_bytes = cursor;
+        self.ensure_upload_capacity(total_upload_bytes)?;
+        if total_upload_bytes > self.upload_buffer.capacity {
+            return Err(VulkanGraphicsExecutorError::UploadBudgetExceeded);
+        }
+        if !batch.staging_bytes.is_empty() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    batch.staging_bytes.as_ptr(),
+                    self.upload_buffer.mapped,
+                    batch.staging_bytes.len(),
+                );
+            }
+        }
+        for (placement, bytes) in &cbuf_writes {
+            let end = placement
+                .offset
+                .checked_add(bytes.len() as u64)
+                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            if end > total_upload_bytes || end > self.upload_buffer.capacity {
+                return Err(VulkanGraphicsExecutorError::UploadBudgetExceeded);
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.upload_buffer.mapped.add(placement.offset as usize),
+                    bytes.len(),
+                );
+            }
+        }
+        if total_upload_bytes > 0 && !self.upload_buffer.coherent {
+            let aligned = align_up_u64(total_upload_bytes, self.upload_buffer.non_coherent_atom_size)
+                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            let range = [vk::MappedMemoryRange::default()
+                .memory(self.upload_buffer.memory)
+                .offset(0)
+                .size(aligned)];
+            unsafe {
+                self.device.flush_mapped_memory_ranges(&range)?;
+            }
+        }
+
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: extent.width as f32,
+            height: extent.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent,
+        }];
+        unsafe {
+            self.device.cmd_set_viewport(command_buffer, 0, &viewport);
+            self.device.cmd_set_scissor(command_buffer, 0, &scissor);
+        }
+
+        let staging_handle = self.upload_buffer.buffer;
+        for ((draw, res_opt), prep) in batch.draws.iter().zip(per_draw.iter()).zip(prepared.iter()) {
+            let uniform_bindings: Vec<u8> =
+                prep.cbuf_placements.iter().map(|p| p.binding).collect();
+            let (ubo_set_layout, ubo_descriptor_set) = if !uniform_bindings.is_empty() {
+                let layout = self.ensure_descriptor_set_layout(&uniform_bindings)?;
+                let set =
+                    self.allocate_and_write_ubo_descriptor_set(layout, &prep.cbuf_placements)?;
+                (Some(layout), Some(set))
+            } else {
+                (None, None)
+            };
+            let (sampler_set_layout, sampler_descriptor_set) = if !prep.texture_slots.is_empty() {
+                let textures = res_opt.as_ref().map_or(&[][..], |r| r.textures);
+                let layout = self.ensure_sampler_set_layout(&prep.texture_slots)?;
+                let set = self.allocate_and_write_sampler_descriptor_set(layout, textures)?;
+                (Some(layout), Some(set))
+            } else {
+                (None, None)
+            };
+            let (pipeline_layout, pipeline) = self.ensure_pipeline(
+                &draw.plan,
+                color_format,
+                render_pass,
+                prep.vs_mod,
+                prep.vs_digest,
+                prep.fs_mod,
+                prep.fs_digest,
+                &uniform_bindings,
+                ubo_set_layout,
+                &prep.texture_slots,
+                sampler_set_layout,
+                prep.depth_state,
+            )?;
+            unsafe {
+                self.device.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline,
+                );
+                if let Some(set0) = ubo_descriptor_set {
+                    self.device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline_layout,
+                        0,
+                        &[set0],
+                        &[],
+                    );
+                }
+                if let Some(set1) = sampler_descriptor_set {
+                    self.device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline_layout,
+                        1,
+                        &[set1],
+                        &[],
+                    );
+                }
+            }
+            for upload in &draw.plan.vertex_uploads {
+                let binding = u32::from(upload.binding_id.unwrap_or(0));
+                let offset = draw
+                    .upload_offset
+                    .checked_add(upload.staging_offset)
+                    .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                unsafe {
+                    self.device.cmd_bind_vertex_buffers(
+                        command_buffer,
+                        binding,
+                        &[staging_handle],
+                        &[offset],
+                    );
+                }
+            }
+            if draw.plan.indexed {
+                let index_spec = draw
+                    .plan
+                    .index_upload
+                    .ok_or(VulkanGraphicsPlanError::MissingIndexBinding)?;
+                let index_type = draw
+                    .plan
+                    .index_type
+                    .ok_or(VulkanGraphicsPlanError::MissingIndexBinding)?;
+                let offset = draw
+                    .upload_offset
+                    .checked_add(index_spec.staging_offset)
+                    .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                unsafe {
+                    self.device.cmd_bind_index_buffer(
+                        command_buffer,
+                        staging_handle,
+                        offset,
+                        index_type,
+                    );
+                    self.device.cmd_draw_indexed(
+                        command_buffer,
+                        draw.plan.element_count,
+                        1,
+                        draw.plan.first_vertex_or_index,
+                        0,
+                        0,
+                    );
+                }
+            } else {
+                unsafe {
+                    self.device.cmd_draw(
+                        command_buffer,
+                        draw.plan.element_count,
+                        1,
+                        draw.plan.first_vertex_or_index,
+                        0,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Uploads staged vertex/index/UBO bytes, binds `set = 0` UBOs and

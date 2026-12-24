@@ -23,6 +23,8 @@ use peanuts_graphics_core::maxwell_sm53_fadd::{
     lower_sm53_fadd_compute_program, MaxwellSm53FAddOptions,
 };
 #[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_texture_upload::VulkanTextureCache;
+#[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
@@ -154,9 +156,11 @@ fn smoke_test_sm53_fadd_batched_compute(
 #[cfg(target_os = "android")]
 struct ActiveVulkanWindow {
     // Field drop order matters: destroy pipelines/shaders/upload buffer
-    // before VulkanAndroidDevice destroys VkDevice and releases NativeWindow.
+    // and texture/sampler cache before VulkanAndroidDevice destroys VkDevice
+    // and releases NativeWindow.
     frame_coordinator: LiveTitleFrameCoordinator,
     graphics_executor: Option<VulkanGraphicsDrawExecutor>,
+    texture_cache: Option<VulkanTextureCache>,
     bringup_batch: Option<StagedGraphicsDrawBatch>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
@@ -253,14 +257,15 @@ pub fn android_main(app: AndroidApp) {
                                 }
                                 let width = window.width().max(0) as u32;
                                 let height = window.height().max(0) as u32;
-                                match gpu.create_or_resize_swapchain(width, height) {
+                                match gpu.create_or_resize_swapchain_with_depth(width, height, true) {
                                     Ok(swapchain) => {
                                         eprintln!(
-                                            "Peanuts Vulkan initialized: {}; swapchain {}x{} with {} images",
+                                            "Peanuts Vulkan initialized: {}; swapchain {}x{} with {} images (depth {:?})",
                                             gpu.physical_device_name(),
                                             swapchain.extent.width,
                                             swapchain.extent.height,
-                                            swapchain.image_count
+                                            swapchain.image_count,
+                                            gpu.swapchain_depth_format(),
                                         );
                                     }
                                     Err(error) => {
@@ -287,11 +292,19 @@ pub fn android_main(app: AndroidApp) {
                                         None
                                     }
                                 };
+                                let texture_cache = match gpu.create_texture_cache() {
+                                    Ok(cache) => Some(cache),
+                                    Err(error) => {
+                                        eprintln!("Peanuts Vulkan texture cache init failed: {error:?}");
+                                        None
+                                    }
+                                };
                                 // Keep the device/window pair alive even when initial
                                 // swapchain negotiation fails; a later resize may retry.
                                 active_vulkan_window = Some(ActiveVulkanWindow {
                                     frame_coordinator: LiveTitleFrameCoordinator::new(),
                                     graphics_executor,
+                                    texture_cache,
                                     bringup_batch,
                                     _gpu: gpu,
                                     _window: window,
@@ -326,7 +339,7 @@ pub fn android_main(app: AndroidApp) {
                         ));
                         let err = active
                             ._gpu
-                            .create_or_resize_swapchain(width, height)
+                            .create_or_resize_swapchain_with_depth(width, height, true)
                             .err()
                             .map(|error| format!("{error:?}"));
                         // create_or_resize_swapchain calls device_wait_idle before replacing
@@ -375,18 +388,23 @@ pub fn android_main(app: AndroidApp) {
                     &mut backend,
                 ));
                 let graphics_limits = active._gpu.graphics_device_limits();
+                let texture_caps = active._gpu.texture_device_capabilities();
                 let mut need_recreate = false;
                 let live_present = match active
                     .frame_coordinator
-                    .prepare_next_batch(&graphics_limits, &mut backend)
+                    .prepare_next_batch_with_caps(&graphics_limits, &texture_caps, &mut backend)
                 {
-                    Ok(Some(live_batch)) => {
+                    Ok(Some((live_batch, draw_resources))) => {
                         let result = match active.graphics_executor.as_mut() {
-                            Some(executor) => Some(active._gpu.present_graphics_draws_tracked(
-                                clear,
-                                executor,
-                                live_batch,
-                            )),
+                            Some(executor) => Some(
+                                active._gpu.present_graphics_draws_with_resources_tracked(
+                                    clear,
+                                    executor,
+                                    active.texture_cache.as_mut(),
+                                    live_batch,
+                                    draw_resources,
+                                ),
+                            ),
                             None if live_batch.draws.is_empty() => {
                                 Some(active._gpu.present_clear_frame_tracked(clear))
                             }
@@ -473,7 +491,9 @@ pub fn android_main(app: AndroidApp) {
                             || active._gpu.wait_for_in_flight_frame(),
                             &mut backend,
                         ));
-                        let result = active._gpu.create_or_resize_swapchain(width, height);
+                        let result = active
+                            ._gpu
+                            .create_or_resize_swapchain_with_depth(width, height, true);
                         if result.is_ok() || active._gpu.swapchain_info().is_none() {
                             if let Some(executor) = active.graphics_executor.as_mut() {
                                 executor.clear_pipelines();

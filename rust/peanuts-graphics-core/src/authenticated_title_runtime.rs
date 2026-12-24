@@ -23,6 +23,10 @@ use crate::maxwell_shader_execution_context::{
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
 };
+use crate::maxwell_live_draw_resources::{
+    stage_guest_draw_resources, LiveDrawResourceError, StagedGuestDrawResources,
+};
+use crate::maxwell_texture_upload::TextureDeviceCapabilities;
 use crate::maxwell_vulkan_draw_description::{
     build_maxwell_vulkan_draw_description, MaxwellVulkanDrawDescription,
     MaxwellVulkanDrawDescriptionError,
@@ -85,14 +89,17 @@ pub enum PendingDrawStageError {
     Runtime(AuthenticatedTitleRuntimeError),
     DrawDescription(MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>),
     Plan(VulkanGraphicsPlanError),
+    LiveDrawResources(LiveDrawResourceError<AuthenticatedTitleRuntimeError>),
     AllocationFailure,
 }
 
-/// Validated, staged Maxwell draw batch paired with the `nvdrv` submission IDs
-/// that must NOT advance their syncpoints until Vulkan finishes executing it.
+/// Validated, staged Maxwell draw batch paired with per-draw live guest
+/// shader/UBO/texture/depth resources and the `nvdrv` submission IDs that must
+/// NOT advance their syncpoints until Vulkan finishes executing it.
 #[derive(Clone, Debug)]
 pub struct PendingGpuDrawBatch {
     pub batch: StagedGraphicsDrawBatch,
+    pub draw_resources: Vec<Option<StagedGuestDrawResources>>,
     pub submission_ids: Vec<u64>,
 }
 
@@ -801,12 +808,13 @@ impl AuthenticatedTitleRuntime {
     /// queued `nvdrv` submission IDs so the Vulkan backend advances syncpoints
     /// ONLY after real GPU fence completion.
     ///
-    /// On any validation, limit, memory-identity, revision, or budget error,
-    /// pending draw events and submission IDs remain untouched and no syncpoint
-    /// is advanced.
-    pub fn drain_and_stage_pending_maxwell_draws(
+    /// On any validation, limit, memory-identity, revision, shader, texture,
+    /// depth-state, or budget error, pending draw events and submission IDs
+    /// remain untouched and no syncpoint is advanced.
+    pub fn drain_and_stage_pending_maxwell_draws_with_caps(
         &mut self,
         limits: &GraphicsDeviceLimits,
+        texture_caps: &TextureDeviceCapabilities,
     ) -> Result<Option<PendingGpuDrawBatch>, PendingDrawStageError> {
         if self.released {
             return Err(PendingDrawStageError::Runtime(
@@ -829,6 +837,10 @@ impl AuthenticatedTitleRuntime {
         plans
             .try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut draw_resources = Vec::new();
+        draw_resources
+            .try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut total_bytes = 0u64;
         let mut offsets = Vec::new();
         offsets
@@ -840,6 +852,8 @@ impl AuthenticatedTitleRuntime {
                 .map_err(PendingDrawStageError::DrawDescription)?;
             let plan = build_vulkan_draw_command_plan(&description, limits)
                 .map_err(PendingDrawStageError::Plan)?;
+            let resources = stage_guest_draw_resources(event, self, texture_caps)
+                .map_err(PendingDrawStageError::LiveDrawResources)?;
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
                 .ok_or(PendingDrawStageError::Plan(
                     VulkanGraphicsPlanError::ArithmeticOverflow,
@@ -856,6 +870,7 @@ impl AuthenticatedTitleRuntime {
             }
             offsets.push(aligned_offset);
             plans.push(plan);
+            draw_resources.push(resources);
             total_bytes = next_total;
         }
 
@@ -884,8 +899,8 @@ impl AuthenticatedTitleRuntime {
             });
         }
 
-        // All descriptions, plans, and generation/revision-checked copies
-        // succeeded — now drain both queues atomically.
+        // All descriptions, plans, live guest resources, and generation/revision-
+        // checked copies succeeded — now drain both queues atomically.
         let _ = self
             .coordinator
             .take_maxwell_draw_events(&self.token)
@@ -900,8 +915,19 @@ impl AuthenticatedTitleRuntime {
                 draws: staged_draws,
                 staging_bytes,
             },
+            draw_resources,
             submission_ids,
         }))
+    }
+
+    pub fn drain_and_stage_pending_maxwell_draws(
+        &mut self,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<Option<PendingGpuDrawBatch>, PendingDrawStageError> {
+        self.drain_and_stage_pending_maxwell_draws_with_caps(
+            limits,
+            &TextureDeviceCapabilities::vulkan_1_1_adreno_baseline(),
+        )
     }
 
     pub fn nvdrv_syncpoint_read(

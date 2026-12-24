@@ -616,11 +616,13 @@ pub fn active_title_session_handle() -> Option<u64> {
     (handle != 0).then_some(handle)
 }
 
-/// Atomically drain and stage pending Maxwell draws from `session_handle`
-/// without advancing any `nvhost` syncpoint `min_value`.
-pub fn drain_title_pending_maxwell_draws(
+/// Atomically drain and stage pending Maxwell draws and guest shader/UBO/texture/depth
+/// resources from `session_handle` using `texture_caps`, without advancing any
+/// `nvhost` syncpoint `min_value`.
+pub fn drain_title_pending_maxwell_draws_with_caps(
     session_handle: u64,
     limits: &GraphicsDeviceLimits,
+    texture_caps: &crate::maxwell_texture_upload::TextureDeviceCapabilities,
 ) -> Result<Option<PendingGpuDrawBatch>, TitleDrawSessionError> {
     if session_handle == 0 {
         return Err(TitleDrawSessionError::InvalidArgument);
@@ -633,8 +635,21 @@ pub fn drain_title_pending_maxwell_draws(
         .ok_or(TitleDrawSessionError::SessionNotFound)?;
     session
         .runtime
-        .drain_and_stage_pending_maxwell_draws(limits)
+        .drain_and_stage_pending_maxwell_draws_with_caps(limits, texture_caps)
         .map_err(TitleDrawSessionError::Stage)
+}
+
+/// Atomically drain and stage pending Maxwell draws from `session_handle`
+/// without advancing any `nvhost` syncpoint `min_value`.
+pub fn drain_title_pending_maxwell_draws(
+    session_handle: u64,
+    limits: &GraphicsDeviceLimits,
+) -> Result<Option<PendingGpuDrawBatch>, TitleDrawSessionError> {
+    drain_title_pending_maxwell_draws_with_caps(
+        session_handle,
+        limits,
+        &crate::maxwell_texture_upload::TextureDeviceCapabilities::vulkan_1_1_adreno_baseline(),
+    )
 }
 
 /// Retire `submission_ids` on `session_handle` after the real Vulkan fence
@@ -697,6 +712,15 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
         limits: &GraphicsDeviceLimits,
     ) -> Result<Option<PendingGpuDrawBatch>, Self::Error> {
         drain_title_pending_maxwell_draws(session_handle, limits)
+    }
+
+    fn drain_pending_draws_with_caps(
+        &mut self,
+        session_handle: u64,
+        limits: &GraphicsDeviceLimits,
+        texture_caps: &crate::maxwell_texture_upload::TextureDeviceCapabilities,
+    ) -> Result<Option<PendingGpuDrawBatch>, Self::Error> {
+        drain_title_pending_maxwell_draws_with_caps(session_handle, limits, texture_caps)
     }
 
     fn complete_submissions(

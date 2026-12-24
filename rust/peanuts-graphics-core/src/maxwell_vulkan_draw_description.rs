@@ -516,7 +516,8 @@ mod tests {
             },
             vertex_streams: streams, vertex_attributes: attributes,
             render_state: MaxwellRenderStateSnapshot::default(),
-            shader_state: MaxwellShaderSubchannelState::default()
+            shader_state: MaxwellShaderSubchannelState::default(),
+            pipeline_state: crate::maxwell_pipeline_state::MaxwellSubchannelPipelineState::default(),
         }
     }
 
