@@ -1297,7 +1297,7 @@ impl AuthenticatedTitleRuntime {
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut total_bytes = 0u64;
 
-        for event in events.iter().copied() {
+        for event in events.iter() {
             let description = build_maxwell_vulkan_draw_description(event, self)
                 .map_err(PendingDrawStageError::DrawDescription)?;
             let plan = build_vulkan_draw_command_plan(&description, limits)
