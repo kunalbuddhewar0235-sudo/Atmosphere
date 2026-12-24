@@ -1683,6 +1683,10 @@ pub(crate) mod tests {
 impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for AuthenticatedTitleRuntime {
     type Error = AuthenticatedTitleRuntimeError;
 
+    fn session_identity(&self) -> (u64, u64) {
+        (self.token.manager_identity(), self.token.process_id())
+    }
+
     fn identity_and_revision(
         &self,
         guest_gpu_va: u64,

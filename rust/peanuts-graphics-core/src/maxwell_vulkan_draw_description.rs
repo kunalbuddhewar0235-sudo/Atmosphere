@@ -24,6 +24,9 @@ pub const MAXIMUM_VERTEX_BINDINGS: usize = 16;
 pub trait GuestGpuMemoryReader {
     type Error;
 
+    /// Manager/process pair that scopes guest GPU allocations to one title session.
+    fn session_identity(&self) -> (u64, u64);
+
     fn identity_and_revision(
         &self,
         gpu_va: u64,

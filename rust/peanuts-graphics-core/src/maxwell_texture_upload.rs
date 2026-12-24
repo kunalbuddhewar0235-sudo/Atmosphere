@@ -8,6 +8,7 @@
 //!   both uncompressed texels and block-compressed formats (ASTC/BC/ETC2).
 //! - Bounds texture/sampler cache counts and per-upload byte budgets.
 
+use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_texture_desc::{
     MaxwellTicDescriptor, MaxwellTscDescriptor, TicComponentFormat, TicDataType, TicMemoryLayout,
     TicSwizzle, TicTextureType, TscAddressMode, TscDepthCompareFunc, TscMagFilter, TscMinFilter,
@@ -91,6 +92,7 @@ pub enum TextureUploadError {
     NoCompatibleMemoryType,
     TextureCacheFull,
     SamplerCacheFull,
+    InvalidTextureCacheIdentity,
 }
 
 impl From<vk::Result> for TextureUploadError {
@@ -1148,6 +1150,14 @@ impl Drop for OwnedGuestSampler {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct GuestTextureImageCacheKey {
+    session_identity: (u64, u64),
+    source_identity: GuestGpuBufferIdentity,
+    tic_words: [u32; 8],
+    content_revision: u64,
+}
+
 /// Bounded device-owned cache of live guest `VkImage`/`VkImageView` and
 /// `VkSampler` handles for sampled textures (`set = 1`). Must be dropped
 /// before its originating `VkDevice`.
@@ -1157,7 +1167,7 @@ pub struct VulkanTextureCache {
     graphics_queue: vk::Queue,
     command_pool: vk::CommandPool,
     caps: TextureDeviceCapabilities,
-    images: BTreeMap<([u32; 8], u64), OwnedGuestImage>,
+    images: BTreeMap<GuestTextureImageCacheKey, OwnedGuestImage>,
     samplers: BTreeMap<[u32; 8], OwnedGuestSampler>,
     scratch_linear: Vec<u8>,
 }
@@ -1224,14 +1234,32 @@ impl VulkanTextureCache {
     }
 
     /// Uploads a 2D guest texture (including all mip levels) into a cached
-    /// `OPTIMAL` `VkImage` keyed by `(tic_words, content_revision)`.
+    /// `OPTIMAL` `VkImage` keyed by authenticated title, exact guest allocation,
+    /// raw TIC words and source content revision.
     pub fn get_or_upload_image_2d(
         &mut self,
+        session_identity: (u64, u64),
+        source_identity: GuestGpuBufferIdentity,
         tic_words: [u32; 8],
         content_revision: u64,
         guest_bytes: &[u8],
     ) -> Result<(vk::ImageView, vk::Format, u32), TextureUploadError> {
-        let key = (tic_words, content_revision);
+        let source_len = u64::try_from(guest_bytes.len())
+            .map_err(|_| TextureUploadError::InvalidTextureCacheIdentity)?;
+        if session_identity.0 == 0 || session_identity.1 == 0
+            || source_identity.memory_handle == 0
+            || source_identity.allocation_generation == 0
+            || source_len == 0
+            || source_identity.allocation_offset.checked_add(source_len).is_none()
+        {
+            return Err(TextureUploadError::InvalidTextureCacheIdentity);
+        }
+        let key = GuestTextureImageCacheKey {
+            session_identity,
+            source_identity,
+            tic_words,
+            content_revision,
+        };
         if let Some(existing) = self.images.get(&key) {
             return Ok((existing.image_view, existing.format, existing.mip_levels));
         }
@@ -1512,6 +1540,52 @@ pub fn abi_self_check() -> bool {
         && build_vk_sampler_create_info(&tsc, &caps).is_ok()
         && tegra_gob_inner_offset(0, 0) == 0
         && tegra_gob_inner_offset(63, 7) == 511
+}
+
+#[cfg(test)]
+mod cache_identity_tests {
+    use super::*;
+
+    #[test]
+    fn guest_texture_cache_key_isolated_by_title_session_and_allocation_generation() {
+        let source = GuestGpuBufferIdentity {
+            memory_handle: 7,
+            allocation_generation: 3,
+            allocation_offset: 0x1000,
+        };
+        let base = GuestTextureImageCacheKey {
+            session_identity: (11, 2),
+            source_identity: source,
+            tic_words: [0x55; 8],
+            content_revision: 19,
+        };
+        let other_process = GuestTextureImageCacheKey {
+            session_identity: (11, 3),
+            ..base
+        };
+        let other_manager = GuestTextureImageCacheKey {
+            session_identity: (12, 2),
+            ..base
+        };
+        let other_allocation = GuestTextureImageCacheKey {
+            source_identity: GuestGpuBufferIdentity {
+                allocation_generation: 4,
+                ..source
+            },
+            ..base
+        };
+        let other_offset = GuestTextureImageCacheKey {
+            source_identity: GuestGpuBufferIdentity {
+                allocation_offset: 0x2000,
+                ..source
+            },
+            ..base
+        };
+        assert_ne!(base, other_process);
+        assert_ne!(base, other_manager);
+        assert_ne!(base, other_allocation);
+        assert_ne!(base, other_offset);
+    }
 }
 
 #[cfg(test)]

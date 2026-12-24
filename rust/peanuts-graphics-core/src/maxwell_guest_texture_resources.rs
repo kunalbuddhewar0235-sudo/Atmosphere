@@ -28,6 +28,7 @@ pub struct GuestTextureDescriptorIndex {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GuestTextureDescriptorSnapshot {
     pub index: GuestTextureDescriptorIndex,
+    pub session_identity: (u64, u64),
     pub tic_gpu_va: u64,
     pub tsc_gpu_va: u64,
     pub tic_identity: GuestGpuBufferIdentity,
@@ -53,6 +54,7 @@ pub enum GuestTextureResourceError<E> {
     DescriptorParse(TextureDescError),
     TextureUpload(crate::maxwell_texture_upload::TextureUploadError),
     AllocationFailure,
+    InvalidSessionIdentity,
 }
 
 fn descriptor_words(bytes: &[u8; 32]) -> [u32; 8] {
@@ -93,6 +95,10 @@ pub fn read_guest_texture_descriptor_pairs<R: GuestGpuMemoryReader>(
     if indices.is_empty() {
         return Ok(Vec::new());
     }
+    let session_identity = reader.session_identity();
+    if session_identity.0 == 0 || session_identity.1 == 0 {
+        return Err(GuestTextureResourceError::InvalidSessionIdentity);
+    }
     if !state.texture_header_pool.address_valid() {
         return Err(GuestTextureResourceError::MissingTexturePool);
     }
@@ -130,6 +136,7 @@ pub fn read_guest_texture_descriptor_pairs<R: GuestGpuMemoryReader>(
             .map_err(GuestTextureResourceError::DescriptorParse)?;
         snapshots.push(GuestTextureDescriptorSnapshot {
             index: *index,
+            session_identity,
             tic_gpu_va: tic_va,
             tsc_gpu_va: tsc_va,
             tic_identity,
@@ -185,6 +192,7 @@ pub fn read_guest_texture_level0<R: GuestGpuMemoryReader>(
         .map_err(GuestTextureResourceError::TextureUpload)?;
     Ok(GuestTextureLevel0Upload {
         descriptor_index: descriptor.index,
+        session_identity: descriptor.session_identity,
         source_identity: identity,
         source_revision: observed_revision,
         format,
@@ -195,6 +203,7 @@ pub fn read_guest_texture_level0<R: GuestGpuMemoryReader>(
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuestTextureMipChainUpload {
     pub descriptor_index: GuestTextureDescriptorIndex,
+    pub session_identity: (u64, u64),
     pub source_identity: GuestGpuBufferIdentity,
     pub source_revision: u64,
     /// Exact guest bytes consumed by the multi-mip 2D uploader (not deswizzled).
@@ -211,6 +220,9 @@ pub fn read_guest_texture_mipchain<R: GuestGpuMemoryReader>(
 ) -> Result<GuestTextureMipChainUpload, GuestTextureResourceError<R::Error>> {
     use crate::maxwell_texture_upload::required_tic_2d_mipchain_source_bytes;
 
+    if reader.session_identity() != descriptor.session_identity {
+        return Err(GuestTextureResourceError::InvalidSessionIdentity);
+    }
     // Ensure the descriptor bytes themselves have not changed since capture.
     let (tic_identity, tic_revision) = reader
         .identity_and_revision(descriptor.tic_gpu_va, MAXWELL_TIC_DESCRIPTOR_BYTES)
@@ -243,6 +255,7 @@ pub fn read_guest_texture_mipchain<R: GuestGpuMemoryReader>(
     }
     Ok(GuestTextureMipChainUpload {
         descriptor_index: descriptor.index,
+        session_identity: descriptor.session_identity,
         source_identity: identity,
         source_revision: observed_revision,
         guest_bytes,
@@ -257,10 +270,14 @@ pub fn cache_guest_texture_binding(
     upload: &GuestTextureMipChainUpload,
     cache: &mut crate::maxwell_texture_upload::VulkanTextureCache,
 ) -> Result<GuestSampledTextureBinding, crate::maxwell_texture_upload::TextureUploadError> {
-    if descriptor.index != upload.descriptor_index {
+    if descriptor.index != upload.descriptor_index
+        || descriptor.session_identity != upload.session_identity
+    {
         return Err(crate::maxwell_texture_upload::TextureUploadError::InvalidBlockDimensions);
     }
     let (image_view, _format, _mip_levels) = cache.get_or_upload_image_2d(
+        descriptor.session_identity,
+        upload.source_identity,
         descriptor.tic_words,
         upload.source_revision,
         &upload.guest_bytes,
@@ -313,6 +330,7 @@ mod tests {
     use crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
 
     struct FakeReader {
+        session: (u64, u64),
         base: u64,
         bytes: Vec<u8>,
         identity: GuestGpuBufferIdentity,
@@ -321,6 +339,8 @@ mod tests {
 
     impl GuestGpuMemoryReader for FakeReader {
         type Error = ();
+
+        fn session_identity(&self) -> (u64, u64) { self.session }
 
         fn identity_and_revision(
             &self, gpu_va: u64, byte_len: usize,
@@ -377,6 +397,7 @@ mod tests {
             *byte = (i as u8).wrapping_mul(17);
         }
         let reader = FakeReader {
+            session: (11, 1),
             base: 0x1000,
             bytes,
             identity: GuestGpuBufferIdentity {
@@ -420,6 +441,7 @@ mod tests {
             ..MaxwellTextureSubchannelState::default()
         };
         let reader = FakeReader {
+            session: (11, 2),
             base: 0x1000, bytes: vec![0; 0x2000],
             identity: GuestGpuBufferIdentity {
                 memory_handle: 1, allocation_generation: 1, allocation_offset: 0,
