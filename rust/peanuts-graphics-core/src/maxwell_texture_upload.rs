@@ -13,7 +13,9 @@ use crate::maxwell_texture_desc::{
     TicSwizzle, TicTextureType, TscAddressMode, TscDepthCompareFunc, TscMagFilter, TscMinFilter,
     TscMipFilter, TscReductionFilter,
 };
-use ash::vk;
+use ash::{vk, Device};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Tegra X1 Group of Bytes (GOB) width in bytes.
 pub const TEGRA_GOB_WIDTH_BYTES: usize = 64;
@@ -85,6 +87,16 @@ pub enum TextureUploadError {
     SourceBufferTooSmall { required: usize, provided: usize },
     ArithmeticOverflow,
     UnsupportedReductionFilter(TscReductionFilter),
+    Vulkan(vk::Result),
+    NoCompatibleMemoryType,
+    TextureCacheFull,
+    SamplerCacheFull,
+}
+
+impl From<vk::Result> for TextureUploadError {
+    fn from(error: vk::Result) -> Self {
+        Self::Vulkan(error)
+    }
 }
 
 /// Geometry of a single 2D image level (uncompressed texels or compressed blocks).
@@ -593,8 +605,678 @@ pub fn prepare_tic_2d_level0_upload(
                 linear_out[d..d + row_bytes].copy_from_slice(&guest_bytes[s..s + row_bytes]);
             }
         }
+        TicMemoryLayout::OneDBuffer => {
+            return Err(TextureUploadError::UnsupportedTextureType(
+                TicTextureType::OneDBuffer,
+            ));
+        }
     }
     Ok(info)
+}
+
+/// Computes the effective Tegra X1 GOB block height for a mipmap level by
+/// halving `base_gbh` until `gobs_y > mip_gbh / 2` or `mip_gbh == 1`.
+pub const fn mip_gob_height(base_gbh: u8, blocks_y: usize) -> u8 {
+    let gobs_y = blocks_y.div_ceil(TEGRA_GOB_HEIGHT_ROWS);
+    let mut gbh = base_gbh;
+    while gbh > 1 && gobs_y <= (gbh as usize / 2) {
+        gbh /= 2;
+    }
+    gbh
+}
+
+/// Deswizzles every mip level (`0..=tic.max_mip_level`) of a 2D texture into
+/// `linear_out` and returns exact `vk::BufferImageCopy` regions ready for
+/// `vkCmdCopyBufferToImage`.
+pub fn prepare_tic_2d_mipchain_upload(
+    tic: &MaxwellTicDescriptor,
+    guest_bytes: &[u8],
+    caps: &TextureDeviceCapabilities,
+    linear_out: &mut Vec<u8>,
+) -> Result<(ImageLevelFormatInfo, Vec<vk::BufferImageCopy>), TextureUploadError> {
+    if !matches!(
+        tic.texture_type,
+        TicTextureType::TwoD | TicTextureType::TwoDNoMipmap
+    ) {
+        return Err(TextureUploadError::UnsupportedTextureType(tic.texture_type));
+    }
+    if tic.multisample_count_raw != 0 {
+        return Err(TextureUploadError::UnsupportedMultisampleCount(
+            tic.multisample_count_raw,
+        ));
+    }
+    if tic.width > caps.max_image_dimension_2d || tic.height > caps.max_image_dimension_2d {
+        return Err(TextureUploadError::DimensionLimitExceeded {
+            width: tic.width,
+            height: tic.height,
+            max: caps.max_image_dimension_2d,
+        });
+    }
+    let info = map_tic_format_to_vk(tic, caps)?;
+    let level_count = if tic.texture_type == TicTextureType::TwoDNoMipmap {
+        1usize
+    } else {
+        usize::from(tic.max_mip_level) + 1
+    };
+
+    match tic.layout {
+        TicMemoryLayout::Pitch { .. } => {
+            if level_count != 1 {
+                return Err(TextureUploadError::InvalidBlockDimensions);
+            }
+            prepare_tic_2d_level0_upload(tic, guest_bytes, caps, linear_out)?;
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: if info.is_depth {
+                        vk::ImageAspectFlags::DEPTH
+                    } else {
+                        vk::ImageAspectFlags::COLOR
+                    },
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: tic.width,
+                    height: tic.height,
+                    depth: 1,
+                });
+            Ok((info, vec![region]))
+        }
+        TicMemoryLayout::BlockLinear {
+            gobs_per_block_width,
+            gobs_per_block_height,
+            ..
+        } => {
+            let mut src_off = 0usize;
+            let mut dst_off = 0usize;
+            let mut regions = Vec::with_capacity(level_count);
+            let mut level_buf = Vec::new();
+            linear_out.clear();
+            let aspect_mask = if info.is_depth {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                vk::ImageAspectFlags::COLOR
+            };
+            for lvl in 0..level_count {
+                let mip_w = (tic.width >> lvl).max(1);
+                let mip_h = (tic.height >> lvl).max(1);
+                let (_, blocks_y, linear_size) = info.linear_level_bytes(mip_w, mip_h)?;
+                let gbh = mip_gob_height(gobs_per_block_height, blocks_y);
+                let (_, _, swiz_size) =
+                    info.block_linear_level_bytes(mip_w, mip_h, gobs_per_block_width, gbh)?;
+                let next_dst = dst_off
+                    .checked_add(linear_size)
+                    .ok_or(TextureUploadError::ArithmeticOverflow)?;
+                if next_dst > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+                    return Err(TextureUploadError::UploadBudgetExceeded);
+                }
+                let next_src = src_off
+                    .checked_add(swiz_size)
+                    .ok_or(TextureUploadError::ArithmeticOverflow)?;
+                if guest_bytes.len() < next_src {
+                    return Err(TextureUploadError::SourceBufferTooSmall {
+                        required: next_src,
+                        provided: guest_bytes.len(),
+                    });
+                }
+                deswizzle_block_linear_2d(
+                    &guest_bytes[src_off..next_src],
+                    info,
+                    mip_w,
+                    mip_h,
+                    gobs_per_block_width,
+                    gbh,
+                    &mut level_buf,
+                )?;
+                linear_out.extend_from_slice(&level_buf);
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(dst_off as u64)
+                        .buffer_row_length(0)
+                        .buffer_image_height(0)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask,
+                            mip_level: lvl as u32,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: mip_w,
+                            height: mip_h,
+                            depth: 1,
+                        }),
+                );
+                src_off = next_src;
+                dst_off = next_dst;
+            }
+            Ok((info, regions))
+        }
+        TicMemoryLayout::OneDBuffer => Err(TextureUploadError::UnsupportedTextureType(
+            TicTextureType::OneDBuffer,
+        )),
+    }
+}
+
+fn find_memory_type_index(
+    props: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    required: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    (0..props.memory_type_count as usize)
+        .find(|&idx| {
+            (type_bits & (1u32 << idx)) != 0
+                && props.memory_types[idx].property_flags.contains(required)
+        })
+        .map(|idx| idx as u32)
+}
+
+/// Device-owned depth/stencil attachment image destroyed cleanly before `VkDevice`.
+pub struct OwnedDepthStencilTarget {
+    device: Arc<Device>,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    image_view: vk::ImageView,
+    format: vk::Format,
+    extent: vk::Extent2D,
+}
+
+impl OwnedDepthStencilTarget {
+    pub fn create(
+        device: Arc<Device>,
+        memory_properties: &vk::PhysicalDeviceMemoryProperties,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> Result<Self, TextureUploadError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(TextureUploadError::InvalidBlockDimensions);
+        }
+        let aspect = if matches!(
+            format,
+            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT
+        ) {
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        } else {
+            vk::ImageAspectFlags::DEPTH
+        };
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { device.create_image(&img_info, None)? };
+        let reqs = unsafe { device.get_image_memory_requirements(image) };
+        let Some(mem_type) = find_memory_type_index(
+            memory_properties,
+            reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ) else {
+            unsafe { device.destroy_image(image, None); }
+            return Err(TextureUploadError::NoCompatibleMemoryType);
+        };
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(mem_type);
+        let memory = match unsafe { device.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { device.destroy_image(image, None); }
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = unsafe { device.bind_image_memory(image, memory, 0) } {
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+            }
+            return Err(e.into());
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let image_view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    device.free_memory(memory, None);
+                    device.destroy_image(image, None);
+                }
+                return Err(e.into());
+            }
+        };
+        Ok(Self {
+            device,
+            image,
+            memory,
+            image_view,
+            format,
+            extent,
+        })
+    }
+
+    pub fn image_view(&self) -> vk::ImageView {
+        self.image_view
+    }
+
+    pub fn format(&self) -> vk::Format {
+        self.format
+    }
+
+    pub fn extent(&self) -> vk::Extent2D {
+        self.extent
+    }
+}
+
+impl Drop for OwnedDepthStencilTarget {
+    fn drop(&mut self) {
+        unsafe {
+            if self.image_view != vk::ImageView::null() {
+                self.device.destroy_image_view(self.image_view, None);
+            }
+            if self.image != vk::Image::null() {
+                self.device.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+struct OwnedGuestImage {
+    device: Arc<Device>,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    image_view: vk::ImageView,
+    format: vk::Format,
+    mip_levels: u32,
+}
+
+impl Drop for OwnedGuestImage {
+    fn drop(&mut self) {
+        unsafe {
+            if self.image_view != vk::ImageView::null() {
+                self.device.destroy_image_view(self.image_view, None);
+            }
+            if self.image != vk::Image::null() {
+                self.device.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+struct OwnedGuestSampler {
+    device: Arc<Device>,
+    sampler: vk::Sampler,
+}
+
+impl Drop for OwnedGuestSampler {
+    fn drop(&mut self) {
+        unsafe {
+            if self.sampler != vk::Sampler::null() {
+                self.device.destroy_sampler(self.sampler, None);
+            }
+        }
+    }
+}
+
+/// Bounded device-owned cache of live guest `VkImage`/`VkImageView` and
+/// `VkSampler` handles for sampled textures (`set = 1`). Must be dropped
+/// before its originating `VkDevice`.
+pub struct VulkanTextureCache {
+    device: Arc<Device>,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    graphics_queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    caps: TextureDeviceCapabilities,
+    images: BTreeMap<([u32; 8], u64), OwnedGuestImage>,
+    samplers: BTreeMap<[u32; 8], OwnedGuestSampler>,
+    scratch_linear: Vec<u8>,
+}
+
+impl VulkanTextureCache {
+    pub fn create(
+        device: Arc<Device>,
+        memory_properties: vk::PhysicalDeviceMemoryProperties,
+        graphics_queue: vk::Queue,
+        graphics_queue_family: u32,
+        caps: TextureDeviceCapabilities,
+    ) -> Result<Self, TextureUploadError> {
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(graphics_queue_family)
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+        let command_pool = unsafe { device.create_command_pool(&pool_info, None)? };
+        Ok(Self {
+            device,
+            memory_properties,
+            graphics_queue,
+            command_pool,
+            caps,
+            images: BTreeMap::new(),
+            samplers: BTreeMap::new(),
+            scratch_linear: Vec::new(),
+        })
+    }
+
+    pub fn cached_image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    pub fn cached_sampler_count(&self) -> usize {
+        self.samplers.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.images.clear();
+        self.samplers.clear();
+    }
+
+    pub fn get_or_create_sampler(
+        &mut self,
+        tsc_words: [u32; 8],
+    ) -> Result<vk::Sampler, TextureUploadError> {
+        if let Some(existing) = self.samplers.get(&tsc_words) {
+            return Ok(existing.sampler);
+        }
+        if self.samplers.len() >= MAX_CACHED_GUEST_SAMPLERS {
+            return Err(TextureUploadError::SamplerCacheFull);
+        }
+        let tsc = MaxwellTscDescriptor::parse_words(&tsc_words)
+            .map_err(|_| TextureUploadError::InvalidBlockDimensions)?;
+        let sci = build_vk_sampler_create_info(&tsc, &self.caps)?;
+        let sampler = unsafe { self.device.create_sampler(&sci, None)? };
+        self.samplers.insert(
+            tsc_words,
+            OwnedGuestSampler {
+                device: Arc::clone(&self.device),
+                sampler,
+            },
+        );
+        Ok(sampler)
+    }
+
+    /// Uploads a 2D guest texture (including all mip levels) into a cached
+    /// `OPTIMAL` `VkImage` keyed by `(tic_words, content_revision)`.
+    pub fn get_or_upload_image_2d(
+        &mut self,
+        tic_words: [u32; 8],
+        content_revision: u64,
+        guest_bytes: &[u8],
+    ) -> Result<(vk::ImageView, vk::Format, u32), TextureUploadError> {
+        let key = (tic_words, content_revision);
+        if let Some(existing) = self.images.get(&key) {
+            return Ok((existing.image_view, existing.format, existing.mip_levels));
+        }
+        if self.images.len() >= MAX_CACHED_GUEST_TEXTURES {
+            return Err(TextureUploadError::TextureCacheFull);
+        }
+        let tic = MaxwellTicDescriptor::parse_words(&tic_words)
+            .map_err(|_| TextureUploadError::InvalidBlockDimensions)?;
+        let (info, regions) = prepare_tic_2d_mipchain_upload(
+            &tic,
+            guest_bytes,
+            &self.caps,
+            &mut self.scratch_linear,
+        )?;
+        let mip_levels = regions.len() as u32;
+        let aspect_mask = if info.is_depth {
+            vk::ImageAspectFlags::DEPTH
+        } else {
+            vk::ImageAspectFlags::COLOR
+        };
+
+        // Allocate temporary HOST_VISIBLE staging buffer.
+        let staging_size = self.scratch_linear.len() as u64;
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(staging_size)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let staging_buf = unsafe { self.device.create_buffer(&buf_info, None)? };
+        let buf_reqs = unsafe { self.device.get_buffer_memory_requirements(staging_buf) };
+        let Some(buf_mem_type) = find_memory_type_index(
+            &self.memory_properties,
+            buf_reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ) else {
+            unsafe { self.device.destroy_buffer(staging_buf, None); }
+            return Err(TextureUploadError::NoCompatibleMemoryType);
+        };
+        let buf_alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(buf_reqs.size)
+            .memory_type_index(buf_mem_type);
+        let staging_mem = match unsafe { self.device.allocate_memory(&buf_alloc, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { self.device.destroy_buffer(staging_buf, None); }
+                return Err(e.into());
+            }
+        };
+        let upload_res: Result<(vk::Image, vk::DeviceMemory, vk::ImageView), TextureUploadError> = (|| {
+            unsafe {
+                self.device.bind_buffer_memory(staging_buf, staging_mem, 0)?;
+                let mapped = self
+                    .device
+                    .map_memory(staging_mem, 0, staging_size, vk::MemoryMapFlags::empty())?;
+                core::ptr::copy_nonoverlapping(
+                    self.scratch_linear.as_ptr(),
+                    mapped.cast::<u8>(),
+                    self.scratch_linear.len(),
+                );
+                self.device.unmap_memory(staging_mem);
+            }
+            let img_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(info.vk_format)
+                .extent(vk::Extent3D {
+                    width: tic.width,
+                    height: tic.height,
+                    depth: 1,
+                })
+                .mip_levels(mip_levels)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            let image = unsafe { self.device.create_image(&img_info, None)? };
+            let img_reqs = unsafe { self.device.get_image_memory_requirements(image) };
+            let Some(img_mem_type) = find_memory_type_index(
+                &self.memory_properties,
+                img_reqs.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ) else {
+                unsafe { self.device.destroy_image(image, None); }
+                return Err(TextureUploadError::NoCompatibleMemoryType);
+            };
+            let img_alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(img_reqs.size)
+                .memory_type_index(img_mem_type);
+            let image_mem = match unsafe { self.device.allocate_memory(&img_alloc, None) } {
+                Ok(m) => m,
+                Err(e) => {
+                    unsafe { self.device.destroy_image(image, None); }
+                    return Err(e.into());
+                }
+            };
+            if let Err(e) = unsafe { self.device.bind_image_memory(image, image_mem, 0) } {
+                unsafe {
+                    self.device.free_memory(image_mem, None);
+                    self.device.destroy_image(image, None);
+                }
+                return Err(e.into());
+            }
+            let alloc_cb = vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.command_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd = match unsafe { self.device.allocate_command_buffers(&alloc_cb) } {
+                Ok(mut cbs) => cbs.remove(0),
+                Err(e) => {
+                    unsafe {
+                        self.device.free_memory(image_mem, None);
+                        self.device.destroy_image(image, None);
+                    }
+                    return Err(e.into());
+                }
+            };
+            let range = vk::ImageSubresourceRange {
+                aspect_mask,
+                base_mip_level: 0,
+                level_count: mip_levels,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let to_dst = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+            let to_read = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+            let fence = unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }
+                .map_err(|e| {
+                    unsafe {
+                        self.device.free_command_buffers(self.command_pool, &[cmd]);
+                        self.device.free_memory(image_mem, None);
+                        self.device.destroy_image(image, None);
+                    }
+                    TextureUploadError::Vulkan(e)
+                })?;
+            let submit_res = unsafe {
+                let begin = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                self.device.begin_command_buffer(cmd, &begin)?;
+                self.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_dst,
+                );
+                self.device.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging_buf,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &regions,
+                );
+                self.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_read,
+                );
+                self.device.end_command_buffer(cmd)?;
+                let submit = [vk::SubmitInfo::default().command_buffers(core::slice::from_ref(&cmd))];
+                self.device.queue_submit(self.graphics_queue, &submit, fence)?;
+                self.device.wait_for_fences(&[fence], true, u64::MAX)
+            };
+            unsafe {
+                self.device.destroy_fence(fence, None);
+                self.device.free_command_buffers(self.command_pool, &[cmd]);
+            }
+            if let Err(e) = submit_res {
+                unsafe {
+                    self.device.free_memory(image_mem, None);
+                    self.device.destroy_image(image, None);
+                }
+                return Err(e.into());
+            }
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(info.vk_format)
+                .components(vk::ComponentMapping {
+                    r: map_tic_swizzle_to_vk(tic.swizzles[0]),
+                    g: map_tic_swizzle_to_vk(tic.swizzles[1]),
+                    b: map_tic_swizzle_to_vk(tic.swizzles[2]),
+                    a: map_tic_swizzle_to_vk(tic.swizzles[3]),
+                })
+                .subresource_range(range);
+            let image_view = match unsafe { self.device.create_image_view(&view_info, None) } {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe {
+                        self.device.free_memory(image_mem, None);
+                        self.device.destroy_image(image, None);
+                    }
+                    return Err(e.into());
+                }
+            };
+            Ok((image, image_mem, image_view))
+        })();
+
+        unsafe {
+            self.device.destroy_buffer(staging_buf, None);
+            self.device.free_memory(staging_mem, None);
+        }
+
+        let (image, memory, image_view) = upload_res?;
+        self.images.insert(
+            key,
+            OwnedGuestImage {
+                device: Arc::clone(&self.device),
+                image,
+                memory,
+                image_view,
+                format: info.vk_format,
+                mip_levels,
+            },
+        );
+        Ok((image_view, info.vk_format, mip_levels))
+    }
+}
+
+impl Drop for VulkanTextureCache {
+    fn drop(&mut self) {
+        self.images.clear();
+        self.samplers.clear();
+        unsafe {
+            if self.command_pool != vk::CommandPool::null() {
+                self.device.destroy_command_pool(self.command_pool, None);
+            }
+        }
+    }
 }
 
 pub fn abi_self_check() -> bool {
@@ -778,6 +1460,52 @@ mod tests {
         assert_eq!(sci.mipmap_mode, vk::SamplerMipmapMode::LINEAR);
         assert_eq!(sci.address_mode_u, vk::SamplerAddressMode::REPEAT);
         assert_eq!(sci.border_color, vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+    }
+
+    #[test]
+    fn deswizzles_multi_mip_block_linear_and_rejects_one_d_buffer() {
+        let caps = TextureDeviceCapabilities::vulkan_1_1_adreno_baseline();
+        // Verify Tegra X1 block-height shrinking: base 16 GOBs halves for smaller mips.
+        assert_eq!(mip_gob_height(16, 128), 16); // 16 GOBs tall
+        assert_eq!(mip_gob_height(16, 64), 8);   // 8 GOBs tall
+        assert_eq!(mip_gob_height(16, 32), 4);   // 4 GOBs tall
+        assert_eq!(mip_gob_height(16, 4), 1);    // 1 GOB tall
+
+        // 2-mip RGBA8 32x16 -> mip 0: 32x16 (128x16), mip 1: 16x8 (64x8), base gob_height=2 (2 GOBs tall).
+        let tic = MaxwellTicDescriptor::parse_words(&tic_block_linear_2d(
+            TicComponentFormat::A8B8G8R8, TicDataType::Unorm, 0x4000, 32, 16, 1, 1, false,
+        ))
+        .unwrap();
+        let info = map_tic_format_to_vk(&tic, &caps).unwrap();
+        let (_, _, m0_swiz) = info.block_linear_level_bytes(32, 16, 1, 2).unwrap();
+        let (_, _, m1_swiz) = info.block_linear_level_bytes(16, 8, 1, 1).unwrap();
+        let (_, _, m0_lin) = info.linear_level_bytes(32, 16).unwrap();
+        let (_, _, m1_lin) = info.linear_level_bytes(16, 8).unwrap();
+        let swizzled = vec![0x3Cu8; m0_swiz + m1_swiz];
+        let mut linear = Vec::new();
+        let (out_info, regions) =
+            prepare_tic_2d_mipchain_upload(&tic, &swizzled, &caps, &mut linear).unwrap();
+        assert_eq!(out_info.vk_format, vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(linear.len(), m0_lin + m1_lin);
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].buffer_offset, 0);
+        assert_eq!(regions[0].image_extent, vk::Extent3D { width: 32, height: 16, depth: 1 });
+        assert_eq!(regions[1].buffer_offset, m0_lin as u64);
+        assert_eq!(regions[1].image_subresource.mip_level, 1);
+        assert_eq!(regions[1].image_extent, vk::Extent3D { width: 16, height: 8, depth: 1 });
+        assert!(linear.iter().all(|&b| b == 0x3C));
+
+        // 1D-buffer TIC is rejected cleanly by the 2D image uploader.
+        let mut one_d_w = tic_pitch_2d(
+            TicComponentFormat::A8B8G8R8, TicDataType::Unorm, 0x2000, 64, 16, 1,
+        );
+        one_d_w[2] &= !(0x7u32 << 21);
+        one_d_w[3] = 0;
+        let one_d = MaxwellTicDescriptor::parse_words(&one_d_w).unwrap();
+        assert_eq!(
+            prepare_tic_2d_mipchain_upload(&one_d, &swizzled, &caps, &mut linear).unwrap_err(),
+            TextureUploadError::UnsupportedTextureType(TicTextureType::OneDBuffer)
+        );
     }
 
     #[test]

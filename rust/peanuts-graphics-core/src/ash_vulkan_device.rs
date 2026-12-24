@@ -181,6 +181,10 @@ mod android {
         create_ash_vulkan_tegra_gpu_memory_manager,
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
     };
+    use crate::maxwell_texture_upload::{
+        OwnedDepthStencilTarget, TextureDeviceCapabilities, TextureUploadError,
+        VulkanTextureCache,
+    };
     use crate::maxwell_vulkan_graphics_pipeline::{
         GraphicsDeviceLimits, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
         VulkanGraphicsExecutorError,
@@ -356,6 +360,7 @@ mod android {
         handle: vk::SwapchainKHR,
         images: Vec<vk::Image>,
         image_views: Vec<vk::ImageView>,
+        depth_target: Option<OwnedDepthStencilTarget>,
         render_pass: vk::RenderPass,
         framebuffers: Vec<vk::Framebuffer>,
         // One render-finished semaphore per swapchain image. Reacquiring an
@@ -374,6 +379,7 @@ mod android {
                     self.device.destroy_framebuffer(framebuffer, None);
                 }
                 self.device.destroy_render_pass(self.render_pass, None);
+                drop(self.depth_target.take());
                 for view in self.image_views.drain(..) {
                     self.device.destroy_image_view(view, None);
                 }
@@ -517,10 +523,30 @@ mod android {
         memory_properties: vk::PhysicalDeviceMemoryProperties,
         non_coherent_atom_size: u64,
         graphics_limits: GraphicsDeviceLimits,
+        texture_caps: TextureDeviceCapabilities,
         physical_device_name: String,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         swapchain: Option<AndroidVulkanSwapchain>,
         frame_sync: Option<AndroidFrameSync>,
+    }
+
+    fn select_depth_format(
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+    ) -> Option<vk::Format> {
+        const CANDIDATES: [vk::Format; 3] = [
+            vk::Format::D32_SFLOAT,
+            vk::Format::D24_UNORM_S8_UINT,
+            vk::Format::D16_UNORM,
+        ];
+        CANDIDATES.into_iter().find(|&format| {
+            let props = unsafe {
+                instance.get_physical_device_format_properties(physical_device, format)
+            };
+            props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        })
     }
 
     impl VulkanAndroidDevice {
@@ -585,6 +611,19 @@ mod android {
                 .expect("surface loader was created");
 
             let choice = choose_physical_device(instance, surface_loader, surface)?;
+            let supported_features =
+                unsafe { instance.get_physical_device_features(choice.physical_device) };
+            let mut enabled_features = vk::PhysicalDeviceFeatures::default();
+            enabled_features.texture_compression_astc_ldr =
+                supported_features.texture_compression_astc_ldr;
+            enabled_features.texture_compression_bc = supported_features.texture_compression_bc;
+            enabled_features.texture_compression_etc2 =
+                supported_features.texture_compression_etc2;
+            enabled_features.sampler_anisotropy = supported_features.sampler_anisotropy;
+            let texture_caps = TextureDeviceCapabilities::from_physical_device(
+                &choice.properties,
+                &enabled_features,
+            );
             let mut family_indices = vec![choice.graphics_family, choice.present_family];
             family_indices.sort_unstable();
             family_indices.dedup();
@@ -600,7 +639,8 @@ mod android {
             let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
             let device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_infos)
-                .enabled_extension_names(&device_extensions);
+                .enabled_extension_names(&device_extensions)
+                .enabled_features(&enabled_features);
 
             cleanup.device = Some(Arc::new(unsafe {
                 instance.create_device(choice.physical_device, &device_info, None)?
@@ -655,6 +695,7 @@ mod android {
                 memory_properties,
                 non_coherent_atom_size: atom_size,
                 graphics_limits,
+                texture_caps,
                 physical_device_name,
                 buffer_memory_backend: Some(buffer_memory_backend),
                 swapchain: None,
@@ -713,6 +754,38 @@ mod android {
             })
         }
 
+        pub fn texture_device_capabilities(&self) -> TextureDeviceCapabilities {
+            self.texture_caps
+        }
+
+        /// Creates a device-owned bounded texture/sampler cache for `set = 1`
+        /// guest texture uploads. Callers must drop the cache before dropping
+        /// `VulkanAndroidDevice`.
+        pub fn create_texture_cache(&self) -> Result<VulkanTextureCache, TextureUploadError> {
+            VulkanTextureCache::create(
+                Arc::clone(&self.device),
+                self.memory_properties,
+                self.graphics_queue,
+                self.graphics_queue_family,
+                self.texture_caps,
+            )
+        }
+
+        /// Creates a device-owned depth/stencil target matching `format`.
+        pub fn create_depth_stencil_target(
+            &self,
+            width: u32,
+            height: u32,
+            format: vk::Format,
+        ) -> Result<OwnedDepthStencilTarget, TextureUploadError> {
+            OwnedDepthStencilTarget::create(
+                Arc::clone(&self.device),
+                &self.memory_properties,
+                vk::Extent2D { width, height },
+                format,
+            )
+        }
+
         /// Creates or replaces the window swapchain and its image views.
         ///
         /// FIFO is selected explicitly so the presentation queue applies the
@@ -721,6 +794,18 @@ mod android {
             &mut self,
             requested_width: u32,
             requested_height: u32,
+        ) -> Result<SwapchainInfo, VulkanAndroidBootstrapError> {
+            self.create_or_resize_swapchain_with_depth(requested_width, requested_height, false)
+        }
+
+        /// Creates or replaces the window swapchain, optionally attaching a
+        /// device-local depth/stencil target and depth attachment in the main
+        /// render pass (cleared to 1.0 on begin).
+        pub fn create_or_resize_swapchain_with_depth(
+            &mut self,
+            requested_width: u32,
+            requested_height: u32,
+            enable_depth: bool,
         ) -> Result<SwapchainInfo, VulkanAndroidBootstrapError> {
             if requested_width == 0 || requested_height == 0 {
                 return Err(VulkanAndroidBootstrapError::InvalidWindowExtent);
@@ -773,6 +858,15 @@ mod android {
             .ok_or(VulkanAndroidBootstrapError::InvalidWindowExtent)?;
             let composite_alpha = choose_composite_alpha(capabilities.supported_composite_alpha)
                 .ok_or(VulkanAndroidBootstrapError::NoCompositeAlphaMode)?;
+            let depth_format = if enable_depth {
+                Some(
+                    select_depth_format(&self.instance, self.physical_device).ok_or(
+                        VulkanAndroidBootstrapError::Vulkan(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
+                    )?,
+                )
+            } else {
+                None
+            };
 
             if self.swapchain.is_some() {
                 unsafe { self.device.device_wait_idle()?; }
@@ -854,37 +948,102 @@ mod android {
                 }
             }
 
-            // Create the clear-only render pass used by the first connected
-            // presentation path. Guest draw pipelines can later target the
-            // same color attachment and swapchain framebuffers.
-            let attachment = [vk::AttachmentDescription::default()
-                .format(surface_format.format)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
-                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)];
+            let depth_target = match depth_format {
+                Some(format) => match OwnedDepthStencilTarget::create(
+                    Arc::clone(&self.device),
+                    &self.memory_properties,
+                    extent,
+                    format,
+                ) {
+                    Ok(target) => Some(target),
+                    Err(err) => {
+                        unsafe {
+                            for view in image_views.drain(..) {
+                                self.device.destroy_image_view(view, None);
+                            }
+                            loader.destroy_swapchain(handle, None);
+                        }
+                        let vk_err = match err {
+                            TextureUploadError::Vulkan(result) => result,
+                            TextureUploadError::NoCompatibleMemoryType => {
+                                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                            }
+                            _ => vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
+                        };
+                        return Err(VulkanAndroidBootstrapError::Vulkan(vk_err));
+                    }
+                },
+                None => None,
+            };
+
+            // Create the render pass matching the swapchain color attachment and
+            // optional depth/stencil attachment.
+            let mut attachments = Vec::with_capacity(if depth_target.is_some() { 2 } else { 1 });
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(surface_format.format)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+            );
+            if let Some(depth) = depth_target.as_ref() {
+                attachments.push(
+                    vk::AttachmentDescription::default()
+                        .format(depth.format())
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                        .initial_layout(vk::ImageLayout::UNDEFINED)
+                        .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                );
+            }
             let color_reference = vk::AttachmentReference::default()
                 .attachment(0)
                 .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-            let subpass = vk::SubpassDescription::default()
+            let depth_reference = vk::AttachmentReference::default()
+                .attachment(1)
+                .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            let mut subpass = vk::SubpassDescription::default()
                 .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
                 .color_attachments(std::slice::from_ref(&color_reference));
+            if depth_target.is_some() {
+                subpass = subpass.depth_stencil_attachment(&depth_reference);
+            }
+            let (dst_stage_mask, dst_access_mask) = if depth_target.is_some() {
+                (
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )
+            } else {
+                (
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                )
+            };
             let dependency = [vk::SubpassDependency::default()
                 .src_subpass(vk::SUBPASS_EXTERNAL)
                 .dst_subpass(0)
                 .src_stage_mask(vk::PipelineStageFlags::TOP_OF_PIPE)
-                .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+                .dst_stage_mask(dst_stage_mask)
+                .dst_access_mask(dst_access_mask)];
             let render_pass_info = vk::RenderPassCreateInfo::default()
-                .attachments(&attachment)
+                .attachments(&attachments)
                 .subpasses(std::slice::from_ref(&subpass))
                 .dependencies(&dependency);
             let render_pass = match unsafe { self.device.create_render_pass(&render_pass_info, None) } {
                 Ok(render_pass) => render_pass,
                 Err(error) => {
+                    drop(depth_target);
                     unsafe {
                         for view in image_views.drain(..) { self.device.destroy_image_view(view, None); }
                         loader.destroy_swapchain(handle, None);
@@ -895,10 +1054,14 @@ mod android {
 
             let mut framebuffers = Vec::with_capacity(image_views.len());
             for view in image_views.iter().copied() {
-                let attachments = [view];
+                let mut fb_attachments = Vec::with_capacity(if depth_target.is_some() { 2 } else { 1 });
+                fb_attachments.push(view);
+                if let Some(depth) = depth_target.as_ref() {
+                    fb_attachments.push(depth.image_view());
+                }
                 let framebuffer_info = vk::FramebufferCreateInfo::default()
                     .render_pass(render_pass)
-                    .attachments(&attachments)
+                    .attachments(&fb_attachments)
                     .width(extent.width)
                     .height(extent.height)
                     .layers(1);
@@ -910,6 +1073,9 @@ mod android {
                                 self.device.destroy_framebuffer(framebuffer, None);
                             }
                             self.device.destroy_render_pass(render_pass, None);
+                        }
+                        drop(depth_target);
+                        unsafe {
                             for view in image_views.drain(..) { self.device.destroy_image_view(view, None); }
                             loader.destroy_swapchain(handle, None);
                         }
@@ -932,6 +1098,9 @@ mod android {
                                 self.device.destroy_framebuffer(framebuffer, None);
                             }
                             self.device.destroy_render_pass(render_pass, None);
+                        }
+                        drop(depth_target);
+                        unsafe {
                             for view in image_views.drain(..) { self.device.destroy_image_view(view, None); }
                             loader.destroy_swapchain(handle, None);
                         }
@@ -953,6 +1122,7 @@ mod android {
                 handle,
                 images,
                 image_views,
+                depth_target,
                 render_pass,
                 framebuffers,
                 render_finished_semaphores,
@@ -964,6 +1134,12 @@ mod android {
 
         pub fn swapchain_info(&self) -> Option<SwapchainInfo> {
             self.swapchain.as_ref().map(|swapchain| swapchain.info)
+        }
+
+        pub fn swapchain_depth_format(&self) -> Option<vk::Format> {
+            self.swapchain
+                .as_ref()
+                .and_then(|swapchain| swapchain.depth_target.as_ref().map(OwnedDepthStencilTarget::format))
         }
 
         pub fn swapchain_images(&self) -> Option<&[vk::Image]> {
@@ -1103,9 +1279,22 @@ mod android {
             }
 
             unsafe {
-                let clear_values = [vk::ClearValue {
-                    color: vk::ClearColorValue { float32: clear_color },
-                }];
+                let clear_values_storage = [
+                    vk::ClearValue {
+                        color: vk::ClearColorValue { float32: clear_color },
+                    },
+                    vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: 1.0,
+                            stencil: 0,
+                        },
+                    },
+                ];
+                let clear_values = if swapchain.depth_target.is_some() {
+                    &clear_values_storage[..]
+                } else {
+                    &clear_values_storage[..1]
+                };
                 let render_pass_begin = vk::RenderPassBeginInfo::default()
                     .render_pass(swapchain.render_pass)
                     .framebuffer(framebuffer)
@@ -1113,7 +1302,7 @@ mod android {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent: swapchain.info.extent,
                     })
-                    .clear_values(&clear_values);
+                    .clear_values(clear_values);
                 self.device.cmd_begin_render_pass(
                     frame_sync.command_buffer,
                     &render_pass_begin,

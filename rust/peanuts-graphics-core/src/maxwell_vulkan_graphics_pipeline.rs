@@ -62,7 +62,26 @@ pub const MAX_DESCRIPTOR_POOL_SETS: u32 = 64;
 /// Upper bound on per-frame `UNIFORM_BUFFER` descriptors allocated from the pool.
 pub const MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS: u32 = 256;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 3;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 4;
+
+/// Optional depth-test/write state hashed into graphics pipeline cache keys
+/// and attached via `VkPipelineDepthStencilStateCreateInfo` when present.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GraphicsPipelineDepthState {
+    pub depth_test_enable: bool,
+    pub depth_write_enable: bool,
+    pub compare_op: vk::CompareOp,
+}
+
+impl GraphicsPipelineDepthState {
+    pub const fn default_less_write() -> Self {
+        Self {
+            depth_test_enable: true,
+            depth_write_enable: true,
+            compare_op: vk::CompareOp::LESS,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GraphicsDeviceLimits {
@@ -781,14 +800,17 @@ pub fn validate_texture_slots(
 
 /// Builds a deterministic pipeline cache key binding draw input layout,
 /// swapchain color-attachment format, exact SPIR-V shader digests, sorted
-/// uniform-buffer bindings (`set = 0`), and sorted texture slots (`set = 1`).
-pub fn compute_pipeline_cache_key_with_all_descriptors(
+/// uniform-buffer bindings (`set = 0`), sorted texture slots (`set = 1`), and
+/// optional depth-test/write state.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pipeline_cache_key_full(
     compatibility_key: u64,
     color_format: vk::Format,
     vertex_shader_digest: [u8; 32],
     fragment_shader_digest: [u8; 32],
     uniform_bindings: &[u8],
     texture_slots: &[u16],
+    depth_state: Option<GraphicsPipelineDepthState>,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
@@ -802,7 +824,38 @@ pub fn compute_pipeline_cache_key_with_all_descriptors(
     for &slot in texture_slots {
         hash.update(&slot.to_le_bytes());
     }
+    match depth_state {
+        Some(ds) => {
+            hash.update(&[1u8, u8::from(ds.depth_test_enable), u8::from(ds.depth_write_enable)]);
+            hash.update(&ds.compare_op.as_raw().to_le_bytes());
+        }
+        None => {
+            hash.update(&[0u8]);
+        }
+    }
     hash.finalize()
+}
+
+/// Builds a deterministic pipeline cache key binding draw input layout,
+/// swapchain color-attachment format, exact SPIR-V shader digests, sorted
+/// uniform-buffer bindings (`set = 0`), and sorted texture slots (`set = 1`).
+pub fn compute_pipeline_cache_key_with_all_descriptors(
+    compatibility_key: u64,
+    color_format: vk::Format,
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+) -> [u8; 32] {
+    compute_pipeline_cache_key_full(
+        compatibility_key,
+        color_format,
+        vertex_shader_digest,
+        fragment_shader_digest,
+        uniform_bindings,
+        texture_slots,
+        None,
+    )
 }
 
 /// Builds a deterministic pipeline cache key binding draw input layout,
@@ -1692,14 +1745,16 @@ impl VulkanGraphicsDrawExecutor {
         ubo_set_layout: Option<vk::DescriptorSetLayout>,
         texture_slots: &[u16],
         sampler_set_layout: Option<vk::DescriptorSetLayout>,
+        depth_state: Option<GraphicsPipelineDepthState>,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
-        let key = compute_pipeline_cache_key_with_all_descriptors(
+        let key = compute_pipeline_cache_key_full(
             plan.compatibility_key,
             color_format,
             vertex_digest,
             fragment_digest,
             uniform_bindings,
             texture_slots,
+            depth_state,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline));
@@ -1736,6 +1791,12 @@ impl VulkanGraphicsDrawExecutor {
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let depth_stencil = depth_state.map(|ds| {
+            vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(ds.depth_test_enable)
+                .depth_write_enable(ds.depth_write_enable)
+                .depth_compare_op(ds.compare_op)
+        });
         let color_blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::RGBA)
             .blend_enable(false)];
@@ -1758,7 +1819,7 @@ impl VulkanGraphicsDrawExecutor {
         }
         let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts_vec);
         let layout = unsafe { self.device.create_pipeline_layout(&layout_info, None)? };
-        let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
+        let mut pipeline_builder = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex_input)
             .input_assembly_state(&input_assembly)
@@ -1769,7 +1830,11 @@ impl VulkanGraphicsDrawExecutor {
             .dynamic_state(&dynamic_state)
             .layout(layout)
             .render_pass(render_pass)
-            .subpass(0)];
+            .subpass(0);
+        if let Some(ref ds_info) = depth_stencil {
+            pipeline_builder = pipeline_builder.depth_stencil_state(ds_info);
+        }
+        let pipeline_info = [pipeline_builder];
         let pipeline = match unsafe {
             self.device
                 .create_graphics_pipelines(vk::PipelineCache::null(), &pipeline_info, None)
@@ -1832,6 +1897,7 @@ impl VulkanGraphicsDrawExecutor {
         total_upload_bytes: u64,
         texture_slots: &[u16],
         textures: &[GuestSampledTextureBinding],
+        depth_state: Option<GraphicsPipelineDepthState>,
     ) -> Result<(), VulkanGraphicsExecutorError> {
         self.ensure_upload_capacity(total_upload_bytes)?;
         self.upload_buffer.upload_with_constant_buffers(
@@ -1888,6 +1954,7 @@ impl VulkanGraphicsDrawExecutor {
                 ubo_set_layout,
                 texture_slots,
                 sampler_set_layout,
+                depth_state,
             )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
@@ -2010,14 +2077,15 @@ impl VulkanGraphicsDrawExecutor {
             total,
             &[],
             &[],
+            None,
         )
     }
 
     /// Uploads staged vertex/index/UBO bytes, binds `set = 0` UBOs and
-    /// `set = 1` combined image-samplers for every reflected resource, and
-    /// records all draws using cached translated GM20B guest shaders.
+    /// `set = 1` combined image-samplers, optionally enables depth testing/writes,
+    /// and records all draws using cached translated GM20B guest shaders.
     #[allow(clippy::too_many_arguments)]
-    pub fn record_draws_with_guest_shaders_and_resources(
+    pub fn record_draws_with_guest_shaders_and_resources_and_depth(
         &mut self,
         command_buffer: vk::CommandBuffer,
         color_format: vk::Format,
@@ -2028,6 +2096,7 @@ impl VulkanGraphicsDrawExecutor {
         limits: &GraphicsDeviceLimits,
         constant_buffers: &[GuestConstantBufferUpload<'_>],
         textures: &[GuestSampledTextureBinding],
+        depth_state: Option<GraphicsPipelineDepthState>,
     ) -> Result<(), VulkanGraphicsExecutorError> {
         if extent.width == 0 || extent.height == 0 {
             return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
@@ -2066,6 +2135,37 @@ impl VulkanGraphicsDrawExecutor {
             total_upload_bytes,
             &texture_slots,
             textures,
+            depth_state,
+        )
+    }
+
+    /// Uploads staged vertex/index/UBO bytes, binds `set = 0` UBOs and
+    /// `set = 1` combined image-samplers for every reflected resource, and
+    /// records all draws using cached translated GM20B guest shaders.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_draws_with_guest_shaders_and_resources(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        guest_shaders: &CompiledGuestGraphicsShaderPair,
+        limits: &GraphicsDeviceLimits,
+        constant_buffers: &[GuestConstantBufferUpload<'_>],
+        textures: &[GuestSampledTextureBinding],
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        self.record_draws_with_guest_shaders_and_resources_and_depth(
+            command_buffer,
+            color_format,
+            render_pass,
+            extent,
+            batch,
+            guest_shaders,
+            limits,
+            constant_buffers,
+            textures,
+            None,
         )
     }
 
@@ -2521,6 +2621,16 @@ mod tests {
         );
         assert_ne!(one, with_tex);
         assert_ne!(two, with_tex);
+        let with_depth = compute_pipeline_cache_key_full(
+            42,
+            vk::Format::B8G8R8A8_UNORM,
+            [1; 32],
+            [2; 32],
+            &[1],
+            &[2],
+            Some(GraphicsPipelineDepthState::default_less_write()),
+        );
+        assert_ne!(with_tex, with_depth);
     }
 
     #[test]

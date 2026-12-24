@@ -61,6 +61,10 @@ const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_IMAGE: u16 = 100;
+const OP_IMAGE_QUERY_SIZE_LOD: u16 = 103;
+const OP_IMAGE_QUERY_LEVELS: u16 = 106;
 const OP_BITCAST: u16 = 124;
 const OP_SNEGATE: u16 = 126;
 const OP_FNEGATE: u16 = 127;
@@ -129,6 +133,7 @@ const GLSL_STD_450_NMIN: u32 = 79;
 const GLSL_STD_450_NMAX: u32 = 80;
 
 const CAPABILITY_SHADER: u32 = 1;
+const CAPABILITY_IMAGE_QUERY: u32 = 50;
 const ADDRESSING_MODEL_LOGICAL: u32 = 0;
 const MEMORY_MODEL_GLSL450: u32 = 1;
 
@@ -368,6 +373,7 @@ struct Gm20bSpirvBuilder {
     u32_ty: u32,
     f32_ty: u32,
     vec2_ty: Option<u32>,
+    uvec2_ty: Option<u32>,
     vec4_ty: u32,
     fn_ty: u32,
     ptr_in_vec4: Option<u32>,
@@ -376,6 +382,7 @@ struct Gm20bSpirvBuilder {
     ptr_uni_f32: Option<u32>,
     ptr_func_u32: Option<u32>,
     ptr_func_bool: Option<u32>,
+    image_2d_ty: Option<u32>,
     sampled_image_2d_ty: Option<u32>,
     ptr_uni_const_sampled_image_2d: Option<u32>,
     bool_consts: [Option<u32>; 2],
@@ -433,6 +440,7 @@ impl Gm20bSpirvBuilder {
             u32_ty,
             f32_ty,
             vec2_ty: None,
+            uvec2_ty: None,
             vec4_ty,
             fn_ty,
             ptr_in_vec4: None,
@@ -441,6 +449,7 @@ impl Gm20bSpirvBuilder {
             ptr_uni_f32: None,
             ptr_func_u32: None,
             ptr_func_bool: None,
+            image_2d_ty: None,
             sampled_image_2d_ty: None,
             ptr_uni_const_sampled_image_2d: None,
             bool_consts: [None; 2],
@@ -475,8 +484,18 @@ impl Gm20bSpirvBuilder {
         Ok(id)
     }
 
-    fn sampled_image_2d_type(&mut self) -> Result<u32, SpirvEmitError> {
-        if let Some(id) = self.sampled_image_2d_ty {
+    fn uvec2_type(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.uvec2_ty {
+            return Ok(id);
+        }
+        let id = self.alloc()?;
+        emit(&mut self.types_aggregates, OP_TYPE_VECTOR, &[id, self.u32_ty, 2]);
+        self.uvec2_ty = Some(id);
+        Ok(id)
+    }
+
+    fn image_2d_type(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.image_2d_ty {
             return Ok(id);
         }
         let img_ty = self.alloc()?;
@@ -486,6 +505,15 @@ impl Gm20bSpirvBuilder {
             OP_TYPE_IMAGE,
             &[img_ty, self.f32_ty, 1, 0, 0, 0, 1, 0],
         );
+        self.image_2d_ty = Some(img_ty);
+        Ok(img_ty)
+    }
+
+    fn sampled_image_2d_type(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.sampled_image_2d_ty {
+            return Ok(id);
+        }
+        let img_ty = self.image_2d_type()?;
         let sampled_ty = self.alloc()?;
         emit(&mut self.types_aggregates, OP_TYPE_SAMPLED_IMAGE, &[sampled_ty, img_ty]);
         self.sampled_image_2d_ty = Some(sampled_ty);
@@ -1536,6 +1564,95 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                     }
                 }
             }
+            Gm20bGraphicsOp::TexFetch2d {
+                dst_regs,
+                slot,
+                x_reg,
+                y_reg,
+                lod_reg,
+            } => {
+                let img_var = *b
+                    .texture_vars
+                    .get(&slot)
+                    .ok_or(SpirvEmitError::UnsupportedOperation)?;
+                let sampled_ty = b.sampled_image_2d_type()?;
+                let img_ty = b.image_2d_type()?;
+                let sampled_val = b.alloc()?;
+                emit(&mut b.body, OP_LOAD, &[sampled_ty, sampled_val, img_var]);
+                let img_val = b.alloc()?;
+                emit(&mut b.body, OP_IMAGE, &[img_ty, img_val, sampled_val]);
+                let uvec2_ty = b.uvec2_type()?;
+                let x_val = b.reg_load_u32(x_reg)?;
+                let y_val = b.reg_load_u32(y_reg)?;
+                let coords = b.alloc()?;
+                emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &[uvec2_ty, coords, x_val, y_val]);
+                let lod_val = match lod_reg {
+                    Some(r) => b.reg_load_u32(r)?,
+                    None => b.const_u32(0)?,
+                };
+                let fetched = b.alloc()?;
+                emit(
+                    &mut b.body,
+                    OP_IMAGE_FETCH,
+                    &[b.vec4_ty, fetched, img_val, coords, IMAGE_OPERANDS_LOD, lod_val],
+                );
+                for (comp, dst_opt) in dst_regs.iter().enumerate() {
+                    if let Some(dst) = *dst_opt {
+                        let extracted = b.alloc()?;
+                        emit(
+                            &mut b.body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[b.f32_ty, extracted, fetched, comp as u32],
+                        );
+                        b.reg_store_guarded(dst, extracted, true, guard)?;
+                    }
+                }
+            }
+            Gm20bGraphicsOp::TexQueryDim2d {
+                dst_regs,
+                slot,
+                lod_reg,
+            } => {
+                let img_var = *b
+                    .texture_vars
+                    .get(&slot)
+                    .ok_or(SpirvEmitError::UnsupportedOperation)?;
+                let sampled_ty = b.sampled_image_2d_type()?;
+                let img_ty = b.image_2d_type()?;
+                let sampled_val = b.alloc()?;
+                emit(&mut b.body, OP_LOAD, &[sampled_ty, sampled_val, img_var]);
+                let img_val = b.alloc()?;
+                emit(&mut b.body, OP_IMAGE, &[img_ty, img_val, sampled_val]);
+                if dst_regs[0].is_some() || dst_regs[1].is_some() {
+                    let uvec2_ty = b.uvec2_type()?;
+                    let lod_val = b.reg_load_u32(lod_reg)?;
+                    let size = b.alloc()?;
+                    emit(
+                        &mut b.body,
+                        OP_IMAGE_QUERY_SIZE_LOD,
+                        &[uvec2_ty, size, img_val, lod_val],
+                    );
+                    if let Some(dst_w) = dst_regs[0] {
+                        let w = b.alloc()?;
+                        emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.u32_ty, w, size, 0]);
+                        b.reg_store_guarded(dst_w, w, false, guard)?;
+                    }
+                    if let Some(dst_h) = dst_regs[1] {
+                        let h = b.alloc()?;
+                        emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.u32_ty, h, size, 1]);
+                        b.reg_store_guarded(dst_h, h, false, guard)?;
+                    }
+                }
+                if let Some(dst_d) = dst_regs[2] {
+                    let one = b.const_u32(1)?;
+                    b.reg_store_guarded(dst_d, one, false, guard)?;
+                }
+                if let Some(dst_l) = dst_regs[3] {
+                    let levels = b.alloc()?;
+                    emit(&mut b.body, OP_IMAGE_QUERY_LEVELS, &[b.u32_ty, levels, img_val]);
+                    b.reg_store_guarded(dst_l, levels, false, guard)?;
+                }
+            }
             Gm20bGraphicsOp::BeginIf { cond } => {
                 // Look ahead at matching nesting depth to see if this `if` has an `else`.
                 let mut depth = 0usize;
@@ -1690,6 +1807,13 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
             + b.body.len(),
     );
     emit(&mut words, OP_CAPABILITY, &[CAPABILITY_SHADER]);
+    if ir
+        .ops
+        .iter()
+        .any(|g| matches!(g.op, Gm20bGraphicsOp::TexQueryDim2d { .. }))
+    {
+        emit(&mut words, OP_CAPABILITY, &[CAPABILITY_IMAGE_QUERY]);
+    }
     if let Some(glsl_ext) = b.glsl_ext {
         emit(
             &mut words,
@@ -2080,6 +2204,38 @@ mod tests {
         assert_eq!(vs_spv.validate(), Ok(()));
         assert_eq!(find_opcodes(vs_spv.words(), OP_IMAGE_SAMPLE_EXPLICIT_LOD).len(), 1);
         validate_with_spirv_tools(&vs_spv, "gm20b-vs-step4c-tex-lod0").unwrap();
+    }
+
+    #[test]
+    fn gm20b_step_4d_tld_and_txq_emit_valid_spirv() {
+        let mut fs_in = [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        fs_in[0] = [SphInterpMode::ScreenLinear; 4];
+        let mut fs_out = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        fs_out[0] = [true; 4];
+        let fs_sph = MaxwellSphHeader::pixel_with_io([false; 4], fs_in, fs_out, false);
+        let fs_bytes = encode::pack_program(
+            &fs_sph,
+            &[
+                encode::iadd32i(4, MAXWELL_RZ, 2), // x = 2
+                encode::iadd32i(5, MAXWELL_RZ, 3), // y = 3
+                encode::iadd32i(6, MAXWELL_RZ, 1), // lod = 1
+                encode::tld_t2d(0, 0b1111, 4, None, 0),    // R0..R3 = fetch(slot0, (2,3), lod=0)
+                encode::tld_t2d(8, 0b0011, 4, Some(6), 1), // R8..R9 = fetch(slot1, (2,3), lod=R6)
+                encode::txq_dimension(10, 0b1111, 6, 1),   // R10..R13 = (w, h, 1, levels)
+                encode::mov_reg(0, 8),
+                encode::mov_reg(1, 9),
+                encode::exit_al(),
+            ],
+        );
+        let fs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs_bytes).unwrap();
+        let fs_spv = emit_gm20b_graphics_spirv(&fs_ir).unwrap();
+        assert_eq!(fs_spv.validate(), Ok(()));
+        assert!(find_opcodes(fs_spv.words(), OP_CAPABILITY).iter().any(|c| c[0] == CAPABILITY_IMAGE_QUERY));
+        assert_eq!(find_opcodes(fs_spv.words(), OP_IMAGE_FETCH).len(), 2);
+        assert_eq!(find_opcodes(fs_spv.words(), OP_IMAGE_QUERY_SIZE_LOD).len(), 1);
+        assert_eq!(find_opcodes(fs_spv.words(), OP_IMAGE_QUERY_LEVELS).len(), 1);
+        assert_eq!(find_opcodes(fs_spv.words(), OP_IMAGE).len(), 3);
+        validate_with_spirv_tools(&fs_spv, "gm20b-fs-step4d-tld-txq").unwrap();
     }
 
     #[test]

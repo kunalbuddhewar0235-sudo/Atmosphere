@@ -384,6 +384,8 @@ pub enum TicMemoryLayout {
     },
     /// Linear pitch layout; `pitch_bytes` is 32-byte aligned.
     Pitch { pitch_bytes: u32 },
+    /// Linear 1D texel-buffer layout (`NVB197_TEXHEAD_1D_*`, 1-byte aligned VA).
+    OneDBuffer,
 }
 
 /// Decoded Maxwell B197 Texture Image Control (TIC) entry.
@@ -417,11 +419,6 @@ impl MaxwellTicDescriptor {
 
     pub fn parse_words(words: &[u32; MAXWELL_TEX_DESCRIPTOR_WORDS]) -> Result<Self, TextureDescError> {
         let header_version = TicHeaderVersion::from_raw(extract_mw(words, 85, 87) as u8)?;
-        if header_version == TicHeaderVersion::OneDBuffer {
-            // 1D buffer headers repurpose width/height words; keep fail-closed until Step 4c.
-            return Err(TextureDescError::UnsupportedHeaderVersion(0));
-        }
-
         let format = TicComponentFormat::from_raw(extract_mw(words, 0, 6) as u8)?;
         let data_types = [
             TicDataType::from_raw("R", extract_mw(words, 7, 9) as u8)?,
@@ -435,6 +432,40 @@ impl MaxwellTicDescriptor {
             TicSwizzle::from_raw("Z", extract_mw(words, 25, 27) as u8)?,
             TicSwizzle::from_raw("W", extract_mw(words, 28, 30) as u8)?,
         ];
+
+        if header_version == TicHeaderVersion::OneDBuffer {
+            let addr_lo = u64::from(extract_mw(words, 32, 63));
+            let addr_hi = u64::from(extract_mw(words, 64, 79));
+            let gpu_address = (addr_hi << 32) | addr_lo;
+            let width_hi = extract_mw(words, 96, 111);
+            let width_lo = extract_mw(words, 128, 143);
+            let width_m1 = (width_hi << 16) | width_lo;
+            let width = width_m1
+                .checked_add(1)
+                .ok_or(TextureDescError::InvalidPitch(width_m1))?;
+            let srgb = extract_mw(words, 150, 150) != 0;
+            let texture_type = TicTextureType::from_raw(extract_mw(words, 151, 154) as u8)?;
+            return Ok(Self {
+                header_version,
+                format,
+                data_types,
+                swizzles,
+                gpu_address,
+                layout: TicMemoryLayout::OneDBuffer,
+                texture_type,
+                width,
+                height: 1,
+                depth: 1,
+                max_mip_level: 0,
+                res_view_min_mip: 0,
+                res_view_max_mip: 0,
+                min_lod_clamp_raw: 0,
+                depth_texture: false,
+                srgb,
+                normalized_coords: false,
+                multisample_count_raw: 0,
+            });
+        }
 
         let (gpu_address, layout) = if header_version.is_block_linear() {
             let lo = u64::from(extract_mw(words, 41, 63));
@@ -991,7 +1022,7 @@ mod tests {
             MaxwellTicDescriptor::parse_bytes(&[0u8; 31]),
             Err(TextureDescError::TruncatedDescriptor { provided: 31 })
         );
-        // Header version 0 (1D buffer) fails closed until Step 4c.
+        // Header version 0 parses as OneDBuffer with 1-byte aligned 48-bit VA and 32-bit width.
         let mut w = encode::tic_pitch_2d(
             TicComponentFormat::A8B8G8R8,
             TicDataType::Unorm,
@@ -1000,11 +1031,15 @@ mod tests {
             64,
             64,
         );
-        w[2] &= !(0x7u32 << 21);
-        assert_eq!(
-            MaxwellTicDescriptor::parse_words(&w),
-            Err(TextureDescError::UnsupportedHeaderVersion(0))
-        );
+        w[1] = 0x1234_5679;
+        w[2] = (w[2] & !(0x7u32 << 21)) | 0x00ab;
+        w[3] = 0x0002; // width_hi = 2
+        w[4] = (w[4] & 0xffff_0000) | 0x000f; // width_lo = 15 -> width = 0x20010
+        let one_d = MaxwellTicDescriptor::parse_words(&w).unwrap();
+        assert_eq!(one_d.header_version, TicHeaderVersion::OneDBuffer);
+        assert_eq!(one_d.layout, TicMemoryLayout::OneDBuffer);
+        assert_eq!(one_d.gpu_address, 0x00ab_1234_5679);
+        assert_eq!(one_d.width, 0x0002_0010);
         // Invalid header version 5.
         w[2] |= 5u32 << 21;
         assert_eq!(
