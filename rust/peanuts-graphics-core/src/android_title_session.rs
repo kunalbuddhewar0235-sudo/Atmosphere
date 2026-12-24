@@ -738,6 +738,28 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
     ) -> Result<(), Self::Error> {
         fail_title_gpu_submissions(session_handle, submission_ids)
     }
+
+    fn on_frame_presented(&mut self, session_handle: u64) {
+        let _ = signal_title_vi_vsync(session_handle);
+    }
+}
+
+/// Signal the guest `vi:u` vsync event and release the oldest queued
+/// `nvnflinger` slot after a real Vulkan swapchain present completes.
+pub fn signal_title_vi_vsync(session_handle: u64) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .signal_vi_vsync()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
 pub fn copy_guest_gpu_memory_with_revision(
@@ -1129,8 +1151,8 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
-    let runtime = match AuthenticatedTitleRuntime::load_from_pfs0_source(
-        &source,
+    let runtime = match AuthenticatedTitleRuntime::load_from_owned_pfs0_source(
+        std::sync::Arc::new(source),
         prod_key_bytes,
         title_key_bytes,
         config,

@@ -87,6 +87,11 @@ pub trait LiveTitleDrawBackend {
         session_handle: u64,
         submission_ids: &[u64],
     ) -> Result<(), Self::Error>;
+
+    /// Invoked strictly after the real Vulkan swapchain finishes presenting a
+    /// frame (`SwapchainPresentStatus::Presented`), signaling the guest `vi:u`
+    /// vsync event and releasing the oldest queued `nvnflinger` slot.
+    fn on_frame_presented(&mut self, _session_handle: u64) {}
 }
 
 #[derive(Default)]

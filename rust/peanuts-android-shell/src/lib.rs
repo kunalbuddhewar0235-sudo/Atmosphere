@@ -14,7 +14,7 @@ use peanuts_graphics_core::android_title_session::AndroidTitleSessionDrawBackend
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::live_gpu_frame_coordinator::{
-    FrameRetireOutcome, LiveTitleFrameCoordinator,
+    FrameRetireOutcome, LiveTitleDrawBackend, LiveTitleFrameCoordinator,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
@@ -433,7 +433,11 @@ pub fn android_main(app: AndroidApp) {
                             {
                                 eprintln!("Peanuts frame coordinator error: {error:?}");
                             }
-                            if matches!(
+                            if matches!(outcome.status, SwapchainPresentStatus::Presented) {
+                                if let Some(handle) = backend.active_session_handle() {
+                                    backend.on_frame_presented(handle);
+                                }
+                            } else if matches!(
                                 outcome.status,
                                 SwapchainPresentStatus::OutOfDate
                                     | SwapchainPresentStatus::Suboptimal
@@ -474,7 +478,11 @@ pub fn android_main(app: AndroidApp) {
                         _ => active._gpu.present_clear_frame(clear),
                     };
                     match present_result {
-                        Ok(SwapchainPresentStatus::Presented) => {}
+                        Ok(SwapchainPresentStatus::Presented) => {
+                            if let Some(handle) = backend.active_session_handle() {
+                                backend.on_frame_presented(handle);
+                            }
+                        }
                         Ok(SwapchainPresentStatus::Suboptimal | SwapchainPresentStatus::OutOfDate) => {
                             need_recreate = true;
                         }

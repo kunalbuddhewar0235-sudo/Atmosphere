@@ -215,6 +215,50 @@ impl AuthenticatedTitleRuntime {
         )
     }
 
+    /// Owned-source variant of `load_from_pfs0_source` that also mounts the
+    /// Program NCA's IVFC-verified RomFS section (if present) directly into
+    /// `fsp-srv` for zero-copy positional streaming (`<= 1 MiB` chunks).
+    pub fn load_from_owned_pfs0_source(
+        source: std::sync::Arc<dyn ReadAt + Send + Sync>,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        let cnmt = discover_verified_cnmt_from_pfs0_package(
+            source.as_ref(),
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+        let package =
+            Pfs0Archive::parse(source.as_ref()).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)?;
+        let program_id_offset = config.program_id_offset;
+        let mut runtime = Self::load_from_verified_package(
+            &package,
+            &cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )?;
+        // Fail closed if a RomFS section exists and fails IVFC/header validation.
+        if let Some(romfs) = crate::nca_romfs::open_program_nca_romfs_from_owned_pfs0(
+            source,
+            &cnmt,
+            &catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+        )
+        .map_err(|_| AuthenticatedTitleRuntimeError::ServiceRegistrationFailed)?
+        {
+            runtime.attach_romfs(romfs)?;
+        }
+        Ok(runtime)
+    }
+
     /// Reconcile and load a selected program from PFS0, then publish its
     /// authenticated main thread in a process-owned address space.
     ///
@@ -986,6 +1030,25 @@ impl AuthenticatedTitleRuntime {
         for &id in submission_ids {
             let _ = self.coordinator.fail_gpu_submission(&self.token, id)?;
         }
+        Ok(())
+    }
+
+    pub fn attach_romfs(
+        &mut self,
+        source: std::sync::Arc<dyn crate::romfs::RomFsSource>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.attach_romfs(&self.token, source)?;
+        Ok(())
+    }
+
+    pub fn signal_vi_vsync(&mut self) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.signal_vi_vsync(&self.token)?;
         Ok(())
     }
 
