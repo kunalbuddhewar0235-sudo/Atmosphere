@@ -114,7 +114,7 @@ impl SwapchainAttachmentPlan {
     }
 
     fn attachment_count(self) -> usize {
-        1 + usize::from(self.depth_attachment_index.is_some())
+        if self.depth_attachment_index.is_some() { 2 } else { 1 }
     }
 }
 
