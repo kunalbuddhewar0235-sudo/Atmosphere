@@ -366,6 +366,31 @@ impl GuestGpuMemoryMap {
         Ok(())
     }
 
+    fn resolve_write(
+        &self,
+        gpu_va: u64,
+        byte_len: u64,
+    ) -> Result<(GuestGpuMemoryObjectInfo, ResolvedGpuMapping, u64), GuestGpuMemoryMapError> {
+        let mapping = self.address_space.resolve(gpu_va, byte_len)?;
+        let object = self.objects.get(&mapping.memory_handle)
+            .ok_or(GuestGpuMemoryMapError::MemoryObjectNotFound)?;
+        if object.info.identity.generation != mapping.allocation_generation {
+            return Err(GuestGpuMemoryMapError::StaleMemoryObject);
+        }
+        if !object.info.access.permits(ResourceAccess::WriteOnly) {
+            return Err(GuestGpuMemoryMapError::AccessDenied);
+        }
+        let guest_cpu_address = object.info.guest_cpu_base
+            .checked_add(mapping.buffer_offset)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        let object_end = mapping.buffer_offset.checked_add(byte_len)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        if object_end > object.info.byte_len {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        Ok((object.info, mapping, guest_cpu_address))
+    }
+
     fn resolve_read(
         &self,
         gpu_va: u64,
@@ -492,6 +517,39 @@ impl GuestGpuMemoryMap {
             },
             revision,
         ))
+    }
+
+    /// Write only if the current GPU mapping, allocation generation, and
+    /// GuestMemory content revision still match the original render-target
+    /// snapshot. Called only after the real Vulkan submission fence signals.
+    pub fn write_with_expected_identity_and_revision(
+        &self,
+        guest_memory: &mut GuestMemory,
+        gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        expected_revision: u64,
+        input: &[u8],
+    ) -> Result<u64, GuestGpuMemoryMapError> {
+        if input.is_empty() {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        let byte_len = u64::try_from(input.len())
+            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        let (object, mapping, guest_cpu_address) = self.resolve_write(gpu_va, byte_len)?;
+        let actual = GuestGpuBufferIdentity {
+            memory_handle: mapping.memory_handle,
+            allocation_generation: mapping.allocation_generation,
+            allocation_offset: mapping.buffer_offset,
+        };
+        if actual != expected {
+            return Err(GuestGpuMemoryMapError::StaleMappingIdentity);
+        }
+        Ok(guest_memory.write_with_expected_revision_in_region(
+            object.guest_region_identity,
+            guest_cpu_address,
+            expected_revision,
+            input,
+        )?)
     }
 
     /// Read only if the current GPU mapping still matches the identity that
