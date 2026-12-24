@@ -34,7 +34,7 @@ pub struct GuestGpuMemoryObjectInfo {
 /// Exact guest allocation/range identity for a resolved GPU virtual address.
 /// Content revision is returned separately because bytes may change without
 /// changing the mapping identity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct GuestGpuBufferIdentity {
     pub memory_handle: u32,
     pub allocation_generation: u64,
