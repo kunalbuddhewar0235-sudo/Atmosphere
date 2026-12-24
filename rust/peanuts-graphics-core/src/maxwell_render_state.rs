@@ -39,11 +39,27 @@ pub struct RawDepthTargetState {
     pub format: RawMethodValue,
     pub block_size: RawMethodValue,
     pub array_pitch: RawMethodValue,
+    pub read_only: RawMethodValue,
     pub width: RawMethodValue,
     pub height: RawMethodValue,
     pub depth_or_array_control: RawMethodValue,
     pub select: RawMethodValue,
     pub layer: RawMethodValue,
+    pub depth_test_enable: RawMethodValue,
+    pub depth_write_enable: RawMethodValue,
+    pub depth_func: RawMethodValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawStencilFaceState {
+    pub fail_op: RawMethodValue,
+    pub depth_fail_op: RawMethodValue,
+    pub pass_op: RawMethodValue,
+    pub compare_func: RawMethodValue,
+    pub reference: RawMethodValue,
+    pub compare_mask: RawMethodValue,
+    pub write_mask: RawMethodValue,
 }
 
 #[repr(C)]
@@ -112,6 +128,10 @@ pub struct MaxwellRenderStateCaptureState {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellRenderTargetState {
     pub depth_target: RawDepthTargetState,
+    pub stencil_test_enable: RawMethodValue,
+    pub two_sided_stencil_enable: RawMethodValue,
+    pub front_stencil: RawStencilFaceState,
+    pub back_stencil: RawStencilFaceState,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -276,16 +296,36 @@ pub(crate) fn apply_target_one(
 
     let target = &mut state.subchannels[usize::from(write.subchannel)].depth_target;
     let field = match write.method {
-        0x0fe0 => Some(&mut target.address_upper),
-        0x0fe4 => Some(&mut target.address_lower),
-        0x0fe8 => Some(&mut target.format),
-        0x0fec => Some(&mut target.block_size),
-        0x0ff0 => Some(&mut target.array_pitch),
-        0x1228 => Some(&mut target.width),
-        0x122c => Some(&mut target.height),
-        0x1230 => Some(&mut target.depth_or_array_control),
-        0x1538 => Some(&mut target.select),
-        0x179c => Some(&mut target.layer),
+        0x07f8 => Some(&mut target.depth_target.read_only),
+        0x0fe0 => Some(&mut target.depth_target.address_upper),
+        0x0fe4 => Some(&mut target.depth_target.address_lower),
+        0x0fe8 => Some(&mut target.depth_target.format),
+        0x0fec => Some(&mut target.depth_target.block_size),
+        0x0ff0 => Some(&mut target.depth_target.array_pitch),
+        0x0f54 => Some(&mut target.back_stencil.reference),
+        0x0f58 => Some(&mut target.back_stencil.write_mask),
+        0x0f5c => Some(&mut target.back_stencil.compare_mask),
+        0x1228 => Some(&mut target.depth_target.width),
+        0x122c => Some(&mut target.depth_target.height),
+        0x1230 => Some(&mut target.depth_target.depth_or_array_control),
+        0x12cc => Some(&mut target.depth_target.depth_test_enable),
+        0x12e8 => Some(&mut target.depth_target.depth_write_enable),
+        0x130c => Some(&mut target.depth_target.depth_func),
+        0x1380 => Some(&mut target.stencil_test_enable),
+        0x1384 => Some(&mut target.front_stencil.fail_op),
+        0x1388 => Some(&mut target.front_stencil.depth_fail_op),
+        0x138c => Some(&mut target.front_stencil.pass_op),
+        0x1390 => Some(&mut target.front_stencil.compare_func),
+        0x1394 => Some(&mut target.front_stencil.reference),
+        0x1398 => Some(&mut target.front_stencil.compare_mask),
+        0x139c => Some(&mut target.front_stencil.write_mask),
+        0x1538 => Some(&mut target.depth_target.select),
+        0x1594 => Some(&mut target.two_sided_stencil_enable),
+        0x1598 => Some(&mut target.back_stencil.fail_op),
+        0x159c => Some(&mut target.back_stencil.depth_fail_op),
+        0x15a0 => Some(&mut target.back_stencil.pass_op),
+        0x15a4 => Some(&mut target.back_stencil.compare_func),
+        0x179c => Some(&mut target.depth_target.layer),
         _ => None,
     };
     let recognized = field.is_some();
