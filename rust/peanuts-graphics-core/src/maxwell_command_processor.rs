@@ -42,19 +42,19 @@ const METHOD_CONSTANT_BUFFER_BIND_STRIDE: u16 = 0x20;
 const METHOD_CONSTANT_BUFFER_BIND_VALUE_OFFSET: u16 = 0x10;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct MaxwellConstantBufferDescriptorSnapshot {
-    raw_config: u32,
-    selector_address: u64,
-    selector_size: u32,
-    selector_upper_valid: bool,
-    selector_lower_valid: bool,
-    selector_size_valid: bool,
+pub(crate) struct MaxwellConstantBufferDescriptorSnapshot {
+    pub(crate) raw_config: u32,
+    pub(crate) selector_address: u64,
+    pub(crate) selector_size: u32,
+    pub(crate) selector_upper_valid: bool,
+    pub(crate) selector_lower_valid: bool,
+    pub(crate) selector_size_valid: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MaxwellDrawDescriptorSnapshot {
-    subchannel: u8,
-    groups: [MaxwellConstantBufferDescriptorSnapshot; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
+    pub(crate) subchannel: u8,
+    pub(crate) groups: [MaxwellConstantBufferDescriptorSnapshot; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
