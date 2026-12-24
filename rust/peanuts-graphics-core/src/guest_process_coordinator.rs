@@ -22,7 +22,7 @@ use crate::maxwell_shader_execution_context::{
 };
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorError, MaxwellCommandProcessorState,
-    MaxwellDrawEvent,
+    MaxwellDrawEvent, MaxwellDrawDescriptorSnapshot,
 };
 use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState,
@@ -1298,6 +1298,18 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         Ok(record.maxwell_command_processor.take_draw_events())
+    }
+
+    /// Drain validated draw events with their exact per-draw B197 descriptor
+    /// snapshots. Use this when building production guest GPU resource plans.
+    pub(crate) fn take_maxwell_draw_events_with_descriptors(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<Vec<(MaxwellDrawEvent, MaxwellDrawDescriptorSnapshot)>, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.maxwell_command_processor.take_draw_events_with_descriptors()?)
     }
 
     pub fn nvdrv_syncpoint_read(
