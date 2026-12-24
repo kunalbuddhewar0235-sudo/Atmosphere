@@ -1621,7 +1621,7 @@ impl VulkanGraphicsDrawExecutor {
         }
 
         let staging_handle = self.upload_buffer.buffer;
-        for draw in &batch.draws {
+        for (draw_index, draw) in batch.draws.iter().enumerate() {
             let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
             let (vertex_module, vertex_digest, fragment_module, fragment_digest) =
                 if let Some(pair) = guest_pair {
@@ -1667,9 +1667,15 @@ impl VulkanGraphicsDrawExecutor {
             if let (Some(pair), Some(all_bindings)) = (guest_pair, uniform_bindings) {
                 if !pair.constant_buffers.is_empty() {
                     let draw_bindings: Vec<_> = all_bindings.iter()
-                        .filter(|binding| binding.draw_index == batch.draws.iter().position(|candidate| core::ptr::eq(candidate, draw)).unwrap_or(usize::MAX))
+                        .filter(|binding| binding.draw_index == draw_index)
                         .collect();
-                    if draw_bindings.len() != pair.constant_buffers.len() {
+                    let unique_bindings: std::collections::BTreeSet<_> = draw_bindings.iter()
+                        .map(|binding| binding.binding)
+                        .collect();
+                    if draw_bindings.len() != pair.constant_buffers.len()
+                        || unique_bindings.len() != draw_bindings.len()
+                        || pair.constant_buffers.keys().any(|binding| !unique_bindings.contains(binding))
+                    {
                         return Err(VulkanGraphicsExecutorError::InvalidUniformDescriptorBinding);
                     }
                     let pipeline_key = compute_pipeline_cache_key(
@@ -1697,7 +1703,6 @@ impl VulkanGraphicsDrawExecutor {
                             .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
                         if binding.range < *required || binding.range == 0
                             || end > batch.staging_bytes.len() as u64
-                            || binding.offset % self.upload_buffer.non_coherent_atom_size != 0
                         {
                             return Err(VulkanGraphicsExecutorError::InvalidUniformDescriptorBinding);
                         }
