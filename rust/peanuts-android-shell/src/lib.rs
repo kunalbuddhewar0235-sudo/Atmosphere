@@ -796,6 +796,7 @@ pub fn android_main(app: AndroidApp) {
                         log_retire_outcome(retire_active_frame(active, &mut backend));
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
+                let mut live_stage_failed = false;
                 let live_present = match active
                     .frame_coordinator
                     .prepare_next_batch(&graphics_limits, &mut backend)
@@ -832,6 +833,7 @@ pub fn android_main(app: AndroidApp) {
                     Ok(None) => None,
                     Err(error) => {
                         eprintln!("Peanuts live Maxwell draw stage failed: {error:?}");
+                        live_stage_failed = true;
                         None
                     }
                 };
@@ -883,7 +885,9 @@ pub fn android_main(app: AndroidApp) {
                             }
                         }
                     }
-                } else {
+                } else if !live_stage_failed {
+                    // The bootstrap triangle is only an idle bring-up visual.
+                    // Never draw it over a live guest batch that failed staging.
                     let present_result = match (
                         active.graphics_executor.as_mut(),
                         active.bringup_batch.as_ref(),
