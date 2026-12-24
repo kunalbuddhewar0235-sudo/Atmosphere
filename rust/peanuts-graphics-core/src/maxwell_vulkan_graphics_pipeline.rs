@@ -2239,6 +2239,31 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_cache_key_includes_sampled_texture_slots() {
+        let base = compute_pipeline_cache_key_with_all_descriptors(
+            7, vk::Format::R8G8B8A8_UNORM, [1; 32], [2; 32], &[0, 3], &[5, 11],
+        );
+        assert_eq!(
+            base,
+            compute_pipeline_cache_key_with_all_descriptors(
+                7, vk::Format::R8G8B8A8_UNORM, [1; 32], [2; 32], &[0, 3], &[5, 11],
+            )
+        );
+        assert_ne!(
+            base,
+            compute_pipeline_cache_key_with_all_descriptors(
+                7, vk::Format::R8G8B8A8_UNORM, [1; 32], [2; 32], &[0, 3], &[5, 12],
+            )
+        );
+        assert_ne!(
+            base,
+            compute_pipeline_cache_key_with_all_descriptors(
+                7, vk::Format::R8G8B8A8_UNORM, [1; 32], [2; 32], &[0, 4], &[5, 11],
+            )
+        );
+    }
+
+    #[test]
     fn guest_gm20b_shader_pair_matches_bringup_triangle_and_rejects_mismatches() {
         let (vs_bytes, fs_bytes) =
             crate::maxwell_gm20b_graphics::build_gm20b_passthrough_program_pair();
