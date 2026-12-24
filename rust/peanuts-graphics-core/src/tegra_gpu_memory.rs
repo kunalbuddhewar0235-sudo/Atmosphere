@@ -838,7 +838,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum TestError { OutOfMemory, InvalidRange, MissingAllocation }
+    enum TestError { OutOfMemory, InvalidRange, MissingAllocation, InjectedWriteFailure }
     #[derive(Clone, Copy, Debug)]
     struct TestBacking { id: u64, allocation_size: u64 }
     #[derive(Default)]
@@ -853,6 +853,7 @@ mod tests {
         state: Arc<Mutex<TestState>>,
         allocation_granularity: u64,
         native_info_available: bool,
+        fail_cpu_write_after_prefix: Arc<std::sync::atomic::AtomicBool>,
     }
     impl Default for TestBackend {
         fn default() -> Self {
@@ -860,6 +861,7 @@ mod tests {
                 state: Arc::new(Mutex::new(TestState::default())),
                 allocation_granularity: 0,
                 native_info_available: true,
+                fail_cpu_write_after_prefix: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
         }
     }
@@ -869,6 +871,7 @@ mod tests {
                 state: Arc::new(Mutex::new(TestState::default())),
                 allocation_granularity,
                 native_info_available: true,
+                fail_cpu_write_after_prefix: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
         }
         fn gpu_write_first(&self, bytes: &[u8]) {
@@ -918,7 +921,15 @@ mod tests {
         fn cpu_write(&self, backing: &Self::Backing, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
             let mut state = self.state.lock().unwrap();
             let r = range(backing, offset, bytes.len() as u64, &state)?;
-            state.allocations.get_mut(&backing.id).ok_or(TestError::MissingAllocation)?[r].copy_from_slice(bytes);
+            let storage = state.allocations.get_mut(&backing.id)
+                .ok_or(TestError::MissingAllocation)?;
+            if self.fail_cpu_write_after_prefix.load(std::sync::atomic::Ordering::Acquire) {
+                if !bytes.is_empty() {
+                    storage[r.start] = bytes[0];
+                }
+                return Err(TestError::InjectedWriteFailure);
+            }
+            storage[r].copy_from_slice(bytes);
             Ok(())
         }
         fn cpu_write_with(
@@ -1024,6 +1035,31 @@ mod tests {
         assert_eq!(bytes, [0xAA, 0xBB, 0xCC, 0xDD]);
         manager.release(identity).unwrap();
         assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
+    fn backend_partial_cpu_write_failure_poison_blocks_gpu_submission_until_repaired() {
+        let backend = TestBackend::default();
+        backend.fail_cpu_write_after_prefix.store(true, std::sync::atomic::Ordering::Release);
+        let manager = manager(backend.clone());
+        let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadOnly).unwrap();
+
+        assert_eq!(
+            manager.write_cpu(allocation, 0, &[0x11, 0x22, 0x33, 0x44]),
+            Err(GpuMemoryError::Backend(TestError::InjectedWriteFailure))
+        );
+        assert_eq!(
+            manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[]),
+            Err(GpuMemoryError::IncompleteUpload)
+        );
+        assert_eq!(backend.flush_count(), 0);
+
+        backend.fail_cpu_write_after_prefix.store(false, std::sync::atomic::Ordering::Release);
+        manager.write_cpu(allocation, 0, &[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+        manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[]).unwrap();
+        assert_eq!(backend.flush_count(), 1);
+        manager.cancel_submission(1).unwrap();
+        manager.release(allocation).unwrap();
     }
 
     #[test]
@@ -1223,7 +1259,12 @@ mod tests {
         manager.commit_submission(2).unwrap();
         assert_eq!(manager.complete_submission(2).unwrap(), 0);
         assert_eq!(manager.release(allocation), Err(GpuMemoryError::AllocationInUse));
+        assert_eq!(
+            manager.write_cpu(allocation, 0, &[0x55]),
+            Err(GpuMemoryError::PendingGpuAccess)
+        );
         assert_eq!(manager.complete_submission(1).unwrap(), 2);
+        manager.write_cpu(allocation, 0, &[0x66]).unwrap();
         manager.release(allocation).unwrap();
     }
     #[test]
