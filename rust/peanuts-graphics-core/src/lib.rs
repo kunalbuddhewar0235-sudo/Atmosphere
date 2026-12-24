@@ -152,6 +152,8 @@ pub extern "C" fn peanuts_rust_core_abi_version() -> u32 {
 /// Verifies the ARM64 ABI and the default memory-manager configuration.
 #[no_mangle]
 pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
+    #[cfg(test)]
+    diagnose_gpu_abi_checks();
     i32::from(
         core::mem::size_of::<usize>() == core::mem::size_of::<u64>()
             && memory::abi_self_check()
@@ -247,6 +249,18 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && metadata_nca_loader::abi_self_check()
             && android_title_session_abi_self_check(),
     )
+}
+
+#[cfg(test)]
+fn diagnose_gpu_abi_checks() {
+    eprintln!("ABI maxwell_render_state={}", maxwell_render_state::abi_self_check());
+    eprintln!("ABI maxwell_command_processor={}", maxwell_command_processor::abi_self_check());
+    eprintln!("ABI maxwell_vulkan_draw_description={}", maxwell_vulkan_draw_description::abi_self_check());
+    eprintln!("ABI maxwell_vulkan_graphics_pipeline={}", maxwell_vulkan_graphics_pipeline::abi_self_check());
+    eprintln!("ABI maxwell_gm20b_graphics={}", maxwell_gm20b_graphics::abi_self_check());
+    eprintln!("ABI maxwell_graphics_spirv={}", maxwell_graphics_spirv::abi_self_check());
+    eprintln!("ABI tegra_gpu_memory={}", tegra_gpu_memory::abi_self_check());
+    eprintln!("ABI authenticated_title_runtime={}", authenticated_title_runtime::AuthenticatedTitleRuntime::abi_self_check());
 }
 
 #[cfg(test)]
