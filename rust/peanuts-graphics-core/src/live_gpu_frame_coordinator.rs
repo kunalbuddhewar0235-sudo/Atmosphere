@@ -191,6 +191,11 @@ impl LiveTitleFrameCoordinator {
         backend: &mut B,
     ) -> Result<Option<&StagedGraphicsDrawBatch>, B::Error> {
         let active = backend.active_session_handle();
+        if self.uniform_queued.as_ref().is_some_and(|queued| Some(queued.session_handle) != active) {
+            if let Some(stale) = self.uniform_queued.take() {
+                let _ = backend.fail_submissions(stale.session_handle, &stale.batch.pending.submission_ids);
+            }
+        }
         if self.uniform_queued.is_some() {
             return Ok(None);
         }
@@ -223,10 +228,15 @@ impl LiveTitleFrameCoordinator {
         limits: &GraphicsDeviceLimits,
         backend: &mut B,
     ) -> Result<Option<(&StagedGraphicsDrawBatch, &[StagedGuestUniformBufferBinding])>, B::Error> {
+        let active = backend.active_session_handle();
+        if self.queued.as_ref().is_some_and(|queued| Some(queued.session_handle) != active) {
+            if let Some(stale) = self.queued.take() {
+                let _ = backend.fail_submissions(stale.session_handle, &stale.batch.submission_ids);
+            }
+        }
         if self.queued.is_some() {
             return Ok(None);
         }
-        let active = backend.active_session_handle();
         if let Some(queued) = &self.uniform_queued {
             if Some(queued.session_handle) != active {
                 if let Some(stale) = self.uniform_queued.take() {
