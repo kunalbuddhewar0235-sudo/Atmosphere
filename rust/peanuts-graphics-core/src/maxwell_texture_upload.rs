@@ -925,6 +925,115 @@ fn find_memory_type_index(
         .map(|idx| idx as u32)
 }
 
+/// Device-owned guest color attachment with transfer access for initial-memory
+/// upload, render-pass execution, swapchain presentation, and guest-memory readback.
+pub struct OwnedGuestColorTarget {
+    device: Arc<Device>,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    image_view: vk::ImageView,
+    format: vk::Format,
+    extent: vk::Extent2D,
+}
+
+impl OwnedGuestColorTarget {
+    pub fn create(
+        device: Arc<Device>,
+        memory_properties: &vk::PhysicalDeviceMemoryProperties,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> Result<Self, TextureUploadError> {
+        if extent.width == 0 || extent.height == 0 || format == vk::Format::UNDEFINED {
+            return Err(TextureUploadError::InvalidBlockDimensions);
+        }
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { device.create_image(&img_info, None)? };
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let Some(memory_type) = find_memory_type_index(
+            memory_properties,
+            requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ) else {
+            unsafe { device.destroy_image(image, None); }
+            return Err(TextureUploadError::NoCompatibleMemoryType);
+        };
+        let allocation = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type);
+        let memory = match unsafe { device.allocate_memory(&allocation, None) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                unsafe { device.destroy_image(image, None); }
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+            }
+            return Err(error.into());
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let image_view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(error) => {
+                unsafe {
+                    device.free_memory(memory, None);
+                    device.destroy_image(image, None);
+                }
+                return Err(error.into());
+            }
+        };
+        Ok(Self { device, image, memory, image_view, format, extent })
+    }
+
+    pub fn image(&self) -> vk::Image { self.image }
+    pub fn image_view(&self) -> vk::ImageView { self.image_view }
+    pub fn format(&self) -> vk::Format { self.format }
+    pub fn extent(&self) -> vk::Extent2D { self.extent }
+}
+
+impl Drop for OwnedGuestColorTarget {
+    fn drop(&mut self) {
+        unsafe {
+            if self.image_view != vk::ImageView::null() {
+                self.device.destroy_image_view(self.image_view, None);
+            }
+            if self.image != vk::Image::null() {
+                self.device.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
 /// Device-owned depth/stencil attachment image destroyed cleanly before `VkDevice`.
 pub struct OwnedDepthStencilTarget {
     device: Arc<Device>,
@@ -965,7 +1074,7 @@ impl OwnedDepthStencilTarget {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let image = unsafe { device.create_image(&img_info, None)? };
@@ -1025,6 +1134,8 @@ impl OwnedDepthStencilTarget {
             extent,
         })
     }
+
+    pub fn image(&self) -> vk::Image { self.image }
 
     pub fn image_view(&self) -> vk::ImageView {
         self.image_view
