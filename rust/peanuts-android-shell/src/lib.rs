@@ -758,7 +758,7 @@ pub fn android_main(app: AndroidApp) {
                 {
                     Ok(Some(live_batch)) => {
                         if active.in_flight_gpu_memory_submission_serial.is_some()
-                            && !active.frame_coordinator.has_in_flight()
+                            || active.frame_coordinator.has_in_flight()
                         {
                             eprintln!("Peanuts guest GPU submission remains pinned after an unretired fence; live draws are paused");
                             Some(None)
