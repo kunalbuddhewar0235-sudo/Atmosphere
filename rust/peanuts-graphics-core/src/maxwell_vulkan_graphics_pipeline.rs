@@ -1082,6 +1082,28 @@ impl Drop for OwnedGraphicsPipeline {
     }
 }
 
+fn uniform_staging_required_bytes<I>(
+    staging_byte_len: usize,
+    ranges: I,
+) -> Result<u64, VulkanGraphicsExecutorError>
+where
+    I: IntoIterator<Item = (u64, u64)>,
+{
+    let staging_byte_len = u64::try_from(staging_byte_len)
+        .map_err(|_| VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+    ranges.into_iter().try_fold(0u64, |required, (offset, range)| {
+        if range == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidUniformDescriptorBinding);
+        }
+        let end = offset.checked_add(range)
+            .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+        if end > staging_byte_len {
+            return Err(VulkanGraphicsExecutorError::InvalidUniformDescriptorBinding);
+        }
+        Ok(required.max(end))
+    })
+}
+
 struct StagingUploadBuffer {
     device: Arc<Device>,
     buffer: vk::Buffer,
@@ -1205,6 +1227,52 @@ impl StagingUploadBuffer {
                     .size(aligned)];
                 unsafe { self.device.flush_mapped_memory_ranges(&range)?; }
             }
+        }
+        Ok(())
+    }
+
+    /// Copy only the staged UBO byte ranges. Guest vertex/index data is already
+    /// bound from generation-qualified native VkBuffers on the production path.
+    fn upload_uniform_ranges(
+        &mut self,
+        staging_bytes: &[u8],
+        bindings: &[StagedGuestUniformBufferBinding],
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        let required = uniform_staging_required_bytes(
+            staging_bytes.len(),
+            bindings.iter().map(|binding| (binding.offset, binding.range)),
+        )?;
+        if required == 0 {
+            return Ok(());
+        }
+        if required > self.capacity {
+            return Err(VulkanGraphicsExecutorError::UploadBudgetExceeded);
+        }
+        for binding in bindings {
+            let start = usize::try_from(binding.offset)
+                .map_err(|_| VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            let length = usize::try_from(binding.range)
+                .map_err(|_| VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            let end = start.checked_add(length)
+                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            let source = staging_bytes.get(start..end)
+                .ok_or(VulkanGraphicsExecutorError::InvalidUniformDescriptorBinding)?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    source.as_ptr(),
+                    self.mapped.add(start),
+                    source.len(),
+                );
+            }
+        }
+        if !self.coherent {
+            let aligned = align_up_u64(required, self.non_coherent_atom_size)
+                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            let range = [vk::MappedMemoryRange::default()
+                .memory(self.memory)
+                .offset(0)
+                .size(if aligned <= self.capacity { aligned } else { vk::WHOLE_SIZE })];
+            unsafe { self.device.flush_mapped_memory_ranges(&range)?; }
         }
         Ok(())
     }
@@ -1598,7 +1666,20 @@ impl VulkanGraphicsDrawExecutor {
         // from the guest allocation manager. The shared staging buffer remains
         // reserved for explicit bring-up fixtures only.
         match native_buffers {
-            Some(bindings) => Self::validate_native_batch(batch, bindings)?,
+            Some(bindings) => {
+                Self::validate_native_batch(batch, bindings)?;
+                if let Some(uniform_bindings) = uniform_bindings {
+                    let required = uniform_staging_required_bytes(
+                        batch.staging_bytes.len(),
+                        uniform_bindings.iter().map(|binding| (binding.offset, binding.range)),
+                    )?;
+                    self.ensure_upload_capacity(required)?;
+                    self.upload_buffer.upload_uniform_ranges(
+                        &batch.staging_bytes,
+                        uniform_bindings,
+                    )?;
+                }
+            }
             None => {
                 let required = batch.staging_bytes.len() as u64;
                 self.ensure_upload_capacity(required)?;
@@ -1889,6 +1970,30 @@ impl VulkanGraphicsDrawExecutor {
         )
     }
 
+    /// Records an authenticated guest batch using native vertex/index buffers
+    /// and only the staged UBO ranges in the shared upload buffer.
+    pub fn record_draws_with_native_buffers_and_uniform_buffers(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        native_buffers: &[NativeGpuBufferBinding],
+        uniform_bindings: &[StagedGuestUniformBufferBinding],
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        if batch.draws.iter().any(|draw| draw.guest_shaders.is_none()) {
+            return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
+        }
+        self.record_draws_inner(
+            command_buffer, color_format, render_pass, extent, batch,
+            None, Some(native_buffers), Some(uniform_bindings),
+        )
+    }
+
     pub fn record_draws_with_native_buffers(
         &mut self,
         command_buffer: vk::CommandBuffer,
@@ -1950,6 +2055,26 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::maxwell_command_processor::MaxwellCommandProcessorState;
+
+    #[test]
+    fn uniform_staging_ranges_are_bounded_and_overflow_checked() {
+        assert!(matches!(
+            uniform_staging_required_bytes(1024, [(256, 80), (512, 48)]),
+            Ok(560)
+        ));
+        assert!(matches!(
+            uniform_staging_required_bytes(1024, [(1020, 8)]),
+            Err(VulkanGraphicsExecutorError::InvalidUniformDescriptorBinding)
+        ));
+        assert!(matches!(
+            uniform_staging_required_bytes(1024, [(u64::MAX, 2)]),
+            Err(VulkanGraphicsExecutorError::ArithmeticOverflow)
+        ));
+        assert!(matches!(
+            uniform_staging_required_bytes(1024, [(0, 0)]),
+            Err(VulkanGraphicsExecutorError::InvalidUniformDescriptorBinding)
+        ));
+    }
 
     #[test]
     fn maps_every_supported_vertex_format_and_rejects_unsupported() {
