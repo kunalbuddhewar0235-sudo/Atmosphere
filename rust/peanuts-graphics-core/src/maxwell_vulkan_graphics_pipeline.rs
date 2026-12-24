@@ -1540,7 +1540,6 @@ impl VulkanGraphicsDrawExecutor {
         }
         self.descriptor_set_layouts.clear();
         self.sampler_set_layouts.clear();
-        self.sampler_set_layouts.clear();
         self.guest_shader_modules.clear();
     }
 
