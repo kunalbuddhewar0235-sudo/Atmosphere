@@ -508,21 +508,24 @@ fn reconcile_guest_gpu_cache_session(
 #[cfg(target_os = "android")]
 fn retire_guest_render_target_before_syncpoints(
     active: &mut ActiveVulkanWindow,
-) -> Option<Result<(), ash::vk::Result>> {
+) -> Option<Result<(), String>> {
     let snapshot = active.in_flight_render_target_snapshot.take()?;
     let session_handle = active.in_flight_render_target_session_handle.take();
     let result = (|| {
-        let session_handle = session_handle.ok_or(ash::vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
-        active._gpu.wait_for_in_flight_frame()?;
-        let readback = active._gpu.take_completed_guest_target_readback()?
-            .ok_or(ash::vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+        let session_handle = session_handle
+            .ok_or_else(|| "guest render-target session handle was not retained".to_owned())?;
+        active._gpu.wait_for_in_flight_frame()
+            .map_err(|error| format!("guest render-target fence wait failed: {error:?}"))?;
+        let readback = active._gpu.take_completed_guest_target_readback()
+            .map_err(|error| format!("guest render-target readback failed: {error:?}"))?
+            .ok_or_else(|| "guest render-target readback was missing after submission".to_owned())?;
         let color_outputs = [readback.color_bytes];
         write_back_title_guest_render_target_memory(
             session_handle,
             &snapshot,
             &color_outputs,
             readback.depth_bytes.as_deref(),
-        ).map_err(|_| ash::vk::Result::ERROR_VALIDATION_FAILED_EXT)
+        ).map_err(|_| "guest render-target memory writeback rejected stale or invalid backing".to_owned())
     })();
     if let Err(error) = result {
         eprintln!("Guest render-target readback/writeback failed before syncpoint retirement: {error:?}");
@@ -575,7 +578,8 @@ fn retire_active_frame(
     let outcome = active.frame_coordinator.retire_in_flight(
         || match guest_retirement {
             Some(result) => result,
-            None => active._gpu.wait_for_in_flight_frame(),
+            None => active._gpu.wait_for_in_flight_frame()
+                .map_err(|error| format!("Vulkan frame fence wait failed: {error:?}")),
         },
         backend,
     );
@@ -624,7 +628,8 @@ fn finish_active_frame(
     let outcome = active.frame_coordinator.finish_and_cancel_all(
         || match guest_retirement {
             Some(result) => result,
-            None => active._gpu.wait_for_in_flight_frame(),
+            None => active._gpu.wait_for_in_flight_frame()
+                .map_err(|error| format!("Vulkan frame fence wait failed: {error:?}")),
         },
         backend,
     );
