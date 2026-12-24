@@ -59,7 +59,18 @@ pub const MAX_DESCRIPTOR_POOL_SETS: u32 = 128;
 pub const MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS: u32 = 512;
 pub const MAX_DESCRIPTOR_POOL_SAMPLED_IMAGES: u32 = 512;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 2;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 3;
+
+/// Guest Maxwell depth/stencil state baked into the compatible graphics pipeline.
+#[derive(Clone, Copy, Debug)]
+pub struct GraphicsPipelineDepthState {
+    pub depth_test_enable: bool,
+    pub depth_write_enable: bool,
+    pub compare_op: vk::CompareOp,
+    pub stencil_test_enable: bool,
+    pub front: vk::StencilOpState,
+    pub back: vk::StencilOpState,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GraphicsDeviceLimits {
@@ -780,6 +791,50 @@ fn compute_pipeline_cache_key_with_uniform_bindings(
     hash.finalize()
 }
 
+fn hash_stencil_state(hash: &mut Sha256, state: vk::StencilOpState) {
+    hash.update(&state.fail_op.as_raw().to_le_bytes());
+    hash.update(&state.pass_op.as_raw().to_le_bytes());
+    hash.update(&state.depth_fail_op.as_raw().to_le_bytes());
+    hash.update(&state.compare_op.as_raw().to_le_bytes());
+    hash.update(&state.compare_mask.to_le_bytes());
+    hash.update(&state.write_mask.to_le_bytes());
+    hash.update(&state.reference.to_le_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pipeline_cache_key_full(
+    compatibility_key: u64,
+    color_format: vk::Format,
+    depth_format: Option<vk::Format>,
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+    depth_state: Option<GraphicsPipelineDepthState>,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
+    hash.update(&compatibility_key.to_le_bytes());
+    hash.update(&color_format.as_raw().to_le_bytes());
+    hash.update(&depth_format.unwrap_or(vk::Format::UNDEFINED).as_raw().to_le_bytes());
+    hash.update(&vertex_shader_digest);
+    hash.update(&fragment_shader_digest);
+    hash.update(&(uniform_bindings.len() as u32).to_le_bytes());
+    hash.update(uniform_bindings);
+    hash.update(&(texture_slots.len() as u32).to_le_bytes());
+    for slot in texture_slots { hash.update(&slot.to_le_bytes()); }
+    match depth_state {
+        Some(state) => {
+            hash.update(&[1, u8::from(state.depth_test_enable), u8::from(state.depth_write_enable), u8::from(state.stencil_test_enable)]);
+            hash.update(&state.compare_op.as_raw().to_le_bytes());
+            hash_stencil_state(&mut hash, state.front);
+            hash_stencil_state(&mut hash, state.back);
+        }
+        None => hash.update(&[0]),
+    }
+    hash.finalize()
+}
+
 fn compute_pipeline_cache_key_with_all_descriptors(
     compatibility_key: u64,
     color_format: vk::Format,
@@ -788,16 +843,10 @@ fn compute_pipeline_cache_key_with_all_descriptors(
     uniform_bindings: &[u8],
     texture_slots: &[u16],
 ) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(&compute_pipeline_cache_key_with_uniform_bindings(
-        compatibility_key, color_format, vertex_shader_digest,
-        fragment_shader_digest, uniform_bindings,
-    ));
-    hash.update(&(texture_slots.len() as u32).to_le_bytes());
-    for slot in texture_slots {
-        hash.update(&slot.to_le_bytes());
-    }
-    hash.finalize()
+    compute_pipeline_cache_key_full(
+        compatibility_key, color_format, None, vertex_shader_digest,
+        fragment_shader_digest, uniform_bindings, texture_slots, None,
+    )
 }
 
 fn spirv_digest(module: &SpirvShaderModule) -> [u8; 32] {
@@ -1046,6 +1095,9 @@ pub enum VulkanGraphicsExecutorError {
     InvalidNativeResourceBinding,
     DescriptorPoolExhausted,
     DescriptorLayoutCacheFull,
+    UnsupportedGuestRenderTarget,
+    GuestDepthFormatMismatch,
+    GuestRenderTargetPathRequired,
 }
 
 impl From<vk::Result> for VulkanGraphicsExecutorError {
@@ -1596,14 +1648,12 @@ impl VulkanGraphicsDrawExecutor {
         uniform_set_layout: Option<vk::DescriptorSetLayout>,
         texture_slots: &[u16],
         sampler_set_layout: Option<vk::DescriptorSetLayout>,
+        depth_format: Option<vk::Format>,
+        depth_state: Option<GraphicsPipelineDepthState>,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
-        let key = compute_pipeline_cache_key_with_all_descriptors(
-            plan.compatibility_key,
-            color_format,
-            vertex_digest,
-            fragment_digest,
-            uniform_bindings,
-            texture_slots,
+        let key = compute_pipeline_cache_key_full(
+            plan.compatibility_key, color_format, depth_format, vertex_digest,
+            fragment_digest, uniform_bindings, texture_slots, depth_state,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline));
@@ -1640,6 +1690,23 @@ impl VulkanGraphicsDrawExecutor {
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let depth_stencil = depth_format.map(|_| {
+            let state = depth_state.unwrap_or(GraphicsPipelineDepthState {
+                depth_test_enable: false,
+                depth_write_enable: false,
+                compare_op: vk::CompareOp::ALWAYS,
+                stencil_test_enable: false,
+                front: vk::StencilOpState::default(),
+                back: vk::StencilOpState::default(),
+            });
+            vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(state.depth_test_enable)
+                .depth_write_enable(state.depth_write_enable)
+                .depth_compare_op(state.compare_op)
+                .stencil_test_enable(state.stencil_test_enable)
+                .front(state.front)
+                .back(state.back)
+        });
         let color_blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::RGBA)
             .blend_enable(false)];
@@ -1666,7 +1733,7 @@ impl VulkanGraphicsDrawExecutor {
         let layout = unsafe {
             self.device.create_pipeline_layout(&layout_info, None)?
         };
-        let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
+        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex_input)
             .input_assembly_state(&input_assembly)
@@ -1677,7 +1744,12 @@ impl VulkanGraphicsDrawExecutor {
             .dynamic_state(&dynamic_state)
             .layout(layout)
             .render_pass(render_pass)
-            .subpass(0)];
+            .subpass(0);
+        let pipeline_info = match depth_stencil.as_ref() {
+            Some(state) => pipeline_info.depth_stencil_state(state),
+            None => pipeline_info,
+        };
+        let pipeline_info = [pipeline_info];
         let pipeline = match unsafe {
             self.device
                 .create_graphics_pipelines(vk::PipelineCache::null(), &pipeline_info, None)
@@ -1774,6 +1846,8 @@ impl VulkanGraphicsDrawExecutor {
         batch: &StagedGraphicsDrawBatch,
         default_guest_shaders: Option<&CompiledGuestGraphicsShaderPair>,
         native_buffers: Option<&[NativeGpuBufferBinding]>,
+        depth_attachment_format: Option<vk::Format>,
+        guest_render_target_pass: bool,
     ) -> Result<(), VulkanGraphicsExecutorError> {
         if batch.draws.iter().any(|draw| draw.guest_shaders.is_some())
             && default_guest_shaders.is_none()
@@ -1788,6 +1862,52 @@ impl VulkanGraphicsDrawExecutor {
             && batch.draws.iter().any(|draw| draw.guest_shaders.is_none())
         {
             return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
+        }
+        // Live guest draws must execute against the captured guest attachment,
+        // never the Android swapchain image. This initial real-image path supports
+        // one color target; MRT remains rejected until all outputs are bound.
+        if native_buffers.is_some() {
+            if !guest_render_target_pass {
+                return Err(VulkanGraphicsExecutorError::GuestRenderTargetPathRequired);
+            }
+            let first = batch.draws.first()
+                .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
+            let first_target = first.render_target.as_ref()
+                .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
+            let first_memory = first.render_target_memory.as_ref()
+                .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
+            if first_target.colors.len() != 1 || first_memory.colors.len() != 1 {
+                return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+            }
+            let first_color = first_target.colors[0];
+            let first_depth = first_target.depth;
+            if first_color.format.vk_format != color_format
+                || first_color.width != extent.width
+                || first_color.height != extent.height
+                || first_memory.colors[0].target != first_color
+                || first_memory.colors[0].linear_bytes.is_empty()
+                || first_depth.map(|depth| depth.format.vk_format) != depth_attachment_format
+            {
+                return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+            }
+            if first_target.stencil.is_some()
+                && !first_depth.is_some_and(|depth| depth.format.has_stencil)
+            {
+                return Err(VulkanGraphicsExecutorError::GuestDepthFormatMismatch);
+            }
+            for draw in &batch.draws {
+                let target = draw.render_target.as_ref()
+                    .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
+                let memory = draw.render_target_memory.as_ref()
+                    .ok_or(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget)?;
+                if target.colors.len() != 1 || memory.colors.len() != 1
+                    || target.colors[0] != first_color
+                    || target.depth != first_depth
+                    || memory != first_memory
+                {
+                    return Err(VulkanGraphicsExecutorError::UnsupportedGuestRenderTarget);
+                }
+            }
         }
         // Production guest draws must use the exact native buffers resolved
         // from the guest allocation manager. The shared staging buffer remains
@@ -1893,6 +2013,30 @@ impl VulkanGraphicsDrawExecutor {
                 uniform_layout,
                 &texture_slots,
                 sampler_layout,
+                depth_attachment_format,
+                draw.render_target.as_ref().and_then(|target| {
+                    let depth = target.depth;
+                    let stencil = target.stencil;
+                    if depth.is_none() && stencil.is_none() {
+                        return None;
+                    }
+                    let mut front = stencil.map_or(vk::StencilOpState::default(), |value| value.front);
+                    let mut back = stencil.map_or(vk::StencilOpState::default(), |value| value.back);
+                    if depth.is_some_and(|value| value.read_only_stencil) {
+                        front.write_mask = 0;
+                        back.write_mask = 0;
+                    }
+                    Some(GraphicsPipelineDepthState {
+                        depth_test_enable: depth.is_some_and(|value| value.test_enabled),
+                        depth_write_enable: depth.is_some_and(|value| {
+                            value.test_enabled && value.write_enabled && !value.read_only_depth
+                        }),
+                        compare_op: depth.map_or(vk::CompareOp::ALWAYS, |value| value.compare_op),
+                        stencil_test_enable: stencil.is_some_and(|value| value.enabled),
+                        front,
+                        back,
+                    })
+                }),
             )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
@@ -2015,6 +2159,8 @@ impl VulkanGraphicsDrawExecutor {
             batch,
             None,
             None,
+            None,
+            false,
         )
     }
 
@@ -2044,6 +2190,8 @@ impl VulkanGraphicsDrawExecutor {
             batch,
             Some(guest_shaders),
             None,
+            None,
+            false,
         )
     }
 
@@ -2070,6 +2218,29 @@ impl VulkanGraphicsDrawExecutor {
             batch,
             None,
             Some(native_buffers),
+            None,
+            false,
+        )
+    }
+
+    /// Records authenticated guest draws into their actual off-screen
+    /// color/depth target using the target-compatible render pass.
+    pub fn record_draws_with_native_buffers_for_guest_target(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        depth_attachment_format: Option<vk::Format>,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        native_buffers: &[NativeGpuBufferBinding],
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        self.record_draws_inner(
+            command_buffer, color_format, render_pass, extent, batch, None,
+            Some(native_buffers), depth_attachment_format, true,
         )
     }
 }
