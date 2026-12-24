@@ -9,7 +9,9 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::android_title_session::AndroidTitleSessionDrawBackend;
+use peanuts_graphics_core::android_title_session::{
+    active_title_session_handle, AndroidTitleSessionDrawBackend,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
 #[cfg(target_os = "android")]
@@ -456,6 +458,36 @@ fn settle_native_gpu_submission(
 }
 
 #[cfg(target_os = "android")]
+fn reconcile_guest_gpu_cache_session(
+    active: &mut ActiveVulkanWindow,
+    current_session: Option<u64>,
+) {
+    if let Some(serial) = active.pending_gpu_memory_submission_serial {
+        if active.pending_gpu_memory_session_handle != current_session {
+            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+                match manager.cancel_submission(serial) {
+                    Ok(_) => {
+                        active.pending_gpu_memory_submission_serial = None;
+                        active.pending_gpu_memory_session_handle = None;
+                    }
+                    Err(error) => {
+                        // Preserve the prepared pin if the manager cannot prove
+                        // cancellation; never let a replacement title reuse it.
+                        eprintln!("Stale queued native GPU submission {serial} remains pinned: {error:?}");
+                    }
+                }
+            } else {
+                eprintln!("Native GPU manager disappeared with stale prepared submission {serial}");
+            }
+        }
+    }
+    if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+        active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0));
+        active.guest_buffer_upload_cache.collect_retired(manager);
+    }
+}
+
+#[cfg(target_os = "android")]
 fn retire_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend,
@@ -765,6 +797,7 @@ pub fn android_main(app: AndroidApp) {
                 let clear = [0.012, 0.020, 0.035, 1.0];
                 let mut backend = AndroidTitleSessionDrawBackend;
                         log_retire_outcome(retire_active_frame(active, &mut backend));
+                reconcile_guest_gpu_cache_session(active, active_title_session_handle());
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
                 let mut live_stage_failed = false;
