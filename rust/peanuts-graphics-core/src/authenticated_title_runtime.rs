@@ -23,6 +23,10 @@ use crate::maxwell_shader_execution_context::{
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
 };
+use crate::maxwell_render_target::{
+    translate_render_targets, read_guest_render_target_memory,
+    GuestRenderTargetDescription, GuestRenderTargetMemorySnapshot, RenderTargetTranslationError,
+};
 use crate::maxwell_vulkan_draw_description::{
     build_maxwell_vulkan_draw_description, GuestGpuMemoryReader, MaxwellVulkanDrawDescription,
     MaxwellVulkanDrawDescriptionError,
@@ -97,6 +101,8 @@ pub enum PendingDrawStageError {
     GuestShaderTranslation(Gm20bShaderCompileError),
     GuestShaderStageConfiguration,
     UnsupportedGuestShaderResources,
+    RenderTargetTranslation(RenderTargetTranslationError),
+    GuestRenderTargetMemory(String),
     AllocationFailure,
 }
 
@@ -1188,18 +1194,38 @@ impl AuthenticatedTitleRuntime {
         let mut cbuf_uploads = Vec::new();
         let mut uniform_bindings = Vec::new();
         let mut sampled_textures_for_draw = Vec::new();
+        let mut render_targets: Vec<Option<GuestRenderTargetDescription>> = Vec::new();
+        let mut render_target_memory: Vec<Option<GuestRenderTargetMemorySnapshot>> = Vec::new();
         plans.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         offsets.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         shader_pairs.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         cbuf_uploads.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         uniform_bindings.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         sampled_textures_for_draw.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        render_targets.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        render_target_memory.try_reserve_exact(events.len()).map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut total_bytes = 0u64;
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment
             .max(DRAW_STAGING_ALIGNMENT_BYTES)
             .max(1);
 
         for event in events {
+            // Capture the actual guest attachment backing at the same state
+            // boundary as the draw: format, extent, layout, mapping identity,
+            // revision, and initial contents all remain tied to this batch.
+            let has_color_target = event.render_state.color_targets.iter().any(|target| {
+                target.format.valid != 0 && target.format.raw & 0xff != 0
+            });
+            let (render_target, target_memory) = if has_color_target {
+                let target = translate_render_targets(
+                    &event.render_state, &event.render_target_state,
+                ).map_err(PendingDrawStageError::RenderTargetTranslation)?;
+                let memory = read_guest_render_target_memory(&target, self)
+                    .map_err(|error| PendingDrawStageError::GuestRenderTargetMemory(format!("{error:?}")))?;
+                (Some(target), Some(memory))
+            } else {
+                (None, None)
+            };
             let description = build_maxwell_vulkan_draw_description(event, self)
                 .map_err(PendingDrawStageError::DrawDescription)?;
             let plan = build_vulkan_draw_command_plan(&description, limits)
@@ -1246,6 +1272,8 @@ impl AuthenticatedTitleRuntime {
             cbuf_uploads.push(uploads);
             uniform_bindings.push(placements);
             sampled_textures_for_draw.push(sampled_textures);
+            render_targets.push(render_target);
+            render_target_memory.push(target_memory);
             total_bytes = next_total;
         }
 
@@ -1300,6 +1328,8 @@ impl AuthenticatedTitleRuntime {
                 sampled_textures: sampled_textures_for_draw[index].clone(),
                 render_state: events[index].render_state,
                 render_target_state: events[index].render_target_state,
+                render_target: render_targets[index].clone(),
+                render_target_memory: render_target_memory[index].clone(),
             });
         }
 

@@ -37,6 +37,7 @@ use crate::maxwell_vulkan_draw_description::{
 };
 use crate::maxwell_render_state::{MaxwellRenderStateSnapshot, MaxwellRenderTargetState};
 use crate::maxwell_texture_upload::{GuestTextureImageLease, GuestTextureSamplerLease};
+use crate::maxwell_render_target::{GuestRenderTargetDescription, GuestRenderTargetMemorySnapshot};
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
@@ -204,6 +205,10 @@ pub struct StagedGraphicsDraw {
     /// carried separately from the stable C ABI capture structure.
     pub render_state: MaxwellRenderStateSnapshot,
     pub render_target_state: MaxwellRenderTargetState,
+    /// Validated B197 attachment descriptors captured at the draw boundary.
+    pub render_target: Option<GuestRenderTargetDescription>,
+    /// Revision-qualified guest attachment contents captured before GPU execution.
+    pub render_target_memory: Option<GuestRenderTargetMemorySnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -951,6 +956,8 @@ impl MaxwellBringupTriangleFixture {
                 sampled_textures: Vec::new(),
                 render_state: events[0].render_state,
                 render_target_state: events[0].render_target_state,
+                render_target: None,
+                render_target_memory: None,
             }],
             staging_bytes,
         })
