@@ -26,6 +26,13 @@ const CONSTBUF_SELECTOR_SIZE: u16 = 0x2380;
 const CONSTBUF_SELECTOR_ADDRESS: u16 = 0x2384;
 const LOAD_CONSTBUF_OFFSET: u16 = 0x238c;
 const LOAD_CONSTBUF_DATA: u16 = 0x2390;
+const SET_TEX_SAMPLER_POOL_A: u16 = 0x155c;
+const SET_TEX_SAMPLER_POOL_B: u16 = 0x1560;
+const SET_TEX_SAMPLER_POOL_C: u16 = 0x1564;
+const SET_TEX_HEADER_POOL_A: u16 = 0x1574;
+const SET_TEX_HEADER_POOL_B: u16 = 0x1578;
+const SET_TEX_HEADER_POOL_C: u16 = 0x157c;
+const SET_BINDLESS_TEXTURE: u16 = 0x2608;
 const MAX_GUEST_GPU_VA: u64 = (1u64 << 40) - 1;
 
 #[repr(C)]
@@ -79,6 +86,13 @@ impl MaxwellShaderStageBinding {
 pub struct MaxwellConstantBufferBinding {
     pub raw_config: u32,
     pub valid: bool,
+    /// Selector snapshot taken when BIND_GROUP_CONSTANT_BUFFER is written.
+    /// A later selector update must not retroactively change this binding.
+    pub selector_address: u64,
+    pub selector_size: u32,
+    pub selector_upper_valid: bool,
+    pub selector_lower_valid: bool,
+    pub selector_size_valid: bool,
 }
 
 impl MaxwellConstantBufferBinding {
@@ -107,11 +121,29 @@ pub struct MaxwellConstbufUploadState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaxwellTexturePoolState {
+    pub sampler_address: u64,
+    pub sampler_address_upper_valid: bool,
+    pub sampler_address_lower_valid: bool,
+    pub sampler_maximum_index: u32,
+    pub sampler_maximum_index_valid: bool,
+    pub header_address: u64,
+    pub header_address_upper_valid: bool,
+    pub header_address_lower_valid: bool,
+    pub header_maximum_index: u32,
+    pub header_maximum_index_valid: bool,
+    pub bindless_texture_constant_buffer_slot: u8,
+    pub bindless_texture_valid: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellShaderSubchannelState {
     pub program_region: MaxwellShaderProgramRegion,
     pub stages: [MaxwellShaderStageBinding; MAXWELL_SHADER_STAGE_SLOTS],
     pub constant_buffers: [MaxwellConstantBufferBinding; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
     pub constbuf_upload: MaxwellConstbufUploadState,
+    pub texture_pools: MaxwellTexturePoolState,
 }
 
 #[repr(C)]
@@ -211,10 +243,58 @@ pub(crate) fn apply_one(
         let Some(binding) = s.constant_buffers.get_mut(slot) else { return APPLY_UNHANDLED; };
         binding.raw_config = value;
         binding.valid = true;
+        binding.selector_address = s.constbuf_upload.selector_address;
+        binding.selector_size = s.constbuf_upload.selector_size;
+        binding.selector_upper_valid = s.constbuf_upload.selector_upper_valid;
+        binding.selector_lower_valid = s.constbuf_upload.selector_lower_valid;
+        binding.selector_size_valid = s.constbuf_upload.selector_size_valid;
         return APPLY_RECOGNIZED;
     }
 
     match method {
+        SET_TEX_SAMPLER_POOL_A => capture_iova_half(
+            &mut s.texture_pools.sampler_address,
+            &mut s.texture_pools.sampler_address_upper_valid,
+            &mut s.texture_pools.sampler_address_lower_valid,
+            true,
+            value,
+        ),
+        SET_TEX_SAMPLER_POOL_B => capture_iova_half(
+            &mut s.texture_pools.sampler_address,
+            &mut s.texture_pools.sampler_address_upper_valid,
+            &mut s.texture_pools.sampler_address_lower_valid,
+            false,
+            value,
+        ),
+        SET_TEX_SAMPLER_POOL_C => {
+            s.texture_pools.sampler_maximum_index = value & 0x000f_ffff;
+            s.texture_pools.sampler_maximum_index_valid = true;
+            APPLY_RECOGNIZED
+        }
+        SET_TEX_HEADER_POOL_A => capture_iova_half(
+            &mut s.texture_pools.header_address,
+            &mut s.texture_pools.header_address_upper_valid,
+            &mut s.texture_pools.header_address_lower_valid,
+            true,
+            value,
+        ),
+        SET_TEX_HEADER_POOL_B => capture_iova_half(
+            &mut s.texture_pools.header_address,
+            &mut s.texture_pools.header_address_upper_valid,
+            &mut s.texture_pools.header_address_lower_valid,
+            false,
+            value,
+        ),
+        SET_TEX_HEADER_POOL_C => {
+            s.texture_pools.header_maximum_index = value & 0x003f_ffff;
+            s.texture_pools.header_maximum_index_valid = true;
+            APPLY_RECOGNIZED
+        }
+        SET_BINDLESS_TEXTURE => {
+            s.texture_pools.bindless_texture_constant_buffer_slot = (value & 0x1f) as u8;
+            s.texture_pools.bindless_texture_valid = true;
+            APPLY_RECOGNIZED
+        }
         CONSTBUF_SELECTOR_SIZE => {
             s.constbuf_upload.selector_size = value & 0x1ffff;
             s.constbuf_upload.selector_size_valid = true;
