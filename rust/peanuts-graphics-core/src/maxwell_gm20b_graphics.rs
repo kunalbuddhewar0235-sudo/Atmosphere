@@ -21,8 +21,9 @@
 //! `FSETP` (reg / cbuf / f20), `ISETP` (reg / cbuf / s20),
 //! `SEL` (reg / cbuf / s20), predicated `KIL` (FS fragment discard),
 //! `TEX` / `TEXS` (`t2d` implicit LOD and `t2d.lz` explicit LOD 0.0),
+//! `TLD` (`t2d.lz` and `t2d.ll` texel fetch), `TXQ` (`dimension` size/levels query),
 //! structured `SSY` / `SYNC` / `BRA` (`if`, `if/else`, nested `if`, `do/while`),
-//! and `@P0..P6` / `@!P0..P6` per-instruction guards on ALU/MOV/SEL/FSETP/ISETP/KIL/TEX/TEXS.
+//! and `@P0..P6` / `@!P0..P6` per-instruction guards on ALU/MOV/SEL/FSETP/ISETP/KIL/TEX/TEXS/TLD/TXQ.
 //! Every unknown opcode, `.CC`, unverified modifier, unsupported SPH feature,
 //! or irreducible/unbounded control flow fails closed.
 
@@ -67,6 +68,12 @@ const SSY_REL_MASK: u64 = 0xfff0_0000_0000_0020;
 
 const BRA_REL_VALUE: u64 = 0xe240_0000_0000_0000;
 const BRA_REL_MASK: u64 = 0xfff0_0000_0000_0020;
+
+const TXQ_VALUE: u64 = 0xdf48_0000_0000_0000;
+const TXQ_MASK: u64 = 0xfff8_0000_0000_0000;
+
+const TLD_VALUE: u64 = 0xdc38_0000_0000_0000;
+const TLD_MASK: u64 = 0xff38_0000_0000_0000;
 
 const TEX_VALUE: u64 = 0xc038_0000_0000_0000;
 const TEX_MASK: u64 = 0xfc38_0000_0000_0000;
@@ -474,6 +481,21 @@ pub enum Gm20bGraphicsOp {
         u_reg: u8,
         v_reg: u8,
         explicit_lod_zero: bool,
+    },
+    /// 2D integer texel fetch (`TLD.t2d.lz` / `TLD.t2d.ll`).
+    TexFetch2d {
+        dst_regs: [Option<u8>; 4],
+        slot: u16,
+        x_reg: u8,
+        y_reg: u8,
+        /// `None` for `.lz` (LOD 0), `Some(gpr)` for `.ll` (integer LOD register).
+        lod_reg: Option<u8>,
+    },
+    /// 2D texture dimension query (`TXQ dimension`, components: W, H, 1, mip_levels).
+    TexQueryDim2d {
+        dst_regs: [Option<u8>; 4],
+        slot: u16,
+        lod_reg: u8,
     },
     /// Structured forward `if` header; fallthrough executes when `cond` is true.
     BeginIf { cond: Gm20bPredRef },
@@ -1316,6 +1338,80 @@ pub fn decode_and_lower_gm20b_graphics_program(
                     target_pc,
                 },
             ));
+            continue;
+        }
+
+        if (raw & TXQ_MASK) == TXQ_VALUE {
+            let query = ((raw >> 22) & 0x3f) as u8;
+            if query != 1 {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "txq_unsupported_query",
+                });
+            }
+            let dst = (raw & 0xff) as u8;
+            let lod_reg = ((raw >> 8) & 0xff) as u8;
+            let mask_bits = ((raw >> 31) & 0xf) as u8;
+            let dst_regs = decode_tex_dst_regs(slot_index, dst, mask_bits)?;
+            let slot = ((raw >> 36) & 0x1fff) as u16;
+            record_texture(&mut textures, slot, true);
+            ops.push(Gm20bGuardedOp {
+                guard: extract_pred_guard(raw),
+                op: Gm20bGraphicsOp::TexQueryDim2d {
+                    dst_regs,
+                    slot,
+                    lod_reg,
+                },
+            });
+            continue;
+        }
+
+        if (raw & TLD_MASK) == TLD_VALUE {
+            if bit(raw, 35) || bit(raw, 50) || bit(raw, 54) || bit(raw, 28) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "tld_aoffi_ms_cl_or_array",
+                });
+            }
+            let dim = ((raw >> 29) & 0x3) as u8;
+            if dim != 1 {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "tld_non_2d_dim",
+                });
+            }
+            let lod_reg = if bit(raw, 55) {
+                Some(((raw >> 20) & 0xff) as u8)
+            } else {
+                None
+            };
+            let x_reg = ((raw >> 8) & 0xff) as u8;
+            let y_reg = if x_reg == MAXWELL_RZ {
+                MAXWELL_RZ
+            } else if x_reg >= MAXWELL_RZ - 1 {
+                return Err(Gm20bDecodeError::InvalidRegisterRange {
+                    slot_index,
+                    base: x_reg,
+                    count: 2,
+                });
+            } else {
+                x_reg + 1
+            };
+            let dst = (raw & 0xff) as u8;
+            let mask_bits = ((raw >> 31) & 0xf) as u8;
+            let dst_regs = decode_tex_dst_regs(slot_index, dst, mask_bits)?;
+            let slot = ((raw >> 36) & 0x1fff) as u16;
+            record_texture(&mut textures, slot, true);
+            ops.push(Gm20bGuardedOp {
+                guard: extract_pred_guard(raw),
+                op: Gm20bGraphicsOp::TexFetch2d {
+                    dst_regs,
+                    slot,
+                    x_reg,
+                    y_reg,
+                    lod_reg,
+                },
+            });
             continue;
         }
 
@@ -2748,6 +2844,42 @@ pub mod encode {
                 | (u64::from(mask_bits & 0xf) << 31)
                 | (u64::from(slot & 0x1fff) << 36)
                 | (mode << 55),
+        )
+    }
+
+    /// Encodes non-bindless `TLD.t2d.lz` (`lod_reg = None`) or `TLD.t2d.ll` (`Some(reg)`).
+    pub fn tld_t2d(
+        dst: u8,
+        mask_bits: u8,
+        coord_reg: u8,
+        lod_reg: Option<u8>,
+        slot: u16,
+    ) -> u64 {
+        let (ll_bit, reg20) = match lod_reg {
+            Some(r) => (1u64 << 55, u64::from(r)),
+            None => (0u64, u64::from(MAXWELL_RZ)),
+        };
+        with_pt(
+            TLD_VALUE
+                | u64::from(dst)
+                | (u64::from(coord_reg) << 8)
+                | (reg20 << 20)
+                | (1u64 << 29)
+                | (u64::from(mask_bits & 0xf) << 31)
+                | (u64::from(slot & 0x1fff) << 36)
+                | ll_bit,
+        )
+    }
+
+    /// Encodes non-bindless `TXQ.dimension` (`query = 1`).
+    pub fn txq_dimension(dst: u8, mask_bits: u8, lod_reg: u8, slot: u16) -> u64 {
+        with_pt(
+            TXQ_VALUE
+                | u64::from(dst)
+                | (u64::from(lod_reg) << 8)
+                | (1u64 << 22)
+                | (u64::from(mask_bits & 0xf) << 31)
+                | (u64::from(slot & 0x1fff) << 36),
         )
     }
 
