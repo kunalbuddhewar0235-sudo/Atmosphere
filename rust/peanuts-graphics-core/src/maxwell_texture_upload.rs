@@ -1184,6 +1184,10 @@ impl VulkanTextureCache {
         self.images.len()
     }
 
+    pub const fn capabilities(&self) -> TextureDeviceCapabilities {
+        self.caps
+    }
+
     pub fn cached_sampler_count(&self) -> usize {
         self.samplers.len()
     }
