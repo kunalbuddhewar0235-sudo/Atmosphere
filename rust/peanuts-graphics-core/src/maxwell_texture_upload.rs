@@ -928,11 +928,6 @@ impl GuestTextureImageLease {
     pub fn content_revision(&self) -> u64 { self.inner.content_revision }
 }
 
-struct OwnedGuestSampler {
-    device: Arc<Device>,
-    sampler: vk::Sampler,
-}
-
 /// A frame-owned sampler reference that delays VkSampler destruction until
 /// the last descriptor bundle releases its lease.
 #[derive(Clone)]
