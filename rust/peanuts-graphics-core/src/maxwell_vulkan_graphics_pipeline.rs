@@ -35,6 +35,7 @@ use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
 use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription,
 };
+use crate::maxwell_render_state::{MaxwellRenderStateSnapshot, MaxwellRenderTargetState};
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
@@ -163,6 +164,10 @@ pub struct StagedGraphicsDraw {
     /// Exact guest shader pair captured for this draw. None is reserved for
     /// explicit bootstrap/bring-up draws with no guest shaders attached.
     pub guest_shaders: Option<Arc<CompiledGuestGraphicsShaderPair>>,
+    /// Draw-time render state and Zeta target snapshot; these are deliberately
+    /// carried separately from the stable C ABI capture structure.
+    pub render_state: MaxwellRenderStateSnapshot,
+    pub render_target_state: MaxwellRenderTargetState,
 }
 
 #[derive(Clone, Debug)]
@@ -867,6 +872,8 @@ impl MaxwellBringupTriangleFixture {
                 plan,
                 upload_offset: 0,
                 guest_shaders: None,
+                render_state: events[0].render_state,
+                render_target_state: events[0].render_target_state,
             }],
             staging_bytes,
         })
