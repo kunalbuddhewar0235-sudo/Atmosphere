@@ -347,6 +347,11 @@ mod tests {
         assert_eq!(subchannel.constant_buffer_bind_group_for_shader_slot(17), Some(1));
         assert_eq!(subchannel.constant_buffer_bind_group_for_shader_slot(19), Some(3));
         assert_eq!(subchannel.constant_buffer_bind_group_for_shader_slot(4), None);
+        assert_eq!(apply_one(&mut capture, 0, group_three, 19 << 4), APPLY_RECOGNIZED);
+        assert_eq!(
+            capture.subchannels[0].constant_buffer_bind_group_for_shader_slot(19),
+            None,
+        );
         assert_eq!(apply_one(&mut capture, 0, group_three, 1 | (17 << 4)), APPLY_RECOGNIZED);
         assert_eq!(
             capture.subchannels[0].constant_buffer_bind_group_for_shader_slot(17),
