@@ -523,6 +523,48 @@ pub fn deswizzle_block_linear_2d(
     Ok(())
 }
 
+/// Returns the exact bounded guest-memory span required by a TIC 2D
+/// base level before any image allocation or copy occurs.
+pub fn required_tic_2d_level0_source_bytes(
+    tic: &MaxwellTicDescriptor,
+    caps: &TextureDeviceCapabilities,
+) -> Result<usize, TextureUploadError> {
+    if !matches!(tic.texture_type, TicTextureType::TwoD | TicTextureType::TwoDNoMipmap) {
+        return Err(TextureUploadError::UnsupportedTextureType(tic.texture_type));
+    }
+    if tic.multisample_count_raw != 0 {
+        return Err(TextureUploadError::UnsupportedMultisampleCount(tic.multisample_count_raw));
+    }
+    if tic.width > caps.max_image_dimension_2d || tic.height > caps.max_image_dimension_2d {
+        return Err(TextureUploadError::DimensionLimitExceeded {
+            width: tic.width, height: tic.height, max: caps.max_image_dimension_2d,
+        });
+    }
+    let info = map_tic_format_to_vk(tic, caps)?;
+    let (row_bytes, blocks_y, linear_total) = info.linear_level_bytes(tic.width, tic.height)?;
+    if linear_total > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+        return Err(TextureUploadError::UploadBudgetExceeded);
+    }
+    let source_bytes = match tic.layout {
+        TicMemoryLayout::BlockLinear { gobs_per_block_width, gobs_per_block_height, .. } => {
+            info.block_linear_level_bytes(
+                tic.width, tic.height, gobs_per_block_width, gobs_per_block_height,
+            )?.2
+        }
+        TicMemoryLayout::Pitch { pitch_bytes } => {
+            let pitch = usize::try_from(pitch_bytes).map_err(|_| TextureUploadError::ArithmeticOverflow)?;
+            if pitch < row_bytes || (pitch & 31) != 0 {
+                return Err(TextureUploadError::InvalidPitchAlignment(pitch_bytes));
+            }
+            pitch.checked_mul(blocks_y).ok_or(TextureUploadError::ArithmeticOverflow)?
+        }
+    };
+    if source_bytes == 0 || source_bytes > MAX_SINGLE_TEXTURE_UPLOAD_BYTES {
+        return Err(TextureUploadError::UploadBudgetExceeded);
+    }
+    Ok(source_bytes)
+}
+
 /// Validates a TIC descriptor and converts a single 2D base level (block-linear
 /// or pitch) into tightly-packed linear bytes ready for `vkCmdCopyBufferToImage`.
 pub fn prepare_tic_2d_level0_upload(

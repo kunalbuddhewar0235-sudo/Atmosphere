@@ -44,6 +44,7 @@ pub enum GuestTextureResourceError<E> {
     GuestMemory(E),
     GuestMemoryChanged,
     DescriptorParse(TextureDescError),
+    TextureUpload(crate::maxwell_texture_upload::TextureUploadError),
     AllocationFailure,
 }
 
@@ -121,9 +122,192 @@ pub fn read_guest_texture_descriptor_pairs<R: GuestGpuMemoryReader>(
     Ok(snapshots)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuestTextureLevel0Upload {
+    pub descriptor_index: GuestTextureDescriptorIndex,
+    pub source_identity: GuestGpuBufferIdentity,
+    pub source_revision: u64,
+    pub format: crate::maxwell_texture_upload::ImageLevelFormatInfo,
+    pub linear_bytes: Vec<u8>,
+}
+
+/// Reads the exact TIC image span from guest memory, checks mapping identity
+/// and revision across the copy, and prepares linear level-zero bytes for
+/// VkImage upload. Vulkan image ownership remains with the caller.
+pub fn read_guest_texture_level0<R: GuestGpuMemoryReader>(
+    descriptor: &GuestTextureDescriptorSnapshot,
+    reader: &R,
+    caps: &crate::maxwell_texture_upload::TextureDeviceCapabilities,
+) -> Result<GuestTextureLevel0Upload, GuestTextureResourceError<R::Error>> {
+    use crate::maxwell_texture_upload::{
+        prepare_tic_2d_level0_upload, required_tic_2d_level0_source_bytes,
+    };
+    let required = required_tic_2d_level0_source_bytes(&descriptor.tic, caps)
+        .map_err(GuestTextureResourceError::TextureUpload)?;
+    let (identity, expected_revision) = reader
+        .identity_and_revision(descriptor.tic.gpu_address, required)
+        .map_err(GuestTextureResourceError::GuestMemory)?;
+    let mut source = Vec::new();
+    source.try_reserve_exact(required)
+        .map_err(|_| GuestTextureResourceError::AllocationFailure)?;
+    source.resize(required, 0);
+    let observed_revision = reader
+        .read_with_identity_and_revision(descriptor.tic.gpu_address, identity, &mut source)
+        .map_err(GuestTextureResourceError::GuestMemory)?;
+    if observed_revision != expected_revision {
+        return Err(GuestTextureResourceError::GuestMemoryChanged);
+    }
+    let mut linear_bytes = Vec::new();
+    let format = prepare_tic_2d_level0_upload(&descriptor.tic, &source, caps, &mut linear_bytes)
+        .map_err(GuestTextureResourceError::TextureUpload)?;
+    Ok(GuestTextureLevel0Upload {
+        descriptor_index: descriptor.index,
+        source_identity: identity,
+        source_revision: observed_revision,
+        format,
+        linear_bytes,
+    })
+}
+
 /// Static budget and descriptor-size contract for this resolver.
 pub const fn abi_self_check() -> bool {
     MAX_GUEST_TEXTURE_DESCRIPTOR_PAIRS == 64
         && MAXWELL_TIC_DESCRIPTOR_BYTES == 32
         && MAXWELL_TSC_DESCRIPTOR_BYTES == 32
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maxwell_texture_desc::encode::{tic_block_linear_2d, tsc_linear_repeat};
+    use crate::maxwell_texture_desc::{TicComponentFormat, TicDataType};
+    use crate::maxwell_texture_state::MaxwellDescriptorPoolState;
+    use crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
+
+    struct FakeReader {
+        base: u64,
+        bytes: Vec<u8>,
+        identity: GuestGpuBufferIdentity,
+        revision: u64,
+    }
+
+    impl GuestGpuMemoryReader for FakeReader {
+        type Error = ();
+
+        fn identity_and_revision(
+            &self, gpu_va: u64, byte_len: usize,
+        ) -> Result<(GuestGpuBufferIdentity, u64), Self::Error> {
+            let start = usize::try_from(gpu_va.checked_sub(self.base).ok_or(())?).map_err(|_| ())?;
+            let end = start.checked_add(byte_len).ok_or(())?;
+            if end > self.bytes.len() { return Err(()); }
+            Ok((GuestGpuBufferIdentity {
+                allocation_offset: self.identity.allocation_offset + start as u64,
+                ..self.identity
+            }, self.revision))
+        }
+
+        fn read_with_identity_and_revision(
+            &self, gpu_va: u64, expected: GuestGpuBufferIdentity, output: &mut [u8],
+        ) -> Result<u64, Self::Error> {
+            let start = usize::try_from(gpu_va.checked_sub(self.base).ok_or(())?).map_err(|_| ())?;
+            let end = start.checked_add(output.len()).ok_or(())?;
+            let identity = GuestGpuBufferIdentity {
+                allocation_offset: self.identity.allocation_offset + start as u64,
+                ..self.identity
+            };
+            if identity != expected || end > self.bytes.len() { return Err(()); }
+            output.copy_from_slice(&self.bytes[start..end]);
+            Ok(self.revision)
+        }
+    }
+
+    fn append_words(target: &mut [u8], words: &[u32; 8]) {
+        for (chunk, word) in target.chunks_exact_mut(4).zip(words) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn pool(address: u64, max_index: u32) -> MaxwellDescriptorPoolState {
+        MaxwellDescriptorPoolState {
+            address,
+            upper_valid: 1,
+            lower_valid: 1,
+            maximum_index: crate::maxwell_render_state::RawMethodValue { raw: max_index, valid: 1 },
+        }
+    }
+
+    #[test]
+    fn reads_separate_tic_tsc_indices_and_revision_checked_guest_image_bytes() {
+        let mut bytes = vec![0u8; 0x3000];
+        let tic = tic_block_linear_2d(
+            TicComponentFormat::R8, TicDataType::Unorm, 0x3000, 8, 8, 0, 0, false,
+        );
+        let tsc = tsc_linear_repeat([0.0, 0.0, 0.0, 1.0]);
+        append_words(&mut bytes[0x000..0x020], &tic);
+        append_words(&mut bytes[0x1060..0x1080], &tsc);
+        for (i, byte) in bytes[0x2000..0x2200].iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(17);
+        }
+        let reader = FakeReader {
+            base: 0x1000,
+            bytes,
+            identity: GuestGpuBufferIdentity {
+                memory_handle: 7, allocation_generation: 3, allocation_offset: 0,
+            },
+            revision: 19,
+        };
+        let state = MaxwellTextureSubchannelState {
+            texture_header_pool: pool(0x1000, 0),
+            texture_sampler_pool: pool(0x2000, 3),
+            ..MaxwellTextureSubchannelState::default()
+        };
+        let pair = read_guest_texture_descriptor_pairs(
+            &state,
+            &[GuestTextureDescriptorIndex { texture_index: 0, sampler_index: 3 }],
+            &reader,
+        ).unwrap();
+        assert_eq!(pair.len(), 1);
+        assert_eq!(pair[0].tic_gpu_va, 0x1000);
+        assert_eq!(pair[0].tsc_gpu_va, 0x2060);
+        assert_eq!(pair[0].index.sampler_index, 3);
+        let caps = crate::maxwell_texture_upload::TextureDeviceCapabilities {
+            texture_compression_astc_ldr: true,
+            texture_compression_bc: true,
+            texture_compression_etc2: true,
+            sampler_anisotropy: false,
+            max_sampler_anisotropy: 1,
+            max_image_dimension_2d: 4096,
+        };
+        let upload = read_guest_texture_level0(&pair[0], &reader, &caps).unwrap();
+        assert_eq!(upload.source_revision, 19);
+        assert_eq!(upload.source_identity.memory_handle, 7);
+        assert_eq!(upload.linear_bytes.len(), 64);
+    }
+
+    #[test]
+    fn rejects_out_of_range_or_duplicate_descriptor_indices() {
+        let state = MaxwellTextureSubchannelState {
+            texture_header_pool: pool(0x1000, 0),
+            texture_sampler_pool: pool(0x2000, 0),
+            ..MaxwellTextureSubchannelState::default()
+        };
+        let reader = FakeReader {
+            base: 0x1000, bytes: vec![0; 0x2000],
+            identity: GuestGpuBufferIdentity {
+                memory_handle: 1, allocation_generation: 1, allocation_offset: 0,
+            },
+            revision: 1,
+        };
+        assert!(matches!(
+            read_guest_texture_descriptor_pairs(
+                &state, &[GuestTextureDescriptorIndex { texture_index: 1, sampler_index: 0 }], &reader,
+            ),
+            Err(GuestTextureResourceError::TextureIndexOutOfRange(1))
+        ));
+        let duplicate = GuestTextureDescriptorIndex { texture_index: 0, sampler_index: 0 };
+        assert!(matches!(
+            read_guest_texture_descriptor_pairs(&state, &[duplicate, duplicate], &reader),
+            Err(GuestTextureResourceError::DuplicateDescriptorIndex)
+        ));
+    }
+}
+
