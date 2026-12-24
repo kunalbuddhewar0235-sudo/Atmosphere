@@ -285,7 +285,7 @@ pub(crate) fn apply_one(
         binding.raw_config = value;
         binding.valid = true;
 
-        let shader_slot = usize::from((value >> 4) & 0x1f);
+        let shader_slot = ((value >> 4) & 0x1f) as usize;
         let Some(descriptor_slot) = s.constant_buffer_descriptors
             .get_mut(slot)
             .and_then(|group| group.get_mut(shader_slot))
