@@ -423,6 +423,9 @@ mod android {
         }
     }
 
+    const MAX_CACHED_GUEST_TARGET_SETS: usize = 4;
+    const MAX_CACHED_GUEST_TARGET_TRANSFER_BYTES: u64 = 32 * 1024 * 1024;
+
     struct GuestTargetFrameResources {
         device: Arc<Device>,
         colors: Vec<OwnedGuestColorTarget>,
@@ -1374,8 +1377,8 @@ mod android {
         gpu_memory_manager: Option<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
         swapchain: Option<AndroidVulkanSwapchain>,
         frame_sync: Option<AndroidFrameSync>,
-        in_flight_guest_target: Option<GuestTargetFrameResources>,
-        cached_guest_target: Option<GuestTargetFrameResources>,
+        in_flight_guest_targets: Vec<GuestTargetFrameResources>,
+        cached_guest_targets: Vec<GuestTargetFrameResources>,
     }
 
     impl VulkanAndroidDevice {
@@ -1532,8 +1535,8 @@ mod android {
                 gpu_memory_manager: None,
                 swapchain: None,
                 frame_sync: Some(frame_sync),
-                in_flight_guest_target: None,
-                cached_guest_target: None,
+                in_flight_guest_targets: Vec::new(),
+                cached_guest_targets: Vec::new(),
             })
         }
 
@@ -1938,23 +1941,41 @@ mod android {
 
         /// Returns guest pixels only after the frame fence has signaled.
         pub fn clear_guest_render_target_cache(&mut self) {
-            drop(self.cached_guest_target.take());
+            self.cached_guest_targets.clear();
         }
 
-        pub fn take_completed_guest_target_readback(
+        /// Return every distinct guest attachment set's pixels after the
+        /// shared frame fence signals. Resources are retained in a small
+        /// device-local cache for reuse by the next guest frame.
+        pub fn take_completed_guest_target_readbacks(
             &mut self,
-        ) -> Result<Option<GuestRenderTargetReadback>, vk::Result> {
-            if self.in_flight_guest_target.is_none() {
+        ) -> Result<Option<Vec<GuestRenderTargetReadback>>, vk::Result> {
+            if self.in_flight_guest_targets.is_empty() {
                 return Ok(None);
             }
             self.wait_for_in_flight_frame()?;
-            let resources = self.in_flight_guest_target.take()
-                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
-            let readback = resources.readback()?;
-            if let Some(previous) = self.cached_guest_target.replace(resources) {
-                drop(previous);
+
+            // Read every resource before moving any out of the in-flight owner.
+            // A failed mapping/invalidate must leave all VkImages pinned.
+            let mut readbacks = Vec::new();
+            readbacks.try_reserve_exact(self.in_flight_guest_targets.len())
+                .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            for resources in &self.in_flight_guest_targets {
+                readbacks.push(resources.readback()?);
             }
-            Ok(Some(readback))
+            let completed = core::mem::take(&mut self.in_flight_guest_targets);
+            self.cached_guest_targets.extend(completed);
+            while self.cached_guest_targets.len() > MAX_CACHED_GUEST_TARGET_SETS
+                || self.cached_guest_targets.iter()
+                    .map(|resource| resource.transfer_size)
+                    .sum::<u64>() > MAX_CACHED_GUEST_TARGET_TRANSFER_BYTES
+            {
+                if self.cached_guest_targets.is_empty() {
+                    break;
+                }
+                drop(self.cached_guest_targets.remove(0));
+            }
+            Ok(Some(readbacks))
         }
 
         /// Acquires one FIFO swapchain image, clears the color attachment,
@@ -2583,8 +2604,8 @@ mod android {
                 drop(self.gpu_memory_manager.take());
                 // Guest render targets and transfer buffers are frame-owned
                 // children of VkDevice; device idle above makes their teardown safe.
-                drop(self.in_flight_guest_target.take());
-                drop(self.cached_guest_target.take());
+                drop(core::mem::take(&mut self.in_flight_guest_targets));
+                drop(core::mem::take(&mut self.cached_guest_targets));
                 // Swapchain views and the swapchain itself are device children.
                 drop(self.swapchain.take());
                 // All Vulkan children must be destroyed before VkDevice.
