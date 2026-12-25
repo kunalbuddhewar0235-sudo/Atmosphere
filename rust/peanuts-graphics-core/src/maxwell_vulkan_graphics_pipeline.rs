@@ -285,6 +285,7 @@ pub enum VulkanGraphicsPlanError {
     GuestFragmentOutputMissingTarget(u8),
     InvalidGuestViewportTransform,
     InvalidGuestScissorState,
+    InvalidRasterStateAttachmentCount,
     UnsupportedDescriptorBindings,
     MissingConstantBuffer(u8),
     DuplicateConstantBufferBinding(u8),
@@ -2182,7 +2183,7 @@ impl VulkanGraphicsDrawExecutor {
         self.ensure_pipeline_with_color_formats_and_stencil(
             plan, color_formats, render_pass, vertex_module, vertex_digest,
             fragment_module, fragment_digest, uniform_bindings, ubo_set_layout,
-            texture_slots, sampler_set_layout, depth_state, depth_format, None,
+            texture_slots, sampler_set_layout, depth_state, depth_format, None, None,
         )
     }
 
@@ -2203,11 +2204,15 @@ impl VulkanGraphicsDrawExecutor {
         depth_state: Option<GraphicsPipelineDepthState>,
         depth_format: Option<vk::Format>,
         stencil_state: Option<GraphicsPipelineStencilState>,
+        raster_state: Option<&GraphicsPipelineRasterState>,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
         if color_formats.is_empty() || color_formats.len() > crate::maxwell_render_target::MAX_GUEST_COLOR_TARGETS {
             return Err(VulkanGraphicsPlanError::GuestFragmentOutputMissingTarget(0).into());
         }
-        let key = compute_pipeline_cache_key_full_with_formats_and_stencil(
+        if raster_state.is_some_and(|state| state.color_attachments.len() != color_formats.len()) {
+            return Err(VulkanGraphicsPlanError::InvalidRasterStateAttachmentCount.into());
+        }
+        let key = compute_pipeline_cache_key_full_with_formats_stencil_and_raster(
             plan.compatibility_key,
             color_formats,
             vertex_digest,
@@ -2217,6 +2222,7 @@ impl VulkanGraphicsDrawExecutor {
             depth_state,
             depth_format,
             stencil_state,
+            raster_state,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline));
@@ -2249,8 +2255,8 @@ impl VulkanGraphicsDrawExecutor {
         let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .line_width(1.0)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
+            .cull_mode(raster_state.map_or(vk::CullModeFlags::NONE, |state| state.cull_mode))
+            .front_face(raster_state.map_or(vk::FrontFace::COUNTER_CLOCKWISE, |state| state.front_face));
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let depth_stencil = if depth_state.is_some() || stencil_state.is_some() {
@@ -2274,12 +2280,18 @@ impl VulkanGraphicsDrawExecutor {
         let mut color_blend_attachments = Vec::new();
         color_blend_attachments.try_reserve_exact(color_formats.len())
             .map_err(|_| VulkanGraphicsExecutorError::Vulkan(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
-        color_blend_attachments.resize(
-            color_formats.len(),
-            vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)
-                .blend_enable(false),
-        );
+        if let Some(raster) = raster_state {
+            color_blend_attachments.extend(
+                raster.color_attachments.iter().copied().map(GraphicsColorBlendAttachmentState::to_vk)
+            );
+        } else {
+            color_blend_attachments.resize(
+                color_formats.len(),
+                vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::RGBA)
+                    .blend_enable(false),
+            );
+        }
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
             .attachments(&color_blend_attachments);
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
