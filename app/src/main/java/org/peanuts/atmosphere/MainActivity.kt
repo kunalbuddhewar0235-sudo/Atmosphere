@@ -665,9 +665,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        if(!pkg.optBoolean("ok")){
         recordStage("Title & Crypto Pipeline",s0,false,"FAIL",
          pkg.optJSONObject("report")?.optString("detail","Package parse failed.").orEmpty(),subs)
-       }else if(fmt!="PFS0"){
+       }else if(fmt!="PFS0"&&fmt!="XCI"){
         recordStage("Title & Crypto Pipeline",s0,false,"FAIL",
-         "Detected $fmt header OK, but XCI title booting is not yet implemented in the Rust core (use NSP/PFS0).",subs)
+         "Detected unsupported package format '$fmt' (supported: NSP/PFS0, XCI/HFS0).",subs)
+       }else if(fmt=="XCI"){
+        val prodBytes=try{readBoundedKeyDocument(keysUri,1024*1024)}catch(e:Throwable){null}
+        val titleBytes=if(titleKeysUri!=null)try{readBoundedKeyDocument(titleKeysUri,1024*1024)}catch(_:Throwable){null}else null
+        val progCheck=if(prodBytes==null){
+         runSubcheck("XCI secure HFS0 -> CNMT -> Program NCA + ExeFS check"){
+          JSONObject().put("ok",false).put("detail","Could not read prod.keys bytes.").toString()
+         }
+        }else{
+         runSubcheck("XCI secure HFS0 -> CNMT -> Program NCA + ExeFS check"){
+          contentResolver.openFileDescriptor(packageUri,"r")?.use{pkgFd->
+           NativeVulkanProbe.verifyTitleReadinessFromXci(pkgFd.fd,prodBytes,titleBytes)
+          }?:JSONObject().put("ok",false).put("detail","Could not open selected XCI.").toString()
+         }
+        }
+        subs.put(progCheck)
+        val ok=progCheck.optBoolean("ok")
+        val progDetail=progCheck.optJSONObject("report")?.optString("detail").orEmpty()
+        val detail=if(ok)progDetail.ifBlank{"XCI CNMT, Program NCA, key unwrap, and ExeFS (main.npdm + main) verified without full-payload hashing."} else "XCI Program/ExeFS check failed: $progDetail"
+        recordStage("Title & Crypto Pipeline",s0,ok,if(ok)"PASS" else "FAIL",detail,subs)
        }else{
         val cnmtCheck=runSubcheck(".cnmt.nca decrypt & CNMT parse (header-only)"){
          contentResolver.openFileDescriptor(packageUri,"r")?.use{pkgFd->
@@ -4431,8 +4450,8 @@ private fun saveActivityLifecycleReport(){
    return
   }
   val fmt=normalizePackageFormat(selectedPackageFormat)
-  if(fmt!="PFS0"){
-   val msg="Title session currently accepts NSP/PFS0 packages (detected format: $selectedPackageFormat). XCI inspection is available, but XCI title loading is not connected yet."
+  if(fmt!="PFS0"&&fmt!="XCI"){
+   val msg="Title session accepts NSP/PFS0 or XCI/HFS0 packages (detected format: $selectedPackageFormat)."
    authenticatedTitleSessionStatus.text=msg
    showLaunchErrorDialog("Unsupported Package Format",msg)
    return
@@ -4817,8 +4836,8 @@ private fun saveActivityLifecycleReport(){
     }
     val normFmt=normalizePackageFormat(detected.optString("format","unknown"))
     selectedPackageFormat=normFmt
-    if(normFmt!="PFS0"){
-     throw IllegalStateException("Detected format '$normFmt'. Only NSP/PFS0 titles can be booted right now; XCI loading is not yet implemented in the Rust core.")
+    if(normFmt!="PFS0"&&normFmt!="XCI"){
+     throw IllegalStateException("Detected unsupported format '$normFmt'. Supported formats: NSP/PFS0 and XCI/HFS0.")
     }
     prodKeys=readBoundedKeyDocument(keysUri,1024*1024)
     if(titleKeysUri!=null){
@@ -4826,11 +4845,19 @@ private fun saveActivityLifecycleReport(){
     }
     val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
      val memorySample=AndroidHostProfile.collect(applicationContext)
-     JSONObject(NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
-      descriptor.fd,prodKeys!!,titleKeys,
-      memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
-      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice))
-    }?:throw IllegalStateException("Could not open the selected NSP package descriptor.")
+     val raw=if(normFmt=="XCI"){
+      NativeVulkanProbe.createAuthenticatedTitleSessionFromXci(
+       descriptor.fd,prodKeys!!,titleKeys,
+       memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+       memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
+     }else{
+      NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
+       descriptor.fd,prodKeys!!,titleKeys,
+       memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+       memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
+     }
+     JSONObject(raw)
+    }?:throw IllegalStateException("Could not open the selected $normFmt package descriptor.")
     if(!created.optBoolean("ok")){
      val code=created.optString("error","unknown")
      val status=created.optInt("status")
@@ -6996,7 +7023,27 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  }
  private fun refreshSwitchHome(){
   if(!isFinishing&&!isDestroyed){
-   switchHomeView?.updateState(buildSwitchHomeState())
+   val homeState=buildSwitchHomeState()
+   switchHomeView?.updateState(homeState)
+   if(NativeVulkanProbe.isLoaded){
+    val palette=arrayOf("3ddc84","00e5ff","ffb74d","ff5252","7c8cff","26c6da")
+    val tsv=buildString{
+     homeState.games.forEachIndexed{idx,game->
+      val cleanTitle=game.displayName.replace('\t',' ').replace('\n',' ').trim()
+      val fmt=if(game.format.equals("PFS0",ignoreCase=true))"NSP" else game.format.uppercase(Locale.US)
+      val ver=game.versionTag.ifBlank{"v0"}
+      val badge=when{
+       game.dlcCount>0&&game.updateCount>0->"UPD+${game.dlcCount}DLC"
+       game.updateCount>0->"UPD"
+       game.dlcCount>0->"${game.dlcCount}DLC"
+       else->""
+      }
+      append(cleanTitle).append('\t').append(fmt).append('\t').append(ver)
+       .append('\t').append(badge).append('\t').append(palette[idx%palette.size]).append('\n')
+     }
+    }
+    runCatching{NativeVulkanProbe.setRustShellLibraryTsv(tsv)}
+   }
   }
  }
  override fun onPause(){

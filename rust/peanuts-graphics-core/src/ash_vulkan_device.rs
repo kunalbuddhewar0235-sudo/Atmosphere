@@ -1243,6 +1243,10 @@ mod android {
             &self.device
         }
 
+        pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
+            self.memory_properties
+        }
+
         /// Create the live Tegra GPU memory manager using this exact VkDevice,
         /// the physical-device memory properties and the GPU VA geometry.
         /// The returned wrapper borrows this device so it cannot outlive the

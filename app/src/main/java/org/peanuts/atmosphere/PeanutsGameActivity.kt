@@ -60,6 +60,7 @@ class PeanutsGameActivity : NativeActivity() {
     private var lt = 0f
     private var rt = 0f
 
+    private var statusBridge: SystemStatusBridge? = null
     private lateinit var overlayRoot: FrameLayout
     private lateinit var touchLayer: FrameLayout
     private lateinit var hudPill: TextView
@@ -138,11 +139,22 @@ class PeanutsGameActivity : NativeActivity() {
                 NativeVulkanProbe.setRustShellPaused(false)
             }
         }
+        if (statusBridge == null) {
+            statusBridge = SystemStatusBridge(this) {
+                val prefs = getSharedPreferences("peanuts.package-selection", Context.MODE_PRIVATE)
+                val prod = !prefs.getString("selected_header_keys_document_uri", "").isNullOrBlank()
+                val title = !prefs.getString("selected_title_keys_document_uri", "").isNullOrBlank()
+                val turnip = !prefs.getString("selected_turnip_library_name", "").isNullOrBlank()
+                Triple(prod, title, turnip)
+            }
+        }
+        statusBridge?.start()
         handler.post(hudUpdater)
     }
 
     override fun onPause() {
         handler.removeCallbacks(hudUpdater)
+        statusBridge?.stop()
         releaseVirtualInputs()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching {
@@ -159,6 +171,7 @@ class PeanutsGameActivity : NativeActivity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(hudUpdater)
+        statusBridge?.stop()
         releaseVirtualInputs()
         super.onDestroy()
     }

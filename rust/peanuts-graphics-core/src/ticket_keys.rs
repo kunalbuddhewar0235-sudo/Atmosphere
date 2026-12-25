@@ -197,9 +197,10 @@ fn resolve_ticket_common_key(
 /// Only the common AES128_CBC ticket mode is currently supported; in the
 /// ticket's existing v2 field encoding this mode's title-key block is
 /// decrypted with the revision's ticket_commonkey/titlekek AES-ECB key.
-pub(crate) fn decrypt_common_ticket_title_key_from_parsed(
+pub(crate) fn decrypt_common_ticket_title_key_for_revision(
     ticket: &crate::ticket::ParsedTicket<'_>,
     key_file_contents: &[u8],
+    revision: u8,
 ) -> Result<SecretKey16, TicketKeyError> {
     validate_key_file_size(key_file_contents)?;
     if ticket.title_key_type() != TicketTitleKeyType::Aes128Cbc {
@@ -209,7 +210,6 @@ pub(crate) fn decrypt_common_ticket_title_key_from_parsed(
     let encrypted_title_key = ticket
         .encrypted_common_title_key()
         .ok_or(TicketKeyError::MissingCommonTitleKey)?;
-    let revision = master_key_revision_from_common_key_id(ticket.common_key_id());
     let titlekek = resolve_ticket_common_key(key_file_contents, revision)?;
 
     // The ticket carries one AES block. Do not decrypt or materialize any
@@ -219,6 +219,14 @@ pub(crate) fn decrypt_common_ticket_title_key_from_parsed(
         .map_err(|_| TicketKeyError::InvalidKeyMaterial);
     decrypted.zeroize();
     result
+}
+
+pub(crate) fn decrypt_common_ticket_title_key_from_parsed(
+    ticket: &crate::ticket::ParsedTicket<'_>,
+    key_file_contents: &[u8],
+) -> Result<SecretKey16, TicketKeyError> {
+    let revision = master_key_revision_from_common_key_id(ticket.common_key_id());
+    decrypt_common_ticket_title_key_for_revision(ticket, key_file_contents, revision)
 }
 
 pub fn decrypt_common_ticket_title_key(

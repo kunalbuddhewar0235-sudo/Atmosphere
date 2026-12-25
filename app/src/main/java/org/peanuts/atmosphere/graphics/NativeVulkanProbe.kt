@@ -72,6 +72,14 @@ object NativeVulkanProbe {
     external fun setRustShellAudioMuted(muted: Boolean)
     external fun setRustShellPaused(paused: Boolean)
     external fun requestRustShellExit()
+    external fun updateRustShellSystemStatus(
+        wifiState: Int, wifiBars: Int, btState: Int,
+        batteryPct: Int, batteryCharging: Boolean, clockMinutes: Int,
+        prodKeysLoaded: Boolean, titleKeysLoaded: Boolean,
+        driverIsTurnip: Boolean, gamepadConnected: Boolean,
+    )
+    external fun setRustShellLibraryTsv(tsv: String)
+    external fun pollRustShellUiAction(): Long
     private fun jsonError(stage: String, error: Throwable): String {
         val msg = describeLoadFailure(error).replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
         return "{\"ok\":false,\"stage\":\"$stage\",\"error\":\"$msg\"}"
@@ -95,7 +103,9 @@ object NativeVulkanProbe {
     external fun inspectSwitchPackageFileDescriptorRust(fileDescriptor: Int): String
     external fun planGuestMemory(totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
     external fun createAuthenticatedTitleSessionFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
+    external fun createAuthenticatedTitleSessionFromXci(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
     external fun verifyTitleReadinessFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
+    external fun verifyTitleReadinessFromXci(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
     external fun queryAuthenticatedTitleSession(sessionHandle: Long): String
     external fun openAuthenticatedTitleNvDrvDevice(sessionHandle: Long, deviceKind: Int): String

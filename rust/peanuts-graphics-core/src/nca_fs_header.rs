@@ -251,6 +251,73 @@ impl NcaFsHeaderMetadata {
     }
 }
 
+/// Diagnostic details returned when `verify_nca_section_integrity_from_source`
+/// rejects a section. Contains only non-secret integrity error metadata.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NcaSectionIntegrityFailure {
+    pub error: i32,
+    pub mismatch_block_index: u64,
+    pub blocks_verified: u64,
+}
+
+/// Verify a contiguous PartitionFS section and return its PFS0 data region,
+/// exposing exact integrity error codes and mismatch block indices on failure.
+pub fn verify_nca_section_and_open_pfs0_with_detail<'a>(
+    fs_header: &[u8],
+    fs_info: crate::nca_section_integrity::NcaFileSystemInfoFfi,
+    nca_entry_size: u64,
+    plaintext_section: &'a dyn ReadAt,
+    aes_ctr_plaintext_reads: bool,
+) -> Result<NcaVerifiedDataSource<'a>, (NcaFsHeaderError, Option<NcaSectionIntegrityFailure>)> {
+    let metadata = parse_nca_fs_header(fs_header).map_err(|e| (e, None))?;
+    metadata
+        .validate_contiguous_hashed_pfs0()
+        .map_err(|e| (e, None))?;
+
+    if !plaintext_section.is_stable() {
+        return Err((NcaFsHeaderError::SourceChanged, None));
+    }
+
+    let start_sector = u64::from(fs_info.start_sector);
+    let end_sector = u64::from(fs_info.end_sector);
+    if start_sector == 0 || end_sector <= start_sector {
+        return Err((NcaFsHeaderError::SectionRangeInvalid, None));
+    }
+    let expected_section_size = (end_sector - start_sector)
+        .checked_mul(NCA_SECTOR_SIZE)
+        .ok_or((NcaFsHeaderError::SectionRangeInvalid, None))?;
+    if plaintext_section.len() != expected_section_size {
+        return Err((NcaFsHeaderError::SourceChanged, None));
+    }
+
+    let integrity = crate::nca_section_integrity::verify_nca_section_integrity_from_source(
+        fs_header,
+        fs_info,
+        nca_entry_size,
+        plaintext_section,
+        aes_ctr_plaintext_reads,
+    );
+    if integrity.error != 0 || integrity.blocks_verified == 0 {
+        return Err((
+            NcaFsHeaderError::IntegrityNotVerified,
+            Some(NcaSectionIntegrityFailure {
+                error: integrity.error,
+                mismatch_block_index: integrity.mismatch_block_index,
+                blocks_verified: integrity.blocks_verified,
+            }),
+        ));
+    }
+
+    NcaVerifiedDataSource::from_integrity_result(
+        plaintext_section,
+        &metadata,
+        fs_info.start_sector,
+        fs_info.end_sector,
+        &integrity,
+    )
+    .map_err(|e| (e, None))
+}
+
 /// Verify a contiguous PartitionFS section and return its PFS0 data region.
 ///
 /// The integrity result is produced internally and cannot be supplied or
@@ -263,43 +330,14 @@ pub fn verify_nca_section_and_open_pfs0<'a>(
     plaintext_section: &'a dyn ReadAt,
     aes_ctr_plaintext_reads: bool,
 ) -> Result<NcaVerifiedDataSource<'a>, NcaFsHeaderError> {
-    let metadata = parse_nca_fs_header(fs_header)?;
-    metadata.validate_contiguous_hashed_pfs0()?;
-
-    if !plaintext_section.is_stable() {
-        return Err(NcaFsHeaderError::SourceChanged);
-    }
-
-    let start_sector = u64::from(fs_info.start_sector);
-    let end_sector = u64::from(fs_info.end_sector);
-    if start_sector == 0 || end_sector <= start_sector {
-        return Err(NcaFsHeaderError::SectionRangeInvalid);
-    }
-    let expected_section_size = (end_sector - start_sector)
-        .checked_mul(NCA_SECTOR_SIZE)
-        .ok_or(NcaFsHeaderError::SectionRangeInvalid)?;
-    if plaintext_section.len() != expected_section_size {
-        return Err(NcaFsHeaderError::SourceChanged);
-    }
-
-    let integrity = crate::nca_section_integrity::verify_nca_section_integrity_from_source(
+    verify_nca_section_and_open_pfs0_with_detail(
         fs_header,
         fs_info,
         nca_entry_size,
         plaintext_section,
         aes_ctr_plaintext_reads,
-    );
-    if integrity.error != 0 || integrity.blocks_verified == 0 {
-        return Err(NcaFsHeaderError::IntegrityNotVerified);
-    }
-
-    NcaVerifiedDataSource::from_integrity_result(
-        plaintext_section,
-        &metadata,
-        fs_info.start_sector,
-        fs_info.end_sector,
-        &integrity,
     )
+    .map_err(|(err, _detail)| err)
 }
 
 /// Read-only view of the data region from a successfully verified NCA section.

@@ -22,10 +22,12 @@ use crate::{
     nca_fs_header::{
         NcaEncryptionType, NcaFsType, NcaHashType, NcaMetadataHashType, NCA_SECTOR_SIZE,
     },
-    nca_filesystem::resolve_package_title_key_with_source,
+    nca_filesystem::{
+        resolve_package_title_key_candidates, NcaFilesystemOpenError, PackageTicketSource,
+    },
     nca_header_signature::{verify_production_nca_header_sign1, NcaHeaderSign1Error},
     nca_prod_keys::{parse_header_key_safe, parse_key_area_access_key_safe},
-    package::{pfs0::Pfs0Archive, ReadAt, SourceReadError},
+    package::{pfs0::Pfs0Archive, xci::XciReader, ReadAt, SourceReadError},
     romfs::{RomFsError, RomFsSource, MAX_ROMFS_READ_BYTES},
     sha256,
     title_program_loader::{select_program_record, NCA_CONTENT_TYPE_PROGRAM},
@@ -289,6 +291,7 @@ pub fn parse_ivfc_meta_info(
 }
 
 /// Owned slice adapter over a thread-safe `ReadAt` archive (e.g., an NSP file).
+#[derive(Clone)]
 pub struct OwnedRangeReadAt {
     source: Arc<dyn ReadAt + Send + Sync>,
     source_len: u64,
@@ -529,22 +532,23 @@ impl RomFsSource for NcaRomFsSource {
     }
 }
 
-fn unwrap_ctr_key(
+fn unwrap_ctr_key_candidates(
     decrypted: &DecryptedNcaHeader,
-    package: Option<&Pfs0Archive<'_>>,
+    package: Option<PackageTicketSource<'_, '_>>,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
-) -> Result<SecretKey16, NcaRomFsError> {
+) -> Result<Vec<SecretKey16>, NcaRomFsError> {
     if decrypted.metadata.has_rights_id != 0 {
-        resolve_package_title_key_with_source(
+        resolve_package_title_key_candidates(
             package,
             &decrypted.metadata.rights_id,
+            decrypted.metadata.proper_key_generation,
             prod_keys_contents,
             title_keys_contents,
         )
-        .map(|(key, _)| key)
+        .map(|resolved| resolved.candidates.into_iter().map(|(k, _)| k).collect())
         .map_err(|err| match err {
-            crate::nca_filesystem::NcaFilesystemOpenError::RightsIdRequiresTitleKey => {
+            NcaFilesystemOpenError::RightsIdRequiresTitleKey => {
                 NcaRomFsError::RightsIdRequiresTitleKey
             }
             _ => NcaRomFsError::TitleKeyLookup,
@@ -562,8 +566,82 @@ fn unwrap_ctr_key(
             .plaintext
             .get(0x300..0x400)
             .ok_or(NcaRomFsError::SectionRangeInvalid)?;
-        decrypt_aes_ctr_key(enc_key_area, kek.as_bytes()).map_err(NcaRomFsError::KeyAreaUnwrap)
+        Ok(vec![decrypt_aes_ctr_key(enc_key_area, kek.as_bytes())
+            .map_err(NcaRomFsError::KeyAreaUnwrap)?])
     }
+}
+
+fn open_program_nca_romfs_from_range(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    nca_abs_offset: u64,
+    nca_size: u64,
+    package: Option<PackageTicketSource<'_, '_>>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
+    let nca = OwnedRangeReadAt::new(source, nca_abs_offset, nca_size)?;
+
+    let header_key =
+        parse_header_key_safe(prod_keys_contents).map_err(NcaRomFsError::HeaderKeyParse)?;
+    let mut enc_hdr = [0u8; NCA_HEADER_REGION_SIZE];
+    nca.read_exact_at(0, &mut enc_hdr, nca.len())
+        .map_err(NcaRomFsError::HeaderRead)?;
+    let dec_res = decrypt_nca_header_region(&enc_hdr, header_key.as_bytes(), nca.len());
+    enc_hdr.zeroize();
+    let decrypted = dec_res.map_err(NcaRomFsError::HeaderCrypto)?;
+    let _sign1 = verify_production_nca_header_sign1(&decrypted.plaintext[..0x400])
+        .map_err(NcaRomFsError::HeaderSign1)?;
+    if decrypted.metadata.content_type != NCA_CONTENT_TYPE_PROGRAM {
+        return Err(NcaRomFsError::UnsupportedFsType);
+    }
+
+    for fs_idx in 0..decrypted.metadata.file_systems.len() {
+        let info = decrypted.metadata.file_systems[fs_idx];
+        if info.start_sector == 0 || info.end_sector <= info.start_sector {
+            continue;
+        }
+        let h_start = SECTION_HEADER_OFFSET + fs_idx * SECTION_HEADER_SIZE;
+        let h_end = h_start + SECTION_HEADER_SIZE;
+        let fs_header = &decrypted.plaintext[h_start..h_end];
+        let fs_meta = parse_romfs_fs_header_fields(fs_header)?;
+        if fs_meta.fs_type != NcaFsType::RomFs {
+            continue;
+        }
+        let section_offset = u64::from(info.start_sector)
+            .checked_mul(NCA_SECTOR_SIZE)
+            .ok_or(NcaRomFsError::SectionRangeInvalid)?;
+        let section_size = u64::from(info.end_sector - info.start_sector)
+            .checked_mul(NCA_SECTOR_SIZE)
+            .ok_or(NcaRomFsError::SectionRangeInvalid)?;
+        match fs_meta.encryption_type {
+            NcaEncryptionType::None => {
+                let romfs =
+                    NcaRomFsSource::open_section(nca, fs_header, section_offset, section_size, None)?;
+                return Ok(Some(Arc::new(romfs)));
+            }
+            NcaEncryptionType::AesCtr => {
+                let candidates =
+                    unwrap_ctr_key_candidates(&decrypted, package, prod_keys_contents, title_keys_contents)?;
+                let mut last_err = NcaRomFsError::TitleKeyLookup;
+                for key in candidates {
+                    match NcaRomFsSource::open_section(
+                        nca.clone(),
+                        fs_header,
+                        section_offset,
+                        section_size,
+                        Some((key, fs_meta.aes_ctr_upper_iv)),
+                    ) {
+                        Ok(romfs) => return Ok(Some(Arc::new(romfs))),
+                        Err(err @ NcaRomFsError::IntegrityMismatch { .. }) => last_err = err,
+                        Err(err) => return Err(err),
+                    }
+                }
+                return Err(last_err);
+            }
+            other => return Err(NcaRomFsError::UnsupportedEncryption(other as u8)),
+        }
+    }
+    Ok(None)
 }
 
 /// Open the Program NCA's `NcaFsType::RomFs` section (if present) directly over
@@ -585,66 +663,53 @@ pub fn open_program_nca_romfs_from_owned_pfs0(
     let catalog_entry = catalog
         .find_content(&record.content_id)
         .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
-    let (nca_abs_offset, pfs0_size) = {
-        let archive =
-            Pfs0Archive::parse(source.as_ref()).map_err(|_| NcaRomFsError::SourceChanged)?;
-        let pfs0_entry = archive
-            .entries()
-            .get(catalog_entry.package_entry_index)
-            .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
-        let abs = archive
-            .data_region_offset()
-            .checked_add(pfs0_entry.offset)
-            .ok_or(NcaRomFsError::SectionRangeInvalid)?;
-        (abs, pfs0_entry.size)
-    };
-    let nca = OwnedRangeReadAt::new(source.clone(), nca_abs_offset, pfs0_size)?;
-
-    let header_key =
-        parse_header_key_safe(prod_keys_contents).map_err(NcaRomFsError::HeaderKeyParse)?;
-    let mut enc_hdr = [0u8; NCA_HEADER_REGION_SIZE];
-    nca.read_exact_at(0, &mut enc_hdr, nca.len())
-        .map_err(NcaRomFsError::HeaderRead)?;
-    let dec_res = decrypt_nca_header_region(&enc_hdr, header_key.as_bytes(), nca.len());
-    enc_hdr.zeroize();
-    let decrypted = dec_res.map_err(NcaRomFsError::HeaderCrypto)?;
-    let _sign1 = verify_production_nca_header_sign1(&decrypted.plaintext[..0x400])
-        .map_err(NcaRomFsError::HeaderSign1)?;
-    if decrypted.metadata.content_type != NCA_CONTENT_TYPE_PROGRAM {
-        return Err(NcaRomFsError::UnsupportedFsType);
-    }
-
     let archive = Pfs0Archive::parse(source.as_ref()).map_err(|_| NcaRomFsError::SourceChanged)?;
-    for fs_idx in 0..decrypted.metadata.file_systems.len() {
-        let info = decrypted.metadata.file_systems[fs_idx];
-        if info.start_sector == 0 || info.end_sector <= info.start_sector {
-            continue;
-        }
-        let h_start = SECTION_HEADER_OFFSET + fs_idx * SECTION_HEADER_SIZE;
-        let h_end = h_start + SECTION_HEADER_SIZE;
-        let fs_header = &decrypted.plaintext[h_start..h_end];
-        let fs_meta = parse_romfs_fs_header_fields(fs_header)?;
-        if fs_meta.fs_type != NcaFsType::RomFs {
-            continue;
-        }
-        let section_offset = u64::from(info.start_sector)
-            .checked_mul(NCA_SECTOR_SIZE)
-            .ok_or(NcaRomFsError::SectionRangeInvalid)?;
-        let section_size = u64::from(info.end_sector - info.start_sector)
-            .checked_mul(NCA_SECTOR_SIZE)
-            .ok_or(NcaRomFsError::SectionRangeInvalid)?;
-        let ctr_key = match fs_meta.encryption_type {
-            NcaEncryptionType::None => None,
-            NcaEncryptionType::AesCtr => Some((
-                unwrap_ctr_key(&decrypted, Some(&archive), prod_keys_contents, title_keys_contents)?,
-                fs_meta.aes_ctr_upper_iv,
-            )),
-            other => return Err(NcaRomFsError::UnsupportedEncryption(other as u8)),
-        };
-        let romfs = NcaRomFsSource::open_section(nca, fs_header, section_offset, section_size, ctr_key)?;
-        return Ok(Some(Arc::new(romfs)));
-    }
-    Ok(None)
+    let pfs0_entry = archive
+        .entries()
+        .get(catalog_entry.package_entry_index)
+        .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
+    let nca_abs_offset = archive
+        .data_region_offset()
+        .checked_add(pfs0_entry.offset)
+        .ok_or(NcaRomFsError::SectionRangeInvalid)?;
+    open_program_nca_romfs_from_range(
+        source.clone(),
+        nca_abs_offset,
+        pfs0_entry.size,
+        Some(PackageTicketSource::Pfs0(&archive)),
+        prod_keys_contents,
+        title_keys_contents,
+    )
+}
+
+/// Open the Program NCA's `NcaFsType::RomFs` section (if present) directly over
+/// an owned thread-safe XCI/HFS0 archive source.
+pub fn open_program_nca_romfs_from_owned_xci(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
+    let record = select_program_record(cnmt, program_id_offset)
+        .map_err(|_| NcaRomFsError::MissingProgramRecord)?;
+    let catalog_entry = catalog
+        .find_content(&record.content_id)
+        .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
+    let inspection = XciReader::parse(source.as_ref()).map_err(|_| NcaRomFsError::SourceChanged)?;
+    let xci_entry = inspection
+        .secure_entries
+        .get(catalog_entry.package_entry_index)
+        .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
+    open_program_nca_romfs_from_range(
+        source.clone(),
+        xci_entry.absolute_offset,
+        xci_entry.size,
+        Some(PackageTicketSource::Xci(&inspection)),
+        prod_keys_contents,
+        title_keys_contents,
+    )
 }
 
 pub const fn abi_self_check() -> bool {

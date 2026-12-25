@@ -1027,13 +1027,15 @@ fn next_session_handle() -> Option<u64> {
 }
 
 fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
-    record_session_error(format!("{error:?}"));
+    let diag = crate::nca_filesystem::format_last_nca_open_diagnostic_suffix();
+    record_session_error(format!("{error:?}{diag}"));
     match error {
         AuthenticatedTitleRuntimeError::InvalidConfiguration => TITLE_SESSION_INVALID_ARGUMENT,
         AuthenticatedTitleRuntimeError::Memory(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Catalog(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::Xci(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Process(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ThreadPolicy(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::RomFs(_) => TITLE_SESSION_LOAD_FAILED,
@@ -1186,11 +1188,8 @@ pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
     }
 }
 
-/// Adaptive title creation. The same Rust-computed plan is passed directly to
-/// process-owned GuestMemory creation. A rejected plan closes the transferred
-/// descriptor and returns before NSP parsing or guest-memory construction.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+unsafe fn create_from_owned_fd_with_memory_sample(
+    is_xci: bool,
     owned_fd: i32,
     prod_keys: *const u8,
     prod_keys_size: usize,
@@ -1250,14 +1249,126 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
         return plan_status;
     }
 
+    if is_xci {
+        unsafe {
+            peanuts_title_session_create_from_xci_owned_fd(
+                owned_fd,
+                prod_keys,
+                prod_keys_size,
+                title_keys,
+                title_keys_size,
+                plan.guest_memory_budget_bytes,
+                output,
+            )
+        }
+    } else {
+        unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd(
+                owned_fd,
+                prod_keys,
+                prod_keys_size,
+                title_keys,
+                title_keys_size,
+                plan.guest_memory_budget_bytes,
+                output,
+            )
+        }
+    }
+}
+
+/// Adaptive title creation. The same Rust-computed plan is passed directly to
+/// process-owned GuestMemory creation. A rejected plan closes the transferred
+/// descriptor and returns before NSP parsing or guest-memory construction.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionCreateReport,
+    plan_output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
     unsafe {
-        peanuts_title_session_create_from_pfs0_owned_fd(
+        create_from_owned_fd_with_memory_sample(
+            false,
             owned_fd,
             prod_keys,
             prod_keys_size,
             title_keys,
             title_keys_size,
-            plan.guest_memory_budget_bytes,
+            total_memory_bytes,
+            available_memory_bytes,
+            memory_threshold_bytes,
+            low_memory,
+            low_ram_device,
+            output,
+            plan_output,
+        )
+    }
+}
+
+/// Adaptive XCI/HFS0 title creation sharing the exact same memory-budget plan
+/// and authentication pipeline as NSP/PFS0.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_create_from_xci_owned_fd_with_memory_sample(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionCreateReport,
+    plan_output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
+    unsafe {
+        create_from_owned_fd_with_memory_sample(
+            true,
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            total_memory_bytes,
+            available_memory_bytes,
+            memory_threshold_bytes,
+            low_memory,
+            low_ram_device,
+            output,
+            plan_output,
+        )
+    }
+}
+
+/// Load a complete XCI/HFS0 title and retain its process runtime.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_create_from_xci_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    guest_memory_budget_bytes: u64,
+    output: *mut PeanutsTitleSessionCreateReport,
+) -> i32 {
+    unsafe {
+        create_session_from_owned_fd_impl(
+            true,
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            guest_memory_budget_bytes,
             output,
         )
     }
@@ -1271,6 +1382,30 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
 /// readable byte ranges. output must point to one writable report structure.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    guest_memory_budget_bytes: u64,
+    output: *mut PeanutsTitleSessionCreateReport,
+) -> i32 {
+    unsafe {
+        create_session_from_owned_fd_impl(
+            false,
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            guest_memory_budget_bytes,
+            output,
+        )
+    }
+}
+
+unsafe fn create_session_from_owned_fd_impl(
+    is_xci: bool,
     owned_fd: i32,
     prod_keys: *const u8,
     prod_keys_size: usize,
@@ -1343,12 +1478,23 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
-    let runtime = match AuthenticatedTitleRuntime::load_from_owned_pfs0_source(
-        std::sync::Arc::new(source),
-        prod_key_bytes,
-        title_key_bytes,
-        config,
-    ) {
+    let source_arc = std::sync::Arc::new(source);
+    let runtime_result = if is_xci {
+        AuthenticatedTitleRuntime::load_from_owned_xci_source(
+            source_arc,
+            prod_key_bytes,
+            title_key_bytes,
+            config,
+        )
+    } else {
+        AuthenticatedTitleRuntime::load_from_owned_pfs0_source(
+            source_arc,
+            prod_key_bytes,
+            title_key_bytes,
+            config,
+        )
+    };
+    let runtime = match runtime_result {
         Ok(runtime) => runtime,
         Err(error) => {
             let status = runtime_error_status(&error);
@@ -1646,10 +1792,8 @@ pub unsafe extern "C" fn peanuts_title_session_guest_memory_revision(
     }
 }
 
-/// Fast header-only title readiness probe (no multi-GB SHA-256 hashing).
-/// Takes ownership of `owned_fd` and writes UTF-8 JSON into `output`.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_verify_title_readiness_pfs0_owned_fd(
+unsafe fn verify_title_readiness_owned_fd(
+    is_xci: bool,
     owned_fd: i32,
     prod_keys: *const u8,
     prod_keys_size: usize,
@@ -1688,11 +1832,19 @@ pub unsafe extern "C" fn peanuts_verify_title_readiness_pfs0_owned_fd(
         Ok(s) => s,
         Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
     };
-    let json = crate::title_program_loader::inspect_title_program_readiness_pfs0_json(
-        &source,
-        prod_key_bytes,
-        title_key_bytes,
-    );
+    let json = if is_xci {
+        crate::title_program_loader::inspect_title_program_readiness_xci_json(
+            &source,
+            prod_key_bytes,
+            title_key_bytes,
+        )
+    } else {
+        crate::title_program_loader::inspect_title_program_readiness_pfs0_json(
+            &source,
+            prod_key_bytes,
+            title_key_bytes,
+        )
+    };
     let bytes = json.as_bytes();
     let copy_len = bytes.len().min(output_capacity);
     unsafe {
@@ -1703,6 +1855,61 @@ pub unsafe extern "C" fn peanuts_verify_title_readiness_pfs0_owned_fd(
         TITLE_SESSION_INVALID_ARGUMENT
     } else {
         TITLE_SESSION_OK
+    }
+}
+
+/// Fast header-only title readiness probe (no multi-GB SHA-256 hashing).
+/// Takes ownership of `owned_fd` and writes UTF-8 JSON into `output`.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_verify_title_readiness_pfs0_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe {
+        verify_title_readiness_owned_fd(
+            false,
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            output,
+            output_capacity,
+            out_len,
+        )
+    }
+}
+
+/// Fast header-only XCI/HFS0 title readiness probe (no multi-GB SHA-256 hashing).
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_verify_title_readiness_xci_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe {
+        verify_title_readiness_owned_fd(
+            true,
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            output,
+            output_capacity,
+            out_len,
+        )
     }
 }
 

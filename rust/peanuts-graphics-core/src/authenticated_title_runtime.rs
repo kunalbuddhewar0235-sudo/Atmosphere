@@ -11,7 +11,8 @@
 //! arbitrary NSO bytes. Those values cannot bypass typed verification gates.
 
 use crate::cnmt_catalog::{
-    reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog,
+    reconcile_verified_cnmt_with_pfs0, reconcile_verified_cnmt_with_xci, CatalogValidationError,
+    VerifiedPackageCatalog,
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
@@ -57,10 +58,15 @@ use crate::guest_thread_create::{
 };
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::metadata_nca_loader::{
-    discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
+    discover_verified_cnmt_from_pfs0_package, discover_verified_cnmt_from_xci_package,
+    MetadataNcaDiscoveryError,
 };
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
-use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
+use crate::package::{
+    pfs0::{Pfs0Archive, Pfs0Error},
+    xci::{XciError, XciInspection, XciReader},
+    ReadAt,
+};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
 /// Default logical guest-memory budget. Backing pages are committed lazily;
@@ -79,6 +85,7 @@ pub enum AuthenticatedTitleRuntimeError {
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
     Pfs0(Pfs0Error),
+    Xci(XciError),
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
     NvDrv(NvDrvError),
@@ -294,6 +301,82 @@ impl AuthenticatedTitleRuntime {
         let loaded_program = coordinator.load_authenticated_program_nso_for_process(
             &token,
             package,
+            cnmt,
+            &catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            config.program_id_offset,
+            config.filesystem_index,
+            &config.npdm_entry_name,
+            &config.nso_entry_name,
+            config.module_base,
+        )?;
+
+        Self::publish_loaded_program(coordinator, token, loaded_program, &config)
+    }
+
+    /// Owned-source XCI/HFS0 counterpart to `load_from_owned_pfs0_source`.
+    /// Validates CardHeader, root HFS0, secure HFS0 hashed prefixes, metadata NCA
+    /// Sign1, CNMT reconciliation, Program NCA Sign1 + ExeFS HTree + NPDM ACID +
+    /// Sign2, and mounts any IVFC-verified RomFS section directly over `Arc<ReadAt>`.
+    pub fn load_from_owned_xci_source(
+        source: std::sync::Arc<dyn ReadAt + Send + Sync>,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        let cnmt = discover_verified_cnmt_from_xci_package(
+            source.as_ref(),
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+        let inspection =
+            XciReader::parse(source.as_ref()).map_err(AuthenticatedTitleRuntimeError::Xci)?;
+        let catalog = reconcile_verified_cnmt_with_xci(&inspection, &cnmt)?;
+        let program_id_offset = config.program_id_offset;
+        let mut runtime = Self::load_from_verified_xci_package(
+            &inspection,
+            &cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )?;
+        if let Some(romfs) = crate::nca_romfs::open_program_nca_romfs_from_owned_xci(
+            source,
+            &cnmt,
+            &catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+        )
+        .map_err(|error| AuthenticatedTitleRuntimeError::RomFs(format!("{error:?}")))?
+        {
+            runtime.attach_romfs(romfs)?;
+        }
+        Ok(runtime)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_verified_xci_package(
+        inspection: &XciInspection<'_>,
+        cnmt: &VerifiedCnmt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        let catalog: VerifiedPackageCatalog =
+            reconcile_verified_cnmt_with_xci(inspection, cnmt)?;
+        let memory = GuestMemory::new(config.guest_memory_budget_bytes)?;
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let token = coordinator.create_process(memory)?;
+
+        let loaded_program = coordinator.load_authenticated_program_nso_for_xci_process(
+            &token,
+            inspection,
             cnmt,
             &catalog,
             prod_keys_contents,

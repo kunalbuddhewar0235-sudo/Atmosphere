@@ -132,6 +132,9 @@ pub mod guest_scheduler;
 pub mod package;
 pub mod metadata_nca_loader;
 pub mod title_catalog;
+pub mod switch_ui_status;
+pub mod switch_ui_spirv;
+pub mod switch_ui;
 #[cfg(unix)]
 pub mod android_title_session;
 #[cfg(unix)]

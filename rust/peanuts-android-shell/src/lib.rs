@@ -8,15 +8,26 @@
 mod aaudio_sink;
 #[cfg(target_os = "android")]
 mod hid_bridge;
+#[cfg(target_os = "android")]
+mod ui_renderer;
 
 #[cfg(target_os = "android")]
 use aaudio_sink::{
     set_global_audio_muted, set_global_audio_paused, snapshot_audio_diagnostics, AAudioOutputSink,
 };
 #[cfg(target_os = "android")]
-use android_activity::{AndroidApp, MainEvent, PollEvent};
+use android_activity::input::{InputEvent, KeyAction, MotionAction};
+#[cfg(target_os = "android")]
+use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
+use peanuts_graphics_core::switch_ui_status::{
+    global_library_version, global_system_status, push_global_ui_action, set_global_library,
+    take_global_ui_action, BluetoothState, SystemStatusSnapshot, UiActionCode, UiGameEntry,
+    WifiConnectionState,
+};
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::switch_ui::{SwitchUiState, UiScreen, COL_BG};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, attach_title_audio_sink, clear_title_hid_touches,
@@ -340,6 +351,86 @@ pub extern "C" fn peanuts_android_shell_set_paused(paused: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn peanuts_android_shell_request_exit() {
     SHELL_EXIT_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Event-driven status update pushed by Android only on state change.
+/// Zero locks, zero allocations, never polled by the render loop.
+#[unsafe(no_mangle)]
+pub extern "C" fn peanuts_android_shell_update_system_status(
+    wifi_state: u8,
+    wifi_bars: u8,
+    bt_state: u8,
+    battery_pct: u8,
+    battery_charging: u8,
+    clock_minutes: u16,
+    prod_keys_loaded: u8,
+    title_keys_loaded: u8,
+    driver_is_turnip: u8,
+    gamepad_connected: u8,
+) {
+    global_system_status().update(SystemStatusSnapshot {
+        wifi_state: WifiConnectionState::from_u8(wifi_state),
+        wifi_bars: wifi_bars.min(3),
+        bluetooth_state: BluetoothState::from_u8(bt_state),
+        battery_pct: battery_pct.min(100),
+        battery_charging: battery_charging != 0,
+        clock_minutes: clock_minutes % 1440,
+        prod_keys_loaded: prod_keys_loaded != 0,
+        title_keys_loaded: title_keys_loaded != 0,
+        driver_is_turnip: driver_is_turnip != 0,
+        gamepad_connected: gamepad_connected != 0,
+    });
+}
+
+/// Push the scanned game library snapshot encoded as compact UTF-8 TSV lines:
+/// `title\tformat\tversion\tbadge\trrgbb\n`
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn peanuts_android_shell_set_library_tsv(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        set_global_library(Vec::new());
+        return;
+    }
+    let bounded = len.min(256 * 1024);
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, bounded) };
+    let text = String::from_utf8_lossy(bytes);
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let title = cols.next().unwrap_or("").trim();
+        if title.is_empty() {
+            continue;
+        }
+        let format = cols.next().unwrap_or("NSP").trim().to_owned();
+        let version = cols.next().unwrap_or("v0").trim().to_owned();
+        let badge = cols.next().unwrap_or("").trim().to_owned();
+        let hex = cols.next().unwrap_or("00e5ff").trim();
+        let rgb = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0x00e5ff);
+        entries.push(UiGameEntry {
+            title: title.to_owned(),
+            format,
+            version,
+            badge,
+            accent_rgba: [
+                ((rgb >> 16) & 0xff) as u8,
+                ((rgb >> 8) & 0xff) as u8,
+                (rgb & 0xff) as u8,
+                0xff,
+            ],
+        });
+        if entries.len() >= 128 {
+            break;
+        }
+    }
+    set_global_library(entries);
+}
+
+/// Atomically drain one pending UI action for the Android SAF/haptic bridge.
+#[unsafe(no_mangle)]
+pub extern "C" fn peanuts_android_shell_poll_ui_action() -> u64 {
+    take_global_ui_action().pack()
 }
 
 #[unsafe(no_mangle)]
@@ -844,6 +935,7 @@ struct ActiveVulkanWindow {
     audio_open_failed: bool,
     attached_audio_session: Option<u64>,
     pipeline_cache_path: Option<std::path::PathBuf>,
+    ui_renderer: Option<ui_renderer::SwitchUiVulkanRenderer>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -1206,6 +1298,8 @@ pub fn android_main(app: AndroidApp) {
     let mut frame_window_count = 0_u32;
     let mut frame_window_sum_us = 0_u64;
     let mut frame_window_max_us = 0_u32;
+    let mut switch_ui = SwitchUiState::new();
+    let mut last_ui_tick = Instant::now();
 
     push_shell_log(
         false,
@@ -1405,6 +1499,7 @@ pub fn android_main(app: AndroidApp) {
                                     audio_open_failed: false,
                                     attached_audio_session: None,
                                     pipeline_cache_path,
+                                    ui_renderer: None,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -1444,6 +1539,7 @@ pub fn android_main(app: AndroidApp) {
                 PollEvent::Main(MainEvent::LowMemory) => {
                     push_shell_log(true, "Android reported LowMemory inside Rust shell".to_owned());
                     if let Some(active) = active_vulkan_window.as_mut() {
+                        active.ui_renderer = None;
                         if let Some(executor) = active.graphics_executor.as_mut() {
                             executor.clear_pipelines();
                         }
@@ -1497,12 +1593,54 @@ pub fn android_main(app: AndroidApp) {
                             if let Ok(mut t) = telemetry().lock() {
                                 t.input_events = input_events_seen;
                             }
-                            hid_bridge::forward_android_input_event(
-                                input,
-                                current_session,
-                                surface_size,
-                                &mut hat_dpad_tracker,
-                            )
+                            let ui_active = current_session.is_none() || switch_ui.quick_menu_open;
+                            let consumed = match input {
+                                InputEvent::KeyEvent(key) if ui_active => {
+                                    let pressed = key.action() == KeyAction::Down;
+                                    let code = u32::from(key.key_code()) as i32;
+                                    switch_ui.handle_key(code, pressed)
+                                }
+                                InputEvent::MotionEvent(motion) if ui_active => {
+                                    if let Some(pointer) = motion.pointers().next() {
+                                        match motion.action() {
+                                            MotionAction::Down | MotionAction::PointerDown => {
+                                                switch_ui.handle_touch_down(pointer.x(), pointer.y())
+                                            }
+                                            MotionAction::Move => {
+                                                switch_ui.handle_touch_move(pointer.x(), pointer.y())
+                                            }
+                                            MotionAction::Up | MotionAction::PointerUp => {
+                                                switch_ui.handle_touch_up(pointer.x(), pointer.y())
+                                            }
+                                            _ => false,
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            };
+                            if let Some(action) = switch_ui.take_action() {
+                                match action.code {
+                                    UiActionCode::ToggleMute => {
+                                        set_global_audio_muted(action.arg != 0);
+                                    }
+                                    UiActionCode::ExitToHome => {
+                                        SHELL_EXIT_REQUESTED.store(true, Ordering::Release);
+                                    }
+                                    _ => push_global_ui_action(action),
+                                }
+                            }
+                            if consumed {
+                                InputStatus::Handled
+                            } else {
+                                hid_bridge::forward_android_input_event(
+                                    input,
+                                    current_session,
+                                    surface_size,
+                                    &mut hat_dpad_tracker,
+                                )
+                            }
                         }) {}
                     }
                 }
@@ -1662,22 +1800,54 @@ pub fn android_main(app: AndroidApp) {
                     }
                 } else if !live_stage_failed {
                     let has_live_session = backend.active_session_handle().is_some();
-                    // Never draw the bring-up triangle or emit fake vsync ticks over an active game session.
-                    let present_result = if has_live_session {
-                        active._gpu.present_clear_frame(clear)
-                    } else {
-                        match (
-                            active.graphics_executor.as_mut(),
-                            active.bringup_batch.as_ref(),
-                        ) {
-                            (Some(executor), Some(batch)) => {
-                                active._gpu.present_graphics_draws(clear, executor, batch)
+                    if has_live_session {
+                        switch_ui.set_screen(UiScreen::InGame);
+                    } else if switch_ui.screen == UiScreen::InGame {
+                        switch_ui.set_screen(UiScreen::HomeCarousel);
+                    }
+                    let lib_ver = global_library_version();
+                    if lib_ver != switch_ui.library_version_seen {
+                        let entries = peanuts_graphics_core::switch_ui_status::copy_global_library();
+                        switch_ui.set_games(entries, lib_ver);
+                    }
+                    let now_tick = Instant::now();
+                    let dt = now_tick.duration_since(last_ui_tick).as_secs_f32();
+                    last_ui_tick = now_tick;
+                    let sys_status = global_system_status().load();
+                    switch_ui.fps_milli = telemetry().lock().map(|t| t.fps_milli).unwrap_or(0);
+                    switch_ui.tick(dt, sys_status);
+                    let swap_ext = active._gpu.swapchain_info().map(|s| s.extent);
+                    let (sw_w, sw_h) = swap_ext
+                        .map(|e| (e.width as f32, e.height as f32))
+                        .unwrap_or((1920.0, 1080.0));
+                    let ui_verts = switch_ui.build_frame(sw_w, sw_h, sys_status);
+                    let bg_clear = if has_live_session { clear } else { COL_BG };
+                    let mem_props = active._gpu.memory_properties();
+                    let dev_arc = active._gpu.device().clone();
+                    let present_result = active
+                        ._gpu
+                        .present_frame_with_recorder_tracked(bg_clear, |cmd, fmt, rp, ext| {
+                            if active.ui_renderer.is_none() {
+                                match ui_renderer::SwitchUiVulkanRenderer::new(
+                                    dev_arc.clone(),
+                                    mem_props,
+                                    fmt,
+                                    rp,
+                                ) {
+                                    Ok(r) => active.ui_renderer = Some(r),
+                                    Err(err) => {
+                                        push_shell_log(true, format!("Switch UI Vulkan init failed: {err:?}"));
+                                        return Ok(());
+                                    }
+                                }
                             }
-                            _ => active._gpu.present_clear_frame(clear),
-                        }
-                    };
+                            if let Some(renderer) = active.ui_renderer.as_mut() {
+                                renderer.record_draw(cmd, fmt, rp, ext, ui_verts)?;
+                            }
+                            Ok(())
+                        });
                     match present_result {
-                        Ok(SwapchainPresentStatus::Presented) => {
+                        Ok(outcome) if outcome.status == SwapchainPresentStatus::Presented => {
                             record_frame_timing(
                                 &mut frame_window_start,
                                 &mut frame_window_count,
@@ -1687,11 +1857,11 @@ pub fn android_main(app: AndroidApp) {
                                 false,
                             );
                         }
-                        Ok(SwapchainPresentStatus::Suboptimal | SwapchainPresentStatus::OutOfDate) => {
+                        Ok(_) => {
                             need_recreate = true;
                         }
                         Err(error) => {
-                            push_shell_log(true, format!("Vulkan frame submission/present failed: {error:?}"));
+                            push_shell_log(true, format!("Vulkan frame submission/present failed: {:?}", error.error));
                             need_recreate = true;
                         }
                     }

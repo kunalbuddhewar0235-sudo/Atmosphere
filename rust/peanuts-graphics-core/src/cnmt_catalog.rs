@@ -12,6 +12,7 @@ use crate::{
     cnmt_title_loader::VerifiedCnmt,
     package::{
         pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
+        xci::{XciContentSource, XciError, XciInspection},
         ReadAt, SourceReadError,
     },
     sha256::Sha256,
@@ -234,6 +235,7 @@ pub enum CatalogValidationError {
     },
     AllocationFailure,
     PackageSource(Pfs0Error),
+    XciSource(XciError),
     PackageEntryChanged,
 }
 
@@ -299,6 +301,31 @@ impl VerifiedPackageCatalog {
         package
             .entry_source(&entry.name)
             .map_err(CatalogValidationError::PackageSource)
+    }
+
+    /// Opens a previously reconciled NCA entry inside an XCI secure partition.
+    pub fn open_xci_entry<'source>(
+        &self,
+        inspection: &XciInspection<'source>,
+        content_id: &[u8; 16],
+    ) -> Result<XciContentSource<'source>, CatalogValidationError> {
+        let matched = self
+            .find_content(content_id)
+            .ok_or(CatalogValidationError::PackageEntryChanged)?;
+        let entry = inspection
+            .secure_entries
+            .get(matched.package_entry_index)
+            .ok_or(CatalogValidationError::PackageEntryChanged)?;
+
+        if entry.size != matched.size
+            || decode_canonical_nca_name(entry.name.as_bytes()) != Some(matched.content_id)
+        {
+            return Err(CatalogValidationError::PackageEntryChanged);
+        }
+
+        inspection
+            .content_source(&entry.name)
+            .map_err(CatalogValidationError::XciSource)
     }
 
     /// Uses a bounded 1 MiB default for sequential NCA hashing. This is a
@@ -492,13 +519,9 @@ struct SafeContentState {
     duplicate_package_entry: bool,
 }
 
-/// Reconciles all content rows from a digest-verified CNMT against the NCA
-/// entries in a parsed outer PFS0 archive. No NCA payload bytes are read here.
-/// The result contains only indices and declared sizes; use open_entry to
-/// obtain a bounded source after the package source is revalidated.
-pub fn reconcile_verified_cnmt_with_pfs0(
-    package: &Pfs0Archive<'_>,
+fn reconcile_verified_cnmt_with_entries(
     cnmt: &VerifiedCnmt,
+    package_entries: &[(&str, u64)],
 ) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
     // `VerifiedCnmt` can only be produced after Meta NCA Sign1, FsHeader hash,
     // and HTree section verification. Retail CNMT trailing 0x20-byte digests
@@ -511,7 +534,6 @@ pub fn reconcile_verified_cnmt_with_pfs0(
         return Err(CatalogValidationError::MetadataRecordCountMismatch);
     }
 
-    let package_entries = package.entries();
     if package_entries.len() > CATALOG_MAXIMUM_PACKAGE_ENTRIES {
         return Err(CatalogValidationError::TooManyPackageEntries);
     }
@@ -532,11 +554,11 @@ pub fn reconcile_verified_cnmt_with_pfs0(
         });
     }
 
-    for (entry_index, entry) in package_entries.iter().enumerate() {
-        if entry.size == 0 || entry.name.len() != CATALOG_NCA_NAME_BYTES {
+    for (entry_index, &(name, size)) in package_entries.iter().enumerate() {
+        if size == 0 || name.len() != CATALOG_NCA_NAME_BYTES {
             continue;
         }
-        let Some(content_id) = decode_canonical_nca_name(entry.name.as_bytes()) else {
+        let Some(content_id) = decode_canonical_nca_name(name.as_bytes()) else {
             continue;
         };
         let Some(state) = content_by_id.get_mut(&content_id) else {
@@ -574,21 +596,16 @@ pub fn reconcile_verified_cnmt_with_pfs0(
             return Err(CatalogValidationError::DuplicatePackageEntry { record_index });
         }
 
-        let entry = package_entries
+        let &(_name, entry_size) = package_entries
             .get(package_entry_index)
             .ok_or(CatalogValidationError::PackageEntryChanged)?;
-        if entry.size != record.size {
+        if entry_size != record.size {
             return Err(CatalogValidationError::ContentSizeMismatch {
                 record_index,
                 expected: record.size,
-                actual: entry.size,
+                actual: entry_size,
             });
         }
-
-        // Validate that this exact source can still produce a bounded view.
-        package
-            .entry_source(&entry.name)
-            .map_err(CatalogValidationError::PackageSource)?;
 
         verified_entries.push(VerifiedPackageContentEntry {
             record_index,
@@ -602,6 +619,56 @@ pub fn reconcile_verified_cnmt_with_pfs0(
     Ok(VerifiedPackageCatalog {
         entries: verified_entries,
     })
+}
+
+/// Reconciles all content rows from a digest-verified CNMT against the NCA
+/// entries in a parsed outer PFS0 archive. No NCA payload bytes are read here.
+/// The result contains only indices and declared sizes; use open_entry to
+/// obtain a bounded source after the package source is revalidated.
+pub fn reconcile_verified_cnmt_with_pfs0(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
+    let entries: Vec<(&str, u64)> = package
+        .entries()
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.size))
+        .collect();
+    let catalog = reconcile_verified_cnmt_with_entries(cnmt, &entries)?;
+    for matched in catalog.entries() {
+        let entry = package
+            .entries()
+            .get(matched.package_entry_index)
+            .ok_or(CatalogValidationError::PackageEntryChanged)?;
+        package
+            .entry_source(&entry.name)
+            .map_err(CatalogValidationError::PackageSource)?;
+    }
+    Ok(catalog)
+}
+
+/// Reconciles all content rows from a verified CNMT against the NCA entries
+/// in a parsed XCI secure HFS0 partition. No full NCA payload bytes are read here.
+pub fn reconcile_verified_cnmt_with_xci(
+    inspection: &XciInspection<'_>,
+    cnmt: &VerifiedCnmt,
+) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
+    let entries: Vec<(&str, u64)> = inspection
+        .secure_entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.size))
+        .collect();
+    let catalog = reconcile_verified_cnmt_with_entries(cnmt, &entries)?;
+    for matched in catalog.entries() {
+        let entry = inspection
+            .secure_entries
+            .get(matched.package_entry_index)
+            .ok_or(CatalogValidationError::PackageEntryChanged)?;
+        inspection
+            .content_source(&entry.name)
+            .map_err(CatalogValidationError::XciSource)?;
+    }
+    Ok(catalog)
 }
 
 /// Formats one 16-byte content ID as the canonical 32-hex-digit .nca name.
@@ -1242,5 +1309,63 @@ mod tests {
         assert_eq!(result.error, CATALOG_OK);
         assert_eq!(result.content_record_count, 0);
         assert_eq!(result.matched_content_record_count, 0);
+    }
+
+    #[test]
+    fn reconciles_verified_cnmt_with_xci_and_opens_entry() {
+        use crate::package::xci::{
+            XciReader, CARD_HEADER_OFFSET, CARD_HEADER_SIZE, EXPECTED_ROOT_HFS0_OFFSET,
+            GAMECARD_PAGE_SIZE,
+        };
+        fn make_hfs0(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut strings = Vec::new();
+            let mut table = Vec::new();
+            let mut data = Vec::new();
+            for (name, bytes) in entries {
+                let name_offset = strings.len() as u32;
+                strings.extend_from_slice(name.as_bytes());
+                strings.push(0);
+                table.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                table.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                table.extend_from_slice(&name_offset.to_le_bytes());
+                table.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                table.extend_from_slice(&[0u8; 8]);
+                table.extend_from_slice(&crate::sha256::digest(bytes));
+                data.extend_from_slice(bytes);
+            }
+            let mut archive = Vec::new();
+            archive.extend_from_slice(b"HFS0");
+            archive.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            archive.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+            archive.extend_from_slice(&table);
+            archive.extend_from_slice(&strings);
+            archive.extend_from_slice(&data);
+            archive
+        }
+
+        let id = content_id(0x71);
+        let payload = b"xci-program-nca-payload";
+        let name = canonical_name(id);
+        let secure = make_hfs0(&[(name.as_str(), payload)]);
+        let root = make_hfs0(&[("secure", &secure)]);
+        let root_header_size = (16 + 64 + "secure".len() + 1) as u64;
+        let root_hash = crate::sha256::digest(&root[..root_header_size as usize]);
+        let mut image = vec![0u8; (EXPECTED_ROOT_HFS0_OFFSET as usize) + root.len()];
+        let card = &mut image[CARD_HEADER_OFFSET as usize..CARD_HEADER_OFFSET as usize + CARD_HEADER_SIZE];
+        card[0x100..0x104].copy_from_slice(b"HEAD");
+        card[0x130..0x138].copy_from_slice(&(EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE).to_le_bytes());
+        card[0x138..0x140].copy_from_slice(&root_header_size.to_le_bytes());
+        card[0x140..0x160].copy_from_slice(&root_hash);
+        image[EXPECTED_ROOT_HFS0_OFFSET as usize..].copy_from_slice(&root);
+
+        let src = SliceSource::new(&image);
+        let inspection = XciReader::parse(&src).unwrap();
+        let cnmt = verified_cnmt(vec![record_with_hash(0x71, payload)]);
+        let catalog = reconcile_verified_cnmt_with_xci(&inspection, &cnmt).unwrap();
+        let entry = catalog.open_xci_entry(&inspection, &id).unwrap();
+        let mut out = vec![0u8; payload.len()];
+        entry.read_exact_at(0, &mut out, payload.len() as u64).unwrap();
+        assert_eq!(out, payload);
     }
 }

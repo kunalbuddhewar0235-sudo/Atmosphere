@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -174,6 +175,13 @@ void peanuts_android_shell_set_paused(uint32_t paused);
 void peanuts_android_shell_request_exit();
 size_t peanuts_android_shell_copy_logs(uint8_t* out_ptr, size_t out_cap);
 size_t peanuts_android_shell_copy_status(uint8_t* out_ptr, size_t out_cap);
+void peanuts_android_shell_update_system_status(
+    uint8_t wifi_state, uint8_t wifi_bars, uint8_t bt_state,
+    uint8_t battery_pct, uint8_t battery_charging, uint16_t clock_minutes,
+    uint8_t prod_keys_loaded, uint8_t title_keys_loaded,
+    uint8_t driver_is_turnip, uint8_t gamepad_connected);
+void peanuts_android_shell_set_library_tsv(const uint8_t* ptr, size_t len);
+uint64_t peanuts_android_shell_poll_ui_action();
 }
 
 namespace {
@@ -412,4 +420,45 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_requestRustShellExit(
     JNIEnv*, jobject) {
     peanuts_android_shell_request_exit();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_updateRustShellSystemStatus(
+    JNIEnv*, jobject, jint wifiState, jint wifiBars, jint btState,
+    jint batteryPct, jboolean batteryCharging, jint clockMinutes,
+    jboolean prodKeysLoaded, jboolean titleKeysLoaded,
+    jboolean driverIsTurnip, jboolean gamepadConnected) {
+    peanuts_android_shell_update_system_status(
+        static_cast<uint8_t>(wifiState < 0 ? 0 : wifiState),
+        static_cast<uint8_t>(wifiBars < 0 ? 0 : wifiBars),
+        static_cast<uint8_t>(btState < 0 ? 0 : btState),
+        static_cast<uint8_t>(batteryPct < 0 ? 0 : batteryPct),
+        batteryCharging == JNI_TRUE ? 1u : 0u,
+        static_cast<uint16_t>(clockMinutes < 0 ? 0 : clockMinutes),
+        prodKeysLoaded == JNI_TRUE ? 1u : 0u,
+        titleKeysLoaded == JNI_TRUE ? 1u : 0u,
+        driverIsTurnip == JNI_TRUE ? 1u : 0u,
+        gamepadConnected == JNI_TRUE ? 1u : 0u);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setRustShellLibraryTsv(
+    JNIEnv* env, jobject, jstring tsv) {
+    if (tsv == nullptr) {
+        peanuts_android_shell_set_library_tsv(nullptr, 0);
+        return;
+    }
+    const char* chars = env->GetStringUTFChars(tsv, nullptr);
+    if (chars == nullptr) {
+        return;
+    }
+    peanuts_android_shell_set_library_tsv(
+        reinterpret_cast<const uint8_t*>(chars), std::strlen(chars));
+    env->ReleaseStringUTFChars(tsv, chars);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_pollRustShellUiAction(
+    JNIEnv*, jobject) {
+    return static_cast<jlong>(peanuts_android_shell_poll_ui_action());
 }

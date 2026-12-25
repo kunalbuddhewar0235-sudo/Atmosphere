@@ -241,9 +241,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_planGuestMemory(
     }
 }
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleSessionFromPfs0(
-    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+namespace {
+jstring createAuthenticatedTitleSessionImpl(
+    JNIEnv* env, bool isXci, jint fileDescriptor, jbyteArray prodKeysArray,
     jbyteArray titleKeysArray, jlong totalMemoryBytes, jlong availableMemoryBytes,
     jlong memoryThresholdBytes, jboolean lowMemory, jboolean lowRamDevice) {
     std::uint64_t createdHandle = 0;
@@ -276,18 +276,31 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
 
         PeanutsTitleSessionCreateReport report{};
         PeanutsGuestMemoryBudgetReport memoryPlan{};
-        const std::int32_t status = peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
-            ownedFd.release(),
-            prodKeys.bytes.data(), prodKeys.bytes.size(),
-            titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
-            titleKeys.bytes.size(),
-            static_cast<std::uint64_t>(totalMemoryBytes),
-            static_cast<std::uint64_t>(availableMemoryBytes),
-            static_cast<std::uint64_t>(memoryThresholdBytes),
-            lowMemory == JNI_TRUE ? 1U : 0U,
-            lowRamDevice == JNI_TRUE ? 1U : 0U,
-            &report,
-            &memoryPlan);
+        const std::int32_t status = isXci
+            ? peanuts_title_session_create_from_xci_owned_fd_with_memory_sample(
+                ownedFd.release(),
+                prodKeys.bytes.data(), prodKeys.bytes.size(),
+                titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+                titleKeys.bytes.size(),
+                static_cast<std::uint64_t>(totalMemoryBytes),
+                static_cast<std::uint64_t>(availableMemoryBytes),
+                static_cast<std::uint64_t>(memoryThresholdBytes),
+                lowMemory == JNI_TRUE ? 1U : 0U,
+                lowRamDevice == JNI_TRUE ? 1U : 0U,
+                &report,
+                &memoryPlan)
+            : peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+                ownedFd.release(),
+                prodKeys.bytes.data(), prodKeys.bytes.size(),
+                titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+                titleKeys.bytes.size(),
+                static_cast<std::uint64_t>(totalMemoryBytes),
+                static_cast<std::uint64_t>(availableMemoryBytes),
+                static_cast<std::uint64_t>(memoryThresholdBytes),
+                lowMemory == JNI_TRUE ? 1U : 0U,
+                lowRamDevice == JNI_TRUE ? 1U : 0U,
+                &report,
+                &memoryPlan);
 
         createdHandle = report.session_handle;
         if (status != 0 || report.abi_version != 1 || report.status != 0 ||
@@ -307,6 +320,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
 
         std::ostringstream json;
         json << "{\"ok\":true,\"stage\":\"authenticatedTitleSessionCreate\""
+             << ",\"format\":\"" << (isXci ? "XCI" : "PFS0") << "\""
              << ",\"status\":0,\"sessionHandle\":\"" << report.session_handle << "\""
              << ",\"programId\":\"" << std::hex << std::setw(16) << std::setfill('0')
              << report.program_id << "\""
@@ -332,6 +346,27 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
         return makeJsonString(env,
             R"({"ok":false,"stage":"authenticatedTitleSessionCreate","error":"nativeException"})");
     }
+}
+} // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleSessionFromPfs0(
+    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+    jbyteArray titleKeysArray, jlong totalMemoryBytes, jlong availableMemoryBytes,
+    jlong memoryThresholdBytes, jboolean lowMemory, jboolean lowRamDevice) {
+    return createAuthenticatedTitleSessionImpl(
+        env, false, fileDescriptor, prodKeysArray, titleKeysArray,
+        totalMemoryBytes, availableMemoryBytes, memoryThresholdBytes, lowMemory, lowRamDevice);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleSessionFromXci(
+    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+    jbyteArray titleKeysArray, jlong totalMemoryBytes, jlong availableMemoryBytes,
+    jlong memoryThresholdBytes, jboolean lowMemory, jboolean lowRamDevice) {
+    return createAuthenticatedTitleSessionImpl(
+        env, true, fileDescriptor, prodKeysArray, titleKeysArray,
+        totalMemoryBytes, availableMemoryBytes, memoryThresholdBytes, lowMemory, lowRamDevice);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -723,9 +758,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSes
     }
 }
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_verifyTitleReadinessFromPfs0(
-    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+namespace {
+jstring verifyTitleReadinessImpl(
+    JNIEnv* env, bool isXci, jint fileDescriptor, jbyteArray prodKeysArray,
     jbyteArray titleKeysArray) {
     try {
         if (fileDescriptor < 0) {
@@ -748,12 +783,19 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_verifyTitleReadinessFromP
         }
         std::vector<std::uint8_t> buffer(8192, 0);
         std::size_t outLen = 0;
-        const std::int32_t status = peanuts_verify_title_readiness_pfs0_owned_fd(
-            ownedFd.release(),
-            prodKeys.bytes.data(), prodKeys.bytes.size(),
-            titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
-            titleKeys.bytes.size(),
-            buffer.data(), buffer.size(), &outLen);
+        const std::int32_t status = isXci
+            ? peanuts_verify_title_readiness_xci_owned_fd(
+                ownedFd.release(),
+                prodKeys.bytes.data(), prodKeys.bytes.size(),
+                titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+                titleKeys.bytes.size(),
+                buffer.data(), buffer.size(), &outLen)
+            : peanuts_verify_title_readiness_pfs0_owned_fd(
+                ownedFd.release(),
+                prodKeys.bytes.data(), prodKeys.bytes.size(),
+                titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+                titleKeys.bytes.size(),
+                buffer.data(), buffer.size(), &outLen);
         if (outLen > 0 && outLen <= buffer.size()) {
             return makeJsonString(env,
                 std::string(reinterpret_cast<const char*>(buffer.data()), outLen));
@@ -765,4 +807,19 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_verifyTitleReadinessFromP
         return makeJsonString(env,
             R"({"ok":false,"stage":"titleReadinessException","detail":"nativeException"})");
     }
+}
+} // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_verifyTitleReadinessFromPfs0(
+    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+    jbyteArray titleKeysArray) {
+    return verifyTitleReadinessImpl(env, false, fileDescriptor, prodKeysArray, titleKeysArray);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_verifyTitleReadinessFromXci(
+    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+    jbyteArray titleKeysArray) {
+    return verifyTitleReadinessImpl(env, true, fileDescriptor, prodKeysArray, titleKeysArray);
 }
