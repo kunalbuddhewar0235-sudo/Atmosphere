@@ -912,6 +912,27 @@ mod tests {
     }
 
     #[test]
+    fn stale_ubo_batch_is_retained_when_backend_cancellation_fails() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch_with_uniforms(&limits, &mut backend).unwrap().is_some());
+
+        backend.active = false;
+        backend.fail_next_cancellation = true;
+        assert!(coord.prepare_next_batch_with_uniforms(&limits, &mut backend).is_err());
+        assert!(coord.has_queued());
+        assert_eq!(coord.queued_session_handle(), Some(42));
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        assert!(coord.prepare_next_batch_with_uniforms(&limits, &mut backend).unwrap().is_none());
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
     fn stale_queued_batch_is_cancelled_when_active_session_changes() {
         let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
         let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
