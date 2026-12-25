@@ -1722,7 +1722,9 @@ mod android {
 
             let snapshots: Vec<Option<&GuestRenderTargetMemorySnapshot>> = draw_resources
                 .iter()
-                .map(|entry| entry.as_ref().and_then(|resources| resources.render_targets.as_ref()))
+                .map(|entry| entry.as_ref().and_then(|resources| {
+                    resources.render_targets.as_ref().map(Arc::as_ref)
+                }))
                 .collect();
             let pass_plan = plan_guest_render_target_passes(&snapshots)
                 .map_err(|_| unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
@@ -1859,7 +1861,7 @@ mod android {
                 Vec::with_capacity(draw_resources.len());
 
             for (draw_index, snapshot) in snapshots.iter().enumerate() {
-                let snapshot = snapshot.copied()
+                let snapshot = snapshot.as_ref().copied()
                     .ok_or_else(|| unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
                 if snapshot.colors.len() != 1 {
                     return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
