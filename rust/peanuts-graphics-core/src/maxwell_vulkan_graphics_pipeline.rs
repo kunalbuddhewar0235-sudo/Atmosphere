@@ -261,7 +261,7 @@ pub fn translate_guest_viewport_scissor(
     extent: vk::Extent2D,
 ) -> Result<GuestViewportScissorState, VulkanGraphicsPlanError> {
     if extent.width == 0 || extent.height == 0 {
-        return Err(VulkanGraphicsPlanError::InvalidViewportExtent);
+        return Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform);
     }
     let transform = state.viewport_transforms[0];
     let transform_values = [
@@ -2771,23 +2771,6 @@ impl VulkanGraphicsDrawExecutor {
             }
         }
 
-        let viewport = [vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: extent.width as f32,
-            height: extent.height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        }];
-        let scissor = [vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent,
-        }];
-        unsafe {
-            self.device.cmd_set_viewport(command_buffer, 0, &viewport);
-            self.device.cmd_set_scissor(command_buffer, 0, &scissor);
-        }
-
         let staging_handle = self.upload_buffer.buffer;
         for ((draw, res_opt), prep) in batch.draws.iter().zip(per_draw.iter()).zip(prepared.iter()) {
             let uniform_bindings: Vec<u8> =
@@ -2808,6 +2791,13 @@ impl VulkanGraphicsDrawExecutor {
             } else {
                 (None, None)
             };
+            let raster_state = translate_guest_viewport_scissor(&draw.render_state, extent)?;
+            let viewport = [raster_state.viewport];
+            let scissor = [raster_state.scissor];
+            unsafe {
+                self.device.cmd_set_viewport(command_buffer, 0, &viewport);
+                self.device.cmd_set_scissor(command_buffer, 0, &scissor);
+            }
             let (pipeline_layout, pipeline) = self.ensure_pipeline_with_color_formats_and_stencil(
                 &draw.plan,
                 color_formats,
