@@ -651,6 +651,91 @@ mod tests {
     }
 
     #[test]
+    fn translates_b197_cull_front_face_and_global_blend_into_vulkan_state() {
+        let mut state = MaxwellSubchannelPipelineState::default();
+        assert!(apply_one(&mut state, METHOD_OGL_SET_CULL, 1).unwrap());
+        assert!(apply_one(&mut state, METHOD_OGL_SET_FRONT_FACE, 0x0900).unwrap());
+        assert!(apply_one(&mut state, METHOD_OGL_SET_CULL_FACE, 0x0405).unwrap());
+
+        assert!(apply_one(&mut state, METHOD_SET_BLEND_COLOR_OP, 0x8006).unwrap());
+        assert!(apply_one(&mut state, METHOD_SET_BLEND_COLOR_SOURCE_COEFF, 0x4302).unwrap());
+        assert!(apply_one(&mut state, METHOD_SET_BLEND_COLOR_DEST_COEFF, 0x4303).unwrap());
+        assert!(apply_one(&mut state, METHOD_SET_BLEND_BASE, 1).unwrap());
+
+        let raster = state.to_vk_raster_state(1).unwrap();
+        assert_eq!(raster.cull_mode, vk::CullModeFlags::BACK);
+        assert_eq!(raster.front_face, vk::FrontFace::CLOCKWISE);
+        assert_eq!(raster.color_attachments.len(), 1);
+        let blend = raster.color_attachments[0];
+        assert!(blend.blend_enable);
+        assert_eq!(blend.color_blend_op, vk::BlendOp::ADD);
+        assert_eq!(blend.src_color_blend_factor, vk::BlendFactor::SRC_ALPHA);
+        assert_eq!(blend.dst_color_blend_factor, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        // No separate alpha state means the alpha channel mirrors color blending.
+        assert_eq!(blend.src_alpha_blend_factor, vk::BlendFactor::SRC_ALPHA);
+        assert_eq!(blend.dst_alpha_blend_factor, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+    }
+
+    #[test]
+    fn translates_mrt_blend_overrides_and_rejects_partial_or_unknown_factors() {
+        let mut state = MaxwellSubchannelPipelineState::default();
+        assert!(apply_one(&mut state, METHOD_SET_BLEND_BASE, 1).unwrap());
+        assert!(apply_one(&mut state, METHOD_SET_BLEND_BASE + 4, 1).unwrap());
+        assert!(apply_one(
+            &mut state,
+            METHOD_SET_BLEND_COLOR_OP,
+            0x8006,
+        ).unwrap());
+        assert!(apply_one(
+            &mut state,
+            METHOD_SET_BLEND_COLOR_SOURCE_COEFF,
+            0x4001,
+        ).unwrap());
+        assert!(apply_one(
+            &mut state,
+            METHOD_SET_BLEND_COLOR_DEST_COEFF,
+            0x4000,
+        ).unwrap());
+
+        // RT1 overrides the color equation while RT0 inherits the global
+        // equation. RT1 also enables a separate alpha equation.
+        let rt1 = METHOD_SET_BLEND_PER_TARGET_BASE + METHOD_SET_BLEND_PER_TARGET_STRIDE;
+        assert!(apply_one(&mut state, rt1 + 0x04, 0x800b).unwrap());
+        assert!(apply_one(&mut state, rt1 + 0x08, 0x4302).unwrap());
+        assert!(apply_one(&mut state, rt1 + 0x0c, 0x4303).unwrap());
+        assert!(apply_one(&mut state, rt1 + 0x00, 1).unwrap());
+        assert!(apply_one(&mut state, rt1 + 0x10, 0x8006).unwrap());
+        assert!(apply_one(&mut state, rt1 + 0x14, 0x4001).unwrap());
+        assert!(apply_one(&mut state, rt1 + 0x18, 0x4000).unwrap());
+
+        let raster = state.to_vk_raster_state(2).unwrap();
+        assert_eq!(raster.color_attachments.len(), 2);
+        assert_eq!(raster.color_attachments[0].color_blend_op, vk::BlendOp::ADD);
+        assert_eq!(raster.color_attachments[1].color_blend_op, vk::BlendOp::REVERSE_SUBTRACT);
+        assert_eq!(raster.color_attachments[1].alpha_blend_op, vk::BlendOp::ADD);
+        assert_eq!(raster.color_attachments[1].src_alpha_blend_factor, vk::BlendFactor::ONE);
+        assert_eq!(raster.color_attachments[1].dst_alpha_blend_factor, vk::BlendFactor::ZERO);
+
+        let mut partial = MaxwellSubchannelPipelineState::default();
+        assert!(apply_one(&mut partial, METHOD_SET_BLEND_BASE, 1).unwrap());
+        assert!(apply_one(&mut partial, METHOD_SET_BLEND_COLOR_OP, 0x8006).unwrap());
+        assert_eq!(
+            partial.to_vk_raster_state(1),
+            Err(MaxwellPipelineStateError::IncompleteRasterState),
+        );
+
+        let mut unsupported = MaxwellSubchannelPipelineState::default();
+        assert!(apply_one(&mut unsupported, METHOD_SET_BLEND_BASE, 1).unwrap());
+        assert!(apply_one(&mut unsupported, METHOD_SET_BLEND_COLOR_OP, 0x8006).unwrap());
+        assert!(apply_one(&mut unsupported, METHOD_SET_BLEND_COLOR_SOURCE_COEFF, 0xdead).unwrap());
+        assert!(apply_one(&mut unsupported, METHOD_SET_BLEND_COLOR_DEST_COEFF, 0x4000).unwrap());
+        assert_eq!(
+            unsupported.to_vk_raster_state(1),
+            Err(MaxwellPipelineStateError::UnsupportedBlendFactor(0xdead)),
+        );
+    }
+
+    #[test]
     fn rejects_invalid_depth_func_and_incomplete_cbuf_bind() {
         let mut s = MaxwellSubchannelPipelineState::default();
         assert_eq!(
