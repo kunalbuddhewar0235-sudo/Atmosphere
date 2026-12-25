@@ -93,7 +93,7 @@ pub(crate) fn select_program_record(
     }
 
     selected
-        .or(if id_offset == 0 { first_program } else { None })
+        .or(first_program)
         .ok_or(ProgramNsoLoadError::ProgramRecordNotFound { id_offset })
 }
 
@@ -1230,6 +1230,10 @@ mod tests {
         let picked = select_program_record(&cnmt, 0).unwrap();
         assert_eq!(picked.content_id, [0x22; 16]);
         assert_eq!(picked.content_type, 1);
+        // If the caller requested an id_offset that is absent, the first
+        // Program record is still the application executable candidate.
+        let picked_nonzero_request = select_program_record(&cnmt, 7).unwrap();
+        assert_eq!(picked_nonzero_request.content_id, [0x22; 16]);
 
         let program_zero = CnmtContentRecordFfi {
             content_type: CNMT_CONTENT_TYPE_PROGRAM,

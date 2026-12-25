@@ -98,6 +98,24 @@ impl<'a> XciInspection<'a> {
         self.secure_entries.iter().filter(|entry| entry.is_nca()).count()
     }
 
+    /// Expose the authenticated secure-partition HFS0 files through the common
+    /// bounded package-catalog interface. The returned archive borrows the
+    /// original XCI source and uses absolute offsets; it never materializes an
+    /// NCA and includes secure-partition ticket entries for rights-ID lookup.
+    pub fn secure_package_archive(&self) -> Result<Pfs0Archive<'a>, Pfs0Error> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(self.secure_entries.len())
+            .map_err(|_| Pfs0Error::AllocationFailure)?;
+        for entry in &self.secure_entries {
+            entries.push(Pfs0Entry {
+                name: entry.name.clone(),
+                offset: entry.absolute_offset,
+                size: entry.size,
+            });
+        }
+        Pfs0Archive::from_external_entries(self.source, entries)
+    }
+
     pub fn content_source<'b>(
         &'b self,
         entry_name: &str,

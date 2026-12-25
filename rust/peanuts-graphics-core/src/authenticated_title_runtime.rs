@@ -57,8 +57,11 @@ use crate::guest_thread_create::{
 };
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::metadata_nca_loader::{
-    discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
+    discover_verified_cnmt_from_pfs0_package, discover_verified_cnmt_from_xci_inspection,
+    MetadataNcaDiscoveryError,
 };
+use crate::package::xci::{XciError, XciReader};
+use crate::nca_romfs::open_program_nca_romfs_from_owned_package;
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
@@ -79,6 +82,8 @@ pub enum AuthenticatedTitleRuntimeError {
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
     Pfs0(Pfs0Error),
+    XciPackage(Pfs0Error),
+    Xci(XciError),
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
     NvDrv(NvDrvError),
@@ -248,6 +253,55 @@ impl AuthenticatedTitleRuntime {
         // Fail closed if a RomFS section exists and fails IVFC/header validation.
         if let Some(romfs) = crate::nca_romfs::open_program_nca_romfs_from_owned_pfs0(
             source,
+            &cnmt,
+            &catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+        )
+        .map_err(|error| AuthenticatedTitleRuntimeError::RomFs(format!("{error:?}")))?
+        {
+            runtime.attach_romfs(romfs)?;
+        }
+        Ok(runtime)
+    }
+
+    /// Load an XCI title through the same authenticated Program NCA loader
+    /// used for NSP. The secure HFS0 index is projected into a zero-copy
+    /// package catalog so Program NCA, .tik, ExeFS and RomFS all address the
+    /// original XCI file. Only bounded headers/metadata are parsed; launch does
+    /// not SHA-256 the entire multi-GB Program NCA.
+    pub fn load_from_owned_xci_source(
+        source: std::sync::Arc<dyn ReadAt + Send + Sync>,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        let inspection = XciReader::parse(source.as_ref())
+            .map_err(AuthenticatedTitleRuntimeError::Xci)?;
+        let cnmt = discover_verified_cnmt_from_xci_inspection(
+            &inspection,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+        let package = inspection.secure_package_archive()
+            .map_err(AuthenticatedTitleRuntimeError::XciPackage)?;
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)?;
+
+        let program_id_offset = config.program_id_offset;
+        let mut runtime = Self::load_from_verified_package(
+            &package,
+            &cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )?;
+        if let Some(romfs) = open_program_nca_romfs_from_owned_package(
+            source,
+            &package,
             &cnmt,
             &catalog,
             prod_keys_contents,

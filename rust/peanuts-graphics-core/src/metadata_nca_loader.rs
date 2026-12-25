@@ -17,7 +17,7 @@ use crate::{
     },
     package::{
         pfs0::{Pfs0Archive, Pfs0Error},
-        xci::{XciError, XciReader},
+        xci::{XciError, XciInspection, XciReader},
         ReadAt,
     },
 };
@@ -128,6 +128,20 @@ pub fn discover_verified_cnmt_from_xci_package(
     filesystem_index: usize,
 ) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
     let inspection = XciReader::parse(source).map_err(MetadataNcaDiscoveryError::Xci)?;
+    discover_verified_cnmt_from_xci_inspection(
+        &inspection, prod_keys_contents, title_keys_contents, filesystem_index,
+    )
+}
+
+/// Authenticate CNMT metadata using an already validated XCI inspection so the
+/// title-launch path can reuse the same secure-partition index for Program,
+/// ticket and RomFS lookup rather than parsing/hash-walking the card twice.
+pub fn discover_verified_cnmt_from_xci_inspection(
+    inspection: &XciInspection<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
     let mut selected: Option<VerifiedCnmt> = None;

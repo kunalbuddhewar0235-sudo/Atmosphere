@@ -580,24 +580,35 @@ pub fn open_program_nca_romfs_from_owned_pfs0(
     title_keys_contents: Option<&[u8]>,
     program_id_offset: u8,
 ) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
+    let archive = Pfs0Archive::parse(source.as_ref()).map_err(|_| NcaRomFsError::SourceChanged)?;
+    open_program_nca_romfs_from_owned_package(
+        source, &archive, cnmt, catalog, prod_keys_contents, title_keys_contents, program_id_offset,
+    )
+}
+
+/// Open the Program NCA RomFS using a prevalidated package view. This also
+/// supports XCI secure HFS0 entries projected into Pfs0Archive without copying.
+pub fn open_program_nca_romfs_from_owned_package(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    archive: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
     let record = select_program_record(cnmt, program_id_offset)
         .map_err(|_| NcaRomFsError::MissingProgramRecord)?;
     let catalog_entry = catalog
         .find_content(&record.content_id)
         .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
-    let (nca_abs_offset, pfs0_size) = {
-        let archive =
-            Pfs0Archive::parse(source.as_ref()).map_err(|_| NcaRomFsError::SourceChanged)?;
-        let pfs0_entry = archive
-            .entries()
-            .get(catalog_entry.package_entry_index)
-            .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
-        let abs = archive
-            .data_region_offset()
-            .checked_add(pfs0_entry.offset)
-            .ok_or(NcaRomFsError::SectionRangeInvalid)?;
-        (abs, pfs0_entry.size)
-    };
+    let pfs0_entry = archive
+        .entries()
+        .get(catalog_entry.package_entry_index)
+        .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
+    let (nca_abs_offset, pfs0_size) = archive
+        .entry_absolute_range(&pfs0_entry.name)
+        .map_err(|_| NcaRomFsError::ProgramNotFoundInPackage)?;
     let nca = OwnedRangeReadAt::new(source.clone(), nca_abs_offset, pfs0_size)?;
 
     let header_key =
@@ -614,7 +625,6 @@ pub fn open_program_nca_romfs_from_owned_pfs0(
         return Err(NcaRomFsError::UnsupportedFsType);
     }
 
-    let archive = Pfs0Archive::parse(source.as_ref()).map_err(|_| NcaRomFsError::SourceChanged)?;
     for fs_idx in 0..decrypted.metadata.file_systems.len() {
         let info = decrypted.metadata.file_systems[fs_idx];
         if info.start_sector == 0 || info.end_sector <= info.start_sector {
