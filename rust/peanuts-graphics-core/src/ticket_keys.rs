@@ -595,6 +595,47 @@ mod tests {
     }
 
     #[test]
+    fn fake_signed_ticket_decrypts_with_rights_id_generation_minus_one_titlekek() {
+        use aes::{
+            cipher::{Array, BlockCipherEncrypt, KeyInit},
+            Aes128,
+        };
+
+        let title_key_revision_0d = [0x0du8; 16];
+        let wrong_adjacent_revision_0e = [0x0eu8; 16];
+        let expected_title_key = [0x42u8; 16];
+
+        // Build an encrypted common title key using titlekek_0d. Supplying a
+        // deliberately different titlekek_0e ensures this exercises the
+        // generation-to-revision conversion, not just the parser helper.
+        let mut key_array = Array::from(title_key_revision_0d);
+        let cipher = Aes128::new(&key_array);
+        key_array.as_mut_slice().zeroize();
+        let mut encrypted_title_key = Array::from(expected_title_key);
+        cipher.encrypt_block(&mut encrypted_title_key);
+
+        let mut bytes = make_parsed_common_ticket(0, [0xff; 8], 0x0e);
+        let body_offset = crate::ticket::TicketSignatureType::Rsa2048Sha256.envelope_size();
+        bytes[body_offset + 0x40..body_offset + 0x50]
+            .copy_from_slice(encrypted_title_key.as_slice());
+        encrypted_title_key.as_mut_slice().zeroize();
+
+        let ticket = crate::ticket::parse_ticket(&bytes).unwrap();
+        let encode = |key: &[u8; 16]| {
+            key.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        };
+        let key_file = format!(
+            "ticket_commonkey_0d={}\nticket_commonkey_0e={}\n",
+            encode(&title_key_revision_0d),
+            encode(&wrong_adjacent_revision_0e),
+        );
+
+        let decrypted = decrypt_common_ticket_title_key_from_parsed(&ticket, key_file.as_bytes())
+            .unwrap();
+        assert_eq!(decrypted.as_bytes(), &expected_title_key);
+    }
+
+    #[test]
     fn maps_common_key_ids_to_master_key_revisions() {
         assert_eq!(master_key_revision_from_common_key_id(0), 0);
         assert_eq!(master_key_revision_from_common_key_id(1), 0);
