@@ -148,7 +148,7 @@ impl OwnedGuestRenderTargetImage {
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let memory_type = (0..memory_properties.memory_type_count)
             .find(|index| {
-                (requirements.memory_type_bits & (1u32 << index)) != 0
+                (requirements.memory_type_bits & (1u32 << *index)) != 0
                     && memory_properties.memory_types[*index as usize]
                         .property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             });
