@@ -491,18 +491,18 @@ impl GuestGpuMemoryMap {
             resolved.push((object.guest_region_identity, guest_cpu_address));
         }
 
-        // All mapping, access, generation, region and revision checks above
-        // have succeeded. The following writes operate on ranges already
-        // validated under the same exclusive GuestMemory borrow.
+        // Build the complete transaction before GuestMemory is mutated.
+        // GuestMemory reserves every missing backing page and checks all
+        // revision increments before committing any attachment bytes.
+        let mut batch = Vec::new();
+        batch.try_reserve_exact(writes.len())
+            .map_err(|_| GuestGpuMemoryMapError::AllocationFailure)?;
         for (write, (region_identity, guest_cpu_address)) in
             writes.iter().zip(resolved.into_iter())
         {
-            guest_memory.write_with_revision_in_region(
-                region_identity,
-                guest_cpu_address,
-                write.bytes,
-            )?;
+            batch.push((region_identity, guest_cpu_address, write.bytes));
         }
+        guest_memory.write_batch_in_regions(&batch)?;
         Ok(())
     }
 
