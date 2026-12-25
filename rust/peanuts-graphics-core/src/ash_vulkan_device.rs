@@ -1680,6 +1680,723 @@ mod android {
             self.present_frame_with_recorder_tracked(clear_color, |_, _, _, _| Ok(()))
         }
 
+        /// Execute guest draws against their translated guest color/depth
+        /// attachments. Target changes are preserved in submission order
+        /// (including A -> B -> A), and the last guest color target is blitted
+        /// to the Android swapchain. Readback buffers and framebuffer/image
+        /// pins remain owned by this device until the fence-gated title
+        /// writeback path explicitly retires them.
+        pub fn present_guest_render_target_draws_tracked(
+            &mut self,
+            executor: &mut VulkanGraphicsDrawExecutor,
+            mut texture_cache: Option<&mut VulkanTextureCache>,
+            target_cache: &mut GuestRenderTargetImageCache,
+            batch: &StagedGraphicsDrawBatch,
+            draw_resources: &[Option<StagedGuestDrawResources>],
+            native_buffers: &[NativeGpuBufferBinding],
+        ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
+            let unsubmitted = |error: vk::Result| super::SwapchainPresentError {
+                error,
+                submitted: false,
+            };
+            if batch.draws.is_empty() {
+                return self.present_clear_frame_tracked([0.0, 0.0, 0.0, 1.0]);
+            }
+            if self.guest_render_target_in_flight.is_some() {
+                return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+            }
+            if draw_resources.len() != batch.draws.len()
+                || draw_resources.iter().any(Option::is_none)
+            {
+                return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+            }
+            if batch.draws.len() > 4096 {
+                return Err(unsubmitted(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+            }
+
+            let snapshots: Vec<Option<&GuestRenderTargetMemorySnapshot>> = draw_resources
+                .iter()
+                .map(|entry| entry.as_ref().and_then(|resources| resources.render_targets.as_ref()))
+                .collect();
+            let pass_plan = plan_guest_render_target_passes(&snapshots)
+                .map_err(|_| unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
+            if pass_plan.is_empty() {
+                return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+            }
+
+            let swapchain = self.swapchain.as_ref()
+                .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+            let swapchain_image_count = swapchain.images.len();
+            if swapchain_image_count == 0 {
+                return Err(unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED));
+            }
+            let swapchain_format = swapchain.info.format;
+            let swapchain_extent = swapchain.info.extent;
+            let swapchain_format_features = unsafe {
+                self.instance.get_physical_device_format_properties(
+                    self.physical_device, swapchain_format,
+                ).optimal_tiling_features
+            };
+            if !swapchain_format_features.contains(
+                vk::FormatFeatureFlags::BLIT_DST | vk::FormatFeatureFlags::TRANSFER_DST,
+            ) {
+                return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+            }
+
+            if let Err(error) = Self::validate_native_batch_for_live_frame(batch, native_buffers) {
+                return Err(unsubmitted(match error {
+                    VulkanGraphicsExecutorError::Vulkan(result) => result,
+                    _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                }));
+            }
+
+            // Resolve each draw's texture/sampler resources before recording.
+            // Texture uploads use their own bounded synchronous upload path;
+            // the resulting descriptor images remain cache-owned until device
+            // teardown (the existing cache lease rules continue to apply).
+            let mut uploaded_textures: Vec<Vec<GuestSampledTextureBinding>> =
+                Vec::with_capacity(draw_resources.len());
+            for resources in draw_resources.iter().flatten() {
+                let mut bindings = Vec::new();
+                if !resources.textures.is_empty() {
+                    let cache = texture_cache.as_deref_mut()
+                        .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+                    bindings.reserve(resources.textures.len());
+                    for texture in &resources.textures {
+                        let (image_view, _, _) = cache.get_or_upload_image_2d(
+                            texture.session_identity,
+                            texture.source_identity,
+                            texture.tic_words,
+                            texture.content_revision,
+                            &texture.guest_bytes,
+                        ).map_err(|error| match error {
+                            TextureUploadError::Vulkan(result) => unsubmitted(result),
+                            TextureUploadError::NoCompatibleMemoryType
+                            | TextureUploadError::TextureCacheFull
+                            | TextureUploadError::SamplerCacheFull
+                            | TextureUploadError::UploadBudgetExceeded => {
+                                unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+                            }
+                            _ => unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
+                        })?;
+                        let sampler = cache.get_or_create_sampler(texture.tsc_words)
+                            .map_err(|error| match error {
+                                TextureUploadError::Vulkan(result) => unsubmitted(result),
+                                TextureUploadError::SamplerCacheFull => {
+                                    unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+                                }
+                                _ => unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
+                            })?;
+                        bindings.push(GuestSampledTextureBinding {
+                            slot: texture.slot,
+                            image_view,
+                            sampler,
+                            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        });
+                    }
+                }
+                uploaded_textures.push(bindings);
+            }
+
+            let cbuf_vecs: Vec<Vec<GuestConstantBufferUpload<'_>>> = draw_resources
+                .iter()
+                .map(|entry| {
+                    entry.as_ref().map_or_else(Vec::new, |resources| {
+                        resources.constant_buffers.iter().map(|constant_buffer| {
+                            GuestConstantBufferUpload {
+                                binding: constant_buffer.binding,
+                                bytes: constant_buffer.bytes.as_slice(),
+                            }
+                        }).collect()
+                    })
+                })
+                .collect();
+            let per_draw: Vec<Option<FrameDrawResourceBinding<'_>>> = draw_resources
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| entry.as_ref().map(|resources| FrameDrawResourceBinding {
+                    guest_shaders: &resources.shaders,
+                    constant_buffers: &cbuf_vecs[index],
+                    textures: &uploaded_textures[index],
+                    depth_state: resources.depth_state,
+                }))
+                .collect();
+
+            let mut colors: Vec<GuestColorTargetFrameLease> = Vec::new();
+            let mut depths: Vec<GuestDepthTargetFrameLease> = Vec::new();
+            let mut draw_attachment_indices: Vec<(usize, Option<usize>)> =
+                Vec::with_capacity(draw_resources.len());
+
+            for (draw_index, snapshot) in snapshots.iter().enumerate() {
+                let snapshot = snapshot.copied()
+                    .ok_or_else(|| unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
+                if snapshot.colors.len() != 1 {
+                    return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+                }
+                let color_snapshot = &snapshot.colors[0];
+                let color_format = color_snapshot.target.format.vk_format;
+                let color_features = unsafe {
+                    self.instance.get_physical_device_format_properties(
+                        self.physical_device, color_format,
+                    ).optimal_tiling_features
+                };
+                let required_color_features = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                    | vk::FormatFeatureFlags::TRANSFER_SRC
+                    | vk::FormatFeatureFlags::TRANSFER_DST
+                    | vk::FormatFeatureFlags::BLIT_SRC;
+                if !color_features.contains(required_color_features) {
+                    return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                }
+
+                let color_index = if let Some(index) = colors.iter().position(|entry| {
+                    entry.snapshot.identity == color_snapshot.identity
+                        && entry.snapshot.content_revision == color_snapshot.content_revision
+                        && entry.snapshot.target == color_snapshot.target
+                }) {
+                    index
+                } else {
+                    let image = target_cache.get_or_create_color(
+                        draw_resources[draw_index].as_ref().unwrap().shaders.session_identity,
+                        color_snapshot.target,
+                        color_snapshot.identity,
+                        color_snapshot.content_revision,
+                    ).map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
+                    let mut transfer = GuestRenderTargetTransferBuffer::new(
+                        Arc::clone(&self.device),
+                        &self.memory_properties,
+                        color_snapshot.linear_bytes.len(),
+                    ).map_err(unsubmitted)?;
+                    transfer.write(&color_snapshot.linear_bytes).map_err(unsubmitted)?;
+                    colors.push(GuestColorTargetFrameLease {
+                        snapshot: color_snapshot.clone(),
+                        image,
+                        transfer,
+                    });
+                    colors.len() - 1
+                };
+
+                let depth_index = if let Some(depth_snapshot) = snapshot.depth.as_ref() {
+                    // Combined depth/stencil guest encodings need separate
+                    // aspect unpack/pack rules. Reject them until those rules
+                    // are implemented; never reinterpret packed D24S8 bytes
+                    // as a depth-only transfer.
+                    if depth_snapshot.target.format.has_stencil
+                        || !depth_snapshot.target.format.has_depth
+                        || !matches!(
+                            depth_snapshot.target.format.vk_format,
+                            vk::Format::D16_UNORM | vk::Format::D32_SFLOAT
+                        )
+                    {
+                        return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                    }
+                    let depth_features = unsafe {
+                        self.instance.get_physical_device_format_properties(
+                            self.physical_device, depth_snapshot.target.format.vk_format,
+                        ).optimal_tiling_features
+                    };
+                    if !depth_features.contains(
+                        vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+                            | vk::FormatFeatureFlags::TRANSFER_SRC
+                            | vk::FormatFeatureFlags::TRANSFER_DST,
+                    ) {
+                        return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                    }
+                    if let Some(index) = depths.iter().position(|entry| {
+                        entry.snapshot.identity == depth_snapshot.identity
+                            && entry.snapshot.content_revision == depth_snapshot.content_revision
+                            && entry.snapshot.target == depth_snapshot.target
+                    }) {
+                        Some(index)
+                    } else {
+                        let color_extent = colors[color_index].image.extent();
+                        let image = target_cache.get_or_create_depth(
+                            draw_resources[draw_index].as_ref().unwrap().shaders.session_identity,
+                            depth_snapshot.target,
+                            depth_snapshot.identity,
+                            depth_snapshot.content_revision,
+                            color_extent,
+                        ).map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
+                        let mut transfer = GuestRenderTargetTransferBuffer::new(
+                            Arc::clone(&self.device),
+                            &self.memory_properties,
+                            depth_snapshot.linear_bytes.len(),
+                        ).map_err(unsubmitted)?;
+                        transfer.write(&depth_snapshot.linear_bytes).map_err(unsubmitted)?;
+                        depths.push(GuestDepthTargetFrameLease {
+                            snapshot: depth_snapshot.clone(),
+                            image,
+                            transfer,
+                        });
+                        Some(depths.len() - 1)
+                    }
+                } else {
+                    None
+                };
+
+                let draw_state = draw_resources[draw_index].as_ref().unwrap();
+                if draw_state.depth_state.is_some_and(|state| {
+                    state.depth_test_enable || state.depth_write_enable
+                }) && depth_index.is_none() {
+                    return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+                }
+                if let Some(index) = depth_index {
+                    if depths[index].image.extent() != colors[color_index].image.extent() {
+                        return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+                    }
+                }
+                draw_attachment_indices.push((color_index, depth_index));
+            }
+
+            let mut framebuffers = Vec::with_capacity(pass_plan.len());
+            for pass in &pass_plan {
+                let (color_index, depth_index) = draw_attachment_indices[pass.source_draw_index];
+                let depth_image = depth_index.map(|index| Arc::clone(&depths[index].image));
+                let framebuffer = OwnedGuestRenderTargetFramebuffer::create(
+                    Arc::clone(&self.device),
+                    Arc::clone(&colors[color_index].image),
+                    depth_image,
+                ).map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
+                framebuffers.push(framebuffer);
+            }
+            let final_color_index = draw_attachment_indices[
+                pass_plan.last().unwrap().source_draw_index
+            ].0;
+
+            let frame_sync = self.frame_sync.as_mut()
+                .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+            if frame_sync.in_flight_fence == vk::Fence::null() {
+                return Err(unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED));
+            }
+            unsafe {
+                self.device.wait_for_fences(
+                    &[frame_sync.in_flight_fence], true, u64::MAX,
+                ).map_err(unsubmitted)?;
+            }
+            let acquired = match unsafe {
+                swapchain.loader.acquire_next_image(
+                    swapchain.handle, u64::MAX, frame_sync.image_available, vk::Fence::null(),
+                )
+            } {
+                Ok(result) => result,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    return Ok(super::SwapchainPresentOutcome {
+                        status: super::SwapchainPresentStatus::OutOfDate,
+                        submitted: false,
+                    });
+                }
+                Err(error) => return Err(unsubmitted(error)),
+            };
+            let (image_index, acquire_suboptimal) = acquired;
+            let swapchain_image = *swapchain.images.get(image_index as usize)
+                .ok_or_else(|| unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT))?;
+            let render_finished = *swapchain.render_finished_semaphores
+                .get(image_index as usize)
+                .ok_or_else(|| unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT))?;
+
+            let record_result = (|| -> Result<(), vk::Result> {
+                unsafe {
+                    self.device.reset_command_pool(
+                        frame_sync.command_pool, vk::CommandPoolResetFlags::empty(),
+                    )?;
+                    self.device.begin_command_buffer(
+                        frame_sync.command_buffer, &vk::CommandBufferBeginInfo::default(),
+                    )?;
+                }
+
+                // Every target image is fully initialized by the following
+                // transfer, so UNDEFINED is the correct discard old-layout
+                // when the cache reuses an image from a previous completed
+                // frame. A target is uploaded once per unique identity/revision
+                // even when the command stream switches A -> B -> A.
+                let mut upload_barriers = Vec::with_capacity(colors.len() + depths.len());
+                for color in &colors {
+                    upload_barriers.push(vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(color.image.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1).layer_count(1))
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE));
+                }
+                for depth in &depths {
+                    upload_barriers.push(vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(depth.image.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .level_count(1).layer_count(1))
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE));
+                }
+                self.device.cmd_pipeline_barrier(
+                    frame_sync.command_buffer,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[], &[], &upload_barriers,
+                );
+
+                for color in &colors {
+                    let extent = color.image.extent();
+                    let region = [vk::BufferImageCopy::default()
+                        .buffer_offset(0)
+                        .buffer_row_length(0)
+                        .buffer_image_height(0)
+                        .image_subresource(vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0).base_array_layer(0).layer_count(1))
+                        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                        .image_extent(vk::Extent3D {
+                            width: extent.width, height: extent.height, depth: 1,
+                        })];
+                    self.device.cmd_copy_buffer_to_image(
+                        frame_sync.command_buffer,
+                        color.transfer.buffer,
+                        color.image.image(),
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+                for depth in &depths {
+                    let extent = depth.image.extent();
+                    let region = [vk::BufferImageCopy::default()
+                        .buffer_offset(0)
+                        .buffer_row_length(0)
+                        .buffer_image_height(0)
+                        .image_subresource(vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .mip_level(0).base_array_layer(0).layer_count(1))
+                        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                        .image_extent(vk::Extent3D {
+                            width: extent.width, height: extent.height, depth: 1,
+                        })];
+                    self.device.cmd_copy_buffer_to_image(
+                        frame_sync.command_buffer,
+                        depth.transfer.buffer,
+                        depth.image.image(),
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+
+                let mut attachment_barriers = Vec::with_capacity(colors.len() + depths.len());
+                for color in &colors {
+                    attachment_barriers.push(vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(color.image.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1).layer_count(1))
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE));
+                }
+                for depth in &depths {
+                    attachment_barriers.push(vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(depth.image.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .level_count(1).layer_count(1))
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE));
+                }
+                self.device.cmd_pipeline_barrier(
+                    frame_sync.command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::DependencyFlags::BY_REGION,
+                    &[], &[], &attachment_barriers,
+                );
+
+                for (pass_index, pass) in pass_plan.iter().enumerate() {
+                    let framebuffer = &framebuffers[pass_index];
+                    let begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(framebuffer.render_pass())
+                        .framebuffer(framebuffer.framebuffer())
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: framebuffer.extent(),
+                        });
+                    unsafe {
+                        self.device.cmd_begin_render_pass(
+                            frame_sync.command_buffer, &begin, vk::SubpassContents::INLINE,
+                        );
+                    }
+                    let segment_batch = StagedGraphicsDrawBatch {
+                        draws: batch.draws[pass.draw_range.clone()].to_vec(),
+                        staging_bytes: Vec::new(),
+                    };
+                    let segment_bindings = &per_draw[pass.draw_range.clone()];
+                    let limits = self.graphics_limits;
+                    let record = if pass_index == 0 {
+                        executor.record_frame_draws_with_resources(
+                            frame_sync.command_buffer,
+                            framebuffer.color_target().format(),
+                            framebuffer.render_pass(),
+                            framebuffer.extent(),
+                            &segment_batch,
+                            &limits,
+                            segment_bindings,
+                            Some(native_buffers),
+                        )
+                    } else {
+                        executor.record_frame_draws_with_resources_continued(
+                            frame_sync.command_buffer,
+                            framebuffer.color_target().format(),
+                            framebuffer.render_pass(),
+                            framebuffer.extent(),
+                            &segment_batch,
+                            &limits,
+                            segment_bindings,
+                            Some(native_buffers),
+                        )
+                    };
+                    unsafe {
+                        self.device.cmd_end_render_pass(frame_sync.command_buffer);
+                    }
+                    record.map_err(|error| match error {
+                        VulkanGraphicsExecutorError::Vulkan(result) => result,
+                        _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    })?;
+                }
+
+                let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+                let mut readback_barriers = Vec::with_capacity(colors.len() + depths.len());
+                for color in &colors {
+                    readback_barriers.push(vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(color.image.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1).layer_count(1))
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ));
+                }
+                for depth in &depths {
+                    readback_barriers.push(vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(depth.image.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .level_count(1).layer_count(1))
+                        .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ));
+                }
+                self.device.cmd_pipeline_barrier(
+                    frame_sync.command_buffer,
+                    attachment_stages,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[], &[], &readback_barriers,
+                );
+                for color in &colors {
+                    let extent = color.image.extent();
+                    let region = [vk::BufferImageCopy::default()
+                        .buffer_offset(0)
+                        .buffer_row_length(0)
+                        .buffer_image_height(0)
+                        .image_subresource(vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(0).base_array_layer(0).layer_count(1))
+                        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                        .image_extent(vk::Extent3D {
+                            width: extent.width, height: extent.height, depth: 1,
+                        })];
+                    self.device.cmd_copy_image_to_buffer(
+                        frame_sync.command_buffer,
+                        color.image.image(),
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        color.transfer.buffer,
+                        &region,
+                    );
+                }
+                for depth in &depths {
+                    let extent = depth.image.extent();
+                    let region = [vk::BufferImageCopy::default()
+                        .buffer_offset(0)
+                        .buffer_row_length(0)
+                        .buffer_image_height(0)
+                        .image_subresource(vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .mip_level(0).base_array_layer(0).layer_count(1))
+                        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                        .image_extent(vk::Extent3D {
+                            width: extent.width, height: extent.height, depth: 1,
+                        })];
+                    self.device.cmd_copy_image_to_buffer(
+                        frame_sync.command_buffer,
+                        depth.image.image(),
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        depth.transfer.buffer,
+                        &region,
+                    );
+                }
+
+                let source_image = colors[final_color_index].image.image();
+                let source_extent = colors[final_color_index].image.extent();
+                let swapchain_to_transfer = [vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(swapchain_image)
+                    .subresource_range(vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1).layer_count(1))
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+                self.device.cmd_pipeline_barrier(
+                    frame_sync.command_buffer,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[], &[], &swapchain_to_transfer,
+                );
+                let blit = [vk::ImageBlit::default()
+                    .src_subresource(vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(0).base_array_layer(0).layer_count(1))
+                    .src_offsets([
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: source_extent.width as i32,
+                            y: source_extent.height as i32,
+                            z: 1,
+                        },
+                    ])
+                    .dst_subresource(vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .mip_level(0).base_array_layer(0).layer_count(1))
+                    .dst_offsets([
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: swapchain_extent.width as i32,
+                            y: swapchain_extent.height as i32,
+                            z: 1,
+                        },
+                    ])];
+                self.device.cmd_blit_image(
+                    frame_sync.command_buffer,
+                    source_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    swapchain_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &blit,
+                    vk::Filter::NEAREST,
+                );
+                let swapchain_to_present = [vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(swapchain_image)
+                    .subresource_range(vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1).layer_count(1))
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::empty())];
+                self.device.cmd_pipeline_barrier(
+                    frame_sync.command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[], &[], &swapchain_to_present,
+                );
+                unsafe { self.device.end_command_buffer(frame_sync.command_buffer)?; }
+                Ok(())
+            })();
+
+            if let Err(error) = record_result {
+                let recovery = frame_sync.recover_after_acquire_failure();
+                return Err(unsubmitted(recovery.err().unwrap_or(error)));
+            }
+            if let Err(error) = unsafe { self.device.reset_fences(&[frame_sync.in_flight_fence]) } {
+                let recovery = frame_sync.recover_after_acquire_failure();
+                return Err(unsubmitted(recovery.err().unwrap_or(error)));
+            }
+            let wait_semaphores = [frame_sync.image_available];
+            let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+            let command_buffers = [frame_sync.command_buffer];
+            let signal_semaphores = [render_finished];
+            let submit = [vk::SubmitInfo::default()
+                .wait_semaphores(&wait_semaphores)
+                .wait_dst_stage_mask(&wait_stages)
+                .command_buffers(&command_buffers)
+                .signal_semaphores(&signal_semaphores)];
+            if let Err(error) = unsafe {
+                self.device.queue_submit(self.graphics_queue, &submit, frame_sync.in_flight_fence)
+            } {
+                let recovery = frame_sync.recover_after_acquire_failure();
+                return Err(unsubmitted(recovery.err().unwrap_or(error)));
+            }
+
+            self.guest_render_target_in_flight = Some(GuestRenderTargetFrameLease {
+                framebuffers,
+                colors,
+                depths,
+                final_color_index,
+            });
+            let swapchains = [swapchain.handle];
+            let image_indices = [image_index];
+            let present_waits = [render_finished];
+            let present_info = vk::PresentInfoKHR::default()
+                .wait_semaphores(&present_waits)
+                .swapchains(&swapchains)
+                .image_indices(&image_indices);
+            match unsafe { swapchain.loader.queue_present(self.present_queue, &present_info) } {
+                Ok(present_suboptimal) => Ok(super::SwapchainPresentOutcome {
+                    status: if acquire_suboptimal || present_suboptimal {
+                        super::SwapchainPresentStatus::Suboptimal
+                    } else {
+                        super::SwapchainPresentStatus::Presented
+                    },
+                    submitted: true,
+                }),
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(super::SwapchainPresentOutcome {
+                    status: super::SwapchainPresentStatus::OutOfDate,
+                    submitted: true,
+                }),
+                Err(error) => Err(super::SwapchainPresentError {
+                    error,
+                    submitted: true,
+                }),
+            }
+        }
+
+        fn validate_native_batch_for_live_frame(
+            batch: &StagedGraphicsDrawBatch,
+            native_buffers: &[NativeGpuBufferBinding],
+        ) -> Result<(), VulkanGraphicsExecutorError> {
+            VulkanGraphicsDrawExecutor::validate_native_batch(batch, native_buffers)
+        }
+
         /// Executes one validated, staged Maxwell graphics draw batch inside
         /// the swapchain color render pass and presents via FIFO, returning
         /// explicitly whether `vkQueueSubmit` accepted the batch.
