@@ -1972,10 +1972,35 @@ impl VulkanGraphicsDrawExecutor {
         depth_state: Option<GraphicsPipelineDepthState>,
         depth_format: Option<vk::Format>,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
+        self.ensure_pipeline_with_color_formats_and_stencil(
+            plan, color_formats, render_pass, vertex_module, vertex_digest,
+            fragment_module, fragment_digest, uniform_bindings, ubo_set_layout,
+            texture_slots, sampler_set_layout, depth_state, depth_format, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_pipeline_with_color_formats_and_stencil(
+        &mut self,
+        plan: &VulkanDrawCommandPlan,
+        color_formats: &[vk::Format],
+        render_pass: vk::RenderPass,
+        vertex_module: vk::ShaderModule,
+        vertex_digest: [u8; 32],
+        fragment_module: vk::ShaderModule,
+        fragment_digest: [u8; 32],
+        uniform_bindings: &[u8],
+        ubo_set_layout: Option<vk::DescriptorSetLayout>,
+        texture_slots: &[u16],
+        sampler_set_layout: Option<vk::DescriptorSetLayout>,
+        depth_state: Option<GraphicsPipelineDepthState>,
+        depth_format: Option<vk::Format>,
+        stencil_state: Option<GraphicsPipelineStencilState>,
+    ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
         if color_formats.is_empty() || color_formats.len() > crate::maxwell_render_target::MAX_GUEST_COLOR_TARGETS {
             return Err(VulkanGraphicsPlanError::GuestFragmentOutputMissingTarget(0).into());
         }
-        let key = compute_pipeline_cache_key_full_with_formats(
+        let key = compute_pipeline_cache_key_full_with_formats_and_stencil(
             plan.compatibility_key,
             color_formats,
             vertex_digest,
@@ -1984,6 +2009,7 @@ impl VulkanGraphicsDrawExecutor {
             texture_slots,
             depth_state,
             depth_format,
+            stencil_state,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline));
@@ -2020,12 +2046,24 @@ impl VulkanGraphicsDrawExecutor {
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let depth_stencil = depth_state.map(|ds| {
-            vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(ds.depth_test_enable)
-                .depth_write_enable(ds.depth_write_enable)
-                .depth_compare_op(ds.compare_op)
-        });
+        let depth_stencil = if depth_state.is_some() || stencil_state.is_some() {
+            let mut state = vk::PipelineDepthStencilStateCreateInfo::default();
+            if let Some(ds) = depth_state {
+                state = state
+                    .depth_test_enable(ds.depth_test_enable)
+                    .depth_write_enable(ds.depth_write_enable)
+                    .depth_compare_op(ds.compare_op);
+            }
+            if let Some(stencil) = stencil_state {
+                state = state
+                    .stencil_test_enable(stencil.enabled)
+                    .front(stencil.front.to_vk())
+                    .back(stencil.back.to_vk());
+            }
+            Some(state)
+        } else {
+            None
+        };
         let mut color_blend_attachments = Vec::new();
         color_blend_attachments.try_reserve_exact(color_formats.len())
             .map_err(|_| VulkanGraphicsExecutorError::Vulkan(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
