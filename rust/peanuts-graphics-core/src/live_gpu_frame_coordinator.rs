@@ -16,6 +16,8 @@
 //!   cancelled without waiting for GPU completion.
 
 use crate::authenticated_title_runtime::PendingGpuDrawBatch;
+use crate::maxwell_live_draw_resources::StagedGuestDrawResources;
+use crate::maxwell_texture_upload::TextureDeviceCapabilities;
 use crate::maxwell_vulkan_graphics_pipeline::{GraphicsDeviceLimits, StagedGraphicsDrawBatch};
 use crate::nvhost_syncpoint::NvHostFence;
 
@@ -66,6 +68,15 @@ pub trait LiveTitleDrawBackend {
         session_handle: u64,
         limits: &GraphicsDeviceLimits,
     ) -> Result<Option<PendingGpuDrawBatch>, Self::Error>;
+
+    fn drain_pending_draws_with_caps(
+        &mut self,
+        session_handle: u64,
+        limits: &GraphicsDeviceLimits,
+        _texture_caps: &TextureDeviceCapabilities,
+    ) -> Result<Option<PendingGpuDrawBatch>, Self::Error> {
+        self.drain_pending_draws(session_handle, limits)
+    }
 
     fn complete_submissions(
         &mut self,
@@ -189,6 +200,38 @@ impl LiveTitleFrameCoordinator {
             }
         }
         Ok(self.queued.as_ref().map(|entry| &entry.batch.batch))
+    }
+
+    /// Resource-aware variant used by the Android production frame loop.
+    /// Queue ownership and fence retirement remain governed by the same
+    /// coordinator state machine as the legacy draw path.
+    pub fn prepare_next_batch_with_caps<B: LiveTitleDrawBackend>(
+        &mut self,
+        limits: &GraphicsDeviceLimits,
+        texture_caps: &TextureDeviceCapabilities,
+        backend: &mut B,
+    ) -> Result<Option<(&StagedGraphicsDrawBatch, &[Option<StagedGuestDrawResources>])>, B::Error> {
+        let active = backend.active_session_handle();
+        if let Some(queued) = &self.queued {
+            if Some(queued.session_handle) != active {
+                if let Some(stale) = self.queued.take() {
+                    let _ = backend.fail_submissions(stale.session_handle, &stale.batch.submission_ids);
+                }
+            }
+        }
+        if self.queued.is_none() {
+            if let Some(session_handle) = active {
+                if let Some(batch) = backend.drain_pending_draws_with_caps(
+                    session_handle, limits, texture_caps,
+                )? {
+                    self.queued = Some(PendingTitleDrawSubmission { session_handle, batch });
+                }
+            }
+        }
+        Ok(self.queued.as_ref().map(|entry| (
+            &entry.batch.batch,
+            entry.batch.draw_resources.as_slice(),
+        )))
     }
 
     /// Record the exact outcome of presenting the queued live batch.
