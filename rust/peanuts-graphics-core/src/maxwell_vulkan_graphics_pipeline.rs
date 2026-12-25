@@ -820,7 +820,7 @@ pub struct GuestSampledTextureBinding {
     pub image_layout: vk::ImageLayout,
 }
 
- for `VulkanGraphicsDrawExecutor::record_frame_draws_with_resources`.
+/// Per-draw shader and descriptor resources passed to the live frame recorder.
 pub struct FrameDrawResourceBinding<'a> {
     pub guest_shaders: &'a CompiledGuestGraphicsShaderPair,
     pub constant_buffers: &'a [GuestConstantBufferUpload<'a>],
