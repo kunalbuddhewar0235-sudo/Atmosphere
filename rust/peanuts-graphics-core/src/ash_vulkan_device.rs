@@ -2332,13 +2332,13 @@ mod android {
                         .src_access_mask(vk::AccessFlags::empty())
                         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE));
                 }
-                self.device.cmd_pipeline_barrier(
+                unsafe { self.device.cmd_pipeline_barrier(
                     frame_sync.command_buffer,
                     vk::PipelineStageFlags::TOP_OF_PIPE | vk::PipelineStageFlags::HOST,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[], &host_upload_barriers, &upload_barriers,
-                );
+                ) };
 
                 for color in &colors {
                     let extent = color.image.extent();
@@ -2353,13 +2353,13 @@ mod android {
                         .image_extent(vk::Extent3D {
                             width: extent.width, height: extent.height, depth: 1,
                         })];
-                    self.device.cmd_copy_buffer_to_image(
+                    unsafe { self.device.cmd_copy_buffer_to_image(
                         frame_sync.command_buffer,
                         color.transfer.buffer,
                         color.image.image(),
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         &region,
-                    );
+                    ) };
                 }
                 for depth in &depths {
                     let extent = depth.image.extent();
@@ -2376,10 +2376,10 @@ mod android {
                             .image_extent(vk::Extent3D {
                                 width: extent.width, height: extent.height, depth: 1,
                             })];
-                        self.device.cmd_copy_buffer_to_image(
+                        unsafe { self.device.cmd_copy_buffer_to_image(
                             frame_sync.command_buffer, transfer.buffer, image,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region,
-                        );
+                        ) };
                     }
                     if let Some(transfer) = depth.stencil_transfer.as_ref() {
                         let region = [vk::BufferImageCopy::default()
@@ -2393,10 +2393,10 @@ mod android {
                             .image_extent(vk::Extent3D {
                                 width: extent.width, height: extent.height, depth: 1,
                             })];
-                        self.device.cmd_copy_buffer_to_image(
+                        unsafe { self.device.cmd_copy_buffer_to_image(
                             frame_sync.command_buffer, transfer.buffer, image,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region,
-                        );
+                        ) };
                     }
                 }
 
@@ -2429,7 +2429,7 @@ mod android {
                         .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE));
                 }
-                self.device.cmd_pipeline_barrier(
+                unsafe { self.device.cmd_pipeline_barrier(
                     frame_sync.command_buffer,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
@@ -2437,7 +2437,7 @@ mod android {
                         | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
                     vk::DependencyFlags::BY_REGION,
                     &[], &[], &attachment_barriers,
-                );
+                ) };
 
                 let mut upload_cursor = 0u64;
                 for (pass_index, pass) in pass_plan.iter().enumerate() {
@@ -2550,13 +2550,13 @@ mod android {
                             | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_READ));
                 }
-                self.device.cmd_pipeline_barrier(
+                unsafe { self.device.cmd_pipeline_barrier(
                     frame_sync.command_buffer,
                     attachment_stages | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[], &transfer_buffer_barriers, &readback_barriers,
-                );
+                ) };
                 for color in &colors {
                     let extent = color.image.extent();
                     let region = [vk::BufferImageCopy::default()
@@ -2570,13 +2570,13 @@ mod android {
                         .image_extent(vk::Extent3D {
                             width: extent.width, height: extent.height, depth: 1,
                         })];
-                    self.device.cmd_copy_image_to_buffer(
+                    unsafe { self.device.cmd_copy_image_to_buffer(
                         frame_sync.command_buffer,
                         color.image.image(),
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         color.transfer.buffer,
                         &region,
-                    );
+                    ) };
                 }
                 for depth in &depths {
                     let extent = depth.image.extent();
@@ -2593,10 +2593,10 @@ mod android {
                             .image_extent(vk::Extent3D {
                                 width: extent.width, height: extent.height, depth: 1,
                             })];
-                        self.device.cmd_copy_image_to_buffer(
+                        unsafe { self.device.cmd_copy_image_to_buffer(
                             frame_sync.command_buffer, image,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL, transfer.buffer, &region,
-                        );
+                        ) };
                     }
                     if let Some(transfer) = depth.stencil_transfer.as_ref() {
                         let region = [vk::BufferImageCopy::default()
@@ -2610,10 +2610,10 @@ mod android {
                             .image_extent(vk::Extent3D {
                                 width: extent.width, height: extent.height, depth: 1,
                             })];
-                        self.device.cmd_copy_image_to_buffer(
+                        unsafe { self.device.cmd_copy_image_to_buffer(
                             frame_sync.command_buffer, image,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL, transfer.buffer, &region,
-                        );
+                        ) };
                     }
                 }
 
@@ -2630,13 +2630,13 @@ mod android {
                         .level_count(1).layer_count(1))
                     .src_access_mask(vk::AccessFlags::empty())
                     .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
-                self.device.cmd_pipeline_barrier(
+                unsafe { self.device.cmd_pipeline_barrier(
                     frame_sync.command_buffer,
                     vk::PipelineStageFlags::TOP_OF_PIPE,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[], &[], &swapchain_to_transfer,
-                );
+                ) };
                 let native_region = native_resolution_blit_region(
                     source_extent, swapchain_extent,
                 ).ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
@@ -2648,13 +2648,13 @@ mod android {
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .base_mip_level(0).level_count(1)
                     .base_array_layer(0).layer_count(1)];
-                self.device.cmd_clear_color_image(
+                unsafe { self.device.cmd_clear_color_image(
                     frame_sync.command_buffer,
                     swapchain_image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &clear[0],
                     &clear_range,
-                );
+                ) };
                 let sx = native_region.source_offset.x;
                 let sy = native_region.source_offset.y;
                 let dx = native_region.destination_offset.x;
@@ -2676,7 +2676,7 @@ mod android {
                         vk::Offset3D { x: dx, y: dy, z: 0 },
                         vk::Offset3D { x: dx + width, y: dy + height, z: 1 },
                     ])];
-                self.device.cmd_blit_image(
+                unsafe { self.device.cmd_blit_image(
                     frame_sync.command_buffer,
                     source_image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -2684,7 +2684,7 @@ mod android {
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &blit,
                     vk::Filter::NEAREST,
-                );
+                ) };
                 let swapchain_to_present = [vk::ImageMemoryBarrier::default()
                     .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                     .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
@@ -2696,13 +2696,13 @@ mod android {
                         .level_count(1).layer_count(1))
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::empty())];
-                self.device.cmd_pipeline_barrier(
+                unsafe { self.device.cmd_pipeline_barrier(
                     frame_sync.command_buffer,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                     vk::DependencyFlags::empty(),
                     &[], &[], &swapchain_to_present,
-                );
+                ) };
                 unsafe { self.device.end_command_buffer(frame_sync.command_buffer)?; }
                 Ok(())
             })();
