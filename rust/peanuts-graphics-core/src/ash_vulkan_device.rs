@@ -2089,9 +2089,12 @@ mod android {
                     }
 
                     let color_index = if let Some(index) = colors.iter().position(|entry| {
-                        entry.snapshot.identity == color_snapshot.identity
-                            && entry.snapshot.content_revision == color_snapshot.content_revision
-                            && entry.snapshot.target == color_snapshot.target
+                        entry.attachment_index == attachment_index
+                            && entry.snapshot.colors.get(entry.attachment_index).is_some_and(|snapshot| {
+                                snapshot.identity == color_snapshot.identity
+                                    && snapshot.content_revision == color_snapshot.content_revision
+                                    && snapshot.target == color_snapshot.target
+                            })
                     }) {
                         index
                     } else {
@@ -2157,9 +2160,11 @@ mod android {
                         return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
                     }
                     if let Some(index) = depths.iter().position(|entry| {
-                        entry.snapshot.identity == depth_snapshot.identity
-                            && entry.snapshot.content_revision == depth_snapshot.content_revision
-                            && entry.snapshot.target == depth_snapshot.target
+                        entry.snapshot.depth.as_ref().is_some_and(|snapshot| {
+                            snapshot.identity == depth_snapshot.identity
+                                && snapshot.content_revision == depth_snapshot.content_revision
+                                && snapshot.target == depth_snapshot.target
+                        })
                     }) {
                         Some(index)
                     } else {
