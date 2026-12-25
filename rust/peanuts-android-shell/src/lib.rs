@@ -550,7 +550,7 @@ fn finish_active_frame(
     if let Some(serial) = active.pending_gpu_memory_submission_serial {
         match active._gpu.tegra_gpu_memory_manager() {
             Some(manager) => match manager.cancel_submission(serial) {
-                Ok(()) => {
+                Ok(_) => {
                     active.pending_gpu_memory_submission_serial = None;
                     active.pending_gpu_memory_session_handle = None;
                 }
