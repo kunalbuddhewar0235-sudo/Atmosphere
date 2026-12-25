@@ -663,11 +663,18 @@ mod tests {
         assert!(!coord.has_queued());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
 
+        let failed = coord.retire_in_flight(|| Err("ERROR_DEVICE_LOST"), &mut backend);
+        assert!(matches!(failed, FrameRetireOutcome::FenceFailed { submission_count: 1, .. }));
+        assert!(coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
         let retired = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
         assert_eq!(retired, FrameRetireOutcome::Completed {
             session_handle: 42,
             fences: vec![NvHostFence { id: 0, value: 1 }],
         });
+        assert!(!coord.has_in_flight());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
         backend.runtime.stop_and_release().unwrap();
     }
