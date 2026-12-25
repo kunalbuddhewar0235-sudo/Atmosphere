@@ -63,7 +63,7 @@ const NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED: u32 = 1 << 8;
 const NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE: u32 = 1 << 9;
 const NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT: u32 = 10;
 const NVGPU_HW_GPFIFO_ENTRY1_LENGTH_MASK: u32 = 0x001F_FFFF;
-const NVGPU_HW_GPFIFO_ENTRY1_SYNC_WAIT: u32 = 1 << 31;
+const NVGPU_HW_GPFIFO_ENTRY1_NO_PREFETCH: u32 = 1 << 31;
 
 /// Decode one inline SUBMIT_GPFIFO2 entry. None is a supported hardware
 /// control NOP; unsupported control opcodes and conditional fetches fail closed.
@@ -80,7 +80,7 @@ fn decode_gpfifo_entry(
         // stack-level, or wait semantics while flattening entries.
         if entry1 & (NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED
             | NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE
-            | NVGPU_HW_GPFIFO_ENTRY1_SYNC_WAIT) != 0
+            | NVGPU_HW_GPFIFO_ENTRY1_NO_PREFETCH) != 0
         {
             return Err(NvDrvError::NotSupported);
         }
@@ -1784,13 +1784,13 @@ mod gpfifo_entry_format_tests {
     }
 
     #[test]
-    fn hardware_format_rejects_unimplemented_privilege_level_and_wait_semantics() {
+    fn hardware_format_rejects_unimplemented_privilege_level_and_no_prefetch_semantics() {
         let address = 0x10_000u32;
         let length = 4u32 << NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT;
         for unsupported in [
             NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED,
             NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE,
-            NVGPU_HW_GPFIFO_ENTRY1_SYNC_WAIT,
+            NVGPU_HW_GPFIFO_ENTRY1_NO_PREFETCH,
         ] {
             assert_eq!(
                 decode_gpfifo_entry(address, length | unsupported, true),
@@ -1827,7 +1827,7 @@ mod gpfifo_entry_format_tests {
     }
 
     #[test]
-    fn hardware_format_rejects_conditional_fetch_and_reserved_bits() {
+    fn hardware_format_rejects_conditional_fetch_and_reserved_address_bits() {
         let address = 0x10_000u32;
         let length = 4u32 << NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT;
         assert_eq!(
@@ -1853,7 +1853,7 @@ mod gpfifo_entry_format_tests {
             Err(NvDrvError::NotSupported)
         );
         assert_eq!(
-            decode_gpfifo_entry(address, length | NVGPU_HW_GPFIFO_ENTRY1_SYNC_WAIT, true),
+            decode_gpfifo_entry(address, length | NVGPU_HW_GPFIFO_ENTRY1_NO_PREFETCH, true),
             Err(NvDrvError::NotSupported)
         );
     }
