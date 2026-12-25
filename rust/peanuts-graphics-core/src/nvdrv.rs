@@ -1842,9 +1842,19 @@ mod gpfifo_entry_format_tests {
             decode_gpfifo_entry(address | NVGPU_HW_GPFIFO_ENTRY_RESERVED_BIT1, length, true),
             Err(NvDrvError::InvalidArgument)
         );
+        // Entry1 bit 8 is the hardware PRIVILEGED flag, not a generic
+        // reserved bit. It must be rejected as an unsupported execution mode.
         assert_eq!(
-            decode_gpfifo_entry(address, length | NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8, true),
-            Err(NvDrvError::InvalidArgument)
+            decode_gpfifo_entry(address, length | NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED, true),
+            Err(NvDrvError::NotSupported)
+        );
+        assert_eq!(
+            decode_gpfifo_entry(address, length | NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE, true),
+            Err(NvDrvError::NotSupported)
+        );
+        assert_eq!(
+            decode_gpfifo_entry(address, length | NVGPU_HW_GPFIFO_ENTRY1_SYNC_WAIT, true),
+            Err(NvDrvError::NotSupported)
         );
     }
 
