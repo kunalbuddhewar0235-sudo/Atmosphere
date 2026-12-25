@@ -15,7 +15,8 @@ use crate::maxwell_pushbuffer::MAX_PUSHBUFFER_WORDS;
 use crate::nvhost_syncpoint::{
     NvHostFence, NvHostSyncpointError, NvHostSyncpointTable,
     NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT,
-    NVGPU_SUBMIT_GPFIFO_SUPPORTED_FLAGS, NVHOST_IOCTL_CTRL_SYNCPT_INCR,
+    NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT, NVGPU_SUBMIT_GPFIFO_SUPPORTED_FLAGS,
+    NVHOST_IOCTL_CTRL_SYNCPT_INCR,
     NVHOST_IOCTL_CTRL_SYNCPT_READ, NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX,
     NVHOST_IOCTL_CTRL_SYNCPT_WAIT, NVHOST_IOCTL_CTRL_SYNCPT_WAITEX,
 };
@@ -54,6 +55,66 @@ pub const MAX_NVHOST_SUBMISSION_WORDS: usize = MAX_PUSHBUFFER_WORDS;
 pub const NVGPU_GPFIFO_ENTRY_PUSHBUFFER: u32 = 1 << 9;
 pub const NVGPU_GPFIFO_ENTRY_SIZE_SHIFT: u32 = 10;
 pub const NVGPU_GPFIFO_ENTRY_SIZE_MASK: u32 = 0x001F_FFFF;
+
+const NVGPU_HW_GPFIFO_ENTRY_ADDRESS_MASK: u32 = 0xFFFF_FFFC;
+const NVGPU_HW_GPFIFO_ENTRY_FETCH_CONDITIONAL: u32 = 1;
+const NVGPU_HW_GPFIFO_ENTRY_RESERVED_BIT1: u32 = 1 << 1;
+const NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8: u32 = 1 << 8;
+const NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE: u32 = 1 << 9;
+const NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT: u32 = 10;
+const NVGPU_HW_GPFIFO_ENTRY1_LENGTH_MASK: u32 = 0x001F_FFFF;
+const NVGPU_HW_GPFIFO_ENTRY1_SYNC: u32 = 1 << 31;
+
+/// Decode one inline SUBMIT_GPFIFO2 entry. None is a supported hardware
+/// control NOP; unsupported control opcodes and conditional fetches fail closed.
+fn decode_gpfifo_entry(
+    entry0: u32,
+    entry1: u32,
+    hardware_format: bool,
+) -> Result<Option<(u64, usize)>, NvDrvError> {
+    if hardware_format {
+        if entry0 & NVGPU_HW_GPFIFO_ENTRY_RESERVED_BIT1 != 0
+            || entry1 & NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8 != 0
+        {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        let words = ((entry1 >> NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT)
+            & NVGPU_HW_GPFIFO_ENTRY1_LENGTH_MASK) as usize;
+        if words == 0 {
+            // Hardware GP entries with LENGTH=0 are control entries. Support
+            // NOP (including its SYNC ordering bit) and reject CRC/unknown
+            // operations until their stateful semantics are implemented.
+            let opcode = entry1 & 0xff;
+            return if opcode == 0 {
+                Ok(None)
+            } else {
+                Err(NvDrvError::NotSupported)
+            };
+        }
+        if entry0 & NVGPU_HW_GPFIFO_ENTRY_FETCH_CONDITIONAL != 0 {
+            return Err(NvDrvError::NotSupported);
+        }
+        let gpu_va = (u64::from(entry1 & 0xff) << 32)
+            | u64::from(entry0 & NVGPU_HW_GPFIFO_ENTRY_ADDRESS_MASK);
+        if gpu_va == 0 {
+            return Err(NvDrvError::InvalidAddress);
+        }
+        // LEVEL affects USERD progress reporting; SYNC is safe to serialize
+        // because segments are read and decoded in GPFIFO order.
+        let _level_is_subroutine = entry1 & NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE != 0;
+        let _sync = entry1 & NVGPU_HW_GPFIFO_ENTRY1_SYNC != 0;
+        Ok(Some((gpu_va, words)))
+    } else {
+        let gpu_va = (u64::from(entry1 & 0xff) << 32) | u64::from(entry0);
+        let pushbuffer = (entry1 & NVGPU_GPFIFO_ENTRY_PUSHBUFFER) != 0;
+        let words = ((entry1 >> NVGPU_GPFIFO_ENTRY_SIZE_SHIFT)
+            & NVGPU_GPFIFO_ENTRY_SIZE_MASK) as usize;
+        if !pushbuffer || gpu_va == 0 || gpu_va & 3 != 0 || words == 0 {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        Ok(Some((gpu_va, words)))
+    }
+}
 
 pub const NVMAP_ALLOC_FLAG_READ_WRITE: u32 = 1;
 pub const NVMAP_ALLOC_SUPPORTED_FLAGS: u32 =
@@ -1020,10 +1081,12 @@ impl NvHostGpuDevice {
         if count == 0 || count > self.gpfifo_capacity || count > MAX_NVHOST_GPFIFO_ENTRIES {
             return Err(NvDrvError::InvalidSize);
         }
-        // Reject HW_FORMAT / SYNC_FENCE and unknown flags fail-closed.
+        // HW_FORMAT uses the alternate hardware GP-entry layout below;
+        // sync-fence FDs, skip-refcounting, and unknown flags remain fail-closed.
         if flags & !NVGPU_SUBMIT_GPFIFO_SUPPORTED_FLAGS != 0 {
             return Err(NvDrvError::NotSupported);
         }
+        let hardware_format = flags & NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT != 0;
         if flags & NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT != 0 {
             let reached = syncpoints
                 .is_reached(NvHostFence {
@@ -1053,12 +1116,12 @@ impl NvHostGpuDevice {
             let offset = index.checked_mul(8).ok_or(NvDrvError::InvalidInputLength)?;
             let entry0 = read_u32(inline_entries, offset)?;
             let entry1 = read_u32(inline_entries, offset + 4)?;
-            let gpu_va = (u64::from(entry1 & 0xff) << 32) | u64::from(entry0);
-            let pushbuffer = (entry1 & NVGPU_GPFIFO_ENTRY_PUSHBUFFER) != 0;
-            let words = ((entry1 >> NVGPU_GPFIFO_ENTRY_SIZE_SHIFT)
-                & NVGPU_GPFIFO_ENTRY_SIZE_MASK) as usize;
-            if !pushbuffer || gpu_va == 0 || gpu_va & 3 != 0 || words == 0 {
-                return Err(NvDrvError::InvalidArgument);
+            let Some((gpu_va, words)) = decode_gpfifo_entry(entry0, entry1, hardware_format)?
+            else {
+                continue;
+            };
+            if gpu_va & 3 != 0 {
+                return Err(NvDrvError::InvalidAddress);
             }
             total_words = total_words.checked_add(words).ok_or(NvDrvError::InvalidSize)?;
             if total_words > MAX_NVHOST_SUBMISSION_WORDS {
@@ -1684,6 +1747,89 @@ impl NvDrvManager {
                 Some(device.initialized),
             _ => None,
         }).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod gpfifo_entry_format_tests {
+    use super::*;
+
+    #[test]
+    fn switch_software_format_decodes_byte_address_and_pushbuffer_size() {
+        let gpu_va = 0xAB_1234_5000u64;
+        let words = 0x12345u32;
+        let entry0 = gpu_va as u32;
+        let entry1 = ((gpu_va >> 32) as u32)
+            | NVGPU_GPFIFO_ENTRY_PUSHBUFFER
+            | (words << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
+        assert_eq!(
+            decode_gpfifo_entry(entry0, entry1, false),
+            Ok(Some((gpu_va, words as usize)))
+        );
+    }
+
+    #[test]
+    fn hardware_format_decodes_dword_address_and_level_flags() {
+        let byte_address = 0xAB_1234_5000u64;
+        let words = 0x12345u32;
+        let entry0 = (byte_address as u32) & NVGPU_HW_GPFIFO_ENTRY_ADDRESS_MASK;
+        let entry1 = ((byte_address >> 32) as u32)
+            | NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE
+            | (words << NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT)
+            | NVGPU_HW_GPFIFO_ENTRY1_SYNC;
+        assert_eq!(
+            decode_gpfifo_entry(entry0, entry1, true),
+            Ok(Some((byte_address, words as usize)))
+        );
+    }
+
+    #[test]
+    fn hardware_format_accepts_ordered_nop_control_entry() {
+        let entry0 = 0x1234_5678;
+        let entry1 = NVGPU_HW_GPFIFO_ENTRY1_SYNC;
+        assert_eq!(decode_gpfifo_entry(entry0, entry1, true), Ok(None));
+    }
+
+    #[test]
+    fn hardware_format_rejects_unimplemented_control_opcode() {
+        let entry0 = 0xCAFE_BABE;
+        let entry1 = 2;
+        assert_eq!(
+            decode_gpfifo_entry(entry0, entry1, true),
+            Err(NvDrvError::NotSupported)
+        );
+    }
+
+    #[test]
+    fn hardware_format_rejects_conditional_fetch_and_reserved_bits() {
+        let address = 0x10_000u32;
+        let length = 4u32 << NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT;
+        assert_eq!(
+            decode_gpfifo_entry(
+                address | NVGPU_HW_GPFIFO_ENTRY_FETCH_CONDITIONAL,
+                length,
+                true
+            ),
+            Err(NvDrvError::NotSupported)
+        );
+        assert_eq!(
+            decode_gpfifo_entry(address | NVGPU_HW_GPFIFO_ENTRY_RESERVED_BIT1, length, true),
+            Err(NvDrvError::InvalidArgument)
+        );
+        assert_eq!(
+            decode_gpfifo_entry(address, length | NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8, true),
+            Err(NvDrvError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn switch_software_format_rejects_non_pushbuffer_entries() {
+        let entry0 = 0x10_000u32;
+        let entry1 = 4 << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT;
+        assert_eq!(
+            decode_gpfifo_entry(entry0, entry1, false),
+            Err(NvDrvError::InvalidArgument)
+        );
     }
 }
 
