@@ -201,6 +201,26 @@ pub fn abi_self_check() -> bool {
         && choose_composite_alpha(
             vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED | vk::CompositeAlphaFlagsKHR::INHERIT,
         ) == Some(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED)
+        && native_resolution_blit_region(
+            vk::Extent2D { width: 1280, height: 720 },
+            vk::Extent2D { width: 2400, height: 1080 },
+        ) == Some(NativeResolutionBlitRegion {
+            source_offset: vk::Offset2D { x: 0, y: 0 },
+            destination_offset: vk::Offset2D { x: 560, y: 180 },
+            extent: vk::Extent2D { width: 1280, height: 720 },
+        })
+        && native_resolution_blit_region(
+            vk::Extent2D { width: 2560, height: 1440 },
+            vk::Extent2D { width: 2400, height: 1080 },
+        ) == Some(NativeResolutionBlitRegion {
+            source_offset: vk::Offset2D { x: 80, y: 180 },
+            destination_offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: 2400, height: 1080 },
+        })
+        && native_resolution_blit_region(
+            vk::Extent2D { width: 0, height: 720 },
+            vk::Extent2D { width: 2400, height: 1080 },
+        ).is_none()
 }
 
 #[cfg(target_os = "android")]
