@@ -702,46 +702,51 @@ fn native_bindings_for_batch(
 
 #[cfg(target_os = "android")]
 fn prepare_native_gpu_submission(
-    active: &mut ActiveVulkanWindow,
+    gpu: &mut VulkanAndroidDevice,
+    guest_buffer_upload_cache: &mut GuestGpuUploadCache,
+    pending_gpu_memory_submission_serial: &mut Option<u64>,
+    pending_gpu_memory_session_handle: &mut Option<u64>,
+    next_gpu_memory_submission_serial: &u64,
+    session_handle: u64,
     batch: &StagedGraphicsDrawBatch,
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
-    let session_handle = active.frame_coordinator.queued_session_handle()
-        .filter(|handle| *handle != 0)
-        .ok_or_else(|| "production guest draw rejected: queued batch has no authenticated title session".to_owned())?;
-    let manager = active._gpu.tegra_gpu_memory_manager()
+    if session_handle == 0 {
+        return Err("production guest draw rejected: queued batch has no authenticated title session".to_owned());
+    }
+    let manager = gpu.tegra_gpu_memory_manager()
         .ok_or_else(|| "production guest draw rejected: device-owned native GPU memory manager is unavailable".to_owned())?;
 
     // A pre-submit OutOfDate retry may outlive its title session. The frame
     // coordinator replaces stale queued batches when the active session changes;
     // cancel the corresponding prepared Vulkan-memory submission before pinning
     // the replacement batch, otherwise the new buffers would not be fenced.
-    if let Some(serial) = active.pending_gpu_memory_submission_serial {
-        if active.pending_gpu_memory_session_handle != Some(session_handle) {
+    if let Some(serial) = *pending_gpu_memory_submission_serial {
+        if *pending_gpu_memory_session_handle != Some(session_handle) {
             manager.cancel_submission(serial)
                 .map_err(|error| format!("stale queued native GPU submission cancellation failed: {error:?}"))?;
-            active.pending_gpu_memory_submission_serial = None;
-            active.pending_gpu_memory_session_handle = None;
+            *pending_gpu_memory_submission_serial = None;
+            *pending_gpu_memory_session_handle = None;
         }
     }
 
-    active.guest_buffer_upload_cache.retire_other_sessions(session_handle);
+    guest_buffer_upload_cache.retire_other_sessions(session_handle);
     if batch.draws.is_empty() {
-        active.guest_buffer_upload_cache.collect_retired(manager);
+        guest_buffer_upload_cache.collect_retired(manager);
         return Ok(Vec::new());
     }
     let bindings = native_bindings_for_batch(
-        manager, &mut active.guest_buffer_upload_cache, session_handle, batch,
+        manager, guest_buffer_upload_cache, session_handle, batch,
     )?;
     if bindings.is_empty() {
         return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
     }
-    if active.pending_gpu_memory_submission_serial.is_none() {
+    if pending_gpu_memory_submission_serial.is_none() {
         let mut resource_ids: Vec<u64> = bindings.iter()
             .map(|binding| binding.allocation.resource_id)
             .collect();
         resource_ids.sort_unstable();
         resource_ids.dedup();
-        let serial = active.next_gpu_memory_submission_serial;
+        let serial = *next_gpu_memory_submission_serial;
         if serial == 0 {
             return Err("native GPU submission serial space exhausted".to_owned());
         }
@@ -756,8 +761,8 @@ fn prepare_native_gpu_submission(
         };
         manager.prepare_submission(&submission, &[])
             .map_err(|error| format!("native GPU resource pin/flush preparation failed: {error:?}"))?;
-        active.pending_gpu_memory_submission_serial = Some(serial);
-        active.pending_gpu_memory_session_handle = Some(session_handle);
+        *pending_gpu_memory_submission_serial = Some(serial);
+        *pending_gpu_memory_session_handle = Some(session_handle);
     }
     Ok(bindings)
 }
@@ -1541,15 +1546,27 @@ pub fn android_main(app: AndroidApp) {
                     .prepare_next_batch_with_caps(&graphics_limits, &texture_caps, &mut backend)
                 {
                     Ok(Some((live_batch, draw_resources))) => {
-                        let live_batch = live_batch.clone();
-                        let draw_resources = draw_resources.to_vec();
                         if active.in_flight_gpu_memory_submission_serial.is_some()
                             || active.frame_coordinator.has_in_flight()
                         {
                             push_shell_log(true, "Guest GPU submission remains pinned after an unretired fence; live draws are paused".to_owned());
                             Some(None)
                         } else {
-                            match prepare_native_gpu_submission(active, &live_batch) {
+                            let session_handle = active.frame_coordinator.queued_session_handle()
+                                .filter(|handle| *handle != 0);
+                            let prepared = match session_handle {
+                                Some(session_handle) => prepare_native_gpu_submission(
+                                    &mut active._gpu,
+                                    &mut active.guest_buffer_upload_cache,
+                                    &mut active.pending_gpu_memory_submission_serial,
+                                    &mut active.pending_gpu_memory_session_handle,
+                                    &active.next_gpu_memory_submission_serial,
+                                    session_handle,
+                                    live_batch,
+                                ),
+                                None => Err("production guest draw rejected: queued batch has no authenticated title session".to_owned()),
+                            };
+                            match prepared {
                                 Ok(native_bindings) => {
                                     let result = match active.graphics_executor.as_mut() {
                                         Some(executor) => Some(
@@ -1558,8 +1575,8 @@ pub fn android_main(app: AndroidApp) {
                                                 active.texture_cache.as_mut(),
                                                 active.guest_render_target_cache.as_mut()
                                                     .expect("guest render-target cache initialized with Vulkan device"),
-                                                &live_batch,
-                                                &draw_resources,
+                                                live_batch,
+                                                draw_resources,
                                                 &native_bindings,
                                             )
                                         ),
