@@ -2208,8 +2208,8 @@ impl VulkanGraphicsDrawExecutor {
     ) -> Result<(), VulkanGraphicsExecutorError> {
         self.record_frame_draws_with_resources_impl(
             command_buffer, color_format, render_pass, extent, batch, limits,
-            per_draw, native_buffers, true,
-        )
+            per_draw, native_buffers, 0, true,
+        ).map(|_| ())
     }
 
     /// Record another target segment in the same frame without resetting the
@@ -2229,7 +2229,31 @@ impl VulkanGraphicsDrawExecutor {
     ) -> Result<(), VulkanGraphicsExecutorError> {
         self.record_frame_draws_with_resources_impl(
             command_buffer, color_format, render_pass, extent, batch, limits,
-            per_draw, native_buffers, false,
+            per_draw, native_buffers, 0, false,
+        ).map(|_| ())
+    }
+
+    /// Record a render-pass segment at an explicit upload-buffer cursor.
+    /// This keeps UBO ranges for A -> B -> A target passes disjoint: descriptor
+    /// sets recorded for an earlier pass must not observe later pass uploads
+    /// overwriting the same bytes before the GPU executes the command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame_draws_with_resources_range(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+        initial_upload_cursor: u64,
+        reset_descriptors: bool,
+    ) -> Result<u64, VulkanGraphicsExecutorError> {
+        self.record_frame_draws_with_resources_impl(
+            command_buffer, color_format, render_pass, extent, batch, limits,
+            per_draw, native_buffers, initial_upload_cursor, reset_descriptors,
         )
     }
 
@@ -2244,8 +2268,9 @@ impl VulkanGraphicsDrawExecutor {
         limits: &GraphicsDeviceLimits,
         per_draw: &[Option<FrameDrawResourceBinding<'_>>],
         native_buffers: Option<&[NativeGpuBufferBinding]>,
+        initial_upload_cursor: u64,
         reset_descriptors: bool,
-    ) -> Result<(), VulkanGraphicsExecutorError> {
+    ) -> Result<u64, VulkanGraphicsExecutorError> {
         if extent.width == 0 || extent.height == 0 {
             return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
         }
@@ -2275,7 +2300,12 @@ impl VulkanGraphicsDrawExecutor {
             depth_state: Option<GraphicsPipelineDepthState>,
         }
 
-        let mut cursor = if native_buffers.is_some() { 0 } else { batch.staging_bytes.len() as u64 };
+        let mut cursor = if native_buffers.is_some() {
+            initial_upload_cursor
+        } else {
+            (batch.staging_bytes.len() as u64).checked_add(initial_upload_cursor)
+                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?
+        };
         let mut prepared = Vec::with_capacity(batch.draws.len());
         let mut cbuf_writes: Vec<(StagedUniformBufferBinding, &[u8])> = Vec::new();
         for (draw, res_opt) in batch.draws.iter().zip(per_draw.iter()) {
@@ -2519,7 +2549,34 @@ impl VulkanGraphicsDrawExecutor {
                 }
             }
         }
-        Ok(())
+        if total_upload_bytes > 0 {
+            let upload_barrier = [vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                .dst_access_mask(
+                    vk::AccessFlags::UNIFORM_READ
+                        | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+                        | vk::AccessFlags::INDEX_READ,
+                )
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(self.upload_buffer.buffer)
+                .offset(0)
+                .size(total_upload_bytes)];
+            unsafe {
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::VERTEX_INPUT
+                        | vk::PipelineStageFlags::VERTEX_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &upload_barrier,
+                    &[],
+                );
+            }
+        }
+        Ok(cursor)
     }
 
 
