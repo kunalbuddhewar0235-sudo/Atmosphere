@@ -149,6 +149,7 @@ struct ManagedGuestProcess {
     maxwell_command_processor: MaxwellCommandProcessorState,
     next_maxwell_shader_context_id: u64,
     main_thread_policy: Option<AuthenticatedGuestMainThreadPolicy>,
+    last_sync_instant: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +255,7 @@ impl GuestProcessSessionCoordinator {
             maxwell_command_processor: MaxwellCommandProcessorState::default(),
             next_maxwell_shader_context_id: 1,
             main_thread_policy: None,
+            last_sync_instant: None,
         };
 
         if slot == self.processes.len() {
@@ -754,6 +756,16 @@ impl GuestProcessSessionCoordinator {
                     input_snapshot,
                 )
                 .map_err(GuestProcessCoordinatorError::Ipc)?;
+            let now = std::time::Instant::now();
+            if let Some(previous) = record.last_sync_instant.replace(now) {
+                let elapsed_ns = now
+                    .saturating_duration_since(previous)
+                    .as_nanos()
+                    .min(50_000_000) as u64;
+                if elapsed_ns > 0 {
+                    record.sync_runtime.advance_time(elapsed_ns);
+                }
+            }
             let mut thread_services = GuestThreadSvcRuntime::new(
                 &mut record.thread_resources,
                 policy,

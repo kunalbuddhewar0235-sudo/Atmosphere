@@ -167,6 +167,53 @@ static SESSION_REGISTRY: OnceLock<Mutex<HashMap<u64, ActiveTitleSession>>> = Onc
 // keeps Android dispatch responsive and is keyed by the one active title handle.
 static HID_INPUT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(0);
 static HID_INPUT_STATE: OnceLock<Mutex<HidInputState>> = OnceLock::new();
+static LAST_SESSION_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn last_error_slot() -> &'static Mutex<String> {
+    LAST_SESSION_ERROR.get_or_init(|| Mutex::new(String::new()))
+}
+
+pub fn record_session_error(detail: impl Into<String>) {
+    if let Ok(mut slot) = last_error_slot().lock() {
+        let mut msg = detail.into();
+        if msg.len() > 2048 {
+            msg.truncate(2048);
+        }
+        *slot = msg;
+    }
+}
+
+pub fn clear_session_error() {
+    if let Ok(mut slot) = last_error_slot().lock() {
+        slot.clear();
+    }
+}
+
+pub fn last_session_error() -> String {
+    last_error_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Copy the most recent UTF-8 session error detail into `out_ptr` (up to `out_cap`
+/// bytes) and return the number of bytes written.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_last_error(
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if out_ptr.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let msg = last_session_error();
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(out_cap);
+    if n > 0 {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n);
+    }
+    n
+}
 
 struct SessionCreationReservation;
 
@@ -738,7 +785,11 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
     }
 
     fn on_frame_presented(&mut self, session_handle: u64) {
-        let _ = signal_title_vi_vsync(session_handle);
+        if let Err(status) = signal_title_vi_vsync(session_handle) {
+            record_session_error(format!(
+                "vi:u vsync / nvnflinger signal failed for session {session_handle}: status {status}"
+            ));
+        }
     }
 }
 
@@ -757,7 +808,10 @@ pub fn signal_title_vi_vsync(session_handle: u64) -> Result<(), i32> {
     session
         .runtime
         .signal_vi_vsync()
-        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+        .map_err(|error| {
+            record_session_error(format!("vi:u signal_vi_vsync failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        })
 }
 
 /// Attach a host `AudrenAudioSink` (Android AAudio) to `session_handle`'s
@@ -778,7 +832,10 @@ pub fn attach_title_audio_sink(
     session
         .runtime
         .attach_audio_sink(sink)
-        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+        .map_err(|error| {
+            record_session_error(format!("audren attach_audio_sink failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        })
 }
 
 /// Detach and drop any host `AudrenAudioSink` bound to `session_handle` so
@@ -796,7 +853,10 @@ pub fn detach_title_audio_sink(session_handle: u64) -> Result<(), i32> {
     session
         .runtime
         .detach_audio_sink()
-        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+        .map_err(|error| {
+            record_session_error(format!("audren detach_audio_sink failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        })
 }
 
 /// Outcome of one pure-Rust guest CPU slice run by `peanuts-android-shell`.
@@ -967,6 +1027,7 @@ fn next_session_handle() -> Option<u64> {
 }
 
 fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
+    record_session_error(format!("{error:?}"));
     match error {
         AuthenticatedTitleRuntimeError::InvalidConfiguration => TITLE_SESSION_INVALID_ARGUMENT,
         AuthenticatedTitleRuntimeError::Memory(_) => TITLE_SESSION_LOAD_FAILED,
@@ -975,6 +1036,7 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Process(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ThreadPolicy(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::RomFs(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ServiceRegistrationFailed => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::NvDrv(_) => TITLE_SESSION_RUNTIME_FAILED,
         AuthenticatedTitleRuntimeError::Released => TITLE_SESSION_NOT_FOUND,

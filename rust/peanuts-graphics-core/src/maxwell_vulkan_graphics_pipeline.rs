@@ -2280,8 +2280,12 @@ impl VulkanGraphicsDrawExecutor {
             .depth_bias_slope_factor(raster_state.map_or(0.0, |state| f32::from_bits(state.depth_bias_slope_factor_bits)));
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let depth_stencil = if depth_state.is_some() || stencil_state.is_some() {
-            let mut state = vk::PipelineDepthStencilStateCreateInfo::default();
+        let depth_stencil = {
+            let mut state = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(false)
+                .depth_write_enable(false)
+                .depth_compare_op(vk::CompareOp::ALWAYS)
+                .stencil_test_enable(false);
             if let Some(ds) = depth_state {
                 state = state
                     .depth_test_enable(ds.depth_test_enable)
@@ -2294,9 +2298,7 @@ impl VulkanGraphicsDrawExecutor {
                     .front(stencil.front.to_vk())
                     .back(stencil.back.to_vk());
             }
-            Some(state)
-        } else {
-            None
+            state
         };
         let mut color_blend_attachments = Vec::new();
         color_blend_attachments.try_reserve_exact(color_formats.len())
@@ -2332,21 +2334,19 @@ impl VulkanGraphicsDrawExecutor {
         }
         let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts_vec);
         let layout = unsafe { self.device.create_pipeline_layout(&layout_info, None)? };
-        let mut pipeline_builder = vk::GraphicsPipelineCreateInfo::default()
+        let pipeline_builder = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex_input)
             .input_assembly_state(&input_assembly)
             .viewport_state(&viewport_state)
             .rasterization_state(&rasterizer)
             .multisample_state(&multisampling)
+            .depth_stencil_state(&depth_stencil)
             .color_blend_state(&color_blending)
             .dynamic_state(&dynamic_state)
             .layout(layout)
             .render_pass(render_pass)
             .subpass(0);
-        if let Some(ref ds_info) = depth_stencil {
-            pipeline_builder = pipeline_builder.depth_stencil_state(ds_info);
-        }
         let pipeline_info = [pipeline_builder];
         let pipeline = match unsafe {
             self.device

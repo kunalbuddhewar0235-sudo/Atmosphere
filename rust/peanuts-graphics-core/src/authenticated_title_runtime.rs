@@ -82,6 +82,7 @@ pub enum AuthenticatedTitleRuntimeError {
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
     NvDrv(NvDrvError),
+    RomFs(String),
     ServiceRegistrationFailed,
     Released,
 }
@@ -253,7 +254,7 @@ impl AuthenticatedTitleRuntime {
             title_keys_contents,
             program_id_offset,
         )
-        .map_err(|_| AuthenticatedTitleRuntimeError::ServiceRegistrationFailed)?
+        .map_err(|error| AuthenticatedTitleRuntimeError::RomFs(format!("{error:?}")))?
         {
             runtime.attach_romfs(romfs)?;
         }

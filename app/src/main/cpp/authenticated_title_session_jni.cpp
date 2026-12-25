@@ -133,13 +133,37 @@ bool copyJavaBytes(
     return true;
 }
 
+std::string readLastSessionErrorEscaped() {
+    std::uint8_t buffer[1024]{};
+    const std::size_t n = peanuts_title_session_last_error(buffer, sizeof(buffer));
+    std::string out;
+    out.reserve(n + 16);
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char c = buffer[i];
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default: out += (c < 0x20 ? ' ' : static_cast<char>(c)); break;
+        }
+    }
+    return out;
+}
+
 std::string createFailureJson(
     std::int32_t status,
     const char* stage = "authenticatedTitleSessionCreate") {
+    const std::string detail = readLastSessionErrorEscaped();
     std::ostringstream json;
     json << "{\"ok\":false,\"stage\":\"" << stage << "\""
          << ",\"status\":" << status
-         << ",\"error\":\"" << titleSessionErrorName(status) << "\"}";
+         << ",\"error\":\"" << titleSessionErrorName(status) << "\"";
+    if (!detail.empty()) {
+        json << ",\"detail\":\"" << detail << "\"";
+    }
+    json << '}';
     return json.str();
 }
 
@@ -147,11 +171,13 @@ std::string stepReportJson(
     std::int32_t status,
     const PeanutsTitleSessionStepReport& report,
     const char* stage) {
+    const std::string detail = status == 0 ? "" : readLastSessionErrorEscaped();
     std::ostringstream json;
     json << "{\"ok\":" << (status == 0 ? "true" : "false")
          << ",\"stage\":\"" << stage << "\""
          << ",\"status\":" << status
          << ",\"error\":\"" << titleSessionErrorName(status) << "\""
+         << (detail.empty() ? "" : std::string(",\"detail\":\"") + detail + "\"")
          << ",\"processState\":\"" << processStateName(report.process_state) << "\""
          << ",\"processStateCode\":" << report.process_state
          << ",\"disposition\":\"" << schedulerDispositionName(report.disposition) << "\""
@@ -491,7 +517,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleGp
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_openAuthenticatedTitleNvDrvDevice(
     JNIEnv* env, jobject, jlong sessionHandle, jint deviceKind) {
-    if (sessionHandle <= 0 || (deviceKind != 0 && deviceKind != 1)) {
+    if (sessionHandle <= 0 || deviceKind < 0 || deviceKind > 2) {
         return makeJsonString(env, gpuMemoryOperationJson(-1, "nvdrvOpen"));
     }
     std::uint32_t fd = 0;

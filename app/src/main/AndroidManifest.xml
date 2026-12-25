@@ -9,22 +9,32 @@
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden"
-            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:screenOrientation="sensorLandscape"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <!-- Minimal Android SAF/keys/Turnip launcher shell handing active
-             title execution, Vulkan rendering, and AAudio output to the Rust
-             NativeActivity runtime (`libpeanuts_android_shell.so`). -->
+        <!-- Minimal Android overlay wrapping NativeActivity for immersive
+             16:9 gameplay, cutout safe-areas, touch controls, and pause/mute/exit. -->
+        <activity
+            android:name=".PeanutsGameActivity"
+            android:label="Peanuts Atmosphere Game"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:screenOrientation="sensorLandscape"
+            android:exported="false">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="peanuts_android_shell" />
+        </activity>
+        <!-- Preserved base NativeActivity entry for bring-up and CI verification. -->
         <activity
             android:name="android.app.NativeActivity"
             android:label="Peanuts Atmosphere Rust Shell"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
-            android:screenOrientation="landscape"
+            android:screenOrientation="sensorLandscape"
             android:exported="false">
             <meta-data
                 android:name="android.app.lib_name"

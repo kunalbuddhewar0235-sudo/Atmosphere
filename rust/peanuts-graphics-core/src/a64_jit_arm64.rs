@@ -2261,6 +2261,7 @@ pub struct JitExecSlab {
     ptr: *mut core::ffi::c_void,
     capacity: usize,
     offset: usize,
+    broken: bool,
 }
 
 #[cfg(all(unix, target_arch = "aarch64"))]
@@ -2299,7 +2300,7 @@ impl JitExecSlab {
         if ptr == (!0usize as *mut core::ffi::c_void) || ptr.is_null() {
             return None;
         }
-        Some(Self { ptr, capacity: size, offset: 0 })
+        Some(Self { ptr, capacity: size, offset: 0, broken: false })
     }
 
     pub fn install(
@@ -2308,6 +2309,9 @@ impl JitExecSlab {
     ) -> Option<extern "C" fn(*mut JitContext, u64) -> u64> {
         extern "C" {
             fn mprotect(addr: *mut core::ffi::c_void, len: usize, prot: i32) -> i32;
+        }
+        if self.broken {
+            return None;
         }
         let byte_len = words.len().checked_mul(4)?;
         let aligned_off = (self.offset + 15) & !15;
@@ -2324,6 +2328,10 @@ impl JitExecSlab {
                 dst_words.add(i).write(w);
             }
             if mprotect(self.ptr, self.capacity, Self::PROT_READ | Self::PROT_EXEC) != 0 {
+                // Fail closed on W^X transition failure: never leave live JIT
+                // pages mapped writable, and force fallback to the interpreter.
+                self.broken = true;
+                let _ = mprotect(self.ptr, self.capacity, 0);
                 return None;
             }
             clear_icache_aarch64(dst as usize, byte_len);
@@ -2333,6 +2341,10 @@ impl JitExecSlab {
                 extern "C" fn(*mut JitContext, u64) -> u64,
             >(dst))
         }
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     pub fn reset(&mut self) {

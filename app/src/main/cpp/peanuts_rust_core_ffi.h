@@ -405,6 +405,9 @@ std::int32_t peanuts_title_session_apply_memory_pressure(
 
 std::int32_t peanuts_title_session_stop_and_release(
     std::uint64_t session_handle) noexcept;
+std::size_t peanuts_title_session_last_error(
+    std::uint8_t* output,
+    std::size_t output_capacity) noexcept;
 
 // Rust-owned validation for selected package and prod.keys inputs.
 std::int32_t peanuts_diagnostic_detect_package_format(

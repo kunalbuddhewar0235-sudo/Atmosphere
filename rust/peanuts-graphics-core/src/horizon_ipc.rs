@@ -664,6 +664,14 @@ impl GuestIpcRuntime {
                 }
             }
         }
+        // Wake guests waiting on audren:u's system event once rendering is active.
+        if self.audren.running {
+            if let Some((write_handle, _read_handle)) = self.audren.system_event {
+                if process.handle_object(write_handle).is_ok() {
+                    let _ = sync_runtime.signal_event(process, write_handle);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2034,6 +2042,15 @@ impl GuestIpcRuntime {
                                         });
                                     if !wrote {
                                         result = RESULT_NOT_SUPPORTED;
+                                    } else if self.audren.running {
+                                        if let Some((write_handle, _read_handle)) =
+                                            self.audren.system_event
+                                        {
+                                            if process.handle_object(write_handle).is_ok() {
+                                                let _ = sync_runtime
+                                                    .signal_event(process, write_handle);
+                                            }
+                                        }
                                     }
                                 }
                                 Err(rc) => result = rc,
@@ -2043,6 +2060,11 @@ impl GuestIpcRuntime {
                 }
                 AUDREN_CMD_START => {
                     self.audren.running = true;
+                    if let Some((write_handle, _read_handle)) = self.audren.system_event {
+                        if process.handle_object(write_handle).is_ok() {
+                            let _ = sync_runtime.signal_event(process, write_handle);
+                        }
+                    }
                 }
                 AUDREN_CMD_STOP => {
                     self.audren.running = false;

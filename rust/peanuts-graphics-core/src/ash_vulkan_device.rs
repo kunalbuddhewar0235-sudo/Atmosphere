@@ -164,7 +164,62 @@ pub fn native_resolution_blit_region(
     })
 }
 
+/// Centered aspect-preserving destination region fitting a target aspect ratio
+/// (e.g. Nintendo Switch 16:9) inside `destination` without stretching or clipping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AspectFitBlitRegion {
+    pub source_extent: vk::Extent2D,
+    pub destination_offset: vk::Offset2D,
+    pub destination_extent: vk::Extent2D,
+}
+
+pub fn aspect_fit_blit_region(
+    source: vk::Extent2D,
+    destination: vk::Extent2D,
+    aspect_num: u64,
+    aspect_den: u64,
+) -> Option<AspectFitBlitRegion> {
+    if source.width == 0
+        || source.height == 0
+        || destination.width == 0
+        || destination.height == 0
+        || aspect_num == 0
+        || aspect_den == 0
+    {
+        return None;
+    }
+    let dst_w = destination.width as u64;
+    let dst_h = destination.height as u64;
+    // Compare dst_w / dst_h against aspect_num / aspect_den with integer cross-multiplication.
+    let (fit_w, fit_h) = if dst_w.saturating_mul(aspect_den) >= dst_h.saturating_mul(aspect_num) {
+        let h = dst_h;
+        let w = (h.saturating_mul(aspect_num) / aspect_den).clamp(1, dst_w);
+        (w as u32, h as u32)
+    } else {
+        let w = dst_w;
+        let h = (w.saturating_mul(aspect_den) / aspect_num).clamp(1, dst_h);
+        (w as u32, h as u32)
+    };
+    Some(AspectFitBlitRegion {
+        source_extent: source,
+        destination_offset: vk::Offset2D {
+            x: ((destination.width - fit_w) / 2) as i32,
+            y: ((destination.height - fit_h) / 2) as i32,
+        },
+        destination_extent: vk::Extent2D {
+            width: fit_w,
+            height: fit_h,
+        },
+    })
+}
+
 pub fn abi_self_check() -> bool {
+    let fit_a059 = aspect_fit_blit_region(
+        vk::Extent2D { width: 1280, height: 720 },
+        vk::Extent2D { width: 2400, height: 1080 },
+        16,
+        9,
+    );
     queue_supports_graphics_compute_present(
         vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
         true,
@@ -173,6 +228,11 @@ pub fn abi_self_check() -> bool {
             vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
             false,
         )
+        && fit_a059 == Some(AspectFitBlitRegion {
+            source_extent: vk::Extent2D { width: 1280, height: 720 },
+            destination_offset: vk::Offset2D { x: 240, y: 0 },
+            destination_extent: vk::Extent2D { width: 1920, height: 1080 },
+        })
         && choose_swapchain_image_count(2, 3) == Some(3)
         && choose_swapchain_image_count(2, 2) == Some(2)
         && choose_swapchain_image_count(0, 0) == Some(1)
@@ -1009,6 +1069,8 @@ mod android {
             enabled_features.texture_compression_etc2 =
                 supported_features.texture_compression_etc2;
             enabled_features.sampler_anisotropy = supported_features.sampler_anisotropy;
+            enabled_features.fill_mode_non_solid = supported_features.fill_mode_non_solid;
+            enabled_features.depth_bias_clamp = supported_features.depth_bias_clamp;
             let texture_caps = TextureDeviceCapabilities::from_physical_device(
                 &choice.properties,
                 &enabled_features,
@@ -2751,12 +2813,12 @@ mod android {
                     vk::DependencyFlags::empty(),
                     &[], &[], &swapchain_to_transfer,
                 ) };
-                let native_region = native_resolution_blit_region(
-                    source_extent, swapchain_extent,
+                let aspect_region = aspect_fit_blit_region(
+                    source_extent, swapchain_extent, 16, 9,
                 ).ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
-                // Clear letterbox/pillarbox space, then copy equal-sized
-                // source/destination rectangles. This deliberately avoids
-                // scaling and upscaling on the handset display.
+                // Clear letterbox/pillarbox space, then scale the Switch 16:9
+                // viewport cleanly to fit the handset display without stretching
+                // or clipping.
                 let clear = [vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }];
                 let clear_range = [vk::ImageSubresourceRange::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -2769,26 +2831,39 @@ mod android {
                     &clear[0],
                     &clear_range,
                 ) };
-                let sx = native_region.source_offset.x;
-                let sy = native_region.source_offset.y;
-                let dx = native_region.destination_offset.x;
-                let dy = native_region.destination_offset.y;
-                let width = native_region.extent.width as i32;
-                let height = native_region.extent.height as i32;
+                let src_w = aspect_region.source_extent.width as i32;
+                let src_h = aspect_region.source_extent.height as i32;
+                let dx = aspect_region.destination_offset.x;
+                let dy = aspect_region.destination_offset.y;
+                let dst_w = aspect_region.destination_extent.width as i32;
+                let dst_h = aspect_region.destination_extent.height as i32;
+                let blit_filter = if unsafe {
+                    self.instance.get_physical_device_format_properties(
+                        self.physical_device,
+                        colors[final_color_index].image.format(),
+                    )
+                }
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+                {
+                    vk::Filter::LINEAR
+                } else {
+                    vk::Filter::NEAREST
+                };
                 let blit = [vk::ImageBlit::default()
                     .src_subresource(vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .mip_level(0).base_array_layer(0).layer_count(1))
                     .src_offsets([
-                        vk::Offset3D { x: sx, y: sy, z: 0 },
-                        vk::Offset3D { x: sx + width, y: sy + height, z: 1 },
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D { x: src_w, y: src_h, z: 1 },
                     ])
                     .dst_subresource(vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .mip_level(0).base_array_layer(0).layer_count(1))
                     .dst_offsets([
                         vk::Offset3D { x: dx, y: dy, z: 0 },
-                        vk::Offset3D { x: dx + width, y: dy + height, z: 1 },
+                        vk::Offset3D { x: dx + dst_w, y: dy + dst_h, z: 1 },
                     ])];
                 unsafe { self.device.cmd_blit_image(
                     frame_sync.command_buffer,
@@ -2797,7 +2872,7 @@ mod android {
                     swapchain_image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &blit,
-                    vk::Filter::NEAREST,
+                    blit_filter,
                 ) };
                 let swapchain_to_present = [vk::ImageMemoryBarrier::default()
                     .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)

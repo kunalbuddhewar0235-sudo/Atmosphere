@@ -66,7 +66,17 @@ object NativeVulkanProbe {
     external fun runA64ExclusiveReservationAudit(): String
     external fun runA64BarrierAudit(): String
     external fun runA64BarrierOptionMatrixAudit(): String
-    fun guestRuntimeSmokeReport(): String = if (isLoaded) try { runGuestRuntimeSmoke() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"guestRuntimeJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
+    external fun getRustCoreStatus(): String
+    external fun getRustShellLogs(): String
+    external fun getRustShellStatus(): String
+    external fun setRustShellAudioMuted(muted: Boolean)
+    external fun setRustShellPaused(paused: Boolean)
+    external fun requestRustShellExit()
+    private fun jsonError(stage: String, error: Throwable): String {
+        val msg = describeLoadFailure(error).replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+        return "{\"ok\":false,\"stage\":\"$stage\",\"error\":\"$msg\"}"
+    }
+    fun guestRuntimeSmokeReport(): String = if (isLoaded) try { runGuestRuntimeSmoke() } catch (e: Exception) { jsonError("guestRuntimeJNI", e) } else "{\"ok\":false,\"stage\":\"nativeLibrary\",\"error\":\"${loadFailure.orEmpty().replace("\"", "'")}\"}"
     external fun renderTriangle(): String
     external fun runGuestBufferRendererLifecycleTest(): String
     external fun renderSurface(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int, lifecycleCycles: Int, pacingFps: Int): String
@@ -114,12 +124,12 @@ object NativeVulkanProbe {
     external fun validateMaxwellMethodDispatch(): String
     external fun validateMappedMaxwellCommandStream(): String
     external fun validateTextureSampling(): String
-    fun validateTextureSamplingReport(): String = if (isLoaded) try { validateTextureSampling() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"textureSamplingJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
-    fun validateResourcePath(): String = if (isLoaded) try { validateResources() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"resourceJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
-    fun run(): String = if (isLoaded) try { query() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"JNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
-    fun render(): String = if (isLoaded) try { renderTriangle() } catch (_: Exception) { "{\"ok\":false,\"stage\":\"renderJNI\"}" } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
+    fun validateTextureSamplingReport(): String = if (isLoaded) try { validateTextureSampling() } catch (e: Exception) { jsonError("textureSamplingJNI", e) } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
+    fun validateResourcePath(): String = if (isLoaded) try { validateResources() } catch (e: Exception) { jsonError("resourceJNI", e) } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
+    fun run(): String = if (isLoaded) try { query() } catch (e: Exception) { jsonError("JNI", e) } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
+    fun render(): String = if (isLoaded) try { renderTriangle() } catch (e: Exception) { jsonError("renderJNI", e) } else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
     fun present(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int, pacingFps: Int = 0): String =
         if (isLoaded) try { renderSurface(surface, width, height, seconds, presentMode, imageCount, refreshRateHz, 0, pacingFps) }
-        catch (_: Exception) { "{\"ok\":false,\"stage\":\"surfaceJNI\"}" }
+        catch (e: Exception) { jsonError("surfaceJNI", e) }
         else "{\"ok\":false,\"stage\":\"nativeLibrary\"}"
 }
