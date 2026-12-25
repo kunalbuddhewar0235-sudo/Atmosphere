@@ -85,6 +85,7 @@ pub struct StagedGuestTextureResource {
 /// Complete CPU-staged guest GPU resources for one live draw event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedGuestDrawResources {
+    pub session_identity: (u64, u64),
     pub shaders: CompiledGuestGraphicsShaderPair,
     pub constant_buffers: Vec<StagedGuestConstantBuffer>,
     pub textures: Vec<StagedGuestTextureResource>,
@@ -516,6 +517,7 @@ pub fn stage_guest_draw_resources<R: GuestGpuMemoryReader>(
         .map_err(LiveDrawResourceError::DepthState)?;
 
     Ok(Some(StagedGuestDrawResources {
+        session_identity: reader.session_identity(),
         shaders,
         constant_buffers,
         textures,
