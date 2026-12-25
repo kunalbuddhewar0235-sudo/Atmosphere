@@ -110,11 +110,10 @@ struct GuestRenderTargetSnapshotKey {
     depth: Option<GuestDepthTargetSnapshotKey>,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
 struct GuestRenderTargetSnapshotCacheEntry {
     key: GuestRenderTargetSnapshotKey,
     snapshot: Arc<GuestRenderTargetMemorySnapshot>,
-    byte_len: usize,
 }
 
 /// Batch-local render-target snapshot interner.
@@ -253,7 +252,6 @@ impl GuestRenderTargetSnapshotCache {
         self.entries.push(GuestRenderTargetSnapshotCacheEntry {
             key,
             snapshot: Arc::clone(&snapshot),
-            byte_len,
         });
         self.total_bytes = next_total;
         Ok(snapshot)
