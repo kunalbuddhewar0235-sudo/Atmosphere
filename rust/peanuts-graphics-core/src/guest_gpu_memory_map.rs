@@ -145,6 +145,7 @@ impl<T> GuestGpuUploadRevisionCache<T> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GuestGpuMemoryMapError {
     InvalidArgument,
+    AllocationFailure,
     AccessDenied,
     GenerationExhausted,
     TooManyMemoryObjects,
