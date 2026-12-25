@@ -15,7 +15,7 @@ use crate::maxwell_texture_desc::{
     TscMipFilter, TscReductionFilter,
 };
 use ash::{vk, Device};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 /// Tegra X1 Group of Bytes (GOB) width in bytes.
@@ -28,6 +28,8 @@ pub const TEGRA_GOB_SIZE_BYTES: usize = TEGRA_GOB_WIDTH_BYTES * TEGRA_GOB_HEIGHT
 pub const MAX_CACHED_GUEST_TEXTURES: usize = 64;
 /// Upper bound on cached guest `VkSampler` entries.
 pub const MAX_CACHED_GUEST_SAMPLERS: usize = 64;
+/// Total device-local allocation budget for cached guest texture images.
+pub const MAX_CACHED_GUEST_TEXTURE_ALLOCATION_BYTES: u64 = 192 * 1024 * 1024;
 /// Upper bound on a single guest texture staging upload (16 MiB).
 pub const MAX_SINGLE_TEXTURE_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound on per-frame `COMBINED_IMAGE_SAMPLER` descriptor sets.
@@ -1117,6 +1119,7 @@ struct OwnedGuestImage {
     image_view: vk::ImageView,
     format: vk::Format,
     mip_levels: u32,
+    allocation_size: u64,
 }
 
 impl Drop for OwnedGuestImage {
@@ -1168,6 +1171,8 @@ pub struct VulkanTextureCache {
     command_pool: vk::CommandPool,
     caps: TextureDeviceCapabilities,
     images: BTreeMap<GuestTextureImageCacheKey, OwnedGuestImage>,
+    image_lru: VecDeque<GuestTextureImageCacheKey>,
+    total_image_allocation_bytes: u64,
     samplers: BTreeMap<[u32; 8], OwnedGuestSampler>,
     scratch_linear: Vec<u8>,
 }
@@ -1191,6 +1196,8 @@ impl VulkanTextureCache {
             command_pool,
             caps,
             images: BTreeMap::new(),
+            image_lru: VecDeque::new(),
+            total_image_allocation_bytes: 0,
             samplers: BTreeMap::new(),
             scratch_linear: Vec::new(),
         })
@@ -1204,8 +1211,16 @@ impl VulkanTextureCache {
         self.samplers.len()
     }
 
+    pub fn cached_image_allocation_bytes(&self) -> u64 {
+        self.total_image_allocation_bytes
+    }
+
+    /// Clear only after the frame fence has completed; descriptor sets from
+    /// that frame must no longer be in use by the GPU.
     pub fn clear(&mut self) {
         self.images.clear();
+        self.image_lru.clear();
+        self.total_image_allocation_bytes = 0;
         self.samplers.clear();
     }
 
@@ -1261,10 +1276,10 @@ impl VulkanTextureCache {
             content_revision,
         };
         if let Some(existing) = self.images.get(&key) {
-            return Ok((existing.image_view, existing.format, existing.mip_levels));
-        }
-        if self.images.len() >= MAX_CACHED_GUEST_TEXTURES {
-            return Err(TextureUploadError::TextureCacheFull);
+            let result = (existing.image_view, existing.format, existing.mip_levels);
+            self.image_lru.retain(|cached| *cached != key);
+            self.image_lru.push_back(key);
+            return Ok(result);
         }
         let tic = MaxwellTicDescriptor::parse_words(&tic_words)
             .map_err(|_| TextureUploadError::InvalidBlockDimensions)?;
@@ -1307,7 +1322,7 @@ impl VulkanTextureCache {
                 return Err(e.into());
             }
         };
-        let upload_res: Result<(vk::Image, vk::DeviceMemory, vk::ImageView), TextureUploadError> = (|| {
+        let upload_res: Result<(vk::Image, vk::DeviceMemory, vk::ImageView, u64), TextureUploadError> = (|| {
             unsafe {
                 self.device.bind_buffer_memory(staging_buf, staging_mem, 0)?;
                 let mapped = self
@@ -1475,7 +1490,7 @@ impl VulkanTextureCache {
                     return Err(e.into());
                 }
             };
-            Ok((image, image_mem, image_view))
+            Ok((image, image_mem, image_view, img_reqs.size))
         })();
 
         unsafe {
@@ -1483,18 +1498,43 @@ impl VulkanTextureCache {
             self.device.free_memory(staging_mem, None);
         }
 
-        let (image, memory, image_view) = upload_res?;
-        self.images.insert(
-            key,
-            OwnedGuestImage {
-                device: Arc::clone(&self.device),
-                image,
-                memory,
-                image_view,
-                format: info.vk_format,
-                mip_levels,
-            },
-        );
+        let (image, memory, image_view, allocation_size) = upload_res?;
+        let owned = OwnedGuestImage {
+            device: Arc::clone(&self.device),
+            image,
+            memory,
+            image_view,
+            format: info.vk_format,
+            mip_levels,
+            allocation_size,
+        };
+        if allocation_size > MAX_CACHED_GUEST_TEXTURE_ALLOCATION_BYTES {
+            drop(owned);
+            return Err(TextureUploadError::TextureCacheFull);
+        }
+
+        // The Android frame coordinator retires the previous fence before
+        // calling this upload path. Thus any image referenced by old
+        // descriptor sets is no longer in use when LRU eviction destroys it.
+        while self.images.len() >= MAX_CACHED_GUEST_TEXTURES
+            || self.total_image_allocation_bytes
+                .checked_add(allocation_size)
+                .map_or(true, |total| total > MAX_CACHED_GUEST_TEXTURE_ALLOCATION_BYTES)
+        {
+            let Some(oldest) = self.image_lru.pop_front() else {
+                drop(owned);
+                return Err(TextureUploadError::TextureCacheFull);
+            };
+            if let Some(evicted) = self.images.remove(&oldest) {
+                self.total_image_allocation_bytes = self.total_image_allocation_bytes
+                    .saturating_sub(evicted.allocation_size);
+            }
+        }
+        self.total_image_allocation_bytes = self.total_image_allocation_bytes
+            .checked_add(allocation_size)
+            .ok_or(TextureUploadError::TextureCacheFull)?;
+        self.images.insert(key, owned);
+        self.image_lru.push_back(key);
         Ok((image_view, info.vk_format, mip_levels))
     }
 }
