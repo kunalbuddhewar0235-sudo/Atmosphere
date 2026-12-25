@@ -1526,6 +1526,11 @@ mod android {
             if draw_resources.len() != batch.draws.len() {
                 return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
             }
+            // A live title draw must never fall back to bootstrap triangle shaders.
+            // None means guest shader state was absent: reject before recording or submitting.
+            if !batch.draws.is_empty() && draw_resources.iter().any(Option::is_none) {
+                return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+            }
             let needs_depth = draw_resources
                 .iter()
                 .any(|entry| entry.as_ref().is_some_and(|res| res.depth_state.is_some()));
