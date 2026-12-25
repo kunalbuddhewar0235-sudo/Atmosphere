@@ -4437,7 +4437,7 @@ private fun saveActivityLifecycleReport(){
   val packageUri=selectedPackageUri
   val keysUri=selectedHeaderKeysUri
   if(packageUri==null){
-   authenticatedTitleSessionStatus.text="Select an NSP package first."
+   authenticatedTitleSessionStatus.text="Select an NSP or XCI game package first."
    return
   }
   val fmt=normalizePackageFormat(selectedPackageFormat)
@@ -4479,10 +4479,8 @@ private fun saveActivityLifecycleReport(){
     }
     val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
      val memorySample=AndroidHostProfile.collect(applicationContext)
-     JSONObject(NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
-      descriptor.fd,keyBytes!!,titleKeyBytes,
-      memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
-      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice))
+     JSONObject(createAuthenticatedSessionForFormat(
+     descriptor.fd,fmt,keyBytes!!,titleKeyBytes,memorySample))
     }?:throw IllegalStateException("Could not open the selected NSP package")
     if(!created.optBoolean("ok")){
      val detail=created.optString("detail","").takeIf{it.isNotBlank()}?.let{" ($it)"}.orEmpty()
