@@ -658,6 +658,21 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    /// Prevalidate and commit the complete guest render-target readback
+    /// batch while holding the authenticated process memory lock.
+    pub fn write_guest_gpu_memory_batch_with_expected_identity(
+        &mut self,
+        writes: &[crate::guest_gpu_memory_map::GuestGpuMemoryWriteRequest<'_>],
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.write_guest_gpu_memory_batch_with_expected_identity(
+            &self.token, writes,
+        )?;
+        Ok(())
+    }
+
     /// Open one NvDrv device in this authenticated title's process-owned
     /// descriptor namespace. Guest HIPC and the Android ABI share this table.
     pub fn nvdrv_open(
@@ -1731,5 +1746,12 @@ impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryWriter for Authentica
         input: &[u8],
     ) -> Result<u64, Self::Error> {
         self.write_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, expected_revision, input)
+    }
+
+    fn write_batch_with_expected_identity_and_revision(
+        &mut self,
+        writes: &[crate::guest_gpu_memory_map::GuestGpuMemoryWriteRequest<'_>],
+    ) -> Result<(), Self::Error> {
+        self.write_guest_gpu_memory_batch_with_expected_identity(writes)
     }
 }
