@@ -551,23 +551,23 @@ fn finish_active_frame(
     }
     if !active.frame_coordinator.has_queued() {
         if let Some(serial) = active.pending_gpu_memory_submission_serial {
-        match active._gpu.tegra_gpu_memory_manager() {
-            Some(manager) => match manager.cancel_submission(serial) {
-                Ok(_) => {
-                    active.pending_gpu_memory_submission_serial = None;
-                    active.pending_gpu_memory_session_handle = None;
+            match active._gpu.tegra_gpu_memory_manager() {
+                Some(manager) => match manager.cancel_submission(serial) {
+                    Ok(_) => {
+                        active.pending_gpu_memory_submission_serial = None;
+                        active.pending_gpu_memory_session_handle = None;
+                    }
+                    Err(error) => {
+                        // Cancellation is not proven. Preserve both the serial and
+                        // its session identity so teardown/recovery can retry; never
+                        // silently lose the allocation pins owned by this batch.
+                        eprintln!("Queued native GPU submission {serial} shutdown cancellation failed; retaining it for retry: {error:?}");
+                    }
+                },
+                None => {
+                    eprintln!("Native GPU manager disappeared with queued shutdown submission {serial}; retaining it for recovery");
                 }
-                Err(error) => {
-                    // Cancellation is not proven. Preserve both the serial and
-                    // its session identity so teardown/recovery can retry; never
-                    // silently lose the allocation pins owned by this batch.
-                    eprintln!("Queued native GPU submission {serial} shutdown cancellation failed; retaining it for retry: {error:?}");
-                }
-            },
-            None => {
-                eprintln!("Native GPU manager disappeared with queued shutdown submission {serial}; retaining it for recovery");
             }
-        }
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
@@ -670,6 +670,7 @@ pub fn android_main(app: AndroidApp) {
     let mut input_events_seen = 0_u64;
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
     let mut retiring_vulkan_windows: Vec<ActiveVulkanWindow> = Vec::new();
+    let mut last_retiring_retry = std::time::Instant::now();
 
     while !destroy_requested {
         app.poll_events(Some(Duration::from_millis(8)), |event| {
@@ -677,6 +678,7 @@ pub fn android_main(app: AndroidApp) {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     shutdown_active_window(&mut active_vulkan_window, &mut retiring_vulkan_windows);
                     retry_retiring_vulkan_windows(&mut retiring_vulkan_windows);
+                    last_retiring_retry = std::time::Instant::now();
                     native_window_available = app.native_window().is_some();
                     if let Some(window) = app.native_window() {
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
@@ -834,7 +836,12 @@ pub fn android_main(app: AndroidApp) {
             }
         });
 
-        retry_retiring_vulkan_windows(&mut retiring_vulkan_windows);
+        if !retiring_vulkan_windows.is_empty()
+            && last_retiring_retry.elapsed() >= Duration::from_millis(250)
+        {
+            retry_retiring_vulkan_windows(&mut retiring_vulkan_windows);
+            last_retiring_retry = std::time::Instant::now();
+        }
 
         // FIFO presentation remains controlled by the Android surface; the
         // short event-pump wait is only input/lifecycle responsiveness, not a
