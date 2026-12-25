@@ -279,7 +279,23 @@ impl MaxwellSubchannelPipelineState {
                     ],
                 )?
             } else {
-                color
+                let global_alpha = [
+                    self.blend_alpha_operation,
+                    self.blend_alpha_source_factor,
+                    self.blend_alpha_destination_factor,
+                ];
+                if global_alpha.iter().any(|register| register.valid) {
+                    resolve_blend_triplet(
+                        [
+                            MaxwellB197RawRegister::default(),
+                            MaxwellB197RawRegister::default(),
+                            MaxwellB197RawRegister::default(),
+                        ],
+                        global_alpha,
+                    )?
+                } else {
+                    color
+                }
             };
             color_attachments.push(GraphicsColorBlendAttachmentState {
                 blend_enable: true,
