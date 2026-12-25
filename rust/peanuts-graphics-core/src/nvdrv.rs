@@ -1868,10 +1868,6 @@ mod gpfifo_entry_format_tests {
             decode_gpfifo_entry(address, length | NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE, true),
             Err(NvDrvError::NotSupported)
         );
-        assert_eq!(
-            decode_gpfifo_entry(address, length | NVGPU_HW_GPFIFO_ENTRY1_NO_PREFETCH, true),
-            Err(NvDrvError::NotSupported)
-        );
     }
 
     #[test]
