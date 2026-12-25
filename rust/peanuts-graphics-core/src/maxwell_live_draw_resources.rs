@@ -88,7 +88,7 @@ pub struct StagedGuestDrawResources {
     pub shaders: CompiledGuestGraphicsShaderPair,
     pub constant_buffers: Vec<StagedGuestConstantBuffer>,
     pub textures: Vec<StagedGuestTextureResource>,
-    pub render_targets: GuestRenderTargetMemorySnapshot,
+    pub render_targets: Option<GuestRenderTargetMemorySnapshot>,
     pub depth_state: Option<GraphicsPipelineDepthState>,
 }
 
@@ -425,14 +425,20 @@ pub fn stage_guest_draw_resources<R: GuestGpuMemoryReader>(
         }
     }
 
-    let render_target_description = translate_render_targets(
+    let render_targets = match translate_render_targets(
         &event.render_state,
         &event.render_target_state,
-    ).map_err(LiveDrawResourceError::RenderTargetTranslation)?;
-    let render_targets = read_guest_render_target_memory(
-        &render_target_description,
-        reader,
-    ).map_err(LiveDrawResourceError::RenderTargetMemory)?;
+    ) {
+        Ok(description) => Some(
+            read_guest_render_target_memory(&description, reader)
+                .map_err(LiveDrawResourceError::RenderTargetMemory)?,
+        ),
+        // Some shader compiler/resource tests intentionally omit framebuffer
+        // state. Preserve their shader-staging coverage, but carry None so the
+        // Android executor can refuse to present such a draw as guest output.
+        Err(RenderTargetTranslationError::NoColorTarget) => None,
+        Err(error) => return Err(LiveDrawResourceError::RenderTargetTranslation(error)),
+    };
 
     let depth_state = event
         .pipeline_state
