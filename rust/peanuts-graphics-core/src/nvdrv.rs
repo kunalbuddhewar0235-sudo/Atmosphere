@@ -79,11 +79,14 @@ fn decode_gpfifo_entry(
         // pushbuffers. Do not silently discard hardware privilege, subroutine
         // stack-level, or wait semantics while flattening entries.
         if entry1 & (NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED
-            | NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE
-            | NVGPU_HW_GPFIFO_ENTRY1_NO_PREFETCH) != 0
+            | NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE) != 0
         {
             return Err(NvDrvError::NotSupported);
         }
+        // NO_PREFETCH is a performance hint. This backend already reads
+        // pushbuffer words synchronously from guest memory, so it naturally
+        // honors the no-prefetch behavior without changing command semantics.
+        let _no_prefetch = entry1 & NVGPU_HW_GPFIFO_ENTRY1_NO_PREFETCH != 0;
         if words == 0 {
             // For a control entry, GP_ENTRY0 is the opcode operand, not an
             // address; do not validate its bits as an address.
@@ -1784,19 +1787,32 @@ mod gpfifo_entry_format_tests {
     }
 
     #[test]
-    fn hardware_format_rejects_unimplemented_privilege_level_and_no_prefetch_semantics() {
+    fn hardware_format_rejects_unimplemented_privilege_and_subroutine_level() {
         let address = 0x10_000u32;
         let length = 4u32 << NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT;
         for unsupported in [
             NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED,
             NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE,
-            NVGPU_HW_GPFIFO_ENTRY1_NO_PREFETCH,
         ] {
             assert_eq!(
                 decode_gpfifo_entry(address, length | unsupported, true),
                 Err(NvDrvError::NotSupported)
             );
         }
+    }
+
+    #[test]
+    fn hardware_format_accepts_no_prefetch_hint_without_changing_get_range() {
+        let address = 0xAB_1234_5000u64;
+        let words = 64u32;
+        let entry0 = address as u32;
+        let entry1 = ((address >> 32) as u32)
+            | (words << NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT)
+            | NVGPU_HW_GPFIFO_ENTRY1_NO_PREFETCH;
+        assert_eq!(
+            decode_gpfifo_entry(entry0, entry1, true),
+            Ok(Some((address, words as usize)))
+        );
     }
 
     #[test]
