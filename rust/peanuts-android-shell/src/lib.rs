@@ -495,6 +495,38 @@ fn reconcile_guest_gpu_cache_session(
 }
 
 #[cfg(target_os = "android")]
+struct ActiveVulkanWindow {
+    frame_coordinator: LiveTitleFrameCoordinator,
+    graphics_executor: Option<VulkanGraphicsDrawExecutor>,
+    bringup_batch: Option<StagedGraphicsDrawBatch>,
+    texture_cache: Option<VulkanTextureCache>,
+    guest_render_target_cache: Option<GuestRenderTargetImageCache>,
+    guest_buffer_upload_cache: GuestGpuUploadCache,
+    next_gpu_memory_submission_serial: u64,
+    pending_gpu_memory_submission_serial: Option<u64>,
+    pending_gpu_memory_session_handle: Option<u64>,
+    in_flight_gpu_memory_submission_serial: Option<u64>,
+    _gpu: VulkanAndroidDevice,
+    _window: NativeWindow,
+}
+
+#[cfg(target_os = "android")]
+fn log_retire_outcome(outcome: FrameRetireOutcome) {
+    match outcome {
+        FrameRetireOutcome::Idle => {}
+        FrameRetireOutcome::Completed { session_handle, fences } => {
+            eprintln!("Peanuts guest GPU frame retired for session {session_handle}: {} fence(s)", fences.len());
+        }
+        FrameRetireOutcome::FenceFailed { session_handle, submission_count, error } => {
+            eprintln!("Peanuts guest GPU fence wait remains pending for session {session_handle} ({submission_count} submission(s)): {error}");
+        }
+        FrameRetireOutcome::BackendError { session_handle, error } => {
+            eprintln!("Peanuts guest GPU completion acknowledgement failed for session {session_handle}; resources remain retained: {error}");
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
 fn retire_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend,
