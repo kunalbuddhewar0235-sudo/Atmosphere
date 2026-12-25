@@ -2014,6 +2014,27 @@ mod android {
                 // frame. A target is uploaded once per unique identity/revision
                 // even when the command stream switches A -> B -> A.
                 let mut upload_barriers = Vec::with_capacity(colors.len() + depths.len());
+                let mut host_upload_barriers = Vec::with_capacity(colors.len() + depths.len());
+                for color in &colors {
+                    host_upload_barriers.push(vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(color.transfer.buffer)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE));
+                }
+                for depth in &depths {
+                    host_upload_barriers.push(vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(depth.transfer.buffer)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE));
+                }
                 for color in &colors {
                     upload_barriers.push(vk::ImageMemoryBarrier::default()
                         .old_layout(vk::ImageLayout::UNDEFINED)
@@ -2045,7 +2066,7 @@ mod android {
                     vk::PipelineStageFlags::TOP_OF_PIPE,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
-                    &[], &[], &upload_barriers,
+                    &[], &host_upload_barriers, &upload_barriers,
                 );
 
                 for color in &colors {
@@ -2186,6 +2207,27 @@ mod android {
                     | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
                     | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
                 let mut readback_barriers = Vec::with_capacity(colors.len() + depths.len());
+                let mut transfer_buffer_barriers = Vec::with_capacity(colors.len() + depths.len());
+                for color in &colors {
+                    transfer_buffer_barriers.push(vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(color.transfer.buffer)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE));
+                }
+                for depth in &depths {
+                    transfer_buffer_barriers.push(vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(depth.transfer.buffer)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE));
+                }
                 for color in &colors {
                     readback_barriers.push(vk::ImageMemoryBarrier::default()
                         .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -2219,7 +2261,7 @@ mod android {
                     attachment_stages,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
-                    &[], &[], &readback_barriers,
+                    &[], &transfer_buffer_barriers, &readback_barriers,
                 );
                 for color in &colors {
                     let extent = color.image.extent();
