@@ -283,19 +283,21 @@ pub fn cache_guest_texture_binding(
     {
         return Err(crate::maxwell_texture_upload::TextureUploadError::InvalidBlockDimensions);
     }
-    let (image_view, _format, _mip_levels) = cache.get_or_upload_image_2d(
+    let (image_lease, _format, _mip_levels) = cache.get_or_upload_image_2d(
         descriptor.session_identity,
         upload.source_identity,
         descriptor.tic_words,
         upload.source_revision,
         &upload.guest_bytes,
     )?;
+    let image_view = image_lease.image_view();
     let sampler = cache.get_or_create_sampler(descriptor.tsc_words)?;
     Ok(GuestSampledTextureBinding {
         slot: descriptor.index.shader_slot,
         image_view,
         sampler,
         image_layout: ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        image_lease,
     })
 }
 
