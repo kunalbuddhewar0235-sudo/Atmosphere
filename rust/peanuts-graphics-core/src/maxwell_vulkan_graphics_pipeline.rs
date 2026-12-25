@@ -67,7 +67,7 @@ pub const MAX_DESCRIPTOR_POOL_SETS: u32 = 64;
 /// Upper bound on per-frame `UNIFORM_BUFFER` descriptors allocated from the pool.
 pub const MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS: u32 = 256;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 5;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 6;
 
 /// Optional depth-test/write state hashed into graphics pipeline cache keys
 /// and attached via `VkPipelineDepthStencilStateCreateInfo` when present.
@@ -162,6 +162,7 @@ pub enum VulkanGraphicsPlanError {
     ArithmeticOverflow,
     IncompatibleBootstrapShaderInput,
     IncompatibleGuestShaderInput,
+    GuestFragmentOutputMissingTarget(u8),
     UnsupportedDescriptorBindings,
     MissingConstantBuffer(u8),
     DuplicateConstantBufferBinding(u8),
@@ -887,10 +888,30 @@ pub fn compute_pipeline_cache_key_full(
     depth_state: Option<GraphicsPipelineDepthState>,
     depth_format: Option<vk::Format>,
 ) -> [u8; 32] {
+    compute_pipeline_cache_key_full_with_formats(
+        compatibility_key, &[color_format], vertex_shader_digest,
+        fragment_shader_digest, uniform_bindings, texture_slots,
+        depth_state, depth_format,
+    )
+}
+
+pub fn compute_pipeline_cache_key_full_with_formats(
+    compatibility_key: u64,
+    color_formats: &[vk::Format],
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+    depth_state: Option<GraphicsPipelineDepthState>,
+    depth_format: Option<vk::Format>,
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
     hash.update(&compatibility_key.to_le_bytes());
-    hash.update(&color_format.as_raw().to_le_bytes());
+    hash.update(&(color_formats.len() as u32).to_le_bytes());
+    for format in color_formats {
+        hash.update(&format.as_raw().to_le_bytes());
+    }
     hash.update(&vertex_shader_digest);
     hash.update(&fragment_shader_digest);
     hash.update(&(uniform_bindings.len() as u32).to_le_bytes());
@@ -911,9 +932,7 @@ pub fn compute_pipeline_cache_key_full(
             hash.update(&[1u8, u8::from(ds.depth_test_enable), u8::from(ds.depth_write_enable)]);
             hash.update(&ds.compare_op.as_raw().to_le_bytes());
         }
-        None => {
-            hash.update(&[0u8]);
-        }
+        None => hash.update(&[0u8]),
     }
     hash.finalize()
 }
@@ -1840,9 +1859,36 @@ impl VulkanGraphicsDrawExecutor {
         depth_state: Option<GraphicsPipelineDepthState>,
         depth_format: Option<vk::Format>,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
-        let key = compute_pipeline_cache_key_full(
+        self.ensure_pipeline_with_color_formats(
+            plan, &[color_format], render_pass, vertex_module, vertex_digest,
+            fragment_module, fragment_digest, uniform_bindings, ubo_set_layout,
+            texture_slots, sampler_set_layout, depth_state, depth_format,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_pipeline_with_color_formats(
+        &mut self,
+        plan: &VulkanDrawCommandPlan,
+        color_formats: &[vk::Format],
+        render_pass: vk::RenderPass,
+        vertex_module: vk::ShaderModule,
+        vertex_digest: [u8; 32],
+        fragment_module: vk::ShaderModule,
+        fragment_digest: [u8; 32],
+        uniform_bindings: &[u8],
+        ubo_set_layout: Option<vk::DescriptorSetLayout>,
+        texture_slots: &[u16],
+        sampler_set_layout: Option<vk::DescriptorSetLayout>,
+        depth_state: Option<GraphicsPipelineDepthState>,
+        depth_format: Option<vk::Format>,
+    ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
+        if color_formats.is_empty() || color_formats.len() > crate::maxwell_render_target::MAX_GUEST_COLOR_TARGETS {
+            return Err(VulkanGraphicsPlanError::GuestFragmentOutputMissingTarget(0).into());
+        }
+        let key = compute_pipeline_cache_key_full_with_formats(
             plan.compatibility_key,
-            color_format,
+            color_formats,
             vertex_digest,
             fragment_digest,
             uniform_bindings,
@@ -1891,11 +1937,17 @@ impl VulkanGraphicsDrawExecutor {
                 .depth_write_enable(ds.depth_write_enable)
                 .depth_compare_op(ds.compare_op)
         });
-        let color_blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(false)];
+        let mut color_blend_attachments = Vec::new();
+        color_blend_attachments.try_reserve_exact(color_formats.len())
+            .map_err(|_| VulkanGraphicsExecutorError::Vulkan(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
+        color_blend_attachments.resize(
+            color_formats.len(),
+            vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(false),
+        );
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
-            .attachments(&color_blend_attachment);
+            .attachments(&color_blend_attachments);
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
