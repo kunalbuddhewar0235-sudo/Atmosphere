@@ -1921,6 +1921,16 @@ impl VulkanGraphicsDrawExecutor {
         Ok((layout, pipeline))
     }
 
+    /// Reserve one contiguous per-frame uniform upload arena before any
+    /// command buffer references it. This prevents later target-pass segments
+    /// from replacing a VkBuffer already referenced by earlier recorded draws.
+    pub(crate) fn reserve_frame_upload_capacity(
+        &mut self,
+        required: u64,
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        self.ensure_upload_capacity(required)
+    }
+
     fn ensure_upload_capacity(&mut self, required: u64) -> Result<(), VulkanGraphicsExecutorError> {
         if required <= self.upload_buffer.capacity {
             return Ok(());
@@ -2547,33 +2557,6 @@ impl VulkanGraphicsDrawExecutor {
                         0,
                     );
                 }
-            }
-        }
-        if total_upload_bytes > 0 {
-            let upload_barrier = [vk::BufferMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                .dst_access_mask(
-                    vk::AccessFlags::UNIFORM_READ
-                        | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
-                        | vk::AccessFlags::INDEX_READ,
-                )
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(self.upload_buffer.buffer)
-                .offset(0)
-                .size(total_upload_bytes)];
-            unsafe {
-                self.device.cmd_pipeline_barrier(
-                    command_buffer,
-                    vk::PipelineStageFlags::HOST,
-                    vk::PipelineStageFlags::VERTEX_INPUT
-                        | vk::PipelineStageFlags::VERTEX_SHADER
-                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &upload_barrier,
-                    &[],
-                );
             }
         }
         Ok(cursor)
