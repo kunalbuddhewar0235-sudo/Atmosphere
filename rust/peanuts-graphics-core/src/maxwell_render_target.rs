@@ -293,15 +293,34 @@ impl GuestRenderTargetImageCache {
         extent: vk::Extent2D,
         image: Arc<OwnedGuestRenderTargetImage>,
     ) -> Result<Arc<OwnedGuestRenderTargetImage>, RenderTargetTranslationError> {
-        if self.entries.len() >= MAX_CACHED_GUEST_RENDER_TARGET_IMAGES {
-            return Err(RenderTargetTranslationError::AllocationFailure);
-        }
-        let next_total = self.total_allocation_bytes
-            .checked_add(image.allocation_size())
+        let image_bytes = image.allocation_size();
+        let budget = MAX_GUEST_COLOR_TARGET_TOTAL_BYTES as u64;
+        let required_total = self.total_allocation_bytes
+            .checked_add(image_bytes)
             .ok_or(RenderTargetTranslationError::ColorTargetBudgetExceeded)?;
-        if next_total > MAX_GUEST_COLOR_TARGET_TOTAL_BYTES as u64 {
+        if image_bytes > budget {
             return Err(RenderTargetTranslationError::ColorTargetBudgetExceeded);
         }
+        // Evict only cache-owned images. Any Arc held by a command batch or
+        // in-flight fence raises the strong count and protects that resource.
+        while self.entries.len() >= MAX_CACHED_GUEST_RENDER_TARGET_IMAGES
+            || self.total_allocation_bytes
+                .checked_add(image_bytes)
+                .map_or(true, |total| total > budget)
+        {
+            let Some(index) = self.entries.iter()
+                .position(|entry| Arc::strong_count(&entry.image) == 1)
+            else {
+                return Err(RenderTargetTranslationError::AllocationFailure);
+            };
+            let evicted = self.entries.remove(index);
+            self.total_allocation_bytes = self.total_allocation_bytes
+                .saturating_sub(evicted.image.allocation_size());
+        }
+        let next_total = self.total_allocation_bytes
+            .checked_add(image_bytes)
+            .ok_or(RenderTargetTranslationError::ColorTargetBudgetExceeded)?;
+        debug_assert!(next_total <= budget && next_total <= required_total.max(next_total));
         self.entries.push(GuestRenderTargetImageCacheEntry {
             session_identity, identity, content_revision, color, depth, extent,
             image: Arc::clone(&image),
