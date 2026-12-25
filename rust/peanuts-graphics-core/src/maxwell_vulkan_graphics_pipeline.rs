@@ -219,6 +219,8 @@ pub enum VulkanGraphicsPlanError {
     IncompatibleBootstrapShaderInput,
     IncompatibleGuestShaderInput,
     GuestFragmentOutputMissingTarget(u8),
+    InvalidGuestViewportTransform,
+    InvalidGuestScissorState,
     UnsupportedDescriptorBindings,
     MissingConstantBuffer(u8),
     DuplicateConstantBufferBinding(u8),
@@ -241,6 +243,108 @@ pub struct GuestBufferUploadSpec {
     pub staging_offset: u64,
     pub identity: GuestGpuBufferIdentity,
     pub content_revision: u64,
+}
+
+/// Fully translated Maxwell viewport/scissor state for one draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuestViewportScissorState {
+    pub viewport: vk::Viewport,
+    pub scissor: vk::Rect2D,
+}
+
+/// Translate viewport 0 from the captured Maxwell transform and scissor
+/// registers. Vulkan 1.1 permits a negative viewport height, which preserves
+/// the sign of Maxwell ScaleY (the usual NVN Y-up clip convention uses a
+/// negative ScaleY). Scissor registers are packed as min | max<<16.
+pub fn translate_guest_viewport_scissor(
+    state: &crate::maxwell_render_state::MaxwellRenderStateSnapshot,
+    extent: vk::Extent2D,
+) -> Result<GuestViewportScissorState, VulkanGraphicsPlanError> {
+    if extent.width == 0 || extent.height == 0 {
+        return Err(VulkanGraphicsPlanError::InvalidViewportExtent);
+    }
+    let transform = state.viewport_transforms[0];
+    let transform_values = [
+        transform.scale_x,
+        transform.scale_y,
+        transform.offset_x,
+        transform.offset_y,
+    ];
+    let any_transform = transform_values.iter().any(|v| v.valid != 0);
+    let all_transform = transform_values.iter().all(|v| v.valid != 0);
+
+    let (x, y, width, height) = if !any_transform {
+        (0.0, 0.0, extent.width as f32, extent.height as f32)
+    } else {
+        if !all_transform {
+            return Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform);
+        }
+        let scale_x = f32::from_bits(transform.scale_x.raw);
+        let scale_y = f32::from_bits(transform.scale_y.raw);
+        let offset_x = f32::from_bits(transform.offset_x.raw);
+        let offset_y = f32::from_bits(transform.offset_y.raw);
+        if !scale_x.is_finite() || !scale_y.is_finite()
+            || !offset_x.is_finite() || !offset_y.is_finite()
+            || scale_x <= 0.0 || scale_y == 0.0
+        {
+            return Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform);
+        }
+        (
+            offset_x - scale_x,
+            offset_y - scale_y,
+            scale_x * 2.0,
+            scale_y * 2.0,
+        )
+    };
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite()
+        || width <= 0.0 || height == 0.0
+    {
+        return Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform);
+    }
+
+    let clip = state.viewport_clips[0];
+    let (min_depth, max_depth) = if clip.min_z.valid != 0 && clip.max_z.valid != 0 {
+        let min = f32::from_bits(clip.min_z.raw);
+        let max = f32::from_bits(clip.max_z.raw);
+        if !min.is_finite() || !max.is_finite() || min < 0.0 || max > 1.0 || min > max {
+            return Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform);
+        }
+        (min, max)
+    } else {
+        (0.0, 1.0)
+    };
+    let viewport = vk::Viewport {
+        x, y, width, height, min_depth, max_depth,
+    };
+
+    let scissor_state = state.scissors[0];
+    let scissor = if scissor_state.enable.valid != 0 && scissor_state.enable.raw & 1 != 0 {
+        if scissor_state.horizontal.valid == 0 || scissor_state.vertical.valid == 0 {
+            return Err(VulkanGraphicsPlanError::InvalidGuestScissorState);
+        }
+        let min_x = scissor_state.horizontal.raw & 0xffff;
+        let max_x = scissor_state.horizontal.raw >> 16;
+        let min_y = scissor_state.vertical.raw & 0xffff;
+        let max_y = scissor_state.vertical.raw >> 16;
+        let left = min_x.min(extent.width);
+        let right = max_x.min(extent.width).max(left);
+        let top = min_y.min(extent.height);
+        let bottom = max_y.min(extent.height).max(top);
+        vk::Rect2D {
+            offset: vk::Offset2D { x: left as i32, y: top as i32 },
+            extent: vk::Extent2D {
+                width: right - left,
+                height: bottom - top,
+            },
+        }
+    } else {
+        vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent,
+        }
+    };
+
+    Ok(GuestViewportScissorState { viewport, scissor })
 }
 
 /// Backend-ready, device-limit-validated Vulkan draw command description.
