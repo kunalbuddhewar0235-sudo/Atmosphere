@@ -50,6 +50,14 @@ pub const METHOD_SET_BINDLESS_TEXTURE: u16 = 0x2608;
 pub const METHOD_OGL_SET_CULL: u16 = 0x1918;
 pub const METHOD_OGL_SET_FRONT_FACE: u16 = 0x191c;
 pub const METHOD_OGL_SET_CULL_FACE: u16 = 0x1920;
+pub const METHOD_SET_FRONT_POLYGON_MODE: u16 = 0x0dac;
+pub const METHOD_SET_BACK_POLYGON_MODE: u16 = 0x0db0;
+pub const METHOD_SET_POLY_OFFSET_POINT: u16 = 0x0dc0;
+pub const METHOD_SET_POLY_OFFSET_LINE: u16 = 0x0dc4;
+pub const METHOD_SET_POLY_OFFSET_FILL: u16 = 0x0dc8;
+pub const METHOD_SET_SLOPE_SCALE_DEPTH_BIAS: u16 = 0x156c;
+pub const METHOD_SET_DEPTH_BIAS: u16 = 0x15bc;
+pub const METHOD_SET_DEPTH_BIAS_CLAMP: u16 = 0x187c;
 
 /// Global color/alpha blend equation and factor registers.
 pub const METHOD_SET_BLEND_COLOR_OP: u16 = 0x1340;
@@ -82,6 +90,10 @@ pub enum MaxwellPipelineStateError {
     UnsupportedBlendFactor(u32),
     UnsupportedBlendOperation(u32),
     InvalidBlendTargetCount(usize),
+    UnsupportedPolygonMode(u32),
+    AsymmetricPolygonMode,
+    UnsupportedDepthBiasClamp,
+    InvalidDepthBiasValue,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -153,6 +165,14 @@ pub struct MaxwellSubchannelPipelineState {
     pub cull_enable: MaxwellB197RawRegister,
     pub front_face: MaxwellB197RawRegister,
     pub cull_face: MaxwellB197RawRegister,
+    pub front_polygon_mode: MaxwellB197RawRegister,
+    pub back_polygon_mode: MaxwellB197RawRegister,
+    pub poly_offset_point_enable: MaxwellB197RawRegister,
+    pub poly_offset_line_enable: MaxwellB197RawRegister,
+    pub poly_offset_fill_enable: MaxwellB197RawRegister,
+    pub depth_bias_slope_factor: MaxwellB197RawRegister,
+    pub depth_bias_constant_factor: MaxwellB197RawRegister,
+    pub depth_bias_clamp: MaxwellB197RawRegister,
     pub blend_color_operation: MaxwellB197RawRegister,
     pub blend_color_source_factor: MaxwellB197RawRegister,
     pub blend_color_destination_factor: MaxwellB197RawRegister,
@@ -184,6 +204,14 @@ impl Default for MaxwellSubchannelPipelineState {
             cull_enable: MaxwellB197RawRegister::default(),
             front_face: MaxwellB197RawRegister::default(),
             cull_face: MaxwellB197RawRegister::default(),
+            front_polygon_mode: MaxwellB197RawRegister::default(),
+            back_polygon_mode: MaxwellB197RawRegister::default(),
+            poly_offset_point_enable: MaxwellB197RawRegister::default(),
+            poly_offset_line_enable: MaxwellB197RawRegister::default(),
+            poly_offset_fill_enable: MaxwellB197RawRegister::default(),
+            depth_bias_slope_factor: MaxwellB197RawRegister::default(),
+            depth_bias_constant_factor: MaxwellB197RawRegister::default(),
+            depth_bias_clamp: MaxwellB197RawRegister::default(),
             blend_color_operation: MaxwellB197RawRegister::default(),
             blend_color_source_factor: MaxwellB197RawRegister::default(),
             blend_color_destination_factor: MaxwellB197RawRegister::default(),
@@ -242,6 +270,47 @@ impl MaxwellSubchannelPipelineState {
         } else {
             vk::FrontFace::COUNTER_CLOCKWISE
         };
+
+        let front_mode = if self.front_polygon_mode.valid {
+            self.front_polygon_mode.raw
+        } else {
+            0x1b02
+        };
+        let back_mode = if self.back_polygon_mode.valid {
+            self.back_polygon_mode.raw
+        } else {
+            0x1b02
+        };
+        if front_mode != back_mode {
+            return Err(MaxwellPipelineStateError::AsymmetricPolygonMode);
+        }
+        let polygon_mode = match front_mode {
+            // Fill is the Vulkan core mode and is guaranteed on the target.
+            0x1b02 => vk::PolygonMode::FILL,
+            // Point/line modes require fillModeNonSolid, which is not enabled
+            // by the current Android device feature set. Reject explicitly.
+            other => return Err(MaxwellPipelineStateError::UnsupportedPolygonMode(other)),
+        };
+        let bias_enabled = self.poly_offset_fill_enable.valid
+            && self.poly_offset_fill_enable.raw & 1 != 0;
+        let bias_slope = if self.depth_bias_slope_factor.valid {
+            f32::from_bits(self.depth_bias_slope_factor.raw)
+        } else { 0.0 };
+        let bias_constant = if self.depth_bias_constant_factor.valid {
+            f32::from_bits(self.depth_bias_constant_factor.raw)
+        } else { 0.0 };
+        let bias_clamp = if self.depth_bias_clamp.valid {
+            f32::from_bits(self.depth_bias_clamp.raw)
+        } else { 0.0 };
+        if !bias_slope.is_finite() || !bias_constant.is_finite() || !bias_clamp.is_finite() {
+            return Err(MaxwellPipelineStateError::InvalidDepthBiasValue);
+        }
+        // depthBiasClamp is an optional Vulkan feature which the current
+        // Android bootstrap does not enable. Zero is always valid; non-zero
+        // guest clamp is rejected instead of dropped.
+        if bias_clamp != 0.0 {
+            return Err(MaxwellPipelineStateError::UnsupportedDepthBiasClamp);
+        }
 
         let mut color_attachments = Vec::new();
         color_attachments.try_reserve_exact(color_target_count)
@@ -310,6 +379,11 @@ impl MaxwellSubchannelPipelineState {
         Ok(GraphicsPipelineRasterState {
             cull_mode,
             front_face,
+            polygon_mode,
+            depth_bias_enable: bias_enabled,
+            depth_bias_constant_factor_bits: bias_constant.to_bits(),
+            depth_bias_clamp_bits: bias_clamp.to_bits(),
+            depth_bias_slope_factor_bits: bias_slope.to_bits(),
             color_attachments,
         })
     }
@@ -494,6 +568,38 @@ pub(crate) fn apply_one(
         }
         METHOD_OGL_SET_CULL_FACE => {
             state.cull_face.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_FRONT_POLYGON_MODE => {
+            state.front_polygon_mode.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_BACK_POLYGON_MODE => {
+            state.back_polygon_mode.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_POLY_OFFSET_POINT => {
+            state.poly_offset_point_enable.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_POLY_OFFSET_LINE => {
+            state.poly_offset_line_enable.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_POLY_OFFSET_FILL => {
+            state.poly_offset_fill_enable.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_SLOPE_SCALE_DEPTH_BIAS => {
+            state.depth_bias_slope_factor.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_DEPTH_BIAS => {
+            state.depth_bias_constant_factor.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_DEPTH_BIAS_CLAMP => {
+            state.depth_bias_clamp.assign(value);
             Ok(true)
         }
         METHOD_SET_BLEND_COLOR_OP => {
