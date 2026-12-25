@@ -67,6 +67,8 @@ pub struct StagedGuestConstantBuffer {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedGuestTextureResource {
     pub slot: u16,
+    pub session_identity: (u64, u64),
+    pub source_identity: GuestGpuBufferIdentity,
     pub tic_words: [u32; 8],
     pub tsc_words: [u32; 8],
     pub content_revision: u64,
@@ -85,6 +87,31 @@ pub struct StagedGuestDrawResources {
 /// Returns `true` if any Maxwell B197 graphics shader stage slot is enabled.
 pub fn has_enabled_guest_shaders(event: &MaxwellDrawEvent) -> bool {
     event.shader_state.stages.iter().any(|s| s.enabled())
+}
+
+
+fn read_checked_exact_with_identity<R: GuestGpuMemoryReader>(
+    reader: &R,
+    gpu_va: u64,
+    len: usize,
+) -> Result<(GuestGpuBufferIdentity, u64, Vec<u8>), LiveDrawResourceError<R::Error>> {
+    let (identity, expected_revision) = reader
+        .identity_and_revision(gpu_va, len)
+        .map_err(LiveDrawResourceError::GuestMemory)?;
+    let mut bytes = vec![0u8; len];
+    let observed_revision = reader
+        .read_with_identity_and_revision(gpu_va, identity, &mut bytes)
+        .map_err(LiveDrawResourceError::GuestMemory)?;
+    let (identity_after, revision_after) = reader
+        .identity_and_revision(gpu_va, len)
+        .map_err(LiveDrawResourceError::GuestMemory)?;
+    if identity_after != identity
+        || observed_revision != expected_revision
+        || revision_after != expected_revision
+    {
+        return Err(LiveDrawResourceError::GuestMemoryChanged);
+    }
+    Ok((identity, observed_revision, bytes))
 }
 
 fn read_checked_exact<R: GuestGpuMemoryReader>(
@@ -376,10 +403,12 @@ pub fn stage_guest_draw_resources<R: GuestGpuMemoryReader>(
                 .map_err(LiveDrawResourceError::TextureDescriptor)?;
             let src_len = required_tic_2d_mipchain_source_bytes(&tic, texture_caps)
                 .map_err(LiveDrawResourceError::TextureUpload)?;
-            let (content_revision, guest_bytes) =
-                read_checked_exact(reader, tic.gpu_address, src_len)?;
+            let (source_identity, content_revision, guest_bytes) =
+                read_checked_exact_with_identity(reader, tic.gpu_address, src_len)?;
             textures.push(StagedGuestTextureResource {
                 slot,
+                session_identity: reader.session_identity(),
+                source_identity,
                 tic_words,
                 tsc_words,
                 content_revision,
