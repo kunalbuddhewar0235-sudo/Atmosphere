@@ -139,7 +139,7 @@ pub fn plan_guest_render_target_passes(
     let mut range_start = 0usize;
     let mut range_target = first_target;
     for (index, entry) in snapshots.iter().enumerate().skip(1) {
-        let target = entry.copied()
+        let target = entry.as_ref().copied()
             .ok_or(GuestRenderTargetPassPlanError::MissingRenderTarget(index))?;
         if target.colors.len() != 1 {
             return Err(GuestRenderTargetPassPlanError::MultipleColorTargets {
