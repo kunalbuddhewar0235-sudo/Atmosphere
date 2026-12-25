@@ -2494,12 +2494,16 @@ impl VulkanGraphicsDrawExecutor {
         Ok(binding)
     }
 
-    pub(crate) fn validate_native_batch(batch: &StagedGraphicsDrawBatch, bindings: &[NativeGpuBufferBinding]) -> Result<(), VulkanGraphicsExecutorError> {
-        for draw in &batch.draws {
+    fn validate_native_draws(draws: &[StagedGraphicsDraw], bindings: &[NativeGpuBufferBinding]) -> Result<(), VulkanGraphicsExecutorError> {
+        for draw in draws {
             for spec in &draw.plan.vertex_uploads { let _ = Self::native_binding_for_upload(spec, bindings)?; }
             if let Some(spec) = &draw.plan.index_upload { let _ = Self::native_binding_for_upload(spec, bindings)?; }
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_native_batch(batch: &StagedGraphicsDrawBatch, bindings: &[NativeGpuBufferBinding]) -> Result<(), VulkanGraphicsExecutorError> {
+        Self::validate_native_draws(&batch.draws, bindings)
     }
 
     fn record_draws_inner(
@@ -2803,9 +2807,35 @@ impl VulkanGraphicsDrawExecutor {
         initial_upload_cursor: u64,
         reset_descriptors: bool,
     ) -> Result<u64, VulkanGraphicsExecutorError> {
+        self.record_frame_draws_with_resources_mrt_slice(
+            command_buffer, color_formats, render_pass, extent, &batch.draws,
+            &batch.staging_bytes, limits, per_draw, native_buffers, depth_format,
+            initial_upload_cursor, reset_descriptors,
+        )
+    }
+
+    /// Borrowed-draw variant used by the live A→B→A/MRT renderer. It records
+    /// a draw slice directly, so each render-target pass does not clone
+    /// StagedGraphicsDraw metadata or allocate a temporary batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame_draws_with_resources_mrt_slice(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_formats: &[vk::Format],
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        draws: &[StagedGraphicsDraw],
+        staging_bytes: &[u8],
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+        depth_format: Option<vk::Format>,
+        initial_upload_cursor: u64,
+        reset_descriptors: bool,
+    ) -> Result<u64, VulkanGraphicsExecutorError> {
         self.record_frame_draws_with_resources_impl(
-            command_buffer, color_formats, render_pass, extent, batch, limits,
-            per_draw, native_buffers, depth_format, initial_upload_cursor,
+            command_buffer, color_formats, render_pass, extent, draws, staging_bytes,
+            limits, per_draw, native_buffers, depth_format, initial_upload_cursor,
             reset_descriptors,
         )
     }
@@ -2817,7 +2847,8 @@ impl VulkanGraphicsDrawExecutor {
         color_formats: &[vk::Format],
         render_pass: vk::RenderPass,
         extent: vk::Extent2D,
-        batch: &StagedGraphicsDrawBatch,
+        draws: &[StagedGraphicsDraw],
+        staging_bytes: &[u8],
         limits: &GraphicsDeviceLimits,
         per_draw: &[Option<FrameDrawResourceBinding<'_>>],
         native_buffers: Option<&[NativeGpuBufferBinding]>,
@@ -2831,13 +2862,13 @@ impl VulkanGraphicsDrawExecutor {
         if extent.width == 0 || extent.height == 0 {
             return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
         }
-        if per_draw.len() != batch.draws.len() {
+        if per_draw.len() != draws.len() {
             return Err(VulkanGraphicsExecutorError::Plan(
                 VulkanGraphicsPlanError::MissingVertexBindings,
             ));
         }
         if let Some(bindings) = native_buffers {
-            Self::validate_native_batch(batch, bindings)?;
+            Self::validate_native_draws(draws, bindings)?;
         }
 
         // Caller guarantees the single in-flight frame fence has signaled.
@@ -2862,12 +2893,12 @@ impl VulkanGraphicsDrawExecutor {
         let mut cursor = if native_buffers.is_some() {
             initial_upload_cursor
         } else {
-            (batch.staging_bytes.len() as u64).checked_add(initial_upload_cursor)
+            (staging_bytes.len() as u64).checked_add(initial_upload_cursor)
                 .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?
         };
-        let mut prepared = Vec::with_capacity(batch.draws.len());
+        let mut prepared = Vec::with_capacity(draws.len());
         let mut cbuf_writes: Vec<(StagedUniformBufferBinding, &[u8])> = Vec::new();
-        for (draw, res_opt) in batch.draws.iter().zip(per_draw.iter()) {
+        for (draw, res_opt) in draws.iter().zip(per_draw.iter()) {
             if let Some(res) = res_opt {
                 validate_draw_inputs_for_guest_shaders(&draw.plan, res.guest_shaders)?;
                 if let Some(&missing_location) = res.guest_shaders.fragment_color_outputs
@@ -2941,12 +2972,12 @@ impl VulkanGraphicsDrawExecutor {
         // Production uses generation-qualified native guest VkBuffers for
         // vertex/index data. Copy the shared draw staging block only for the
         // legacy bring-up path; production uploads only the actual UBO ranges.
-        if native_buffers.is_none() && !batch.staging_bytes.is_empty() {
+        if native_buffers.is_none() && !staging_bytes.is_empty() {
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    batch.staging_bytes.as_ptr(),
+                    staging_bytes.as_ptr(),
                     self.upload_buffer.mapped,
-                    batch.staging_bytes.len(),
+                    staging_bytes.len(),
                 );
             }
         }
@@ -2979,7 +3010,7 @@ impl VulkanGraphicsDrawExecutor {
         }
 
         let staging_handle = self.upload_buffer.buffer;
-        for ((draw, res_opt), prep) in batch.draws.iter().zip(per_draw.iter()).zip(prepared.iter()) {
+        for ((draw, res_opt), prep) in draws.iter().zip(per_draw.iter()).zip(prepared.iter()) {
             let uniform_bindings: Vec<u8> =
                 prep.cbuf_placements.iter().map(|p| p.binding).collect();
             let (ubo_set_layout, ubo_descriptor_set) = if !uniform_bindings.is_empty() {

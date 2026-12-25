@@ -2649,21 +2649,20 @@ mod android {
                             frame_sync.command_buffer, &begin, vk::SubpassContents::INLINE,
                         );
                     }
-                    let segment_batch = StagedGraphicsDrawBatch {
-                        draws: batch.draws[pass.draw_range.clone()].to_vec(),
-                        staging_bytes: Vec::new(),
-                    };
-                    let segment_bindings = &per_draw[pass.draw_range.clone()];
+                    let draw_range = pass.draw_range.clone();
+                    let segment_draws = &batch.draws[draw_range.clone()];
+                    let segment_bindings = &per_draw[draw_range];
                     let limits = self.graphics_limits;
                     let color_formats = framebuffer.color_targets().iter()
                         .map(|target| target.format())
                         .collect::<Vec<_>>();
-                    let record = executor.record_frame_draws_with_resources_mrt_range(
+                    let record = executor.record_frame_draws_with_resources_mrt_slice(
                         frame_sync.command_buffer,
                         &color_formats,
                         framebuffer.render_pass(),
                         framebuffer.extent(),
-                        &segment_batch,
+                        segment_draws,
+                        &batch.staging_bytes,
                         &limits,
                         segment_bindings,
                         Some(native_buffers),
