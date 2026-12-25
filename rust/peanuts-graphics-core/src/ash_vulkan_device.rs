@@ -572,7 +572,10 @@ mod android {
     }
 
     struct GuestColorTargetFrameLease {
-        snapshot: GuestColorTargetMemorySnapshot,
+        /// Shared owner for the captured color/depth snapshot, avoiding a
+        /// framebuffer-sized clone for every in-flight target attachment.
+        snapshot: Arc<GuestRenderTargetMemorySnapshot>,
+        attachment_index: usize,
         image: Arc<OwnedGuestRenderTargetImage>,
         transfer: GuestRenderTargetTransferBuffer,
     }
@@ -696,7 +699,9 @@ mod android {
     }
 
     struct GuestDepthTargetFrameLease {
-        snapshot: GuestDepthTargetMemorySnapshot,
+        /// Shared parent snapshot retains the depth metadata and mapping
+        /// identity without copying its full linear surface bytes.
+        snapshot: Arc<GuestRenderTargetMemorySnapshot>,
         image: Arc<OwnedGuestRenderTargetImage>,
         depth_transfer: Option<GuestRenderTargetTransferBuffer>,
         stencil_transfer: Option<GuestRenderTargetTransferBuffer>,
