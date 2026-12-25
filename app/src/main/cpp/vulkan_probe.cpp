@@ -162,3 +162,254 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryCustomTurnip(
     dlclose(loader);
     return env->NewStringUTF(output.str().c_str());
 }
+
+#include <mutex>
+#include "peanuts_rust_core_ffi.h"
+
+extern "C" {
+void peanuts_android_shell_set_vulkan_loader(const void* get_instance_proc_addr, uint32_t is_custom);
+void peanuts_android_shell_set_session_ownership(uint64_t session_handle);
+void peanuts_android_shell_set_audio_muted(uint32_t muted);
+void peanuts_android_shell_set_paused(uint32_t paused);
+void peanuts_android_shell_request_exit();
+size_t peanuts_android_shell_copy_logs(uint8_t* out_ptr, size_t out_cap);
+size_t peanuts_android_shell_copy_status(uint8_t* out_ptr, size_t out_cap);
+}
+
+namespace {
+std::mutex g_custom_vulkan_mutex;
+void* g_custom_vulkan_loader = nullptr;
+PFN_vkGetInstanceProcAddr g_custom_vulkan_gipa = nullptr;
+std::string g_custom_driver_dir;
+std::string g_custom_driver_lib;
+
+bool is_safe_so_name(const std::string& name) {
+    if (name.empty() || name.size() > 128) return false;
+    if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos) return false;
+    if (name.find("..") != std::string::npos) return false;
+    return name.size() > 3 && name.compare(name.size() - 3, 3, ".so") == 0;
+}
+}  // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_activateCustomTurnipForShell(
+    JNIEnv* env, jobject, jstring javaDriverDirectory, jstring javaHookDirectory,
+    jstring javaLibraryName) {
+    const char* driverChars = env->GetStringUTFChars(javaDriverDirectory, nullptr);
+    const char* hookChars = env->GetStringUTFChars(javaHookDirectory, nullptr);
+    const char* libChars = env->GetStringUTFChars(javaLibraryName, nullptr);
+    if (!driverChars || !hookChars || !libChars) {
+        if (driverChars) env->ReleaseStringUTFChars(javaDriverDirectory, driverChars);
+        if (hookChars) env->ReleaseStringUTFChars(javaHookDirectory, hookChars);
+        if (libChars) env->ReleaseStringUTFChars(javaLibraryName, libChars);
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"jniArguments\"}");
+    }
+    std::string driverDirectory(driverChars);
+    const std::string hookDirectory(hookChars);
+    const std::string libraryName(libChars);
+    env->ReleaseStringUTFChars(javaDriverDirectory, driverChars);
+    env->ReleaseStringUTFChars(javaHookDirectory, hookChars);
+    env->ReleaseStringUTFChars(javaLibraryName, libChars);
+    if (!driverDirectory.empty() && driverDirectory.back() != '/') driverDirectory.push_back('/');
+    if (driverDirectory.empty() || hookDirectory.empty() || !is_safe_so_name(libraryName)) {
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"invalidDriverArgs\"}");
+    }
+
+    std::lock_guard<std::mutex> lock(g_custom_vulkan_mutex);
+    if (g_custom_vulkan_loader && g_custom_vulkan_gipa &&
+        g_custom_driver_dir == driverDirectory && g_custom_driver_lib == libraryName) {
+        peanuts_android_shell_set_vulkan_loader(reinterpret_cast<const void*>(g_custom_vulkan_gipa), 1);
+        return env->NewStringUTF("{\"ok\":true,\"loader\":\"adrenotools-custom-turnip\",\"reused\":true,\"activeForRustShell\":true}");
+    }
+    if (peanuts_title_session_active_handle() != 0) {
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"sessionActive\",\"reason\":\"Stop active title session before switching Vulkan driver\"}");
+    }
+
+    dlerror(); // clear stale linker error
+    void* loader = adrenotools_open_libvulkan(
+        RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
+        hookDirectory.c_str(), driverDirectory.c_str(),
+        libraryName.c_str(), nullptr, nullptr);
+    if (!loader) {
+        const char* dlErr = dlerror();
+        std::string json = "{\"ok\":false,\"stage\":\"customLoaderOpen\",\"reason\":\"adrenotools_open_libvulkan returned null";
+        if (dlErr && dlErr[0] != '\0') {
+            json += ": ";
+            json += esc(dlErr);
+        }
+        json += "\"}";
+        return env->NewStringUTF(json.c_str());
+    }
+    auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        dlsym(loader, "vkGetInstanceProcAddr"));
+    if (!gipa) {
+        const char* dlErr = dlerror();
+        dlclose(loader);
+        std::string json = "{\"ok\":false,\"stage\":\"vkGetInstanceProcAddr\",\"reason\":\"";
+        json += esc(dlErr ? dlErr : "symbol vkGetInstanceProcAddr missing");
+        json += "\"}";
+        return env->NewStringUTF(json.c_str());
+    }
+    auto createInstance = reinterpret_cast<PFN_vkCreateInstance>(
+        gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!createInstance) {
+        dlclose(loader);
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"vkCreateInstance\",\"reason\":\"vkCreateInstance proc missing\"}");
+    }
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "Peanuts Atmosphere Turnip Shell";
+    app.apiVersion = VK_API_VERSION_1_1;
+    const char* requiredSurfaceExts[] = {
+        "VK_KHR_surface",
+        "VK_KHR_android_surface",
+    };
+    VkInstanceCreateInfo createInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    createInfo.pApplicationInfo = &app;
+    createInfo.enabledExtensionCount = 2;
+    createInfo.ppEnabledExtensionNames = requiredSurfaceExts;
+    VkInstance instance = VK_NULL_HANDLE;
+    VkResult result = createInstance(&createInfo, nullptr, &instance);
+    if (result != VK_SUCCESS) {
+        dlclose(loader);
+        return env->NewStringUTF((std::string("{\"ok\":false,\"stage\":\"vkCreateInstance\",\"vkResult\":") +
+            std::to_string(result) + ",\"reason\":\"Custom driver failed VkInstance creation with VK_KHR_surface + VK_KHR_android_surface\"}").c_str());
+    }
+    auto destroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(
+        gipa(instance, "vkDestroyInstance"));
+    auto enumerateDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        gipa(instance, "vkEnumeratePhysicalDevices"));
+    auto getProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        gipa(instance, "vkGetPhysicalDeviceProperties"));
+    auto enumerateExtensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        gipa(instance, "vkEnumerateDeviceExtensionProperties"));
+    auto getProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        gipa(instance, "vkGetPhysicalDeviceProperties2"));
+    if (!destroyInstance || !enumerateDevices || !getProperties) {
+        if (destroyInstance) destroyInstance(instance, nullptr);
+        dlclose(loader);
+        return env->NewStringUTF("{\"ok\":false,\"stage\":\"instanceDispatch\",\"reason\":\"Required Vulkan instance entrypoints missing\"}");
+    }
+    uint32_t count = 0;
+    result = enumerateDevices(instance, &count, nullptr);
+    if (result != VK_SUCCESS || count == 0) {
+        destroyInstance(instance, nullptr);
+        dlclose(loader);
+        return env->NewStringUTF((std::string("{\"ok\":false,\"stage\":\"physicalDeviceEnumeration\",\"vkResult\":") +
+            std::to_string(result) + ",\"count\":" + std::to_string(count) + "}").c_str());
+    }
+    std::vector<VkPhysicalDevice> devices(count);
+    result = enumerateDevices(instance, &count, devices.data());
+    if (result != VK_SUCCESS || count == 0) {
+        destroyInstance(instance, nullptr);
+        dlclose(loader);
+        return env->NewStringUTF((std::string("{\"ok\":false,\"stage\":\"physicalDeviceEnumerationSecondCall\",\"vkResult\":") +
+            std::to_string(result) + ",\"count\":" + std::to_string(count) + "}").c_str());
+    }
+    VkPhysicalDeviceProperties properties{};
+    getProperties(devices[0], &properties);
+    std::string driverName;
+    std::string driverInfo;
+    if (enumerateExtensions && getProperties2) {
+        uint32_t extensionCount = 0;
+        if (enumerateExtensions(devices[0], nullptr, &extensionCount, nullptr) == VK_SUCCESS) {
+            std::vector<VkExtensionProperties> extensions(extensionCount);
+            if (extensionCount &&
+                enumerateExtensions(devices[0], nullptr, &extensionCount, extensions.data()) == VK_SUCCESS) {
+                if (has(extensions, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) {
+                    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+                    VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                    properties2.pNext = &driver;
+                    getProperties2(devices[0], &properties2);
+                    driverName = driver.driverName;
+                    driverInfo = driver.driverInfo;
+                }
+            }
+        }
+    }
+    destroyInstance(instance, nullptr);
+
+    // Keep the custom loader handle resident for the lifetime of the process so
+    // VulkanAndroidDevice instances never observe a dlclose()d proc table.
+    g_custom_vulkan_loader = loader;
+    g_custom_vulkan_gipa = gipa;
+    g_custom_driver_dir = driverDirectory;
+    g_custom_driver_lib = libraryName;
+    peanuts_android_shell_set_vulkan_loader(reinterpret_cast<const void*>(gipa), 1);
+
+    const bool turnip = driverName.find("Turnip") != std::string::npos ||
+        driverName.find("turnip") != std::string::npos ||
+        driverInfo.find("Turnip") != std::string::npos ||
+        driverInfo.find("turnip") != std::string::npos ||
+        driverName.find("freedreno") != std::string::npos ||
+        driverInfo.find("freedreno") != std::string::npos;
+    std::ostringstream output;
+    output << "{\"ok\":true,\"loader\":\"adrenotools-custom-turnip\",\"deviceName\":\""
+           << esc(properties.deviceName) << "\",\"driverName\":\"" << esc(driverName.c_str())
+           << "\",\"driverInfo\":\"" << esc(driverInfo.c_str())
+           << "\",\"libraryName\":\"" << esc(libraryName.c_str())
+           << "\",\"turnipIdentified\":" << (turnip ? "true" : "false")
+           << ",\"activeForRustShell\":true}";
+    return env->NewStringUTF(output.str().c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_clearCustomTurnipForShell(
+    JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(g_custom_vulkan_mutex);
+    peanuts_android_shell_set_vulkan_loader(nullptr, 0);
+    // Clear cached identity so re-importing a different Turnip .so with the
+    // same filename forces a fresh load instead of reusing the stale handle.
+    g_custom_driver_dir.clear();
+    g_custom_driver_lib.clear();
+    g_custom_vulkan_gipa = nullptr;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_handOffTitleSessionToRustShell(
+    JNIEnv*, jobject, jlong sessionHandle) {
+    peanuts_android_shell_set_session_ownership(
+        sessionHandle > 0 ? static_cast<uint64_t>(sessionHandle) : 0ULL);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_activeTitleSessionHandle(
+    JNIEnv*, jobject) {
+    return static_cast<jlong>(peanuts_title_session_active_handle());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_getRustShellLogs(
+    JNIEnv* env, jobject) {
+    std::vector<uint8_t> buf(65536, 0);
+    const size_t n = peanuts_android_shell_copy_logs(buf.data(), buf.size() - 1);
+    std::string out(reinterpret_cast<const char*>(buf.data()), n);
+    return env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_getRustShellStatus(
+    JNIEnv* env, jobject) {
+    std::vector<uint8_t> buf(8192, 0);
+    const size_t n = peanuts_android_shell_copy_status(buf.data(), buf.size() - 1);
+    std::string out(reinterpret_cast<const char*>(buf.data()), n);
+    if (out.empty()) out = "{}";
+    return env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setRustShellAudioMuted(
+    JNIEnv*, jobject, jboolean muted) {
+    peanuts_android_shell_set_audio_muted(muted == JNI_TRUE ? 1u : 0u);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setRustShellPaused(
+    JNIEnv*, jobject, jboolean paused) {
+    peanuts_android_shell_set_paused(paused == JNI_TRUE ? 1u : 0u);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_requestRustShellExit(
+    JNIEnv*, jobject) {
+    peanuts_android_shell_request_exit();
+}

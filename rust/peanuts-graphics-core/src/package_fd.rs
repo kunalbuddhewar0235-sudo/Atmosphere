@@ -103,17 +103,36 @@ fn inspect_source(
             ..PeanutsPackageInspectionReport::default()
         }
     } else {
-        // The XCI CardHeader starts at 0x1000 and contains HEAD at +0x100.
-        const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+        // Support both key-area-prefixed (HEAD at 0x1100) and trimmed/headerless
+        // (HEAD at 0x0100) XCI dumps.
+        const XCI_CARD_MAGIC_STANDARD: u64 = 0x1100;
+        const XCI_CARD_MAGIC_TRIMMED: u64 = 0x0100;
         let mut card_magic = [0u8; 4];
-        source
-            .read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_size)
-            .map_err(|error| match error {
-                SourceReadError::SourceChanged => PACKAGE_INSPECTION_SOURCE_CHANGED,
-                SourceReadError::OutOfBounds => PACKAGE_INSPECTION_UNSUPPORTED_FORMAT,
-                SourceReadError::ReadFailed => PACKAGE_INSPECTION_READ_FAILED,
-            })?;
-        if &card_magic != b"HEAD" {
+        let mut found_head = false;
+        if source_size >= XCI_CARD_MAGIC_STANDARD + 4 {
+            source
+                .read_exact_at(XCI_CARD_MAGIC_STANDARD, &mut card_magic, source_size)
+                .map_err(|error| match error {
+                    SourceReadError::SourceChanged => PACKAGE_INSPECTION_SOURCE_CHANGED,
+                    SourceReadError::OutOfBounds => PACKAGE_INSPECTION_UNSUPPORTED_FORMAT,
+                    SourceReadError::ReadFailed => PACKAGE_INSPECTION_READ_FAILED,
+                })?;
+            found_head = &card_magic == b"HEAD";
+        }
+        if !found_head {
+            if source_size < XCI_CARD_MAGIC_TRIMMED + 4 {
+                return Err(PACKAGE_INSPECTION_UNSUPPORTED_FORMAT);
+            }
+            source
+                .read_exact_at(XCI_CARD_MAGIC_TRIMMED, &mut card_magic, source_size)
+                .map_err(|error| match error {
+                    SourceReadError::SourceChanged => PACKAGE_INSPECTION_SOURCE_CHANGED,
+                    SourceReadError::OutOfBounds => PACKAGE_INSPECTION_UNSUPPORTED_FORMAT,
+                    SourceReadError::ReadFailed => PACKAGE_INSPECTION_READ_FAILED,
+                })?;
+            found_head = &card_magic == b"HEAD";
+        }
+        if !found_head {
             return Err(PACKAGE_INSPECTION_UNSUPPORTED_FORMAT);
         }
 

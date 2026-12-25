@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 android-activity = { version = "=0.6.2", features = ["native-activity"] }
+ash = { version = "0.38.0", default-features = false, features = ["linked"] }
 peanuts-graphics-core = { path = "../peanuts-graphics-core" }
 
 [profile.dev]

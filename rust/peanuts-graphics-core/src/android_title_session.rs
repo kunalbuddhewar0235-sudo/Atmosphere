@@ -18,6 +18,8 @@ use crate::{
     guest_scheduler::GuestSchedulerDisposition,
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
+    maxwell_texture_upload::TextureDeviceCapabilities,
+    maxwell_render_target::{write_back_guest_render_target_readbacks, GuestRenderTargetReadbackBatch},
     nvdrv::{
         NvDrvDevice, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
     },
@@ -165,6 +167,53 @@ static SESSION_REGISTRY: OnceLock<Mutex<HashMap<u64, ActiveTitleSession>>> = Onc
 // keeps Android dispatch responsive and is keyed by the one active title handle.
 static HID_INPUT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(0);
 static HID_INPUT_STATE: OnceLock<Mutex<HidInputState>> = OnceLock::new();
+static LAST_SESSION_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn last_error_slot() -> &'static Mutex<String> {
+    LAST_SESSION_ERROR.get_or_init(|| Mutex::new(String::new()))
+}
+
+pub fn record_session_error(detail: impl Into<String>) {
+    if let Ok(mut slot) = last_error_slot().lock() {
+        let mut msg = detail.into();
+        if msg.len() > 2048 {
+            msg.truncate(2048);
+        }
+        *slot = msg;
+    }
+}
+
+pub fn clear_session_error() {
+    if let Ok(mut slot) = last_error_slot().lock() {
+        slot.clear();
+    }
+}
+
+pub fn last_session_error() -> String {
+    last_error_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Copy the most recent UTF-8 session error detail into `out_ptr` (up to `out_cap`
+/// bytes) and return the number of bytes written.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_last_error(
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if out_ptr.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let msg = last_session_error();
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(out_cap);
+    if n > 0 {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n);
+    }
+    n
+}
 
 struct SessionCreationReservation;
 
@@ -618,9 +667,10 @@ pub fn active_title_session_handle() -> Option<u64> {
 
 /// Atomically drain and stage pending Maxwell draws from `session_handle`
 /// without advancing any `nvhost` syncpoint `min_value`.
-pub fn drain_title_pending_maxwell_draws(
+pub fn drain_title_pending_maxwell_draws_with_caps(
     session_handle: u64,
     limits: &GraphicsDeviceLimits,
+    texture_caps: &TextureDeviceCapabilities,
 ) -> Result<Option<PendingGpuDrawBatch>, TitleDrawSessionError> {
     if session_handle == 0 {
         return Err(TitleDrawSessionError::InvalidArgument);
@@ -631,10 +681,20 @@ pub fn drain_title_pending_maxwell_draws(
     let session = sessions
         .get_mut(&session_handle)
         .ok_or(TitleDrawSessionError::SessionNotFound)?;
-    session
-        .runtime
-        .drain_and_stage_pending_maxwell_draws(limits)
+    session.runtime
+        .drain_and_stage_pending_maxwell_draws_with_caps(limits, texture_caps)
         .map_err(TitleDrawSessionError::Stage)
+}
+
+pub fn drain_title_pending_maxwell_draws(
+    session_handle: u64,
+    limits: &GraphicsDeviceLimits,
+) -> Result<Option<PendingGpuDrawBatch>, TitleDrawSessionError> {
+    drain_title_pending_maxwell_draws_with_caps(
+        session_handle,
+        limits,
+        &TextureDeviceCapabilities::vulkan_1_1_adreno_baseline(),
+    )
 }
 
 /// Retire `submission_ids` on `session_handle` after the real Vulkan fence
@@ -699,6 +759,15 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
         drain_title_pending_maxwell_draws(session_handle, limits)
     }
 
+    fn drain_pending_draws_with_caps(
+        &mut self,
+        session_handle: u64,
+        limits: &GraphicsDeviceLimits,
+        texture_caps: &TextureDeviceCapabilities,
+    ) -> Result<Option<PendingGpuDrawBatch>, Self::Error> {
+        drain_title_pending_maxwell_draws_with_caps(session_handle, limits, texture_caps)
+    }
+
     fn complete_submissions(
         &mut self,
         session_handle: u64,
@@ -714,6 +783,173 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
     ) -> Result<(), Self::Error> {
         fail_title_gpu_submissions(session_handle, submission_ids)
     }
+
+    fn on_frame_presented(&mut self, session_handle: u64) {
+        if let Err(status) = signal_title_vi_vsync(session_handle) {
+            record_session_error(format!(
+                "vi:u vsync / nvnflinger signal failed for session {session_handle}: status {status}"
+            ));
+        }
+    }
+}
+
+/// Signal the guest `vi:u` vsync event and release the oldest queued
+/// `nvnflinger` slot after a real Vulkan swapchain present completes.
+pub fn signal_title_vi_vsync(session_handle: u64) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .signal_vi_vsync()
+        .map_err(|error| {
+            record_session_error(format!("vi:u signal_vi_vsync failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        })
+}
+
+/// Attach a host `AudrenAudioSink` (Android AAudio) to `session_handle`'s
+/// `audren:u` service state. Serialized by the session registry mutex.
+pub fn attach_title_audio_sink(
+    session_handle: u64,
+    sink: Box<dyn crate::horizon_audren::AudrenAudioSink>,
+) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .attach_audio_sink(sink)
+        .map_err(|error| {
+            record_session_error(format!("audren attach_audio_sink failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        })
+}
+
+/// Detach and drop any host `AudrenAudioSink` bound to `session_handle` so
+/// window termination cleanly stops and closes AAudio.
+pub fn detach_title_audio_sink(session_handle: u64) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .detach_audio_sink()
+        .map_err(|error| {
+            record_session_error(format!("audren detach_audio_sink failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        })
+}
+
+/// Outcome of one pure-Rust guest CPU slice run by `peanuts-android-shell`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TitleSessionSliceOutcome {
+    pub process_state: u32,
+    pub disposition: u32,
+    pub thread_id: u64,
+    pub slices_completed: u64,
+    pub requeued: bool,
+}
+
+/// Export the active single-title session handle (0 if none) so Kotlin UI can
+/// reconcile state on `onResume` after `NativeActivity` exits.
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_active_handle() -> u64 {
+    active_title_session_handle().unwrap_or(0)
+}
+
+/// Advance the active authenticated title session by one bounded CPU slice
+/// using the latest HID snapshot. Intended for the Rust `NativeActivity` loop.
+pub fn run_title_session_slice(
+    session_handle: u64,
+    instruction_budget: u64,
+) -> Result<TitleSessionSliceOutcome, i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_NOT_FOUND);
+    }
+    if !is_valid_instruction_budget(instruction_budget) {
+        return Err(TITLE_SESSION_INVALID_BUDGET);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    let input_snapshot = {
+        let mut input_state = lock_hid_input_for_session(session_handle)?;
+        let snapshot = input_state.snapshot();
+        input_state.retire_touch_end_states();
+        snapshot
+    };
+    let step = session
+        .runtime
+        .run_next_slice_with_hid_input(
+            instruction_budget,
+            &mut session.entropy,
+            &input_snapshot,
+        )
+        .map_err(|error| runtime_error_status(&error))?;
+    session.slices_completed = session.slices_completed.saturating_add(1);
+    let state = session
+        .runtime
+        .process_state()
+        .map_err(|error| runtime_error_status(&error))?;
+    Ok(TitleSessionSliceOutcome {
+        process_state: process_state_code(state),
+        disposition: disposition_code(step.disposition),
+        thread_id: step.thread_id,
+        slices_completed: session.slices_completed,
+        requeued: step.requeued,
+    })
+}
+
+/// Pure-Rust wrapper around `peanuts_title_session_stop_and_release`.
+pub fn stop_title_session(session_handle: u64) -> Result<(), i32> {
+    let status = unsafe { peanuts_title_session_stop_and_release(session_handle) };
+    if status == TITLE_SESSION_OK {
+        Ok(())
+    } else {
+        Err(status)
+    }
+}
+
+/// Write GPU-produced guest color/depth surface data back into the owning
+/// title's GuestMemory. Call only after the submission's Vulkan fence signals,
+/// and before completing the corresponding NvDrv syncpoint submissions.
+pub fn write_title_guest_render_target_readbacks(
+    session_handle: u64,
+    readbacks: &GuestRenderTargetReadbackBatch,
+) -> Result<(), TitleDrawSessionError> {
+    if session_handle == 0 {
+        return Err(TitleDrawSessionError::InvalidArgument);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TitleDrawSessionError::RegistryPoisoned)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TitleDrawSessionError::SessionNotFound)?;
+    write_back_guest_render_target_readbacks(readbacks, &mut session.runtime)
+        .map_err(|_| TitleDrawSessionError::RuntimeStatus(TITLE_SESSION_RUNTIME_FAILED))
 }
 
 pub fn copy_guest_gpu_memory_with_revision(
@@ -791,6 +1027,7 @@ fn next_session_handle() -> Option<u64> {
 }
 
 fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
+    record_session_error(format!("{error:?}"));
     match error {
         AuthenticatedTitleRuntimeError::InvalidConfiguration => TITLE_SESSION_INVALID_ARGUMENT,
         AuthenticatedTitleRuntimeError::Memory(_) => TITLE_SESSION_LOAD_FAILED,
@@ -799,6 +1036,7 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Process(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ThreadPolicy(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::RomFs(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ServiceRegistrationFailed => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::NvDrv(_) => TITLE_SESSION_RUNTIME_FAILED,
         AuthenticatedTitleRuntimeError::Released => TITLE_SESSION_NOT_FOUND,
@@ -1105,8 +1343,8 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
-    let runtime = match AuthenticatedTitleRuntime::load_from_pfs0_source(
-        &source,
+    let runtime = match AuthenticatedTitleRuntime::load_from_owned_pfs0_source(
+        std::sync::Arc::new(source),
         prod_key_bytes,
         title_key_bytes,
         config,
@@ -1405,6 +1643,66 @@ pub unsafe extern "C" fn peanuts_title_session_guest_memory_revision(
             TITLE_SESSION_OK
         }
         Err(status) => status,
+    }
+}
+
+/// Fast header-only title readiness probe (no multi-GB SHA-256 hashing).
+/// Takes ownership of `owned_fd` and writes UTF-8 JSON into `output`.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_verify_title_readiness_pfs0_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_len.is_null() {
+        unsafe { out_len.write(0) };
+    }
+    if owned_fd < 0 {
+        return TITLE_SESSION_INVALID_FD;
+    }
+    let file = unsafe { File::from_raw_fd(owned_fd) };
+    if output.is_null()
+        || output_capacity == 0
+        || out_len.is_null()
+        || prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+    {
+        drop(file);
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+    let source = match FileSource::from_file(file) {
+        Ok(s) => s,
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let json = crate::title_program_loader::inspect_title_program_readiness_pfs0_json(
+        &source,
+        prod_key_bytes,
+        title_key_bytes,
+    );
+    let bytes = json.as_bytes();
+    let copy_len = bytes.len().min(output_capacity);
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), output, copy_len);
+        out_len.write(copy_len);
+    }
+    if copy_len < bytes.len() {
+        TITLE_SESSION_INVALID_ARGUMENT
+    } else {
+        TITLE_SESSION_OK
     }
 }
 

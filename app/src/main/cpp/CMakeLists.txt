@@ -95,7 +95,7 @@ endif()
 # lld records the absolute imported-library path in libpeanuts_vulkan.so's
 # DT_NEEDED entry, which Android's linker cannot resolve at runtime.
 list(APPEND PEANUTS_RUST_SHELL_NDK_ENV
-    "RUSTFLAGS=-C link-arg=-Wl,-soname,libpeanuts_android_shell.so")
+    "RUSTFLAGS=-C link-arg=-Wl,-soname,libpeanuts_android_shell.so -C link-arg=-Wl,-z,max-page-size=16384")
 
 add_custom_command(
     OUTPUT "${PEANUTS_RUST_SHELL_SHARED_LIBRARY}"

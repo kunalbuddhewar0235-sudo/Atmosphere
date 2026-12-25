@@ -7,7 +7,7 @@
 //! entry is accepted after its own trailing digest and structural checks.
 
 use crate::{
-    cnmt_catalog::is_canonical_nca_entry_name,
+    cnmt_catalog::{is_canonical_meta_nca_entry_name, is_canonical_nca_entry_name},
     cnmt_title_loader::{
         load_verified_cnmt_from_nca_pfs0_auto, VerifiedCnmt, VerifiedCnmtLoadError,
     },
@@ -64,7 +64,9 @@ pub fn discover_verified_cnmt_from_pfs0_package(
     let mut selected: Option<VerifiedCnmt> = None;
 
     for entry in package.entries() {
-        if !is_canonical_nca_entry_name(&entry.name) {
+        if !is_canonical_nca_entry_name(&entry.name)
+            && !is_canonical_meta_nca_entry_name(&entry.name)
+        {
             continue;
         }
         if candidates_scanned == MAXIMUM_METADATA_NCA_CANDIDATES {
@@ -131,7 +133,9 @@ pub fn discover_verified_cnmt_from_xci_package(
     let mut selected: Option<VerifiedCnmt> = None;
 
     for entry in &inspection.secure_entries {
-        if !is_canonical_nca_entry_name(&entry.name) {
+        if !is_canonical_nca_entry_name(&entry.name)
+            && !is_canonical_meta_nca_entry_name(&entry.name)
+        {
             continue;
         }
         if candidates_scanned == MAXIMUM_METADATA_NCA_CANDIDATES {
@@ -258,6 +262,32 @@ mod tests {
         let source = SliceSource::new(&bytes);
         assert_eq!(
             discover_verified_cnmt_from_pfs0_package(&source, b"", None, 0),
+            Err(MetadataNcaDiscoveryError::NoNcaCandidates)
+        );
+    }
+
+    #[test]
+    fn accepts_canonical_meta_nca_names_as_candidates() {
+        let bytes = make_pfs0(&[(
+            "30f7fa9f2fed522547be75045bb6de10.cnmt.nca",
+            b"not an NCA image",
+        )]);
+        let source = SliceSource::new(&bytes);
+        match discover_verified_cnmt_from_pfs0_package(&source, b"", None, 0) {
+            Err(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
+                candidates_scanned,
+                first_header_error: Some(_),
+            }) => assert_eq!(candidates_scanned, 1),
+            other => panic!("expected .cnmt.nca candidate to be scanned, got: {other:?}"),
+        }
+
+        let upper = make_pfs0(&[(
+            "30F7FA9F2FED522547BE75045BB6DE10.cnmt.nca",
+            b"not an NCA image",
+        )]);
+        let upper_source = SliceSource::new(&upper);
+        assert_eq!(
+            discover_verified_cnmt_from_pfs0_package(&upper_source, b"", None, 0),
             Err(MetadataNcaDiscoveryError::NoNcaCandidates)
         );
     }

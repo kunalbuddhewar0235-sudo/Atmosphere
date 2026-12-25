@@ -8,6 +8,7 @@
 pub const GUEST_MEMORY_PAGE_SIZE: u64 = 4096;
 pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = 768 * 1024 * 1024;
+pub const MAXIMUM_HOST_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -62,9 +63,14 @@ pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMe
     } else {
         MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
     };
+    let proportional_reserve = if sample.low_ram_device {
+        sample.total_memory_bytes / reserve_divisor
+    } else {
+        (sample.total_memory_bytes / reserve_divisor).min(MAXIMUM_HOST_RESERVE_BYTES)
+    };
     let host_reserve = MINIMUM_HOST_HEADROOM_BYTES
         .max(sample.memory_threshold_bytes)
-        .max(sample.total_memory_bytes / reserve_divisor);
+        .max(proportional_reserve);
 
     let mut plan = GuestMemoryBudgetPlan {
         status: GuestMemoryBudgetStatus::InvalidSample.code(),
@@ -108,6 +114,7 @@ pub fn abi_self_check() -> bool {
     GUEST_MEMORY_PAGE_SIZE == 0x1000
         && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 64 * 1024 * 1024
         && MINIMUM_HOST_HEADROOM_BYTES == 768 * 1024 * 1024
+        && MAXIMUM_HOST_RESERVE_BYTES == 1024 * 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
         && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES == 512 * 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES % GUEST_MEMORY_PAGE_SIZE == 0
@@ -136,8 +143,23 @@ mod tests {
             512 * 1024 * 1024,
         ));
         assert_eq!(plan.status, 0);
-        assert_eq!(plan.host_reserve_bytes, 2 * 1024 * 1024 * 1024);
-        assert_eq!(plan.guest_memory_budget_bytes, 3 * 1024 * 1024 * 1024);
+        assert_eq!(plan.host_reserve_bytes, MAXIMUM_HOST_RESERVE_BYTES);
+        assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn nothing_phone_3a_8gb_sample_launches_with_one_gib_reserve() {
+        // Real A059 export: 7,789,649,920 total, 1,916,796,928 (1828 MiB) available,
+        // 226,492,416 (216 MiB) Android low-memory threshold.
+        let plan = calculate_guest_memory_budget(sample(
+            7_789_649_920,
+            1_916_796_928,
+            226_492_416,
+        ));
+        assert_eq!(plan.status, 0);
+        assert_eq!(plan.host_reserve_bytes, MAXIMUM_HOST_RESERVE_BYTES);
+        assert!(plan.guest_memory_budget_bytes >= 800 * 1024 * 1024);
+        assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }
 
     #[test]

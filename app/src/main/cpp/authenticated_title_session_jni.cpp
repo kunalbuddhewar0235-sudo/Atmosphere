@@ -133,13 +133,37 @@ bool copyJavaBytes(
     return true;
 }
 
+std::string readLastSessionErrorEscaped() {
+    std::uint8_t buffer[1024]{};
+    const std::size_t n = peanuts_title_session_last_error(buffer, sizeof(buffer));
+    std::string out;
+    out.reserve(n + 16);
+    for (std::size_t i = 0; i < n; ++i) {
+        const unsigned char c = buffer[i];
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default: out += (c < 0x20 ? ' ' : static_cast<char>(c)); break;
+        }
+    }
+    return out;
+}
+
 std::string createFailureJson(
     std::int32_t status,
     const char* stage = "authenticatedTitleSessionCreate") {
+    const std::string detail = readLastSessionErrorEscaped();
     std::ostringstream json;
     json << "{\"ok\":false,\"stage\":\"" << stage << "\""
          << ",\"status\":" << status
-         << ",\"error\":\"" << titleSessionErrorName(status) << "\"}";
+         << ",\"error\":\"" << titleSessionErrorName(status) << "\"";
+    if (!detail.empty()) {
+        json << ",\"detail\":\"" << detail << "\"";
+    }
+    json << '}';
     return json.str();
 }
 
@@ -147,11 +171,13 @@ std::string stepReportJson(
     std::int32_t status,
     const PeanutsTitleSessionStepReport& report,
     const char* stage) {
+    const std::string detail = status == 0 ? "" : readLastSessionErrorEscaped();
     std::ostringstream json;
     json << "{\"ok\":" << (status == 0 ? "true" : "false")
          << ",\"stage\":\"" << stage << "\""
          << ",\"status\":" << status
          << ",\"error\":\"" << titleSessionErrorName(status) << "\""
+         << (detail.empty() ? "" : std::string(",\"detail\":\"") + detail + "\"")
          << ",\"processState\":\"" << processStateName(report.process_state) << "\""
          << ",\"processStateCode\":" << report.process_state
          << ",\"disposition\":\"" << schedulerDispositionName(report.disposition) << "\""
@@ -491,7 +517,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleGp
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_openAuthenticatedTitleNvDrvDevice(
     JNIEnv* env, jobject, jlong sessionHandle, jint deviceKind) {
-    if (sessionHandle <= 0 || (deviceKind != 0 && deviceKind != 1)) {
+    if (sessionHandle <= 0 || deviceKind < 0 || deviceKind > 2) {
         return makeJsonString(env, gpuMemoryOperationJson(-1, "nvdrvOpen"));
     }
     std::uint32_t fd = 0;
@@ -694,5 +720,49 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSes
     } catch (...) {
         return makeJsonString(env,
             R"({"ok":false,"stage":"authenticatedTitleSessionStop","error":"nativeException"})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_verifyTitleReadinessFromPfs0(
+    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+    jbyteArray titleKeysArray) {
+    try {
+        if (fileDescriptor < 0) {
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"titleReadinessFd","detail":"Invalid file descriptor."})");
+        }
+        ZeroizingByteVector prodKeys;
+        ZeroizingByteVector titleKeys;
+        const char* keyFailure = "invalidKeys";
+        if (!copyJavaBytes(env, prodKeysArray, prodKeys, true, &keyFailure) ||
+            !copyJavaBytes(env, titleKeysArray, titleKeys, false, &keyFailure)) {
+            return makeJsonString(env,
+                std::string("{\"ok\":false,\"stage\":\"titleReadinessKeys\",\"detail\":\"")
+                + keyFailure + "\"}");
+        }
+        ScopedFd ownedFd(::dup(fileDescriptor));
+        if (ownedFd.get() < 0) {
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"titleReadinessFd","detail":"Could not duplicate package descriptor."})");
+        }
+        std::vector<std::uint8_t> buffer(8192, 0);
+        std::size_t outLen = 0;
+        const std::int32_t status = peanuts_verify_title_readiness_pfs0_owned_fd(
+            ownedFd.release(),
+            prodKeys.bytes.data(), prodKeys.bytes.size(),
+            titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+            titleKeys.bytes.size(),
+            buffer.data(), buffer.size(), &outLen);
+        if (outLen > 0 && outLen <= buffer.size()) {
+            return makeJsonString(env,
+                std::string(reinterpret_cast<const char*>(buffer.data()), outLen));
+        }
+        return makeJsonString(env,
+            std::string("{\"ok\":false,\"stage\":\"titleReadinessFfi\",\"detail\":\"status ")
+            + std::to_string(status) + "\"}");
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"titleReadinessException","detail":"nativeException"})");
     }
 }
