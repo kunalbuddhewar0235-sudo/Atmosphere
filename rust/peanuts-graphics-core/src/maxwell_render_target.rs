@@ -118,6 +118,7 @@ pub struct OwnedGuestRenderTargetImage {
     format: vk::Format,
     extent: vk::Extent2D,
     aspect: vk::ImageAspectFlags,
+    allocation_size: u64,
 }
 
 impl OwnedGuestRenderTargetImage {
@@ -194,7 +195,7 @@ impl OwnedGuestRenderTargetImage {
                 return Err(RenderTargetTranslationError::AllocationFailure);
             }
         };
-        Ok(Self { device, image, memory, image_view, format, extent, aspect })
+        Ok(Self { device, image, memory, image_view, format, extent, aspect, allocation_size: requirements.size })
     }
 
     pub fn image(&self) -> vk::Image { self.image }
@@ -202,6 +203,7 @@ impl OwnedGuestRenderTargetImage {
     pub fn format(&self) -> vk::Format { self.format }
     pub fn extent(&self) -> vk::Extent2D { self.extent }
     pub fn aspect(&self) -> vk::ImageAspectFlags { self.aspect }
+    pub fn allocation_size(&self) -> u64 { self.allocation_size }
 }
 
 impl Drop for OwnedGuestRenderTargetImage {
@@ -241,6 +243,7 @@ pub struct GuestRenderTargetImageCache {
     device: Arc<Device>,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     entries: Vec<GuestRenderTargetImageCacheEntry>,
+    total_allocation_bytes: u64,
 }
 
 impl GuestRenderTargetImageCache {
@@ -248,14 +251,17 @@ impl GuestRenderTargetImageCache {
         device: Arc<Device>,
         memory_properties: vk::PhysicalDeviceMemoryProperties,
     ) -> Self {
-        Self { device, memory_properties, entries: Vec::new() }
+        Self { device, memory_properties, entries: Vec::new(), total_allocation_bytes: 0 }
     }
 
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 
+    /// Call only after all submissions that may reference cached images have
+    /// retired. In-flight users must retain their own Arc pins until the fence.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.total_allocation_bytes = 0;
     }
 
     fn find(
@@ -290,10 +296,17 @@ impl GuestRenderTargetImageCache {
         if self.entries.len() >= MAX_CACHED_GUEST_RENDER_TARGET_IMAGES {
             return Err(RenderTargetTranslationError::AllocationFailure);
         }
+        let next_total = self.total_allocation_bytes
+            .checked_add(image.allocation_size())
+            .ok_or(RenderTargetTranslationError::ColorTargetBudgetExceeded)?;
+        if next_total > MAX_GUEST_COLOR_TARGET_TOTAL_BYTES as u64 {
+            return Err(RenderTargetTranslationError::ColorTargetBudgetExceeded);
+        }
         self.entries.push(GuestRenderTargetImageCacheEntry {
             session_identity, identity, content_revision, color, depth, extent,
             image: Arc::clone(&image),
         });
+        self.total_allocation_bytes = next_total;
         Ok(image)
     }
 
@@ -317,8 +330,6 @@ impl GuestRenderTargetImageCache {
         }
         // A changed revision receives a fresh image. Existing Arc pins keep the
         // previous image alive until every referencing frame retires.
-        self.entries.retain(|entry| !(entry.session_identity == session_identity
-            && entry.identity == identity && entry.color == Some(target)));
         let image = Arc::new(OwnedGuestRenderTargetImage::create(
             Arc::clone(&self.device), &self.memory_properties, target.format.vk_format,
             extent, vk::ImageAspectFlags::COLOR,
@@ -347,8 +358,6 @@ impl GuestRenderTargetImageCache {
         if let Some(image) = self.find(session_identity, identity, content_revision, None, Some(target), extent) {
             return Ok(image);
         }
-        self.entries.retain(|entry| !(entry.session_identity == session_identity
-            && entry.identity == identity && entry.depth == Some(target)));
         let aspect = if target.format.has_depth && target.format.has_stencil {
             vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
         } else if target.format.has_stencil {
