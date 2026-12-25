@@ -504,6 +504,99 @@ impl OwnedGuestRenderTargetFramebuffer {
         Ok(Self { device, render_pass, framebuffer, extent, color, depth })
     }
 
+    /// Records explicit transitions from the caller-tracked layouts into the
+    /// attachment layouts required by this framebuffer. The caller must update
+    /// its layout tracking only after the command buffer is successfully
+    /// submitted; after fence completion the attachments remain in attachment
+    /// layouts because the render pass preserves those final layouts.
+    ///
+    /// # Safety
+    /// command_buffer must be recording on a queue compatible with the images.
+    pub unsafe fn record_layout_transitions(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        color_old_layout: vk::ImageLayout,
+        depth_old_layout: Option<vk::ImageLayout>,
+    ) {
+        let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let source_access = |layout: vk::ImageLayout| match layout {
+            vk::ImageLayout::UNDEFINED => vk::AccessFlags::empty(),
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL => vk::AccessFlags::TRANSFER_WRITE,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => vk::AccessFlags::TRANSFER_READ,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => {
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            }
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => {
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+            }
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::AccessFlags::SHADER_READ,
+            _ => vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        };
+        let mut barriers = Vec::with_capacity(if self.depth.is_some() { 2 } else { 1 });
+        if color_old_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+            barriers.push(
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(color_old_layout)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(self.color.image())
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .src_access_mask(source_access(color_old_layout))
+                    .dst_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    ),
+            );
+        }
+        if let (Some(depth), Some(old_layout)) = (self.depth.as_ref(), depth_old_layout) {
+            if old_layout != vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+                barriers.push(
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(old_layout)
+                        .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(depth.image())
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: depth.aspect(),
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .src_access_mask(source_access(old_layout))
+                        .dst_access_mask(
+                            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        ),
+                );
+            }
+        }
+        if !barriers.is_empty() {
+            unsafe {
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    attachment_stages,
+                    vk::DependencyFlags::BY_REGION,
+                    &[],
+                    &[],
+                    &barriers,
+                );
+            }
+        }
+    }
+
     pub fn render_pass(&self) -> vk::RenderPass { self.render_pass }
     pub fn framebuffer(&self) -> vk::Framebuffer { self.framebuffer }
     pub fn extent(&self) -> vk::Extent2D { self.extent }
