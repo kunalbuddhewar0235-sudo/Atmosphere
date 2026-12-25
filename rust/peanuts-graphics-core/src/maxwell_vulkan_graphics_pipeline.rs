@@ -3163,6 +3163,67 @@ mod tests {
     use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 
     #[test]
+    fn translates_maxwell_viewport_transform_and_packed_scissor() {
+        use crate::maxwell_render_state::RawMethodValue;
+        let mut state = crate::maxwell_render_state::MaxwellRenderStateSnapshot::default();
+        let extent = vk::Extent2D { width: 1280, height: 720 };
+        let defaults = translate_guest_viewport_scissor(&state, extent).unwrap();
+        assert_eq!(defaults.viewport.x, 0.0);
+        assert_eq!(defaults.viewport.y, 0.0);
+        assert_eq!(defaults.viewport.width, 1280.0);
+        assert_eq!(defaults.viewport.height, 720.0);
+        assert_eq!(defaults.scissor.offset, vk::Offset2D { x: 0, y: 0 });
+        assert_eq!(defaults.scissor.extent, extent);
+
+        let transform = &mut state.viewport_transforms[0];
+        transform.scale_x = RawMethodValue { raw: 640.0f32.to_bits(), valid: 1 };
+        transform.scale_y = RawMethodValue { raw: (-360.0f32).to_bits(), valid: 1 };
+        transform.offset_x = RawMethodValue { raw: 640.0f32.to_bits(), valid: 1 };
+        transform.offset_y = RawMethodValue { raw: 360.0f32.to_bits(), valid: 1 };
+        let clip = &mut state.viewport_clips[0];
+        clip.min_z = RawMethodValue { raw: 0.0f32.to_bits(), valid: 1 };
+        clip.max_z = RawMethodValue { raw: 1.0f32.to_bits(), valid: 1 };
+        let scissor = &mut state.scissors[0];
+        scissor.enable = RawMethodValue { raw: 1, valid: 1 };
+        scissor.horizontal = RawMethodValue { raw: (400 << 16) | 100, valid: 1 };
+        scissor.vertical = RawMethodValue { raw: (250 << 16) | 50, valid: 1 };
+
+        let translated = translate_guest_viewport_scissor(&state, extent).unwrap();
+        assert_eq!(translated.viewport.x, 0.0);
+        assert_eq!(translated.viewport.y, 720.0);
+        assert_eq!(translated.viewport.width, 1280.0);
+        assert_eq!(translated.viewport.height, -720.0);
+        assert_eq!(translated.viewport.min_depth, 0.0);
+        assert_eq!(translated.viewport.max_depth, 1.0);
+        assert_eq!(translated.scissor.offset, vk::Offset2D { x: 100, y: 50 });
+        assert_eq!(translated.scissor.extent, vk::Extent2D { width: 300, height: 200 });
+    }
+
+    #[test]
+    fn clamps_scissor_to_guest_framebuffer_and_rejects_partial_viewport_state() {
+        use crate::maxwell_render_state::RawMethodValue;
+        let mut state = crate::maxwell_render_state::MaxwellRenderStateSnapshot::default();
+        state.scissors[0].enable = RawMethodValue { raw: 1, valid: 1 };
+        state.scissors[0].horizontal = RawMethodValue { raw: (1500 << 16) | 1200, valid: 1 };
+        state.scissors[0].vertical = RawMethodValue { raw: (900 << 16) | 700, valid: 1 };
+        let clamped = translate_guest_viewport_scissor(
+            &state, vk::Extent2D { width: 1280, height: 720 },
+        ).unwrap();
+        assert_eq!(clamped.scissor.offset, vk::Offset2D { x: 1200, y: 700 });
+        assert_eq!(clamped.scissor.extent, vk::Extent2D { width: 80, height: 20 });
+
+        state.viewport_transforms[0].scale_x = RawMethodValue {
+            raw: 640.0f32.to_bits(), valid: 1,
+        };
+        assert_eq!(
+            translate_guest_viewport_scissor(
+                &state, vk::Extent2D { width: 1280, height: 720 },
+            ),
+            Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform),
+        );
+    }
+
+    #[test]
     fn maps_every_supported_vertex_format_and_rejects_unsupported() {
         assert_eq!(
             map_backend_vertex_format_to_vk(BackendVertexFormat::R32G32B32A32_SFLOAT),
