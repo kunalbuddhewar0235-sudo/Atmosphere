@@ -20,6 +20,7 @@ use crate::nvhost_syncpoint::NvHostFence;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveFrameCoordinatorError {
     PreviousFrameStillInFlight,
+    BackendCancellationFailed(String),
 }
 
 #[derive(Clone, Debug)]
@@ -607,20 +608,30 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Submit succeeds, then fence wait fails -> cancels without advancing min_value.
+        // A failed fence wait is not proof of GPU quiescence: retain the
+        // in-flight submission and pending syncpoint for a later retry.
         coord.record_present_result(true, false, &mut backend).unwrap();
         let failed = coord.retire_in_flight(|| Err("ERROR_DEVICE_LOST"), &mut backend);
         assert!(matches!(failed, FrameRetireOutcome::FenceFailed { submission_count: 1, .. }));
+        assert!(coord.has_in_flight());
+        assert_eq!(coord.in_flight_session_handle(), Some(42));
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Unrecoverable record error cancels queued batch without wedging the loop.
-        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        // Only a later successful fence wait may complete and retire the draw.
+        let retried = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(retried, FrameRetireOutcome::Completed { session_handle: 42, .. }));
+        assert!(!coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // An independent pre-submit record failure still cancels queued work.
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
         assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
         coord.record_present_result(false, false, &mut backend).unwrap();
         assert!(!coord.has_queued());
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
         backend.runtime.stop_and_release().unwrap();
     }
