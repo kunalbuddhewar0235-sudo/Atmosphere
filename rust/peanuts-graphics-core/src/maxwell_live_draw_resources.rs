@@ -10,6 +10,7 @@
 //! budget overflow. Never silently falls back to bootstrap shaders.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellDrawEvent;
 use crate::maxwell_pipeline_state::{
     MaxwellPipelineStateError, B197_STAGE_GROUP_FRAGMENT, B197_STAGE_GROUP_VERTEX,
@@ -374,7 +375,7 @@ pub fn stage_guest_draw_resources<R: GuestGpuMemoryReader>(
                 .map_err(LiveDrawResourceError::TextureDescriptor)?;
             let _tsc = MaxwellTscDescriptor::parse_words(&tsc_words)
                 .map_err(LiveDrawResourceError::TextureDescriptor)?;
-            let src_len = compute_tic_2d_mipchain_source_bytes(&tic, texture_caps)
+            let src_len = required_tic_2d_mipchain_source_bytes(&tic, texture_caps)
                 .map_err(LiveDrawResourceError::TextureUpload)?;
             let (content_revision, guest_bytes) =
                 read_checked_exact(reader, tic.gpu_address, src_len)?;
@@ -452,6 +453,7 @@ mod tests {
 
     impl GuestGpuMemoryReader for FakeGpuMemory {
         type Error = &'static str;
+        fn session_identity(&self) -> (u64, u64) { (1, 1) }
 
         fn session_identity(&self) -> (u64, u64) { (1, 1) }
 
