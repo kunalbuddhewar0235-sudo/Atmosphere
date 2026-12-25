@@ -11,6 +11,11 @@
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellDrawEvent;
+use crate::maxwell_render_target::{
+    read_guest_render_target_memory, translate_render_targets,
+    GuestRenderTargetMemoryError, GuestRenderTargetMemorySnapshot,
+    RenderTargetTranslationError,
+};
 use crate::maxwell_pipeline_state::{
     MaxwellPipelineStateError, B197_STAGE_GROUP_FRAGMENT, B197_STAGE_GROUP_VERTEX,
 };
@@ -53,6 +58,8 @@ pub enum LiveDrawResourceError<E> {
     TextureDescriptor(TextureDescError),
     TextureUpload(TextureUploadError),
     DepthState(MaxwellPipelineStateError),
+    RenderTargetTranslation(RenderTargetTranslationError),
+    RenderTargetMemory(GuestRenderTargetMemoryError<E>),
     GuestMemoryChanged,
     ArithmeticOverflow,
     GuestMemory(E),
@@ -81,6 +88,7 @@ pub struct StagedGuestDrawResources {
     pub shaders: CompiledGuestGraphicsShaderPair,
     pub constant_buffers: Vec<StagedGuestConstantBuffer>,
     pub textures: Vec<StagedGuestTextureResource>,
+    pub render_targets: GuestRenderTargetMemorySnapshot,
     pub depth_state: Option<GraphicsPipelineDepthState>,
 }
 
@@ -417,6 +425,15 @@ pub fn stage_guest_draw_resources<R: GuestGpuMemoryReader>(
         }
     }
 
+    let render_target_description = translate_render_targets(
+        &event.render_state,
+        &event.render_target_state,
+    ).map_err(LiveDrawResourceError::RenderTargetTranslation)?;
+    let render_targets = read_guest_render_target_memory(
+        &render_target_description,
+        reader,
+    ).map_err(LiveDrawResourceError::RenderTargetMemory)?;
+
     let depth_state = event
         .pipeline_state
         .to_vk_depth_state()
@@ -426,6 +443,7 @@ pub fn stage_guest_draw_resources<R: GuestGpuMemoryReader>(
         shaders,
         constant_buffers,
         textures,
+        render_targets,
         depth_state,
     }))
 }
