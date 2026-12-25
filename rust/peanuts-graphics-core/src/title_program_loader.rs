@@ -569,6 +569,183 @@ pub fn inspect_title_program_readiness_pfs0_json(
     }
 }
 
+pub fn inspect_title_program_readiness_xci_json(
+    source: &dyn crate::package::ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+) -> String {
+    fn json_escape(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    let inspection = match crate::package::xci::XciReader::parse(source) {
+        Ok(value) => value,
+        Err(error) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"xciParse\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{error:?}"))
+            )
+        }
+    };
+    let package = match inspection.secure_package_archive() {
+        Ok(value) => value,
+        Err(error) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"xciSecureCatalog\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{error:?}"))
+            )
+        }
+    };
+    let cnmt = match crate::metadata_nca_loader::discover_verified_cnmt_from_xci_inspection(
+        &inspection,
+        prod_keys_contents,
+        title_keys_contents,
+        0,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"cnmtDiscover\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let catalog = match crate::cnmt_catalog::reconcile_verified_cnmt_with_pfs0(&package, &cnmt) {
+        Ok(c) => c,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"catalogReconcile\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let program_record = match select_program_record(&cnmt, 0) {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"programSelect\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let entry = match open_program_nca_entry(&package, &cnmt, &catalog, 0) {
+        Ok(e) => e,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"programOpen\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let decrypted = match crate::nca_prod_keys::parse_header_key_safe(prod_keys_contents)
+        .map_err(|e| format!("headerKeyParse({e})"))
+        .and_then(|header_key| {
+            let mut enc = [0u8; crate::nca_crypto::NCA_HEADER_REGION_SIZE];
+            entry
+                .read_exact_at(0, &mut enc, entry.len())
+                .map_err(|e| format!("headerRead({e:?})"))?;
+            crate::nca_crypto::decrypt_nca_header_region(&enc, header_key.as_bytes(), entry.len())
+                .map_err(|e| format!("headerDecrypt({e:?})"))
+        }) {
+        Ok(d) => d,
+        Err(detail) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"programHeader\",\"detail\":\"{}\"}}",
+                json_escape(&detail)
+            )
+        }
+    };
+    let key_source = if decrypted.metadata.has_rights_id != 0 {
+        match crate::nca_filesystem::resolve_package_title_key_with_source(
+            Some(&package),
+            &decrypted.metadata.rights_id,
+            prod_keys_contents,
+            title_keys_contents,
+        ) {
+            Ok((_k, src)) => src.to_owned(),
+            Err(e) => {
+                return format!(
+                    "{{\"ok\":false,\"stage\":\"rightsIdKey\",\"titleId\":\"{:016x}\",\"detail\":\"{}\"}}",
+                    cnmt.summary().title_id,
+                    json_escape(&format!("{e:?}"))
+                )
+            }
+        }
+    } else {
+        "key_area_key".to_owned()
+    };
+
+    let probe = with_authenticated_nca_filesystem_from_source_with_decrypted_header(
+        &entry,
+        Some(&package),
+        prod_keys_contents,
+        title_keys_contents,
+        Some(NCA_CONTENT_TYPE_PROGRAM),
+        0,
+        |verified_data, nca_header, _, _| -> Result<String, String> {
+            let exefs = Pfs0Archive::parse(verified_data).map_err(|e| format!("exefsParse({e:?})"))?;
+            let names: Vec<String> = exefs.entries().iter().map(|e| e.name.clone()).collect();
+            let has_npdm = names.iter().any(|n| n == "main.npdm");
+            let has_main = names.iter().any(|n| n == "main");
+            if !has_npdm || !has_main {
+                return Err(format!("ExeFS missing required entries: {names:?}"));
+            }
+            let main_src = exefs
+                .entry_source("main")
+                .map_err(|e| format!("mainOpen({e:?})"))?;
+            let _nso = crate::nso::NsoArchive::parse(&main_src)
+                .map_err(|e| format!("mainNsoParse({e:?})"))?;
+            let names_json = names
+                .iter()
+                .map(|n| format!("\"{}\"", json_escape(n)))
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(format!(
+                "{{\"ok\":true,\"stage\":\"titleReadiness\",\"titleId\":\"{:016x}\",\"programId\":\"{:016x}\",\"cnmtType\":{},\"contentCount\":{},\"programIdOffset\":{},\"programSizeBytes\":{},\"keySource\":\"{}\",\"hasRightsId\":{},\"exefsEntries\":[{}],\"fullPayloadHashed\":false,\"detail\":\"Program NCA ({} bytes) verified via header Sign1 + ExeFS HTree; key source: {}; ExeFS: {}\"}}",
+                cnmt.summary().title_id,
+                nca_header.program_id,
+                cnmt.summary().content_meta_type,
+                cnmt.summary().content_count,
+                program_record.id_offset,
+                program_record.size,
+                json_escape(&key_source),
+                nca_header.has_rights_id != 0,
+                names_json,
+                program_record.size,
+                json_escape(&key_source),
+                json_escape(&names.join(", ")),
+            ))
+        },
+    );
+
+    match probe {
+        Ok(Ok(json)) => json,
+        Ok(Err(detail)) => format!(
+            "{{\"ok\":false,\"stage\":\"exefsCheck\",\"titleId\":\"{:016x}\",\"detail\":\"{}\"}}",
+            cnmt.summary().title_id,
+            json_escape(&detail)
+        ),
+        Err(e) => format!(
+            "{{\"ok\":false,\"stage\":\"programOpenAuth\",\"titleId\":\"{:016x}\",\"keySource\":\"{}\",\"detail\":\"{}\"}}",
+            cnmt.summary().title_id,
+            json_escape(&key_source),
+            json_escape(&format!("{e:?}"))
+        ),
+    }
+}
+
 /// Production Program NCA loader. The default API name is deliberately
 /// fail-closed: NCA Sign1, FsHeader SHA-256, and the ExeFS integrity tree
 /// must all pass before the NSO mapper can create guest-memory mappings.

@@ -96,6 +96,7 @@ impl<'a> Pfs0Archive<'a> {
         if !source.is_stable() || source.len() != source_len {
             return Err(Pfs0Error::SourceChanged);
         }
+        drop(names);
         Ok(Self {
             source,
             source_len,

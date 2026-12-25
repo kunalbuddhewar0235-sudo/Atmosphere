@@ -1263,6 +1263,81 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
     }
 }
 
+/// Device-aware XCI creation; it applies the same Rust memory-budget policy as NSP.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_create_from_xci_owned_fd_with_memory_sample(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionCreateReport,
+    plan_output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
+    if owned_fd < 0 {
+        if let Some(output) = unsafe { output.as_mut() } {
+            write_create_report(output, TITLE_SESSION_INVALID_FD);
+        }
+        if let Some(plan) = unsafe { plan_output.as_mut() } {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_FD,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
+        }
+        return TITLE_SESSION_INVALID_FD;
+    }
+
+    if output.is_null() {
+        unsafe { drop(File::from_raw_fd(owned_fd)); }
+        if let Some(plan) = unsafe { plan_output.as_mut() } {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_ARGUMENT,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
+        }
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let mut plan = PeanutsGuestMemoryBudgetReport::default();
+    let plan_status = unsafe {
+        peanuts_guest_memory_budget_plan(
+            total_memory_bytes,
+            available_memory_bytes,
+            memory_threshold_bytes,
+            low_memory,
+            low_ram_device,
+            &mut plan,
+        )
+    };
+    if let Some(plan_output) = unsafe { plan_output.as_mut() } {
+        *plan_output = plan;
+    }
+    if plan_status != TITLE_SESSION_OK {
+        unsafe { drop(File::from_raw_fd(owned_fd)); }
+        unsafe { write_create_report(&mut *output, plan_status); }
+        return plan_status;
+    }
+
+    unsafe {
+        peanuts_title_session_create_from_xci_owned_fd(
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            plan.guest_memory_budget_bytes,
+            output,
+        )
+    }
+}
+
 /// Load a complete NSP/PFS0 title and retain its process runtime.
 ///
 /// # Safety

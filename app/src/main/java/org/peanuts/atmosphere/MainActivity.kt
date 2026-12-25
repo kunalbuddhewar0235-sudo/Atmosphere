@@ -665,40 +665,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        if(!pkg.optBoolean("ok")){
         recordStage("Title & Crypto Pipeline",s0,false,"FAIL",
          pkg.optJSONObject("report")?.optString("detail","Package parse failed.").orEmpty(),subs)
-       }else if(fmt!="PFS0"){
-        recordStage("Title & Crypto Pipeline",s0,false,"FAIL",
-         "Detected $fmt header OK, but XCI title booting is not yet implemented in the Rust core (use NSP/PFS0).",subs)
        }else{
-        val cnmtCheck=runSubcheck(".cnmt.nca decrypt & CNMT parse (header-only)"){
-         contentResolver.openFileDescriptor(packageUri,"r")?.use{pkgFd->
-          contentResolver.openFileDescriptor(keysUri,"r")?.use{keysFd->
-           NativeVulkanProbe.decryptFirstNcaHeaderRegion(pkgFd.fd,keysFd.fd,false,null)
-          }?:JSONObject().put("ok",false).put("detail","Could not open prod.keys.").toString()
-         }?:JSONObject().put("ok",false).put("detail","Could not open selected NSP.").toString()
-        }
-        subs.put(cnmtCheck)
-        val prodBytes=try{readBoundedKeyDocument(keysUri,1024*1024)}catch(e:Throwable){null}
+        val prodBytes=try{readBoundedKeyDocument(keysUri,1024*1024)}catch(_:Throwable){null}
         val titleBytes=if(titleKeysUri!=null)try{readBoundedKeyDocument(titleKeysUri,1024*1024)}catch(_:Throwable){null}else null
-        val progCheck=if(prodBytes==null){
-         runSubcheck("Program NCA + key unwrap + ExeFS check"){
+        val titleCheck=if(prodBytes==null){
+         runSubcheck("CNMT + Program NCA + rights-ID key + ExeFS readiness"){
           JSONObject().put("ok",false).put("detail","Could not read prod.keys bytes.").toString()
          }
         }else{
-         runSubcheck("Program NCA + key unwrap + ExeFS check"){
+         runSubcheck("CNMT + Program NCA + rights-ID key + ExeFS readiness"){
           contentResolver.openFileDescriptor(packageUri,"r")?.use{pkgFd->
-           NativeVulkanProbe.verifyTitleReadinessFromPfs0(pkgFd.fd,prodBytes,titleBytes)
-          }?:JSONObject().put("ok",false).put("detail","Could not open selected NSP.").toString()
+           if(fmt=="XCI"){
+            NativeVulkanProbe.verifyTitleReadinessFromXci(pkgFd.fd,prodBytes,titleBytes)
+           }else{
+            NativeVulkanProbe.verifyTitleReadinessFromPfs0(pkgFd.fd,prodBytes,titleBytes)
+           }
+          }?:JSONObject().put("ok",false).put("detail","Could not open selected game package.").toString()
          }
         }
-        subs.put(progCheck)
-        val ok=cnmtCheck.optBoolean("ok")&&progCheck.optBoolean("ok")
-        val progDetail=progCheck.optJSONObject("report")?.optString("detail").orEmpty()
-        val cnmtDetail=cnmtCheck.optJSONObject("report")?.optString("detail").orEmpty()
-        val detail=when{
-         ok->progDetail.ifBlank{"CNMT, Program NCA, key unwrap, and ExeFS (main.npdm + main) verified without full-payload hashing."}
-         !cnmtCheck.optBoolean("ok")->"CNMT header check failed: $cnmtDetail"
-         else->"Program/ExeFS check failed: $progDetail"
-        }
+        subs.put(titleCheck)
+        val ok=titleCheck.optBoolean("ok")
+        val detail=titleCheck.optJSONObject("report")?.optString("detail")
+         ?.takeIf{it.isNotBlank()}
+         ?:if(ok) "Authenticated CNMT, Program NCA, rights-ID/key unwrap and ExeFS main.npdm/main readiness passed without full-payload hashing."
+          else titleCheck.optJSONObject("report")?.optString("detail","Title readiness failed.").orEmpty()
         recordStage("Title & Crypto Pipeline",s0,ok,if(ok)"PASS" else "FAIL",detail,subs)
        }
       }
@@ -4423,6 +4413,26 @@ private fun saveActivityLifecycleReport(){
   }
  }
 
+ private fun createAuthenticatedSessionForFormat(
+  fileDescriptor:Int,
+  format:String,
+  prodKeys:ByteArray,
+  titleKeys:ByteArray?,
+  memorySample:AndroidHostProfile
+ ):String{
+  return if(normalizePackageFormat(format)=="XCI"){
+   NativeVulkanProbe.createAuthenticatedTitleSessionFromXci(
+    fileDescriptor,prodKeys,titleKeys,
+    memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+    memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
+  }else{
+   NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
+    fileDescriptor,prodKeys,titleKeys,
+    memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+    memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
+  }
+ }
+
  private fun startAuthenticatedTitleSession(){
   val packageUri=selectedPackageUri
   val keysUri=selectedHeaderKeysUri
@@ -4431,8 +4441,8 @@ private fun saveActivityLifecycleReport(){
    return
   }
   val fmt=normalizePackageFormat(selectedPackageFormat)
-  if(fmt!="PFS0"){
-   val msg="Title session currently accepts NSP/PFS0 packages (detected format: $selectedPackageFormat). XCI inspection is available, but XCI title loading is not connected yet."
+  if(fmt!="PFS0"&&fmt!="XCI"){
+   val msg="Title session requires a valid NSP/PFS0 or XCI package (detected format: $selectedPackageFormat)."
    authenticatedTitleSessionStatus.text=msg
    showLaunchErrorDialog("Unsupported Package Format",msg)
    return
@@ -4817,8 +4827,8 @@ private fun saveActivityLifecycleReport(){
     }
     val normFmt=normalizePackageFormat(detected.optString("format","unknown"))
     selectedPackageFormat=normFmt
-    if(normFmt!="PFS0"){
-     throw IllegalStateException("Detected format '$normFmt'. Only NSP/PFS0 titles can be booted right now; XCI loading is not yet implemented in the Rust core.")
+    if(normFmt!="PFS0"&&normFmt!="XCI"){
+     throw IllegalStateException("Detected unsupported package format '$normFmt'. Select a valid NSP/PFS0 or XCI.")
     }
     prodKeys=readBoundedKeyDocument(keysUri,1024*1024)
     if(titleKeysUri!=null){
@@ -4826,10 +4836,8 @@ private fun saveActivityLifecycleReport(){
     }
     val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
      val memorySample=AndroidHostProfile.collect(applicationContext)
-     JSONObject(NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
-      descriptor.fd,prodKeys!!,titleKeys,
-      memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
-      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice))
+     JSONObject(createAuthenticatedSessionForFormat(
+      descriptor.fd,normFmt,prodKeys!!,titleKeys,memorySample))
     }?:throw IllegalStateException("Could not open the selected NSP package descriptor.")
     if(!created.optBoolean("ok")){
      val code=created.optString("error","unknown")
