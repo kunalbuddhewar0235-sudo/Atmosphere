@@ -9,7 +9,8 @@ use crate::maxwell_render_state::{
     MaxwellRenderStateSnapshot, MaxwellRenderTargetState, RawColorTargetState,
     RawDepthTargetState, RawStencilFaceState,
 };
-use ash::vk;
+use ash::{vk, Device};
+use std::sync::Arc;
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_vulkan_draw_description::{GuestGpuMemoryReader, GuestGpuMemoryWriter};
 use crate::maxwell_texture_upload::{ImageLevelFormatInfo, deswizzle_block_linear_2d, swizzle_block_linear_2d};
@@ -101,6 +102,269 @@ pub struct GuestStencilDescription {
     pub two_sided: bool,
     pub front: vk::StencilOpState,
     pub back: vk::StencilOpState,
+}
+
+
+/// Device-owned Vulkan image backing for one guest render target.
+///
+/// An Arc returned by the cache is intended to be retained by every recorded
+/// or in-flight submission that references the image. Removing an entry from
+/// the cache therefore cannot destroy an image still used by the GPU.
+pub struct OwnedGuestRenderTargetImage {
+    device: Arc<Device>,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    image_view: vk::ImageView,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    aspect: vk::ImageAspectFlags,
+}
+
+impl OwnedGuestRenderTargetImage {
+    fn create(
+        device: Arc<Device>,
+        memory_properties: &vk::PhysicalDeviceMemoryProperties,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        aspect: vk::ImageAspectFlags,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Self, RenderTargetTranslationError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(RenderTargetTranslationError::InvalidColorExtent);
+        }
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { device.create_image(&image_info, None) }
+            .map_err(|_| RenderTargetTranslationError::AllocationFailure)?;
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory_type = (0..memory_properties.memory_type_count)
+            .find(|index| {
+                (requirements.memory_type_bits & (1u32 << index)) != 0
+                    && memory_properties.memory_types[*index as usize]
+                        .property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            });
+        let Some(memory_type) = memory_type else {
+            unsafe { device.destroy_image(image, None); }
+            return Err(RenderTargetTranslationError::AllocationFailure);
+        };
+        let allocation = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type);
+        let memory = match unsafe { device.allocate_memory(&allocation, None) } {
+            Ok(memory) => memory,
+            Err(_) => {
+                unsafe { device.destroy_image(image, None); }
+                return Err(RenderTargetTranslationError::AllocationFailure);
+            }
+        };
+        if unsafe { device.bind_image_memory(image, memory, 0) }.is_err() {
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+            }
+            return Err(RenderTargetTranslationError::AllocationFailure);
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let image_view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(_) => {
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(RenderTargetTranslationError::AllocationFailure);
+            }
+        };
+        Ok(Self { device, image, memory, image_view, format, extent, aspect })
+    }
+
+    pub fn image(&self) -> vk::Image { self.image }
+    pub fn image_view(&self) -> vk::ImageView { self.image_view }
+    pub fn format(&self) -> vk::Format { self.format }
+    pub fn extent(&self) -> vk::Extent2D { self.extent }
+    pub fn aspect(&self) -> vk::ImageAspectFlags { self.aspect }
+}
+
+impl Drop for OwnedGuestRenderTargetImage {
+    fn drop(&mut self) {
+        unsafe {
+            if self.image_view != vk::ImageView::null() {
+                self.device.destroy_image_view(self.image_view, None);
+            }
+            if self.image != vk::Image::null() {
+                self.device.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GuestRenderTargetImageCacheEntry {
+    session_identity: (u64, u64),
+    identity: GuestGpuBufferIdentity,
+    content_revision: u64,
+    color: Option<GuestColorTargetDescription>,
+    depth: Option<GuestDepthTargetDescription>,
+    extent: vk::Extent2D,
+    image: Arc<OwnedGuestRenderTargetImage>,
+}
+
+pub const MAX_CACHED_GUEST_RENDER_TARGET_IMAGES: usize = 64;
+
+/// Revision-aware guest attachment image cache. Each returned Arc is a
+/// submission pin: callers must retain it until the corresponding Vulkan fence
+/// has signaled. Cache invalidation drops only the cache reference, never an
+/// image still held by an in-flight frame.
+pub struct GuestRenderTargetImageCache {
+    device: Arc<Device>,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    entries: Vec<GuestRenderTargetImageCacheEntry>,
+}
+
+impl GuestRenderTargetImageCache {
+    pub fn new(
+        device: Arc<Device>,
+        memory_properties: vk::PhysicalDeviceMemoryProperties,
+    ) -> Self {
+        Self { device, memory_properties, entries: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn find(
+        &self,
+        session_identity: (u64, u64),
+        identity: GuestGpuBufferIdentity,
+        content_revision: u64,
+        color: Option<GuestColorTargetDescription>,
+        depth: Option<GuestDepthTargetDescription>,
+        extent: vk::Extent2D,
+    ) -> Option<Arc<OwnedGuestRenderTargetImage>> {
+        self.entries.iter().find(|entry| {
+            entry.session_identity == session_identity
+                && entry.identity == identity
+                && entry.content_revision == content_revision
+                && entry.color == color
+                && entry.depth == depth
+                && entry.extent == extent
+        }).map(|entry| Arc::clone(&entry.image))
+    }
+
+    fn insert(
+        &mut self,
+        session_identity: (u64, u64),
+        identity: GuestGpuBufferIdentity,
+        content_revision: u64,
+        color: Option<GuestColorTargetDescription>,
+        depth: Option<GuestDepthTargetDescription>,
+        extent: vk::Extent2D,
+        image: Arc<OwnedGuestRenderTargetImage>,
+    ) -> Result<Arc<OwnedGuestRenderTargetImage>, RenderTargetTranslationError> {
+        if self.entries.len() >= MAX_CACHED_GUEST_RENDER_TARGET_IMAGES {
+            return Err(RenderTargetTranslationError::AllocationFailure);
+        }
+        self.entries.push(GuestRenderTargetImageCacheEntry {
+            session_identity, identity, content_revision, color, depth, extent,
+            image: Arc::clone(&image),
+        });
+        Ok(image)
+    }
+
+    pub fn get_or_create_color(
+        &mut self,
+        session_identity: (u64, u64),
+        target: GuestColorTargetDescription,
+        identity: GuestGpuBufferIdentity,
+        content_revision: u64,
+    ) -> Result<Arc<OwnedGuestRenderTargetImage>, RenderTargetTranslationError> {
+        let backing = target.required_backing_bytes()?;
+        if session_identity.0 == 0 || session_identity.1 == 0
+            || identity.memory_handle == 0 || identity.allocation_generation == 0
+            || backing == 0
+        {
+            return Err(RenderTargetTranslationError::InvalidColorAddress);
+        }
+        let extent = vk::Extent2D { width: target.width, height: target.height };
+        if let Some(image) = self.find(session_identity, identity, content_revision, Some(target), None, extent) {
+            return Ok(image);
+        }
+        // A changed revision receives a fresh image. Existing Arc pins keep the
+        // previous image alive until every referencing frame retires.
+        self.entries.retain(|entry| !(entry.session_identity == session_identity
+            && entry.identity == identity && entry.color == Some(target)));
+        let image = Arc::new(OwnedGuestRenderTargetImage::create(
+            Arc::clone(&self.device), &self.memory_properties, target.format.vk_format,
+            extent, vk::ImageAspectFlags::COLOR,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )?);
+        self.insert(session_identity, identity, content_revision, Some(target), None, extent, image)
+    }
+
+    pub fn get_or_create_depth(
+        &mut self,
+        session_identity: (u64, u64),
+        target: GuestDepthTargetDescription,
+        identity: GuestGpuBufferIdentity,
+        content_revision: u64,
+        extent: vk::Extent2D,
+    ) -> Result<Arc<OwnedGuestRenderTargetImage>, RenderTargetTranslationError> {
+        let backing = target.required_backing_bytes(extent.width, extent.height)?;
+        if session_identity.0 == 0 || session_identity.1 == 0
+            || identity.memory_handle == 0 || identity.allocation_generation == 0
+            || backing == 0
+        {
+            return Err(RenderTargetTranslationError::InvalidDepthAddress);
+        }
+        if let Some(image) = self.find(session_identity, identity, content_revision, None, Some(target), extent) {
+            return Ok(image);
+        }
+        self.entries.retain(|entry| !(entry.session_identity == session_identity
+            && entry.identity == identity && entry.depth == Some(target)));
+        let aspect = if target.format.has_depth && target.format.has_stencil {
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        } else if target.format.has_stencil {
+            vk::ImageAspectFlags::STENCIL
+        } else {
+            vk::ImageAspectFlags::DEPTH
+        };
+        let image = Arc::new(OwnedGuestRenderTargetImage::create(
+            Arc::clone(&self.device), &self.memory_properties, target.format.vk_format,
+            extent, aspect,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )?);
+        self.insert(session_identity, identity, content_revision, None, Some(target), extent, image)
+    }
 }
 
 #[derive(Clone, Debug)]
