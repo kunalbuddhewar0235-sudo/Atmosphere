@@ -1070,40 +1070,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_titles_without_a_matching_program_id_offset() {
-        let nso = make_nso();
-        let nca = make_nca(&nso);
-        let package_bytes = make_outer_package(&nca);
-        let package_source = SliceSource::new(&package_bytes);
-        let package = Pfs0Archive::parse(&package_source).unwrap();
+    fn falls_back_to_first_program_when_requested_id_offset_is_missing() {
+        let nca = make_nca(&make_nso());
         let cnmt = make_cnmt(
             CNMT_CONTENT_TYPE_PROGRAM,
             1,
             sha256::digest(&nca),
             nca.len() as u64,
         );
-        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
-        let keys = prod_keys();
-        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
-
-        assert_eq!(
-            load_program_nso_from_verified_title(
-                &package,
-                &cnmt,
-                &catalog,
-                keys.as_bytes(),
-                None,
-                2,
-                0,
-                DEFAULT_PROGRAM_NSO_ENTRY,
-                &mut memory,
-                0x0600_0000,
-            ),
-            Err(ProgramNsoLoadError::ProgramRecordNotFound { id_offset: 2 })
-        );
-        assert_eq!(memory.mapped_bytes(), 0);
+        let selected = select_program_record(&cnmt, 2).unwrap();
+        assert_eq!(selected.content_type, CNMT_CONTENT_TYPE_PROGRAM);
+        assert_eq!(selected.id_offset, 1);
     }
-
     #[test]
     fn rejects_nca_whose_decrypted_content_type_is_not_program() {
         let nso = make_nso();

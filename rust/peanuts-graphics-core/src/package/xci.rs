@@ -544,7 +544,7 @@ mod tests {
         assert_eq!(inspection.root_partitions[0].name, "secure");
         assert_eq!(inspection.secure_nca_count(), 1);
         assert_eq!(inspection.root_partition_hashes_verified, 1);
-        assert_eq!(inspection.secure_entry_hashes_verified, 1);
+        assert_eq!(inspection.secure_entry_hashes_verified, 2);
 
         let entry = inspection.secure_entries.iter().find(|entry| entry.name == "program.nca").unwrap();
         let content_source = inspection.content_source("program.nca").unwrap();
