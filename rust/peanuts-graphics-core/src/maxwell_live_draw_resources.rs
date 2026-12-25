@@ -119,17 +119,15 @@ pub enum GuestRenderTargetPassPlanError {
 /// outputs. This also gives tests a deterministic A -> B -> A regression
 /// target independent of Vulkan hardware.
 pub fn plan_guest_render_target_passes(
-    resources: &[Option<StagedGuestDrawResources>],
+    snapshots: &[Option<&GuestRenderTargetMemorySnapshot>],
 ) -> Result<Vec<GuestRenderTargetPassRange>, GuestRenderTargetPassPlanError> {
-    if resources.is_empty() {
+    if snapshots.is_empty() {
         return Ok(Vec::new());
     }
     let mut ranges = Vec::new();
-    ranges.try_reserve_exact(resources.len())
+    ranges.try_reserve_exact(snapshots.len())
         .map_err(|_| GuestRenderTargetPassPlanError::MissingRenderTarget(0))?;
-    let first = resources[0].as_ref()
-        .ok_or(GuestRenderTargetPassPlanError::MissingDrawResources(0))?;
-    let first_target = first.render_targets.as_ref()
+    let first_target = snapshots[0]
         .ok_or(GuestRenderTargetPassPlanError::MissingRenderTarget(0))?;
     if first_target.colors.len() != 1 {
         return Err(GuestRenderTargetPassPlanError::MultipleColorTargets {
@@ -139,10 +137,8 @@ pub fn plan_guest_render_target_passes(
     }
     let mut range_start = 0usize;
     let mut range_target = first_target;
-    for (index, entry) in resources.iter().enumerate().skip(1) {
-        let draw = entry.as_ref()
-            .ok_or(GuestRenderTargetPassPlanError::MissingDrawResources(index))?;
-        let target = draw.render_targets.as_ref()
+    for (index, entry) in snapshots.iter().enumerate().skip(1) {
+        let target = entry.copied()
             .ok_or(GuestRenderTargetPassPlanError::MissingRenderTarget(index))?;
         if target.colors.len() != 1 {
             return Err(GuestRenderTargetPassPlanError::MultipleColorTargets {
@@ -160,7 +156,7 @@ pub fn plan_guest_render_target_passes(
         }
     }
     ranges.push(GuestRenderTargetPassRange {
-        draw_range: range_start..resources.len(),
+        draw_range: range_start..snapshots.len(),
         source_draw_index: range_start,
     });
     Ok(ranges)
@@ -854,6 +850,80 @@ mod tests {
         assert_eq!(
             stage_guest_draw_resources(&batch.draws()[0], &memory, &caps).unwrap(),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod render_target_pass_plan_tests {
+    use super::*;
+    use crate::maxwell_render_target::{
+        map_color_format, GuestColorTargetDescription, GuestColorTargetMemorySnapshot,
+        GuestRenderTargetMemorySnapshot, GuestSurfaceLayout,
+    };
+
+    fn snapshot(address: u64, revision: u64, bytes: u8) -> GuestRenderTargetMemorySnapshot {
+        let target = GuestColorTargetDescription {
+            index: 0,
+            gpu_address: address,
+            width: 4,
+            height: 4,
+            format: map_color_format(0xd5).unwrap(),
+            layout: GuestSurfaceLayout::Pitch {
+                pitch_bytes: 32,
+                third_dimension_is_depth: false,
+            },
+            third_dimension: Some(1),
+            array_pitch: 32,
+            layer_offset: 0,
+        };
+        GuestRenderTargetMemorySnapshot {
+            colors: vec![GuestColorTargetMemorySnapshot {
+                target,
+                identity: GuestGpuBufferIdentity {
+                    memory_handle: (address as u32).max(1),
+                    allocation_generation: 1,
+                    allocation_offset: 0,
+                },
+                content_revision: revision,
+                linear_bytes: vec![bytes; 64],
+            }],
+            depth: None,
+        }
+    }
+
+    #[test]
+    fn target_pass_plan_preserves_a_to_b_to_a_order() {
+        let a = snapshot(0x1000, 7, 0x11);
+        let b = snapshot(0x2000, 9, 0x22);
+        let plan = plan_guest_render_target_passes(&[
+            Some(&a), Some(&a), Some(&b), Some(&a),
+        ]).unwrap();
+        assert_eq!(plan, vec![
+            GuestRenderTargetPassRange { draw_range: 0..2, source_draw_index: 0 },
+            GuestRenderTargetPassRange { draw_range: 2..3, source_draw_index: 2 },
+            GuestRenderTargetPassRange { draw_range: 3..4, source_draw_index: 3 },
+        ]);
+    }
+
+    #[test]
+    fn target_pass_plan_rejects_mrt_until_multiple_fragment_outputs_are_supported() {
+        let mut mrt = snapshot(0x1000, 7, 0x11);
+        mrt.colors.push(snapshot(0x2000, 9, 0x22).colors.remove(0));
+        assert_eq!(
+            plan_guest_render_target_passes(&[Some(&mrt)]),
+            Err(GuestRenderTargetPassPlanError::MultipleColorTargets {
+                draw_index: 0,
+                count: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn target_pass_plan_rejects_missing_framebuffer_state() {
+        assert_eq!(
+            plan_guest_render_target_passes(&[None]),
+            Err(GuestRenderTargetPassPlanError::MissingRenderTarget(0))
         );
     }
 }
