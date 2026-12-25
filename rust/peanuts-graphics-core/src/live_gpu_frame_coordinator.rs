@@ -9,9 +9,9 @@
 //! - `min_value` advances ONLY when `retire_in_flight` confirms that the
 //!   Vulkan fence signaled (`vkWaitForFences` returned `Ok(())`).
 //! - Pre-submit `OutOfDate` preserves the queued batch for retry after
-//!   swapchain recreation; unrecoverable record errors, fence errors, stale
-//!   sessions, and window teardown cancel uncompleted submissions without
-//!   advancing `min_value`.
+//!   swapchain recreation; unrecoverable record errors, stale sessions, and
+//!   window teardown cancel unsubmitted work. Failed fence waits retain
+//!   in-flight ownership until a successful wait proves GPU completion.
 
 use crate::authenticated_title_runtime::PendingGpuDrawBatch;
 use crate::maxwell_vulkan_graphics_pipeline::{GraphicsDeviceLimits, StagedGraphicsDrawBatch};
@@ -143,11 +143,15 @@ impl LiveTitleFrameCoordinator {
                 },
             },
             Err(fence_error) => {
-                let _ = backend
-                    .fail_submissions(in_flight.session_handle, &in_flight.submission_ids);
+                // A failed host fence wait does not prove GPU quiescence.
+                // Retain the submission so its GPU resources remain owned and
+                // NvDrv completion can be retried after a later successful wait.
+                let session_handle = in_flight.session_handle;
+                let submission_count = in_flight.submission_ids.len();
+                self.in_flight = Some(in_flight);
                 FrameRetireOutcome::FenceFailed {
-                    session_handle: in_flight.session_handle,
-                    submission_count: in_flight.submission_ids.len(),
+                    session_handle,
+                    submission_count,
                     error: format!("{fence_error:?}"),
                 }
             }
@@ -165,10 +169,10 @@ impl LiveTitleFrameCoordinator {
         let active = backend.active_session_handle();
         if let Some(queued) = &self.queued {
             if Some(queued.session_handle) != active {
-                if let Some(stale) = self.queued.take() {
-                    let _ = backend
-                        .fail_submissions(stale.session_handle, &stale.batch.submission_ids);
+                if let Some(stale) = self.queued.as_ref() {
+                    backend.fail_submissions(stale.session_handle, &stale.batch.submission_ids)?;
                 }
+                self.queued = None;
             }
         }
         if self.queued.is_none() {
@@ -218,10 +222,11 @@ impl LiveTitleFrameCoordinator {
         } else if retry_if_unsubmitted {
             Ok(())
         } else {
-            if let Some(queued) = self.queued.take() {
-                let _ = backend
-                    .fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+            if let Some(queued) = self.queued.as_ref() {
+                backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids)
+                    .map_err(|error| LiveFrameCoordinatorError::BackendCancellationFailed(format!("{error:?}")))?;
             }
+            self.queued = None;
             Ok(())
         }
     }
@@ -239,9 +244,15 @@ impl LiveTitleFrameCoordinator {
         B: LiveTitleDrawBackend,
     {
         let retired = self.retire_in_flight(wait_for_fence, backend);
-        if let Some(queued) = self.queued.take() {
-            let _ = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+        if let Some(queued) = self.queued.as_ref() {
+            if let Err(error) = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids) {
+                return FrameRetireOutcome::BackendError {
+                    session_handle: queued.session_handle,
+                    error: format!("queued submission cancellation failed: {error:?}"),
+                };
+            }
         }
+        self.queued = None;
         retired
     }
 }
