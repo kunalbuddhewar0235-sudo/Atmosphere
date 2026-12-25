@@ -2205,6 +2205,7 @@ mod android {
                         &limits,
                         segment_bindings,
                         Some(native_buffers),
+                        framebuffer.depth_target().map(|depth| depth.format()),
                         upload_cursor,
                         pass_index == 0,
                     );
