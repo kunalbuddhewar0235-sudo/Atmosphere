@@ -2547,6 +2547,7 @@ impl VulkanGraphicsDrawExecutor {
             cbuf_placements: Vec<StagedUniformBufferBinding>,
             texture_slots: Vec<u16>,
             depth_state: Option<GraphicsPipelineDepthState>,
+            stencil_state: Option<GraphicsPipelineStencilState>,
         }
 
         let mut cursor = if native_buffers.is_some() {
@@ -2604,6 +2605,7 @@ impl VulkanGraphicsDrawExecutor {
                     cbuf_placements,
                     texture_slots,
                     depth_state: res.depth_state,
+                    stencil_state: res.stencil_state,
                 });
             } else {
                 validate_bootstrap_passthrough_inputs(&draw.plan)?;
@@ -2615,6 +2617,7 @@ impl VulkanGraphicsDrawExecutor {
                     cbuf_placements: Vec::new(),
                     texture_slots: Vec::new(),
                     depth_state: None,
+                    stencil_state: None,
                 });
             }
         }
@@ -2701,7 +2704,7 @@ impl VulkanGraphicsDrawExecutor {
             } else {
                 (None, None)
             };
-            let (pipeline_layout, pipeline) = self.ensure_pipeline_with_color_formats(
+            let (pipeline_layout, pipeline) = self.ensure_pipeline_with_color_formats_and_stencil(
                 &draw.plan,
                 color_formats,
                 render_pass,
@@ -2715,6 +2718,7 @@ impl VulkanGraphicsDrawExecutor {
                 sampler_set_layout,
                 prep.depth_state,
                 depth_format,
+                prep.stencil_state,
             )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
