@@ -949,7 +949,7 @@ fn retire_active_frame(
                     push_shell_log(
                         true,
                         format!(
-                            "Render-target readback skipped after completed fence (session {session_handle}, status {status}): {}",
+                            "Render-target readback skipped after completed fence (session {session_handle}, status {status:?}): {}",
                             last_session_error()
                         ),
                     );
@@ -1001,7 +1001,7 @@ fn finish_active_frame(
                     push_shell_log(
                         true,
                         format!(
-                            "Shutdown render-target readback skipped (session {session_handle}, status {status}): {}",
+                            "Shutdown render-target readback skipped (session {session_handle}, status {status:?}): {}",
                             last_session_error()
                         ),
                     );
