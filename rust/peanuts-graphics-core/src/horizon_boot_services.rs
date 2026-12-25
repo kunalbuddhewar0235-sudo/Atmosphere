@@ -210,6 +210,7 @@ pub struct BootServicesState {
     pub lm_logger_pid: u64,
     pub lm_records: Vec<LmLogRecord>,
     pub aoc_changed_event: Option<(u32, u32)>,
+    pub installed_dlc_indices: Vec<u32>,
     pub pctl_initialized: bool,
     pub nifm_request_events: [Option<(u32, u32)>; 2],
     pub nifm_requirement: [u8; NIFM_REQUIREMENT_BYTES],
@@ -224,6 +225,7 @@ impl Default for BootServicesState {
             lm_logger_pid: 0,
             lm_records: Vec::new(),
             aoc_changed_event: None,
+            installed_dlc_indices: Vec::new(),
             pctl_initialized: false,
             nifm_request_events: [None, None],
             nifm_requirement: [0u8; NIFM_REQUIREMENT_BYTES],
@@ -236,6 +238,13 @@ impl Default for BootServicesState {
 impl BootServicesState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_installed_dlc_indices(&mut self, mut indices: Vec<u32>) {
+        indices.sort_unstable();
+        indices.dedup();
+        indices.truncate(crate::title_catalog::MAX_REPORTED_DLC_INDICES);
+        self.installed_dlc_indices = indices;
     }
 
     pub fn record_lm_packet(&mut self, packet: &[u8]) -> Option<LmLogRecord> {

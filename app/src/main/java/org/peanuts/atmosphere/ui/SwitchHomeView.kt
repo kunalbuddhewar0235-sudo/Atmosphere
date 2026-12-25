@@ -49,6 +49,11 @@ data class GameLibraryItem(
     val format: String,
     val sizeBytes: Long,
     val fromFolder: Boolean,
+    val titleId: String = "",
+    val versionTag: String = "",
+    val updateCount: Int = 0,
+    val latestUpdateLabel: String = "",
+    val dlcCount: Int = 0,
 )
 
 /**
@@ -78,6 +83,7 @@ data class SwitchHomeState(
     val exportLogStatus: String,
     val deviceSummary: String,
     val appVersion: String,
+    val updatesDlcSummary: String = "",
 )
 
 data class SwitchHomeActions(
@@ -105,6 +111,7 @@ private enum class SwitchTheme(val prefLight: Boolean) {
 }
 
 private data class SwitchPalette(
+    val outerPillarbox: Int,
     val background: Int,
     val surface: Int,
     val cardBorder: Int,
@@ -127,6 +134,7 @@ private data class SwitchPalette(
     companion object {
         fun forTheme(theme: SwitchTheme): SwitchPalette = when (theme) {
             SwitchTheme.DARK -> SwitchPalette(
+                outerPillarbox = 0xFF181818.toInt(),
                 background = 0xFF2D2D2D.toInt(),
                 surface = 0xFF383838.toInt(),
                 cardBorder = 0xFF4D4D4D.toInt(),
@@ -147,6 +155,7 @@ private data class SwitchPalette(
                 overlayBg = 0xFF222222.toInt(),
             )
             SwitchTheme.LIGHT -> SwitchPalette(
+                outerPillarbox = 0xFFD8D8D8.toInt(),
                 background = 0xFFEBEBEB.toInt(),
                 surface = 0xFFFFFFFF.toInt(),
                 cardBorder = 0xFFD0D0D0.toInt(),
@@ -405,13 +414,32 @@ class SwitchHomeView(
     private var safeTopPx = 0
     private var safeBottomPx = 0
 
+    private val stageContainer = object : FrameLayout(activity) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val maxW = MeasureSpec.getSize(widthMeasureSpec)
+            val maxH = MeasureSpec.getSize(heightMeasureSpec)
+            val (w, h) = if (maxW * 9L > maxH * 16L) {
+                ((maxH * 16L) / 9L).toInt() to maxH
+            } else {
+                maxW to ((maxW * 9L) / 16L).toInt()
+            }
+            super.onMeasure(
+                MeasureSpec.makeMeasureSpec(w.coerceAtLeast(1), MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(h.coerceAtLeast(1), MeasureSpec.EXACTLY),
+            )
+        }
+    }.apply {
+        clipChildren = false
+        clipToPadding = false
+    }
+
     init {
         isFocusable = true
         isFocusableInTouchMode = true
         layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         setOnApplyWindowInsetsListener { _, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val cut = insets.getInsets(WindowInsets.Type.displayCutout() or WindowInsets.Type.systemBars())
+                val cut = insets.getInsets(WindowInsets.Type.displayCutout())
                 safeLeftPx = cut.left
                 safeRightPx = cut.right
                 safeTopPx = cut.top
@@ -431,14 +459,20 @@ class SwitchHomeView(
         }
         buildHomeLayout()
         buildSettingsOverlay()
-        addView(homeContainer, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        addView(settingsOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        addView(consoleOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        addView(diagnosticsOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stageContainer.addView(homeContainer, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stageContainer.addView(settingsOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stageContainer.addView(consoleOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stageContainer.addView(diagnosticsOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        addView(stageContainer, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
         rebuildGameTiles()
         applyTheme()
         updateState(initialState)
         updateClockAndBattery()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        applySafeInsets()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -446,14 +480,20 @@ class SwitchHomeView(
 
     private fun tileSizePx(): Int {
         val h = resources.displayMetrics.heightPixels
-        val target = (h * 0.42f).toInt()
-        return target.coerceIn(dp(116), dp(176))
+        val target = (h * 0.35f).toInt()
+        return target.coerceIn(dp(106), dp(148))
     }
 
     private fun applySafeInsets() {
-        val padL = maxOf(dp(24), safeLeftPx + dp(12))
-        val padR = maxOf(dp(24), safeRightPx + dp(12))
-        val padT = maxOf(dp(12), safeTopPx + dp(6))
+        val totalW = width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val totalH = height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val stageW = if (totalW * 9L > totalH * 16L) ((totalH * 16L) / 9L).toInt() else totalW
+        val pillarboxX = ((totalW - stageW) / 2).coerceAtLeast(0)
+        val effLeft = (safeLeftPx - pillarboxX).coerceAtLeast(0)
+        val effRight = (safeRightPx - pillarboxX).coerceAtLeast(0)
+        val padL = maxOf(dp(22), effLeft + dp(10))
+        val padR = maxOf(dp(22), effRight + dp(10))
+        val padT = maxOf(dp(12), safeTopPx + dp(4))
         val padB = maxOf(dp(10), safeBottomPx + dp(4))
         homeContainer.setPadding(padL, padT, padR, padB)
         settingsOverlay.setPadding(padL, padT, padR, padB)
@@ -557,18 +597,23 @@ class SwitchHomeView(
         }
         val titleWrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(6), dp(10), dp(6), dp(4))
+            setPadding(dp(6), dp(10), dp(6), dp(6))
         }
         titleWrap.addView(activeTitleText)
         titleWrap.addView(activeSubtitleText)
-        homeContainer.addView(titleWrap, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        homeContainer.addView(
+            titleWrap,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            },
+        )
 
         // 3. Center games-only horizontal row (or clean empty state)
         val centerArea = FrameLayout(activity).apply {
             clipChildren = false
             clipToPadding = false
         }
-        tileRow.setPadding(dp(6), dp(6), dp(24), dp(6))
+        tileRow.setPadding(dp(10), dp(10), dp(24), dp(10))
         tileScrollView.addView(tileRow, ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         centerArea.addView(tileScrollView, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL))
 
@@ -600,7 +645,7 @@ class SwitchHomeView(
                 clipChildren = false
                 clipToPadding = false
             }
-            val size = dp(48)
+            val size = dp(46)
             val glow = FocusBorderDrawable(size / 2f, dpF(2.5f)).apply { isCircle = true }
             val btn = FrameLayout(activity).apply {
                 contentDescription = spec.label
@@ -612,7 +657,7 @@ class SwitchHomeView(
                 }
             }
             val icon = SwitchIconView(activity) { c, w, h, d, p -> drawCircleIcon(c, w, h, d, p, spec.icon) }
-            btn.addView(icon, LayoutParams(dp(22), dp(22), Gravity.CENTER))
+            btn.addView(icon, LayoutParams(dp(21), dp(21), Gravity.CENTER))
             wrapper.addView(btn, LayoutParams(size, size, Gravity.CENTER))
             wrapper.foreground = glow
             circleRow.addView(
@@ -629,6 +674,7 @@ class SwitchHomeView(
         homeContainer.addView(
             circleRow,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(10)
                 bottomMargin = dp(10)
             },
         )
@@ -683,6 +729,26 @@ class SwitchHomeView(
         return lbl
     }
 
+    private fun cleanDisplayTitle(raw: String): String =
+        raw.replace(Regex("\\s*\\[[0-9A-Fa-f]{16}\\]"), "")
+            .replace(Regex("\\s*\\[[vV]\\d+\\]"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifBlank { raw.trim() }
+
+    private fun gameMonogram(raw: String): String {
+        val normalized = cleanDisplayTitle(raw)
+            .replace("'", "")
+            .replace("\u2019", "")
+            .replace("`", "")
+        return normalized
+            .split(Regex("[^A-Za-z0-9]+"))
+            .filter { it.isNotBlank() }
+            .take(2)
+            .joinToString("") { it.first().uppercaseChar().toString() }
+            .ifBlank { "SW" }
+    }
+
     private fun rebuildGameTiles() {
         tileRow.removeAllViews()
         tileWrappers.clear()
@@ -710,7 +776,8 @@ class SwitchHomeView(
                 clipToPadding = false
             }
             val glow = FocusBorderDrawable(dpF(6f), dpF(3.5f))
-            val color = TILE_COLORS[abs(game.displayName.hashCode()) % TILE_COLORS.size]
+            val cleanName = cleanDisplayTitle(game.displayName)
+            val color = TILE_COLORS[abs(cleanName.hashCode()) % TILE_COLORS.size]
             val card = FrameLayout(activity).apply {
                 background = GradientDrawable().apply {
                     cornerRadius = dpF(6f)
@@ -727,20 +794,41 @@ class SwitchHomeView(
                     }
                 }
             }
-            val initials = game.displayName
-                .split(Regex("[^A-Za-z0-9]+"))
-                .filter { it.isNotBlank() }
-                .take(2)
-                .joinToString("") { it.first().uppercaseChar().toString() }
-                .ifBlank { "SW" }
             val monogram = TextView(activity).apply {
-                text = initials
-                textSize = 34f
+                text = gameMonogram(cleanName)
+                textSize = 32f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.argb(235, 255, 255, 255))
                 gravity = Gravity.CENTER
             }
             card.addView(monogram, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+            if (game.updateCount > 0 || game.dlcCount > 0) {
+                val extraLabel = buildString {
+                    if (game.updateCount > 0) append("UPD")
+                    if (game.dlcCount > 0) {
+                        if (isNotEmpty()) append("·")
+                        append("${game.dlcCount}D")
+                    }
+                }
+                val extraBadge = TextView(activity).apply {
+                    text = extraLabel
+                    textSize = 9f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dpF(4f)
+                        setColor(0xCC007E99.toInt())
+                    }
+                }
+                card.addView(
+                    extraBadge,
+                    LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+                        setMargins(dp(7), dp(7), 0, 0)
+                    },
+                )
+            }
 
             val badge = TextView(activity).apply {
                 text = game.format.uppercase()
@@ -756,16 +844,16 @@ class SwitchHomeView(
             card.addView(
                 badge,
                 LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
-                    setMargins(0, dp(8), dp(8), 0)
+                    setMargins(0, dp(7), dp(7), 0)
                 },
             )
             val footerBar = TextView(activity).apply {
-                text = game.displayName
+                text = cleanName
                 textSize = 11f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setTextColor(Color.WHITE)
-                setPadding(dp(8), dp(6), dp(8), dp(6))
+                setPadding(dp(8), dp(5), dp(8), dp(5))
                 background = GradientDrawable().apply {
                     setColor(0x99000000.toInt())
                     cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, dpF(6f), dpF(6f), dpF(6f), dpF(6f))
@@ -954,6 +1042,25 @@ class SwitchHomeView(
             onPrimary = { showSystemInfoDialog() },
         )
 
+        // Section 1b: Updates & DLC Status
+        sectionHeader("UPDATES & DLC")
+        val addonCard = makeCard()
+        addonCard.addView(TextView(activity).apply {
+            text = "Updates & DLC Auto-Grouping"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(palette.textPrimary)
+        })
+        addonCard.addView(TextView(activity).apply {
+            text = state.updatesDlcSummary.ifBlank {
+                "Place update/DLC .nsp files in the same game folder using [TitleID][vN] naming. They group onto their base game tile automatically."
+            }
+            textSize = 12f
+            setTextColor(palette.textSecondary)
+            setPadding(0, dp(4), 0, 0)
+        })
+        settingsBody.addView(addonCard)
+
         // Section 2: Diagnostics & Log Export
         sectionHeader("TESTS & LOG EXPORT")
         val testCard = makeCard()
@@ -1093,7 +1200,9 @@ class SwitchHomeView(
 
     fun updateState(newState: SwitchHomeState) {
         state = newState
-        val sig = newState.games.joinToString("|") { "${it.uri}:${it.displayName}:${it.format}:${it.fromFolder}" }
+        val sig = newState.games.joinToString("|") {
+            "${it.uri}:${it.displayName}:${it.format}:${it.fromFolder}:${it.updateCount}:${it.dlcCount}:${it.latestUpdateLabel}"
+        }
         if (sig != lastGamesSignature) {
             lastGamesSignature = sig
             rebuildGameTiles()
@@ -1114,7 +1223,8 @@ class SwitchHomeView(
     }
 
     private fun applyTheme() {
-        setBackgroundColor(palette.background)
+        setBackgroundColor(palette.outerPillarbox)
+        stageContainer.setBackgroundColor(palette.background)
         homeContainer.setBackgroundColor(palette.background)
         activeTitleText.setTextColor(palette.titleCyan)
         activeSubtitleText.setTextColor(palette.textSecondary)
@@ -1160,24 +1270,32 @@ class SwitchHomeView(
         if (!isAttachedToWindow || activity.isFinishing || activity.isDestroyed) return
         val window = activity.window ?: return
         runCatching {
-            window.statusBarColor = palette.background
-            window.navigationBarColor = palette.background
+            window.statusBarColor = palette.outerPillarbox
+            window.navigationBarColor = palette.outerPillarbox
             val lightBars = theme == SwitchTheme.LIGHT
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                window.insetsController?.setSystemBarsAppearance(
-                    if (lightBars) {
+                window.setDecorFitsSystemWindows(false)
+                window.insetsController?.let { ctl ->
+                    ctl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    ctl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    ctl.setSystemBarsAppearance(
+                        if (lightBars) {
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                        } else 0,
                         WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                            WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                    } else 0,
-                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-                )
+                            WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                    )
+                }
             } else {
-                var flags = window.decorView.systemUiVisibility
-                flags = if (lightBars) {
-                    flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-                } else {
-                    flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv() and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                var flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                if (lightBars) {
+                    flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
                 }
                 window.decorView.systemUiVisibility = flags
             }
@@ -1246,13 +1364,21 @@ class SwitchHomeView(
             footerHintText.text = "Select"
         } else {
             val game = state.games[focusedTileIndex.coerceIn(0, state.games.lastIndex)]
-            activeTitleText.text = game.displayName
+            activeTitleText.text = cleanDisplayTitle(game.displayName)
             val mb = if (game.sizeBytes > 0L) "%.1f MiB · ".format(game.sizeBytes / (1024.0 * 1024.0)) else ""
+            val extras = buildString {
+                if (game.updateCount > 0) {
+                    append(if (game.latestUpdateLabel.isNotBlank()) "UPD ${game.latestUpdateLabel} · " else "${game.updateCount} UPD · ")
+                }
+                if (game.dlcCount > 0) {
+                    append("${game.dlcCount} DLC · ")
+                }
+            }
             activeSubtitleText.text = when {
-                game.format.equals("XCI", true) -> "${mb}XCI (inspection only — loading not yet supported)"
-                !state.prodKeysSelected -> "${mb}NSP · Missing prod.keys (configure in Settings)"
-                !state.nativeLoaded -> "${mb}Native runtime unavailable"
-                else -> "${mb}${game.format} · Press A or tap again to launch"
+                game.format.equals("XCI", true) -> "${mb}${extras}XCI (inspection only — loading not yet supported)"
+                !state.prodKeysSelected -> "${mb}${extras}NSP · Missing prod.keys (configure in Settings)"
+                !state.nativeLoaded -> "${mb}${extras}Native runtime unavailable"
+                else -> "${mb}${extras}${game.format} · Press A or tap again to launch"
             }
             footerHintText.text = "Launch"
         }

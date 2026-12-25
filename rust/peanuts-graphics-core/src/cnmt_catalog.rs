@@ -85,6 +85,19 @@ pub fn is_canonical_nca_entry_name(name: &str) -> bool {
     decode_canonical_nca_name(name.as_bytes()).is_some()
 }
 
+/// Byte length of `<32 lower-hex>.cnmt.nca`.
+pub const CATALOG_META_NCA_NAME_BYTES: usize = 41;
+
+/// Returns true only for canonical lower-case `<32 hex>.cnmt.nca` metadata
+/// archive entries used by retail NSP/XCI packages.
+pub fn is_canonical_meta_nca_entry_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != CATALOG_META_NCA_NAME_BYTES || &bytes[32..] != b".cnmt.nca" {
+        return false;
+    }
+    bytes[..32].iter().all(|b| hex_nibble(*b).is_some())
+}
+
 pub fn make_nca_entry_name(content_id: &[u8; 16], output: &mut [u8; 36]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for (index, value) in content_id.iter().copied().enumerate() {

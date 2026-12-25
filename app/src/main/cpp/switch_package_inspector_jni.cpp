@@ -724,9 +724,15 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         } else if (metadata.keyIndex == 0xFFu) {
             ncaAesCtrKeyStatus = "zeroKeyIndexUnsupported";
         } else {
+            // Atmosphère spl::smc::GenerateAesKek maps user_generation ->
+            // max(user_generation - 1, pkg1::KeyGeneration_1_0_0), so NCA
+            // properKeyGeneration 8 resolves to key_area_key_application_07.
+            const uint8_t keyAreaKeySlot = metadata.properKeyGeneration > 0u
+                ? static_cast<uint8_t>(metadata.properKeyGeneration - 1u)
+                : 0u;
             const std::int32_t accessKeyStatus = peanuts_nca_key_area_key_parse_prod_keys(
                 keysText.data(), keysText.size(),
-                metadata.keyIndex, metadata.properKeyGeneration,
+                metadata.keyIndex, keyAreaKeySlot,
                 keyAreaAccessKey.data(), keyAreaAccessKey.size());
             if (accessKeyStatus != 0) {
                 ncaAesCtrKeyStatus = rustKeyAreaKeyErrorName(accessKeyStatus);
@@ -1020,6 +1026,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"keyGeneration\":" << static_cast<unsigned>(metadata.keyGeneration)
                << ",\"keyGeneration2\":" << static_cast<unsigned>(metadata.keyGeneration2)
                << ",\"properKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
+               << ",\"keyAreaKeySlot\":" << static_cast<unsigned>(
+                   metadata.properKeyGeneration > 0u ? metadata.properKeyGeneration - 1u : 0u)
                << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
                << ",\"rightsId\":" << jsonQuoteUtf8(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
                << ",\"ncaAesCtrKeyStatus\":" << jsonQuoteUtf8(ncaAesCtrKeyStatus)

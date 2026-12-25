@@ -68,6 +68,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var touchControlsPref: Boolean = true
  @Volatile private var exportLogStatus: String = ""
  @Volatile private var latestSettingsTestSummary: String = ""
+ @Volatile private var updatesDlcSummary: String = "No updates or DLC detected yet."
  private var lastMainHatX: Int = 0
  private var lastMainHatY: Int = 0
  private lateinit var presentationStatus: TextView
@@ -2693,6 +2694,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     unifiedStatus,
    ).forEach{it.addTextChangedListener(statusWatcher)}
    setContentView(homeView)
+   applyImmersiveMode()
   }catch(error:Throwable){
    val trace=android.util.Log.getStackTraceString(error)
    android.util.Log.e("PeanutsCrash","SwitchHomeView startup failed",error)
@@ -7061,6 +7063,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   exportLogStatus=exportLogStatus,
   deviceSummary=switchDeviceSummary,
   appVersion="Peanuts Atmosphere · ${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+  updatesDlcSummary=updatesDlcSummary,
  )
  private fun scheduleSwitchHomeRefresh(){
   if(switchRefreshPending.compareAndSet(false,true)){
@@ -7137,8 +7140,34 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    phase091jStartLatch?.countDown()
   }
  }
+ override fun onWindowFocusChanged(hasFocus:Boolean){
+  super.onWindowFocusChanged(hasFocus)
+  if(hasFocus)applyImmersiveMode()
+ }
+ @Suppress("DEPRECATION")
+ private fun applyImmersiveMode(){
+  runCatching{
+   if(android.os.Build.VERSION.SDK_INT>=android.os.Build.VERSION_CODES.R){
+    window.setDecorFitsSystemWindows(false)
+    window.insetsController?.let{ctl->
+     ctl.hide(android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars())
+     ctl.systemBarsBehavior=android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+   }else{
+    window.decorView.systemUiVisibility=(
+     android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+      or android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+      or android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+      or android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+      or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+      or android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+    )
+   }
+  }
+ }
  override fun onResume(){
   super.onResume()
+  applyImmersiveMode()
   if(NativeVulkanProbe.isLoaded&&authenticatedTitleSessionWorker?.isAlive!=true){
    val active=runCatching{NativeVulkanProbe.activeTitleSessionHandle()}.getOrDefault(0L)
    if(authenticatedTitleSessionHandle!=0L&&active==0L){
@@ -7279,9 +7308,40 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
  }
 
+ private data class ScannedPackage(
+  val uri:String,
+  val rawStem:String,
+  val cleanName:String,
+  val format:String,
+  val sizeBytes:Long,
+  val titleId:Long?,
+  val baseId:Long?,
+  val version:Long?,
+  val kind:String, // BASE, UPDATE, DLC
+ )
+
+ private fun parseTitlePackageMeta(uri:String,filename:String,format:String,sizeBytes:Long):ScannedPackage{
+  val stem=filename.substringBeforeLast('.')
+  val tidRegex=Regex("\\[([0-9A-Fa-f]{16})\\]")
+  val verRegex=Regex("\\[[vV](\\d+)\\]")
+  val tidHex=tidRegex.find(stem)?.groupValues?.get(1)
+  val tid=tidHex?.toULongOrNull(16)?.toLong()
+  val ver=verRegex.find(stem)?.groupValues?.get(1)?.toLongOrNull()
+  val clean=stem.replace(tidRegex,"").replace(verRegex,"").replace(Regex("\\s+")," ").trim().ifBlank{stem.trim()}
+  val offset=if(tid!=null)(tid and 0x1FFFL) else 0L
+  val kind=when{
+   tid==null->"BASE"
+   offset==0x0800L->"UPDATE"
+   offset>=0x1000L->"DLC"
+   else->"BASE"
+  }
+  val baseId=if(tid!=null)(tid and 0x1FFFL.inv()) else null
+  return ScannedPackage(uri,stem,clean,format,sizeBytes,tid,baseId,ver,kind)
+ }
+
  private fun scanGameLibraryFolderAsync(treeUri:Uri){
   thread(name="Peanuts-Scan-Library"){
-   val found=mutableListOf<GameLibraryItem>()
+   val raw=mutableListOf<ScannedPackage>()
    var label=treeUri.lastPathSegment?.substringAfterLast(':').orEmpty().ifBlank{"Selected Folder"}
    runCatching{
     val rootId=DocumentsContract.getTreeDocumentId(treeUri)
@@ -7301,44 +7361,123 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
       if(lower.endsWith(".nsp")||lower.endsWith(".xci")){
        val docUri=DocumentsContract.buildDocumentUriUsingTree(treeUri,docId)
        val fmt=if(lower.endsWith(".xci"))"XCI" else "NSP"
-       found+=GameLibraryItem(
-        uri=docUri.toString(),
-        displayName=name.substringBeforeLast('.'),
-        format=fmt,
-        sizeBytes=size,
-        fromFolder=true,
-       )
+       raw+=parseTitlePackageMeta(docUri.toString(),name,fmt,size)
       }
      }
     }
    }.onFailure{err->
     PeanutsLogStore.error("Failed scanning game library folder $treeUri",err)
    }
-   found.sortBy{it.displayName.lowercase(Locale.US)}
+   val bases=LinkedHashMap<Long,ScannedPackage>()
+   val standalone=mutableListOf<ScannedPackage>()
+   val updatesByBase=mutableMapOf<Long,MutableList<ScannedPackage>>()
+   val dlcByBase=mutableMapOf<Long,MutableList<ScannedPackage>>()
+   var orphanedUpdates=0
+   var orphanedDlc=0
+   raw.forEach{pkg->
+    when(pkg.kind){
+     "BASE"->{
+      val bid=pkg.baseId
+      if(bid!=null){
+       if(!bases.containsKey(bid))bases[bid]=pkg
+      }else{
+       standalone+=pkg
+      }
+     }
+     "UPDATE"->{
+      val bid=pkg.baseId
+      if(bid!=null)updatesByBase.getOrPut(bid){mutableListOf()}+=pkg
+     }
+     "DLC"->{
+      val bid=pkg.baseId
+      if(bid!=null)dlcByBase.getOrPut(bid){mutableListOf()}+=pkg
+     }
+    }
+   }
+   val grouped=mutableListOf<GameLibraryItem>()
+   var totalUpdates=0
+   var totalDlc=0
+   bases.forEach{(bid,base)->
+    val upds=updatesByBase[bid].orEmpty().sortedBy{it.version?:0L}
+    val dlcs=dlcByBase[bid].orEmpty().distinctBy{it.titleId}
+    totalUpdates+=upds.size
+    totalDlc+=dlcs.size
+    val latestVer=upds.lastOrNull()?.version?.let{"v$it"}.orEmpty()
+    grouped+=GameLibraryItem(
+     uri=base.uri,
+     displayName=base.cleanName,
+     format=base.format,
+     sizeBytes=base.sizeBytes,
+     fromFolder=true,
+     titleId=base.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
+     versionTag=base.version?.let{"v$it"}.orEmpty(),
+     updateCount=upds.size,
+     latestUpdateLabel=latestVer,
+     dlcCount=dlcs.size,
+    )
+   }
+   updatesByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedUpdates+=updatesByBase[it]?.size?:0}
+   dlcByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedDlc+=dlcByBase[it]?.size?:0}
+   standalone.forEach{pkg->
+    grouped+=GameLibraryItem(
+     uri=pkg.uri,
+     displayName=pkg.cleanName,
+     format=pkg.format,
+     sizeBytes=pkg.sizeBytes,
+     fromFolder=true,
+    )
+   }
+   val deduped=LinkedHashMap<String,GameLibraryItem>()
+   grouped.sortedBy{it.displayName.lowercase(Locale.US)}.forEach{item->
+    val sig="${item.displayName.lowercase(Locale.US)}|${item.format}|${item.sizeBytes}"
+    if(!deduped.containsKey(sig))deduped[sig]=item
+   }
+   val found=deduped.values.toList()
+   val addonMsg=buildString{
+    append("Grouped: $totalUpdates update(s), $totalDlc DLC")
+    if(orphanedUpdates>0||orphanedDlc>0)append(" ($orphanedUpdates orphan upd, $orphanedDlc orphan DLC skipped from tiles)")
+    append("\nLive now: Title-ID grouping ([0100...][vN]) & dynamic Rust aoc:u DLC index reporting.\n")
+    append("Next step: BKTR/AesCtrEx patch RomFS overlay + fsp-srv OpenDataStorageByDataId (cmd 202) + patch ExeFS override.")
+   }
+   updatesDlcSummary=addonMsg
    gameFolderLabel="$label (${found.size} game${if(found.size==1)"" else "s"})"
    folderGames=found
-   PeanutsLogStore.info("Scanned game library folder '$label': found ${found.size} game(s)")
+   PeanutsLogStore.info("Scanned game library folder '$label': ${found.size} base game(s), $totalUpdates update(s), $totalDlc DLC")
    runOnUiThread{refreshSwitchHome()}
   }
  }
 
  private fun buildCurrentGamesList():List<GameLibraryItem>{
-  val merged=LinkedHashMap<String,GameLibraryItem>()
-  folderGames.forEach{merged[it.uri]=it}
+  val byUri=LinkedHashSet<String>()
+  val bySignature=LinkedHashSet<String>()
+  val result=mutableListOf<GameLibraryItem>()
+  fun addUnique(item:GameLibraryItem){
+   val sig="${item.displayName.lowercase(Locale.US)}|${item.format.uppercase(Locale.US)}|${item.sizeBytes}"
+   if(byUri.contains(item.uri)||bySignature.contains(sig))return
+   byUri+=item.uri
+   bySignature+=sig
+   result+=item
+  }
+  folderGames.forEach{addUnique(it)}
   selectedPackageUri?.let{uri->
-   val key=uri.toString()
-   if(!merged.containsKey(key)){
-    val fmt=if(selectedPackageFormat=="PFS0")"NSP" else selectedPackageFormat.uppercase(Locale.US)
-    merged[key]=GameLibraryItem(
-     uri=key,
-     displayName=selectedPackageDisplayName.ifBlank{"Selected Title"},
-     format=if(fmt=="UNKNOWN")"NSP" else fmt,
-     sizeBytes=selectedPackageSizeBytes,
-     fromFolder=false,
+   val fmt=if(selectedPackageFormat=="PFS0")"NSP" else selectedPackageFormat.uppercase(Locale.US)
+   val safeFmt=if(fmt=="UNKNOWN")"NSP" else fmt
+   val parsed=parseTitlePackageMeta(uri.toString(),selectedPackageDisplayName.ifBlank{"Selected Title"}+"."+safeFmt.lowercase(Locale.US),safeFmt,selectedPackageSizeBytes)
+   if(parsed.kind=="BASE"){
+    addUnique(
+     GameLibraryItem(
+      uri=uri.toString(),
+      displayName=parsed.cleanName,
+      format=safeFmt,
+      sizeBytes=selectedPackageSizeBytes,
+      fromFolder=false,
+      titleId=parsed.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
+      versionTag=parsed.version?.let{"v$it"}.orEmpty(),
+     )
     )
    }
   }
-  return merged.values.toList()
+  return result
  }
 
  private fun buildRequiredFilesSummary():String=buildString{
@@ -7347,6 +7486,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   appendLine("prod.keys: ${if(selectedHeaderKeysUri==null)"MISSING" else "LOADED (URI persisted; raw keys wiped)"}")
   appendLine("title.keys: ${if(selectedTitleKeysUri==null)"OPTIONAL / NOT SET" else "LOADED"}")
   appendLine("Turnip Driver: ${if(selectedTurnipLibraryName.isBlank())"System Vulkan" else selectedTurnipLibraryName}")
+  appendLine("Updates & DLC: ${updatesDlcSummary.replace('\n',' ')}")
   appendLine("Firmware / Shared Fonts: NOT LOADED (pure-Rust core synthesizes system version 17.0.0)")
  }
 

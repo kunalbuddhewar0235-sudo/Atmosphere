@@ -375,6 +375,10 @@ impl GuestIpcRuntime {
         }
     }
 
+    pub fn set_installed_dlc_indices(&mut self, indices: Vec<u32>) {
+        self.boot.set_installed_dlc_indices(indices);
+    }
+
     fn allocate_object_id(&mut self) -> Result<u64, HorizonIpcError> {
         let id = self.next_object_id;
         if id == 0 {
@@ -1183,7 +1187,8 @@ impl GuestIpcRuntime {
             IpcServiceKind::Set
             | IpcServiceKind::SetSys
             | IpcServiceKind::AccU0
-            | IpcServiceKind::AccProfile => {
+            | IpcServiceKind::AccProfile
+            | IpcServiceKind::AocU => {
                 request.send_count == 0
                     && request.receive_count <= 1
                     && request.copy_count == 0
@@ -2476,12 +2481,47 @@ impl GuestIpcRuntime {
             },
             IpcServiceKind::AocU => match command_id {
                 AOC_CMD_COUNT_BY_APP_ID | AOC_CMD_COUNT => {
-                    write_u32(&mut body, 0, 0);
+                    write_u32(&mut body, 0, self.boot.installed_dlc_indices.len() as u32);
                     body_len = 4;
                 }
                 AOC_CMD_LIST_BY_APP_ID | AOC_CMD_LIST => {
-                    write_u32(&mut body, 0, 0);
-                    body_len = 4;
+                    if self.boot.installed_dlc_indices.is_empty() {
+                        write_u32(&mut body, 0, 0);
+                        body_len = 4;
+                    } else {
+                        let start_index = read_u32(payload, 0).unwrap_or(0) as usize;
+                        let max_count = read_u32(payload, 4).unwrap_or(0) as usize;
+                        if request.receive_count == 0 {
+                            result = RESULT_NOT_SUPPORTED;
+                        } else {
+                            let recv = request.receive_buffers[0];
+                            let cap_elems = (recv.size as usize) / core::mem::size_of::<u32>();
+                            let available = self
+                                .boot
+                                .installed_dlc_indices
+                                .get(start_index..)
+                                .unwrap_or(&[]);
+                            let to_write = available.len().min(max_count).min(cap_elems);
+                            let mut raw = Vec::with_capacity(to_write * 4);
+                            for idx in &available[..to_write] {
+                                raw.extend_from_slice(&idx.to_le_bytes());
+                            }
+                            let wrote = if raw.is_empty() {
+                                true
+                            } else {
+                                recv.address != 0
+                                    && process
+                                        .address_space_mut()
+                                        .is_some_and(|memory| memory.write(recv.address, &raw).is_ok())
+                            };
+                            if wrote {
+                                write_u32(&mut body, 0, to_write as u32);
+                                body_len = 4;
+                            } else {
+                                result = RESULT_NOT_SUPPORTED;
+                            }
+                        }
+                    }
                 }
                 AOC_CMD_GET_LIST_CHANGED_EVENT => {
                     let h = Self::acquire_event_alias(
@@ -3818,13 +3858,27 @@ mod copy_handle_descriptor_tests {
         assert_eq!(runtime.boot.lm_records.len(), 1);
         assert_eq!(runtime.boot.lm_records[0].text, "boot");
 
-        // 2. aoc:u -> honest 0 DLC + event handle
+        // 2. aoc:u -> honest 0 DLC default + event handle + dynamic DLC list
         let aoc = sm_get_service(&mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell, sm, "aoc:u");
         let aoc_cnt = call_cmif_raw(&mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell, aoc, AOC_CMD_COUNT, &[], true, &[], &[]);
         assert_eq!(read_u32(&aoc_cnt.raw, 16), Some(0));
         let aoc_lst = call_cmif_raw(&mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell, aoc, AOC_CMD_LIST, &[0; 8], true, &[], &[]);
         assert_eq!(read_u32(&aoc_lst.raw, 16), Some(0));
         assert!(call_cmif_raw(&mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell, aoc, AOC_CMD_GET_LIST_CHANGED_EVENT, &[], false, &[], &[]).output_handle.unwrap().1);
+        runtime.set_installed_dlc_indices(vec![5, 1, 2, 1]);
+        let aoc_cnt2 = call_cmif_raw(&mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell, aoc, AOC_CMD_COUNT, &[], true, &[], &[]);
+        assert_eq!(read_u32(&aoc_cnt2.raw, 16), Some(3));
+        let mut aoc_payload = [0u8; 8];
+        aoc_payload[0..4].copy_from_slice(&1u32.to_le_bytes()); // start_index = 1
+        aoc_payload[4..8].copy_from_slice(&2u32.to_le_bytes()); // count = 2
+        let aoc_recv = [GuestIpcMappedBuffer { address: scratch_addr, size: 16 }];
+        let aoc_lst2 = call_cmif_raw(&mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell, aoc, AOC_CMD_LIST, &aoc_payload, true, &[], &aoc_recv);
+        assert_eq!(read_u32(&aoc_lst2.raw, 16), Some(2));
+        let mut out_dlc = [0u8; 8];
+        process.address_space().unwrap().read(scratch_addr, &mut out_dlc).unwrap();
+        assert_eq!(read_u32(&out_dlc, 0), Some(2));
+        assert_eq!(read_u32(&out_dlc, 4), Some(5));
+        runtime.set_installed_dlc_indices(Vec::new());
 
         // 3. pctl -> unrestricted
         let pctl_f = sm_get_service(&mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell, sm, "pctl");

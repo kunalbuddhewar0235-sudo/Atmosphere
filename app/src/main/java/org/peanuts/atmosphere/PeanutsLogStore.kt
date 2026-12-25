@@ -120,7 +120,14 @@ object PeanutsLogStore {
         appendLine("Selected Driver: ${if (turnipName.isBlank()) "System Vulkan" else "Turnip ($turnipName)"}")
         if (NativeVulkanProbe.isLoaded) {
             appendLine("Rust Core Status: ${runCatching { NativeVulkanProbe.getRustCoreStatus() }.getOrElse { it.message ?: "error" }}")
-            appendLine("Vulkan Query: ${runCatching { NativeVulkanProbe.run() }.getOrElse { it.message ?: "error" }}")
+            appendLine("Vulkan Query (System): ${runCatching { NativeVulkanProbe.run() }.getOrElse { it.message ?: "error" }}")
+            if (turnipName.isNotBlank()) {
+                val activeDir = File(context.filesDir, "turnip/active").absolutePath
+                val hookDir = context.applicationInfo.nativeLibraryDir
+                val turnipProbe = runCatching { NativeVulkanProbe.queryCustomTurnip(activeDir, hookDir) }
+                    .getOrElse { it.message ?: "error" }
+                appendLine("Turnip Driver Probe: $turnipProbe")
+            }
             appendLine("Rust Shell Runtime Status: ${runCatching { NativeVulkanProbe.getRustShellStatus() }.getOrElse { it.message ?: "error" }}")
         } else {
             appendLine("Native Library: NOT LOADED (${NativeVulkanProbe.loadFailure ?: "unknown"})")

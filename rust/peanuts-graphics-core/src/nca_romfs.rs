@@ -539,10 +539,12 @@ fn unwrap_ctr_key(
         resolve_title_key(title_keys, &decrypted.metadata.rights_id)
             .map_err(|_| NcaRomFsError::TitleKeyLookup)
     } else {
+        // Match Atmosphère pkg1 generation mapping: max(user_generation - 1, 0).
+        let key_area_key_slot = decrypted.metadata.proper_key_generation.saturating_sub(1);
         let kek = parse_key_area_access_key_safe(
             prod_keys_contents,
             decrypted.metadata.key_index,
-            decrypted.metadata.proper_key_generation,
+            key_area_key_slot,
         )
         .map_err(NcaRomFsError::KeyAreaKeyParse)?;
         let enc_key_area = decrypted

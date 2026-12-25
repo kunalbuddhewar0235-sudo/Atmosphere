@@ -411,10 +411,14 @@ fn with_verified_nca_filesystem_inner<R>(
                         .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
                 }
             } else {
+                // Atmosphère spl::smc::GenerateAesKek maps user_generation ->
+                // max(user_generation - 1, pkg1::KeyGeneration_1_0_0), so NCA
+                // proper_key_generation 8 selects key_area_key_application_07.
+                let key_area_key_slot = metadata.proper_key_generation.saturating_sub(1);
                 let key_area_access_key = parse_key_area_access_key_safe(
                     prod_keys_contents,
                     metadata.key_index,
-                    metadata.proper_key_generation,
+                    key_area_key_slot,
                 )
                 .map_err(NcaFilesystemOpenError::KeyAreaAccessKeyParse)?;
 
@@ -876,7 +880,8 @@ mod tests {
         }
         output.push('\n');
         if include_key_area {
-            output.push_str("key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n");
+            // make_nca sets key_generation_2 = 3 -> pkg1 key slot 02.
+            output.push_str("key_area_key_application_02 = 000102030405060708090a0b0c0d0e0f\n");
         }
         output
     }
