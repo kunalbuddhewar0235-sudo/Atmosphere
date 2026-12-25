@@ -1,4 +1,4 @@
-//! Rust title-key recovery for authenticated common ES tickets.
+//! Rust title-key recovery for authenticated common and personalized ES tickets.
 //!
 //! The common-ticket path uses the user-supplied ticket_commonkey/titlekek
 //! revision key, or derives it from ticket_commonkey_source and master_key_##.

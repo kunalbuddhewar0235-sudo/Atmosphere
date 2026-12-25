@@ -398,8 +398,9 @@ fn verify_and_consume<R>(
 /// The closure returns an owned value R; the local verified view and section
 /// reader cannot escape this call. Callbacks can parse the verified PFS0 data
 /// and return owned CNMT/title metadata.
-/// Resolve a common ticket key only when the authenticated ticket's exact
-/// Rights ID equals the decrypted NCA header Rights ID.
+/// Resolve a common AES title key or personalized RSA2048 title key only
+/// when the authenticated ticket's exact Rights ID equals the decrypted NCA
+/// header Rights ID.
 pub(crate) fn resolve_authenticated_ticket_key(
     ticket: &AuthenticatedTicket<'_>,
     nca_rights_id: &[u8; 16],
@@ -821,16 +822,15 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>
 }
 
 /// Opens a production-Sign1-authenticated NCA filesystem using an
-/// authenticated common-mode ES ticket as its Rights-ID content key.
+/// authenticated common AES or personalized RSA2048 ES ticket as its
+/// Rights-ID content key.
 ///
-/// The caller-owned key file supplies the PKI root modulus and ticket
-/// common-key/titlekek material. The ticket is validated through the supplied
-/// concatenated certificate chain before the NCA header is decrypted. Its
-/// Rights ID is then compared byte-for-byte with the NCA header Rights ID
-/// before any title-key decryption is used for section AES-CTR.
-///
-/// Personalized RSA2048 tickets remain unsupported by the current ticket-key
-/// resolver. The existing explicit `title.keys` API remains available.
+/// The caller-owned key file supplies the PKI root modulus and either
+/// ticket_commonkey/titlekek material or the console-specific
+/// `eticket_rsa_keypair`. The ticket is validated through the supplied
+/// certificate chain before the NCA header is decrypted. Its Rights ID is
+/// compared byte-for-byte with the NCA header Rights ID before the recovered
+/// title key is used for section AES-CTR.
 pub fn with_authenticated_nca_filesystem_with_ticket<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
@@ -1092,6 +1092,34 @@ mod tests {
         0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
     ];
 
+
+    #[test]
+    fn authenticated_personalized_ticket_uses_rsa_key_resolver() {
+        use crate::ticket::{TicketSignatureType, TICKET_BODY_SIZE, TICKET_FORMAT_VERSION};
+
+        let body_offset = TicketSignatureType::Rsa2048Sha256.envelope_size();
+        let mut ticket_bytes = vec![0u8; body_offset + TICKET_BODY_SIZE];
+        ticket_bytes[..4].copy_from_slice(
+            &TicketSignatureType::Rsa2048Sha256.raw_value().to_le_bytes()
+        );
+        let body = &mut ticket_bytes[body_offset..];
+        body[0x140] = TICKET_FORMAT_VERSION;
+        body[0x141] = TicketTitleKeyType::Rsa2048.raw_value();
+        body[0x160..0x170].fill(0x11);
+
+        let parsed = parse_ticket(&ticket_bytes).unwrap();
+        let authenticated = crate::ticket_pki::authenticated_ticket_for_tests(parsed);
+        assert_eq!(
+            resolve_authenticated_ticket_key(&authenticated, &[0x11; 16], b"").err(),
+            Some(NcaFilesystemOpenError::TicketKey(
+                TicketKeyError::MissingEticketRsaKeypair
+            ))
+        );
+        assert_eq!(
+            resolve_authenticated_ticket_key(&authenticated, &[0x22; 16], b"").err(),
+            Some(NcaFilesystemOpenError::TicketRightsIdMismatch)
+        );
+    }
 
     #[test]
     fn opens_plaintext_nca_section_only_after_cnmt_and_integrity_checks() {

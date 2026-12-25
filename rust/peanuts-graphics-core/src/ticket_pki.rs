@@ -474,6 +474,13 @@ pub struct AuthenticatedTicket<'a> {
     ticket: ParsedTicket<'a>,
 }
 
+#[cfg(test)]
+pub(crate) fn authenticated_ticket_for_tests<'a>(
+    ticket: ParsedTicket<'a>,
+) -> AuthenticatedTicket<'a> {
+    AuthenticatedTicket { ticket }
+}
+
 impl AuthenticatedTicket<'_> {
     pub fn rights_id(&self) -> &[u8; 16] {
         self.ticket.rights_id()
