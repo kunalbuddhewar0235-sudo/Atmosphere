@@ -68,7 +68,7 @@ pub const MAX_DESCRIPTOR_POOL_SETS: u32 = 64;
 /// Upper bound on per-frame `UNIFORM_BUFFER` descriptors allocated from the pool.
 pub const MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS: u32 = 256;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 6;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 7;
 
 /// One native Vulkan attachment blend state translated from B197.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1072,6 +1072,7 @@ pub struct FrameDrawResourceBinding<'a> {
     pub textures: &'a [GuestSampledTextureBinding],
     pub depth_state: Option<GraphicsPipelineDepthState>,
     pub stencil_state: Option<GraphicsPipelineStencilState>,
+    pub raster_state: Option<&'a GraphicsPipelineRasterState>,
 }
 
 
@@ -1149,6 +1150,24 @@ pub fn compute_pipeline_cache_key_full_with_formats_and_stencil(
     depth_format: Option<vk::Format>,
     stencil_state: Option<GraphicsPipelineStencilState>,
 ) -> [u8; 32] {
+    compute_pipeline_cache_key_full_with_formats_stencil_and_raster(
+        compatibility_key, color_formats, vertex_shader_digest, fragment_shader_digest,
+        uniform_bindings, texture_slots, depth_state, depth_format, stencil_state, None,
+    )
+}
+
+pub fn compute_pipeline_cache_key_full_with_formats_stencil_and_raster(
+    compatibility_key: u64,
+    color_formats: &[vk::Format],
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+    depth_state: Option<GraphicsPipelineDepthState>,
+    depth_format: Option<vk::Format>,
+    stencil_state: Option<GraphicsPipelineStencilState>,
+    raster_state: Option<&GraphicsPipelineRasterState>,
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
     hash.update(&compatibility_key.to_le_bytes());
@@ -1189,6 +1208,24 @@ pub fn compute_pipeline_cache_key_full_with_formats_and_stencil(
                 hash.update(&face.compare_mask.to_le_bytes());
                 hash.update(&face.write_mask.to_le_bytes());
                 hash.update(&face.reference.to_le_bytes());
+            }
+        }
+        None => hash.update(&[0u8]),
+    }
+    match raster_state {
+        Some(raster) => {
+            hash.update(&[1u8]);
+            hash.update(&raster.cull_mode.as_raw().to_le_bytes());
+            hash.update(&raster.front_face.as_raw().to_le_bytes());
+            hash.update(&(raster.color_attachments.len() as u32).to_le_bytes());
+            for attachment in &raster.color_attachments {
+                hash.update(&[u8::from(attachment.blend_enable)]);
+                hash.update(&attachment.src_color_blend_factor.as_raw().to_le_bytes());
+                hash.update(&attachment.dst_color_blend_factor.as_raw().to_le_bytes());
+                hash.update(&attachment.color_blend_op.as_raw().to_le_bytes());
+                hash.update(&attachment.src_alpha_blend_factor.as_raw().to_le_bytes());
+                hash.update(&attachment.dst_alpha_blend_factor.as_raw().to_le_bytes());
+                hash.update(&attachment.alpha_blend_op.as_raw().to_le_bytes());
             }
         }
         None => hash.update(&[0u8]),
