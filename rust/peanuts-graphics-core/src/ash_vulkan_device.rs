@@ -2273,7 +2273,7 @@ mod android {
                 // frame. A target is uploaded once per unique identity/revision
                 // even when the command stream switches A -> B -> A.
                 let mut upload_barriers = Vec::with_capacity(colors.len() + depths.len());
-                let mut host_upload_barriers = Vec::with_capacity(colors.len() + depths.len());
+                let mut host_upload_barriers = Vec::with_capacity(colors.len() + depths.len() * 2);
                 for color in &colors {
                     host_upload_barriers.push(vk::BufferMemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::HOST_WRITE)
@@ -2285,14 +2285,26 @@ mod android {
                         .size(vk::WHOLE_SIZE));
                 }
                 for depth in &depths {
-                    host_upload_barriers.push(vk::BufferMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .buffer(depth.transfer.buffer)
-                        .offset(0)
-                        .size(vk::WHOLE_SIZE));
+                    if let Some(transfer) = depth.depth_transfer.as_ref() {
+                        host_upload_barriers.push(vk::BufferMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .buffer(transfer.buffer)
+                            .offset(0)
+                            .size(vk::WHOLE_SIZE));
+                    }
+                    if let Some(transfer) = depth.stencil_transfer.as_ref() {
+                        host_upload_barriers.push(vk::BufferMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .buffer(transfer.buffer)
+                            .offset(0)
+                            .size(vk::WHOLE_SIZE));
+                    }
                 }
                 for color in &colors {
                     upload_barriers.push(vk::ImageMemoryBarrier::default()
@@ -2315,7 +2327,7 @@ mod android {
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(depth.image.image())
                         .subresource_range(vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                            .aspect_mask(depth.image.aspect())
                             .level_count(1).layer_count(1))
                         .src_access_mask(vk::AccessFlags::empty())
                         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE));
@@ -2351,24 +2363,41 @@ mod android {
                 }
                 for depth in &depths {
                     let extent = depth.image.extent();
-                    let region = [vk::BufferImageCopy::default()
-                        .buffer_offset(0)
-                        .buffer_row_length(0)
-                        .buffer_image_height(0)
-                        .image_subresource(vk::ImageSubresourceLayers::default()
-                            .aspect_mask(vk::ImageAspectFlags::DEPTH)
-                            .mip_level(0).base_array_layer(0).layer_count(1))
-                        .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
-                        .image_extent(vk::Extent3D {
-                            width: extent.width, height: extent.height, depth: 1,
-                        })];
-                    self.device.cmd_copy_buffer_to_image(
-                        frame_sync.command_buffer,
-                        depth.transfer.buffer,
-                        depth.image.image(),
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &region,
-                    );
+                    let image = depth.image.image();
+                    if let Some(transfer) = depth.depth_transfer.as_ref() {
+                        let region = [vk::BufferImageCopy::default()
+                            .buffer_offset(0)
+                            .buffer_row_length(0)
+                            .buffer_image_height(0)
+                            .image_subresource(vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                                .mip_level(0).base_array_layer(0).layer_count(1))
+                            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                            .image_extent(vk::Extent3D {
+                                width: extent.width, height: extent.height, depth: 1,
+                            })];
+                        self.device.cmd_copy_buffer_to_image(
+                            frame_sync.command_buffer, transfer.buffer, image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region,
+                        );
+                    }
+                    if let Some(transfer) = depth.stencil_transfer.as_ref() {
+                        let region = [vk::BufferImageCopy::default()
+                            .buffer_offset(0)
+                            .buffer_row_length(0)
+                            .buffer_image_height(0)
+                            .image_subresource(vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::STENCIL)
+                                .mip_level(0).base_array_layer(0).layer_count(1))
+                            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                            .image_extent(vk::Extent3D {
+                                width: extent.width, height: extent.height, depth: 1,
+                            })];
+                        self.device.cmd_copy_buffer_to_image(
+                            frame_sync.command_buffer, transfer.buffer, image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region,
+                        );
+                    }
                 }
 
                 let mut attachment_barriers = Vec::with_capacity(colors.len() + depths.len());
