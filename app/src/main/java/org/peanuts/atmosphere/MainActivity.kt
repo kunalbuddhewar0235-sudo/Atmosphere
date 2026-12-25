@@ -991,8 +991,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   }
   selectedTurnipLibraryName=packagePrefs.getString(TURNIP_LIB_NAME_KEY,"").orEmpty()
-  selectedRefreshRateHz=windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
-  supportedRefreshRatesHz=windowManager.defaultDisplay.supportedModes.map{it.refreshRate}.distinct().sorted()
+  val activeDisplay = runCatching {
+   if (android.os.Build.VERSION.SDK_INT >= 30) display
+   else @Suppress("DEPRECATION") windowManager.defaultDisplay
+  }.getOrNull()
+  selectedRefreshRateHz=runCatching{activeDisplay?.refreshRate?.toInt()?:60}.getOrDefault(60).coerceAtLeast(1)
+  supportedRefreshRatesHz=runCatching{activeDisplay?.supportedModes?.map{it.refreshRate}?.distinct()?.sorted()}.getOrNull().orEmpty()
   val density=resources.displayMetrics.density
   fun dp(v:Int)=(v*density).toInt()
   fun label(v:String,size:Float,bold:Boolean=false)=TextView(this).apply{text=v;textSize=size;setTextColor(0xFFECEFF4.toInt());if(bold)setTypeface(typeface,Typeface.BOLD);setPadding(dp(4),dp(7),dp(4),dp(7))}
@@ -2551,22 +2555,42 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    onStartCpuSession={startAuthenticatedTitleSession()},
    onStopTitleSession={requestStopAuthenticatedTitleSession()},
   )
-  val homeView=SwitchHomeView(this,consoleRoot,root,homeActions,buildSwitchHomeState())
-  switchHomeView=homeView
-  val statusWatcher=object:TextWatcher{
-   override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
-   override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){}
-   override fun afterTextChanged(s:Editable?){scheduleSwitchHomeRefresh()}
+  try{
+   val homeView=SwitchHomeView(this,consoleRoot,root,homeActions,buildSwitchHomeState())
+   switchHomeView=homeView
+   val statusWatcher=object:TextWatcher{
+    override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
+    override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){}
+    override fun afterTextChanged(s:Editable?){scheduleSwitchHomeRefresh()}
+   }
+   listOf(
+    packageSelectionStatus,
+    headerKeysSelectionStatus,
+    titleKeysSelectionStatus,
+    turnipDriverStatus,
+    authenticatedTitleSessionStatus,
+    unifiedStatus,
+   ).forEach{it.addTextChangedListener(statusWatcher)}
+   setContentView(homeView)
+  }catch(error:Throwable){
+   val trace=android.util.Log.getStackTraceString(error)
+   android.util.Log.e("PeanutsCrash","SwitchHomeView startup failed",error)
+   val crashBox=LinearLayout(this).apply{
+    orientation=LinearLayout.VERTICAL
+    setPadding(dp(20),dp(24),dp(20),dp(24))
+    setBackgroundColor(0xFF1A1010.toInt())
+   }
+   crashBox.addView(label("STARTUP CRASH TRACE",20f,true))
+   crashBox.addView(Button(this).apply{
+    text="COPY CRASH LOG"
+    setOnClickListener{
+     val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+     clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts crash log",trace))
+    }
+   })
+   crashBox.addView(label(trace,11f))
+   setContentView(ScrollView(this).apply{addView(crashBox)})
   }
-  listOf(
-   packageSelectionStatus,
-   headerKeysSelectionStatus,
-   titleKeysSelectionStatus,
-   turnipDriverStatus,
-   authenticatedTitleSessionStatus,
-   unifiedStatus,
-  ).forEach{it.addTextChangedListener(statusWatcher)}
-  setContentView(homeView)
   val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
   val savedPhase093gReport=phase093gPrefs.getString(PHASE093G_REPORT_KEY,"").orEmpty()
   if(savedPhase093gReport.isNotBlank())applyActivityDestructionNegativeReport(savedPhase093gReport)

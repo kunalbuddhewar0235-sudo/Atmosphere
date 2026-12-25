@@ -1111,29 +1111,35 @@ class SwitchHomeView(
 
     @Suppress("DEPRECATION")
     private fun applySystemBarAppearance() {
+        // Accessing window.insetsController before setContentView() crashes with
+        // NullPointerException on Android 11–17 (DecorView is not attached yet).
+        // onAttachedToWindow() invokes this immediately once attached.
+        if (!isAttachedToWindow || activity.isFinishing || activity.isDestroyed) return
         val window = activity.window ?: return
-        window.statusBarColor = palette.background
-        window.navigationBarColor = palette.background
-        val lightBars = theme == SwitchTheme.LIGHT
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.setSystemBarsAppearance(
-                if (lightBars) {
+        runCatching {
+            window.statusBarColor = palette.background
+            window.navigationBarColor = palette.background
+            val lightBars = theme == SwitchTheme.LIGHT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.setSystemBarsAppearance(
+                    if (lightBars) {
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                            WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                    } else {
+                        0
+                    },
                     WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-                } else {
-                    0
-                },
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-            )
-        } else {
-            var flags = window.decorView.systemUiVisibility
-            flags = if (lightBars) {
-                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                )
             } else {
-                flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv() and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                var flags = window.decorView.systemUiVisibility
+                flags = if (lightBars) {
+                    flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                } else {
+                    flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv() and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                }
+                window.decorView.systemUiVisibility = flags
             }
-            window.decorView.systemUiVisibility = flags
         }
     }
 
