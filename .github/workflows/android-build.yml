@@ -87,11 +87,15 @@ jobs:
           file "$LIB"
           LLVM_READelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           LLVM_NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
-          "$LLVM_READelf" -h "$LIB" | grep -q "AArch64"
+          "$LLVM_READelf" -h "$LIB" > "$RUNNER_TEMP/peanuts-android-shell.header.txt"
+          grep -q "AArch64" "$RUNNER_TEMP/peanuts-android-shell.header.txt"
           "$LLVM_READelf" -d "$LIB" > "$RUNNER_TEMP/peanuts-android-shell.dynamic.txt"
           grep -Fq "Library soname: [libpeanuts_android_shell.so]" "$RUNNER_TEMP/peanuts-android-shell.dynamic.txt"
-          "$LLVM_NM" --dynamic --defined-only "$LIB" | grep -q "android_main"
-          "$LLVM_NM" --dynamic --defined-only "$LIB" | grep -q "peanuts_android_shell_abi_version"
+          # Avoid llvm-nm receiving SIGPIPE when grep -q exits after its first
+          # match; pipefail otherwise reports a false failure on large symbol tables.
+          "$LLVM_NM" --dynamic --defined-only "$LIB" > "$RUNNER_TEMP/peanuts-android-shell.symbols.txt"
+          grep -q "android_main" "$RUNNER_TEMP/peanuts-android-shell.symbols.txt"
+          grep -q "peanuts_android_shell_abi_version" "$RUNNER_TEMP/peanuts-android-shell.symbols.txt"
           sha256sum "$LIB"
 
   build-android-debug-apk:
