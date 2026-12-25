@@ -2073,6 +2073,7 @@ impl VulkanGraphicsDrawExecutor {
                 texture_slots,
                 sampler_set_layout,
                 depth_state,
+                None,
             )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
@@ -3193,6 +3194,7 @@ mod tests {
             &[1],
             &[2],
             Some(GraphicsPipelineDepthState::default_less_write()),
+            None,
         );
         assert_ne!(with_tex, with_depth);
     }
