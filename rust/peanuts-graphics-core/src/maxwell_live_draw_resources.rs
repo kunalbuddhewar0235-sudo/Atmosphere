@@ -285,7 +285,9 @@ pub struct GuestRenderTargetPassRange {
 pub enum GuestRenderTargetPassPlanError {
     MissingDrawResources(usize),
     MissingRenderTarget(usize),
-    MultipleColorTargets { draw_index: usize, count: usize },
+    MissingColorTarget(usize),
+    TooManyColorTargets { draw_index: usize, count: usize },
+    NonContiguousColorTargetSlot { draw_index: usize, expected: u8, actual: u8 },
     InconsistentTargetWithinPass { draw_index: usize },
 }
 
@@ -295,6 +297,32 @@ pub enum GuestRenderTargetPassPlanError {
 /// attachments are explicitly rejected instead of silently discarding MRT
 /// outputs. This also gives tests a deterministic A -> B -> A regression
 /// target independent of Vulkan hardware.
+fn validate_color_target_slots(
+    snapshot: &GuestRenderTargetMemorySnapshot,
+    draw_index: usize,
+) -> Result<(), GuestRenderTargetPassPlanError> {
+    if snapshot.colors.is_empty() {
+        return Err(GuestRenderTargetPassPlanError::MissingColorTarget(draw_index));
+    }
+    if snapshot.colors.len() > crate::maxwell_render_target::MAX_GUEST_COLOR_TARGETS {
+        return Err(GuestRenderTargetPassPlanError::TooManyColorTargets {
+            draw_index,
+            count: snapshot.colors.len(),
+        });
+    }
+    for (expected, color) in snapshot.colors.iter().enumerate() {
+        let expected = expected as u8;
+        if color.target.index != expected {
+            return Err(GuestRenderTargetPassPlanError::NonContiguousColorTargetSlot {
+                draw_index,
+                expected,
+                actual: color.target.index,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn plan_guest_render_target_passes(
     snapshots: &[Option<&GuestRenderTargetMemorySnapshot>],
 ) -> Result<Vec<GuestRenderTargetPassRange>, GuestRenderTargetPassPlanError> {
@@ -306,23 +334,13 @@ pub fn plan_guest_render_target_passes(
         .map_err(|_| GuestRenderTargetPassPlanError::MissingRenderTarget(0))?;
     let first_target = snapshots[0]
         .ok_or(GuestRenderTargetPassPlanError::MissingRenderTarget(0))?;
-    if first_target.colors.len() != 1 {
-        return Err(GuestRenderTargetPassPlanError::MultipleColorTargets {
-            draw_index: 0,
-            count: first_target.colors.len(),
-        });
-    }
+    validate_color_target_slots(first_target, 0)?;
     let mut range_start = 0usize;
     let mut range_target = first_target;
     for (index, entry) in snapshots.iter().enumerate().skip(1) {
         let target = entry.as_ref().copied()
             .ok_or(GuestRenderTargetPassPlanError::MissingRenderTarget(index))?;
-        if target.colors.len() != 1 {
-            return Err(GuestRenderTargetPassPlanError::MultipleColorTargets {
-                draw_index: index,
-                count: target.colors.len(),
-            });
-        }
+        validate_color_target_slots(target, index)?;
         if target != range_target {
             ranges.push(GuestRenderTargetPassRange {
                 draw_range: range_start..index,
@@ -1144,14 +1162,32 @@ mod render_target_pass_plan_tests {
     }
 
     #[test]
-    fn target_pass_plan_rejects_mrt_until_multiple_fragment_outputs_are_supported() {
+    fn target_pass_plan_supports_two_contiguous_mrt_attachments() {
         let mut mrt = snapshot(0x1000, 7, 0x11);
-        mrt.colors.push(snapshot(0x2000, 9, 0x22).colors.remove(0));
+        let mut second = snapshot(0x2000, 9, 0x22).colors.remove(0);
+        second.target.index = 1;
+        mrt.colors.push(second);
+        assert_eq!(
+            plan_guest_render_target_passes(&[Some(&mrt)]).unwrap(),
+            vec![GuestRenderTargetPassRange {
+                draw_range: 0..1,
+                source_draw_index: 0,
+            }],
+        );
+    }
+
+    #[test]
+    fn target_pass_plan_rejects_sparse_mrt_attachment_slots() {
+        let mut mrt = snapshot(0x1000, 7, 0x11);
+        let mut third = snapshot(0x2000, 9, 0x22).colors.remove(0);
+        third.target.index = 2;
+        mrt.colors.push(third);
         assert_eq!(
             plan_guest_render_target_passes(&[Some(&mrt)]),
-            Err(GuestRenderTargetPassPlanError::MultipleColorTargets {
+            Err(GuestRenderTargetPassPlanError::NonContiguousColorTargetSlot {
                 draw_index: 0,
-                count: 2,
+                expected: 1,
+                actual: 2,
             })
         );
     }
