@@ -231,7 +231,7 @@ private class FocusBorderDrawable(
 
 private class SwitchIconView(
     context: Context,
-    private val drawer: (Canvas, Float, Float, Float, Paint) -> Unit,
+    private val drawer: SwitchIconView.(Canvas, Float, Float, Float, Paint) -> Unit,
 ) : View(context) {
     var tint: Int = Color.WHITE
         set(value) {
@@ -246,7 +246,7 @@ private class SwitchIconView(
         paint.color = tint
         paint.strokeCap = Paint.Cap.ROUND
         paint.strokeJoin = Paint.Join.ROUND
-        drawer(canvas, width.toFloat(), height.toFloat(), resources.displayMetrics.density, paint)
+        this.drawer(canvas, width.toFloat(), height.toFloat(), resources.displayMetrics.density, paint)
     }
 }
 
