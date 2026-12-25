@@ -1915,7 +1915,7 @@ mod android {
                     } else {
                         let color_extent = colors[color_index].image.extent();
                         let image = target_cache.get_or_create_depth(
-                            draw_resources[draw_index].as_ref().unwrap().shaders.session_identity,
+                            draw_resources[draw_index].as_ref().unwrap().session_identity,
                             depth_snapshot.target,
                             depth_snapshot.identity,
                             depth_snapshot.content_revision,
