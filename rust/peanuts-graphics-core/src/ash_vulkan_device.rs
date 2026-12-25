@@ -1827,6 +1827,30 @@ mod android {
                 }))
                 .collect();
 
+            let limits_for_uploads = self.graphics_limits;
+            let mut reserved_upload_cursor = 0u64;
+            for resources in draw_resources.iter().flatten() {
+                let uploads: Vec<GuestConstantBufferUpload<'_>> = resources.constant_buffers
+                    .iter()
+                    .map(|constant_buffer| GuestConstantBufferUpload {
+                        binding: constant_buffer.binding,
+                        bytes: constant_buffer.bytes.as_slice(),
+                    })
+                    .collect();
+                let (_, next_cursor) = crate::maxwell_vulkan_graphics_pipeline::plan_constant_buffer_uploads(
+                    &resources.shaders.constant_buffers,
+                    &uploads,
+                    reserved_upload_cursor,
+                    &limits_for_uploads,
+                ).map_err(|_| unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT))?;
+                reserved_upload_cursor = next_cursor;
+            }
+            executor.reserve_frame_upload_capacity(reserved_upload_cursor)
+                .map_err(|error| unsubmitted(match error {
+                    VulkanGraphicsExecutorError::Vulkan(result) => result,
+                    _ => vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                }))?;
+
             let mut colors: Vec<GuestColorTargetFrameLease> = Vec::new();
             let mut depths: Vec<GuestDepthTargetFrameLease> = Vec::new();
             let mut draw_attachment_indices: Vec<(usize, Option<usize>)> =
