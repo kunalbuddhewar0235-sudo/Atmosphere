@@ -92,6 +92,80 @@ pub struct StagedGuestDrawResources {
     pub depth_state: Option<GraphicsPipelineDepthState>,
 }
 
+/// A contiguous range of guest draws that bind the same captured render target.
+///
+/// The plan deliberately preserves order rather than coalescing equal targets:
+/// A -> B -> A produces three pass ranges. The caller resolves each range's
+/// target from `source_draw_index` and retains the image/framebuffer pins until
+/// the submission fence has completed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestRenderTargetPassRange {
+    pub draw_range: core::ops::Range<usize>,
+    pub source_draw_index: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuestRenderTargetPassPlanError {
+    MissingDrawResources(usize),
+    MissingRenderTarget(usize),
+    MultipleColorTargets { draw_index: usize, count: usize },
+    InconsistentTargetWithinPass { draw_index: usize },
+}
+
+/// Build the ordered render-pass segmentation used by the live Vulkan path.
+///
+/// The current graphics pipeline emits one color output, so multiple color
+/// attachments are explicitly rejected instead of silently discarding MRT
+/// outputs. This also gives tests a deterministic A -> B -> A regression
+/// target independent of Vulkan hardware.
+pub fn plan_guest_render_target_passes(
+    resources: &[Option<StagedGuestDrawResources>],
+) -> Result<Vec<GuestRenderTargetPassRange>, GuestRenderTargetPassPlanError> {
+    if resources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ranges = Vec::new();
+    ranges.try_reserve_exact(resources.len())
+        .map_err(|_| GuestRenderTargetPassPlanError::MissingRenderTarget(0))?;
+    let first = resources[0].as_ref()
+        .ok_or(GuestRenderTargetPassPlanError::MissingDrawResources(0))?;
+    let first_target = first.render_targets.as_ref()
+        .ok_or(GuestRenderTargetPassPlanError::MissingRenderTarget(0))?;
+    if first_target.colors.len() != 1 {
+        return Err(GuestRenderTargetPassPlanError::MultipleColorTargets {
+            draw_index: 0,
+            count: first_target.colors.len(),
+        });
+    }
+    let mut range_start = 0usize;
+    let mut range_target = first_target;
+    for (index, entry) in resources.iter().enumerate().skip(1) {
+        let draw = entry.as_ref()
+            .ok_or(GuestRenderTargetPassPlanError::MissingDrawResources(index))?;
+        let target = draw.render_targets.as_ref()
+            .ok_or(GuestRenderTargetPassPlanError::MissingRenderTarget(index))?;
+        if target.colors.len() != 1 {
+            return Err(GuestRenderTargetPassPlanError::MultipleColorTargets {
+                draw_index: index,
+                count: target.colors.len(),
+            });
+        }
+        if target != range_target {
+            ranges.push(GuestRenderTargetPassRange {
+                draw_range: range_start..index,
+                source_draw_index: range_start,
+            });
+            range_start = index;
+            range_target = target;
+        }
+    }
+    ranges.push(GuestRenderTargetPassRange {
+        draw_range: range_start..resources.len(),
+        source_draw_index: range_start,
+    });
+    Ok(ranges)
+}
+
 /// Returns `true` if any Maxwell B197 graphics shader stage slot is enabled.
 pub fn has_enabled_guest_shaders(event: &MaxwellDrawEvent) -> bool {
     event.shader_state.stages.iter().any(|s| s.enabled())
