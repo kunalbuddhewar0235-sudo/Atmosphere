@@ -2058,18 +2058,21 @@ mod android {
 
             let mut framebuffers = Vec::with_capacity(pass_plan.len());
             for pass in &pass_plan {
-                let (color_index, depth_index) = draw_attachment_indices[pass.source_draw_index];
+                let (color_indices, depth_index) = &draw_attachment_indices[pass.source_draw_index];
+                let color_images = color_indices.iter()
+                    .map(|&index| Arc::clone(&colors[index].image))
+                    .collect::<Vec<_>>();
                 let depth_image = depth_index.map(|index| Arc::clone(&depths[index].image));
-                let framebuffer = OwnedGuestRenderTargetFramebuffer::create(
+                let framebuffer = OwnedGuestRenderTargetFramebuffer::create_multiple(
                     Arc::clone(&self.device),
-                    Arc::clone(&colors[color_index].image),
+                    color_images,
                     depth_image,
                 ).map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
                 framebuffers.push(framebuffer);
             }
             let final_color_index = draw_attachment_indices[
                 pass_plan.last().unwrap().source_draw_index
-            ].0;
+            ].0[0];
 
             let frame_sync = self.frame_sync.as_mut()
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
@@ -2276,9 +2279,12 @@ mod android {
                     };
                     let segment_bindings = &per_draw[pass.draw_range.clone()];
                     let limits = self.graphics_limits;
-                    let record = executor.record_frame_draws_with_resources_range(
+                    let color_formats = framebuffer.color_targets().iter()
+                        .map(|target| target.format())
+                        .collect::<Vec<_>>();
+                    let record = executor.record_frame_draws_with_resources_mrt_range(
                         frame_sync.command_buffer,
-                        framebuffer.color_target().format(),
+                        &color_formats,
                         framebuffer.render_pass(),
                         framebuffer.extent(),
                         &segment_batch,
