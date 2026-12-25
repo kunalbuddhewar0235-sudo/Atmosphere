@@ -19,6 +19,7 @@ use crate::{
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
     maxwell_texture_upload::TextureDeviceCapabilities,
+    maxwell_render_target::{write_back_guest_render_target_readbacks, GuestRenderTargetReadbackBatch},
     nvdrv::{
         NvDrvDevice, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
     },
@@ -735,6 +736,26 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
     ) -> Result<(), Self::Error> {
         fail_title_gpu_submissions(session_handle, submission_ids)
     }
+}
+
+/// Write GPU-produced guest color/depth surface data back into the owning
+/// title's GuestMemory. Call only after the submission's Vulkan fence signals,
+/// and before completing the corresponding NvDrv syncpoint submissions.
+pub fn write_title_guest_render_target_readbacks(
+    session_handle: u64,
+    readbacks: &GuestRenderTargetReadbackBatch,
+) -> Result<(), TitleDrawSessionError> {
+    if session_handle == 0 {
+        return Err(TitleDrawSessionError::InvalidArgument);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TitleDrawSessionError::RegistryPoisoned)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TitleDrawSessionError::SessionNotFound)?;
+    write_back_guest_render_target_readbacks(readbacks, &mut session.runtime)
+        .map_err(|_| TitleDrawSessionError::RuntimeStatus(TITLE_SESSION_RUNTIME_FAILED))
 }
 
 pub fn copy_guest_gpu_memory_with_revision(
