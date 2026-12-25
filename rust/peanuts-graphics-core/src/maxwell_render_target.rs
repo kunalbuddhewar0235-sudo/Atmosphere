@@ -1017,7 +1017,7 @@ pub fn translate_render_targets(
     Ok(GuestRenderTargetDescription { colors, depth, stencil })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GuestRenderTargetMemoryError<E> {
     GuestMemory(E),
     GuestMemoryChanged,
