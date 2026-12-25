@@ -192,6 +192,7 @@ mod android {
         GuestColorTargetMemorySnapshot, GuestDepthTargetMemorySnapshot,
         GuestRenderTargetImageCache, GuestRenderTargetMemorySnapshot,
         GuestRenderTargetReadbackBatch, GuestColorTargetReadback, GuestDepthTargetReadback,
+        MAX_GUEST_RENDER_TARGET_FRAME_TRANSFER_BYTES,
         OwnedGuestRenderTargetFramebuffer, OwnedGuestRenderTargetImage,
     };
     use crate::maxwell_vulkan_graphics_pipeline::{
@@ -1853,6 +1854,7 @@ mod android {
 
             let mut colors: Vec<GuestColorTargetFrameLease> = Vec::new();
             let mut depths: Vec<GuestDepthTargetFrameLease> = Vec::new();
+            let mut transfer_bytes_total = 0usize;
             let mut draw_attachment_indices: Vec<(usize, Option<usize>)> =
                 Vec::with_capacity(draw_resources.len());
 
@@ -1890,6 +1892,10 @@ mod android {
                         color_snapshot.identity,
                         color_snapshot.content_revision,
                     ).map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
+                    transfer_bytes_total = transfer_bytes_total
+                        .checked_add(color_snapshot.linear_bytes.len())
+                        .filter(|total| *total <= MAX_GUEST_RENDER_TARGET_FRAME_TRANSFER_BYTES)
+                        .ok_or_else(|| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
                     let mut transfer = GuestRenderTargetTransferBuffer::new(
                         Arc::clone(&self.device),
                         &self.memory_properties,
@@ -1945,6 +1951,10 @@ mod android {
                             depth_snapshot.content_revision,
                             color_extent,
                         ).map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
+                        transfer_bytes_total = transfer_bytes_total
+                            .checked_add(depth_snapshot.linear_bytes.len())
+                            .filter(|total| *total <= MAX_GUEST_RENDER_TARGET_FRAME_TRANSFER_BYTES)
+                            .ok_or_else(|| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
                         let mut transfer = GuestRenderTargetTransferBuffer::new(
                             Arc::clone(&self.device),
                             &self.memory_properties,
