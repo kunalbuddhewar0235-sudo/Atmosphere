@@ -1960,7 +1960,7 @@ mod android {
                         .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
                     bindings.reserve(resources.textures.len());
                     for texture in &resources.textures {
-                        let (image_view, _, _) = cache.get_or_upload_image_2d(
+                        let (image_lease, _, _) = cache.get_or_upload_image_2d(
                             texture.session_identity,
                             texture.source_identity,
                             texture.tic_words,
@@ -1984,11 +1984,13 @@ mod android {
                                 }
                                 _ => unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
                             })?;
+                        let image_view = image_lease.image_view();
                         bindings.push(GuestSampledTextureBinding {
                             slot: texture.slot,
                             image_view,
                             sampler,
                             image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            image_lease,
                         });
                     }
                 }
@@ -2863,7 +2865,7 @@ mod android {
                             .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
                         bindings.reserve(res.textures.len());
                         for tex in &res.textures {
-                            let (image_view, _format, _mips) = cache
+                            let (image_lease, _format, _mips) = cache
                                 .get_or_upload_image_2d(
                                     tex.session_identity,
                                     tex.source_identity,
@@ -2890,11 +2892,13 @@ mod android {
                                     }
                                     _ => unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
                                 })?;
+                            let image_view = image_lease.image_view();
                             bindings.push(GuestSampledTextureBinding {
                                 slot: tex.slot,
                                 image_view,
                                 sampler,
                                 image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                image_lease,
                             });
                         }
                     }
