@@ -40,10 +40,10 @@ const HOST_VEC_SLOTS: [u32; MAX_MAPPED_VREGS] = [16, 17, 18, 19, 20, 21, 22, 23]
 
 const SP_KEY: u32 = 31;
 const FRAME_BYTES: i32 = 160;
-const SCRATCH_BUF_OFF: u32 = 96; // 16-byte aligned buffer for memory/atomic helpers
-const SAVED_NZCV_OFF: u32 = 112; // saves guest NZCV across BLR helper calls
-const SAVED_FPCR_OFF: u32 = 120; // saves host FPCR for AAPCS64 compliance
-const SAVED_FPSR_OFF: u32 = 128; // saves host FPSR for AAPCS64 compliance
+const SCRATCH_BUF_OFF: u32 = 96; // 32-byte, 16-byte-aligned buffer for mem/pair/atomic helpers
+const SAVED_NZCV_OFF: u32 = 128; // saves guest NZCV across BLR helper calls
+const SAVED_FPCR_OFF: u32 = 136; // saves host FPCR for AAPCS64 compliance
+const SAVED_FPSR_OFF: u32 = 144; // saves host FPSR for AAPCS64 compliance
 
 pub const CTX_OFF_SP: u32 = 31 * 8; // 0x0F8
 pub const CTX_OFF_PC: u32 = 32 * 8; // 0x100
@@ -316,6 +316,7 @@ enum BranchTail {
     Uncond { target: u64 },
     Cond { cond: u32, target: u64 },
     Cbz { rt: u32, target: u64, nonzero: bool, is_64: bool },
+    Tbz { rt: u32, bit: u32, target: u64, nonzero: bool },
     Indirect { rn_host: u32, pc: u64, next_pc: u64, link: bool, idx: u32 },
 }
 
@@ -462,6 +463,24 @@ fn patch_cbz(words: &mut [u32], idx: usize, target_idx: usize, rt: u32, nonzero:
     words[idx] = enc_cbz(rt, byte_off, nonzero, is_64);
 }
 
+#[inline]
+fn enc_tbz(rt: u32, bit: u32, byte_off: i32, nonzero: bool) -> u32 {
+    let b5 = (bit >> 5) & 1;
+    let b40 = bit & 0x1F;
+    let imm14 = ((byte_off / 4) as u32) & 0x3FFF;
+    0x3600_0000
+        | (b5 << 31)
+        | (u32::from(nonzero) << 24)
+        | (b40 << 19)
+        | (imm14 << 5)
+        | rt
+}
+
+fn patch_tbz(words: &mut [u32], idx: usize, target_idx: usize, rt: u32, bit: u32, nonzero: bool) {
+    let byte_off = ((target_idx as i32) - (idx as i32)) * 4;
+    words[idx] = enc_tbz(rt, bit, byte_off, nonzero);
+}
+
 fn emit_store_pstate(words: &mut Vec<u32>) {
     words.push(0xD53B_4200 | HOST_TMP0); // MRS X9, NZCV
     words.push(enc_ldr_x_imm(HOST_TMP1, HOST_CTX, CTX_OFF_PSTATE));
@@ -480,6 +499,24 @@ fn enc_ldr_q_imm(vt: u32, rn: u32, byte_off: u32) -> u32 {
 #[inline]
 fn enc_str_q_imm(vt: u32, rn: u32, byte_off: u32) -> u32 {
     0x3D80_0000 | ((byte_off / 16) << 10) | (rn << 5) | vt
+}
+
+#[inline]
+fn enc_ldr_simd_imm(vt: u32, rn: u32, byte_off: u32, byte_len: u32) -> u32 {
+    match byte_len {
+        4 => 0xBD40_0000 | ((byte_off / 4) << 10) | (rn << 5) | vt,
+        8 => 0xFD40_0000 | ((byte_off / 8) << 10) | (rn << 5) | vt,
+        _ => enc_ldr_q_imm(vt, rn, byte_off),
+    }
+}
+
+#[inline]
+fn enc_str_simd_imm(vt: u32, rn: u32, byte_off: u32, byte_len: u32) -> u32 {
+    match byte_len {
+        4 => 0xBD00_0000 | ((byte_off / 4) << 10) | (rn << 5) | vt,
+        8 => 0xFD00_0000 | ((byte_off / 8) << 10) | (rn << 5) | vt,
+        _ => enc_str_q_imm(vt, rn, byte_off),
+    }
 }
 
 fn emit_load_vregs(words: &mut Vec<u32>, vmap: &VMap) {
@@ -590,6 +627,113 @@ fn emit_addr_with_signed_off(words: &mut Vec<u32>, dst: u32, rn_host: u32, offse
         emit_mov_u64(words, HOST_TMP2, offset as u64);
         words.push(0x8B00_0000 | (HOST_TMP2 << 16) | (rn_host << 5) | dst); // ADD dst, rn, X11
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_gpr_load_mem(
+    body: &mut Vec<u32>,
+    pending_exits: &mut Vec<PendingExit>,
+    vmap: &VMap,
+    uses_fp: bool,
+    pc: u64,
+    idx: usize,
+    size: u64,
+    rt_host: u32,
+    sign_ext: Option<bool>,
+    writeback: Option<(u32, i64)>,
+    emit_addr: impl FnOnce(&mut Vec<u32>),
+) {
+    emit_save_nzcv_stack(body);
+    emit_pre_call_fp_save(body, vmap, uses_fp);
+    body.push(enc_ldr_x_imm(0, HOST_CTX, CTX_OFF_MEM_PTR));
+    emit_addr(body);
+    body.push(enc_str_x_imm(31, 31, SCRATCH_BUF_OFF)); // zero-init buffer
+    body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
+    emit_mov_u64(body, 3, size);
+    body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_READ_FN));
+    body.push(enc_blr(HOST_TMP0));
+    let fail_idx = body.len();
+    body.push(0); // placeholder CBNZ X0, memory_fault
+    pending_exits.push(PendingExit {
+        branch_idx: fail_idx,
+        cond: None,
+        cbnz_reg: Some(0),
+        exit_pc: pc,
+        extra_exec: idx as u32,
+        reason: JIT_EXIT_MEMORY_FAULT,
+        store_v: !uses_fp,
+    });
+    if rt_host != 31 {
+        body.push(enc_ldr_x_imm(rt_host, 31, SCRATCH_BUF_OFF));
+        if let Some(to_x) = sign_ext {
+            let imms = (size as u32) * 8 - 1;
+            let base_op = if to_x { 0x9340_0000 } else { 0x1300_0000 };
+            body.push(base_op | (imms << 10) | (rt_host << 5) | rt_host);
+        }
+    }
+    if let Some((rn_host, wb_off)) = writeback {
+        emit_addr_with_signed_off(body, rn_host, rn_host, wb_off);
+    }
+    emit_post_call_fp_restore(body, vmap, uses_fp);
+    emit_restore_nzcv_stack(body);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_gpr_store_mem(
+    body: &mut Vec<u32>,
+    pending_exits: &mut Vec<PendingExit>,
+    vmap: &VMap,
+    uses_fp: bool,
+    pc: u64,
+    next_pc: u64,
+    start_pc: u64,
+    block_end: u64,
+    idx: usize,
+    size: u64,
+    rt_host: u32,
+    writeback: Option<(u32, i64)>,
+    emit_addr: impl FnOnce(&mut Vec<u32>),
+) {
+    emit_save_nzcv_stack(body);
+    emit_pre_call_fp_save(body, vmap, uses_fp);
+    body.push(enc_str_x_imm(rt_host, 31, SCRATCH_BUF_OFF));
+    body.push(enc_ldr_x_imm(0, HOST_CTX, CTX_OFF_MEM_PTR));
+    emit_addr(body);
+    body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
+    emit_mov_u64(body, 3, size);
+    emit_mov_u64(body, 4, start_pc);
+    emit_mov_u64(body, 5, block_end);
+    body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_WRITE_FN));
+    body.push(enc_blr(HOST_TMP0));
+    body.push(enc_cmp_imm(0, 1));
+    let fault_idx = body.len();
+    body.push(0);
+    pending_exits.push(PendingExit {
+        branch_idx: fault_idx,
+        cond: Some(0), // EQ 1
+        cbnz_reg: None,
+        exit_pc: pc,
+        extra_exec: idx as u32,
+        reason: JIT_EXIT_MEMORY_FAULT,
+        store_v: !uses_fp,
+    });
+    if let Some((rn_host, wb_off)) = writeback {
+        emit_addr_with_signed_off(body, rn_host, rn_host, wb_off);
+    }
+    body.push(enc_cmp_imm(0, 2));
+    let smc_idx = body.len();
+    body.push(0);
+    pending_exits.push(PendingExit {
+        branch_idx: smc_idx,
+        cond: Some(0), // EQ 2
+        cbnz_reg: None,
+        exit_pc: next_pc,
+        extra_exec: (idx as u32) + 1,
+        reason: JIT_EXIT_SMC_WRITE,
+        store_v: !uses_fp,
+    });
+    emit_post_call_fp_restore(body, vmap, uses_fp);
+    emit_restore_nzcv_stack(body);
 }
 
 fn is_scalar_fp_binary(raw: u32) -> bool {
@@ -721,13 +865,24 @@ fn prescan_vregs(raw_words: &[u32]) -> Option<(VMap, bool)> {
             }
             uses_fp = true;
             vmap.alloc_v(vd)?;
-        } else if (raw & 0x3B00_0000) == 0x3900_0000 && (raw & (1 << 26)) != 0 {
+        } else if (raw & 0x3F00_0000) == 0x3D00_0000 {
             let size_log2 = (raw >> 30) & 3;
             let opc = (raw >> 22) & 3;
             if opc <= 1 || (size_log2 == 0 && (opc == 2 || opc == 3)) {
                 uses_fp = true;
                 vmap.alloc_v(vd)?;
             }
+        } else if (raw & 0x3E00_0000) == 0x2C00_0000 {
+            let opc = (raw >> 30) & 3;
+            let is_load = (raw & (1 << 22)) != 0;
+            if opc <= 2 && !(is_load && vd == va) {
+                uses_fp = true;
+                vmap.alloc_v(vd)?;
+                vmap.alloc_v(va)?;
+            }
+        } else if (raw & 0x3F00_0000) == 0x1C00_0000 && ((raw >> 30) & 3) <= 2 {
+            uses_fp = true;
+            vmap.alloc_v(vd)?;
         }
     }
     Some((vmap, uses_fp))
@@ -737,19 +892,22 @@ fn prescan_vregs(raw_words: &[u32]) -> Option<(VMap, bool)> {
 ///
 /// Supported straight-line guest ops:
 /// - `NOP`, `MOVZ`/`MOVN`/`MOVK`, `ADR`/`ADRP`
-/// - `ADD`/`SUB`/`ADDS`/`SUBS` imm (including guest `SP`!) and shifted reg
-/// - `AND`/`ORR`/`EOR`/`ANDS` shifted reg (incl. inverted operand)
+/// - `ADD`/`SUB`/`ADDS`/`SUBS` imm / extended-reg (incl. guest `SP`!) and shifted reg
+/// - `AND`/`ORR`/`EOR`/`ANDS` imm (incl. `SP` dest) and shifted reg (incl. inverted operand)
 /// - `MADD`/`MSUB`/`MUL`, `CSEL`/`CSINC`/`CSINV`/`CSNEG`, `SBFM`/`BFM`/`UBFM`
-/// - `LDR`/`STR` (B/H/W/X unsigned-imm) and `LDP`/`STP` (W/X signed/pre/post)
-///   via `JitContext` trampolines (transactional fault & SMC exits)
+/// - `UDIV`/`SDIV`/`LSLV`/`LSRV`/`ASRV`/`RORV` and `RBIT`/`REV16`/`REV32`/`REV`/`CLZ`/`CLS`
+/// - GPR `LDR`/`STR` (unsigned-imm incl. `SB`/`SH`/`SW`, `LDUR`/`STUR`/pre/post, reg-offset,
+///   literal `W`/`X`/`SW`) and `LDP`/`STP` (`W`/`X` signed/pre/post) via trampolines
 /// - Scalar FP (`FMOV` imm/GPR, `FABS`/`FNEG`/`FSQRT`, `FADD`/`FSUB`/`FMUL`/`FDIV`,
 ///   `FMAX`/`FMIN`/`FMAXNM`/`FMINNM`, `FMADD`/`FMSUB`/`FNMADD`/`FNMSUB`, `FCMP`/`FCMPE`)
 /// - AdvSIMD (`MOVI`/`MVNI`/`ORR`/`BIC`/`FMOV` mod-imm, logical three-same,
 ///   integer `ADD`/`SUB` three-same, vector FP three-same incl. `FMLA`/`FMLS`)
-/// - SIMD/FP unsigned-imm `LDR`/`STR` (`B`/`H`/`S`/`D`/`Q`) via trampolines
+/// - SIMD/FP unsigned-imm `LDR`/`STR` (`B`/`H`/`S`/`D`/`Q`), literal `LDR` (`S`/`D`/`Q`),
+///   and `LDP`/`STP`/`LDNP`/`STNP` (`S`/`D`/`Q`) via trampolines
 /// - ARMv8.1 LSE atomics (`CAS`, `SWP`, `LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDS*`/`LDU*`)
 ///   via `jit_mem_atomic` trampoline
-/// - `B`/`BL`/`B.cond`/`CBZ`/`CBNZ` (incl. budget-bounded self-loops) and `BR`/`BLR`/`RET`
+/// - `B`/`BL`/`B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ` (incl. budget-bounded self-loops) and
+///   `BR`/`BLR`/`RET`
 pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<CompiledArm64Block> {
     if raw_words.is_empty() || raw_words.len() > 64 {
         return None;
@@ -825,6 +983,28 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
                 target,
                 nonzero: (raw & (1 << 24)) != 0,
                 is_64: (raw >> 31) != 0,
+            };
+            fallthrough_pc = next_pc;
+            break;
+        }
+        // TBZ / TBNZ
+        if raw & 0x7E00_0000 == 0x3600_0000 {
+            if !is_last {
+                return None;
+            }
+            let imm = sign_extend(u64::from((raw >> 5) & 0x3FFF), 14) * 4;
+            let target = if imm >= 0 {
+                pc.checked_add(imm as u64)?
+            } else {
+                pc.checked_sub(imm.unsigned_abs())?
+            };
+            let bit = (((raw >> 31) & 1) << 5) | ((raw >> 19) & 0x1F);
+            let rt_host = regmap.map_gpr_xzr(raw & 0x1F)?;
+            tail = BranchTail::Tbz {
+                rt: rt_host,
+                bit,
+                target,
+                nonzero: (raw & (1 << 24)) != 0,
             };
             fallthrough_pc = next_pc;
             break;
@@ -944,6 +1124,68 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
             let immr = (raw >> 16) & 0x3F;
             let imms = (raw >> 10) & 0x3F;
             if (is_64 && n != 1) || (!is_64 && (n != 0 || immr >= 32 || imms >= 32)) {
+                return None;
+            }
+            let rn_host = regmap.map_gpr_xzr((raw >> 5) & 0x1F)?;
+            let rd_host = regmap.map_gpr_xzr(raw & 0x1F)?;
+            body.push((raw & !0x03FF) | (rn_host << 5) | rd_host);
+            fallthrough_pc = next_pc;
+            continue;
+        }
+        // Logical (immediate): AND / ORR / EOR / ANDS (rd=31 is SP when opc!=3).
+        if (raw & 0x1F80_0000) == 0x1200_0000 {
+            let is_64 = (raw >> 31) != 0;
+            let opc = (raw >> 29) & 3;
+            let imm_n = (raw >> 22) & 1;
+            let immr = (raw >> 16) & 0x3F;
+            let imms = (raw >> 10) & 0x3F;
+            crate::a64_ext::decode_bit_masks(imm_n, imms, immr, true, is_64)?;
+            let rn_host = regmap.map_gpr_xzr((raw >> 5) & 0x1F)?;
+            let rd_host = if opc != 3 {
+                regmap.map_gpr_or_sp(raw & 0x1F)?
+            } else {
+                regmap.map_gpr_xzr(raw & 0x1F)?
+            };
+            body.push((raw & !0x03FF) | (rn_host << 5) | rd_host);
+            fallthrough_pc = next_pc;
+            continue;
+        }
+        // ADD / SUB / ADDS / SUBS (extended register; supports SP on rn and !set_flags rd).
+        if (raw & 0x1FE0_0000) == 0x0B20_0000 {
+            let shift = (raw >> 10) & 7;
+            if shift > 4 {
+                return None;
+            }
+            let set_flags = (raw & (1 << 29)) != 0;
+            let rn_host = regmap.map_gpr_or_sp((raw >> 5) & 0x1F)?;
+            let rm_host = regmap.map_gpr_xzr((raw >> 16) & 0x1F)?;
+            let rd_host = if set_flags {
+                regmap.map_gpr_xzr(raw & 0x1F)?
+            } else {
+                regmap.map_gpr_or_sp(raw & 0x1F)?
+            };
+            body.push((raw & !0x001F_03FF) | (rm_host << 16) | (rn_host << 5) | rd_host);
+            fallthrough_pc = next_pc;
+            continue;
+        }
+        // Data-processing (2-source): UDIV / SDIV / LSLV / LSRV / ASRV / RORV.
+        if (raw & 0x7FE0_0000) == 0x1AC0_0000 {
+            let opc = (raw >> 10) & 0x3F;
+            if !matches!(opc, 2 | 3 | 8 | 9 | 10 | 11) {
+                return None;
+            }
+            let rm_host = regmap.map_gpr_xzr((raw >> 16) & 0x1F)?;
+            let rn_host = regmap.map_gpr_xzr((raw >> 5) & 0x1F)?;
+            let rd_host = regmap.map_gpr_xzr(raw & 0x1F)?;
+            body.push((raw & !0x001F_03FF) | (rm_host << 16) | (rn_host << 5) | rd_host);
+            fallthrough_pc = next_pc;
+            continue;
+        }
+        // Data-processing (1-source): RBIT / REV16 / REV32 / REV / CLZ / CLS.
+        if (raw & 0x7FFF_0000) == 0x5AC0_0000 {
+            let is_64 = (raw >> 31) != 0;
+            let opc = (raw >> 10) & 0x3F;
+            if !matches!(opc, 0..=5) || (!is_64 && opc == 3) {
                 return None;
             }
             let rn_host = regmap.map_gpr_xzr((raw >> 5) & 0x1F)?;
@@ -1176,83 +1418,286 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
             fallthrough_pc = next_pc;
             continue;
         }
-        // Unsigned-immediate LDR / STR (B/H/W/X zero-extended).
-        if raw & 0x3B00_0000 == 0x3900_0000 && (raw & (1 << 26)) == 0 {
+        // Unsigned-immediate GPR LDR / STR / LDRSB / LDRSH / LDRSW (V=0).
+        if (raw & 0x3F00_0000) == 0x3900_0000 {
             let opc = (raw >> 22) & 3;
-            if opc == 0 || opc == 1 {
-                body_has_mem = true;
-                let is_load = opc == 1;
-                let size_log2 = (raw >> 30) & 3;
-                let size = 1u64 << size_log2;
-                let offset = i64::from((raw >> 10) & 0xFFF) * (size as i64);
-                let rn_host = regmap.map_gpr_or_sp((raw >> 5) & 0x1F)?;
-                let rt_host = regmap.map_gpr_xzr(raw & 0x1F)?;
-                emit_save_nzcv_stack(&mut body);
-                emit_pre_call_fp_save(&mut body, &vmap, uses_fp);
-                if is_load {
-                    body.push(enc_ldr_x_imm(0, HOST_CTX, CTX_OFF_MEM_PTR));
-                    emit_addr_with_signed_off(&mut body, 1, rn_host, offset);
-                    body.push(enc_str_x_imm(31, 31, SCRATCH_BUF_OFF)); // zero-init buffer
-                    body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
-                    emit_mov_u64(&mut body, 3, size);
-                    body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_READ_FN));
-                    body.push(enc_blr(HOST_TMP0));
-                    let fail_idx = body.len();
-                    body.push(0); // placeholder B.NE memory_fault
-                    pending_exits.push(PendingExit {
-                        branch_idx: fail_idx,
-                        cond: None,
-                        cbnz_reg: Some(0),
-                        exit_pc: pc,
-                        extra_exec: idx as u32,
-                        reason: JIT_EXIT_MEMORY_FAULT,
-                        store_v: !uses_fp,
-                    });
-                    if rt_host != 31 {
-                        body.push(enc_ldr_x_imm(rt_host, 31, SCRATCH_BUF_OFF));
-                    }
-                    emit_post_call_fp_restore(&mut body, &vmap, uses_fp);
-                    emit_restore_nzcv_stack(&mut body);
-                } else {
-                    body.push(enc_str_x_imm(rt_host, 31, SCRATCH_BUF_OFF));
-                    body.push(enc_ldr_x_imm(0, HOST_CTX, CTX_OFF_MEM_PTR));
-                    emit_addr_with_signed_off(&mut body, 1, rn_host, offset);
-                    body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
-                    emit_mov_u64(&mut body, 3, size);
-                    emit_mov_u64(&mut body, 4, start_pc);
-                    emit_mov_u64(&mut body, 5, block_end);
-                    body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_WRITE_FN));
-                    body.push(enc_blr(HOST_TMP0));
-                    body.push(enc_cmp_imm(0, 1));
-                    let fault_idx = body.len();
-                    body.push(0);
-                    pending_exits.push(PendingExit {
-                        branch_idx: fault_idx,
-                        cond: Some(0), // EQ 1
-                        cbnz_reg: None,
-                        exit_pc: pc,
-                        extra_exec: idx as u32,
-                        reason: JIT_EXIT_MEMORY_FAULT,
-                        store_v: !uses_fp,
-                    });
-                    body.push(enc_cmp_imm(0, 2));
-                    let smc_idx = body.len();
-                    body.push(0);
-                    pending_exits.push(PendingExit {
-                        branch_idx: smc_idx,
-                        cond: Some(0), // EQ 2
-                        cbnz_reg: None,
-                        exit_pc: next_pc,
-                        extra_exec: (idx as u32) + 1,
-                        reason: JIT_EXIT_SMC_WRITE,
-                        store_v: !uses_fp,
-                    });
-                    emit_post_call_fp_restore(&mut body, &vmap, uses_fp);
-                    emit_restore_nzcv_stack(&mut body);
-                }
-                fallthrough_pc = next_pc;
-                continue;
+            let size_log2 = (raw >> 30) & 3;
+            let size = 1u64 << size_log2;
+            if (opc == 2 && size == 8) || (opc == 3 && size >= 4) {
+                return None;
             }
+            body_has_mem = true;
+            let offset = i64::from((raw >> 10) & 0xFFF) * (size as i64);
+            let rn_host = regmap.map_gpr_or_sp((raw >> 5) & 0x1F)?;
+            let rt_host = regmap.map_gpr_xzr(raw & 0x1F)?;
+            if opc == 0 {
+                emit_gpr_store_mem(
+                    &mut body, &mut pending_exits, &vmap, uses_fp,
+                    pc, next_pc, start_pc, block_end, idx, size, rt_host, None,
+                    |b| emit_addr_with_signed_off(b, 1, rn_host, offset),
+                );
+            } else {
+                let sign_ext = match opc {
+                    2 => Some(true),
+                    3 => Some(false),
+                    _ => None,
+                };
+                emit_gpr_load_mem(
+                    &mut body, &mut pending_exits, &vmap, uses_fp,
+                    pc, idx, size, rt_host, sign_ext, None,
+                    |b| emit_addr_with_signed_off(b, 1, rn_host, offset),
+                );
+            }
+            fallthrough_pc = next_pc;
+            continue;
+        }
+        // GPR LDUR / STUR and pre-/post-index LDR / STR (V=0, mode != 2).
+        if (raw & 0x3F20_0000) == 0x3800_0000 {
+            let size_log2 = (raw >> 30) & 3;
+            let size = 1u64 << size_log2;
+            let opc = (raw >> 22) & 3;
+            let mode = (raw >> 10) & 3;
+            if mode == 2 || (opc == 2 && size == 8) || (opc == 3 && size >= 4) {
+                return None;
+            }
+            let rn = (raw >> 5) & 0x1F;
+            let rt = raw & 0x1F;
+            let is_wb = mode == 1 || mode == 3;
+            if is_wb && rn == rt {
+                return None;
+            }
+            body_has_mem = true;
+            let offset = sign_extend(u64::from((raw >> 12) & 0x1FF), 9);
+            let addr_off = if mode == 1 { 0 } else { offset };
+            let rn_host = regmap.map_gpr_or_sp(rn)?;
+            let rt_host = regmap.map_gpr_xzr(rt)?;
+            let wb = is_wb.then_some((rn_host, offset));
+            if opc == 0 {
+                emit_gpr_store_mem(
+                    &mut body, &mut pending_exits, &vmap, uses_fp,
+                    pc, next_pc, start_pc, block_end, idx, size, rt_host, wb,
+                    |b| emit_addr_with_signed_off(b, 1, rn_host, addr_off),
+                );
+            } else {
+                let sign_ext = match opc {
+                    2 => Some(true),
+                    3 => Some(false),
+                    _ => None,
+                };
+                emit_gpr_load_mem(
+                    &mut body, &mut pending_exits, &vmap, uses_fp,
+                    pc, idx, size, rt_host, sign_ext, wb,
+                    |b| emit_addr_with_signed_off(b, 1, rn_host, addr_off),
+                );
+            }
+            fallthrough_pc = next_pc;
+            continue;
+        }
+        // GPR register-offset LDR / STR (UXTW, UXTX, SXTW, SXTX; V=0).
+        if (raw & 0x3F20_0C00) == 0x3820_0800 {
+            let size_log2 = (raw >> 30) & 3;
+            let size = 1u64 << size_log2;
+            let opc = (raw >> 22) & 3;
+            let option = (raw >> 13) & 7;
+            if (opc == 2 && size == 8)
+                || (opc == 3 && size >= 4)
+                || !matches!(option, 2 | 3 | 6 | 7)
+            {
+                return None;
+            }
+            body_has_mem = true;
+            let scale_shift = if (raw & (1 << 12)) != 0 { size_log2 } else { 0 };
+            let rn_host = regmap.map_gpr_or_sp((raw >> 5) & 0x1F)?;
+            let rm_host = regmap.map_gpr_xzr((raw >> 16) & 0x1F)?;
+            let rt_host = regmap.map_gpr_xzr(raw & 0x1F)?;
+            let add_ext =
+                0x8B20_0000 | (rm_host << 16) | (option << 13) | (scale_shift << 10) | (rn_host << 5) | 1;
+            if opc == 0 {
+                emit_gpr_store_mem(
+                    &mut body, &mut pending_exits, &vmap, uses_fp,
+                    pc, next_pc, start_pc, block_end, idx, size, rt_host, None,
+                    |b| b.push(add_ext),
+                );
+            } else {
+                let sign_ext = match opc {
+                    2 => Some(true),
+                    3 => Some(false),
+                    _ => None,
+                };
+                emit_gpr_load_mem(
+                    &mut body, &mut pending_exits, &vmap, uses_fp,
+                    pc, idx, size, rt_host, sign_ext, None,
+                    |b| b.push(add_ext),
+                );
+            }
+            fallthrough_pc = next_pc;
+            continue;
+        }
+        // GPR literal LDR (W/X/SW; V=0).
+        if (raw & 0x3F00_0000) == 0x1800_0000 {
+            let opc = (raw >> 30) & 3;
+            if opc == 3 {
+                return None;
+            }
+            let imm = sign_extend(u64::from((raw >> 5) & 0x7_FFFF), 19) * 4;
+            let addr = if imm >= 0 {
+                pc.checked_add(imm as u64)?
+            } else {
+                pc.checked_sub(imm.unsigned_abs())?
+            };
+            body_has_mem = true;
+            let size = if opc == 1 { 8u64 } else { 4u64 };
+            let sign_ext = (opc == 2).then_some(true);
+            let rt_host = regmap.map_gpr_xzr(raw & 0x1F)?;
+            emit_gpr_load_mem(
+                &mut body, &mut pending_exits, &vmap, uses_fp,
+                pc, idx, size, rt_host, sign_ext, None,
+                |b| emit_mov_u64(b, 1, addr),
+            );
+            fallthrough_pc = next_pc;
+            continue;
+        }
+        // SIMD/FP literal LDR (S/D/Q; V=1).
+        if (raw & 0x3F00_0000) == 0x1C00_0000 {
+            let opc = (raw >> 30) & 3;
+            let size = match opc {
+                0 => 4u64,
+                1 => 8u64,
+                2 => 16u64,
+                _ => return None,
+            };
+            let imm = sign_extend(u64::from((raw >> 5) & 0x7_FFFF), 19) * 4;
+            let addr = if imm >= 0 {
+                pc.checked_add(imm as u64)?
+            } else {
+                pc.checked_sub(imm.unsigned_abs())?
+            };
+            body_has_mem = true;
+            let vt_host = vmap.alloc_v(raw & 0x1F)?;
+            emit_save_nzcv_stack(&mut body);
+            emit_pre_call_fp_save(&mut body, &vmap, uses_fp);
+            body.push(enc_ldr_x_imm(0, HOST_CTX, CTX_OFF_MEM_PTR));
+            emit_mov_u64(&mut body, 1, addr);
+            body.push(enc_str_x_imm(31, 31, SCRATCH_BUF_OFF));
+            body.push(enc_str_x_imm(31, 31, SCRATCH_BUF_OFF + 8));
+            body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
+            emit_mov_u64(&mut body, 3, size);
+            body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_READ_FN));
+            body.push(enc_blr(HOST_TMP0));
+            let fail_idx = body.len();
+            body.push(0);
+            pending_exits.push(PendingExit {
+                branch_idx: fail_idx,
+                cond: None,
+                cbnz_reg: Some(0),
+                exit_pc: pc,
+                extra_exec: idx as u32,
+                reason: JIT_EXIT_MEMORY_FAULT,
+                store_v: !uses_fp,
+            });
+            emit_post_call_fp_restore(&mut body, &vmap, uses_fp);
+            body.push(enc_ldr_q_imm(vt_host, 31, SCRATCH_BUF_OFF));
+            emit_restore_nzcv_stack(&mut body);
+            fallthrough_pc = next_pc;
+            continue;
+        }
+        // SIMD/FP LDP / STP / LDNP / STNP (S/D/Q; V=1).
+        if (raw & 0x3E00_0000) == 0x2C00_0000 {
+            let opc = (raw >> 30) & 3;
+            let byte_len = match opc {
+                0 => 4u32,
+                1 => 8u32,
+                2 => 16u32,
+                _ => return None,
+            };
+            let mode = (raw >> 23) & 3;
+            let is_load = (raw & (1 << 22)) != 0;
+            let rt1 = raw & 0x1F;
+            let rt2 = (raw >> 10) & 0x1F;
+            if is_load && rt1 == rt2 {
+                return None;
+            }
+            let offset = sign_extend(u64::from((raw >> 15) & 0x7F), 7)
+                .checked_mul(i64::from(byte_len))?;
+            let writeback = mode == 1 || mode == 3;
+            let addr_off = if mode == 1 { 0 } else { offset };
+            let rn_host = regmap.map_gpr_or_sp((raw >> 5) & 0x1F)?;
+            let vt1_host = vmap.alloc_v(rt1)?;
+            let vt2_host = vmap.alloc_v(rt2)?;
+            body_has_mem = true;
+            emit_save_nzcv_stack(&mut body);
+            emit_pre_call_fp_save(&mut body, &vmap, uses_fp);
+            if is_load {
+                for off in [0u32, 8, 16, 24] {
+                    body.push(enc_str_x_imm(31, 31, SCRATCH_BUF_OFF + off));
+                }
+                body.push(enc_ldr_x_imm(0, HOST_CTX, CTX_OFF_MEM_PTR));
+                emit_addr_with_signed_off(&mut body, 1, rn_host, addr_off);
+                body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
+                emit_mov_u64(&mut body, 3, u64::from(byte_len * 2));
+                body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_READ_FN));
+                body.push(enc_blr(HOST_TMP0));
+                let fail_idx = body.len();
+                body.push(0);
+                pending_exits.push(PendingExit {
+                    branch_idx: fail_idx,
+                    cond: None,
+                    cbnz_reg: Some(0),
+                    exit_pc: pc,
+                    extra_exec: idx as u32,
+                    reason: JIT_EXIT_MEMORY_FAULT,
+                    store_v: !uses_fp,
+                });
+                if writeback {
+                    emit_addr_with_signed_off(&mut body, rn_host, rn_host, offset);
+                }
+                emit_post_call_fp_restore(&mut body, &vmap, uses_fp);
+                body.push(enc_ldr_simd_imm(vt1_host, 31, SCRATCH_BUF_OFF, byte_len));
+                body.push(enc_ldr_simd_imm(vt2_host, 31, SCRATCH_BUF_OFF + byte_len, byte_len));
+                emit_restore_nzcv_stack(&mut body);
+            } else {
+                body.push(enc_str_simd_imm(vt1_host, 31, SCRATCH_BUF_OFF, byte_len));
+                body.push(enc_str_simd_imm(vt2_host, 31, SCRATCH_BUF_OFF + byte_len, byte_len));
+                body.push(enc_ldr_x_imm(0, HOST_CTX, CTX_OFF_MEM_PTR));
+                emit_addr_with_signed_off(&mut body, 1, rn_host, addr_off);
+                body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
+                emit_mov_u64(&mut body, 3, u64::from(byte_len * 2));
+                emit_mov_u64(&mut body, 4, start_pc);
+                emit_mov_u64(&mut body, 5, block_end);
+                body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_WRITE_FN));
+                body.push(enc_blr(HOST_TMP0));
+                body.push(enc_cmp_imm(0, 1));
+                let fault_idx = body.len();
+                body.push(0);
+                pending_exits.push(PendingExit {
+                    branch_idx: fault_idx,
+                    cond: Some(0),
+                    cbnz_reg: None,
+                    exit_pc: pc,
+                    extra_exec: idx as u32,
+                    reason: JIT_EXIT_MEMORY_FAULT,
+                    store_v: !uses_fp,
+                });
+                if writeback {
+                    emit_addr_with_signed_off(&mut body, rn_host, rn_host, offset);
+                }
+                body.push(enc_cmp_imm(0, 2));
+                let smc_idx = body.len();
+                body.push(0);
+                pending_exits.push(PendingExit {
+                    branch_idx: smc_idx,
+                    cond: Some(0),
+                    cbnz_reg: None,
+                    exit_pc: next_pc,
+                    extra_exec: (idx as u32) + 1,
+                    reason: JIT_EXIT_SMC_WRITE,
+                    store_v: !uses_fp,
+                });
+                emit_post_call_fp_restore(&mut body, &vmap, uses_fp);
+                emit_restore_nzcv_stack(&mut body);
+            }
+            fallthrough_pc = next_pc;
+            continue;
         }
         // LDP / STP W/X (opc=0 W, opc=2 X; mode=1 post, 2 signed-off, 3 pre).
         if raw & 0x3A00_0000 == 0x2800_0000 && (raw & (1 << 26)) == 0 {
@@ -1378,6 +1823,7 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
         BranchTail::Uncond { target }
             | BranchTail::Cond { target, .. }
             | BranchTail::Cbz { target, .. }
+            | BranchTail::Tbz { target, .. }
             if target == start_pc
     );
     let clears_reservation_on_exit = !matches!(tail, BranchTail::None);
@@ -1488,6 +1934,32 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
                 words.push(0);
                 let taken_label = words.len();
                 patch_cbz(&mut words, taken_idx, taken_label, rt, nonzero, is_64);
+                emit_mov_u64(&mut words, HOST_TMP0, target);
+                words.push(enc_str_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_PC));
+                let epi = words.len();
+                patch_b(&mut words, skip_idx, epi);
+                emit_epilogue(&mut words, &regmap, &vmap, uses_fp, true);
+            }
+        }
+        BranchTail::Tbz { rt, bit, target, nonzero } => {
+            words.push(enc_sub_imm(HOST_BUDGET, HOST_BUDGET, guest_len));
+            words.push(enc_add_imm(HOST_EXEC, HOST_EXEC, guest_len));
+            if self_loop {
+                let back_idx = words.len();
+                words.push(0);
+                patch_tbz(&mut words, back_idx, loop_hdr_idx, rt, bit, nonzero);
+                emit_mov_u64(&mut words, HOST_TMP0, fallthrough_pc);
+                words.push(enc_str_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_PC));
+                emit_epilogue(&mut words, &regmap, &vmap, uses_fp, true);
+            } else {
+                let taken_idx = words.len();
+                words.push(0);
+                emit_mov_u64(&mut words, HOST_TMP0, fallthrough_pc);
+                words.push(enc_str_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_PC));
+                let skip_idx = words.len();
+                words.push(0);
+                let taken_label = words.len();
+                patch_tbz(&mut words, taken_idx, taken_label, rt, bit, nonzero);
                 emit_mov_u64(&mut words, HOST_TMP0, target);
                 words.push(enc_str_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_PC));
                 let epi = words.len();
@@ -1763,27 +2235,25 @@ mod tests {
             .unwrap();
         mem.map(0x10_000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&0xD440_0000u32.to_le_bytes()))
             .unwrap();
-        // Stub at 0x50000: read_fn -> copies 16 bytes from [X1] to [X2] (or 8 if size <= 8), returns 0.
-        // Stub at 0x50020: write_fn -> copies 16 bytes from [X2] to [X1] (or 8 if size <= 8), returns 0.
+        // Stub at 0x50000: read_fn -> byte-exact copy of X3 bytes from [X1] to [X2], returns 0.
+        // Stub at 0x50020: write_fn -> byte-exact copy of X3 bytes from [X2] to [X1], returns 0.
         // Stub at 0x50040: atomic_fn -> LDADD X (old = [X1]; [X1] = old + X2; [X7] = old; return 0).
         let mut stub_words = [0xD503_201Fu32; 24];
-        stub_words[0] = 0xF940_0029; // LDR X9, [X1]
-        stub_words[1] = 0xF900_0049; // STR X9, [X2]
-        stub_words[2] = 0xF100_407F; // CMP X3, #16
-        stub_words[3] = 0x5400_0061; // B.NE +3
-        stub_words[4] = 0xF940_0429; // LDR X9, [X1, #8]
-        stub_words[5] = 0xF900_0449; // STR X9, [X2, #8]
-        stub_words[6] = 0xAA1F_03E0; // MOV X0, XZR
-        stub_words[7] = 0xD65F_03C0; // RET
+        stub_words[0] = 0xB400_00A3; // CBZ X3, +5
+        stub_words[1] = 0x3840_1429; // LDRB W9, [X1], #1
+        stub_words[2] = 0x3800_1449; // STRB W9, [X2], #1
+        stub_words[3] = 0xD100_0463; // SUB X3, X3, #1
+        stub_words[4] = 0xB5FF_FFA3; // CBNZ X3, -3
+        stub_words[5] = 0xAA1F_03E0; // MOV X0, XZR
+        stub_words[6] = 0xD65F_03C0; // RET
 
-        stub_words[8] = 0xF940_0049; // LDR X9, [X2]
-        stub_words[9] = 0xF900_0029; // STR X9, [X1]
-        stub_words[10] = 0xF100_407F; // CMP X3, #16
-        stub_words[11] = 0x5400_0061; // B.NE +3
-        stub_words[12] = 0xF940_0449; // LDR X9, [X2, #8]
-        stub_words[13] = 0xF900_0429; // STR X9, [X1, #8]
-        stub_words[14] = 0xAA1F_03E0; // MOV X0, XZR
-        stub_words[15] = 0xD65F_03C0; // RET
+        stub_words[8] = 0xB400_00A3; // CBZ X3, +5
+        stub_words[9] = 0x3840_1449; // LDRB W9, [X2], #1
+        stub_words[10] = 0x3800_1429; // STRB W9, [X1], #1
+        stub_words[11] = 0xD100_0463; // SUB X3, X3, #1
+        stub_words[12] = 0xB5FF_FFA3; // CBNZ X3, -3
+        stub_words[13] = 0xAA1F_03E0; // MOV X0, XZR
+        stub_words[14] = 0xD65F_03C0; // RET
 
         stub_words[16] = 0xF940_0029; // LDR X9, [X1]
         stub_words[17] = 0xF900_00E9; // STR X9, [X7]
@@ -2003,5 +2473,104 @@ mod tests {
         assert_eq!(cpu.state.x[0], 1);
         assert_eq!(read_u64(&mem, ctx_addr + 16), 1000);
         assert_eq!(read_u64(&mem, 0x40_100), 1077);
+    }
+
+    #[test]
+    fn self_hosting_oracle_executes_logical_imm_ext_add_div_shift_clz_and_tbnz_loop() {
+        let guest_words: [u32; 6] = [
+            0xB240_0FE0, // ORR  X0, XZR, #0xF
+            0x927C_EC3F, // AND  SP, X1, #~0xF
+            0x8B22_4BFF, // ADD  SP, SP, W2, UXTW #2
+            0x9AC4_0823, // UDIV X3, X1, X4
+            0x9AC0_2064, // LSLV X4, X3, X0
+            0xDAC0_1085, // CLZ  X5, X4
+        ];
+        let compiled = compile_block_to_arm64(0x10_000, &guest_words).expect("must compile");
+        let (mut mem, mut cpu, ctx_addr) = setup_oracle(&compiled.words, 0x40_400, 100);
+        mem.write(ctx_addr + 8, &0x40_507u64.to_le_bytes()).unwrap(); // X1
+        mem.write(ctx_addr + 16, &3u64.to_le_bytes()).unwrap(); // X2
+        mem.write(ctx_addr + 32, &0x100u64.to_le_bytes()).unwrap(); // X4
+        assert_eq!(cpu.run_slice(&mut mem, 4000), CpuExit::Halted);
+        assert_eq!(cpu.state.x[0], 6);
+        assert_eq!(read_u64(&mem, ctx_addr + u64::from(CTX_OFF_SP)), 0x40_50C);
+        let expected_x3 = 0x40_507u64 / 0x100u64;
+        let expected_x4 = expected_x3 << 15;
+        assert_eq!(read_u64(&mem, ctx_addr + 24), expected_x3);
+        assert_eq!(read_u64(&mem, ctx_addr + 32), expected_x4);
+        assert_eq!(read_u64(&mem, ctx_addr + 40), u64::from(expected_x4.leading_zeros()));
+
+        // TBNZ self-loop: X0 starts at 6 (0b110), decrements until bit 2 clears (X0 == 3).
+        let loop_words: [u32; 2] = [
+            0xD100_0400, // SUB  X0, X0, #1
+            0x3717_FFE0, // TBNZ X0, #2, .-4
+        ];
+        let loop_compiled = compile_block_to_arm64(0x10_000, &loop_words).expect("must compile");
+        let (mut mem2, mut cpu2, ctx2) = setup_oracle(&loop_compiled.words, 0x40_400, 100);
+        mem2.write(ctx2, &6u64.to_le_bytes()).unwrap();
+        assert_eq!(cpu2.run_slice(&mut mem2, 4000), CpuExit::Halted);
+        assert_eq!(cpu2.state.x[0], 6); // 3 iterations x 2 guest instructions
+        assert_eq!(read_u64(&mem2, ctx2), 3);
+    }
+
+    #[test]
+    fn self_hosting_oracle_executes_pre_post_ldur_stur_signed_and_reg_offset() {
+        let guest_words: [u32; 6] = [
+            0xF81F_0FFE, // STR   X30, [SP, #-16]!
+            0xB81F_C001, // STUR  W1, [X0, #-4]
+            0x3980_0002, // LDRSB X2, [X0, #0]
+            0x79C0_0403, // LDRSH W3, [X0, #2]
+            0xF861_7804, // LDR   X4, [X0, X1, LSL #3]
+            0xF841_07FE, // LDR   X30, [SP], #16
+        ];
+        let compiled = compile_block_to_arm64(0x10_000, &guest_words).expect("must compile");
+        let (mut mem, mut cpu, ctx_addr) = setup_oracle(&compiled.words, 0x40_400, 100);
+        mem.write(ctx_addr, &0x40_200u64.to_le_bytes()).unwrap(); // X0
+        mem.write(ctx_addr + 8, &2u64.to_le_bytes()).unwrap(); // X1
+        mem.write(ctx_addr + 30 * 8, &0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes())
+            .unwrap(); // X30
+        mem.write(0x40_200, &[0xFEu8]).unwrap(); // -2i8
+        mem.write(0x40_202, &0xFFF0u16.to_le_bytes()).unwrap(); // -16i16
+        mem.write(0x40_210, &0x1122_3344_5566_7788u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(cpu.run_slice(&mut mem, 12_000), CpuExit::Halted);
+        assert_eq!(cpu.state.x[0], 6);
+        assert_eq!(read_u64(&mem, ctx_addr + u64::from(CTX_OFF_SP)), 0x40_400);
+        assert_eq!(read_u64(&mem, 0x40_3F0), 0xDEAD_BEEF_CAFE_BABE);
+        assert_eq!(read_u32(&mem, 0x40_1FC), 2);
+        assert_eq!(read_u64(&mem, ctx_addr + 16), (-2i64) as u64);
+        assert_eq!(read_u64(&mem, ctx_addr + 24), 0xFFFF_FFF0);
+        assert_eq!(read_u64(&mem, ctx_addr + 32), 0x1122_3344_5566_7788);
+        assert_eq!(read_u64(&mem, ctx_addr + 30 * 8), 0xDEAD_BEEF_CAFE_BABE);
+    }
+
+    #[test]
+    fn self_hosting_oracle_executes_simd_ldp_stp_q_and_literal_ldr() {
+        let v0 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10u128;
+        let v1 = 0xF1F2_F3F4_F5F6_F7F8_A1A2_A3A4_A5A6_A7A8u128;
+        let guest_words: [u32; 4] = [
+            0xADBF_07E0, // STP Q0, Q1, [SP, #-32]!
+            0xACC1_0FE2, // LDP Q2, Q3, [SP], #32
+            0x5800_0800, // LDR X0, +0x100 (0x40_108)
+            0x1C00_0824, // LDR S4, +0x104 (0x40_110)
+        ];
+        let compiled = compile_block_to_arm64(0x40_000, &guest_words).expect("must compile");
+        let (mut mem, mut cpu, ctx_addr) = setup_oracle(&compiled.words, 0x40_400, 100);
+        mem.write(ctx_addr + u64::from(CTX_OFF_V), &v0.to_le_bytes())
+            .unwrap();
+        mem.write(ctx_addr + u64::from(CTX_OFF_V + 16), &v1.to_le_bytes())
+            .unwrap();
+        mem.write(0x40_108, &0x0123_4567_89AB_CDEFu64.to_le_bytes())
+            .unwrap();
+        mem.write(0x40_110, &3.5f32.to_bits().to_le_bytes())
+            .unwrap();
+        assert_eq!(cpu.run_slice(&mut mem, 16_000), CpuExit::Halted);
+        assert_eq!(cpu.state.x[0], 4);
+        assert_eq!(read_u64(&mem, ctx_addr + u64::from(CTX_OFF_SP)), 0x40_400);
+        assert_eq!(read_u128(&mem, 0x40_3E0), v0);
+        assert_eq!(read_u128(&mem, 0x40_3F0), v1);
+        assert_eq!(read_u128(&mem, ctx_addr + u64::from(CTX_OFF_V + 2 * 16)), v0);
+        assert_eq!(read_u128(&mem, ctx_addr + u64::from(CTX_OFF_V + 3 * 16)), v1);
+        assert_eq!(read_u64(&mem, ctx_addr), 0x0123_4567_89AB_CDEF);
+        assert_eq!(read_u128(&mem, ctx_addr + u64::from(CTX_OFF_V + 4 * 16)), u128::from(3.5f32.to_bits()));
     }
 }

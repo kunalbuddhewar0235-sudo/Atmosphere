@@ -429,3 +429,24 @@ This file records verified repository state and explicit gaps; it is not evidenc
   - `rust/peanuts-graphics-core/src/a64_ext.rs` & `rust/peanuts-graphics-core/src/a64_simd_lse.rs`: fixed latent bit-26 (`V`) mask bug uncovered by the Step 10b self-hosting oracle (`0x3B...` -> `0x3F...` on `a64_ext.rs` lines 547, 622, 641, 680 and `a64_simd_lse.rs` line 913). Previously `LDR Q` / `STR Q` was intercepted by the signed integer load matcher and executed as `LDRSB` (clobbering GPR `Rt`, e.g. zeroing `X19` on `LDR Q19`), leaving all SIMD/FP `LDR`/`STR` handlers in `a64_ext.rs` unreachable.
 - **Validation:** host `cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --offline --locked --lib -- --quiet` passed (**`1101 passed; 0 failed`**, `0.49s`, exact 18 pre-existing warnings, zero new warnings).
 - **Honest scope boundary:** Full ARM64 JIT compilation inside `peanuts-android-shell` and Android APK packaging are validated in GitHub Actions CI. Physical **Nothing Phone 3a (A059)** runtime testing (Switch 1 home UI, Turnip Adreno 810 driver, AAudio output, live title boot, and `mmap(RW)->mprotect(RX)` W^X execution on Android 17) remains untested on real hardware.
+
+## Step 11 high-frequency pure-Rust ARM64 JIT coverage expansion — 2026-12-25
+
+- **Branch:** `rust/step-11-a64-jit-coverage` (stacked on `46eac68e` / PR #449, targeting `android/accelerated-integration-staging`). PR #449 passed all CI checks (run `51719493462`, 3/3 pass, APK `4,312,969` bytes).
+- **Changes (pure Rust, zero new crates, zero C++/Dynarmic dependency):**
+  - `rust/peanuts-graphics-core/src/a64_jit_arm64.rs`:
+    - Expanded `SCRATCH_BUF_OFF` (`SP+96..128`) to 32 bytes for `LDP`/`STP Q` while keeping `FRAME_BYTES = 160` (`SAVED_NZCV_OFF = 128`, `SAVED_FPCR_OFF = 136`, `SAVED_FPSR_OFF = 144`).
+    - Added reusable `emit_gpr_load_mem()` / `emit_gpr_store_mem()` trampoline helpers (supporting sign extension via `SBFM` and transactional writeback) plus `enc_tbz()`/`patch_tbz()` and `enc_ldr_simd_imm()`/`enc_str_simd_imm()` (`S`/`D`/`Q`).
+    - Added native lowering for:
+      - `AND`/`ORR`/`EOR`/`ANDS` bitmask immediate (validated with `a64_ext::decode_bit_masks`, `SP` destination when `opc != 3`).
+      - `ADD`/`SUB`/`ADDS`/`SUBS` extended register (`SP` on `rn` and `!set_flags` `rd`).
+      - 2-source `UDIV`/`SDIV`/`LSLV`/`LSRV`/`ASRV`/`RORV` and 1-source `RBIT`/`REV16`/`REV32`/`REV`/`CLZ`/`CLS`.
+      - `TBZ`/`TBNZ` exits and budget-bounded self-loops (`BranchTail::Tbz`).
+      - Unsigned-immediate signed GPR loads (`LDRSB`/`LDRSH`/`LDRSW`, `V=0`).
+      - `LDUR`/`STUR` and pre-/post-index GPR `LDR`/`STR` (`B`/`H`/`W`/`X`/`SB`/`SH`/`SW`, `V=0`, `mode != 2`).
+      - Register-offset GPR `LDR`/`STR` (`UXTW`/`UXTX`/`SXTW`/`SXTX`, `V=0`).
+      - Literal `LDR` (`W`/`X`/`SW` and `S`/`D`/`Q`).
+      - SIMD/FP `LDP`/`STP`/`LDNP`/`STNP` (`S`/`D`/`Q`), tracked in `prescan_vregs()`.
+    - Upgraded `setup_oracle` `read_fn`/`write_fn` stubs to byte-exact copy loops and added 3 self-hosting oracle tests covering all new instruction families.
+- **Validation:** host `cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --offline --locked --lib -- --quiet` passed (**`1104 passed; 0 failed`**, `0.47s`, exact 18 pre-existing warnings, zero new warnings).
+- **Honest scope boundary:** Full ARM64 build and APK packaging run in GitHub Actions CI. Remaining major items before real-game playability on **Nothing Phone 3a (A059)**: direct host-mapped guest RAM fastpath for JIT loads/stores (removing trampoline overhead per memory op on Snapdragon 7s Gen 3), additional verified Horizon OS boot services (`lm`, `time:a`/`s`/`r`, `vi:m`/`s`, `aoc:u`, `pctl`, `nifm:u`), revision-verified `audren:u` wire offsets, and physical A059 hardware testing.
