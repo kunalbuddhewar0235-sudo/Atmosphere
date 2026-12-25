@@ -523,3 +523,30 @@ This file records verified repository state and explicit gaps; it is not evidenc
 - Keep the 4 GiB hard guest-memory ceiling, 1 GiB default logical title budget, bounded reads, native game resolution, and native game frame cadence. Do not add downscaling, frame generation, FPS unlocking, proprietary firmware/keys, or copyrighted ROM fixtures.
 - **Priority 1 is not complete.** Do not start or expand shader-coverage, CPU/Horizon, input/audio, launcher, or device-optimization priorities. After exact-head CI and the real guest draw/present proof pass, integrate into staging and verify post-merge CI before declaring completion.
 - **Next action:** inspect #5446/#5447 to completion; fix any exact-head failure on this same focused Priority 1 branch, then rerun all required workflows before the integration gate.
+
+## Priority 1 follow-up — 2026-12-26 latest verified state
+
+### Active integration refs
+- **Active PR:** #454, still draft/open, targeting `android/accelerated-integration-staging`.
+- **Staging base:** `74084f4de4cea668878e3e15f9dff33841e7541a`; staging was not modified.
+- **Latest branch head at this update:** `d1f69b7af3b2d544c9de33068a7802bff96b01df` (CI readiness-report correction). Latest code-bearing commit remains `e9b7d4600b59bb507d6167185acdb4282a04fbc9`.
+
+### New fixes since the prior handoff
+- **Ticket generation fallback:** fake-signed common tickets with zero master-key-revision/generation field and an all-`0xff` signature prefix can recover the key generation from `rights_id[15]` for generations >= 3; the key resolver converts that generation to the titlekek/master-key revision (generation minus one). Normal signed tickets continue using their ticket field. The fallback is limited to the unverified package-ticket path; authenticated-ticket resolution remains separate.
+- **Title-key precedence:** a missing `title.keys` mapping may fall back to the embedded ticket, but malformed/duplicate matching mappings now fail rather than being silently bypassed.
+- **GPFIFO2 hardware format:** `NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT` now uses a dedicated dword-address/LENGTH decoder; the end-to-end NvDrv/Maxwell/syncpoint fixture submits hardware-format entries. The decoder supports the currently implemented USER/MAIN/PROCEED pushbuffer form and plain NOP only. Conditional fetch, privileged mode, subroutine level, sync-wait and unsupported control opcodes remain fail-closed.
+- **NCA diagnostics:** filesystem integrity failures retain the precise error code, verified-block count and mismatch block index. The older A059 log's generic `IntegrityNotVerified` cannot be retrospectively reclassified; a fresh log from the new APK is required.
+- **CI report accuracy:** `.github/workflows/peanuts-unified-runtime.yml` was corrected to describe the source-level GM20B guest graphics/render/present path for the supported subset. The report still explicitly separates this from broad NVN/shader coverage and physical-device proof.
+
+### Validation and artifact
+- Code-bearing head `e9b7d4600b59bb507d6167185acdb4282a04fbc9` passed both exact-head push run #5450 (`51864980485`) and PR run #5451 (`51864986014`): host tests, production library, host static library, shader compiler, Android ARM64 core, NativeActivity ARM64 library/entry points, full debug APK assembly, JNI/manifest verification and artifact upload all succeeded.
+- Uploaded CI artifact: `peanuts-atmosphere-debug-apk-arm64.zip`, artifact ID `17879661181`, SHA-256 `dc15beefe085ebfc8fc1c72d3f08fea9eaedf35aa8df6ee37a5c368c31fbed69`. Extracted APK SHA-256: `b8f98fb893a9886f2d6a37ae8d8aaa86c9d9e796189888e25f9b149e4b359281`. All six native shared libraries inside the APK were independently confirmed ELF64/AArch64.
+- The later report-only commit `d1f69b7` and this handoff update are documentation changes; require their own exact-head workflow result before merging.
+
+### Priority 1 still not complete
+- The fake-ticket correction is a **likely root-cause fix**, not yet confirmed against the actual Luigi's Mansion 3 NSP/ticket on the A059. No newer device log proves title NCA integrity now passes.
+- No physical A059 run yet proves the guest title creates a draw, emits a Vulkan guest frame, presents it on screen, and retires its real fence/syncpoint. The existing offscreen Adreno 810 triangle/texture/fence diagnostics are not this proof.
+- A lawful synthetic fixture still needs to prove the entire path from NvDrv submission through actual shader/resource staging, Vulkan command recording, queue submission, presentation, fence retirement and syncpoint completion.
+- GM20B translation is limited to validated vertex/fragment ISA/SPH features; broader Maxwell/NVN opcodes and stages remain unsupported. Full guest GPU MMU/page-table/residency semantics, complete NvDrv/HIPC/TIPC/transfer-memory services, RomFS/IVFC and the full update/DLC/content graph remain gaps. Vulkan per-buffer memory allocation still needs pooling/suballocation.
+- Keep PR #454 draft until exact-head CI is green and the physical-device/synthetic end-to-end gates are recorded. Do not merge staging or declare commercial-game compatibility from build success alone.
+
