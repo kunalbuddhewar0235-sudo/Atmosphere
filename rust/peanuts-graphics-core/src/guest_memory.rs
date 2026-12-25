@@ -1475,6 +1475,50 @@ impl GuestMemory {
         self.read_revision(address, length)
     }
 
+    /// Return a region generation for a mapped range without requiring read
+    /// permission. This is used by GPU write-only mappings while retaining
+    /// the same stale-region protection as readable snapshots.
+    pub fn mapped_region_revision(
+        &self,
+        expected: GuestMemoryRegionIdentity,
+        address: u64,
+        length: usize,
+    ) -> Result<u64, MemoryError> {
+        if self.mapped_region_identity(address, length)? != expected {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        let revision = self.regions.get(&expected.base)
+            .ok_or(MemoryError::MissingMapping)?.write_version;
+        if revision == 0 {
+            return Err(MemoryError::VersionExhausted);
+        }
+        Ok(revision)
+    }
+
+    /// Commit a write to the exact mapping generation and return the new
+    /// region revision. Write permission is checked by the write operation;
+    /// no read permission is required to obtain the post-write revision.
+    pub fn write_with_revision_in_region(
+        &mut self,
+        expected: GuestMemoryRegionIdentity,
+        address: u64,
+        input: &[u8],
+    ) -> Result<u64, MemoryError> {
+        if input.is_empty() {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.mapped_region_identity(address, input.len())? != expected {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        self.write(address, input)?;
+        let revision = self.regions.get(&expected.base)
+            .ok_or(MemoryError::MissingMapping)?.write_version;
+        if revision == 0 {
+            return Err(MemoryError::VersionExhausted);
+        }
+        Ok(revision)
+    }
+
     pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
         if let Some((base, region_offset)) =
             self.single_span_region(address, output.len(), true, false, false)?

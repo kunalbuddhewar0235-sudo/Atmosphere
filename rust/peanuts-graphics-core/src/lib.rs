@@ -18,6 +18,7 @@ pub mod submission_tracker;
 pub mod resource_registry;
 pub mod maxwell_pushbuffer;
 pub mod maxwell_render_state;
+pub mod maxwell_render_target;
 pub mod maxwell_b_state_core;
 pub mod maxwell_command_processor;
 pub mod maxwell_draw_validation;
@@ -37,6 +38,10 @@ pub mod maxwell_sph;
 pub mod maxwell_gm20b_graphics;
 pub mod maxwell_shader_spirv;
 pub mod maxwell_graphics_spirv;
+pub mod maxwell_texture_desc;
+pub mod maxwell_texture_upload;
+pub mod maxwell_texture_state;
+pub mod maxwell_guest_texture_resources;
 pub mod maxwell_vulkan_graphics_pipeline;
 pub mod maxwell_vulkan_shader;
 pub mod maxwell_vulkan_shader_cache;
@@ -170,6 +175,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && resource_registry::abi_self_check()
             && maxwell_pushbuffer::abi_self_check()
             && maxwell_render_state::abi_self_check()
+            && maxwell_render_target::abi_self_check()
             && maxwell_b_state_core::abi_self_check()
             && maxwell_command_processor::abi_self_check()
             && maxwell_draw_validation::abi_self_check()
@@ -189,6 +195,10 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_gm20b_graphics::abi_self_check()
             && maxwell_shader_spirv::abi_self_check()
             && maxwell_graphics_spirv::abi_self_check()
+            && maxwell_texture_desc::abi_self_check()
+            && maxwell_texture_upload::abi_self_check()
+            && maxwell_texture_state::abi_self_check()
+            && maxwell_guest_texture_resources::abi_self_check()
             && maxwell_vulkan_graphics_pipeline::abi_self_check()
             && maxwell_vulkan_shader::abi_self_check()
             && maxwell_vulkan_shader_cache::abi_self_check()
