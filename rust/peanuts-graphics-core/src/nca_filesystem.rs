@@ -242,11 +242,10 @@ pub(crate) fn resolve_package_title_key_with_source(
         match resolve_title_key(title_keys, rights_id) {
             Ok(key) => return Ok((key, "title.keys")),
             Err(TitleKeyLookupError::Missing) if package.is_some() => {}
-            Err(err) => {
-                if package.is_none() {
-                    return Err(NcaFilesystemOpenError::TitleKeyLookup(err));
-                }
-            }
+            // Only an absent mapping may fall back to an embedded ticket.
+            // Malformed or duplicate matching entries must never be silently
+            // bypassed by resolving a second, ambiguous key source.
+            Err(err) => return Err(NcaFilesystemOpenError::TitleKeyLookup(err)),
         }
     }
     let Some(pkg) = package else {

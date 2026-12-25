@@ -15,7 +15,7 @@ use zeroize::Zeroize;
 
 use crate::{
     nca_crypto::{aes128_decrypt_block, SecretKey16},
-    ticket::TicketTitleKeyType,
+    ticket::{ParsedTicket, TicketTitleKeyType},
     ticket_pki::AuthenticatedTicket,
 };
 
@@ -190,6 +190,25 @@ fn resolve_ticket_common_key(
     result
 }
 
+/// Compatibility rule used by Switch ticket importers for fake-signed
+/// tickets: if common_key_id is zero and the signature begins with eight
+/// 0xff bytes, Rights-ID byte 15 carries the key generation for generations
+/// >= 3. This is deliberately restricted to unverified package-ticket
+/// fallback. Authenticated tickets continue to use their signed common_key_id.
+fn common_key_generation_from_parsed_ticket(ticket: &ParsedTicket<'_>) -> u8 {
+    let common_key_id = ticket.common_key_id();
+    if common_key_id == 0
+        && ticket.signature().get(..8)
+            .is_some_and(|prefix| prefix.iter().all(|byte| *byte == 0xff))
+    {
+        let rights_id_generation = ticket.rights_id()[15];
+        if rights_id_generation >= 0x03 {
+            return rights_id_generation;
+        }
+    }
+    common_key_id
+}
+
 /// Decrypt the 16-byte encrypted common title key from an authenticated ES
 /// ticket. The ticket must have passed certificate-chain and signature checks.
 /// The returned AES-128 content key is zeroized on drop.
@@ -209,7 +228,8 @@ pub(crate) fn decrypt_common_ticket_title_key_from_parsed(
     let encrypted_title_key = ticket
         .encrypted_common_title_key()
         .ok_or(TicketKeyError::MissingCommonTitleKey)?;
-    let revision = master_key_revision_from_common_key_id(ticket.common_key_id());
+    let common_key_generation = common_key_generation_from_parsed_ticket(ticket);
+    let revision = master_key_revision_from_common_key_id(common_key_generation);
     let titlekek = resolve_ticket_common_key(key_file_contents, revision)?;
 
     // The ticket carries one AES block. Do not decrypt or materialize any
@@ -523,6 +543,55 @@ mod tests {
             decrypt_personalized_title_key_block(&short_ciphertext, &key_file).err(),
             Some(TicketKeyError::PersonalizedTitleKeyDecryptionFailed)
         );
+    }
+
+    fn make_parsed_common_ticket(
+        common_key_id: u8,
+        signature_prefix: [u8; 8],
+        rights_id_generation: u8,
+    ) -> Vec<u8> {
+        use crate::ticket::{TicketSignatureType, TICKET_BODY_SIZE};
+
+        let signature_type = TicketSignatureType::Rsa2048Sha256;
+        let body_offset = signature_type.envelope_size();
+        let mut bytes = vec![0u8; body_offset + TICKET_BODY_SIZE];
+        bytes[..4].copy_from_slice(&signature_type.raw_value().to_le_bytes());
+        bytes[4..12].copy_from_slice(&signature_prefix);
+        let body = &mut bytes[body_offset..];
+        body[0x140] = crate::ticket::TICKET_FORMAT_VERSION;
+        body[0x141] = TicketTitleKeyType::Aes128Cbc.raw_value();
+        body[0x145] = common_key_id;
+        body[0x160..0x170].fill(0x11);
+        body[0x16f] = rights_id_generation;
+        bytes
+    }
+
+    #[test]
+    fn fake_signed_zero_common_key_id_uses_rights_id_generation() {
+        let bytes = make_parsed_common_ticket(0, [0xff; 8], 0x0e);
+        let ticket = crate::ticket::parse_ticket(&bytes).unwrap();
+        assert_eq!(common_key_generation_from_parsed_ticket(&ticket), 0x0e);
+        assert_eq!(
+            master_key_revision_from_common_key_id(
+                common_key_generation_from_parsed_ticket(&ticket)
+            ),
+            0x0d
+        );
+    }
+
+    #[test]
+    fn genuine_signature_or_low_rights_id_generation_keeps_ticket_common_key_id() {
+        let signed = make_parsed_common_ticket(0, [0x5a; 8], 0x0e);
+        let ticket = crate::ticket::parse_ticket(&signed).unwrap();
+        assert_eq!(common_key_generation_from_parsed_ticket(&ticket), 0);
+
+        let legacy_fake = make_parsed_common_ticket(0, [0xff; 8], 0x02);
+        let ticket = crate::ticket::parse_ticket(&legacy_fake).unwrap();
+        assert_eq!(common_key_generation_from_parsed_ticket(&ticket), 0);
+
+        let explicit_generation = make_parsed_common_ticket(0x0f, [0xff; 8], 0x0e);
+        let ticket = crate::ticket::parse_ticket(&explicit_generation).unwrap();
+        assert_eq!(common_key_generation_from_parsed_ticket(&ticket), 0x0f);
     }
 
     #[test]
