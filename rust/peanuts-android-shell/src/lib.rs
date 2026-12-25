@@ -33,6 +33,8 @@ use peanuts_graphics_core::maxwell_sm53_fadd::{
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
 #[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_texture_upload::{TextureDeviceCapabilities, VulkanTextureCache};
+#[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
     GuestBufferUploadSpec, MaxwellBringupTriangleFixture, NativeGpuBufferBinding,
     StagedGraphicsDrawBatch, StagedGraphicsDraw, VulkanGraphicsDrawExecutor,
@@ -568,6 +570,9 @@ struct ActiveVulkanWindow {
     frame_coordinator: LiveTitleFrameCoordinator,
     graphics_executor: Option<VulkanGraphicsDrawExecutor>,
     bringup_batch: Option<StagedGraphicsDrawBatch>,
+    // Dropped before VulkanAndroidDevice so all cached VkImages/views/samplers
+    // are destroyed while their VkDevice remains alive.
+    texture_cache: Option<VulkanTextureCache>,
     guest_buffer_upload_cache: GuestGpuUploadCache,
     next_gpu_memory_submission_serial: u64,
     pending_gpu_memory_submission_serial: Option<u64>,
@@ -587,7 +592,7 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
             error,
         } => {
             eprintln!(
-                "Peanuts Vulkan fence wait failed for session {session_handle} ({submission_count} submissions cancelled without advancing syncpoints): {error}"
+                "Peanuts Vulkan fence wait failed for session {session_handle} ({submission_count} submissions retained until fence retirement can be retried): {error}"
             );
         }
         FrameRetireOutcome::BackendError {
@@ -677,7 +682,7 @@ pub fn android_main(app: AndroidApp) {
                                 }
                                 let width = window.width().max(0) as u32;
                                 let height = window.height().max(0) as u32;
-                                match gpu.create_or_resize_swapchain(width, height) {
+                                match gpu.create_or_resize_swapchain_with_depth(width, height, true) {
                                     Ok(swapchain) => {
                                         eprintln!(
                                             "Peanuts Vulkan initialized: {}; swapchain {}x{} with {} images",
@@ -701,6 +706,13 @@ pub fn android_main(app: AndroidApp) {
                                         None
                                     }
                                 };
+                                let texture_cache = match gpu.create_texture_cache() {
+                                    Ok(cache) => Some(cache),
+                                    Err(error) => {
+                                        eprintln!("Peanuts Vulkan guest texture cache unavailable: {error:?}");
+                                        None
+                                    }
+                                };
                                 let initial_upload = bringup_batch
                                     .as_ref()
                                     .map_or(4096, |batch| batch.staging_bytes.len() as u64);
@@ -717,6 +729,7 @@ pub fn android_main(app: AndroidApp) {
                                     frame_coordinator: LiveTitleFrameCoordinator::new(),
                                     graphics_executor,
                                     bringup_batch,
+                                    texture_cache,
                                     guest_buffer_upload_cache: GuestGpuUploadCache::default(),
                                     next_gpu_memory_submission_serial: 1,
                                     pending_gpu_memory_submission_serial: None,
@@ -752,7 +765,7 @@ pub fn android_main(app: AndroidApp) {
                         log_retire_outcome(retire_active_frame(active, &mut backend));
                         let err = active
                             ._gpu
-                            .create_or_resize_swapchain(width, height)
+                            .create_or_resize_swapchain_with_depth(width, height, true)
                             .err()
                             .map(|error| format!("{error:?}"));
                         // create_or_resize_swapchain calls device_wait_idle before replacing
@@ -801,14 +814,16 @@ pub fn android_main(app: AndroidApp) {
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
                 let mut live_stage_failed = false;
+                let texture_caps = active._gpu.texture_device_capabilities();
                 let live_present = match active
                     .frame_coordinator
-                    .prepare_next_batch(&graphics_limits, &mut backend)
+                    .prepare_next_batch_with_caps(&graphics_limits, &texture_caps, &mut backend)
                 {
-                    Ok(Some(live_batch)) => {
-                        // Detach the staged batch from the coordinator borrow so
-                        // the shell can safely update native GPU pins/cache state.
+                    Ok(Some((live_batch, draw_resources))) => {
+                        // Detach the staged payload from the coordinator borrow
+                        // before updating texture/native-buffer caches or recording Vulkan.
                         let live_batch = live_batch.clone();
+                        let draw_resources = draw_resources.to_vec();
                         if active.in_flight_gpu_memory_submission_serial.is_some()
                             || active.frame_coordinator.has_in_flight()
                         {
@@ -819,8 +834,13 @@ pub fn android_main(app: AndroidApp) {
                                 Ok(native_bindings) => {
                                     let result = match active.graphics_executor.as_mut() {
                                         Some(executor) => Some(
-                                            active._gpu.present_graphics_draws_with_native_buffers_tracked(
-                                                clear, executor, &live_batch, &native_bindings,
+                                            active._gpu.present_graphics_draws_with_resources_and_native_buffers_tracked(
+                                                clear,
+                                                executor,
+                                                active.texture_cache.as_mut(),
+                                                &live_batch,
+                                                &draw_resources,
+                                                &native_bindings,
                                             )
                                         ),
                                         None if live_batch.draws.is_empty() => {
