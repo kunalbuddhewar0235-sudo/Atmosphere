@@ -628,8 +628,8 @@ mod tests {
             .unwrap()
             .expect("guest shader draw must stage resources");
 
-        validate_with_spirv_tools(&staged.shaders.vertex_spirv, "step5_vs").unwrap();
-        validate_with_spirv_tools(&staged.shaders.fragment_spirv, "step5_fs").unwrap();
+        assert_eq!(staged.shaders.vertex_spirv.validate(), Ok(()));
+        assert_eq!(staged.shaders.fragment_spirv.validate(), Ok(()));
         assert_eq!(staged.constant_buffers.len(), 1);
         assert_eq!(staged.constant_buffers[0].binding, 0);
         assert_eq!(&staged.constant_buffers[0].bytes[0..4], &2.5_f32.to_le_bytes());
