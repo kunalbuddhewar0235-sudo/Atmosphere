@@ -577,10 +577,129 @@ mod android {
         transfer: GuestRenderTargetTransferBuffer,
     }
 
+    /// Split guest depth/stencil data into Vulkan's separate buffer planes.
+    /// D24S8 uses a 32-bit depth plane plus one stencil byte per texel; D32S8
+    /// uses a 32-bit float plane plus one stencil byte and guest padding.
+    fn split_guest_depth_stencil_planes(
+        snapshot: &GuestDepthTargetMemorySnapshot,
+        width: u32,
+        height: u32,
+    ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), vk::Result> {
+        let pixels = usize::try_from(width)
+            .ok().and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+        let format = snapshot.target.format.vk_format;
+        let (guest_stride, depth_bytes, stencil_offset) = match format {
+            vk::Format::D16_UNORM => (2usize, 2usize, None),
+            vk::Format::D32_SFLOAT => (4, 4, None),
+            vk::Format::D24_UNORM_S8_UINT => (4, 4, Some(3)),
+            vk::Format::D32_SFLOAT_S8_UINT => (8, 4, Some(4)),
+            vk::Format::S8_UINT => (1, 0, Some(0)),
+            _ => return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
+        };
+        let expected = pixels.checked_mul(guest_stride)
+            .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+        if snapshot.linear_bytes.len() != expected {
+            return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+        }
+        let depth_plane = if depth_bytes != 0 {
+            let length = pixels.checked_mul(depth_bytes)
+                .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            let mut plane = Vec::new();
+            plane.try_reserve_exact(length)
+                .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            plane.resize(length, 0);
+            for pixel in 0..pixels {
+                let src = pixel * guest_stride;
+                let dst = pixel * depth_bytes;
+                plane[dst..dst + depth_bytes]
+                    .copy_from_slice(&snapshot.linear_bytes[src..src + depth_bytes]);
+            }
+            Some(plane)
+        } else {
+            None
+        };
+        let stencil_plane = if let Some(offset) = stencil_offset {
+            let mut plane = Vec::new();
+            plane.try_reserve_exact(pixels)
+                .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            plane.resize(pixels, 0);
+            for pixel in 0..pixels {
+                plane[pixel] = snapshot.linear_bytes[pixel * guest_stride + offset];
+            }
+            Some(plane)
+        } else {
+            None
+        };
+        // Vulkan's D24 depth aspect copies a 32-bit X8_D24 word; its upper
+        // byte is undefined, so clear it independently from the stencil plane.
+        let mut depth_plane = depth_plane;
+        if format == vk::Format::D24_UNORM_S8_UINT {
+            if let Some(plane) = depth_plane.as_mut() {
+                for pixel in 0..pixels { plane[pixel * 4 + 3] = 0; }
+            }
+        }
+        Ok((depth_plane, stencil_plane))
+    }
+
+    fn merge_guest_depth_stencil_planes(
+        snapshot: &GuestDepthTargetMemorySnapshot,
+        width: u32,
+        height: u32,
+        depth_plane: Option<&[u8]>,
+        stencil_plane: Option<&[u8]>,
+    ) -> Result<Vec<u8>, vk::Result> {
+        let pixels = usize::try_from(width)
+            .ok().and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+        let format = snapshot.target.format.vk_format;
+        let (guest_stride, depth_bytes, depth_copy_bytes, stencil_offset) = match format {
+            vk::Format::D16_UNORM => (2usize, 2usize, 2usize, None),
+            vk::Format::D32_SFLOAT => (4, 4, 4, None),
+            vk::Format::D24_UNORM_S8_UINT => (4, 4, 3, Some(3)),
+            vk::Format::D32_SFLOAT_S8_UINT => (8, 4, 4, Some(4)),
+            vk::Format::S8_UINT => (1, 0, 0, Some(0)),
+            _ => return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
+        };
+        let expected = pixels.checked_mul(guest_stride)
+            .ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+        if snapshot.linear_bytes.len() != expected {
+            return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+        }
+        if depth_bytes != 0 {
+            if depth_plane.is_none_or(|plane| plane.len() != pixels * depth_bytes) {
+                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+            }
+        } else if depth_plane.is_some() {
+            return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+        }
+        if stencil_offset.is_some() {
+            if stencil_plane.is_none_or(|plane| plane.len() != pixels) {
+                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+            }
+        } else if stencil_plane.is_some() {
+            return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+        }
+        let mut output = snapshot.linear_bytes.clone();
+        for pixel in 0..pixels {
+            let base = pixel * guest_stride;
+            if depth_copy_bytes != 0 {
+                let src = pixel * depth_bytes;
+                output[base..base + depth_copy_bytes]
+                    .copy_from_slice(&depth_plane.unwrap()[src..src + depth_copy_bytes]);
+            }
+            if let (Some(offset), Some(plane)) = (stencil_offset, stencil_plane) {
+                output[base + offset] = plane[pixel];
+            }
+        }
+        Ok(output)
+    }
+
     struct GuestDepthTargetFrameLease {
         snapshot: GuestDepthTargetMemorySnapshot,
         image: Arc<OwnedGuestRenderTargetImage>,
-        transfer: GuestRenderTargetTransferBuffer,
+        depth_transfer: Option<GuestRenderTargetTransferBuffer>,
+        stencil_transfer: Option<GuestRenderTargetTransferBuffer>,
     }
 
     struct GuestRenderTargetFrameLease {
