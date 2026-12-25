@@ -1880,6 +1880,7 @@ mod android {
                     constant_buffers: &cbuf_vecs[index],
                     textures: &uploaded_textures[index],
                     depth_state: resources.depth_state,
+                    stencil_state: resources.stencil_state,
                 }))
                 .collect();
 
@@ -2709,6 +2710,7 @@ mod android {
                         constant_buffers: &cbuf_vecs[i],
                         textures: &uploaded_textures[i],
                         depth_state: res.depth_state,
+                        stencil_state: res.stencil_state,
                     })
                 })
                 .collect();
