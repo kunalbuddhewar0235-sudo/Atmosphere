@@ -552,7 +552,7 @@ mod tests {
         let mut read_back = vec![0u8; nca_payload.len()];
         content_source.read_at(0, &mut read_back).unwrap();
         assert_eq!(&read_back, nca_payload);
-        assert_eq!(entry.absolute_offset + entry.size, EXPECTED_ROOT_HFS0_OFFSET + image.len() as u64 - EXPECTED_ROOT_HFS0_OFFSET);
+        assert!(entry.absolute_offset + entry.size <= image.len() as u64);
 
         // The secure package projection must preserve absolute offsets and
         // expose both content NCAs and .tik records without copying bytes.

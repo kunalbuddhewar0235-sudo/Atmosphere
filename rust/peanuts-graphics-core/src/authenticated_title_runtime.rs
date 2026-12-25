@@ -299,7 +299,7 @@ impl AuthenticatedTitleRuntime {
             config,
         )?;
         if let Some(romfs) = open_program_nca_romfs_from_owned_package(
-            source,
+            source.clone(),
             &package,
             &cnmt,
             &catalog,
