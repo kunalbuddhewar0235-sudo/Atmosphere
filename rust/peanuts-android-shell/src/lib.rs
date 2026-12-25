@@ -547,11 +547,22 @@ fn finish_active_frame(
             }
         }
     }
-    if let Some(serial) = active.pending_gpu_memory_submission_serial.take() {
-        active.pending_gpu_memory_session_handle = None;
-        if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-            if let Err(error) = manager.cancel_submission(serial) {
-                eprintln!("Queued native GPU submission {serial} shutdown cancellation failed: {error:?}");
+    if let Some(serial) = active.pending_gpu_memory_submission_serial {
+        match active._gpu.tegra_gpu_memory_manager() {
+            Some(manager) => match manager.cancel_submission(serial) {
+                Ok(_) => {
+                    active.pending_gpu_memory_submission_serial = None;
+                    active.pending_gpu_memory_session_handle = None;
+                }
+                Err(error) => {
+                    // Cancellation is not proven. Preserve both the serial and
+                    // its session identity so teardown/recovery can retry; never
+                    // silently lose the allocation pins owned by this batch.
+                    eprintln!("Queued native GPU submission {serial} shutdown cancellation failed; retaining it for retry: {error:?}");
+                }
+            },
+            None => {
+                eprintln!("Native GPU manager disappeared with queued shutdown submission {serial}; retaining it for recovery");
             }
         }
     }
