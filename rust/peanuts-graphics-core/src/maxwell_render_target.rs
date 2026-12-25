@@ -295,9 +295,6 @@ impl GuestRenderTargetImageCache {
     ) -> Result<Arc<OwnedGuestRenderTargetImage>, RenderTargetTranslationError> {
         let image_bytes = image.allocation_size();
         let budget = MAX_GUEST_COLOR_TARGET_TOTAL_BYTES as u64;
-        let required_total = self.total_allocation_bytes
-            .checked_add(image_bytes)
-            .ok_or(RenderTargetTranslationError::ColorTargetBudgetExceeded)?;
         if image_bytes > budget {
             return Err(RenderTargetTranslationError::ColorTargetBudgetExceeded);
         }
@@ -320,7 +317,6 @@ impl GuestRenderTargetImageCache {
         let next_total = self.total_allocation_bytes
             .checked_add(image_bytes)
             .ok_or(RenderTargetTranslationError::ColorTargetBudgetExceeded)?;
-        debug_assert!(next_total <= budget && next_total <= required_total.max(next_total));
         self.entries.push(GuestRenderTargetImageCacheEntry {
             session_identity, identity, content_revision, color, depth, extent,
             image: Arc::clone(&image),
