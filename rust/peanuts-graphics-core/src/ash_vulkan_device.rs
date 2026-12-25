@@ -2019,6 +2019,7 @@ mod android {
                     textures: &uploaded_textures[index],
                     depth_state: resources.depth_state,
                     stencil_state: resources.stencil_state,
+                    raster_state: resources.raster_state.as_ref(),
                 }))
                 .collect();
 
@@ -2930,6 +2931,7 @@ mod android {
                         textures: &uploaded_textures[i],
                         depth_state: res.depth_state,
                         stencil_state: res.stencil_state,
+                        raster_state: res.raster_state.as_ref(),
                     })
                 })
                 .collect();
