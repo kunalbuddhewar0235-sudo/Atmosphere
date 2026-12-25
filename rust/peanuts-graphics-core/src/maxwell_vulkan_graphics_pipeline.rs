@@ -3069,11 +3069,32 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_cache_key_binds_mrt_attachment_count_and_order() {
+        let single = compute_pipeline_cache_key_full_with_formats(
+            42, &[vk::Format::B8G8R8A8_UNORM], [1; 32], [2; 32],
+            &[], &[], None, None,
+        );
+        let mrt = compute_pipeline_cache_key_full_with_formats(
+            42,
+            &[vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM],
+            [1; 32], [2; 32], &[], &[], None, None,
+        );
+        let swapped = compute_pipeline_cache_key_full_with_formats(
+            42,
+            &[vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM],
+            [1; 32], [2; 32], &[], &[], None, None,
+        );
+        assert_ne!(single, mrt);
+        assert_ne!(mrt, swapped);
+    }
+
+    #[test]
     fn guest_gm20b_shader_pair_matches_bringup_triangle_and_rejects_mismatches() {
         let (vs_bytes, fs_bytes) =
             crate::maxwell_gm20b_graphics::build_gm20b_passthrough_program_pair();
         let pair = CompiledGuestGraphicsShaderPair::from_gm20b_programs(&vs_bytes, &fs_bytes).unwrap();
         assert!(pair.constant_buffers.is_empty());
+        assert_eq!(pair.fragment_color_outputs, vec![0]);
         assert_ne!(pair.vertex_digest, pair.fragment_digest);
 
         let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
