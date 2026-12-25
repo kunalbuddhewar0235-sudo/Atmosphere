@@ -387,3 +387,17 @@ This file records verified repository state and explicit gaps; it is not evidenc
   - `rustc --edition 2021 --test -D warnings rust/peanuts-android-shell/src/hid_bridge.rs` passed (`4 passed; 0 failed`, `0.00s`, zero warnings).
   - `peanuts-android-shell` itself targets Android unconditionally (`ndk-sys` rejects non-Android host targets), so full `aarch64-linux-android` compilation and APK packaging are validated in GitHub Actions CI.
 - **Honest scope boundary:** Step 9b replaces the no-op `InputAvailable` drain in `NativeActivity` with real Rust HID forwarding while keeping system keys unhandled. On-device **Nothing Phone 3a (A059)** verification (physical Bluetooth/USB gamepad axis layouts, multi-touch responsiveness, Turnip Adreno 810 driver loading, AAudio output, live title boot), multi-channel `audren:u` mixing/effects, and FP/AdvSIMD/LSE JIT lowering remain next.
+
+## Switch 1-inspired flat minimalist launcher UI redesign — 2026-12-25
+
+- **Branch:** `android/switch-home-menu` (stacked on `f9e6c139` / PR #446, targeting `android/accelerated-integration-staging`).
+- **Scope (UI-only, zero backend/Rust/C++/JNI/manifest/Gradle dependency changes):**
+  - `app/src/main/java/org/peanuts/atmosphere/ui/SwitchHomeView.kt` (new, pure Android SDK views):
+    - Flat minimalist Nintendo Switch 1-inspired home menu with persisted `#2D2D2D` Dark (Basic Black) and `#EBEBEB` Light (Basic White) themes and matching system bar colors/icon contrast.
+    - Minimal top status bar (Peanuts circular avatar badge, runtime status dot + label, live tabular clock, Wi-Fi radio indicator, live battery `%` + vector battery icon, theme pill toggle).
+    - Floating cyan active-item title + 1-line live status subtitle above a `HorizontalScrollView` of large square tiles (6 functional tiles: Launch Title, NSP/XCI Package, Rust Shell Bring-Up, Turnip Vulkan Driver, `prod.keys`, `title.keys` + 2 empty library slots) with dynamic height-based sizing and a Canvas-drawn multi-layer animated glowing cyan focus border (`ValueAnimator`, paused cleanly in `onPause()`/`onDestroy()`).
+    - Bottom row of 6 circular icon buttons (Test Console, Title Session, Vulkan Driver, Diagnostics, Theme, System Info) positioned directly above a thin `1 dp` horizontal divider line and minimal Switch-style footer hints.
+    - Persistent overlay container hosting the untouched legacy `consoleRoot` and `root` views (keeping `surfaceContainer` and all `lateinit` diagnostic views intact on a dark legible card backdrop regardless of home theme).
+    - D-pad / `A` / `X` / `Y` / `Back` navigation when no title session is active and overlay handling.
+  - `app/src/main/java/org/peanuts/atmosphere/MainActivity.kt` (`+102 / -1`, zero backend logic modified): mounts `SwitchHomeView`, routes actions to existing SAF/Turnip/shell/session handlers, mirrors live status `TextView`s via a coalesced `TextWatcher`, delegates keys only when `authenticatedTitleSessionHandle <= 0L`, and pauses/resumes animations in `onPause()`/`onResume()`/`onDestroy()`.
+- **Validation:** delimiter balance and diff-stat verified locally; no `kotlinc`/`gradle` installed on this VM, so full Kotlin compilation, Rust/NDK build, and ARM64 debug APK assembly run in GitHub Actions CI.

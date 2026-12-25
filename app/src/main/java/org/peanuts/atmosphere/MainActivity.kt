@@ -28,12 +28,17 @@ import android.widget.TextView
 import java.io.ByteArrayOutputStream
 import org.json.JSONObject
 import org.json.JSONArray
+import android.text.Editable
+import android.text.TextWatcher
 import org.peanuts.atmosphere.graphics.NativeVulkanProbe
 import org.peanuts.atmosphere.presentation.PresentModeBenchmarkPlan
 import org.peanuts.atmosphere.runtime.AndroidHostProfile
 import org.peanuts.atmosphere.runtime.OperationGeneration
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
+import org.peanuts.atmosphere.ui.SwitchHomeActions
+import org.peanuts.atmosphere.ui.SwitchHomeState
+import org.peanuts.atmosphere.ui.SwitchHomeView
 import kotlin.concurrent.thread
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -43,6 +48,9 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.UUID
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
+ private var switchHomeView: SwitchHomeView? = null
+ private var switchDeviceSummary: String = ""
+ private val switchRefreshPending = AtomicBoolean(false)
  private lateinit var presentationStatus: TextView
  private lateinit var externalElfStatus: TextView
  private lateinit var elfLifecycleStatus: TextView
@@ -889,6 +897,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
  override fun dispatchKeyEvent(event:KeyEvent):Boolean{
   val handle=authenticatedTitleSessionHandle
+  if(handle<=0L&&switchHomeView?.handleKeyEvent(event)==true)return true
   val source=event.source
   val isInputSource=
    (source and InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD||
@@ -2499,7 +2508,65 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    setOnClickListener{exportUnifiedDiagnosticReport()}
   }
   consoleRoot.addView(unifiedExportButton)
-  setContentView(ScrollView(this).apply{addView(consoleRoot)})
+  switchDeviceSummary=
+   "${host.manufacturer} / ${host.model}\nAndroid ${host.androidRelease} (API ${host.apiLevel})\nABI: ${host.supportedAbis.joinToString()}\nRAM: ${host.totalMemoryBytes/mib} MiB total · ${host.availableMemoryBytes/mib} MiB available\n$guestMemorySummary"
+  val homeActions=SwitchHomeActions(
+   onLaunchTitleInRustShell={launchAuthenticatedTitleInRustShell()},
+   onSelectPackage={
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9061)
+   },
+   onOpenRustShellBringUp={
+    startActivity(Intent(this@MainActivity,android.app.NativeActivity::class.java))
+   },
+   onSelectTurnipDriver={
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9066)
+   },
+   onUseSystemVulkan={clearCustomTurnipSelection()},
+   onSelectProdKeys={
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9062)
+   },
+   onSelectTitleKeys={
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9067)
+   },
+   onStartCpuSession={startAuthenticatedTitleSession()},
+   onStopTitleSession={requestStopAuthenticatedTitleSession()},
+  )
+  val homeView=SwitchHomeView(this,consoleRoot,root,homeActions,buildSwitchHomeState())
+  switchHomeView=homeView
+  val statusWatcher=object:TextWatcher{
+   override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
+   override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){}
+   override fun afterTextChanged(s:Editable?){scheduleSwitchHomeRefresh()}
+  }
+  listOf(
+   packageSelectionStatus,
+   headerKeysSelectionStatus,
+   titleKeysSelectionStatus,
+   turnipDriverStatus,
+   authenticatedTitleSessionStatus,
+   unifiedStatus,
+  ).forEach{it.addTextChangedListener(statusWatcher)}
+  setContentView(homeView)
   val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
   val savedPhase093gReport=phase093gPrefs.getString(PHASE093G_REPORT_KEY,"").orEmpty()
   if(savedPhase093gReport.isNotBlank())applyActivityDestructionNegativeReport(savedPhase093gReport)
@@ -6714,7 +6781,37 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    }
   }
  }
+ private fun buildSwitchHomeState()=SwitchHomeState(
+  packageSelected=selectedPackageUri!=null,
+  prodKeysSelected=selectedHeaderKeysUri!=null,
+  titleKeysSelected=selectedTitleKeysUri!=null,
+  customTurnipName=selectedTurnipLibraryName,
+  nativeLoaded=NativeVulkanProbe.isLoaded,
+  sessionActive=authenticatedTitleSessionHandle!=0L,
+  packageSummary=packageSelectionStatus.text?.toString().orEmpty(),
+  prodKeysSummary=headerKeysSelectionStatus.text?.toString().orEmpty(),
+  titleKeysSummary=titleKeysSelectionStatus.text?.toString().orEmpty(),
+  turnipSummary=turnipDriverStatus.text?.toString().orEmpty(),
+  sessionSummary=authenticatedTitleSessionStatus.text?.toString().orEmpty(),
+  consoleSummary=unifiedStatus.text?.toString().orEmpty(),
+  deviceSummary=switchDeviceSummary,
+  appVersion="Peanuts Atmosphere · ${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+ )
+ private fun scheduleSwitchHomeRefresh(){
+  if(switchRefreshPending.compareAndSet(false,true)){
+   monitor.post{
+    switchRefreshPending.set(false)
+    refreshSwitchHome()
+   }
+  }
+ }
+ private fun refreshSwitchHome(){
+  if(!isFinishing&&!isDestroyed){
+   switchHomeView?.updateState(buildSwitchHomeState())
+  }
+ }
  override fun onPause(){
+  switchHomeView?.stopAnimations()
   if(phase091mActive&&(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_PENDING"||phase091mStage=="RECOVERY_RUNNING"||phase091mStage=="IN_FLIGHT_RENDERER_OBSERVED")){
    automationCancelRequested=true
    if(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_RUNNING")NativeVulkanProbe.stopSurface()
@@ -6786,6 +6883,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     authenticatedTitleSessionStatus.text="Title session exited and released by Rust NativeActivity shell."
    }
   }
+  switchHomeView?.startAnimations()
+  refreshSwitchHome()
   val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
   if(phase093gPrefs.getBoolean(PHASE093G_PENDING_KEY,false)){
    phase093gReportPollAttempts=0
@@ -6852,6 +6951,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   durationStopper?.let{monitor.removeCallbacks(it)}
   titleInputManager?.unregisterInputDeviceListener(titleInputDeviceListener)
   titleInputManager=null
+  switchHomeView?.stopAnimations()
+  switchHomeView=null
   super.onDestroy()
  }
  companion object {
