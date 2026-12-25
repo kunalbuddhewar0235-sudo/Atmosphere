@@ -38,6 +38,7 @@ impl<'a> ProcessNvDrvMemoryApi<'a> {
     fn map_error(error: GuestGpuMemoryMapError) -> NvDrvError {
         match error {
             GuestGpuMemoryMapError::InvalidArgument => NvDrvError::InvalidArgument,
+            GuestGpuMemoryMapError::AllocationFailure => NvDrvError::AllocationFailure,
             GuestGpuMemoryMapError::AccessDenied => NvDrvError::UncachedRequired,
             GuestGpuMemoryMapError::GenerationExhausted => NvDrvError::CounterExhausted,
             GuestGpuMemoryMapError::TooManyMemoryObjects => NvDrvError::AllocationFailure,
