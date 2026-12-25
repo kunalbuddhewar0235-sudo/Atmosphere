@@ -86,18 +86,25 @@ class PeanutsGameActivity : NativeActivity() {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
+        val gameModeLabel = PeanutsLogStore.gameModeLabel(this)
+        val targetHz = if (gameModeLabel == "BATTERY") 30f else 60f
         runCatching {
             val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
             val currentMode = activeDisplay?.mode
             if (activeDisplay != null && currentMode != null) {
-                val targetMode = activeDisplay.supportedModes
+                val sameSizeModes = activeDisplay.supportedModes
                     .filter { it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight }
-                    .minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
-                if (targetMode != null && targetMode.refreshRate <= 61f) {
+                val targetMode = sameSizeModes
+                    .minByOrNull { kotlin.math.abs(it.refreshRate - targetHz) }
+                    ?.takeIf { it.refreshRate <= targetHz + 1f }
+                    ?: sameSizeModes
+                        .minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
+                        ?.takeIf { it.refreshRate <= 61f }
+                if (targetMode != null) {
                     window.attributes = window.attributes.apply {
                         preferredDisplayModeId = targetMode.modeId
                     }
-                    PeanutsLogStore.info("Display mode locked to ${targetMode.physicalWidth}x${targetMode.physicalHeight} @ ${"%.1f".format(targetMode.refreshRate)} Hz for Switch cadence")
+                    PeanutsLogStore.info("Display mode locked to ${targetMode.physicalWidth}x${targetMode.physicalHeight} @ ${"%.1f".format(targetMode.refreshRate)} Hz (gameMode=$gameModeLabel)")
                 }
             }
         }
@@ -110,7 +117,7 @@ class PeanutsGameActivity : NativeActivity() {
             NativeVulkanProbe.setRustShellAudioMuted(audioMuted)
             NativeVulkanProbe.setRustShellPaused(false)
         }
-        PeanutsLogStore.info("PeanutsGameActivity started (session=$sessionHandle, muted=$audioMuted, touch=$touchControlsEnabled)")
+        PeanutsLogStore.info("PeanutsGameActivity started (session=$sessionHandle, muted=$audioMuted, touch=$touchControlsEnabled, gameMode=$gameModeLabel)")
         installOverlay()
         applyImmersiveMode()
     }
@@ -118,6 +125,13 @@ class PeanutsGameActivity : NativeActivity() {
     override fun onResume() {
         super.onResume()
         applyImmersiveMode()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                getSystemService(android.app.GameManager::class.java)?.setGameState(
+                    android.app.GameState(false, android.app.GameState.MODE_GAMEPLAY_INTERRUPTIBLE)
+                )
+            }
+        }
         if (NativeVulkanProbe.isLoaded) {
             sessionHandle = NativeVulkanProbe.activeTitleSessionHandle()
             if (!pauseVisible) {
@@ -130,6 +144,13 @@ class PeanutsGameActivity : NativeActivity() {
     override fun onPause() {
         handler.removeCallbacks(hudUpdater)
         releaseVirtualInputs()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                getSystemService(android.app.GameManager::class.java)?.setGameState(
+                    android.app.GameState(false, android.app.GameState.MODE_NONE)
+                )
+            }
+        }
         if (NativeVulkanProbe.isLoaded) {
             NativeVulkanProbe.setRustShellPaused(true)
         }

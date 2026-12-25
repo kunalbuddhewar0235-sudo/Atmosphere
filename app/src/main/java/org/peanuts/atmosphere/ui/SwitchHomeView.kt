@@ -4,7 +4,9 @@ import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Canvas
 import android.graphics.Color
@@ -16,6 +18,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -302,11 +306,17 @@ class SwitchHomeView(
     private var overlayMode: OverlayMode = OverlayMode.NONE
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var statusReceiverRegistered = false
+    private val systemStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (isAttachedToWindow) updateClockAndBattery()
+        }
+    }
     private val clockRunnable = object : Runnable {
         override fun run() {
             if (!isAttachedToWindow) return
             updateClockAndBattery()
-            uiHandler.postDelayed(this, 15_000L)
+            uiHandler.postDelayed(this, 10_000L)
         }
     }
 
@@ -537,18 +547,27 @@ class SwitchHomeView(
         topBar.addView(clockText, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(12) })
 
         wifiIconView = SwitchIconView(activity) { c, w, h, d, p ->
-            p.style = Paint.Style.STROKE
-            p.strokeWidth = 1.9f * d
             val cx = w / 2f
-            val base = h * 0.78f
-            val alpha = if (secondaryFlag) 255 else 90
-            p.alpha = alpha
-            c.drawArc(RectF(cx - 8f * d, base - 16f * d, cx + 8f * d, base), 220f, 100f, false, p)
-            c.drawArc(RectF(cx - 5f * d, base - 10.5f * d, cx + 5f * d, base - 0.5f * d), 220f, 100f, false, p)
+            val dotY = h * 0.72f
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 1.65f * d
+            p.alpha = if (secondaryFlag) 255 else 95
+            val r3 = 9.2f * d
+            val r2 = 6.2f * d
+            val r1 = 3.2f * d
+            c.drawArc(RectF(cx - r3, dotY - r3, cx + r3, dotY + r3), 225f, 90f, false, p)
+            c.drawArc(RectF(cx - r2, dotY - r2, cx + r2, dotY + r2), 225f, 90f, false, p)
+            c.drawArc(RectF(cx - r1, dotY - r1, cx + r1, dotY + r1), 225f, 90f, false, p)
             p.style = Paint.Style.FILL
-            c.drawCircle(cx, base - 2f * d, 1.8f * d, p)
+            c.drawCircle(cx, dotY, 1.3f * d, p)
+            if (!secondaryFlag) {
+                p.style = Paint.Style.STROKE
+                p.strokeWidth = 1.45f * d
+                p.alpha = 210
+                c.drawLine(cx - 6.8f * d, dotY - 9.2f * d, cx + 6.8f * d, dotY + 1.4f * d, p)
+            }
         }
-        topBar.addView(wifiIconView, LinearLayout.LayoutParams(dp(20), dp(20)).apply { rightMargin = dp(10) })
+        topBar.addView(wifiIconView, LinearLayout.LayoutParams(dp(22), dp(20)).apply { rightMargin = dp(10) })
 
         batteryText.apply { textSize = 12f; typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
         topBar.addView(batteryText, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(4) })
@@ -1430,15 +1449,46 @@ class SwitchHomeView(
         super.onAttachedToWindow()
         applySystemBarAppearance()
         requestApplyInsets()
+        if (!statusReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_BATTERY_CHANGED)
+                addAction(Intent.ACTION_TIME_TICK)
+                addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            }
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    activity.registerReceiver(systemStatusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    @Suppress("DEPRECATION")
+                    activity.registerReceiver(systemStatusReceiver, filter)
+                }
+                statusReceiverRegistered = true
+            }
+        }
         if (!focusPulseAnimator.isStarted) focusPulseAnimator.start()
+        updateClockAndBattery()
         uiHandler.removeCallbacks(clockRunnable)
-        uiHandler.post(clockRunnable)
+        uiHandler.postDelayed(clockRunnable, 10_000L)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus) {
+            applySystemBarAppearance()
+            updateClockAndBattery()
+        }
     }
 
     fun startAnimations() {
-        if (isAttachedToWindow && !focusPulseAnimator.isStarted) {
+        if (!isAttachedToWindow) return
+        applySystemBarAppearance()
+        if (!focusPulseAnimator.isStarted) {
             focusPulseAnimator.start()
         }
+        updateClockAndBattery()
+        uiHandler.removeCallbacks(clockRunnable)
+        uiHandler.postDelayed(clockRunnable, 10_000L)
     }
 
     fun stopAnimations() {
@@ -1448,13 +1498,17 @@ class SwitchHomeView(
 
     override fun onDetachedFromWindow() {
         stopAnimations()
+        if (statusReceiverRegistered) {
+            runCatching { activity.unregisterReceiver(systemStatusReceiver) }
+            statusReceiverRegistered = false
+        }
         super.onDetachedFromWindow()
     }
 
     private fun updateClockAndBattery() {
         clockText.text = DateFormat.getTimeFormat(activity).format(Date())
         val batteryIntent = runCatching {
-            activity.registerReceiver(null, IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            activity.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         }.getOrNull()
         val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
@@ -1470,9 +1524,18 @@ class SwitchHomeView(
             batteryIconView.fillFraction = 0.5f
             batteryIconView.secondaryFlag = false
         }
-        wifiIconView.secondaryFlag = runCatching {
-            Settings.Global.getInt(activity.contentResolver, Settings.Global.WIFI_ON, 0) != 0
-        }.getOrDefault(false)
+        val wifiConnected = runCatching {
+            val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+        }.getOrElse {
+            runCatching {
+                Settings.Global.getInt(activity.contentResolver, Settings.Global.WIFI_ON, 0) != 0
+            }.getOrDefault(false)
+        }
+        wifiIconView.secondaryFlag = wifiConnected
+        wifiIconView.contentDescription = if (wifiConnected) "Wi-Fi connected" else "Wi-Fi disconnected"
         wifiIconView.invalidate()
     }
 

@@ -89,6 +89,19 @@ object PeanutsLogStore {
 
     fun snapshotAppLogs(): String = synchronized(lock) { lines.joinToString("\n") }
 
+    fun gameModeLabel(context: Context): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return "UNSUPPORTED (API < 31)"
+        return runCatching {
+            val gm = context.getSystemService(android.app.GameManager::class.java)
+            when (gm?.gameMode) {
+                android.app.GameManager.GAME_MODE_PERFORMANCE -> "PERFORMANCE"
+                android.app.GameManager.GAME_MODE_BATTERY -> "BATTERY"
+                android.app.GameManager.GAME_MODE_STANDARD -> "STANDARD"
+                else -> "UNSUPPORTED"
+            }
+        }.getOrElse { "ERROR (${it.message ?: "unknown"})" }
+    }
+
     fun buildStructuredExport(
         context: Context,
         deviceSummary: String,
@@ -134,6 +147,7 @@ object PeanutsLogStore {
         if (modeSummary.isNotBlank()) {
             appendLine("Supported Display Modes: $modeSummary")
         }
+        appendLine("Android Game Mode: ${gameModeLabel(context)}")
         appendLine("Audio Muted Pref: $audioMuted | On-Screen Touch Controls Pref: $touchControlsEnabled")
         appendLine(deviceSummary)
         appendLine()

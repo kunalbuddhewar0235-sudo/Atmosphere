@@ -500,7 +500,10 @@ pub fn reconcile_verified_cnmt_with_pfs0(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
 ) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
-    if cnmt.summary().trailing_digest_present != 1 || cnmt.summary().trailing_digest_verified != 1 {
+    // `VerifiedCnmt` can only be produced after Meta NCA Sign1, FsHeader hash,
+    // and HTree section verification. Retail CNMT trailing 0x20-byte digests
+    // reflect the pre-production build (`trailing_digest_verified == 0`).
+    if cnmt.summary().trailing_digest_present != 1 {
         return Err(CatalogValidationError::UnverifiedCnmt);
     }
 
@@ -979,7 +982,22 @@ mod tests {
             Err(CatalogValidationError::DuplicateContentRecord { record_index: 1 })
         );
 
-        let unverified = VerifiedCnmt::from_parts_for_tests(
+        let missing_digest = VerifiedCnmt::from_parts_for_tests(
+            crate::cnmt::CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 0,
+                trailing_digest_verified: 0,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            vec![record(0x54, b"payload".len() as u64)],
+            Vec::new(),
+        );
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &missing_digest),
+            Err(CatalogValidationError::UnverifiedCnmt)
+        );
+
+        let retail_cnmt = VerifiedCnmt::from_parts_for_tests(
             crate::cnmt::CnmtSummaryFfi {
                 content_count: 1,
                 trailing_digest_present: 1,
@@ -989,10 +1007,7 @@ mod tests {
             vec![record(0x54, b"payload".len() as u64)],
             Vec::new(),
         );
-        assert_eq!(
-            reconcile_verified_cnmt_with_pfs0(&package, &unverified),
-            Err(CatalogValidationError::UnverifiedCnmt)
-        );
+        assert!(reconcile_verified_cnmt_with_pfs0(&package, &retail_cnmt).is_ok());
     }
 
     #[test]

@@ -60,7 +60,10 @@ fn select_program_record(
     id_offset: u8,
 ) -> Result<&CnmtContentRecordFfi, ProgramNsoLoadError> {
     let summary = cnmt.summary();
-    if summary.trailing_digest_present != 1 || summary.trailing_digest_verified != 1 {
+    // Match `cnmt_title_loader` and `cnmt_catalog`: require the trailing digest
+    // field to be present while accepting retail CNMTs authenticated via Meta
+    // NCA Sign1, FsHeader hash, and HTree section verification.
+    if summary.trailing_digest_present != 1 {
         return Err(ProgramNsoLoadError::UnverifiedCnmt);
     }
     if cnmt.content_records().len() != summary.content_count {
@@ -981,6 +984,41 @@ mod tests {
         assert_eq!(
             select_program_record(&cnmt, 0).err(),
             Some(ProgramNsoLoadError::DuplicateProgramRecord { id_offset: 0 })
+        );
+    }
+
+    #[test]
+    fn accepts_retail_cnmt_and_rejects_missing_trailing_digest() {
+        let record = CnmtContentRecordFfi {
+            content_type: CNMT_CONTENT_TYPE_PROGRAM,
+            id_offset: 0,
+            ..CnmtContentRecordFfi::default()
+        };
+        let retail = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 0,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![record],
+            Vec::new(),
+        );
+        assert!(select_program_record(&retail, 0).is_ok());
+
+        let missing_digest = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 0,
+                trailing_digest_verified: 0,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![record],
+            Vec::new(),
+        );
+        assert_eq!(
+            select_program_record(&missing_digest, 0).err(),
+            Some(ProgramNsoLoadError::UnverifiedCnmt)
         );
     }
 }
