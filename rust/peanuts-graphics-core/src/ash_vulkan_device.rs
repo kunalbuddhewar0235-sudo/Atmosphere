@@ -185,7 +185,15 @@ mod android {
         OwnedDepthStencilTarget, TextureDeviceCapabilities, TextureUploadError,
         VulkanTextureCache,
     };
-    use crate::maxwell_live_draw_resources::StagedGuestDrawResources;
+    use crate::maxwell_live_draw_resources::{
+        plan_guest_render_target_passes, StagedGuestDrawResources,
+    };
+    use crate::maxwell_render_target::{
+        GuestColorTargetMemorySnapshot, GuestDepthTargetMemorySnapshot,
+        GuestRenderTargetImageCache, GuestRenderTargetMemorySnapshot,
+        GuestRenderTargetReadbackBatch, GuestColorTargetReadback, GuestDepthTargetReadback,
+        OwnedGuestRenderTargetFramebuffer, OwnedGuestRenderTargetImage,
+    };
     use crate::maxwell_vulkan_graphics_pipeline::{
         FrameDrawResourceBinding, GuestConstantBufferUpload, GuestSampledTextureBinding,
         GraphicsDeviceLimits, NativeGpuBufferBinding, StagedGraphicsDrawBatch,
@@ -371,6 +379,162 @@ mod android {
         info: SwapchainInfo,
     }
 
+    /// One mapped host-visible transfer buffer retained until the guest
+    /// render-target frame fence signals. It is reused for both initial upload
+    /// and post-render readback of the same attachment.
+    struct GuestRenderTargetTransferBuffer {
+        device: Arc<Device>,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        mapped: *mut u8,
+        allocation_size: vk::DeviceSize,
+        byte_len: usize,
+        coherent: bool,
+    }
+
+    impl GuestRenderTargetTransferBuffer {
+        fn new(
+            device: Arc<Device>,
+            memory_properties: &vk::PhysicalDeviceMemoryProperties,
+            byte_len: usize,
+        ) -> Result<Self, vk::Result> {
+            if byte_len == 0 {
+                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+            }
+            let size = u64::try_from(byte_len)
+                .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            let buffer_info = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = unsafe { device.create_buffer(&buffer_info, None)? };
+            let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+            let mut host_visible = None;
+            let mut host_coherent = None;
+            for index in 0..memory_properties.memory_type_count {
+                if requirements.memory_type_bits & (1u32 << index) == 0 {
+                    continue;
+                }
+                let flags = memory_properties.memory_types[index as usize].property_flags;
+                if flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+                    host_visible.get_or_insert(index);
+                    if flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
+                        host_coherent = Some(index);
+                        break;
+                    }
+                }
+            }
+            let Some(memory_type) = host_coherent.or(host_visible) else {
+                unsafe { device.destroy_buffer(buffer, None); }
+                return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+            };
+            let coherent = host_coherent == Some(memory_type);
+            let allocation_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(memory_type);
+            let memory = match unsafe { device.allocate_memory(&allocation_info, None) } {
+                Ok(memory) => memory,
+                Err(error) => {
+                    unsafe { device.destroy_buffer(buffer, None); }
+                    return Err(error);
+                }
+            };
+            if let Err(error) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+                unsafe {
+                    device.free_memory(memory, None);
+                    device.destroy_buffer(buffer, None);
+                }
+                return Err(error);
+            }
+            let mapped = match unsafe {
+                device.map_memory(memory, 0, requirements.size, vk::MemoryMapFlags::empty())
+            } {
+                Ok(pointer) => pointer.cast::<u8>(),
+                Err(error) => {
+                    unsafe {
+                        device.free_memory(memory, None);
+                        device.destroy_buffer(buffer, None);
+                    }
+                    return Err(error);
+                }
+            };
+            Ok(Self {
+                device, buffer, memory, mapped, allocation_size: requirements.size,
+                byte_len, coherent,
+            })
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> Result<(), vk::Result> {
+            if bytes.len() != self.byte_len {
+                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT);
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.mapped, bytes.len());
+            }
+            if !self.coherent {
+                let range = [vk::MappedMemoryRange::default()
+                    .memory(self.memory)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)];
+                unsafe { self.device.flush_mapped_memory_ranges(&range)?; }
+            }
+            Ok(())
+        }
+
+        fn read_after_fence(&self) -> Result<Vec<u8>, vk::Result> {
+            if !self.coherent {
+                let range = [vk::MappedMemoryRange::default()
+                    .memory(self.memory)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)];
+                unsafe { self.device.invalidate_mapped_memory_ranges(&range)?; }
+            }
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(self.byte_len)
+                .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            bytes.resize(self.byte_len, 0);
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.mapped, bytes.as_mut_ptr(), self.byte_len);
+            }
+            Ok(bytes)
+        }
+    }
+
+    impl Drop for GuestRenderTargetTransferBuffer {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.mapped.is_null() {
+                    self.device.unmap_memory(self.memory);
+                }
+                if self.buffer != vk::Buffer::null() {
+                    self.device.destroy_buffer(self.buffer, None);
+                }
+                if self.memory != vk::DeviceMemory::null() {
+                    self.device.free_memory(self.memory, None);
+                }
+            }
+        }
+    }
+
+    struct GuestColorTargetFrameLease {
+        snapshot: GuestColorTargetMemorySnapshot,
+        image: Arc<OwnedGuestRenderTargetImage>,
+        transfer: GuestRenderTargetTransferBuffer,
+    }
+
+    struct GuestDepthTargetFrameLease {
+        snapshot: GuestDepthTargetMemorySnapshot,
+        image: Arc<OwnedGuestRenderTargetImage>,
+        transfer: GuestRenderTargetTransferBuffer,
+    }
+
+    struct GuestRenderTargetFrameLease {
+        framebuffers: Vec<OwnedGuestRenderTargetFramebuffer>,
+        colors: Vec<GuestColorTargetFrameLease>,
+        depths: Vec<GuestDepthTargetFrameLease>,
+        final_color_index: usize,
+    }
+
     impl Drop for AndroidVulkanSwapchain {
         fn drop(&mut self) {
             unsafe {
@@ -531,6 +695,7 @@ mod android {
         gpu_memory_manager: Option<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
         swapchain: Option<AndroidVulkanSwapchain>,
         frame_sync: Option<AndroidFrameSync>,
+        guest_render_target_in_flight: Option<GuestRenderTargetFrameLease>,
     }
 
     fn select_depth_format(
@@ -704,6 +869,7 @@ mod android {
                 gpu_memory_manager: None,
                 swapchain: None,
                 frame_sync: Some(frame_sync),
+                guest_render_target_in_flight: None,
             })
         }
 
