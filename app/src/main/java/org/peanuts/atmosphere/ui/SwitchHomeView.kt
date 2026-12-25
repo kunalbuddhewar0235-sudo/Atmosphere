@@ -1091,7 +1091,7 @@ class SwitchHomeView(
         })
         testCard.addView(TextView(activity).apply {
             text = state.testSummaryText.ifBlank {
-                "Single fast check (< 3s, no multi-GB hashing): Rust Core & Dynarmic CPU, Kernel & Memory, Vulkan GPU (Adreno/Turnip), and Title & Crypto Pipeline."
+                "Single four-stage readiness report; elapsed time is recorded. It avoids full multi-GB NCA payload hashing and checks CPU/SVC, kernel/memory, Vulkan draw/resource retirement, and selected-title crypto/ExeFS."
             }
             textSize = 12f
             setTextColor(palette.textSecondary)
@@ -1372,7 +1372,7 @@ class SwitchHomeView(
                 CircleIcon.SETTINGS -> "Required files, tests runner, logs export & viewport options"
                 CircleIcon.SESSION -> state.sessionSummary
                 CircleIcon.DRIVER -> state.turnipSummary
-                CircleIcon.TESTS -> state.testSummaryText.ifBlank { "Gameplay Readiness Check (All-in-One) — fast 4-stage check (< 3s)" }
+                CircleIcon.TESTS -> state.testSummaryText.ifBlank { "Gameplay Readiness Check (All-in-One) — four stages; elapsed time reported" }
                 CircleIcon.THEME -> if (theme == SwitchTheme.DARK) "Dark (#2D2D2D)" else "Light (#EBEBEB)"
                 CircleIcon.INFO -> state.appVersion
             }
@@ -1390,7 +1390,7 @@ class SwitchHomeView(
                 }
             }
             activeSubtitleText.text = when {
-                game.format.equals("XCI", true) -> "${mb}${extras}XCI · authenticated title loader available · Press A or tap to launch"
+                game.format.equals("XCI", true) -> "${mb}${extras}XCI · authenticated launch path integrated · validation pending"
                 !state.prodKeysSelected -> "${mb}${extras}NSP · Missing prod.keys (configure in Settings)"
                 !state.nativeLoaded -> "${mb}${extras}Native runtime unavailable"
                 else -> "${mb}${extras}${game.format} · Press A or tap again to launch"
