@@ -11,7 +11,7 @@ use crate::maxwell_render_state::{
 };
 use ash::{vk, Device};
 use std::sync::Arc;
-use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryWriteRequest};
 use crate::maxwell_vulkan_draw_description::{GuestGpuMemoryReader, GuestGpuMemoryWriter};
 use crate::maxwell_texture_upload::{ImageLevelFormatInfo, deswizzle_block_linear_2d, swizzle_block_linear_2d};
 
@@ -1351,24 +1351,82 @@ pub fn write_back_guest_render_target_readbacks<W: GuestGpuMemoryWriter>(
     readbacks: &GuestRenderTargetReadbackBatch,
     writer: &mut W,
 ) -> Result<(), GuestRenderTargetMemoryError<W::Error>> {
-    for color in &readbacks.colors {
-        write_back_guest_color_target_snapshot(
-            &color.snapshot,
-            &color.linear_bytes,
-            writer,
-        )?;
+    struct PreparedWrite {
+        gpu_virtual_address: u64,
+        identity: GuestGpuBufferIdentity,
+        expected_revision: u64,
+        bytes: Vec<u8>,
     }
+
+    let write_count = readbacks.colors.len().checked_add(readbacks.depths.len())
+        .ok_or(GuestRenderTargetMemoryError::AllocationFailure)?;
+    let mut prepared = Vec::new();
+    prepared.try_reserve_exact(write_count)
+        .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
+
+    for color in &readbacks.colors {
+        let guest_bytes = pack_guest_surface(
+            &color.linear_bytes,
+            color.snapshot.target.width,
+            color.snapshot.target.height,
+            color.snapshot.target.layout,
+            color_surface_format(&color.snapshot.target),
+        ).map_err(GuestRenderTargetMemoryError::TextureUpload)?;
+        let required = color.snapshot.target.required_backing_bytes()
+            .map_err(GuestRenderTargetMemoryError::Translation)?;
+        if guest_bytes.len() != required {
+            return Err(GuestRenderTargetMemoryError::LengthMismatch);
+        }
+        prepared.push(PreparedWrite {
+            gpu_virtual_address: color.snapshot.target.gpu_address,
+            identity: color.snapshot.identity,
+            expected_revision: color.snapshot.content_revision,
+            bytes: guest_bytes,
+        });
+    }
+
     for depth in &readbacks.depths {
-        write_back_guest_depth_target_snapshot(
-            &depth.snapshot,
+        let layout = GuestSurfaceLayout::BlockLinear {
+            gobs_per_block_width: depth.snapshot.target.block_width_gobs,
+            gobs_per_block_height: depth.snapshot.target.block_height_gobs,
+            gobs_per_block_depth: depth.snapshot.target.block_depth_gobs,
+            third_dimension_is_depth: false,
+        };
+        let guest_bytes = pack_guest_surface(
+            &depth.linear_bytes,
             depth.width,
             depth.height,
-            &depth.linear_bytes,
-            writer,
-        )?;
+            layout,
+            depth_surface_format(&depth.snapshot.target),
+        ).map_err(GuestRenderTargetMemoryError::TextureUpload)?;
+        let required = depth.snapshot.target.required_backing_bytes(depth.width, depth.height)
+            .map_err(GuestRenderTargetMemoryError::Translation)?;
+        if guest_bytes.len() != required {
+            return Err(GuestRenderTargetMemoryError::LengthMismatch);
+        }
+        prepared.push(PreparedWrite {
+            gpu_virtual_address: depth.snapshot.target.gpu_address,
+            identity: depth.snapshot.identity,
+            expected_revision: depth.snapshot.content_revision,
+            bytes: guest_bytes,
+        });
     }
-    Ok(())
+
+    let mut writes = Vec::new();
+    writes.try_reserve_exact(prepared.len())
+        .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
+    for write in &prepared {
+        writes.push(GuestGpuMemoryWriteRequest {
+            gpu_virtual_address: write.gpu_virtual_address,
+            identity: write.identity,
+            expected_revision: write.expected_revision,
+            bytes: &write.bytes,
+        });
+    }
+    writer.write_batch_with_expected_identity_and_revision(&writes)
+        .map_err(GuestRenderTargetMemoryError::GuestMemory)
 }
+
 
 /// Read every active color target in slot order, plus the optional Zeta target.
 /// The returned snapshots are normalized but no Vulkan images are allocated.
