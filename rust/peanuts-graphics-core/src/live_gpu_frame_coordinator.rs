@@ -310,8 +310,16 @@ impl LiveTitleFrameCoordinator {
         B: LiveTitleDrawBackend,
     {
         let retired = self.retire_in_flight(wait_for_fence, backend);
-        if let Some(queued) = self.queued.take() {
-            let _ = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+        if let Some((session_handle, submission_ids)) = self.queued.as_ref()
+            .map(|queued| (queued.session_handle, queued.batch.submission_ids.clone()))
+        {
+            if let Err(error) = backend.fail_submissions(session_handle, &submission_ids) {
+                return FrameRetireOutcome::BackendError {
+                    session_handle,
+                    error: format!("queued submission cancellation failed: {error:?}"),
+                };
+            }
+            self.queued.take();
         }
         retired
     }
