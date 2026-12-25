@@ -131,6 +131,39 @@ pub struct SwapchainPresentError {
     pub submitted: bool,
 }
 
+/// Centered 1:1 presentation region. The copied extent is clipped to the
+/// smaller surface; source pixels are never scaled or upsampled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeResolutionBlitRegion {
+    pub source_offset: vk::Offset2D,
+    pub destination_offset: vk::Offset2D,
+    pub extent: vk::Extent2D,
+}
+
+pub fn native_resolution_blit_region(
+    source: vk::Extent2D,
+    destination: vk::Extent2D,
+) -> Option<NativeResolutionBlitRegion> {
+    if source.width == 0 || source.height == 0
+        || destination.width == 0 || destination.height == 0
+    {
+        return None;
+    }
+    let width = source.width.min(destination.width);
+    let height = source.height.min(destination.height);
+    Some(NativeResolutionBlitRegion {
+        source_offset: vk::Offset2D {
+            x: ((source.width - width) / 2) as i32,
+            y: ((source.height - height) / 2) as i32,
+        },
+        destination_offset: vk::Offset2D {
+            x: ((destination.width - width) / 2) as i32,
+            y: ((destination.height - height) / 2) as i32,
+        },
+        extent: vk::Extent2D { width, height },
+    })
+}
+
 pub fn abi_self_check() -> bool {
     queue_supports_graphics_compute_present(
         vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
@@ -2353,28 +2386,44 @@ mod android {
                     vk::DependencyFlags::empty(),
                     &[], &[], &swapchain_to_transfer,
                 );
+                let native_region = native_resolution_blit_region(
+                    source_extent, swapchain_extent,
+                ).ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+                // Clear letterbox/pillarbox space, then copy equal-sized
+                // source/destination rectangles. This deliberately avoids
+                // scaling and upscaling on the handset display.
+                let clear = [vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }];
+                let clear_range = [vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0).level_count(1)
+                    .base_array_layer(0).layer_count(1)];
+                self.device.cmd_clear_color_image(
+                    frame_sync.command_buffer,
+                    swapchain_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear[0],
+                    &clear_range,
+                );
+                let sx = native_region.source_offset.x;
+                let sy = native_region.source_offset.y;
+                let dx = native_region.destination_offset.x;
+                let dy = native_region.destination_offset.y;
+                let width = native_region.extent.width as i32;
+                let height = native_region.extent.height as i32;
                 let blit = [vk::ImageBlit::default()
                     .src_subresource(vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .mip_level(0).base_array_layer(0).layer_count(1))
                     .src_offsets([
-                        vk::Offset3D { x: 0, y: 0, z: 0 },
-                        vk::Offset3D {
-                            x: source_extent.width as i32,
-                            y: source_extent.height as i32,
-                            z: 1,
-                        },
+                        vk::Offset3D { x: sx, y: sy, z: 0 },
+                        vk::Offset3D { x: sx + width, y: sy + height, z: 1 },
                     ])
                     .dst_subresource(vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .mip_level(0).base_array_layer(0).layer_count(1))
                     .dst_offsets([
-                        vk::Offset3D { x: 0, y: 0, z: 0 },
-                        vk::Offset3D {
-                            x: swapchain_extent.width as i32,
-                            y: swapchain_extent.height as i32,
-                            z: 1,
-                        },
+                        vk::Offset3D { x: dx, y: dy, z: 0 },
+                        vk::Offset3D { x: dx + width, y: dy + height, z: 1 },
                     ])];
                 self.device.cmd_blit_image(
                     frame_sync.command_buffer,
