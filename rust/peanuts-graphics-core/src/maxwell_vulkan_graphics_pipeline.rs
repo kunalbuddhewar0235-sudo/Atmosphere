@@ -2199,6 +2199,7 @@ impl VulkanGraphicsDrawExecutor {
         batch: &StagedGraphicsDrawBatch,
         limits: &GraphicsDeviceLimits,
         per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
     ) -> Result<(), VulkanGraphicsExecutorError> {
         if extent.width == 0 || extent.height == 0 {
             return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
@@ -2207,6 +2208,9 @@ impl VulkanGraphicsDrawExecutor {
             return Err(VulkanGraphicsExecutorError::Plan(
                 VulkanGraphicsPlanError::MissingVertexBindings,
             ));
+        }
+        if let Some(bindings) = native_buffers {
+            Self::validate_native_batch(batch, bindings)?;
         }
 
         // Caller guarantees the single in-flight frame fence has signaled.
@@ -2222,7 +2226,7 @@ impl VulkanGraphicsDrawExecutor {
             depth_state: Option<GraphicsPipelineDepthState>,
         }
 
-        let mut cursor = batch.staging_bytes.len() as u64;
+        let mut cursor = if native_buffers.is_some() { 0 } else { batch.staging_bytes.len() as u64 };
         let mut prepared = Vec::with_capacity(batch.draws.len());
         let mut cbuf_writes: Vec<(StagedUniformBufferBinding, &[u8])> = Vec::new();
         for (draw, res_opt) in batch.draws.iter().zip(per_draw.iter()) {
@@ -2284,7 +2288,10 @@ impl VulkanGraphicsDrawExecutor {
         if total_upload_bytes > self.upload_buffer.capacity {
             return Err(VulkanGraphicsExecutorError::UploadBudgetExceeded);
         }
-        if !batch.staging_bytes.is_empty() {
+        // Production uses generation-qualified native guest VkBuffers for
+        // vertex/index data. Copy the shared draw staging block only for the
+        // legacy bring-up path; production uploads only the actual UBO ranges.
+        if native_buffers.is_none() && !batch.staging_bytes.is_empty() {
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     batch.staging_bytes.as_ptr(),
@@ -2401,15 +2408,19 @@ impl VulkanGraphicsDrawExecutor {
             }
             for upload in &draw.plan.vertex_uploads {
                 let binding = u32::from(upload.binding_id.unwrap_or(0));
-                let offset = draw
-                    .upload_offset
-                    .checked_add(upload.staging_offset)
-                    .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                let (buffer, offset) = if let Some(native_buffers) = native_buffers {
+                    let native = Self::native_binding_for_upload(upload, native_buffers)?;
+                    (native.buffer, native.buffer_offset)
+                } else {
+                    let offset = draw.upload_offset.checked_add(upload.staging_offset)
+                        .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                    (staging_handle, offset)
+                };
                 unsafe {
                     self.device.cmd_bind_vertex_buffers(
                         command_buffer,
                         binding,
-                        &[staging_handle],
+                        &[buffer],
                         &[offset],
                     );
                 }
@@ -2423,14 +2434,18 @@ impl VulkanGraphicsDrawExecutor {
                     .plan
                     .index_type
                     .ok_or(VulkanGraphicsPlanError::MissingIndexBinding)?;
-                let offset = draw
-                    .upload_offset
-                    .checked_add(index_spec.staging_offset)
-                    .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                let (buffer, offset) = if let Some(native_buffers) = native_buffers {
+                    let native = Self::native_binding_for_upload(&index_spec, native_buffers)?;
+                    (native.buffer, native.buffer_offset)
+                } else {
+                    let offset = draw.upload_offset.checked_add(index_spec.staging_offset)
+                        .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                    (staging_handle, offset)
+                };
                 unsafe {
                     self.device.cmd_bind_index_buffer(
                         command_buffer,
-                        staging_handle,
+                        buffer,
                         offset,
                         index_type,
                     );
