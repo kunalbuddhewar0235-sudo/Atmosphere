@@ -2190,6 +2190,11 @@ impl VulkanGraphicsDrawExecutor {
     /// Draws with `None` in `per_draw` use the bootstrap passthrough shaders
     /// and are validated via `validate_bootstrap_passthrough_inputs`.
     #[allow(clippy::too_many_arguments)]
+    /// Record one render-pass segment after resetting the per-frame descriptor pool.
+    /// Subsequent target segments in the same command buffer must use
+    /// `record_frame_draws_with_resources_continued` so descriptor sets used by
+    /// earlier commands are not invalidated before the GPU executes them.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_frame_draws_with_resources(
         &mut self,
         command_buffer: vk::CommandBuffer,
@@ -2200,6 +2205,46 @@ impl VulkanGraphicsDrawExecutor {
         limits: &GraphicsDeviceLimits,
         per_draw: &[Option<FrameDrawResourceBinding<'_>>],
         native_buffers: Option<&[NativeGpuBufferBinding]>,
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        self.record_frame_draws_with_resources_impl(
+            command_buffer, color_format, render_pass, extent, batch, limits,
+            per_draw, native_buffers, true,
+        )
+    }
+
+    /// Record another target segment in the same frame without resetting the
+    /// descriptor pool. The caller must have invoked the non-continuation
+    /// method first after confirming the previous frame fence has signaled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame_draws_with_resources_continued(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        self.record_frame_draws_with_resources_impl(
+            command_buffer, color_format, render_pass, extent, batch, limits,
+            per_draw, native_buffers, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_frame_draws_with_resources_impl(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+        reset_descriptors: bool,
     ) -> Result<(), VulkanGraphicsExecutorError> {
         if extent.width == 0 || extent.height == 0 {
             return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
@@ -2214,7 +2259,11 @@ impl VulkanGraphicsDrawExecutor {
         }
 
         // Caller guarantees the single in-flight frame fence has signaled.
-        self.reset_frame_descriptors()?;
+        // Repeated render-pass segments must not invalidate descriptor sets
+        // already referenced by commands recorded earlier in this frame.
+        if reset_descriptors {
+            self.reset_frame_descriptors()?;
+        }
 
         struct PreparedDraw {
             vs_mod: vk::ShaderModule,
