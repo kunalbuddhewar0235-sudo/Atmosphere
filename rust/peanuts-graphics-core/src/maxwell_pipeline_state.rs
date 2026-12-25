@@ -8,7 +8,9 @@
 //! Kept separate from `maxwell_render_state.rs` and `maxwell_shader_state.rs`
 //! so existing C-ABI struct layouts remain completely unchanged.
 
-use crate::maxwell_vulkan_graphics_pipeline::GraphicsPipelineDepthState;
+use crate::maxwell_vulkan_graphics_pipeline::{
+    GraphicsColorBlendAttachmentState, GraphicsPipelineDepthState, GraphicsPipelineRasterState,
+};
 use ash::vk;
 
 pub const MAX_CONSTBUF_STAGE_GROUPS: usize = 5;
@@ -44,6 +46,25 @@ pub const METHOD_BIND_GROUP_CONSTANT_BUFFER_STRIDE: u16 = 0x20;
 /// `NVB197_SET_BINDLESS_TEXTURE` (bits 4:0 = constant-buffer slot).
 pub const METHOD_SET_BINDLESS_TEXTURE: u16 = 0x2608;
 
+/// B197 OGL rasterizer state, confirmed in NVIDIA/open-gpu-doc classes/3d/clb197.h.
+pub const METHOD_OGL_SET_CULL: u16 = 0x1918;
+pub const METHOD_OGL_SET_FRONT_FACE: u16 = 0x191c;
+pub const METHOD_OGL_SET_CULL_FACE: u16 = 0x1920;
+
+/// Global color/alpha blend equation and factor registers.
+pub const METHOD_SET_BLEND_COLOR_OP: u16 = 0x1340;
+pub const METHOD_SET_BLEND_COLOR_SOURCE_COEFF: u16 = 0x1344;
+pub const METHOD_SET_BLEND_COLOR_DEST_COEFF: u16 = 0x1348;
+pub const METHOD_SET_BLEND_ALPHA_OP: u16 = 0x134c;
+pub const METHOD_SET_BLEND_ALPHA_SOURCE_COEFF: u16 = 0x1350;
+pub const METHOD_SET_BLEND_ALPHA_DEST_COEFF: u16 = 0x1358;
+/// Per-target blend enables, one register per color target.
+pub const METHOD_SET_BLEND_BASE: u16 = 0x1360;
+/// Per-target blend equation/factor banks, 0x20-byte stride.
+pub const METHOD_SET_BLEND_PER_TARGET_BASE: u16 = 0x1e00;
+pub const METHOD_SET_BLEND_PER_TARGET_STRIDE: u16 = 0x20;
+pub const MAX_B197_BLEND_TARGETS: usize = 8;
+
 /// Maxwell B197 constant-buffer bind group index matching `BIND_GROUP(j)`.
 pub const B197_STAGE_GROUP_VERTEX: usize = 0;
 pub const B197_STAGE_GROUP_FRAGMENT: usize = 4;
@@ -55,6 +76,12 @@ pub enum MaxwellPipelineStateError {
     InvalidConstbufSlot(u8),
     IncompleteConstbufSelector,
     InvalidBindlessTextureSlot(u8),
+    IncompleteRasterState,
+    UnsupportedCullFace(u32),
+    UnsupportedFrontFace(u32),
+    UnsupportedBlendFactor(u32),
+    UnsupportedBlendOperation(u32),
+    InvalidBlendTargetCount(usize),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -79,6 +106,31 @@ pub struct BoundConstantBufferSlot {
     pub valid: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaxwellB197RawRegister {
+    pub raw: u32,
+    pub valid: bool,
+}
+
+impl MaxwellB197RawRegister {
+    fn assign(&mut self, raw: u32) {
+        self.raw = raw;
+        self.valid = true;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaxwellB197BlendTargetState {
+    pub enabled: MaxwellB197RawRegister,
+    pub separate_alpha: MaxwellB197RawRegister,
+    pub color_operation: MaxwellB197RawRegister,
+    pub color_source_factor: MaxwellB197RawRegister,
+    pub color_destination_factor: MaxwellB197RawRegister,
+    pub alpha_operation: MaxwellB197RawRegister,
+    pub alpha_source_factor: MaxwellB197RawRegister,
+    pub alpha_destination_factor: MaxwellB197RawRegister,
+}
+
 /// Complete per-subchannel pure-Rust B197 pipeline/resource binding state
 /// snapshotted alongside each `MaxwellDrawEvent`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,6 +150,16 @@ pub struct MaxwellSubchannelPipelineState {
     pub bound_cbufs: [[BoundConstantBufferSlot; MAX_CONSTBUF_SLOTS]; MAX_CONSTBUF_STAGE_GROUPS],
     pub bindless_texture_cbuf_slot: u8,
     pub bindless_texture_cbuf_valid: bool,
+    pub cull_enable: MaxwellB197RawRegister,
+    pub front_face: MaxwellB197RawRegister,
+    pub cull_face: MaxwellB197RawRegister,
+    pub blend_color_operation: MaxwellB197RawRegister,
+    pub blend_color_source_factor: MaxwellB197RawRegister,
+    pub blend_color_destination_factor: MaxwellB197RawRegister,
+    pub blend_alpha_operation: MaxwellB197RawRegister,
+    pub blend_alpha_source_factor: MaxwellB197RawRegister,
+    pub blend_alpha_destination_factor: MaxwellB197RawRegister,
+    pub blend_targets: [MaxwellB197BlendTargetState; MAX_B197_BLEND_TARGETS],
 }
 
 impl Default for MaxwellSubchannelPipelineState {
@@ -119,6 +181,16 @@ impl Default for MaxwellSubchannelPipelineState {
                 MAX_CONSTBUF_STAGE_GROUPS],
             bindless_texture_cbuf_slot: 0,
             bindless_texture_cbuf_valid: false,
+            cull_enable: MaxwellB197RawRegister::default(),
+            front_face: MaxwellB197RawRegister::default(),
+            cull_face: MaxwellB197RawRegister::default(),
+            blend_color_operation: MaxwellB197RawRegister::default(),
+            blend_color_source_factor: MaxwellB197RawRegister::default(),
+            blend_color_destination_factor: MaxwellB197RawRegister::default(),
+            blend_alpha_operation: MaxwellB197RawRegister::default(),
+            blend_alpha_source_factor: MaxwellB197RawRegister::default(),
+            blend_alpha_destination_factor: MaxwellB197RawRegister::default(),
+            blend_targets: [MaxwellB197BlendTargetState::default(); MAX_B197_BLEND_TARGETS],
         }
     }
 }
@@ -139,6 +211,92 @@ pub fn map_b197_depth_func(raw: u32) -> Result<vk::CompareOp, MaxwellPipelineSta
 }
 
 impl MaxwellSubchannelPipelineState {
+    /// Converts captured B197 cull/front-face and color/alpha blending state
+    /// for the exact number of attached Maxwell render targets.
+    pub fn to_vk_raster_state(
+        &self,
+        color_target_count: usize,
+    ) -> Result<GraphicsPipelineRasterState, MaxwellPipelineStateError> {
+        if color_target_count == 0 || color_target_count > MAX_B197_BLEND_TARGETS {
+            return Err(MaxwellPipelineStateError::InvalidBlendTargetCount(color_target_count));
+        }
+        let cull_mode = if self.cull_enable.valid && self.cull_enable.raw & 1 != 0 {
+            if !self.cull_face.valid {
+                return Err(MaxwellPipelineStateError::IncompleteRasterState);
+            }
+            match self.cull_face.raw {
+                0x0404 => vk::CullModeFlags::FRONT,
+                0x0405 => vk::CullModeFlags::BACK,
+                0x0408 => vk::CullModeFlags::FRONT_AND_BACK,
+                other => return Err(MaxwellPipelineStateError::UnsupportedCullFace(other)),
+            }
+        } else {
+            vk::CullModeFlags::NONE
+        };
+        let front_face = if self.front_face.valid {
+            match self.front_face.raw {
+                0x0900 => vk::FrontFace::CLOCKWISE,
+                0x0901 => vk::FrontFace::COUNTER_CLOCKWISE,
+                other => return Err(MaxwellPipelineStateError::UnsupportedFrontFace(other)),
+            }
+        } else {
+            vk::FrontFace::COUNTER_CLOCKWISE
+        };
+
+        let mut color_attachments = Vec::new();
+        color_attachments.try_reserve_exact(color_target_count)
+            .map_err(|_| MaxwellPipelineStateError::IncompleteRasterState)?;
+        for target_index in 0..color_target_count {
+            let target = self.blend_targets[target_index];
+            let enabled = target.enabled.valid && target.enabled.raw & 1 != 0;
+            if !enabled {
+                color_attachments.push(GraphicsColorBlendAttachmentState::default());
+                continue;
+            }
+            let color = resolve_blend_triplet(
+                [
+                    target.color_operation,
+                    target.color_source_factor,
+                    target.color_destination_factor,
+                ],
+                [
+                    self.blend_color_operation,
+                    self.blend_color_source_factor,
+                    self.blend_color_destination_factor,
+                ],
+            )?;
+            let alpha = if target.separate_alpha.valid && target.separate_alpha.raw & 1 != 0 {
+                resolve_blend_triplet(
+                    [
+                        target.alpha_operation,
+                        target.alpha_source_factor,
+                        target.alpha_destination_factor,
+                    ],
+                    [
+                        MaxwellB197RawRegister::default(),
+                        MaxwellB197RawRegister::default(),
+                        MaxwellB197RawRegister::default(),
+                    ],
+                )?
+            } else {
+                color
+            };
+            color_attachments.push(GraphicsColorBlendAttachmentState {
+                blend_enable: true,
+                src_color_blend_factor: color.1,
+                dst_color_blend_factor: color.2,
+                color_blend_op: color.0,
+                src_alpha_blend_factor: alpha.1,
+                dst_alpha_blend_factor: alpha.2,
+                alpha_blend_op: alpha.0,
+            });
+        }
+        Ok(GraphicsPipelineRasterState {
+            cull_mode,
+            front_face,
+            color_attachments,
+        })
+    }
     /// Converts captured B197 depth registers into optional Vulkan depth state.
     /// Returns `Ok(None)` when depth test and write are both disabled or unset.
     pub fn to_vk_depth_state(
@@ -158,6 +316,65 @@ impl MaxwellSubchannelPipelineState {
             compare_op,
         }))
     }
+}
+
+fn map_b197_blend_operation(raw: u32) -> Result<vk::BlendOp, MaxwellPipelineStateError> {
+    Ok(match raw {
+        0x8006 | 1 => vk::BlendOp::ADD,
+        0x800a | 2 => vk::BlendOp::SUBTRACT,
+        0x800b | 3 => vk::BlendOp::REVERSE_SUBTRACT,
+        0x8007 | 4 => vk::BlendOp::MIN,
+        0x8008 | 5 => vk::BlendOp::MAX,
+        other => return Err(MaxwellPipelineStateError::UnsupportedBlendOperation(other)),
+    })
+}
+
+fn map_b197_blend_factor(raw: u32) -> Result<vk::BlendFactor, MaxwellPipelineStateError> {
+    Ok(match raw {
+        0x4000 | 1 => vk::BlendFactor::ZERO,
+        0x4001 | 2 => vk::BlendFactor::ONE,
+        0x4300 | 3 => vk::BlendFactor::SRC_COLOR,
+        0x4301 | 4 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        0x4302 | 5 => vk::BlendFactor::SRC_ALPHA,
+        0x4303 | 6 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        0x4304 | 7 => vk::BlendFactor::DST_ALPHA,
+        0x4305 | 8 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        0x4306 | 9 => vk::BlendFactor::DST_COLOR,
+        0x4307 | 10 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        0x4308 | 11 => vk::BlendFactor::SRC_ALPHA_SATURATE,
+        0xc001 | 14 => vk::BlendFactor::CONSTANT_COLOR,
+        0xc002 | 15 => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+        0xc003 => vk::BlendFactor::CONSTANT_ALPHA,
+        0xc004 => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
+        // Dual-source factors require shader capability and feature enablement
+        // which the current Android device bootstrap does not request.
+        other => return Err(MaxwellPipelineStateError::UnsupportedBlendFactor(other)),
+    })
+}
+
+fn resolve_blend_triplet(
+    per_target: [MaxwellB197RawRegister; 3],
+    global: [MaxwellB197RawRegister; 3],
+) -> Result<(vk::BlendOp, vk::BlendFactor, vk::BlendFactor), MaxwellPipelineStateError> {
+    let any_target = per_target.iter().any(|register| register.valid);
+    let selected = if any_target {
+        if !per_target.iter().all(|register| register.valid) {
+            return Err(MaxwellPipelineStateError::IncompleteRasterState);
+        }
+        per_target
+    } else if global.iter().any(|register| register.valid) {
+        if !global.iter().all(|register| register.valid) {
+            return Err(MaxwellPipelineStateError::IncompleteRasterState);
+        }
+        global
+    } else {
+        return Ok((vk::BlendOp::ADD, vk::BlendFactor::ONE, vk::BlendFactor::ZERO));
+    };
+    Ok((
+        map_b197_blend_operation(selected[0].raw)?,
+        map_b197_blend_factor(selected[1].raw)?,
+        map_b197_blend_factor(selected[2].raw)?,
+    ))
 }
 
 fn set_iova_upper(
@@ -249,6 +466,70 @@ pub(crate) fn apply_one(
                 &mut state.cbuf_selector_lower_valid,
                 value,
             );
+            Ok(true)
+        }
+        METHOD_OGL_SET_CULL => {
+            state.cull_enable.assign(value);
+            Ok(true)
+        }
+        METHOD_OGL_SET_FRONT_FACE => {
+            state.front_face.assign(value);
+            Ok(true)
+        }
+        METHOD_OGL_SET_CULL_FACE => {
+            state.cull_face.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_BLEND_COLOR_OP => {
+            state.blend_color_operation.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_BLEND_COLOR_SOURCE_COEFF => {
+            state.blend_color_source_factor.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_BLEND_COLOR_DEST_COEFF => {
+            state.blend_color_destination_factor.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_BLEND_ALPHA_OP => {
+            state.blend_alpha_operation.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_BLEND_ALPHA_SOURCE_COEFF => {
+            state.blend_alpha_source_factor.assign(value);
+            Ok(true)
+        }
+        METHOD_SET_BLEND_ALPHA_DEST_COEFF => {
+            state.blend_alpha_destination_factor.assign(value);
+            Ok(true)
+        }
+        _ if (METHOD_SET_BLEND_BASE..METHOD_SET_BLEND_BASE + (MAX_B197_BLEND_TARGETS as u16 * 4))
+            .contains(&method) && (method - METHOD_SET_BLEND_BASE) % 4 == 0 =>
+        {
+            let target = usize::from((method - METHOD_SET_BLEND_BASE) / 4);
+            state.blend_targets[target].enabled.assign(value);
+            Ok(true)
+        }
+        _ if (METHOD_SET_BLEND_PER_TARGET_BASE
+            ..METHOD_SET_BLEND_PER_TARGET_BASE + (MAX_B197_BLEND_TARGETS as u16 * METHOD_SET_BLEND_PER_TARGET_STRIDE))
+            .contains(&method) =>
+        {
+            let relative = method - METHOD_SET_BLEND_PER_TARGET_BASE;
+            let target = usize::from(relative / METHOD_SET_BLEND_PER_TARGET_STRIDE);
+            let field = relative % METHOD_SET_BLEND_PER_TARGET_STRIDE;
+            let target_state = &mut state.blend_targets[target];
+            let register = match field {
+                0x00 => &mut target_state.separate_alpha,
+                0x04 => &mut target_state.color_operation,
+                0x08 => &mut target_state.color_source_factor,
+                0x0c => &mut target_state.color_destination_factor,
+                0x10 => &mut target_state.alpha_operation,
+                0x14 => &mut target_state.alpha_source_factor,
+                0x18 => &mut target_state.alpha_destination_factor,
+                _ => return Ok(false),
+            };
+            register.assign(value);
             Ok(true)
         }
         METHOD_SET_BINDLESS_TEXTURE => {
