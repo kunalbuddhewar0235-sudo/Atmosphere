@@ -31,6 +31,7 @@ use crate::maxwell_texture_upload::{
 use crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
 use crate::maxwell_vulkan_graphics_pipeline::{
     CompiledGuestGraphicsShaderPair, Gm20bShaderCompileError, GraphicsPipelineDepthState,
+    GraphicsPipelineStencilState,
 };
 
 /// Upper bound on GM20B bytecode read per graphics shader stage (64 KiB).
@@ -267,6 +268,7 @@ pub struct StagedGuestDrawResources {
     pub textures: Vec<StagedGuestTextureResource>,
     pub render_targets: Option<Arc<GuestRenderTargetMemorySnapshot>>,
     pub depth_state: Option<GraphicsPipelineDepthState>,
+    pub stencil_state: Option<GraphicsPipelineStencilState>,
 }
 
 /// A contiguous range of guest draws that bind the same captured render target.
@@ -702,11 +704,16 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
         }
     }
 
+    let mut stencil_state = None;
     let render_targets = match translate_render_targets(
         &event.render_state,
         &event.render_target_state,
     ) {
-        Ok(description) => Some(snapshot_cache.read_or_get(&description, reader)?),
+        Ok(description) => {
+            stencil_state = description.stencil.as_ref()
+                .map(GraphicsPipelineStencilState::from_guest);
+            Some(snapshot_cache.read_or_get(&description, reader)?)
+        }
         // Some shader compiler/resource tests intentionally omit framebuffer
         // state. Preserve their shader-staging coverage, but carry None so the
         // Android executor can refuse to present such a draw as guest output.
@@ -726,6 +733,7 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
         textures,
         render_targets,
         depth_state,
+        stencil_state,
     }))
 }
 
