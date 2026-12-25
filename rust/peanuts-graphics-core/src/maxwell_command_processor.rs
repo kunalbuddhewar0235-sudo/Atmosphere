@@ -582,6 +582,62 @@ mod draw_event_tests {
     }
 
     #[test]
+    fn captures_b197_raster_and_blend_state_per_draw_trigger() {
+        use crate::maxwell_pipeline_state::{
+            METHOD_OGL_SET_CULL, METHOD_OGL_SET_CULL_FACE, METHOD_OGL_SET_FRONT_FACE,
+            METHOD_SET_BLEND_BASE, METHOD_SET_BLEND_COLOR_OP,
+            METHOD_SET_BLEND_COLOR_SOURCE_COEFF, METHOD_SET_BLEND_COLOR_DEST_COEFF,
+        };
+
+        let mut processor = MaxwellCommandProcessorState::new();
+        processor.scratch_writes = vec![
+            write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(METHOD_OGL_SET_CULL, 1),
+            write(METHOD_OGL_SET_FRONT_FACE, 0x0900),
+            write(METHOD_OGL_SET_CULL_FACE, 0x0405),
+            write(METHOD_SET_BLEND_BASE, 1),
+            write(METHOD_SET_BLEND_COLOR_OP, 0x8006),
+            write(METHOD_SET_BLEND_COLOR_SOURCE_COEFF, 0x4302),
+            write(METHOD_SET_BLEND_COLOR_DEST_COEFF, 0x4303),
+            write(0x1618, 4),
+            write(0x0d74, 0),
+            write(0x0d78, 3),
+            // Change the raster state after the first draw. The first draw
+            // must retain its immutable snapshot rather than seeing live state.
+            write(METHOD_OGL_SET_CULL, 0),
+            write(METHOD_SET_BLEND_BASE, 0),
+            write(0x0d74, 3),
+            write(0x0d78, 3),
+        ];
+
+        processor.commit_decoded_writes(15).unwrap();
+        assert_eq!(processor.draw_events().len(), 2);
+
+        let first = processor.draw_events()[0]
+            .pipeline_state.to_vk_raster_state(1).unwrap();
+        assert_eq!(first.cull_mode, ash::vk::CullModeFlags::BACK);
+        assert_eq!(first.front_face, ash::vk::FrontFace::CLOCKWISE);
+        assert!(first.color_attachments[0].blend_enable);
+        assert_eq!(first.color_attachments[0].color_blend_op, ash::vk::BlendOp::ADD);
+        assert_eq!(
+            first.color_attachments[0].src_color_blend_factor,
+            ash::vk::BlendFactor::SRC_ALPHA,
+        );
+        assert_eq!(
+            first.color_attachments[0].dst_color_blend_factor,
+            ash::vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        );
+
+        let second = processor.draw_events()[1]
+            .pipeline_state.to_vk_raster_state(1).unwrap();
+        assert_eq!(second.cull_mode, ash::vk::CullModeFlags::NONE);
+        assert!(!second.color_attachments[0].blend_enable);
+        // The first snapshot is still immutable after the second draw.
+        assert_eq!(first.cull_mode, ash::vk::CullModeFlags::BACK);
+        assert!(first.color_attachments[0].blend_enable);
+    }
+
+    #[test]
     fn invalid_b197_pipeline_method_rolls_back_pipeline_and_draw_state() {
         let mut processor = MaxwellCommandProcessorState::new();
         let before = processor.pipeline_state;
