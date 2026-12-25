@@ -14,6 +14,10 @@ use crate::maxwell_b_state_core::{
 };
 use crate::maxwell_draw_validation::{validate_guest_draw, MaxwellDrawValidationInput};
 use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
+use crate::maxwell_pipeline_state::{
+    apply_one as apply_pipeline_state_write, MaxwellPipelineStateError,
+    MaxwellSubchannelPipelineState,
+};
 use crate::maxwell_vertex_format::{map_topology, BackendTopology};
 use crate::maxwell_shader_state::{
     apply_one as apply_shader_state_write, MaxwellShaderStateCapture,
@@ -62,6 +66,7 @@ pub enum MaxwellCommandProcessorError {
     InvalidShaderState(i32),
     InvalidTextureState(i32),
     InvalidRenderTargetState(i32),
+    InvalidPipelineState(MaxwellPipelineStateError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +94,7 @@ pub struct MaxwellDrawEvent {
     pub render_target_state: MaxwellRenderTargetState,
     pub shader_state: MaxwellShaderSubchannelState,
     pub texture_state: MaxwellTextureSubchannelState,
+    pub pipeline_state: MaxwellSubchannelPipelineState,
 }
 
 impl MaxwellDrawEvent {
@@ -104,6 +110,7 @@ fn capture_draw_event(
     shader_state: &MaxwellShaderStateCapture,
     texture_state: &MaxwellTextureStateCapture,
     render_target_state: &MaxwellRenderTargetCaptureState,
+    pipeline_state: &[MaxwellSubchannelPipelineState; 8],
     current_draw_count: usize,
 ) -> Result<Option<MaxwellDrawEvent>, MaxwellCommandProcessorError> {
     let kind = match write.method {
@@ -173,6 +180,7 @@ fn capture_draw_event(
         render_target_state: render_target_state.subchannels[subchannel],
         shader_state: shader_state.subchannels[subchannel],
         texture_state: texture_state.subchannels[subchannel],
+        pipeline_state: pipeline_state[subchannel],
     }))
 }
 
@@ -215,6 +223,7 @@ pub struct MaxwellCommandProcessorState {
     shader_state: MaxwellShaderStateCapture,
     texture_state: MaxwellTextureStateCapture,
     render_target_state: MaxwellRenderTargetCaptureState,
+    pipeline_state: [MaxwellSubchannelPipelineState; 8],
     committed_batches: u64,
     total_packets: u64,
     total_method_writes: u64,
@@ -326,6 +335,7 @@ impl MaxwellCommandProcessorState {
         let mut next_shader_state = self.shader_state;
         let mut next_texture_state = self.texture_state;
         let mut next_render_target_state = self.render_target_state;
+        let mut next_pipeline_state = self.pipeline_state;
         let mut render_report = MaxwellRenderStateCaptureReport::default();
         let mut b_class_bindings = 0u64;
         let mut b_recognized = 0u64;
@@ -376,6 +386,11 @@ impl MaxwellCommandProcessorState {
                     SHADER_RECOGNIZED | SHADER_UNHANDLED => {}
                     value => return Err(MaxwellCommandProcessorError::InvalidShaderState(value)),
                 }
+                apply_pipeline_state_write(
+                    &mut next_pipeline_state[usize::from(write.subchannel)],
+                    write.method,
+                    write.value,
+                ).map_err(MaxwellCommandProcessorError::InvalidPipelineState)?;
             }
 
             let object_class = next_b_state.subchannels[usize::from(write.subchannel)].objectClass;
@@ -402,6 +417,7 @@ impl MaxwellCommandProcessorState {
                     &next_shader_state,
                     &next_texture_state,
                     &next_render_target_state,
+                    &next_pipeline_state,
                     next_draw_events.len(),
                 )? {
                     next_draw_events.push(event);
@@ -426,6 +442,7 @@ impl MaxwellCommandProcessorState {
         self.shader_state = next_shader_state;
         self.texture_state = next_texture_state;
         self.render_target_state = next_render_target_state;
+        self.pipeline_state = next_pipeline_state;
         self.draw_events = next_draw_events;
         self.committed_batches = next_batches;
         self.total_packets = next_packets;
@@ -447,6 +464,7 @@ impl MaxwellCommandProcessorState {
     pub const fn shader_state(&self) -> &MaxwellShaderStateCapture { &self.shader_state }
     pub const fn texture_state(&self) -> &MaxwellTextureStateCapture { &self.texture_state }
     pub const fn render_target_state(&self) -> &MaxwellRenderTargetCaptureState { &self.render_target_state }
+    pub const fn pipeline_state(&self) -> &[MaxwellSubchannelPipelineState; 8] { &self.pipeline_state }
     pub const fn committed_batches(&self) -> u64 { self.committed_batches }
     pub const fn total_packets(&self) -> u64 { self.total_packets }
     pub const fn total_method_writes(&self) -> u64 { self.total_method_writes }
@@ -460,6 +478,7 @@ impl MaxwellCommandProcessorState {
         self.shader_state = MaxwellShaderStateCapture::default();
         self.texture_state = MaxwellTextureStateCapture::default();
         self.render_target_state = MaxwellRenderTargetCaptureState::default();
+        self.pipeline_state = [MaxwellSubchannelPipelineState::default(); 8];
         self.committed_batches = 0;
         self.total_packets = 0;
         self.total_method_writes = 0;
@@ -537,6 +556,49 @@ mod draw_event_tests {
         assert_eq!(consumed.len(), 2);
         assert_eq!(processor.draw_events().len(), 0);
         assert_eq!(processor.b_state.subchannels[0].drawArraysFirst, 3);
+    }
+
+    #[test]
+    fn captures_b197_pipeline_state_at_the_draw_trigger() {
+        let mut processor = MaxwellCommandProcessorState::new();
+        processor.scratch_writes = vec![
+            write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(crate::maxwell_pipeline_state::METHOD_SET_DEPTH_TEST, 1),
+            write(crate::maxwell_pipeline_state::METHOD_SET_DEPTH_WRITE, 1),
+            write(crate::maxwell_pipeline_state::METHOD_SET_DEPTH_FUNC, 0x203),
+            write(0x1618, 4),
+            write(0x0d74, 0),
+            write(0x0d78, 3),
+        ];
+        processor.commit_decoded_writes(7).unwrap();
+        let state = processor.draw_events()[0].pipeline_state;
+        assert_eq!(state.to_vk_depth_state().unwrap(), Some(
+            crate::maxwell_vulkan_graphics_pipeline::GraphicsPipelineDepthState {
+                depth_test_enable: true,
+                depth_write_enable: true,
+                compare_op: ash::vk::CompareOp::LESS_OR_EQUAL,
+            }
+        ));
+    }
+
+    #[test]
+    fn invalid_b197_pipeline_method_rolls_back_pipeline_and_draw_state() {
+        let mut processor = MaxwellCommandProcessorState::new();
+        let before = processor.pipeline_state;
+        processor.scratch_writes = vec![
+            write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(crate::maxwell_pipeline_state::METHOD_SET_DEPTH_TEST, 1),
+            write(crate::maxwell_pipeline_state::METHOD_SET_DEPTH_FUNC, 0x999),
+        ];
+        assert!(matches!(
+            processor.commit_decoded_writes(3),
+            Err(MaxwellCommandProcessorError::InvalidPipelineState(
+                crate::maxwell_pipeline_state::MaxwellPipelineStateError::InvalidDepthFunc(0x999)
+            ))
+        ));
+        assert_eq!(processor.pipeline_state, before);
+        assert!(processor.draw_events.is_empty());
+        assert_eq!(processor.committed_batches(), 0);
     }
 
     #[test]
