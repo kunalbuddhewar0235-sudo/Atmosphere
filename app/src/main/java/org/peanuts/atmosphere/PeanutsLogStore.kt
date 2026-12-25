@@ -113,6 +113,27 @@ object PeanutsLogStore {
         appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         appendLine("Supported ABIs: ${Build.SUPPORTED_ABIS.joinToString()}")
         appendLine("Display: $displaySize @ ${refreshRateHz} Hz (Viewport: 16:9 Aspect Fit)")
+        val cpuClusters = runCatching {
+            val n = Runtime.getRuntime().availableProcessors()
+            (0 until n).mapNotNull { i ->
+                val f = File("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq")
+                if (f.canRead()) "cpu$i=${f.readText().trim().toLongOrNull()?.div(1000) ?: 0}MHz" else null
+            }.joinToString(", ")
+        }.getOrDefault("")
+        if (cpuClusters.isNotBlank()) {
+            appendLine("CPU Cores (${Runtime.getRuntime().availableProcessors()}): $cpuClusters")
+        }
+        val modeSummary = runCatching {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+            @Suppress("DEPRECATION")
+            val d = wm?.defaultDisplay
+            d?.supportedModes?.joinToString(", ") {
+                "${it.physicalWidth}x${it.physicalHeight}@${"%.0f".format(Locale.US, it.refreshRate)}Hz"
+            }.orEmpty()
+        }.getOrDefault("")
+        if (modeSummary.isNotBlank()) {
+            appendLine("Supported Display Modes: $modeSummary")
+        }
         appendLine("Audio Muted Pref: $audioMuted | On-Screen Touch Controls Pref: $touchControlsEnabled")
         appendLine(deviceSummary)
         appendLine()

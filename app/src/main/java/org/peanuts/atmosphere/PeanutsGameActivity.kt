@@ -86,6 +86,21 @@ class PeanutsGameActivity : NativeActivity() {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
+        runCatching {
+            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+            val currentMode = activeDisplay?.mode
+            if (activeDisplay != null && currentMode != null) {
+                val targetMode = activeDisplay.supportedModes
+                    .filter { it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight }
+                    .minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
+                if (targetMode != null && targetMode.refreshRate <= 61f) {
+                    window.attributes = window.attributes.apply {
+                        preferredDisplayModeId = targetMode.modeId
+                    }
+                    PeanutsLogStore.info("Display mode locked to ${targetMode.physicalWidth}x${targetMode.physicalHeight} @ ${"%.1f".format(targetMode.refreshRate)} Hz for Switch cadence")
+                }
+            }
+        }
         val prefs = getSharedPreferences(PREFS_GAME_UI, Context.MODE_PRIVATE)
         touchControlsEnabled = prefs.getBoolean(KEY_TOUCH_CONTROLS, true)
         audioMuted = prefs.getBoolean(KEY_AUDIO_MUTED, false)

@@ -1029,10 +1029,19 @@ mod android {
                 ash::khr::surface::NAME.as_ptr(),
                 ash::khr::android_surface::NAME.as_ptr(),
             ];
+            let max_instance_ver = unsafe { entry.try_enumerate_instance_version() }
+                .ok()
+                .flatten()
+                .unwrap_or(vk::API_VERSION_1_1);
+            let requested_api_version = if max_instance_ver >= vk::API_VERSION_1_3 {
+                vk::API_VERSION_1_3
+            } else {
+                vk::API_VERSION_1_1
+            };
             let application = vk::ApplicationInfo::default()
                 .application_name(c"Peanuts Atmosphere")
                 .engine_name(c"Peanuts Rust Runtime")
-                .api_version(vk::API_VERSION_1_1);
+                .api_version(requested_api_version);
             let instance_info = vk::InstanceCreateInfo::default()
                 .application_info(&application)
                 .enabled_extension_names(&instance_extensions);
@@ -1063,6 +1072,7 @@ mod android {
             let supported_features =
                 unsafe { instance.get_physical_device_features(choice.physical_device) };
             let mut enabled_features = vk::PhysicalDeviceFeatures::default();
+            enabled_features.robust_buffer_access = supported_features.robust_buffer_access;
             enabled_features.texture_compression_astc_ldr =
                 supported_features.texture_compression_astc_ldr;
             enabled_features.texture_compression_bc = supported_features.texture_compression_bc;
@@ -1771,11 +1781,20 @@ mod android {
             &self,
             initial_upload_capacity: u64,
         ) -> Result<VulkanGraphicsDrawExecutor, VulkanGraphicsExecutorError> {
-            VulkanGraphicsDrawExecutor::create(
+            self.create_graphics_draw_executor_with_cache(initial_upload_capacity, &[])
+        }
+
+        pub fn create_graphics_draw_executor_with_cache(
+            &self,
+            initial_upload_capacity: u64,
+            initial_cache_bytes: &[u8],
+        ) -> Result<VulkanGraphicsDrawExecutor, VulkanGraphicsExecutorError> {
+            VulkanGraphicsDrawExecutor::create_with_pipeline_cache(
                 Arc::clone(&self.device),
                 self.memory_properties,
                 self.non_coherent_atom_size,
                 initial_upload_capacity,
+                initial_cache_bytes,
             )
         }
 

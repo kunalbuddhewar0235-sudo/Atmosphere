@@ -467,15 +467,18 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateSwitchPackageFile
                 "{\"ok\":false,\"stage\":\"packageFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
         }
         std::array<std::uint8_t, 4> packageMagic{};
-        std::array<std::uint8_t, 4> xciCardHeaderMagic{};
+        std::array<std::uint8_t, 8> xciCardHeaderMagic{};
         const std::size_t packageBytes =
             source.size() >= packageMagic.size() &&
             source.readAt(0, packageMagic.data(), packageMagic.size())
                 ? packageMagic.size() : 0u;
-        const std::size_t xciBytes =
+        const bool readStandard =
             source.size() >= 0x1104u &&
-            source.readAt(0x1100u, xciCardHeaderMagic.data(), xciCardHeaderMagic.size())
-                ? xciCardHeaderMagic.size() : 0u;
+            source.readAt(0x1100u, xciCardHeaderMagic.data(), 4u);
+        const bool readTrimmed =
+            source.size() >= 0x0104u &&
+            source.readAt(0x0100u, xciCardHeaderMagic.data() + 4u, 4u);
+        const std::size_t xciBytes = (readStandard || readTrimmed) ? 8u : 0u;
 
         const std::int32_t format = peanuts_diagnostic_detect_package_format(
             source.size(), packageMagic.data(), packageBytes,
@@ -493,7 +496,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateSwitchPackageFile
 
         const char* error = "unsupportedPackageFormat";
         const char* detail =
-            "Select an NSP with PFS0 at offset 0 or an XCI with CardHeader HEAD at offset 0x1100.";
+            "Select an NSP with PFS0 at offset 0 or an XCI with CardHeader HEAD at offset 0x1100 or 0x0100.";
         if (format == -2) {
             error = "packageTooSmall";
             detail = "The selected document is too small to be an NSP or XCI.";
@@ -1203,15 +1206,21 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileD
                 env, nullptr, fileDescriptor);
         }
 
-        // Do not classify every non-PFS0 file as XCI. A valid retail XCI
-        // carries the CardHeader "HEAD" signature at card-header offset + 0x100.
-        constexpr uint64_t cardMagicOffset = XciReader::kCardHeaderOffset + 0x100u;
+        // Accept both key-area-prefixed (HEAD at 0x1100) and trimmed (HEAD at 0x0100) XCI dumps.
+        constexpr uint64_t standardCardMagicOffset = XciReader::kCardHeaderOffset + 0x100u;
+        constexpr uint64_t trimmedCardMagicOffset = 0x100u;
         std::array<uint8_t, 4> cardMagic{};
-        if (source.size() < cardMagicOffset + cardMagic.size() ||
-            !source.readAt(cardMagicOffset, cardMagic.data(), cardMagic.size()) ||
-            cardMagic != std::array<uint8_t, 4>{'H', 'E', 'A', 'D'}) {
+        const bool standardHit =
+            source.size() >= standardCardMagicOffset + cardMagic.size() &&
+            source.readAt(standardCardMagicOffset, cardMagic.data(), cardMagic.size()) &&
+            cardMagic == std::array<uint8_t, 4>{'H', 'E', 'A', 'D'};
+        const bool trimmedHit = !standardHit &&
+            source.size() >= trimmedCardMagicOffset + cardMagic.size() &&
+            source.readAt(trimmedCardMagicOffset, cardMagic.data(), cardMagic.size()) &&
+            cardMagic == std::array<uint8_t, 4>{'H', 'E', 'A', 'D'};
+        if (!standardHit && !trimmedHit) {
             return makeString(env,
-                R"({"ok":false,"stage":"packageFormat","error":"unsupportedPackageFormat","detail":"Expected PFS0 at offset 0 (NSP) or XCI CardHeader HEAD at offset 0x1100 (XCI). Check that the selected file is an actual NSP/XCI document."})");
+                R"({"ok":false,"stage":"packageFormat","error":"unsupportedPackageFormat","detail":"Expected PFS0 at offset 0 (NSP) or XCI CardHeader HEAD at offset 0x1100 or 0x0100 (XCI). Check that the selected file is an actual NSP/XCI document."})");
         }
 
         XciReader reader;

@@ -1646,18 +1646,28 @@ impl StagingUploadBuffer {
         type_bits: u32,
     ) -> Option<(u32, bool)> {
         let required = vk::MemoryPropertyFlags::HOST_VISIBLE;
-        let preferred = required | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let tiers = [
+            (
+                required
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+                true,
+            ),
+            (
+                required | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+                true,
+            ),
+            (required | vk::MemoryPropertyFlags::HOST_COHERENT, true),
+            (required, false),
+        ];
         let count = properties.memory_type_count as usize;
-        for index in 0..count {
-            let flags = properties.memory_types[index].property_flags;
-            if (type_bits & (1u32 << index)) != 0 && flags.contains(preferred) {
-                return Some((index as u32, true));
-            }
-        }
-        for index in 0..count {
-            let flags = properties.memory_types[index].property_flags;
-            if (type_bits & (1u32 << index)) != 0 && flags.contains(required) {
-                return Some((index as u32, false));
+        for (wanted, coherent) in tiers {
+            for index in 0..count {
+                let flags = properties.memory_types[index].property_flags;
+                if (type_bits & (1u32 << index)) != 0 && flags.contains(wanted) {
+                    return Some((index as u32, coherent));
+                }
             }
         }
         None
@@ -1810,6 +1820,7 @@ pub struct VulkanGraphicsDrawExecutor {
     device: Arc<Device>,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     non_coherent_atom_size: u64,
+    pipeline_cache: vk::PipelineCache,
     vertex_module: vk::ShaderModule,
     fragment_module: vk::ShaderModule,
     vertex_digest: [u8; 32],
@@ -1832,19 +1843,62 @@ impl VulkanGraphicsDrawExecutor {
         non_coherent_atom_size: u64,
         initial_upload_capacity: u64,
     ) -> Result<Self, VulkanGraphicsExecutorError> {
+        Self::create_with_pipeline_cache(
+            device,
+            memory_properties,
+            non_coherent_atom_size,
+            initial_upload_capacity,
+            &[],
+        )
+    }
+
+    /// Creates a graphics executor backed by an optional serialized
+    /// `VkPipelineCache` blob (for fast Adreno/Turnip pipeline warm-up).
+    /// Invalid or stale blobs fall back silently to an empty cache.
+    pub fn create_with_pipeline_cache(
+        device: Arc<Device>,
+        memory_properties: vk::PhysicalDeviceMemoryProperties,
+        non_coherent_atom_size: u64,
+        initial_upload_capacity: u64,
+        initial_cache_bytes: &[u8],
+    ) -> Result<Self, VulkanGraphicsExecutorError> {
         let pair = emit_bootstrap_graphics_shader_pair()?;
         let vertex_digest = spirv_digest(&pair.vertex);
         let fragment_digest = spirv_digest(&pair.fragment);
+
+        let pipeline_cache = if !initial_cache_bytes.is_empty() {
+            let info = vk::PipelineCacheCreateInfo::default().initial_data(initial_cache_bytes);
+            unsafe { device.create_pipeline_cache(&info, None) }.unwrap_or_else(|_| {
+                let empty = vk::PipelineCacheCreateInfo::default();
+                unsafe { device.create_pipeline_cache(&empty, None) }.unwrap_or(vk::PipelineCache::null())
+            })
+        } else {
+            let empty = vk::PipelineCacheCreateInfo::default();
+            unsafe { device.create_pipeline_cache(&empty, None) }.unwrap_or(vk::PipelineCache::null())
+        };
 
         let create_module = |spirv: &SpirvShaderModule| -> Result<vk::ShaderModule, vk::Result> {
             let info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
             unsafe { device.create_shader_module(&info, None) }
         };
-        let vertex_module = create_module(&pair.vertex)?;
+        let vertex_module = match create_module(&pair.vertex) {
+            Ok(module) => module,
+            Err(error) => {
+                if pipeline_cache != vk::PipelineCache::null() {
+                    unsafe { device.destroy_pipeline_cache(pipeline_cache, None); }
+                }
+                return Err(error.into());
+            }
+        };
         let fragment_module = match create_module(&pair.fragment) {
             Ok(module) => module,
             Err(error) => {
-                unsafe { device.destroy_shader_module(vertex_module, None); }
+                unsafe {
+                    device.destroy_shader_module(vertex_module, None);
+                    if pipeline_cache != vk::PipelineCache::null() {
+                        device.destroy_pipeline_cache(pipeline_cache, None);
+                    }
+                }
                 return Err(error.into());
             }
         };
@@ -1865,6 +1919,9 @@ impl VulkanGraphicsDrawExecutor {
                 unsafe {
                     device.destroy_shader_module(fragment_module, None);
                     device.destroy_shader_module(vertex_module, None);
+                    if pipeline_cache != vk::PipelineCache::null() {
+                        device.destroy_pipeline_cache(pipeline_cache, None);
+                    }
                 }
                 return Err(error.into());
             }
@@ -1881,6 +1938,9 @@ impl VulkanGraphicsDrawExecutor {
                     device.destroy_descriptor_pool(descriptor_pool, None);
                     device.destroy_shader_module(fragment_module, None);
                     device.destroy_shader_module(vertex_module, None);
+                    if pipeline_cache != vk::PipelineCache::null() {
+                        device.destroy_pipeline_cache(pipeline_cache, None);
+                    }
                 }
                 return Err(error);
             }
@@ -1890,6 +1950,7 @@ impl VulkanGraphicsDrawExecutor {
             device,
             memory_properties,
             non_coherent_atom_size: non_coherent_atom_size.max(1),
+            pipeline_cache,
             vertex_module,
             fragment_module,
             vertex_digest,
@@ -1904,6 +1965,13 @@ impl VulkanGraphicsDrawExecutor {
             pipelines: BTreeMap::new(),
             upload_buffer,
         })
+    }
+
+    pub fn export_pipeline_cache_bytes(&self) -> Result<Vec<u8>, vk::Result> {
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return Ok(Vec::new());
+        }
+        unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }
     }
 
     pub fn cached_pipeline_count(&self) -> usize {
@@ -2350,7 +2418,7 @@ impl VulkanGraphicsDrawExecutor {
         let pipeline_info = [pipeline_builder];
         let pipeline = match unsafe {
             self.device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &pipeline_info, None)
+                .create_graphics_pipelines(self.pipeline_cache, &pipeline_info, None)
         } {
             Ok(mut created) => created.remove(0),
             Err((_, error)) => {
@@ -3276,6 +3344,9 @@ impl Drop for VulkanGraphicsDrawExecutor {
             }
             if self.vertex_module != vk::ShaderModule::null() {
                 self.device.destroy_shader_module(self.vertex_module, None);
+            }
+            if self.pipeline_cache != vk::PipelineCache::null() {
+                self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             }
         }
     }

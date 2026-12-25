@@ -101,27 +101,51 @@ XciInspectionResult XciReader::parse(const ReadOnlyByteSource& source) {
     packageIdHex_.clear();
 
     if (!source.isStable()) return {XciError::SourceChanged};
-    if (source.size() < kCardHeaderOffset + kCardHeaderBytes)
+    if (source.size() < kCardHeaderBytes)
         return {XciError::HeaderTooSmall};
 
     std::array<uint8_t, kCardHeaderBytes> cardHeader{};
-    if (!source.readAt(kCardHeaderOffset, cardHeader.data(), cardHeader.size()))
-        return {(!source.isStable() ? XciError::SourceChanged
-                                    : XciError::CardHeaderReadFailed)};
+    bool isTrimmed = false;
+    if (source.size() >= kCardHeaderOffset + kCardHeaderBytes) {
+        if (!source.readAt(kCardHeaderOffset, cardHeader.data(), cardHeader.size()))
+            return {(!source.isStable() ? XciError::SourceChanged
+                                        : XciError::CardHeaderReadFailed)};
+    }
     if (!source.isStable()) return {XciError::SourceChanged};
-    if (cardHeader[0x100] != 'H' || cardHeader[0x101] != 'E' ||
-        cardHeader[0x102] != 'A' || cardHeader[0x103] != 'D')
-        return {XciError::InvalidCardHeaderMagic};
+    if (source.size() < kCardHeaderOffset + kCardHeaderBytes ||
+        cardHeader[0x100] != 'H' || cardHeader[0x101] != 'E' ||
+        cardHeader[0x102] != 'A' || cardHeader[0x103] != 'D') {
+        if (!source.readAt(0u, cardHeader.data(), cardHeader.size()))
+            return {(!source.isStable() ? XciError::SourceChanged
+                                        : XciError::CardHeaderReadFailed)};
+        if (!source.isStable()) return {XciError::SourceChanged};
+        if (cardHeader[0x100] != 'H' || cardHeader[0x101] != 'E' ||
+            cardHeader[0x102] != 'A' || cardHeader[0x103] != 'D') {
+            return {XciError::InvalidCardHeaderMagic};
+        }
+        isTrimmed = true;
+    }
 
     // CardHeader.PartitionFsHeaderAddress is expressed in 0x200-byte
-    // gamecard media pages, not bytes. The root HFS0 begins at page 0x80
-    // (byte offset 0x10000) in standard XCI images.
+    // gamecard media pages. Standard dumps place root HFS0 at 0x10000 (page
+    // 0x80); trimmed dumps without the 0x1000 key area place it at 0xF000.
     constexpr uint64_t kGamecardPageBytes = 0x200;
+    constexpr uint64_t kTrimmedRootHfs0Offset = 0xF000;
     const uint64_t rootAddressPages = readU64(cardHeader.data() + 0x130);
     const uint64_t headerSize = readU64(cardHeader.data() + 0x138);
-    if (rootAddressPages != kExpectedRootHfs0Offset / kGamecardPageBytes)
-        return {XciError::UnsupportedPartitionOffset};
-    const uint64_t rootOffset = rootAddressPages * kGamecardPageBytes;
+    uint64_t rootOffset = 0;
+    if (isTrimmed) {
+        if (rootAddressPages == kTrimmedRootHfs0Offset / kGamecardPageBytes ||
+            rootAddressPages == kExpectedRootHfs0Offset / kGamecardPageBytes) {
+            rootOffset = kTrimmedRootHfs0Offset;
+        } else {
+            return {XciError::UnsupportedPartitionOffset};
+        }
+    } else {
+        if (rootAddressPages != kExpectedRootHfs0Offset / kGamecardPageBytes)
+            return {XciError::UnsupportedPartitionOffset};
+        rootOffset = rootAddressPages * kGamecardPageBytes;
+    }
     if (headerSize == 0 || headerSize > kMaximumRootHeaderBytes)
         return {XciError::InvalidPartitionHeaderSize};
     const uint64_t sourceSize = source.size();

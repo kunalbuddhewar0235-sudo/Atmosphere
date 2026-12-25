@@ -180,7 +180,91 @@ fn copy_str_to_out(text: &str, out_ptr: *mut u8, out_cap: usize) -> usize {
 }
 
 #[cfg(target_os = "android")]
-const SHELL_SLICE_INSTRUCTION_BUDGET: u64 = 100_000;
+const SHELL_SLICE_INSTRUCTION_BUDGET: u64 = 250_000;
+
+#[cfg(target_os = "android")]
+const MAX_PIPELINE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(target_os = "android")]
+const PIPELINE_CACHE_FILE_NAME: &str = "adreno_pipeline_cache.bin";
+
+#[cfg(target_os = "android")]
+fn load_pipeline_cache(path: &std::path::Path) -> Vec<u8> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if meta.len() == 0 || meta.len() > MAX_PIPELINE_CACHE_BYTES as u64 {
+        return Vec::new();
+    }
+    std::fs::read(path).unwrap_or_default()
+}
+
+#[cfg(target_os = "android")]
+fn save_pipeline_cache(path: &std::path::Path, bytes: &[u8]) {
+    if bytes.is_empty() || bytes.len() > MAX_PIPELINE_CACHE_BYTES {
+        return;
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Pins the calling emulation/render thread to the highest-clocked performance
+/// cores (e.g. Snapdragon 7s Gen 3's 4× Cortex-A720 @ 2.4-2.5 GHz, avoiding the
+/// 4× 1.8 GHz Cortex-A520 efficiency cores on Nothing Phone 3a).
+#[cfg(target_os = "android")]
+fn pin_thread_to_performance_cores() {
+    let mut freqs: Vec<(usize, u64)> = Vec::new();
+    for cpu in 0..16usize {
+        let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(khz) = text.trim().parse::<u64>() {
+                freqs.push((cpu, khz));
+            }
+        }
+    }
+    if freqs.len() < 2 {
+        return;
+    }
+    let max_khz = freqs.iter().map(|(_, f)| *f).max().unwrap_or(0);
+    // Keep cores within 80% of peak frequency (selects all 4 A720s on SM7635: 2.4 & 2.5 GHz).
+    let threshold_khz = max_khz.saturating_mul(80) / 100;
+    let perf_cpus: Vec<usize> = freqs
+        .iter()
+        .filter(|(_, f)| *f >= threshold_khz)
+        .map(|(cpu, _)| *cpu)
+        .collect();
+    if perf_cpus.is_empty() || perf_cpus.len() >= freqs.len() {
+        return;
+    }
+    let mut mask = [0u64; 16]; // 128-byte Linux cpu_set_t on arm64 bionic
+    for &cpu in &perf_cpus {
+        if cpu < 64 {
+            mask[0] |= 1u64 << cpu;
+        }
+    }
+    extern "C" {
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+    }
+    let rc = unsafe { sched_setaffinity(0, core::mem::size_of::<[u64; 16]>(), mask.as_ptr()) };
+    if rc == 0 {
+        push_shell_log(
+            false,
+            format!(
+                "Pinned emulation thread to performance cores {:?} (threshold >= {} MHz, total {} cores)",
+                perf_cpus,
+                threshold_khz / 1000,
+                freqs.len()
+            ),
+        );
+    } else {
+        push_shell_log(
+            true,
+            format!("sched_setaffinity returned {rc} for cores {:?}", perf_cpus),
+        );
+    }
+}
 
 /// Version of the narrow C ABI used by Android packaging smoke checks.
 pub const ANDROID_SHELL_ABI_VERSION: u32 = 2;
@@ -759,6 +843,7 @@ struct ActiveVulkanWindow {
     audio_sink: Option<AAudioOutputSink>,
     audio_open_failed: bool,
     attached_audio_session: Option<u64>,
+    pipeline_cache_path: Option<std::path::PathBuf>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -1059,6 +1144,14 @@ fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>)
         let mut backend = AndroidTitleSessionDrawBackend;
         let outcome = finish_active_frame(active, &mut backend);
         log_retire_outcome(outcome);
+        if let (Some(ref path), Some(ref executor)) = (&active.pipeline_cache_path, &active.graphics_executor) {
+            if let Ok(bytes) = executor.export_pipeline_cache_bytes() {
+                if !bytes.is_empty() {
+                    save_pipeline_cache(path, &bytes);
+                    push_shell_log(false, format!("Saved Vulkan pipeline cache ({} bytes)", bytes.len()));
+                }
+            }
+        }
     }
     drop(active_vulkan_window.take());
 }
@@ -1122,6 +1215,7 @@ pub fn android_main(app: AndroidApp) {
             SHELL_OWNED_SESSION_HANDLE.load(Ordering::Acquire)
         ),
     );
+    pin_thread_to_performance_cores();
 
     while !destroy_requested {
         if SHELL_EXIT_REQUESTED.swap(false, Ordering::AcqRel) {
@@ -1271,7 +1365,25 @@ pub fn android_main(app: AndroidApp) {
                                 let initial_upload = bringup_batch
                                     .as_ref()
                                     .map_or(4096, |batch| batch.staging_bytes.len() as u64);
-                                let graphics_executor = match gpu.create_graphics_draw_executor(initial_upload) {
+                                let cache_filename = if gpu.is_turnip_driver() {
+                                    "turnip_pipeline_cache.bin"
+                                } else {
+                                    PIPELINE_CACHE_FILE_NAME
+                                };
+                                let pipeline_cache_path = app
+                                    .internal_data_path()
+                                    .map(|dir| dir.join(cache_filename));
+                                let initial_cache = pipeline_cache_path
+                                    .as_deref()
+                                    .map(load_pipeline_cache)
+                                    .unwrap_or_default();
+                                if !initial_cache.is_empty() {
+                                    push_shell_log(
+                                        false,
+                                        format!("Loaded Vulkan pipeline cache ({} bytes from {cache_filename})", initial_cache.len()),
+                                    );
+                                }
+                                let graphics_executor = match gpu.create_graphics_draw_executor_with_cache(initial_upload, &initial_cache) {
                                     Ok(executor) => Some(executor),
                                     Err(error) => {
                                         push_shell_log(true, format!("Vulkan graphics executor init failed: {error:?}"));
@@ -1292,6 +1404,7 @@ pub fn android_main(app: AndroidApp) {
                                     audio_sink: None,
                                     audio_open_failed: false,
                                     attached_audio_session: None,
+                                    pipeline_cache_path,
                                     _gpu: gpu,
                                     _window: window,
                                 });

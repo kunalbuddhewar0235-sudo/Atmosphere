@@ -53,7 +53,8 @@ impl Default for VulkanBufferMemoryConfig {
                 | vk::BufferUsageFlags::TRANSFER_DST,
             required_memory: vk::MemoryPropertyFlags::HOST_VISIBLE,
             preferred_memory: vk::MemoryPropertyFlags::HOST_COHERENT
-                | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                | vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_CACHED,
         }
     }
 }

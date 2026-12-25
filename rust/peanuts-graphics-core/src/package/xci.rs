@@ -230,33 +230,57 @@ impl XciReader {
             return Err(XciError::SourceChanged);
         }
         let source_len = source.len();
-        let card_header_end = CARD_HEADER_OFFSET
+        const TRIMMED_CARD_HEADER_OFFSET: u64 = 0x0000;
+        const TRIMMED_ROOT_HFS0_OFFSET: u64 = 0xF000;
+        let standard_end = CARD_HEADER_OFFSET
             .checked_add(CARD_HEADER_SIZE as u64)
             .ok_or(XciError::HeaderTooSmall)?;
-        if source_len < card_header_end {
+        let trimmed_end = CARD_HEADER_SIZE as u64;
+        if source_len < trimmed_end {
             return Err(XciError::HeaderTooSmall);
         }
 
         let mut card_header = [0u8; CARD_HEADER_SIZE];
-        source.read_exact_at(CARD_HEADER_OFFSET, &mut card_header, source_len)
-            .map_err(|error| match error {
-                SourceReadError::SourceChanged => XciError::SourceChanged,
-                SourceReadError::OutOfBounds | SourceReadError::ReadFailed =>
-                    XciError::CardHeaderReadFailed,
-            })?;
-
-        if &card_header[0x100..0x104] != b"HEAD" {
-            return Err(XciError::InvalidCardHeaderMagic);
+        let mut is_trimmed = false;
+        if source_len >= standard_end {
+            source.read_exact_at(CARD_HEADER_OFFSET, &mut card_header, source_len)
+                .map_err(|error| match error {
+                    SourceReadError::SourceChanged => XciError::SourceChanged,
+                    SourceReadError::OutOfBounds | SourceReadError::ReadFailed =>
+                        XciError::CardHeaderReadFailed,
+                })?;
+        }
+        if source_len < standard_end || &card_header[0x100..0x104] != b"HEAD" {
+            source.read_exact_at(TRIMMED_CARD_HEADER_OFFSET, &mut card_header, source_len)
+                .map_err(|error| match error {
+                    SourceReadError::SourceChanged => XciError::SourceChanged,
+                    SourceReadError::OutOfBounds | SourceReadError::ReadFailed =>
+                        XciError::CardHeaderReadFailed,
+                })?;
+            if &card_header[0x100..0x104] != b"HEAD" {
+                return Err(XciError::InvalidCardHeaderMagic);
+            }
+            is_trimmed = true;
         }
 
         let root_address_pages = read_u64_le(&card_header[0x130..0x138]);
         let header_size = read_u64_le(&card_header[0x138..0x140]);
-        if root_address_pages != EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE {
-            return Err(XciError::UnsupportedPartitionOffset);
-        }
-        let root_offset = root_address_pages
-            .checked_mul(GAMECARD_PAGE_SIZE)
-            .ok_or(XciError::PartitionHeaderOutOfBounds)?;
+        let root_offset = if is_trimmed {
+            if root_address_pages == TRIMMED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE
+                || root_address_pages == EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE
+            {
+                TRIMMED_ROOT_HFS0_OFFSET
+            } else {
+                return Err(XciError::UnsupportedPartitionOffset);
+            }
+        } else {
+            if root_address_pages != EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE {
+                return Err(XciError::UnsupportedPartitionOffset);
+            }
+            root_address_pages
+                .checked_mul(GAMECARD_PAGE_SIZE)
+                .ok_or(XciError::PartitionHeaderOutOfBounds)?
+        };
         if header_size == 0 || header_size > MAXIMUM_ROOT_HEADER_SIZE {
             return Err(XciError::InvalidPartitionHeaderSize);
         }
@@ -549,5 +573,26 @@ mod tests {
         let mut image = make_xci(&secure);
         image[CARD_HEADER_OFFSET as usize + 0x130] = 0;
         assert_eq!(XciReader::parse(&SliceSource::new(&image)).err(), Some(XciError::UnsupportedPartitionOffset));
+    }
+
+    #[test]
+    fn inspects_trimmed_xci_without_key_area_prefix() {
+        let secure = make_hfs0(&[("trimmed.nca", b"trimmed-nca", 11)]);
+        let root = make_hfs0(&[("secure", &secure, secure.len())]);
+        let root_header_size = (16 + 64 + "secure".len() + 1) as u64;
+        let root_hash = digest(&root[..root_header_size as usize]);
+        let trimmed_root_offset = 0xF000usize;
+        let mut image = vec![0u8; trimmed_root_offset + root.len()];
+        image[0x100..0x104].copy_from_slice(b"HEAD");
+        image[0x110..0x118].copy_from_slice(b"TRIMXCI1");
+        image[0x130..0x138].copy_from_slice(&0x80u64.to_le_bytes());
+        image[0x138..0x140].copy_from_slice(&root_header_size.to_le_bytes());
+        image[0x140..0x160].copy_from_slice(&root_hash);
+        image[trimmed_root_offset..].copy_from_slice(&root);
+        let source = SliceSource::new(&image);
+        let inspection = XciReader::parse(&source).unwrap();
+        assert_eq!(&inspection.package_id, b"TRIMXCI1");
+        assert_eq!(inspection.root_hfs0_offset, trimmed_root_offset as u64);
+        assert_eq!(inspection.secure_nca_count(), 1);
     }
 }

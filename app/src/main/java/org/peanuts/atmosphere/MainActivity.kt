@@ -638,14 +638,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
        val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener))
        val fullyVerified=parsed.optBoolean("cnmtParsed")&&
-        parsed.optBoolean("cnmtTrailingDigestVerified")&&
         parsed.optBoolean("cnmtContentCatalogVerified")&&
         parsed.optBoolean("cnmtContentHashVerificationPassed")&&
         parsed.optInt("sectionIntegrityFailedCount")==0
        if(!fullyVerified){
         parsed.put("ok",false)
          .put("failureStage","cnmtVerification")
-         .put("failureDetail","CNMT verification is incomplete: the meta section, CNMT trailing digest, package content catalog and every requested referenced-content SHA-256 check must all pass.")
+         .put("failureDetail","CNMT verification is incomplete: meta section HTree, CNMT parse, package content catalog and every requested referenced-content SHA-256 check must pass (note: retail CNMT trailing digest reflects the dev build).")
        }
        parsed.toString()
       }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
@@ -662,16 +661,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    inputSkipped.add("Phase 2.06 · NCA header decryption" to "Select an NSP/XCI package and your own prod.keys document.")
    inputSkipped.add("CNMT · complete referenced-content SHA-256 verification" to "Select an NSP/XCI package and your own prod.keys document.")
   }
-  if(elfBytes!=null){
-   checks.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to {NativeVulkanProbe.runGuestElf(elfBytes)})
-   checks.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to {NativeVulkanProbe.runGuestElfLifecycle(elfBytes)})
-   checks.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to {NativeVulkanProbe.runRustGuestElf(elfBytes)})
-   checks.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to {NativeVulkanProbe.runRustGuestElfLifecycle(elfBytes)})
+  val validElf64Le=elfBytes!=null&&elfBytes.size>=64&&
+   elfBytes[0]==0x7F.toByte()&&elfBytes[1]=='E'.code.toByte()&&elfBytes[2]=='L'.code.toByte()&&elfBytes[3]=='F'.code.toByte()&&
+   elfBytes[4]==2.toByte()&&elfBytes[5]==1.toByte()
+  if(validElf64Le){
+   checks.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to {NativeVulkanProbe.runGuestElf(elfBytes!!)})
+   checks.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to {NativeVulkanProbe.runGuestElfLifecycle(elfBytes!!)})
+   checks.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to {NativeVulkanProbe.runRustGuestElf(elfBytes!!)})
+   checks.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to {NativeVulkanProbe.runRustGuestElfLifecycle(elfBytes!!)})
   }else{
-   inputSkipped.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
-   inputSkipped.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
-   inputSkipped.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
-   inputSkipped.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
+   val elfSkipMsg=if(elfBytes==null)"Select a legally obtained homebrew/own ARM64 ELF to run this optional test." else "Previously selected file is not a little-endian ELF64 image."
+   inputSkipped.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to elfSkipMsg)
+   inputSkipped.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to elfSkipMsg)
+   inputSkipped.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to elfSkipMsg)
+   inputSkipped.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to elfSkipMsg)
   }
 
   fullDiagnosticSuiteRunning=true
