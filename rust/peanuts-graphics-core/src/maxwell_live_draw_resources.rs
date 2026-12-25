@@ -105,6 +105,17 @@ fn read_checked_exact<R: GuestGpuMemoryReader>(
     Ok((rev_after, out))
 }
 
+fn same_shader_allocation_at_offset(
+    base: GuestGpuBufferIdentity,
+    current: GuestGpuBufferIdentity,
+    relative_offset: usize,
+) -> bool {
+    base.memory_handle == current.memory_handle
+        && base.allocation_generation == current.allocation_generation
+        && base.allocation_offset.checked_add(relative_offset as u64)
+            == Some(current.allocation_offset)
+}
+
 fn read_gm20b_shader_program<R: GuestGpuMemoryReader>(
     reader: &R,
     stage_id: u8,
@@ -137,11 +148,11 @@ fn read_gm20b_shader_program<R: GuestGpuMemoryReader>(
         let (sid, srev) = reader
             .identity_and_revision(sched_va, 8)
             .map_err(LiveDrawResourceError::GuestMemory)?;
-        if sid != sph_id {
+        if !same_shader_allocation_at_offset(sph_id, sid, offset) {
             return Err(LiveDrawResourceError::GuestMemoryChanged);
         }
         let s_after = reader
-            .read_with_identity_and_revision(sched_va, sph_id, &mut word)
+            .read_with_identity_and_revision(sched_va, sid, &mut word)
             .map_err(LiveDrawResourceError::GuestMemory)?;
         if s_after != srev || s_after != sph_rev {
             return Err(LiveDrawResourceError::GuestMemoryChanged);
@@ -165,11 +176,11 @@ fn read_gm20b_shader_program<R: GuestGpuMemoryReader>(
             let (wid, wrev) = reader
                 .identity_and_revision(inst_va, 8)
                 .map_err(LiveDrawResourceError::GuestMemory)?;
-            if wid != sph_id {
+            if !same_shader_allocation_at_offset(sph_id, wid, offset) {
                 return Err(LiveDrawResourceError::GuestMemoryChanged);
             }
             let w_after = reader
-                .read_with_identity_and_revision(inst_va, sph_id, &mut word)
+                .read_with_identity_and_revision(inst_va, wid, &mut word)
                 .map_err(LiveDrawResourceError::GuestMemory)?;
             if w_after != wrev || w_after != sph_rev {
                 return Err(LiveDrawResourceError::GuestMemoryChanged);
@@ -448,12 +459,12 @@ mod tests {
             gpu_va: u64,
             byte_len: usize,
         ) -> Result<(GuestGpuBufferIdentity, u64), Self::Error> {
-            let (r, _off) = self.find(gpu_va, byte_len)?;
+            let (r, off) = self.find(gpu_va, byte_len)?;
             Ok((
                 GuestGpuBufferIdentity {
                     memory_handle: r.object_id,
                     allocation_generation: 1,
-                    allocation_offset: 0,
+                    allocation_offset: off as u64,
                 },
                 r.revision,
             ))
@@ -466,7 +477,10 @@ mod tests {
             output: &mut [u8],
         ) -> Result<u64, Self::Error> {
             let (r, off) = self.find(gpu_va, output.len())?;
-            if expected.memory_handle != r.object_id {
+            if expected.memory_handle != r.object_id
+                || expected.allocation_generation != 1
+                || expected.allocation_offset != off as u64
+            {
                 return Err("identity mismatch");
             }
             output.copy_from_slice(&r.bytes[off..off + output.len()]);
