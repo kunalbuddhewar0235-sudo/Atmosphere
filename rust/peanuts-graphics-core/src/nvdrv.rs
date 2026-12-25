@@ -1624,11 +1624,22 @@ impl NvDrvManager {
         &mut self,
         submission_id: u64,
     ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
-        self.pending_submissions.retain(|&id| id != submission_id);
+        // Do not discard the pending submission ID until syncpoint retirement
+        // commits. If the syncpoint table reports a recoverable error, the
+        // frame coordinator can retry the same exact ID after the fence has
+        // already signaled without losing its ownership record.
         match self.syncpoints.complete_submission(submission_id) {
-            Ok(fences) => Ok(fences),
+            Ok(fences) => {
+                self.pending_submissions.retain(|&id| id != submission_id);
+                Ok(fences)
+            }
             // Unfenced submissions have no syncpoint increment to retire.
-            Err(NvHostSyncpointError::SubmissionNotFound) => Ok(Vec::new()),
+            // Their GPU work still completed, so removing the pending ID is
+            // correct even though there is no syncpoint record.
+            Err(NvHostSyncpointError::SubmissionNotFound) => {
+                self.pending_submissions.retain(|&id| id != submission_id);
+                Ok(Vec::new())
+            }
             Err(err) => Err(err),
         }
     }
