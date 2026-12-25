@@ -18,9 +18,11 @@
 //! SCOPE BOUNDARY:
 //! Predicated GM20B Vertex/Fragment programs with structured `if`/`else`/`do-while`,
 //! uniform constant buffers (`set = 0, binding = bank`), and 2D sampled textures
-//! (`set = 1, binding = slot`) execute end-to-end here; guest depth/stencil render
-//! targets, live `VkImage` cache orchestration inside `ash_vulkan_device.rs`, and
-//! `TLD`/`TXQ` remain upcoming Step 4d work.
+//! (`set = 1, binding = slot`) are translated and recorded by the live guest path.
+//! Guest color/depth image caches, ordered multi-attachment framebuffer passes,
+//! layout transitions, readback and fence-retained leases are integrated by
+//! `maxwell_render_target.rs` and `ash_vulkan_device.rs`. Unsupported shader
+//! instructions such as unimplemented `TLD`/`TXQ` variants still fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
