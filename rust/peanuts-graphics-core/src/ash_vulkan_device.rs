@@ -941,6 +941,57 @@ mod android {
             )
         }
 
+        /// Creates the bounded guest attachment cache for this Vulkan device.
+        /// The caller must drop it before this device is destroyed.
+        pub fn create_guest_render_target_cache(&self) -> GuestRenderTargetImageCache {
+            GuestRenderTargetImageCache::new(
+                Arc::clone(&self.device),
+                self.memory_properties,
+            )
+        }
+
+        /// Copy attachment readbacks after the real frame fence has signaled.
+        /// The lease is deliberately retained until the caller successfully
+        /// commits these bytes back into the title's process-owned GuestMemory.
+        pub fn guest_render_target_readbacks_after_fence(
+            &mut self,
+        ) -> Result<Option<GuestRenderTargetReadbackBatch>, vk::Result> {
+            self.wait_for_in_flight_frame()?;
+            let Some(lease) = self.guest_render_target_in_flight.as_ref() else {
+                return Ok(None);
+            };
+            let mut readbacks = GuestRenderTargetReadbackBatch::default();
+            readbacks.colors.try_reserve_exact(lease.colors.len())
+                .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            readbacks.depths.try_reserve_exact(lease.depths.len())
+                .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+            for color in &lease.colors {
+                readbacks.colors.push(GuestColorTargetReadback {
+                    snapshot: color.snapshot.clone(),
+                    linear_bytes: color.transfer.read_after_fence()?,
+                });
+            }
+            for depth in &lease.depths {
+                readbacks.depths.push(GuestDepthTargetReadback {
+                    snapshot: depth.snapshot.clone(),
+                    width: depth.image.extent().width,
+                    height: depth.image.extent().height,
+                    linear_bytes: depth.transfer.read_after_fence()?,
+                });
+            }
+            Ok(Some(readbacks))
+        }
+
+        /// Release guest target images/framebuffers/transfer buffers after the
+        /// caller has committed their readbacks and the fence is signaled.
+        pub fn retire_guest_render_target_resources_after_fence(
+            &mut self,
+        ) -> Result<(), vk::Result> {
+            self.wait_for_in_flight_frame()?;
+            self.guest_render_target_in_flight.take();
+            Ok(())
+        }
+
         /// Creates a device-owned depth/stencil target matching `format`.
         pub fn create_depth_stencil_target(
             &self,
