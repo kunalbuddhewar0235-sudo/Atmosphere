@@ -23,6 +23,7 @@ const ERROR_INVALID_LAYER_COUNT: i32 = 11;
 const ERROR_INVALID_BLOCK_SIZE: i32 = 12;
 const ERROR_INVALID_REGION: i32 = 13;
 const ERROR_REGIONS_OVERLAP: i32 = 14;
+const ERROR_HASH_REGION_TOO_LARGE: i32 = 15;
 const ERROR_HASH_REGION_TOO_SMALL: i32 = 16;
 const ERROR_ALLOCATION_FAILURE: i32 = 17;
 const ERROR_SOURCE_READ_FAILURE: i32 = 18;
@@ -198,6 +199,12 @@ fn parse_layout(
     }
 
     let block_size = block_size_u32 as usize;
+    // This is a two-layer hierarchy: the master hash authenticates one hash
+    // layer, which must fit in a single target block. The upstream
+    // HierarchicalSha256Storage implementation relies on this invariant.
+    if hash_region.size > u64::from(block_size_u32) {
+        return Err(ERROR_HASH_REGION_TOO_LARGE);
+    }
     if hash_region.size % HASH_SIZE as u64 != 0 {
         return Err(ERROR_INVALID_REGION);
     }
@@ -776,72 +783,26 @@ mod tests {
     }
 
     #[test]
-    #[test]
-    fn verifies_hash_table_larger_than_block_size_across_bounded_windows() {
-        let block_size = HASH_SIZE;
-        let data_size = HASH_IO_CHUNK_SIZE + 64;
-        assert_eq!(data_size % block_size, 0);
-        let block_count = data_size / block_size;
-        let hash_size = block_count * HASH_SIZE;
-        let hash_offset = 0x200usize;
-        let data_offset = (hash_offset + hash_size + 0x1ff) & !0x1ff;
-        let section_size = (data_offset + data_size + 0x1ff) & !0x1ff;
-        let section_offset = 6usize * SECTOR_SIZE as usize;
-        let entry_size = section_offset + section_size;
-
+    fn rejects_hash_layer_larger_than_hash_target_block_size() {
         let mut header = valid_header();
-        header[0x28..0x2c].copy_from_slice(&(block_size as u32).to_le_bytes());
-        header[0x30..0x38].copy_from_slice(&(hash_offset as u64).to_le_bytes());
-        header[0x38..0x40].copy_from_slice(&(hash_size as u64).to_le_bytes());
-        header[0x40..0x48].copy_from_slice(&(data_offset as u64).to_le_bytes());
-        header[0x48..0x50].copy_from_slice(&(data_size as u64).to_le_bytes());
-
-        let mut storage = vec![0u8; entry_size];
-        let data_start = section_offset + data_offset;
-        for (index, byte) in storage[data_start..data_start + data_size]
-            .iter_mut()
-            .enumerate()
-        {
-            *byte = (index.wrapping_mul(29).wrapping_add(17) & 0xff) as u8;
-        }
-
-        let hash_start = section_offset + hash_offset;
-        for block_index in 0..block_count {
-            let data_block_start = data_start + block_index * block_size;
-            let digest = crate::sha256::digest(
-                &storage[data_block_start..data_block_start + block_size],
-            );
-            let digest_start = hash_start + block_index * HASH_SIZE;
-            storage[digest_start..digest_start + HASH_SIZE].copy_from_slice(&digest);
-        }
-        let master_digest = crate::sha256::digest(&storage[hash_start..hash_start + hash_size]);
-        header[0x08..0x28].copy_from_slice(&master_digest);
-
         let info = NcaFileSystemInfoFfi {
             start_sector: 6,
-            end_sector: (6 + section_size / SECTOR_SIZE as usize) as u32,
+            end_sector: 46,
             hash_sectors: 0,
             reserved: 0,
         };
-        let result = verify_inner_with_reader(
-            &header,
-            info,
-            entry_size as u64,
-            |offset, destination| read_memory(&storage, offset, destination),
-            false,
+        // Three data blocks need only 96 digest bytes, but the full declared
+        // hash layer still cannot exceed the single target block in this
+        // two-layer NCA hierarchy.
+        header[0x38..0x40].copy_from_slice(&0x420u64.to_le_bytes());
+        assert_eq!(
+            parse_layout(&header, info, 0xC00 + 0x5000, false),
+            Err(ERROR_HASH_REGION_TOO_LARGE)
         );
-
-        assert_eq!(hash_size, data_size);
-        assert!(hash_size > block_size);
-        assert!(hash_size > HASH_IO_CHUNK_SIZE);
-        assert_eq!(result.error, ERROR_NONE);
-        assert_eq!(result.blocks_verified, block_count as u64);
-        assert_eq!(result.mismatch_block_index, NO_MISMATCH);
-        assert_eq!(result.data_offset_bytes, (section_offset + data_offset) as u64);
-        assert_eq!(result.data_size_bytes, data_size as u64);
     }
 
-    fn verifies_encrypted_nca_section_through_ctr_and_integrity_readers() {
+    #[test]
+    fn verifies_encrypted_nca_section_through_ctr_and_integrity_readers() { {
         let (mut fs_header, info, storage, layout) = valid_section_fixture();
         fs_header[0..2].copy_from_slice(
             &crate::nca_ctr_reader::NCA_FS_HEADER_VERSION.to_le_bytes(),
