@@ -67,7 +67,7 @@ pub const MAX_DESCRIPTOR_POOL_SETS: u32 = 64;
 /// Upper bound on per-frame `UNIFORM_BUFFER` descriptors allocated from the pool.
 pub const MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS: u32 = 256;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 4;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 5;
 
 /// Optional depth-test/write state hashed into graphics pipeline cache keys
 /// and attached via `VkPipelineDepthStencilStateCreateInfo` when present.
@@ -867,6 +867,7 @@ pub fn compute_pipeline_cache_key_full(
     uniform_bindings: &[u8],
     texture_slots: &[u16],
     depth_state: Option<GraphicsPipelineDepthState>,
+    depth_format: Option<vk::Format>,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
@@ -879,6 +880,13 @@ pub fn compute_pipeline_cache_key_full(
     hash.update(&(texture_slots.len() as u32).to_le_bytes());
     for &slot in texture_slots {
         hash.update(&slot.to_le_bytes());
+    }
+    match depth_format {
+        Some(format) => {
+            hash.update(&[1u8]);
+            hash.update(&format.as_raw().to_le_bytes());
+        }
+        None => hash.update(&[0u8]),
     }
     match depth_state {
         Some(ds) => {
@@ -910,6 +918,7 @@ pub fn compute_pipeline_cache_key_with_all_descriptors(
         fragment_shader_digest,
         uniform_bindings,
         texture_slots,
+        None,
         None,
     )
 }
@@ -1811,6 +1820,7 @@ impl VulkanGraphicsDrawExecutor {
         texture_slots: &[u16],
         sampler_set_layout: Option<vk::DescriptorSetLayout>,
         depth_state: Option<GraphicsPipelineDepthState>,
+        depth_format: Option<vk::Format>,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
         let key = compute_pipeline_cache_key_full(
             plan.compatibility_key,
@@ -1820,6 +1830,7 @@ impl VulkanGraphicsDrawExecutor {
             uniform_bindings,
             texture_slots,
             depth_state,
+            depth_format,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline));
@@ -2218,7 +2229,7 @@ impl VulkanGraphicsDrawExecutor {
     ) -> Result<(), VulkanGraphicsExecutorError> {
         self.record_frame_draws_with_resources_impl(
             command_buffer, color_format, render_pass, extent, batch, limits,
-            per_draw, native_buffers, 0, true,
+            per_draw, native_buffers, None, 0, true,
         ).map(|_| ())
     }
 
@@ -2239,7 +2250,7 @@ impl VulkanGraphicsDrawExecutor {
     ) -> Result<(), VulkanGraphicsExecutorError> {
         self.record_frame_draws_with_resources_impl(
             command_buffer, color_format, render_pass, extent, batch, limits,
-            per_draw, native_buffers, 0, false,
+            per_draw, native_buffers, None, 0, false,
         ).map(|_| ())
     }
 
@@ -2258,12 +2269,13 @@ impl VulkanGraphicsDrawExecutor {
         limits: &GraphicsDeviceLimits,
         per_draw: &[Option<FrameDrawResourceBinding<'_>>],
         native_buffers: Option<&[NativeGpuBufferBinding]>,
+        depth_format: Option<vk::Format>,
         initial_upload_cursor: u64,
         reset_descriptors: bool,
     ) -> Result<u64, VulkanGraphicsExecutorError> {
         self.record_frame_draws_with_resources_impl(
             command_buffer, color_format, render_pass, extent, batch, limits,
-            per_draw, native_buffers, initial_upload_cursor, reset_descriptors,
+            per_draw, native_buffers, depth_format, initial_upload_cursor, reset_descriptors,
         )
     }
 
@@ -2278,6 +2290,7 @@ impl VulkanGraphicsDrawExecutor {
         limits: &GraphicsDeviceLimits,
         per_draw: &[Option<FrameDrawResourceBinding<'_>>],
         native_buffers: Option<&[NativeGpuBufferBinding]>,
+        depth_format: Option<vk::Format>,
         initial_upload_cursor: u64,
         reset_descriptors: bool,
     ) -> Result<u64, VulkanGraphicsExecutorError> {
@@ -2467,6 +2480,7 @@ impl VulkanGraphicsDrawExecutor {
                 &prep.texture_slots,
                 sampler_set_layout,
                 prep.depth_state,
+                depth_format,
             )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
