@@ -9,8 +9,8 @@
 //! missing/conflicting UBO or texture handle, mid-read guest memory change, or
 //! budget overflow. Never silently falls back to bootstrap shaders.
 
+use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellDrawEvent;
-use crate::maxwell_gm20b_graphics::is_unconditional_exit_word;
 use crate::maxwell_pipeline_state::{
     MaxwellPipelineStateError, B197_STAGE_GROUP_FRAGMENT, B197_STAGE_GROUP_VERTEX,
 };
@@ -19,7 +19,7 @@ use crate::maxwell_texture_desc::{
     MaxwellTicDescriptor, MaxwellTscDescriptor, TextureDescError,
 };
 use crate::maxwell_texture_upload::{
-    compute_tic_2d_mipchain_source_bytes, TextureDeviceCapabilities, TextureUploadError,
+    required_tic_2d_mipchain_source_bytes, TextureDeviceCapabilities, TextureUploadError,
 };
 use crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
 use crate::maxwell_vulkan_graphics_pipeline::{
@@ -411,8 +411,7 @@ mod tests {
     use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
     use crate::maxwell_command_processor::MaxwellCommandProcessorState;
     use crate::maxwell_gm20b_graphics::{encode as gencode, MAXWELL_RZ};
-    use crate::maxwell_graphics_spirv::tests::validate_with_spirv_tools;
-    use crate::maxwell_pipeline_state::{
+        use crate::maxwell_pipeline_state::{
         METHOD_BIND_GROUP_CONSTANT_BUFFER_BASE, METHOD_BIND_GROUP_CONSTANT_BUFFER_STRIDE,
         METHOD_SET_BINDLESS_TEXTURE, METHOD_SET_CONSTANT_BUFFER_SELECTOR_A,
         METHOD_SET_DEPTH_FUNC, METHOD_SET_DEPTH_TEST, METHOD_SET_DEPTH_WRITE,
@@ -453,6 +452,8 @@ mod tests {
 
     impl GuestGpuMemoryReader for FakeGpuMemory {
         type Error = &'static str;
+
+        fn session_identity(&self) -> (u64, u64) { (1, 1) }
 
         fn identity_and_revision(
             &self,
