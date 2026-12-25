@@ -138,25 +138,25 @@ private data class SwitchPalette(
     companion object {
         fun forTheme(theme: SwitchTheme): SwitchPalette = when (theme) {
             SwitchTheme.DARK -> SwitchPalette(
-                outerPillarbox = 0xFF181818.toInt(),
-                background = 0xFF2D2D2D.toInt(),
-                surface = 0xFF383838.toInt(),
-                cardBorder = 0xFF4D4D4D.toInt(),
-                circleFill = 0xFF3B3B3B.toInt(),
-                circleBorder = 0xFF4F4F4F.toInt(),
-                divider = 0xFF525252.toInt(),
+                outerPillarbox = 0xFF0E1013.toInt(),
+                background = 0xFF14161A.toInt(),
+                surface = 0xFF21242B.toInt(),
+                cardBorder = 0x24FFFFFF,
+                circleFill = 0xFF21242B.toInt(),
+                circleBorder = 0x28FFFFFF,
+                divider = 0x14FFFFFF,
                 textPrimary = 0xFFFFFFFF.toInt(),
                 textSecondary = 0xFFB0B0B0.toInt(),
                 iconTint = 0xFFF2F2F2.toInt(),
-                focusLow = 0xFF009EB8.toInt(),
-                focusHigh = 0xFF5CFBFF.toInt(),
-                titleCyan = 0xFF47EBF5.toInt(),
+                focusLow = 0xFF00B0D8.toInt(),
+                focusHigh = 0xFF00E5FF.toInt(),
+                titleCyan = 0xFF00E5FF.toInt(),
                 badgeReady = 0xFF28D17C.toInt(),
                 badgeWarn = 0xFFF2B632.toInt(),
                 badgeError = 0xFFEC5353.toInt(),
                 keycapFill = 0xFFFFFFFF.toInt(),
-                keycapText = 0xFF2D2D2D.toInt(),
-                overlayBg = 0xFF222222.toInt(),
+                keycapText = 0xFF14161A.toInt(),
+                overlayBg = 0xFF191C21.toInt(),
             )
             SwitchTheme.LIGHT -> SwitchPalette(
                 outerPillarbox = 0xFFD8D8D8.toInt(),
@@ -404,7 +404,7 @@ class SwitchHomeView(
     private val settingsBody = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
 
     private val consoleOverlay = buildLegacyOverlay("Test Console", consoleContent)
-    private val diagnosticsOverlay = buildLegacyOverlay("Diagnostics", diagnosticsContent)
+    private val diagnosticsOverlay = buildLegacyOverlay("Archived Diagnostics", diagnosticsContent)
 
     private val circleSpecs = listOf(
         CircleSpec("Settings", CircleIcon.SETTINGS) { showOverlay(OverlayMode.SETTINGS) },
@@ -1146,13 +1146,9 @@ class SwitchHomeView(
         val advCard = makeCard()
         val advRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         advRow.addView(Button(activity).apply {
-            text = "Test Console"
+            text = "Gameplay Readiness"
             setOnClickListener { showOverlay(OverlayMode.CONSOLE) }
         })
-        advRow.addView(Button(activity).apply {
-            text = "Low-Level Diagnostics"
-            setOnClickListener { showOverlay(OverlayMode.DIAGNOSTICS) }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
         advRow.addView(Button(activity).apply {
             text = "Shell Bring-Up"
             setOnClickListener { actions.onOpenRustShellBringUp() }
@@ -1394,7 +1390,7 @@ class SwitchHomeView(
                 }
             }
             activeSubtitleText.text = when {
-                game.format.equals("XCI", true) -> "${mb}${extras}XCI (inspection only — loading not yet supported)"
+                game.format.equals("XCI", true) -> "${mb}${extras}XCI · authenticated title loader available · Press A or tap to launch"
                 !state.prodKeysSelected -> "${mb}${extras}NSP · Missing prod.keys (configure in Settings)"
                 !state.nativeLoaded -> "${mb}${extras}Native runtime unavailable"
                 else -> "${mb}${extras}${game.format} · Press A or tap again to launch"

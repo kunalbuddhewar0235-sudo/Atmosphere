@@ -1044,8 +1044,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    13f))
 
 
-  root.addView(label("ONE-TAP CPU + MEMORY + HORIZON REGRESSION",18f,true))
-  root.addView(label("Runs production guest CPU, static ELF, process lifecycle, memory integrity, cooperative scheduler, synchronization and verified service-SVC tests sequentially. Individual failures are recorded and later tests continue; severe thermal status skips remaining tests.",13f))
+  root.addView(label("ARCHIVED DIAGNOSTICS",18f,true))
+  root.addView(label("Legacy diagnostic controls are retired. Use Gameplay Readiness Check (All-in-One) from Settings.",13f))
   cpuMemoryHorizonSuiteStatus=label("Ready · CPU + memory + Horizon regression suite has not been run yet.",13f)
   root.addView(cpuMemoryHorizonSuiteStatus)
   val cpuMemoryHorizonSaveButton=Button(this).apply {
@@ -1136,8 +1136,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     "No prod.keys selected. Choose your own prod.keys document to enable Phase 2.06.",
    13f)
   root.addView(headerKeysSelectionStatus)
-  root.addView(label("PHASE 3.25 · AUTHENTICATED NSP TITLE SESSION",18f,true))
-  root.addView(label("Loads an NSP through Rust metadata-NCA/CNMT verification, Program NCA integrity, NPDM authentication and NSO loading. Runs bounded AArch64 CPU slices. Vulkan game rendering, complete Horizon services and XCI title loading remain separate work.",13f))
+  root.addView(label("AUTHENTICATED NSP / XCI TITLE SESSION",18f,true))
+  root.addView(label("Loads NSP/PFS0 or XCI/HFS0 through Rust metadata-NCA/CNMT verification, Program NCA authentication, NPDM and NSO loading. Guest Vulkan presentation and complete Horizon compatibility remain separate work.",13f))
   authenticatedTitleSessionStatus=label("No title session active. Select an NSP package and prod.keys.",13f)
   root.addView(authenticatedTitleSessionStatus)
   authenticatedTitleSessionStartButton=Button(this).apply {
@@ -2589,7 +2589,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    onStopTitleSession={requestStopAuthenticatedTitleSession()},
   )
   try{
-   val homeView=SwitchHomeView(this,consoleRoot,root,homeActions,buildSwitchHomeState())
+   val diagnosticsRoot=TextView(this).apply{
+     text="Legacy phase-based diagnostics are retired. Use Gameplay Readiness Check (All-in-One) from Settings."
+     setTextColor(0xFFECEFF4.toInt())
+     setPadding(dp(24),dp(24),dp(24),dp(24))
+    }
+    val homeView=SwitchHomeView(this,consoleRoot,diagnosticsRoot,homeActions,buildSwitchHomeState())
    switchHomeView=homeView
    val statusWatcher=object:TextWatcher{
     override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
@@ -7361,10 +7366,10 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    }
    val found=deduped.values.toList()
    val addonMsg=buildString{
-    append("Grouped: $totalUpdates update(s), $totalDlc DLC")
-    if(orphanedUpdates>0||orphanedDlc>0)append(" ($orphanedUpdates orphan upd, $orphanedDlc orphan DLC skipped from tiles)")
-    append("\nLive now: Title-ID grouping ([0100...][vN]) & dynamic Rust aoc:u DLC index reporting.\n")
-    append("Next step: BKTR/AesCtrEx patch RomFS overlay + fsp-srv OpenDataStorageByDataId (cmd 202) + patch ExeFS override.")
+    append("Indexed: $totalUpdates update package(s), $totalDlc distinct DLC title(s)")
+    if(orphanedUpdates>0||orphanedDlc>0)append(" · unpaired: $orphanedUpdates update(s), $orphanedDlc DLC package(s)")
+    append("\nLibrary grouping: base applications, numeric update versions and distinct DLC title IDs. The newest tagged update is shown on the game tile; it is not applied to the executable yet.\n")
+    append("DLC packages are counted for each base title but are not mounted or exposed as owned content yet. Runtime work still needed: authenticated update-content composition, BKTR/AesCtrEx RomFS + ExeFS overlays, and populated aoc:u/fsp-srv DLC enumeration.")
    }
    updatesDlcSummary=addonMsg
    gameFolderLabel="$label (${found.size} game${if(found.size==1)"" else "s"})"
