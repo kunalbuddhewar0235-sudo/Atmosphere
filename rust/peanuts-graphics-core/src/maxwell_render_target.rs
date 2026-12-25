@@ -1027,7 +1027,7 @@ pub enum GuestRenderTargetMemoryError<E> {
     LengthMismatch,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestColorTargetMemorySnapshot {
     pub target: GuestColorTargetDescription,
     pub identity: GuestGpuBufferIdentity,
@@ -1035,7 +1035,7 @@ pub struct GuestColorTargetMemorySnapshot {
     pub linear_bytes: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestDepthTargetMemorySnapshot {
     pub target: GuestDepthTargetDescription,
     pub identity: GuestGpuBufferIdentity,
@@ -1043,7 +1043,7 @@ pub struct GuestDepthTargetMemorySnapshot {
     pub linear_bytes: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestRenderTargetMemorySnapshot {
     pub colors: Vec<GuestColorTargetMemorySnapshot>,
     pub depth: Option<GuestDepthTargetMemorySnapshot>,
