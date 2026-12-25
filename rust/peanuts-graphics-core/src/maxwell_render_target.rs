@@ -451,7 +451,7 @@ impl OwnedGuestRenderTargetFramebuffer {
             return Err(RenderTargetTranslationError::InvalidColorExtent);
         }
 
-        let mut attachments = Vec::with_capacity(colors.len() + usize::from(depth.is_some()));
+        let mut attachments = Vec::with_capacity(colors.len() + if depth.is_some() { 1 } else { 0 });
         let mut color_references = Vec::with_capacity(colors.len());
         for (index, color) in colors.iter().enumerate() {
             attachments.push(
@@ -599,7 +599,7 @@ impl OwnedGuestRenderTargetFramebuffer {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::AccessFlags::SHADER_READ,
             _ => vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
         };
-        let mut barriers = Vec::with_capacity(self.colors.len() + usize::from(self.depth.is_some()));
+        let mut barriers = Vec::with_capacity(self.colors.len() + if self.depth.is_some() { 1 } else { 0 });
         for color in &self.colors {
             if color_old_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
                 barriers.push(
