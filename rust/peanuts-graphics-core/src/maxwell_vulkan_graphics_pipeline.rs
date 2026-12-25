@@ -1968,7 +1968,7 @@ impl VulkanGraphicsDrawExecutor {
         Ok(binding)
     }
 
-    fn validate_native_batch(batch: &StagedGraphicsDrawBatch, bindings: &[NativeGpuBufferBinding]) -> Result<(), VulkanGraphicsExecutorError> {
+    pub(crate) fn validate_native_batch(batch: &StagedGraphicsDrawBatch, bindings: &[NativeGpuBufferBinding]) -> Result<(), VulkanGraphicsExecutorError> {
         for draw in &batch.draws {
             for spec in &draw.plan.vertex_uploads { let _ = Self::native_binding_for_upload(spec, bindings)?; }
             if let Some(spec) = &draw.plan.index_upload { let _ = Self::native_binding_for_upload(spec, bindings)?; }
