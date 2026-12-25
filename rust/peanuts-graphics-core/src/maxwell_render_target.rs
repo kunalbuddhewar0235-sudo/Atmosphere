@@ -374,6 +374,156 @@ pub struct GuestRenderTargetDescription {
     pub stencil: Option<GuestStencilDescription>,
 }
 
+
+/// A Vulkan render pass and framebuffer that bind one guest color target and
+/// an optional guest depth/stencil target. The Arc fields pin every attachment
+/// for the full framebuffer lifetime; the caller must additionally retain this
+/// object through the fence of every command buffer that uses it.
+pub struct OwnedGuestRenderTargetFramebuffer {
+    device: Arc<Device>,
+    render_pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    extent: vk::Extent2D,
+    color: Arc<OwnedGuestRenderTargetImage>,
+    depth: Option<Arc<OwnedGuestRenderTargetImage>>,
+}
+
+impl OwnedGuestRenderTargetFramebuffer {
+    pub fn create(
+        device: Arc<Device>,
+        color: Arc<OwnedGuestRenderTargetImage>,
+        depth: Option<Arc<OwnedGuestRenderTargetImage>>,
+    ) -> Result<Self, RenderTargetTranslationError> {
+        let extent = color.extent();
+        if extent.width == 0 || extent.height == 0
+            || !color.aspect().contains(vk::ImageAspectFlags::COLOR)
+            || depth.as_ref().is_some_and(|target| {
+                target.extent() != extent
+                    || !target.aspect().intersects(
+                        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                    )
+            })
+        {
+            return Err(RenderTargetTranslationError::InvalidColorExtent);
+        }
+
+        let mut attachments = Vec::with_capacity(if depth.is_some() { 2 } else { 1 });
+        attachments.push(
+            vk::AttachmentDescription::default()
+                .format(color.format())
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+        );
+        if let Some(depth_target) = depth.as_ref() {
+            let has_stencil = depth_target.aspect().contains(vk::ImageAspectFlags::STENCIL);
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(depth_target.format())
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(if has_stencil {
+                        vk::AttachmentLoadOp::LOAD
+                    } else {
+                        vk::AttachmentLoadOp::DONT_CARE
+                    })
+                    .stencil_store_op(if has_stencil {
+                        vk::AttachmentStoreOp::STORE
+                    } else {
+                        vk::AttachmentStoreOp::DONT_CARE
+                    })
+                    .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            );
+        }
+        let color_reference = vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let depth_reference = vk::AttachmentReference::default()
+            .attachment(1)
+            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let mut subpass = vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(std::slice::from_ref(&color_reference));
+        if depth.is_some() {
+            subpass = subpass.depth_stencil_attachment(&depth_reference);
+        }
+        let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let attachment_access = vk::AccessFlags::COLOR_ATTACHMENT_READ
+            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(vk::PipelineStageFlags::ALL_COMMANDS)
+                .dst_stage_mask(attachment_stages)
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(attachment_access),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(attachment_stages)
+                .dst_stage_mask(vk::PipelineStageFlags::ALL_COMMANDS)
+                .src_access_mask(attachment_access)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE),
+        ];
+        let render_pass_info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(std::slice::from_ref(&subpass))
+            .dependencies(&dependencies);
+        let render_pass = unsafe { device.create_render_pass(&render_pass_info, None) }
+            .map_err(|_| RenderTargetTranslationError::AllocationFailure)?;
+
+        let mut views = Vec::with_capacity(if depth.is_some() { 2 } else { 1 });
+        views.push(color.image_view());
+        if let Some(depth_target) = depth.as_ref() {
+            views.push(depth_target.image_view());
+        }
+        let framebuffer_info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&views)
+            .width(extent.width)
+            .height(extent.height)
+            .layers(1);
+        let framebuffer = match unsafe { device.create_framebuffer(&framebuffer_info, None) } {
+            Ok(framebuffer) => framebuffer,
+            Err(_) => {
+                unsafe { device.destroy_render_pass(render_pass, None); }
+                return Err(RenderTargetTranslationError::AllocationFailure);
+            }
+        };
+        Ok(Self { device, render_pass, framebuffer, extent, color, depth })
+    }
+
+    pub fn render_pass(&self) -> vk::RenderPass { self.render_pass }
+    pub fn framebuffer(&self) -> vk::Framebuffer { self.framebuffer }
+    pub fn extent(&self) -> vk::Extent2D { self.extent }
+    pub fn color_target(&self) -> &Arc<OwnedGuestRenderTargetImage> { &self.color }
+    pub fn depth_target(&self) -> Option<&Arc<OwnedGuestRenderTargetImage>> { self.depth.as_ref() }
+}
+
+impl Drop for OwnedGuestRenderTargetFramebuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if self.framebuffer != vk::Framebuffer::null() {
+                self.device.destroy_framebuffer(self.framebuffer, None);
+            }
+            if self.render_pass != vk::RenderPass::null() {
+                self.device.destroy_render_pass(self.render_pass, None);
+            }
+        }
+    }
+}
+
 pub const MAX_GUEST_COLOR_TARGETS: usize = 8;
 pub const MAX_GUEST_COLOR_TARGET_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_GUEST_COLOR_TARGET_TOTAL_BYTES: usize = 128 * 1024 * 1024;
