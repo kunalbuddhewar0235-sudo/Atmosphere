@@ -246,7 +246,7 @@ pub struct GuestBufferUploadSpec {
 }
 
 /// Fully translated Maxwell viewport/scissor state for one draw.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct GuestViewportScissorState {
     pub viewport: vk::Viewport,
     pub scissor: vk::Rect2D,
@@ -3215,12 +3215,12 @@ mod tests {
         state.viewport_transforms[0].scale_x = RawMethodValue {
             raw: 640.0f32.to_bits(), valid: 1,
         };
-        assert_eq!(
+        assert!(matches!(
             translate_guest_viewport_scissor(
                 &state, vk::Extent2D { width: 1280, height: 720 },
             ),
             Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform),
-        );
+        ));
     }
 
     #[test]
