@@ -117,6 +117,11 @@ impl GraphicsColorBlendAttachmentState {
 pub struct GraphicsPipelineRasterState {
     pub cull_mode: vk::CullModeFlags,
     pub front_face: vk::FrontFace,
+    pub polygon_mode: vk::PolygonMode,
+    pub depth_bias_enable: bool,
+    pub depth_bias_constant_factor_bits: u32,
+    pub depth_bias_clamp_bits: u32,
+    pub depth_bias_slope_factor_bits: u32,
     pub color_attachments: Vec<GraphicsColorBlendAttachmentState>,
 }
 
@@ -125,6 +130,11 @@ impl GraphicsPipelineRasterState {
         Self {
             cull_mode: vk::CullModeFlags::NONE,
             front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            polygon_mode: vk::PolygonMode::FILL,
+            depth_bias_enable: false,
+            depth_bias_constant_factor_bits: 0.0f32.to_bits(),
+            depth_bias_clamp_bits: 0.0f32.to_bits(),
+            depth_bias_slope_factor_bits: 0.0f32.to_bits(),
             color_attachments: vec![
                 GraphicsColorBlendAttachmentState::default();
                 color_target_count
@@ -1218,6 +1228,13 @@ pub fn compute_pipeline_cache_key_full_with_formats_stencil_and_raster(
             hash.update(&[1u8]);
             hash.update(&raster.cull_mode.as_raw().to_le_bytes());
             hash.update(&raster.front_face.as_raw().to_le_bytes());
+            hash.update(&raster.polygon_mode.as_raw().to_le_bytes());
+            hash.update(&[
+                u8::from(raster.depth_bias_enable),
+            ]);
+            hash.update(&raster.depth_bias_constant_factor_bits.to_le_bytes());
+            hash.update(&raster.depth_bias_clamp_bits.to_le_bytes());
+            hash.update(&raster.depth_bias_slope_factor_bits.to_le_bytes());
             hash.update(&(raster.color_attachments.len() as u32).to_le_bytes());
             for attachment in &raster.color_attachments {
                 hash.update(&[u8::from(attachment.blend_enable)]);
@@ -2253,10 +2270,14 @@ impl VulkanGraphicsDrawExecutor {
             .viewport_count(1)
             .scissor_count(1);
         let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
+            .polygon_mode(raster_state.map_or(vk::PolygonMode::FILL, |state| state.polygon_mode))
             .line_width(1.0)
             .cull_mode(raster_state.map_or(vk::CullModeFlags::NONE, |state| state.cull_mode))
-            .front_face(raster_state.map_or(vk::FrontFace::COUNTER_CLOCKWISE, |state| state.front_face));
+            .front_face(raster_state.map_or(vk::FrontFace::COUNTER_CLOCKWISE, |state| state.front_face))
+            .depth_bias_enable(raster_state.is_some_and(|state| state.depth_bias_enable))
+            .depth_bias_constant_factor(raster_state.map_or(0.0, |state| f32::from_bits(state.depth_bias_constant_factor_bits)))
+            .depth_bias_clamp(raster_state.map_or(0.0, |state| f32::from_bits(state.depth_bias_clamp_bits)))
+            .depth_bias_slope_factor(raster_state.map_or(0.0, |state| f32::from_bits(state.depth_bias_slope_factor_bits)));
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let depth_stencil = if depth_state.is_some() || stencil_state.is_some() {
