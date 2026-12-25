@@ -10,7 +10,8 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
-    active_title_session_handle, AndroidTitleSessionDrawBackend,
+    active_title_session_handle, write_title_guest_render_target_readbacks,
+    AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
@@ -34,6 +35,10 @@ use peanuts_graphics_core::maxwell_sm53_fadd::{
 use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_texture_upload::{TextureDeviceCapabilities, VulkanTextureCache};
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_render_target::{
+    GuestRenderTargetImageCache, GuestRenderTargetReadbackBatch,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
     GuestBufferUploadSpec, MaxwellBringupTriangleFixture, NativeGpuBufferBinding,
@@ -494,8 +499,20 @@ fn retire_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend,
 ) -> FrameRetireOutcome {
+    let in_flight_session = active.frame_coordinator.in_flight_session_handle();
     let outcome = active.frame_coordinator.retire_in_flight(
-        || active._gpu.wait_for_in_flight_frame(),
+        || {
+            active._gpu.wait_for_in_flight_frame()?;
+            if let (Some(session_handle), Some(readbacks)) = (
+                in_flight_session,
+                active._gpu.guest_render_target_readbacks_after_fence()?,
+            ) {
+                write_title_guest_render_target_readbacks(session_handle, &readbacks)
+                    .map_err(|_| ash::vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+            }
+            active._gpu.retire_guest_render_target_resources_after_fence()?;
+            Ok::<(), ash::vk::Result>(())
+        },
         backend,
     );
     if matches!(
@@ -527,8 +544,20 @@ fn finish_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend,
 ) -> FrameRetireOutcome {
+    let in_flight_session = active.frame_coordinator.in_flight_session_handle();
     let outcome = active.frame_coordinator.finish_and_cancel_all(
-        || active._gpu.wait_for_in_flight_frame(),
+        || {
+            active._gpu.wait_for_in_flight_frame()?;
+            if let (Some(session_handle), Some(readbacks)) = (
+                in_flight_session,
+                active._gpu.guest_render_target_readbacks_after_fence()?,
+            ) {
+                write_title_guest_render_target_readbacks(session_handle, &readbacks)
+                    .map_err(|_| ash::vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
+            }
+            active._gpu.retire_guest_render_target_resources_after_fence()?;
+            Ok::<(), ash::vk::Result>(())
+        },
         backend,
     );
     if matches!(
@@ -561,49 +590,6 @@ fn finish_active_frame(
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
     outcome
-}
-
-#[cfg(target_os = "android")]
-struct ActiveVulkanWindow {
-    // Field drop order matters: destroy pipelines/shaders/upload buffer
-    // before VulkanAndroidDevice destroys VkDevice and releases NativeWindow.
-    frame_coordinator: LiveTitleFrameCoordinator,
-    graphics_executor: Option<VulkanGraphicsDrawExecutor>,
-    bringup_batch: Option<StagedGraphicsDrawBatch>,
-    // Dropped before VulkanAndroidDevice so all cached VkImages/views/samplers
-    // are destroyed while their VkDevice remains alive.
-    texture_cache: Option<VulkanTextureCache>,
-    guest_buffer_upload_cache: GuestGpuUploadCache,
-    next_gpu_memory_submission_serial: u64,
-    pending_gpu_memory_submission_serial: Option<u64>,
-    pending_gpu_memory_session_handle: Option<u64>,
-    in_flight_gpu_memory_submission_serial: Option<u64>,
-    _gpu: VulkanAndroidDevice,
-    _window: NativeWindow,
-}
-
-#[cfg(target_os = "android")]
-fn log_retire_outcome(outcome: FrameRetireOutcome) {
-    match outcome {
-        FrameRetireOutcome::Idle | FrameRetireOutcome::Completed { .. } => {}
-        FrameRetireOutcome::FenceFailed {
-            session_handle,
-            submission_count,
-            error,
-        } => {
-            eprintln!(
-                "Peanuts Vulkan fence wait failed for session {session_handle} ({submission_count} submissions retained until fence retirement can be retried): {error}"
-            );
-        }
-        FrameRetireOutcome::BackendError {
-            session_handle,
-            error,
-        } => {
-            eprintln!(
-                "Peanuts live draw retirement backend error for session {session_handle}: {error}"
-            );
-        }
-    }
 }
 
 #[cfg(target_os = "android")]
@@ -713,6 +699,7 @@ pub fn android_main(app: AndroidApp) {
                                         None
                                     }
                                 };
+                                let guest_render_target_cache = Some(gpu.create_guest_render_target_cache());
                                 let initial_upload = bringup_batch
                                     .as_ref()
                                     .map_or(4096, |batch| batch.staging_bytes.len() as u64);
@@ -730,6 +717,7 @@ pub fn android_main(app: AndroidApp) {
                                     graphics_executor,
                                     bringup_batch,
                                     texture_cache,
+                                    guest_render_target_cache,
                                     guest_buffer_upload_cache: GuestGpuUploadCache::default(),
                                     next_gpu_memory_submission_serial: 1,
                                     pending_gpu_memory_submission_serial: None,
@@ -834,10 +822,11 @@ pub fn android_main(app: AndroidApp) {
                                 Ok(native_bindings) => {
                                     let result = match active.graphics_executor.as_mut() {
                                         Some(executor) => Some(
-                                            active._gpu.present_graphics_draws_with_resources_and_native_buffers_tracked(
-                                                clear,
+                                            active._gpu.present_guest_render_target_draws_tracked(
                                                 executor,
                                                 active.texture_cache.as_mut(),
+                                                active.guest_render_target_cache.as_mut()
+                                                    .expect("guest render-target cache initialized with Vulkan device"),
                                                 &live_batch,
                                                 &draw_resources,
                                                 &native_bindings,
