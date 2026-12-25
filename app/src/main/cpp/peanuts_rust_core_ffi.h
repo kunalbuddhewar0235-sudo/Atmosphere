@@ -873,3 +873,5 @@ static_assert(sizeof(PeanutsMaxwellDrawValidationResult) == 32,
               "Rust Maxwell draw-validation result ABI mismatch");
 static_assert(offsetof(PeanutsMaxwellDrawValidationResult, index_start_address) == 16,
               "Rust Maxwell draw-validation result offset mismatch");
+
+extern "C" std::uint64_t peanuts_title_session_active_handle() noexcept;

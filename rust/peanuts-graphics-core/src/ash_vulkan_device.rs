@@ -168,6 +168,18 @@ pub fn abi_self_check() -> bool {
         && choose_composite_alpha(
             vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED | vk::CompositeAlphaFlagsKHR::INHERIT,
         ) == Some(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED)
+        && is_turnip_driver_name("turnip Mesa driver", "")
+        && !is_turnip_driver_name("Qualcomm", "Adreno Vulkan Driver")
+}
+
+/// Identifies Mesa Turnip / Freedreno drivers from `VK_KHR_driver_properties`.
+pub fn is_turnip_driver_name(driver_name: &str, driver_info: &str) -> bool {
+    driver_name.contains("Turnip")
+        || driver_name.contains("turnip")
+        || driver_info.contains("Turnip")
+        || driver_info.contains("turnip")
+        || driver_name.contains("freedreno")
+        || driver_info.contains("freedreno")
 }
 
 #[cfg(target_os = "android")]
@@ -527,6 +539,9 @@ mod android {
         graphics_limits: GraphicsDeviceLimits,
         texture_caps: TextureDeviceCapabilities,
         physical_device_name: String,
+        driver_name: String,
+        driver_info: String,
+        using_custom_loader: bool,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         swapchain: Option<AndroidVulkanSwapchain>,
         frame_sync: Option<AndroidFrameSync>,
@@ -553,7 +568,8 @@ mod android {
 
     impl VulkanAndroidDevice {
         /// Creates a Vulkan instance, Android surface, compatible device and
-        /// host-visible buffer backend from an acquired ANativeWindow.
+        /// host-visible buffer backend from an acquired ANativeWindow using the
+        /// linked system Vulkan loader.
         ///
         /// # Safety
         /// The pointer must refer to a live Android ANativeWindow acquired by
@@ -563,7 +579,34 @@ mod android {
         pub unsafe fn create(
             native_window: NonNull<c_void>,
         ) -> Result<Self, VulkanAndroidBootstrapError> {
-            let entry = Entry::linked();
+            unsafe { Self::create_with_loader_addr(native_window, 0) }
+        }
+
+        /// Creates a Vulkan device using an optional custom
+        /// `PFN_vkGetInstanceProcAddr` address (e.g. from `libadrenotools`
+        /// opening Mesa Turnip). Passing `0` uses the linked system loader.
+        ///
+        /// # Safety
+        /// `native_window` must satisfy the same requirements as [`Self::create`].
+        /// If `custom_gipa_addr != 0`, it must be a valid
+        /// `PFN_vkGetInstanceProcAddr` whose owning library remains loaded for
+        /// at least the lifetime of this `VulkanAndroidDevice`.
+        pub unsafe fn create_with_loader_addr(
+            native_window: NonNull<c_void>,
+            custom_gipa_addr: usize,
+        ) -> Result<Self, VulkanAndroidBootstrapError> {
+            let using_custom_loader = custom_gipa_addr != 0;
+            let entry = if using_custom_loader {
+                let gipa: vk::PFN_vkGetInstanceProcAddr =
+                    unsafe { core::mem::transmute(custom_gipa_addr) };
+                unsafe {
+                    Entry::from_static_fn(ash::StaticFn {
+                        get_instance_proc_addr: gipa,
+                    })
+                }
+            } else {
+                Entry::linked()
+            };
             let available_instance_extensions =
                 unsafe { entry.enumerate_instance_extension_properties(None)? };
 
@@ -674,6 +717,40 @@ mod android {
                     .to_string_lossy()
                     .into_owned()
             };
+            let (driver_name, driver_info) = {
+                let mut name = String::new();
+                let mut info = String::new();
+                let dev_exts = unsafe {
+                    instance.enumerate_device_extension_properties(choice.physical_device)
+                };
+                if let Ok(exts) = dev_exts {
+                    if choice.properties.api_version >= vk::API_VERSION_1_2
+                        || has_extension(&exts, c"VK_KHR_driver_properties")
+                    {
+                        let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
+                        let mut props2 =
+                            vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props);
+                        unsafe {
+                            instance.get_physical_device_properties2(
+                                choice.physical_device,
+                                &mut props2,
+                            );
+                        }
+                        let _ = props2;
+                        name = unsafe {
+                            CStr::from_ptr(driver_props.driver_name.as_ptr())
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        info = unsafe {
+                            CStr::from_ptr(driver_props.driver_info.as_ptr())
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                    }
+                }
+                (name, info)
+            };
 
             let instance = cleanup.instance.take().expect("instance was created");
             let surface_loader = cleanup
@@ -699,6 +776,9 @@ mod android {
                 graphics_limits,
                 texture_caps,
                 physical_device_name,
+                driver_name,
+                driver_info,
+                using_custom_loader,
                 buffer_memory_backend: Some(buffer_memory_backend),
                 swapchain: None,
                 frame_sync: Some(frame_sync),
@@ -707,6 +787,22 @@ mod android {
 
         pub fn physical_device_name(&self) -> &str {
             &self.physical_device_name
+        }
+
+        pub fn driver_name(&self) -> &str {
+            &self.driver_name
+        }
+
+        pub fn driver_info(&self) -> &str {
+            &self.driver_info
+        }
+
+        pub fn is_using_custom_loader(&self) -> bool {
+            self.using_custom_loader
+        }
+
+        pub fn is_turnip_driver(&self) -> bool {
+            super::is_turnip_driver_name(&self.driver_name, &self.driver_info)
         }
 
         pub fn graphics_queue(&self) -> vk::Queue {

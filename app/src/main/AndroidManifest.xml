@@ -17,11 +17,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <!-- Parallel Rust-only preview. MainActivity remains the installed
-             launcher until the NativeActivity UI and SAF path are complete. -->
+        <!-- Minimal Android SAF/keys/Turnip launcher shell handing active
+             title execution, Vulkan rendering, and AAudio output to the Rust
+             NativeActivity runtime (`libpeanuts_android_shell.so`). -->
         <activity
             android:name="android.app.NativeActivity"
-            android:label="Peanuts Atmosphere Rust Shell (Preview)"
+            android:label="Peanuts Atmosphere Rust Shell"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:screenOrientation="landscape"
             android:exported="false">

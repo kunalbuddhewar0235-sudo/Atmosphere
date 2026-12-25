@@ -83,6 +83,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var cancelContentVerificationButton:Button
  @Volatile private var packageRestorePermissionLost=false
  @Volatile private var selectedHeaderKeysUri: Uri? = null
+ @Volatile private var selectedTitleKeysUri: Uri? = null
+ @Volatile private var selectedTurnipLibraryName: String = ""
  @Volatile private var headerKeysRestorePermissionLost=false
  @Volatile private var authenticatedTitleSessionHandle=0L
  @Volatile private var authenticatedTitleSessionStopRequested=false
@@ -101,6 +103,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var authenticatedTitleSessionStatus:TextView
  private lateinit var authenticatedTitleSessionStartButton:Button
  private lateinit var authenticatedTitleSessionStopButton:Button
+ private lateinit var titleKeysSelectionStatus:TextView
+ private lateinit var turnipDriverStatus:TextView
  private lateinit var packageSelectionStatus: TextView
  private lateinit var headerKeysSelectionStatus: TextView
  private lateinit var liveStats: TextView
@@ -977,6 +981,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     null
    }
   }
+  selectedTurnipLibraryName=packagePrefs.getString(TURNIP_LIB_NAME_KEY,"").orEmpty()
   selectedRefreshRateHz=windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
   supportedRefreshRatesHz=windowManager.defaultDisplay.supportedModes.map{it.refreshRate}.distinct().sorted()
   val density=resources.displayMetrics.density
@@ -1144,6 +1149,52 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    setOnClickListener { requestStopAuthenticatedTitleSession() }
   }
   root.addView(authenticatedTitleSessionStopButton)
+  titleKeysSelectionStatus=label("No optional title.keys selected.",13f)
+  root.addView(titleKeysSelectionStatus)
+  root.addView(Button(this).apply {
+   text="SELECT TITLE.KEYS (OPTIONAL)"
+   setOnClickListener {
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9067)
+   }
+  })
+  turnipDriverStatus=label(
+   if(selectedTurnipLibraryName.isNotBlank())"Restoring Turnip driver ($selectedTurnipLibraryName)…"
+   else "Vulkan driver: Android system default (Adreno 810). Select a Mesa Turnip .zip or .so to override for the Rust shell.",
+   13f)
+  root.addView(turnipDriverStatus)
+  root.addView(Button(this).apply {
+   text="SELECT TURNIP DRIVER (.ZIP / .SO)"
+   setOnClickListener {
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9066)
+   }
+  })
+  root.addView(Button(this).apply {
+   text="USE SYSTEM VULKAN DRIVER"
+   setOnClickListener { clearCustomTurnipSelection() }
+  })
+  root.addView(Button(this).apply {
+   text="LAUNCH NSP IN RUST SHELL (VULKAN + AAUDIO)"
+   setOnClickListener { launchAuthenticatedTitleInRustShell() }
+  })
+  root.addView(Button(this).apply {
+   text="OPEN RUST SHELL (BRING-UP)"
+   setOnClickListener {
+    startActivity(Intent(this@MainActivity,android.app.NativeActivity::class.java))
+   }
+  })
+  if(selectedTurnipLibraryName.isNotBlank()){
+   restoreSavedTurnipDriver(selectedTurnipLibraryName)
+  }
   root.addView(Button(this).apply {
    text="SELECT PROD.KEYS · HEADER KEY ONLY"
    setOnClickListener {
@@ -4373,6 +4424,7 @@ private fun saveActivityLifecycleReport(){
   }
   authenticatedTitleSessionStopButton.isEnabled=false
   thread(name="Peanuts-Title-Session-Release"){
+   runCatching{NativeVulkanProbe.handOffTitleSessionToRustShell(0L)}
    val result=try{
     JSONObject(NativeVulkanProbe.stopAuthenticatedTitleSession(handle))
    }catch(error:Exception){
@@ -4387,6 +4439,252 @@ private fun saveActivityLifecycleReport(){
      authenticatedTitleSessionStatus.text=if(released)
       "Title session released · guest process memory and thread/TLS resources freed."
      else "Title session release failed · "+result.optString("error","unknown")
+    }
+   }
+  }
+ }
+
+ private fun isSafeTurnipLibraryName(name:String):Boolean=
+  name.length in 4..128 &&
+   name.endsWith(".so") &&
+   !name.contains("/") &&
+   !name.contains("\\") &&
+   !name.contains("..") &&
+   name.all{it.isLetterOrDigit()||it=='.'||it=='_'||it=='-'}
+
+ private fun restoreSavedTurnipDriver(libraryName:String){
+  if(!isSafeTurnipLibraryName(libraryName)){
+   clearCustomTurnipSelection()
+   return
+  }
+  if(!NativeVulkanProbe.isLoaded){
+   turnipDriverStatus.text="Vulkan driver: native library not loaded; Turnip restore skipped."
+   return
+  }
+  val activeDir=java.io.File(filesDir,"turnip/active")
+  val driverFile=java.io.File(activeDir,libraryName)
+  if(!driverFile.isFile){
+   clearCustomTurnipSelection()
+   return
+  }
+  thread(name="Peanuts-Restore-Turnip"){
+   val result=try{
+    JSONObject(NativeVulkanProbe.activateCustomTurnipForShell(
+     activeDir.absolutePath,applicationInfo.nativeLibraryDir,libraryName))
+   }catch(error:Exception){
+    JSONObject().put("ok",false).put("reason",error.message?:error.javaClass.simpleName)
+   }
+   runOnUiThread{
+    if(isFinishing||isDestroyed)return@runOnUiThread
+    if(result.optBoolean("ok")){
+     turnipDriverStatus.text="Turnip armed for Rust shell: ${result.optString("driverName",libraryName)} (${result.optString("driverInfo")})"
+    }else{
+     turnipDriverStatus.text="Saved Turnip restore failed (${result.optString("stage",result.optString("reason","unknown"))}); using system Vulkan."
+    }
+   }
+  }
+ }
+
+ private fun clearCustomTurnipSelection(){
+  selectedTurnipLibraryName=""
+  getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+   .remove(TURNIP_LIB_NAME_KEY).apply()
+  if(NativeVulkanProbe.isLoaded){
+   runCatching{NativeVulkanProbe.clearCustomTurnipForShell()}
+  }
+  turnipDriverStatus.text="Vulkan driver: Android system default (Adreno 810)."
+ }
+
+ private fun installTurnipDriverFromUri(uri:Uri){
+  if(!NativeVulkanProbe.isLoaded){
+   turnipDriverStatus.text="Native runtime library is not loaded."
+   return
+  }
+  if(NativeVulkanProbe.activeTitleSessionHandle()>0L){
+   turnipDriverStatus.text="Stop the active title session before changing the Vulkan driver."
+   return
+  }
+  turnipDriverStatus.text="Importing Turnip driver package into app-private storage…"
+  thread(name="Peanuts-Install-Turnip"){
+   val maxDriverBytes=64L*1024L*1024L
+   val turnipRoot=java.io.File(filesDir,"turnip")
+   val stagingDir=java.io.File(turnipRoot,"staging")
+   val activeDir=java.io.File(turnipRoot,"active")
+   val outcome=try{
+    if(stagingDir.exists())stagingDir.deleteRecursively()
+    if(!stagingDir.mkdirs())throw IllegalStateException("Could not create private driver staging directory")
+    var detectedName=""
+    var metaLibraryName=""
+    var firstSoName=""
+    val docName=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use{cursor->
+     if(cursor.moveToFirst())cursor.getString(0).orEmpty() else ""
+    }.orEmpty()
+    if(docName.endsWith(".so",ignoreCase=true)){
+     val targetName=if(isSafeTurnipLibraryName(docName))docName else "libvulkan_freedreno.so"
+     val outFile=java.io.File(stagingDir,targetName)
+     var total=0L
+     val buf=ByteArray(16*1024)
+     contentResolver.openInputStream(uri)?.use{input->
+      java.io.FileOutputStream(outFile).use{out->
+       while(true){
+        val n=input.read(buf)
+        if(n<0)break
+        total+=n
+        if(total>maxDriverBytes)throw IllegalArgumentException("Turnip driver exceeds 64 MiB limit")
+        out.write(buf,0,n)
+       }
+      }
+     }?:throw IllegalStateException("Could not open selected Turnip driver file")
+     if(total<=0L)throw IllegalArgumentException("Selected Turnip driver file is empty")
+     firstSoName=targetName
+    }else{
+     var totalExtracted=0L
+     var entries=0
+     val buf=ByteArray(16*1024)
+     contentResolver.openInputStream(uri)?.use{raw->
+      java.util.zip.ZipInputStream(raw).use{zip->
+       while(true){
+        val entry=zip.nextEntry?:break
+        entries++
+        if(entries>64)throw IllegalArgumentException("Turnip zip contains too many entries")
+        if(entry.isDirectory){zip.closeEntry();continue}
+        val entryName=entry.name.replace('\\','/')
+        if(entryName.startsWith("/")||entryName.contains("..")){
+         throw IllegalArgumentException("Unsafe path in Turnip zip: $entryName")
+        }
+        val baseName=entryName.substringAfterLast('/')
+        if(baseName=="meta.json"||isSafeTurnipLibraryName(baseName)){
+         val outFile=java.io.File(stagingDir,baseName)
+         var entryBytes=0L
+         java.io.FileOutputStream(outFile).use{out->
+          while(true){
+           val n=zip.read(buf)
+           if(n<0)break
+           entryBytes+=n
+           totalExtracted+=n
+           if(entryBytes>maxDriverBytes||totalExtracted>maxDriverBytes){
+            throw IllegalArgumentException("Turnip zip exceeds 64 MiB uncompressed limit")
+           }
+           out.write(buf,0,n)
+          }
+         }
+         if(baseName=="meta.json"&&entryBytes in 1..65536){
+          val meta=JSONObject(outFile.readText(Charsets.UTF_8))
+          val cand=meta.optString("libraryName","")
+          if(isSafeTurnipLibraryName(cand))metaLibraryName=cand
+         }else if(isSafeTurnipLibraryName(baseName)&&firstSoName.isEmpty()){
+          firstSoName=baseName
+         }
+        }
+        zip.closeEntry()
+       }
+      }
+     }?:throw IllegalStateException("Could not open selected Turnip zip")
+    }
+    detectedName=when{
+     metaLibraryName.isNotEmpty()&&java.io.File(stagingDir,metaLibraryName).isFile->metaLibraryName
+     firstSoName.isNotEmpty()&&java.io.File(stagingDir,firstSoName).isFile->firstSoName
+     else->throw IllegalArgumentException("No valid .so Vulkan driver found inside selection")
+    }
+    if(activeDir.exists())activeDir.deleteRecursively()
+    if(!stagingDir.renameTo(activeDir))throw IllegalStateException("Could not commit extracted Turnip driver directory")
+    val probe=JSONObject(NativeVulkanProbe.activateCustomTurnipForShell(
+     activeDir.absolutePath,applicationInfo.nativeLibraryDir,detectedName))
+    probe.put("selectedLibraryName",detectedName)
+   }catch(error:Exception){
+    stagingDir.deleteRecursively()
+    JSONObject().put("ok",false).put("reason",error.message?:error.javaClass.simpleName)
+   }
+   runOnUiThread{
+    if(isFinishing||isDestroyed)return@runOnUiThread
+    if(outcome.optBoolean("ok")){
+     val lib=outcome.optString("selectedLibraryName")
+     selectedTurnipLibraryName=lib
+     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+      .putString(TURNIP_LIB_NAME_KEY,lib).apply()
+     val label=outcome.optString("driverName",lib)
+     val info=outcome.optString("driverInfo","")
+     turnipDriverStatus.text="Turnip active for Rust shell: $label ($info) · lib=$lib"
+    }else{
+     turnipDriverStatus.text="Turnip import failed: ${outcome.optString("stage",outcome.optString("reason","unknown"))} ${outcome.optString("reason","")}"
+    }
+   }
+  }
+ }
+
+ private fun launchAuthenticatedTitleInRustShell(){
+  val packageUri=selectedPackageUri
+  val keysUri=selectedHeaderKeysUri
+  if(packageUri==null){
+   authenticatedTitleSessionStatus.text="Select an NSP package first."
+   return
+  }
+  if(selectedPackageFormat!="PFS0"){
+   authenticatedTitleSessionStatus.text="Rust shell title launch currently accepts NSP/PFS0 packages."
+   return
+  }
+  if(keysUri==null){
+   authenticatedTitleSessionStatus.text="Select your own prod.keys document first."
+   return
+  }
+  if(authenticatedTitleSessionWorker?.isAlive==true){
+   authenticatedTitleSessionStatus.text="Stop the diagnostic CPU worker before launching in the Rust shell."
+   return
+  }
+  if(!NativeVulkanProbe.isLoaded){
+   authenticatedTitleSessionStatus.text="Rust native runtime could not load."
+   return
+  }
+  authenticatedTitleSessionStartButton.isEnabled=false
+  authenticatedTitleSessionStatus.text="Creating authenticated title session for Rust NativeActivity shell…"
+  val titleKeysUri=selectedTitleKeysUri
+  thread(name="Peanuts-Launch-Rust-Shell"){
+   var prodKeys:ByteArray?=null
+   var titleKeys:ByteArray?=null
+   var createdHandle=0L
+   val errorMsg=try{
+    val existing=NativeVulkanProbe.activeTitleSessionHandle()
+    if(existing>0L)throw IllegalStateException("Another title session is already active; stop it first.")
+    prodKeys=readBoundedKeyDocument(keysUri,1024*1024)
+    if(titleKeysUri!=null){
+     titleKeys=readBoundedKeyDocument(titleKeysUri,1024*1024)
+    }
+    val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
+     val memorySample=AndroidHostProfile.collect(applicationContext)
+     JSONObject(NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
+      descriptor.fd,prodKeys!!,titleKeys,
+      memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice))
+    }?:throw IllegalStateException("Could not open the selected NSP package")
+    if(!created.optBoolean("ok")){
+     throw IllegalStateException("Rust title load failed · "+created.optString("error","unknown")+" · status "+created.optInt("status"))
+    }
+    createdHandle=created.optString("sessionHandle","0").toLongOrNull()
+     ?:created.optLong("sessionHandle",0L)
+    if(createdHandle<=0L)throw IllegalStateException("Rust returned an invalid session handle")
+    NativeVulkanProbe.handOffTitleSessionToRustShell(createdHandle)
+    authenticatedTitleSessionHandle=createdHandle
+    ""
+   }catch(error:Exception){
+    if(createdHandle>0L){
+     runCatching{NativeVulkanProbe.handOffTitleSessionToRustShell(0L)}
+     runCatching{NativeVulkanProbe.stopAuthenticatedTitleSession(createdHandle)}
+     authenticatedTitleSessionHandle=0L
+    }
+    error.message?:error.javaClass.simpleName
+   }finally{
+    prodKeys?.let{java.util.Arrays.fill(it,0.toByte())}
+    titleKeys?.let{java.util.Arrays.fill(it,0.toByte())}
+   }
+   runOnUiThread{
+    if(isFinishing||isDestroyed)return@runOnUiThread
+    if(errorMsg.isEmpty()&&createdHandle>0L){
+     authenticatedTitleSessionStopButton.isEnabled=true
+     authenticatedTitleSessionStatus.text="Handed session $createdHandle to Rust NativeActivity shell (Vulkan/Turnip + AAudio)."
+     startActivity(Intent(this@MainActivity,android.app.NativeActivity::class.java))
+    }else{
+     authenticatedTitleSessionStartButton.isEnabled=true
+     authenticatedTitleSessionStatus.text="Rust shell launch failed · $errorMsg"
     }
    }
   }
@@ -4488,6 +4786,15 @@ private fun saveActivityLifecycleReport(){
  @Deprecated("Deprecated in Android API 30; retained for compatibility with the app's current Activity structure")
  override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
   super.onActivityResult(requestCode,resultCode,data)
+  if(requestCode==9066&&resultCode==RESULT_OK&&data?.data!=null){
+   installTurnipDriverFromUri(data.data!!)
+   return
+  }
+  if(requestCode==9067&&resultCode==RESULT_OK&&data?.data!=null){
+   selectedTitleKeysUri=data.data!!
+   titleKeysSelectionStatus.text="Optional title.keys selected for this Activity session."
+   return
+  }
   if(requestCode==9061&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
    // Older app versions may have persisted a document without checking its
    // NSP/XCI signature. Never reuse that URI when this run's picker is cancelled.
@@ -6470,6 +6777,15 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  }
  override fun onResume(){
   super.onResume()
+  if(NativeVulkanProbe.isLoaded&&authenticatedTitleSessionWorker?.isAlive!=true){
+   val active=runCatching{NativeVulkanProbe.activeTitleSessionHandle()}.getOrDefault(0L)
+   if(authenticatedTitleSessionHandle!=0L&&active==0L){
+    authenticatedTitleSessionHandle=0L
+    authenticatedTitleSessionStartButton.isEnabled=true
+    authenticatedTitleSessionStopButton.isEnabled=false
+    authenticatedTitleSessionStatus.text="Title session exited and released by Rust NativeActivity shell."
+   }
+  }
   val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
   if(phase093gPrefs.getBoolean(PHASE093G_PENDING_KEY,false)){
    phase093gReportPollAttempts=0
@@ -6542,6 +6858,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   private const val PACKAGE_SELECTION_PREFS="peanuts.package-selection"
   private const val PACKAGE_SELECTION_URI_KEY="selected_document_uri"
   private const val HEADER_KEY_URI_KEY="selected_header_keys_document_uri"
+  private const val TURNIP_LIB_NAME_KEY="selected_turnip_library_name"
   private const val PACKAGE_PERMISSION_TEST_KEY="permission_revocation_test_pending"
   private const val PHASE091K_STATE_KEY="peanuts.phase091k.state"
   private const val PHASE091L_PREFS="peanuts.phase091l.process"
