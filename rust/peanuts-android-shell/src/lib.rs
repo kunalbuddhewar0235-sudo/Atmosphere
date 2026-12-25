@@ -5,12 +5,20 @@
 //! separate integration stages.
 
 #[cfg(target_os = "android")]
-use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+mod aaudio_sink;
+#[cfg(target_os = "android")]
+mod hid_bridge;
+
+#[cfg(target_os = "android")]
+use aaudio_sink::AAudioOutputSink;
+#[cfg(target_os = "android")]
+use android_activity::{AndroidApp, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
-    active_title_session_handle, write_title_guest_render_target_readbacks,
+    active_title_session_handle, attach_title_audio_sink, detach_title_audio_sink,
+    run_title_session_slice, stop_title_session, write_title_guest_render_target_readbacks,
     AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
@@ -22,8 +30,10 @@ use peanuts_graphics_core::guest_gpu_memory_map::{
     GuestGpuBufferIdentity, GuestGpuUploadCacheKey, GuestGpuUploadRevisionCache,
 };
 #[cfg(target_os = "android")]
+use peanuts_graphics_core::guest_process::GuestProcessState;
+#[cfg(target_os = "android")]
 use peanuts_graphics_core::live_gpu_frame_coordinator::{
-    FrameRetireOutcome, LiveTitleFrameCoordinator,
+    FrameRetireOutcome, LiveTitleDrawBackend, LiveTitleFrameCoordinator,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
@@ -55,11 +65,16 @@ use peanuts_graphics_core::tegra_gpu_memory::{
 };
 #[cfg(target_os = "android")]
 use std::time::Duration;
-#[cfg(target_os = "android")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(target_os = "android")]
 static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
+static CUSTOM_VK_GIPA_ADDR: AtomicUsize = AtomicUsize::new(0);
+static CUSTOM_VK_IS_TURNIP: AtomicBool = AtomicBool::new(false);
+static SHELL_OWNED_SESSION_HANDLE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "android")]
+const SHELL_SLICE_INSTRUCTION_BUDGET: u64 = 100_000;
 
 /// Version of the narrow C ABI used by Android packaging smoke checks.
 pub const ANDROID_SHELL_ABI_VERSION: u32 = 1;
@@ -67,6 +82,33 @@ pub const ANDROID_SHELL_ABI_VERSION: u32 = 1;
 #[unsafe(no_mangle)]
 pub extern "C" fn peanuts_android_shell_abi_version() -> u32 {
     ANDROID_SHELL_ABI_VERSION
+}
+
+/// Configures the optional `libadrenotools` custom Vulkan loader entrypoint
+/// (`PFN_vkGetInstanceProcAddr`) for subsequent `NativeActivity` Vulkan device
+/// creation. Passing null clears back to the system Vulkan loader.
+///
+/// The owning loader handle in `libpeanuts_vulkan.so` must remain loaded for
+/// at least the lifetime of any `VkInstance`/`VkDevice` created from it.
+#[unsafe(no_mangle)]
+pub extern "C" fn peanuts_android_shell_set_vulkan_loader(
+    get_instance_proc_addr: *const core::ffi::c_void,
+    is_custom: u32,
+) {
+    if get_instance_proc_addr.is_null() || is_custom == 0 {
+        CUSTOM_VK_GIPA_ADDR.store(0, Ordering::Release);
+        CUSTOM_VK_IS_TURNIP.store(false, Ordering::Release);
+    } else {
+        CUSTOM_VK_GIPA_ADDR.store(get_instance_proc_addr as usize, Ordering::Release);
+        CUSTOM_VK_IS_TURNIP.store(true, Ordering::Release);
+    }
+}
+
+/// Hands ownership of an authenticated title session's CPU slice loop and
+/// `MainEvent::Destroy` release to `peanuts-android-shell`.
+#[unsafe(no_mangle)]
+pub extern "C" fn peanuts_android_shell_set_session_ownership(session_handle: u64) {
+    SHELL_OWNED_SESSION_HANDLE.store(session_handle, Ordering::Release);
 }
 
 #[cfg(target_os = "android")]
@@ -506,8 +548,108 @@ struct ActiveVulkanWindow {
     pending_gpu_memory_submission_serial: Option<u64>,
     pending_gpu_memory_session_handle: Option<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
+    audio_sink: Option<AAudioOutputSink>,
+    audio_open_failed: bool,
+    attached_audio_session: Option<u64>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
+}
+
+#[cfg(target_os = "android")]
+fn sync_active_audio_sink(active: &mut ActiveVulkanWindow, session_handle: Option<u64>) {
+    let Some(handle) = session_handle else {
+        active.attached_audio_session = None;
+        return;
+    };
+    if active.attached_audio_session == Some(handle) {
+        return;
+    }
+    if active.audio_sink.is_none() && !active.audio_open_failed {
+        match AAudioOutputSink::open(48_000) {
+            Ok(sink) => {
+                eprintln!(
+                    "Peanuts AAudio initialized: {} Hz stereo i16 (shared, low-latency)",
+                    peanuts_graphics_core::horizon_audren::AudrenAudioSink::sample_rate(&sink),
+                );
+                active.audio_sink = Some(sink);
+            }
+            Err(error) => {
+                eprintln!("Peanuts AAudio initialization failed: {error}");
+                active.audio_open_failed = true;
+                return;
+            }
+        }
+    }
+    if let Some(sink) = active.audio_sink.take() {
+        match attach_title_audio_sink(handle, Box::new(sink)) {
+            Ok(()) => {
+                active.attached_audio_session = Some(handle);
+                eprintln!("Peanuts AAudio sink attached to title session {handle}");
+            }
+            Err(status) => {
+                eprintln!(
+                    "Peanuts AAudio sink attach failed for title session {handle}: status {status}"
+                );
+                active.attached_audio_session = None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn release_owned_title_session() {
+    let handle = SHELL_OWNED_SESSION_HANDLE.swap(0, Ordering::AcqRel);
+    if handle != 0 {
+        let _ = detach_title_audio_sink(handle);
+        match stop_title_session(handle) {
+            Ok(()) => eprintln!("Peanuts Rust shell released title session {handle}"),
+            Err(status) => eprintln!(
+                "Peanuts Rust shell failed to release title session {handle}: status {status}"
+            ),
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn step_owned_title_session(active: &mut ActiveVulkanWindow) {
+    let handle = SHELL_OWNED_SESSION_HANDLE.load(Ordering::Acquire);
+    if handle == 0 {
+        return;
+    }
+    match run_title_session_slice(handle, SHELL_SLICE_INSTRUCTION_BUDGET) {
+        Ok(outcome) => {
+            if outcome.slices_completed == 1 || outcome.slices_completed % 120 == 0 {
+                eprintln!(
+                    "Peanuts Rust shell CPU slice {}: state={}, thread={}, disp={}",
+                    outcome.slices_completed,
+                    outcome.process_state,
+                    outcome.thread_id,
+                    outcome.disposition
+                );
+            }
+            if outcome.process_state == GuestProcessState::Stopped as u32
+                || outcome.process_state == GuestProcessState::Faulted as u32
+            {
+                eprintln!(
+                    "Peanuts Rust shell title session {handle} ended in state {}; releasing",
+                    outcome.process_state
+                );
+                if active.attached_audio_session == Some(handle) {
+                    active.attached_audio_session = None;
+                }
+                release_owned_title_session();
+            }
+        }
+        Err(status) => {
+            eprintln!(
+                "Peanuts Rust shell CPU slice failed for session {handle}: status {status}; releasing"
+            );
+            if active.attached_audio_session == Some(handle) {
+                active.attached_audio_session = None;
+            }
+            release_owned_title_session();
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -627,6 +769,14 @@ fn finish_active_frame(
 #[cfg(target_os = "android")]
 fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
     if let Some(active) = active_vulkan_window.as_mut() {
+        if let Some(handle) = active.attached_audio_session.take() {
+            if let Err(status) = detach_title_audio_sink(handle) {
+                eprintln!(
+                    "Peanuts AAudio sink detach failed for title session {handle}: status {status}"
+                );
+            }
+        }
+        drop(active.audio_sink.take());
         let mut backend = AndroidTitleSessionDrawBackend;
         let outcome = finish_active_frame(active, &mut backend);
         log_retire_outcome(outcome);
@@ -645,6 +795,8 @@ pub fn android_main(app: AndroidApp) {
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
+    let mut hat_dpad_tracker = hid_bridge::HatDpadTracker::new();
+    let mut last_input_session: Option<u64> = None;
 
     while !destroy_requested {
         app.poll_events(Some(Duration::from_millis(8)), |event| {
@@ -653,9 +805,36 @@ pub fn android_main(app: AndroidApp) {
                     shutdown_active_window(&mut active_vulkan_window);
                     native_window_available = app.native_window().is_some();
                     if let Some(window) = app.native_window() {
+                        let custom_gipa = CUSTOM_VK_GIPA_ADDR.load(Ordering::Acquire);
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
-                        match unsafe { VulkanAndroidDevice::create(window.ptr().cast()) } {
+                        let device_result = unsafe {
+                            match VulkanAndroidDevice::create_with_loader_addr(
+                                window.ptr().cast(),
+                                custom_gipa,
+                            ) {
+                                Ok(gpu) => Ok(gpu),
+                                Err(error) if custom_gipa != 0 => {
+                                    eprintln!(
+                                        "Peanuts custom Turnip Vulkan init failed ({error:?}); falling back to system Vulkan loader"
+                                    );
+                                    VulkanAndroidDevice::create_with_loader_addr(
+                                        window.ptr().cast(),
+                                        0,
+                                    )
+                                }
+                                Err(error) => Err(error),
+                            }
+                        };
+                        match device_result {
                             Ok(mut gpu) => {
+                                eprintln!(
+                                    "Peanuts Vulkan device: {} | driver={} ({}) | custom_loader={} | turnip={}",
+                                    gpu.physical_device_name(),
+                                    gpu.driver_name(),
+                                    gpu.driver_info(),
+                                    gpu.is_using_custom_loader(),
+                                    gpu.is_turnip_driver(),
+                                );
                                 // The production guest draw path owns native vertex/index
                                 // VkBuffers here. Its 1 GiB budget is bounded and populated lazily.
                                 let guest_gpu_budget = 1024u64 * 1024 * 1024;
@@ -755,6 +934,9 @@ pub fn android_main(app: AndroidApp) {
                                     pending_gpu_memory_submission_serial: None,
                                     pending_gpu_memory_session_handle: None,
                                     in_flight_gpu_memory_submission_serial: None,
+                                    audio_sink: None,
+                                    audio_open_failed: false,
+                                    attached_audio_session: None,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -802,15 +984,34 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
+                    let current_session = AndroidTitleSessionDrawBackend.active_session_handle();
+                    if current_session != last_input_session {
+                        hat_dpad_tracker.reset();
+                        last_input_session = current_session;
+                    }
+                    let surface_size = active_vulkan_window.as_ref().map(|active| {
+                        (
+                            active._window.width().max(0) as u32,
+                            active._window.height().max(0) as u32,
+                        )
+                    });
                     if let Ok(mut input_events) = app.input_events_iter() {
-                        while input_events.next(|_input| {
+                        while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
-                            InputStatus::Unhandled
+                            hid_bridge::forward_android_input_event(
+                                input,
+                                current_session,
+                                surface_size,
+                                &mut hat_dpad_tracker,
+                            )
                         }) {}
                     }
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
                     shutdown_active_window(&mut active_vulkan_window);
+                    release_owned_title_session();
+                    hat_dpad_tracker.reset();
+                    last_input_session = None;
                     destroy_requested = true;
                 }
                 PollEvent::Wake | PollEvent::Timeout => {}
@@ -820,16 +1021,17 @@ pub fn android_main(app: AndroidApp) {
 
         // FIFO presentation remains controlled by the Android surface; the
         // short event-pump wait is only input/lifecycle responsiveness, not a
-        // guest FPS override. When an authenticated title session queues
-        // Maxwell draws, they execute through the tracked Vulkan path and
-        // advance nvdrv syncpoints only after vkWaitForFences succeeds. When
-        // idle, draws the bootstrap Maxwell-decoded indexed triangle (or clear
-        // fallback) without touching any title syncpoints.
+        // guest FPS override. When an authenticated title session is handed
+        // to the Rust shell, step one bounded guest CPU slice, attach AAudio,
+        // execute queued Maxwell draws, and advance nvdrv syncpoints only
+        // after vkWaitForFences succeeds.
         if let Some(active) = active_vulkan_window.as_mut() {
+            let mut backend = AndroidTitleSessionDrawBackend;
+            sync_active_audio_sink(active, backend.active_session_handle());
+            step_owned_title_session(active);
             if active._gpu.swapchain_info().is_some() {
                 let clear = [0.012, 0.020, 0.035, 1.0];
-                let mut backend = AndroidTitleSessionDrawBackend;
-                        log_retire_outcome(retire_active_frame(active, &mut backend));
+                log_retire_outcome(retire_active_frame(active, &mut backend));
                 reconcile_guest_gpu_cache_session(active, active_title_session_handle());
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
@@ -901,7 +1103,11 @@ pub fn android_main(app: AndroidApp) {
                             {
                                 eprintln!("Peanuts frame coordinator error: {error:?}");
                             }
-                            if matches!(
+                            if matches!(outcome.status, SwapchainPresentStatus::Presented) {
+                                if let Some(handle) = backend.active_session_handle() {
+                                    backend.on_frame_presented(handle);
+                                }
+                            } else if matches!(
                                 outcome.status,
                                 SwapchainPresentStatus::OutOfDate
                                     | SwapchainPresentStatus::Suboptimal
@@ -946,7 +1152,11 @@ pub fn android_main(app: AndroidApp) {
                         _ => active._gpu.present_clear_frame(clear),
                     };
                     match present_result {
-                        Ok(SwapchainPresentStatus::Presented) => {}
+                        Ok(SwapchainPresentStatus::Presented) => {
+                            if let Some(handle) = backend.active_session_handle() {
+                                backend.on_frame_presented(handle);
+                            }
+                        }
                         Ok(SwapchainPresentStatus::Suboptimal | SwapchainPresentStatus::OutOfDate) => {
                             need_recreate = true;
                         }
@@ -960,7 +1170,7 @@ pub fn android_main(app: AndroidApp) {
                     let height = active._window.height().max(0) as u32;
                     if width > 0 && height > 0 {
                         log_retire_outcome(retire_active_frame(active, &mut backend));
-                        let result = active._gpu.create_or_resize_swapchain(width, height);
+                        let result = active._gpu.create_or_resize_swapchain_with_depth(width, height, true);
                         if result.is_ok() || active._gpu.swapchain_info().is_none() {
                             if let Some(executor) = active.graphics_executor.as_mut() {
                                 executor.clear_pipelines();
@@ -976,6 +1186,7 @@ pub fn android_main(app: AndroidApp) {
     }
 
     shutdown_active_window(&mut active_vulkan_window);
+    release_owned_title_session();
     let _final_state = (
         native_window_available,
         input_events_seen,
@@ -990,5 +1201,18 @@ mod tests {
     #[test]
     fn shell_abi_version_is_stable() {
         assert_eq!(peanuts_android_shell_abi_version(), 1);
+    }
+
+    #[test]
+    fn shell_loader_and_session_setters_update_atomics() {
+        peanuts_android_shell_set_vulkan_loader(0x1234 as *const core::ffi::c_void, 1);
+        assert_eq!(CUSTOM_VK_GIPA_ADDR.load(Ordering::Acquire), 0x1234);
+        assert!(CUSTOM_VK_IS_TURNIP.load(Ordering::Acquire));
+        peanuts_android_shell_set_vulkan_loader(core::ptr::null(), 0);
+        assert_eq!(CUSTOM_VK_GIPA_ADDR.load(Ordering::Acquire), 0);
+        assert!(!CUSTOM_VK_IS_TURNIP.load(Ordering::Acquire));
+        peanuts_android_shell_set_session_ownership(42);
+        assert_eq!(SHELL_OWNED_SESSION_HANDLE.load(Ordering::Acquire), 42);
+        peanuts_android_shell_set_session_ownership(0);
     }
 }

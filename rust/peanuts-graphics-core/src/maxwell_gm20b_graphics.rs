@@ -57,6 +57,13 @@ const NOP_MASK: u64 = 0xfff8_0000_0000_0000;
 const EXIT_VALUE: u64 = 0xe300_0000_0000_0000;
 const EXIT_MASK: u64 = 0xfff0_0000_0000_0000;
 
+/// Returns `true` when `raw` is an unconditional `@PT EXIT.AL` GM20B word.
+pub const fn is_unconditional_exit_word(raw: u64) -> bool {
+    (raw & EXIT_MASK) == EXIT_VALUE
+        && (raw & 0x1f) == (COND_AL as u64)
+        && ((raw >> 16) & 0x0f) == (MAXWELL_PT as u64)
+}
+
 const KIL_VALUE: u64 = 0xe330_0000_0000_0000;
 const KIL_MASK: u64 = 0xfff0_0000_0000_0000;
 

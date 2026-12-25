@@ -736,6 +736,140 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
     ) -> Result<(), Self::Error> {
         fail_title_gpu_submissions(session_handle, submission_ids)
     }
+
+    fn on_frame_presented(&mut self, session_handle: u64) {
+        let _ = signal_title_vi_vsync(session_handle);
+    }
+}
+
+/// Signal the guest `vi:u` vsync event and release the oldest queued
+/// `nvnflinger` slot after a real Vulkan swapchain present completes.
+pub fn signal_title_vi_vsync(session_handle: u64) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .signal_vi_vsync()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Attach a host `AudrenAudioSink` (Android AAudio) to `session_handle`'s
+/// `audren:u` service state. Serialized by the session registry mutex.
+pub fn attach_title_audio_sink(
+    session_handle: u64,
+    sink: Box<dyn crate::horizon_audren::AudrenAudioSink>,
+) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .attach_audio_sink(sink)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Detach and drop any host `AudrenAudioSink` bound to `session_handle` so
+/// window termination cleanly stops and closes AAudio.
+pub fn detach_title_audio_sink(session_handle: u64) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .detach_audio_sink()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Outcome of one pure-Rust guest CPU slice run by `peanuts-android-shell`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TitleSessionSliceOutcome {
+    pub process_state: u32,
+    pub disposition: u32,
+    pub thread_id: u64,
+    pub slices_completed: u64,
+    pub requeued: bool,
+}
+
+/// Export the active single-title session handle (0 if none) so Kotlin UI can
+/// reconcile state on `onResume` after `NativeActivity` exits.
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_active_handle() -> u64 {
+    active_title_session_handle().unwrap_or(0)
+}
+
+/// Advance the active authenticated title session by one bounded CPU slice
+/// using the latest HID snapshot. Intended for the Rust `NativeActivity` loop.
+pub fn run_title_session_slice(
+    session_handle: u64,
+    instruction_budget: u64,
+) -> Result<TitleSessionSliceOutcome, i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_NOT_FOUND);
+    }
+    if !is_valid_instruction_budget(instruction_budget) {
+        return Err(TITLE_SESSION_INVALID_BUDGET);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    let input_snapshot = {
+        let mut input_state = lock_hid_input_for_session(session_handle)?;
+        let snapshot = input_state.snapshot();
+        input_state.retire_touch_end_states();
+        snapshot
+    };
+    let step = session
+        .runtime
+        .run_next_slice_with_hid_input(
+            instruction_budget,
+            &mut session.entropy,
+            &input_snapshot,
+        )
+        .map_err(|error| runtime_error_status(&error))?;
+    session.slices_completed = session.slices_completed.saturating_add(1);
+    let state = session
+        .runtime
+        .process_state()
+        .map_err(|error| runtime_error_status(&error))?;
+    Ok(TitleSessionSliceOutcome {
+        process_state: process_state_code(state),
+        disposition: disposition_code(step.disposition),
+        thread_id: step.thread_id,
+        slices_completed: session.slices_completed,
+        requeued: step.requeued,
+    })
+}
+
+/// Pure-Rust wrapper around `peanuts_title_session_stop_and_release`.
+pub fn stop_title_session(session_handle: u64) -> Result<(), i32> {
+    let status = unsafe { peanuts_title_session_stop_and_release(session_handle) };
+    if status == TITLE_SESSION_OK {
+        Ok(())
+    } else {
+        Err(status)
+    }
 }
 
 /// Write GPU-produced guest color/depth surface data back into the owning
@@ -1147,8 +1281,8 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
-    let runtime = match AuthenticatedTitleRuntime::load_from_pfs0_source(
-        &source,
+    let runtime = match AuthenticatedTitleRuntime::load_from_owned_pfs0_source(
+        std::sync::Arc::new(source),
         prod_key_bytes,
         title_key_bytes,
         config,

@@ -29,6 +29,10 @@ object NativeVulkanProbe {
     // driverDirectory must be app-private internal storage and contain libvulkan_freedreno.so.
     // hookDirectory must be ApplicationInfo.nativeLibraryDir.
     external fun queryCustomTurnip(driverDirectory: String, hookDirectory: String): String
+    external fun activateCustomTurnipForShell(driverDirectory: String, hookDirectory: String, libraryName: String): String
+    external fun clearCustomTurnipForShell()
+    external fun handOffTitleSessionToRustShell(sessionHandle: Long)
+    external fun activeTitleSessionHandle(): Long
     external fun runGuestRuntimeSmoke(): String
     external fun runGuestSvcIntegration(): String
     external fun runGuestSvcRobustness(): String

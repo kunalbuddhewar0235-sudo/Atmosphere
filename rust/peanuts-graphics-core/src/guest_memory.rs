@@ -1815,6 +1815,144 @@ impl GuestMemory {
         self.write(address, &value.to_le_bytes())?;
         Ok(true)
     }
+
+    /// Look up a single 4 KiB page for direct single-threaded JIT access while `&mut self`
+    /// is exclusively held. Uses `Arc::get_mut` + `RwLock::get_mut` so unique ownership is
+    /// proven without `unsafe`. Rejects sparse, unmapped, TLS, shared-alias, split-permission,
+    /// and (for writes) read-only or executable pages so SMC checks always hit slowpath.
+    pub(crate) fn jit_page_ptr(&mut self, guest_page_base: u64, writable: bool) -> Option<*mut u8> {
+        let page_mask = (PAGE_SIZE as u64) - 1;
+        if (guest_page_base & page_mask) != 0 {
+            return None;
+        }
+        let page_end = guest_page_base.checked_add(PAGE_SIZE as u64)?;
+        let (&base, region) = self.regions.range_mut(..=guest_page_base).next_back()?;
+        if guest_page_base < base
+            || page_end > region.end
+            || region.thread_local_page
+            || region.shared_alias
+        {
+            return None;
+        }
+        let start_offset = usize::try_from(guest_page_base - base).ok()?;
+        let end_offset = start_offset.checked_add(PAGE_SIZE)?;
+        let mut active_permissions = region.permissions;
+        let mut permission_end = region.size;
+        for override_range in &region.permission_overrides {
+            if start_offset < override_range.start {
+                permission_end = override_range.start;
+                break;
+            }
+            if start_offset < override_range.end {
+                active_permissions = override_range.permissions;
+                permission_end = override_range.end;
+                break;
+            }
+        }
+        if end_offset > permission_end || !active_permissions.read {
+            return None;
+        }
+        if writable
+            && (!active_permissions.write
+                || active_permissions.execute
+                || region.write_version == 0
+                || region.write_version == u64::MAX)
+        {
+            return None;
+        }
+        let page_idx = start_offset / PAGE_SIZE;
+        let slot = region.pages.get_mut(page_idx)?;
+        let lock = Arc::get_mut(slot)?;
+        let maybe_page = lock.get_mut().ok()?;
+        let page = maybe_page.as_mut()?;
+        Some(page.as_mut_ptr())
+    }
+
+    /// Increment `write_version` for the region containing `guest_page_base` after one or more
+    /// direct JIT fastpath writes completed on that page, keeping exclusive reservations sound.
+    pub(crate) fn jit_bump_write_version(&mut self, guest_page_base: u64) {
+        if let Some((_, region)) = self.regions.range_mut(..=guest_page_base).next_back() {
+            if guest_page_base < region.end && region.write_version != 0 {
+                region.write_version = region.write_version.checked_add(1).unwrap_or(0);
+            }
+        }
+    }
+
+    /// Naturally aligned exclusive read supporting 1, 2, 4, 8, or 16-byte
+    /// AArch64 `LDXR*`/`LDAXR*`/`LDXP`/`LDAXP` accesses against one mapping's
+    /// monotonic `write_version`.
+    pub fn load_exclusive_bytes(
+        &self,
+        address: u64,
+        out: &mut [u8],
+    ) -> Result<u64, MemoryError> {
+        let len = out.len();
+        if !matches!(len, 1 | 2 | 4 | 8 | 16) || (address & ((len as u64) - 1)) != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        if let Some((base, region_offset)) =
+            self.single_span_region(address, len, true, false, false)?
+        {
+            self.copy_region_range(base, region_offset, out)?;
+            let version = self
+                .regions
+                .get(&base)
+                .ok_or(MemoryError::MissingMapping)?
+                .write_version;
+            return Ok(version);
+        }
+        let spans = self.range_regions(address, len, true, false, false)?;
+        if spans.len() != 1 {
+            return Err(MemoryError::InvalidInput);
+        }
+        self.copy_from_spans(&spans, out)?;
+        let (base, _, _) = spans[0];
+        let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+        Ok(region.write_version)
+    }
+
+    /// Naturally aligned exclusive write supporting 1, 2, 4, 8, or 16-byte
+    /// AArch64 `STXR*`/`STLXR*`/`STXP`/`STLXP` accesses; succeeds only when
+    /// `write_version` matches `expected_version`.
+    pub fn store_exclusive_bytes(
+        &mut self,
+        address: u64,
+        expected_version: u64,
+        bytes: &[u8],
+    ) -> Result<bool, MemoryError> {
+        let len = bytes.len();
+        if !matches!(len, 1 | 2 | 4 | 8 | 16) || (address & ((len as u64) - 1)) != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        if let Some((base, region_offset)) =
+            self.single_span_region(address, len, false, true, false)?
+        {
+            let version = self
+                .regions
+                .get(&base)
+                .ok_or(MemoryError::MissingMapping)?
+                .write_version;
+            if version != expected_version {
+                return Ok(false);
+            }
+            if self.write_existing_region_range(base, region_offset, bytes)? {
+                return Ok(true);
+            }
+            self.write(address, bytes)?;
+            return Ok(true);
+        }
+        let spans = self.range_regions(address, len, false, true, false)?;
+        if spans.len() != 1 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let (base, _, _) = spans[0];
+        let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+        if region.write_version != expected_version {
+            return Ok(false);
+        }
+        self.write(address, bytes)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

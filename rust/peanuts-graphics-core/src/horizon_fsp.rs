@@ -1,0 +1,152 @@
+//! Horizon `fsp-srv` / `IStorage` / `IFileSystem` / `IFile` service state.
+//!
+//! Command IDs and request/response layouts are verified directly against
+//! public ISC-licensed `switchbrew/libnx/nx/source/services/fs.c` and `fs.h`:
+//! - `fsp-srv`: `1` `SetCurrentProcess`, `200` `OpenDataStorageByCurrentProcess`.
+//! - `IStorage`: `0` `Read(s64 offset, u64 size)`, `4` `GetSize(out s64)`.
+//! - `IFileSystem`: `7` `GetEntryType`, `8` `OpenFile`, `9` `OpenDirectory`.
+//! - `IFile`: `0` `Read`, `1` `Write`, `2` `Flush`, `4` `GetSize`.
+//! - `IDirectory`: `0` `Read`, `1` `GetEntryCount`.
+//!
+//! Read-only RomFS enforces `MAX_ROMFS_READ_BYTES` (1 MiB) per call and never
+//! fakes success for unmounted save/SD storage.
+
+use crate::romfs::{RomFsEntryType, RomFsError, RomFsFileHandle, RomFsReader, RomFsSource, MAX_ROMFS_READ_BYTES};
+use std::sync::Arc;
+
+/// Official Switch Horizon `MAKERESULT(mod, desc) = (mod & 0x1ff) | ((desc & 0x1fff) << 9)`.
+pub const fn horizon_result(module: u32, description: u32) -> u64 {
+    ((module & 0x1ff) | ((description & 0x1fff) << 9)) as u64
+}
+
+pub const FS_MODULE: u32 = 2;
+pub const RESULT_FS_PATH_NOT_FOUND: u64 = horizon_result(FS_MODULE, 1);
+pub const RESULT_FS_TARGET_NOT_FOUND: u64 = horizon_result(FS_MODULE, 1002);
+pub const RESULT_FS_UNSUPPORTED_OPERATION: u64 = horizon_result(FS_MODULE, 6301);
+pub const RESULT_FS_OUT_OF_RANGE: u64 = horizon_result(FS_MODULE, 6002);
+
+// Verified libnx `fs.c` command IDs.
+pub const FSP_CMD_SET_CURRENT_PROCESS: u32 = 1;
+pub const FSP_CMD_OPEN_DATA_STORAGE_BY_CURRENT_PROCESS: u32 = 200;
+
+pub const ISTORAGE_CMD_READ: u32 = 0;
+pub const ISTORAGE_CMD_GET_SIZE: u32 = 4;
+
+pub const IFS_CMD_GET_ENTRY_TYPE: u32 = 7;
+pub const IFS_CMD_OPEN_FILE: u32 = 8;
+pub const IFS_CMD_OPEN_DIRECTORY: u32 = 9;
+
+pub const IFILE_CMD_READ: u32 = 0;
+pub const IFILE_CMD_WRITE: u32 = 1;
+pub const IFILE_CMD_FLUSH: u32 = 2;
+pub const IFILE_CMD_GET_SIZE: u32 = 4;
+
+pub const IDIR_CMD_READ: u32 = 0;
+pub const IDIR_CMD_GET_ENTRY_COUNT: u32 = 1;
+
+pub struct FspServiceState {
+    pub process_initialized: bool,
+    romfs: Option<RomFsReader>,
+    open_files: Vec<Option<RomFsFileHandle>>,
+}
+
+impl Default for FspServiceState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FspServiceState {
+    pub fn new() -> Self {
+        Self {
+            process_initialized: false,
+            romfs: None,
+            open_files: vec![None; 16],
+        }
+    }
+
+    pub fn attach_romfs(&mut self, source: Arc<dyn RomFsSource>) -> Result<(), RomFsError> {
+        self.romfs = Some(RomFsReader::open(source)?);
+        Ok(())
+    }
+
+    pub fn has_romfs(&self) -> bool {
+        self.romfs.is_some()
+    }
+
+    pub fn romfs_storage_size(&self) -> Option<u64> {
+        self.romfs.as_ref().map(RomFsReader::total_len)
+    }
+
+    pub fn read_romfs_storage(&self, offset: i64, out: &mut [u8]) -> Result<(), u64> {
+        let Some(romfs) = self.romfs.as_ref() else {
+            return Err(RESULT_FS_TARGET_NOT_FOUND);
+        };
+        if offset < 0 || out.len() > MAX_ROMFS_READ_BYTES {
+            return Err(RESULT_FS_OUT_OF_RANGE);
+        }
+        romfs
+            .read_storage_at(offset as u64, out)
+            .map_err(|_| RESULT_FS_OUT_OF_RANGE)
+    }
+
+    pub fn entry_type(&self, path: &str) -> Result<RomFsEntryType, u64> {
+        let Some(romfs) = self.romfs.as_ref() else {
+            return Err(RESULT_FS_TARGET_NOT_FOUND);
+        };
+        romfs.entry_type(path).map_err(|err| match err {
+            RomFsError::PathNotFound => RESULT_FS_PATH_NOT_FOUND,
+            _ => RESULT_FS_OUT_OF_RANGE,
+        })
+    }
+
+    pub fn open_file(&mut self, path: &str) -> Result<usize, u64> {
+        let Some(romfs) = self.romfs.as_ref() else {
+            return Err(RESULT_FS_TARGET_NOT_FOUND);
+        };
+        let handle = romfs.open_file(path).map_err(|err| match err {
+            RomFsError::PathNotFound => RESULT_FS_PATH_NOT_FOUND,
+            _ => RESULT_FS_OUT_OF_RANGE,
+        })?;
+        let Some((idx, slot)) = self.open_files.iter_mut().enumerate().find(|(_, s)| s.is_none()) else {
+            return Err(RESULT_FS_UNSUPPORTED_OPERATION);
+        };
+        *slot = Some(handle);
+        Ok(idx)
+    }
+
+    pub fn read_file(&self, file_slot: usize, offset: i64, out: &mut [u8]) -> Result<u64, u64> {
+        let Some(romfs) = self.romfs.as_ref() else {
+            return Err(RESULT_FS_TARGET_NOT_FOUND);
+        };
+        let Some(Some(handle)) = self.open_files.get(file_slot) else {
+            return Err(RESULT_FS_TARGET_NOT_FOUND);
+        };
+        if offset < 0 || out.len() > MAX_ROMFS_READ_BYTES {
+            return Err(RESULT_FS_OUT_OF_RANGE);
+        }
+        romfs
+            .read_file_at(*handle, offset as u64, out)
+            .map(|n| n as u64)
+            .map_err(|_| RESULT_FS_OUT_OF_RANGE)
+    }
+
+    pub fn file_size(&self, file_slot: usize) -> Result<u64, u64> {
+        let Some(Some(handle)) = self.open_files.get(file_slot) else {
+            return Err(RESULT_FS_TARGET_NOT_FOUND);
+        };
+        Ok(handle.byte_len)
+    }
+
+    pub fn close_file(&mut self, file_slot: usize) {
+        if let Some(slot) = self.open_files.get_mut(file_slot) {
+            *slot = None;
+        }
+    }
+}
+
+pub const fn abi_self_check() -> bool {
+    FSP_CMD_OPEN_DATA_STORAGE_BY_CURRENT_PROCESS == 200
+        && ISTORAGE_CMD_READ == 0
+        && ISTORAGE_CMD_GET_SIZE == 4
+}

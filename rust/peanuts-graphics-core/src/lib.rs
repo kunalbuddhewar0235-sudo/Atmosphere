@@ -97,12 +97,27 @@ pub mod process_nvdrv_memory;
 pub mod hid_input;
 pub mod hid_shared_memory;
 pub mod horizon_ipc;
+pub mod romfs;
+pub mod nca_romfs;
+pub mod horizon_fsp;
+pub mod horizon_am;
+pub mod horizon_vi;
+pub mod horizon_nvnflinger;
+pub mod horizon_audren;
+pub mod audren_mixer;
+pub mod horizon_sys_services;
+pub mod horizon_boot_services;
 pub mod elf_loader;
 pub mod guest_elf_runtime;
 pub mod guest_process_runtime;
 pub mod authenticated_title_runtime;
 pub mod a64_cpu;
+pub mod a64_ext;
+pub mod a64_simd_lse;
 pub mod a64_fp;
+pub mod a64_fp_ext;
+pub mod a64_block_cache;
+pub mod a64_jit_arm64;
 pub mod horizon_svc;
 pub mod guest_sync_abi;
 pub mod guest_sync_runtime;
@@ -169,6 +184,16 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && process_nvdrv_memory::abi_self_check()
             && hid_shared_memory::abi_self_check()
             && horizon_ipc::abi_self_check()
+            && romfs::abi_self_check()
+            && nca_romfs::abi_self_check()
+            && horizon_fsp::abi_self_check()
+            && horizon_am::abi_self_check()
+            && horizon_vi::abi_self_check()
+            && horizon_nvnflinger::abi_self_check()
+            && horizon_audren::abi_self_check()
+            && audren_mixer::abi_self_check()
+            && horizon_sys_services::abi_self_check()
+            && horizon_boot_services::abi_self_check()
             && elf_loader::abi_self_check()
             && guest_elf_runtime::abi_self_check()
             && guest_process_runtime::abi_self_check()
@@ -241,6 +266,11 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nso_mod0::abi_self_check()
             && mod0::abi_self_check()
             && horizon_svc::abi_self_check()
+            && a64_ext::abi_self_check()
+            && a64_simd_lse::abi_self_check()
+            && a64_fp_ext::abi_self_check()
+            && a64_block_cache::abi_self_check()
+            && a64_jit_arm64::abi_self_check()
             && guest_sync_abi::GuestSyncSvcAbi::abi_self_check()
             && guest_sync_runtime::GuestSyncRuntime::abi_self_check()
             && guest_handles::GuestHandleTable::abi_self_check()
