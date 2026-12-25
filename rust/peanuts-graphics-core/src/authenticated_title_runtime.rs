@@ -20,6 +20,11 @@ use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectId
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
 };
+
+use crate::maxwell_live_draw_resources::{
+    stage_guest_draw_resources, LiveDrawResourceError, StagedGuestDrawResources,
+};
+use crate::maxwell_texture_upload::TextureDeviceCapabilities;
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
 };
@@ -85,6 +90,7 @@ pub enum PendingDrawStageError {
     Runtime(AuthenticatedTitleRuntimeError),
     DrawDescription(MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>),
     Plan(VulkanGraphicsPlanError),
+    LiveDrawResources(LiveDrawResourceError<AuthenticatedTitleRuntimeError>),
     AllocationFailure,
 }
 
@@ -93,6 +99,7 @@ pub enum PendingDrawStageError {
 #[derive(Clone, Debug)]
 pub struct PendingGpuDrawBatch {
     pub batch: StagedGraphicsDrawBatch,
+    pub draw_resources: Vec<Option<StagedGuestDrawResources>>,
     pub submission_ids: Vec<u64>,
 }
 
@@ -822,22 +829,24 @@ impl AuthenticatedTitleRuntime {
     /// On any validation, limit, memory-identity, revision, or budget error,
     /// pending draw events and submission IDs remain untouched and no syncpoint
     /// is advanced.
-    pub fn drain_and_stage_pending_maxwell_draws(
+    /// Atomically stage guest draw geometry and its exact B197 shader/UBO/
+    /// texture/depth resources. The queues are consumed only after every
+    /// guest read, mapping-identity/revision check, shader translation and
+    /// upload-plan validation succeeds.
+    pub fn drain_and_stage_pending_maxwell_draws_with_caps(
         &mut self,
         limits: &GraphicsDeviceLimits,
+        texture_caps: &TextureDeviceCapabilities,
     ) -> Result<Option<PendingGpuDrawBatch>, PendingDrawStageError> {
         if self.released {
             return Err(PendingDrawStageError::Runtime(
                 AuthenticatedTitleRuntimeError::Released,
             ));
         }
-        let events = self
-            .maxwell_command_processor_state()
+        let events = self.maxwell_command_processor_state()
             .map_err(PendingDrawStageError::Runtime)?
             .draw_events();
-        let pending_count = self
-            .coordinator
-            .pending_gpu_submission_count(&self.token)
+        let pending_count = self.coordinator.pending_gpu_submission_count(&self.token)
             .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
         if events.is_empty() && pending_count == 0 {
             return Ok(None);
@@ -845,62 +854,66 @@ impl AuthenticatedTitleRuntime {
 
         let mut plans = Vec::new();
         let mut draw_states = Vec::new();
+        let mut draw_resources = Vec::new();
+        let mut offsets = Vec::new();
+        plans.try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         draw_states.try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-        plans
-            .try_reserve_exact(events.len())
+        draw_resources.try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-        let mut total_bytes = 0u64;
-        let mut offsets = Vec::new();
-        offsets
-            .try_reserve_exact(events.len())
+        offsets.try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
+        let mut total_bytes = 0u64;
         for event in events {
             let description = build_maxwell_vulkan_draw_description(event, self)
                 .map_err(PendingDrawStageError::DrawDescription)?;
             let plan = build_vulkan_draw_command_plan(&description, limits)
                 .map_err(PendingDrawStageError::Plan)?;
-            draw_states.push((description.render_state, description.render_target_state, description.shader_state, description.texture_state));
+            let resources = stage_guest_draw_resources(event, self, texture_caps)
+                .map_err(PendingDrawStageError::LiveDrawResources)?;
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
-                .ok_or(PendingDrawStageError::Plan(
-                    VulkanGraphicsPlanError::ArithmeticOverflow,
-                ))?;
-            let next_total = aligned_offset
-                .checked_add(plan.total_staging_bytes)
-                .ok_or(PendingDrawStageError::Plan(
-                    VulkanGraphicsPlanError::ArithmeticOverflow,
-                ))?;
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let next_total = aligned_offset.checked_add(plan.total_staging_bytes)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
             if next_total > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
-                return Err(PendingDrawStageError::Plan(
-                    VulkanGraphicsPlanError::UploadBudgetExceeded,
-                ));
+                return Err(PendingDrawStageError::Plan(VulkanGraphicsPlanError::UploadBudgetExceeded));
             }
             offsets.push(aligned_offset);
+            draw_states.push((
+                description.render_state,
+                description.render_target_state,
+                description.shader_state,
+                description.texture_state,
+            ));
             plans.push(plan);
+            draw_resources.push(resources);
             total_bytes = next_total;
         }
 
         let total_usize = usize::try_from(total_bytes)
             .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
         let mut staging_bytes = Vec::new();
-        staging_bytes
-            .try_reserve_exact(total_usize)
+        staging_bytes.try_reserve_exact(total_usize)
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         staging_bytes.resize(total_usize, 0);
 
         let mut staged_draws = Vec::new();
-        staged_draws
-            .try_reserve_exact(plans.len())
+        staged_draws.try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-
         for ((plan, upload_offset), (render_state, render_target_state, shader_state, texture_state)) in
             plans.into_iter().zip(offsets.into_iter()).zip(draw_states.into_iter())
         {
-            let start = upload_offset as usize;
-            let len = plan.total_staging_bytes as usize;
-            let end = start + len;
-            stage_draw_buffers(&plan, self, &mut staging_bytes[start..end])
+            let start = usize::try_from(upload_offset)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let len = usize::try_from(plan.total_staging_bytes)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let end = start.checked_add(len)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let destination = staging_bytes.get_mut(start..end)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::StagingBufferTooSmall))?;
+            stage_draw_buffers(&plan, self, destination)
                 .map_err(PendingDrawStageError::Plan)?;
             staged_draws.push(StagedGraphicsDraw {
                 plan,
@@ -912,24 +925,28 @@ impl AuthenticatedTitleRuntime {
             });
         }
 
-        // All descriptions, plans, and generation/revision-checked copies
-        // succeeded — now drain both queues atomically.
-        let _ = self
-            .coordinator
-            .take_maxwell_draw_events(&self.token)
+        // Transaction commit: only after geometry, shaders and every resource
+        // are staged do the event and submission queues get consumed.
+        let _ = self.coordinator.take_maxwell_draw_events(&self.token)
             .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
-        let submission_ids = self
-            .coordinator
-            .take_pending_gpu_submission_ids(&self.token)
+        let submission_ids = self.coordinator.take_pending_gpu_submission_ids(&self.token)
             .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
 
         Ok(Some(PendingGpuDrawBatch {
-            batch: StagedGraphicsDrawBatch {
-                draws: staged_draws,
-                staging_bytes,
-            },
+            batch: StagedGraphicsDrawBatch { draws: staged_draws, staging_bytes },
+            draw_resources,
             submission_ids,
         }))
+    }
+
+    pub fn drain_and_stage_pending_maxwell_draws(
+        &mut self,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<Option<PendingGpuDrawBatch>, PendingDrawStageError> {
+        self.drain_and_stage_pending_maxwell_draws_with_caps(
+            limits,
+            &TextureDeviceCapabilities::vulkan_1_1_adreno_baseline(),
+        )
     }
 
     pub fn nvdrv_syncpoint_read(
