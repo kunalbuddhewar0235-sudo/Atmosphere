@@ -1318,6 +1318,55 @@ pub fn write_back_guest_depth_target_snapshot<W: GuestGpuMemoryWriter>(
     ).map_err(GuestRenderTargetMemoryError::GuestMemory)
 }
 
+/// Linear attachment bytes copied from the guest Vulkan images after a
+/// successful queue fence wait. These are the only bytes permitted to be
+/// written back into the process-owned guest address space.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestColorTargetReadback {
+    pub snapshot: GuestColorTargetMemorySnapshot,
+    pub linear_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestDepthTargetReadback {
+    pub snapshot: GuestDepthTargetMemorySnapshot,
+    pub width: u32,
+    pub height: u32,
+    pub linear_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+pub struct GuestRenderTargetReadbackBatch {
+    pub colors: Vec<GuestColorTargetReadback>,
+    pub depths: Vec<GuestDepthTargetReadback>,
+}
+
+/// Commit the exact post-GPU attachment contents after the owning Vulkan
+/// fence signals. Identity/generation and content revision are checked again
+/// by the GuestGpuMemoryWriter on every write.
+pub fn write_back_guest_render_target_readbacks<W: GuestGpuMemoryWriter>(
+    readbacks: &GuestRenderTargetReadbackBatch,
+    writer: &mut W,
+) -> Result<(), GuestRenderTargetMemoryError<W::Error>> {
+    for color in &readbacks.colors {
+        write_back_guest_color_target_snapshot(
+            &color.snapshot,
+            &color.linear_bytes,
+            writer,
+        )?;
+    }
+    for depth in &readbacks.depths {
+        write_back_guest_depth_target_snapshot(
+            &depth.snapshot,
+            depth.width,
+            depth.height,
+            &depth.linear_bytes,
+            writer,
+        )?;
+    }
+    Ok(())
+}
+
 /// Read every active color target in slot order, plus the optional Zeta target.
 /// The returned snapshots are normalized but no Vulkan images are allocated.
 pub fn read_guest_render_target_memory<R: GuestGpuMemoryReader>(
