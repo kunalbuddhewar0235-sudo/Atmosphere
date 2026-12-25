@@ -73,23 +73,27 @@ fn decode_gpfifo_entry(
     hardware_format: bool,
 ) -> Result<Option<(u64, usize)>, NvDrvError> {
     if hardware_format {
-        if entry0 & NVGPU_HW_GPFIFO_ENTRY_RESERVED_BIT1 != 0
-            || entry1 & NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8 != 0
-        {
-            return Err(NvDrvError::InvalidArgument);
-        }
         let words = ((entry1 >> NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT)
             & NVGPU_HW_GPFIFO_ENTRY1_LENGTH_MASK) as usize;
         if words == 0 {
-            // Hardware GP entries with LENGTH=0 are control entries. Support
-            // NOP (including its SYNC ordering bit) and reject CRC/unknown
+            // For a control entry, GP_ENTRY0 is the opcode operand, not an
+            // address: its low bits must not be validated as GET flags.
+            // Support NOP (including SYNC ordering) and reject CRC/unknown
             // operations until their stateful semantics are implemented.
+            if entry1 & NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8 != 0 {
+                return Err(NvDrvError::InvalidArgument);
+            }
             let opcode = entry1 & 0xff;
             return if opcode == 0 {
                 Ok(None)
             } else {
                 Err(NvDrvError::NotSupported)
             };
+        }
+        if entry0 & NVGPU_HW_GPFIFO_ENTRY_RESERVED_BIT1 != 0
+            || entry1 & NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8 != 0
+        {
+            return Err(NvDrvError::InvalidArgument);
         }
         if entry0 & NVGPU_HW_GPFIFO_ENTRY_FETCH_CONDITIONAL != 0 {
             return Err(NvDrvError::NotSupported);
@@ -1791,12 +1795,22 @@ mod gpfifo_entry_format_tests {
     }
 
     #[test]
-    fn hardware_format_rejects_unimplemented_control_opcode() {
+    fn hardware_format_rejects_unimplemented_control_opcode_without_treating_operand_as_address() {
         let entry0 = 0xCAFE_BABE;
         let entry1 = 2;
         assert_eq!(
             decode_gpfifo_entry(entry0, entry1, true),
             Err(NvDrvError::NotSupported)
+        );
+    }
+
+    #[test]
+    fn hardware_format_rejects_reserved_control_entry1_bit() {
+        let entry0 = 0xCAFE_BABE;
+        let entry1 = (1 << 8) | 2;
+        assert_eq!(
+            decode_gpfifo_entry(entry0, entry1, true),
+            Err(NvDrvError::InvalidArgument)
         );
     }
 

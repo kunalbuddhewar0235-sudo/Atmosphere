@@ -1478,14 +1478,14 @@ pub(crate) mod tests {
         use crate::nvdrv::{
             NvResultCode, NVGPU_AS_FLAG_FIXED_OFFSET, NVGPU_AS_IOCTL_ALLOC_AS_EX,
             NVGPU_AS_IOCTL_BIND_CHANNEL, NVGPU_AS_IOCTL_MAP_BUFFER_EX,
-            NVGPU_GPFIFO_ENTRY_PUSHBUFFER, NVGPU_GPFIFO_ENTRY_SIZE_SHIFT,
             NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
             NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, NVMAP_ALLOC_FLAG_READ_WRITE,
             NVMAP_ALLOC_FLAG_WAS_UNCACHED, NVMAP_IOC_ALLOC, NVMAP_IOC_CREATE,
         };
         use crate::nvhost_syncpoint::{
             NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT,
-            NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT, NVHOST_IOCTL_CTRL_SYNCPT_READ,
+            NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT, NVGPU_SUBMIT_GPFIFO_FLAGS_SYNC_FENCE,
+            NVHOST_IOCTL_CTRL_SYNCPT_READ,
             NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX, NVHOST_IOCTL_CTRL_SYNCPT_WAIT,
         };
 
@@ -1601,18 +1601,19 @@ pub(crate) mod tests {
             NvResultCode::Success
         );
 
-        let entry0 = push_gpu_va as u32;
+        // Hardware GPFIFO entries encode GET as a dword address and use
+        // LENGTH[30:10]; bit 9 is LEVEL, not the Switch SW-format PUSHBUFFER bit.
+        let entry0 = (push_gpu_va as u32) & 0xFFFF_FFFC;
         let entry1 = ((push_gpu_va >> 32) as u32 & 0xff)
-            | NVGPU_GPFIFO_ENTRY_PUSHBUFFER
-            | ((fixture.pushbuffer_words.len() as u32) << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
+            | ((fixture.pushbuffer_words.len() as u32) << 10);
         let mut inline_entry = [0u8; 8];
         inline_entry[0..4].copy_from_slice(&entry0.to_le_bytes());
         inline_entry[4..8].copy_from_slice(&entry1.to_le_bytes());
 
-        // Unsupported HW_FORMAT flag must still fail closed.
+        // SYNC_FENCE uses sync-fd handles which this backend does not expose.
         let mut bad_hdr = [0u8; 24];
         bad_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-        bad_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT.to_le_bytes());
+        bad_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_SYNC_FENCE.to_le_bytes());
         assert_eq!(
             runtime.nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &bad_hdr, &inline_entry).unwrap().result,
             NvResultCode::NotSupported
@@ -1621,7 +1622,9 @@ pub(crate) mod tests {
         // Waiting on an unsignaled fence must return Busy.
         let mut wait_hdr = [0u8; 24];
         wait_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-        wait_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT.to_le_bytes());
+        wait_hdr[12..16].copy_from_slice(
+            &(NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT | NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT).to_le_bytes()
+        );
         wait_hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
         wait_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(
@@ -1632,7 +1635,9 @@ pub(crate) mod tests {
         // Valid GPFIFO2 submission with FENCE_GET succeeds and returns fence (0, 1).
         let mut submit_hdr = [0u8; 24];
         submit_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-        submit_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET.to_le_bytes());
+        submit_hdr[12..16].copy_from_slice(
+            &(NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET | NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT).to_le_bytes()
+        );
         let submit_reply = runtime
             .nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &submit_hdr, &inline_entry)
             .unwrap();
