@@ -845,8 +845,7 @@ mod tests {
         assert_eq!(refreshed.colors[0].linear_bytes, vec![0xa5; 64]);
         assert_eq!(cache.entry_count(), 2);
         assert_eq!(cache.total_bytes(), 128);
-        assert_eq!(cache.total_bytes(), MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES
-            .min(cache.total_bytes()));
+        assert!(cache.total_bytes() <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES);
     }
 
     fn pkt_inc(method: u16, values: &[u32]) -> Vec<u32> {
