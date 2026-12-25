@@ -4,6 +4,7 @@
 //! does not verify the retail RSA card-header signature or decrypt NCAs.
 
 use super::hfs0::{Hfs0Archive, Hfs0Entry, Hfs0Error};
+use super::pfs0::{Pfs0Archive, Pfs0Entry, Pfs0Error};
 use super::{ReadAt, SourceReadError};
 use crate::sha256::Sha256;
 
@@ -528,7 +529,11 @@ mod tests {
     #[test]
     fn inspects_xci_root_secure_partition_and_nca_entry() {
         let nca_payload = b"rust-nca-fixture";
-        let secure = make_hfs0(&[("program.nca", nca_payload, nca_payload.len())]);
+        let ticket_payload = b"fixture-ticket";
+        let secure = make_hfs0(&[
+            ("program.nca", nca_payload, nca_payload.len()),
+            ("rights.tik", ticket_payload, ticket_payload.len()),
+        ]);
         let image = make_xci(&secure);
         let source = SliceSource::new(&image);
         let inspection = XciReader::parse(&source).unwrap();
@@ -548,6 +553,16 @@ mod tests {
         content_source.read_at(0, &mut read_back).unwrap();
         assert_eq!(&read_back, nca_payload);
         assert_eq!(entry.absolute_offset + entry.size, EXPECTED_ROOT_HFS0_OFFSET + image.len() as u64 - EXPECTED_ROOT_HFS0_OFFSET);
+
+        // The secure package projection must preserve absolute offsets and
+        // expose both content NCAs and .tik records without copying bytes.
+        let package = inspection.secure_package_archive().unwrap();
+        assert_eq!(package.read_entry("program.nca", 64).unwrap(), nca_payload);
+        assert_eq!(package.read_entry("rights.tik", 64).unwrap(), ticket_payload);
+        assert_eq!(
+            package.entry_absolute_range("program.nca").unwrap().0,
+            entry.absolute_offset
+        );
     }
 
     #[test]

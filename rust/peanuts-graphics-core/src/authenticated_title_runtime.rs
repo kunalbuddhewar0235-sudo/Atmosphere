@@ -190,14 +190,13 @@ pub struct AuthenticatedTitleRuntime {
 
 impl AuthenticatedTitleRuntime {
     /// Discover and authenticate the metadata NCA directly from an NSP/PFS0
-    /// source, then feed the resulting typed VerifiedCnmt into the same
-    /// process-owned title-loading path used by explicit verified callers.
+    /// source, then feed the resulting typed VerifiedCnmt into the process-
+    /// owned title-loading path. The XCI entry point projects secure HFS0
+    /// entries through the same bounded ReadAt package interface.
     ///
-    /// The package is streamed through ReadAt; it is not copied into memory.
-    /// Meta NCA Sign1, section integrity, CNMT trailing digest, full package
-    /// catalog reconciliation, Program NCA hash, NPDM ACID, NCA Sign2, and NSO
-    /// loading remain mandatory. The XCI metadata discovery API is separate
-    /// until the runtime's PFS0 catalog loader is generalized to HFS0.
+    /// Package bytes are not copied into memory. Metadata CNMT digest checks,
+    /// Program NCA Sign1/section integrity, NPDM ACID, NCA Sign2 and NSO
+    /// loading remain mandatory.
     pub fn load_from_pfs0_source(
         source: &dyn ReadAt,
         prod_keys_contents: &[u8],
