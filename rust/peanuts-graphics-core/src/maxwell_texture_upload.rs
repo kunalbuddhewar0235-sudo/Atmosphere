@@ -1271,7 +1271,7 @@ impl VulkanTextureCache {
         tic_words: [u32; 8],
         content_revision: u64,
         guest_bytes: &[u8],
-    ) -> Result<(vk::ImageView, vk::Format, u32), TextureUploadError> {
+    ) -> Result<(GuestTextureImageLease, vk::Format, u32), TextureUploadError> {
         let source_len = u64::try_from(guest_bytes.len())
             .map_err(|_| TextureUploadError::InvalidTextureCacheIdentity)?;
         if session_identity.0 == 0 || session_identity.1 == 0
