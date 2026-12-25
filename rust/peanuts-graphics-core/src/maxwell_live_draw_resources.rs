@@ -31,7 +31,7 @@ use crate::maxwell_texture_upload::{
 use crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
 use crate::maxwell_vulkan_graphics_pipeline::{
     CompiledGuestGraphicsShaderPair, Gm20bShaderCompileError, GraphicsPipelineDepthState,
-    GraphicsPipelineStencilState,
+    GraphicsPipelineRasterState, GraphicsPipelineStencilState,
 };
 
 /// Upper bound on GM20B bytecode read per graphics shader stage (64 KiB).
@@ -63,6 +63,7 @@ pub enum LiveDrawResourceError<E> {
     TextureDescriptor(TextureDescError),
     TextureUpload(TextureUploadError),
     DepthState(MaxwellPipelineStateError),
+    RasterState(MaxwellPipelineStateError),
     RenderTargetTranslation(RenderTargetTranslationError),
     RenderTargetMemory(GuestRenderTargetMemoryError<E>),
     RenderTargetSnapshotBudgetExceeded,
@@ -269,6 +270,7 @@ pub struct StagedGuestDrawResources {
     pub render_targets: Option<Arc<GuestRenderTargetMemorySnapshot>>,
     pub depth_state: Option<GraphicsPipelineDepthState>,
     pub stencil_state: Option<GraphicsPipelineStencilState>,
+    pub raster_state: Option<GraphicsPipelineRasterState>,
 }
 
 /// A contiguous range of guest draws that bind the same captured render target.
@@ -725,6 +727,10 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
         .pipeline_state
         .to_vk_depth_state()
         .map_err(LiveDrawResourceError::DepthState)?;
+    let raster_state = render_targets.as_ref()
+        .map(|snapshot| event.pipeline_state.to_vk_raster_state(snapshot.colors.len()))
+        .transpose()
+        .map_err(LiveDrawResourceError::RasterState)?;
 
     Ok(Some(StagedGuestDrawResources {
         session_identity: reader.session_identity(),
@@ -734,6 +740,7 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
         render_targets,
         depth_state,
         stencil_state,
+        raster_state,
     }))
 }
 
