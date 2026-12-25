@@ -799,6 +799,62 @@ mod tests {
     }
 
     #[test]
+    fn translates_polygon_fill_and_fill_depth_bias() {
+        let mut state = MaxwellSubchannelPipelineState::default();
+        assert!(apply_one(&mut state, METHOD_SET_FRONT_POLYGON_MODE, 0x1b02).unwrap());
+        assert!(apply_one(&mut state, METHOD_SET_BACK_POLYGON_MODE, 0x1b02).unwrap());
+        assert!(apply_one(&mut state, METHOD_SET_POLY_OFFSET_FILL, 1).unwrap());
+        assert!(apply_one(
+            &mut state,
+            METHOD_SET_SLOPE_SCALE_DEPTH_BIAS,
+            1.25f32.to_bits(),
+        ).unwrap());
+        assert!(apply_one(
+            &mut state,
+            METHOD_SET_DEPTH_BIAS,
+            (-1.5f32).to_bits(),
+        ).unwrap());
+        assert!(apply_one(
+            &mut state,
+            METHOD_SET_DEPTH_BIAS_CLAMP,
+            0.0f32.to_bits(),
+        ).unwrap());
+
+        let raster = state.to_vk_raster_state(1).unwrap();
+        assert_eq!(raster.polygon_mode, vk::PolygonMode::FILL);
+        assert!(raster.depth_bias_enable);
+        assert_eq!(f32::from_bits(raster.depth_bias_constant_factor_bits), -1.5);
+        assert_eq!(f32::from_bits(raster.depth_bias_slope_factor_bits), 1.25);
+        assert_eq!(f32::from_bits(raster.depth_bias_clamp_bits), 0.0);
+    }
+
+    #[test]
+    fn rejects_asymmetric_and_non_fill_polygon_modes_and_nonzero_bias_clamp() {
+        let mut asymmetric = MaxwellSubchannelPipelineState::default();
+        assert!(apply_one(&mut asymmetric, METHOD_SET_FRONT_POLYGON_MODE, 0x1b02).unwrap());
+        assert!(apply_one(&mut asymmetric, METHOD_SET_BACK_POLYGON_MODE, 0x1b01).unwrap());
+        assert_eq!(
+            asymmetric.to_vk_raster_state(1),
+            Err(MaxwellPipelineStateError::AsymmetricPolygonMode),
+        );
+
+        let mut line = MaxwellSubchannelPipelineState::default();
+        assert!(apply_one(&mut line, METHOD_SET_FRONT_POLYGON_MODE, 0x1b01).unwrap());
+        assert!(apply_one(&mut line, METHOD_SET_BACK_POLYGON_MODE, 0x1b01).unwrap());
+        assert_eq!(
+            line.to_vk_raster_state(1),
+            Err(MaxwellPipelineStateError::UnsupportedPolygonMode(0x1b01)),
+        );
+
+        let mut clamp = MaxwellSubchannelPipelineState::default();
+        assert!(apply_one(&mut clamp, METHOD_SET_DEPTH_BIAS_CLAMP, 0.25f32.to_bits()).unwrap());
+        assert_eq!(
+            clamp.to_vk_raster_state(1),
+            Err(MaxwellPipelineStateError::UnsupportedDepthBiasClamp),
+        );
+    }
+
+    #[test]
     fn translates_mrt_blend_overrides_and_rejects_partial_or_unknown_factors() {
         let mut state = MaxwellSubchannelPipelineState::default();
         assert!(apply_one(&mut state, METHOD_SET_BLEND_BASE, 1).unwrap());
