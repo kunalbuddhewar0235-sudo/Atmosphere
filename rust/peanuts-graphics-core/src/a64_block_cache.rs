@@ -175,8 +175,9 @@ impl DecodedInst {
 }
 
 use crate::a64_jit_arm64::{
-    compile_block_to_arm64, jit_mem_atomic, jit_mem_read, jit_mem_write, JitContext, JitExecSlab,
-    JIT_EXIT_MEMORY_FAULT, JIT_EXIT_MISALIGNED_PC, JIT_EXIT_OK, JIT_EXIT_SMC_WRITE, JIT_SLAB_BYTES,
+    compile_block_to_arm64, jit_mem_atomic, jit_mem_read_fill, jit_mem_write_fill, JitContext,
+    JitExecSlab, JitTlbEntry, JIT_EXIT_MEMORY_FAULT, JIT_EXIT_MISALIGNED_PC, JIT_EXIT_OK,
+    JIT_EXIT_SMC_WRITE, JIT_SLAB_BYTES, JIT_TLB_ENTRIES,
 };
 
 type JitEntryFn = extern "C" fn(*mut JitContext, u64) -> u64;
@@ -198,6 +199,7 @@ pub struct A64BlockCache {
     blocks: HashMap<u64, CachedBlock>,
     insertion_order: Vec<u64>,
     jit_slab: Option<JitExecSlab>,
+    tlb: Box<[JitTlbEntry; JIT_TLB_ENTRIES]>,
     last_executed_pc: Option<u64>,
     stats: BasicBlockCacheStats,
 }
@@ -214,6 +216,7 @@ impl A64BlockCache {
             blocks: HashMap::new(),
             insertion_order: Vec::new(),
             jit_slab: JitExecSlab::new(JIT_SLAB_BYTES),
+            tlb: Box::new([JitTlbEntry::EMPTY; JIT_TLB_ENTRIES]),
             last_executed_pc: None,
             stats: BasicBlockCacheStats::default(),
         }
@@ -327,6 +330,7 @@ impl A64BlockCache {
                             *slot = [raw as u64, (raw >> 64) as u64];
                         }
                     }
+                    self.tlb.fill(JitTlbEntry::EMPTY);
                     let mut ctx = JitContext {
                         x: cpu.state.x,
                         sp: cpu.state.sp,
@@ -335,12 +339,14 @@ impl A64BlockCache {
                         executed: 0,
                         exit_reason: JIT_EXIT_OK,
                         mem_ptr: 0,
-                        mem_read_fn: jit_mem_read as *const () as usize as u64,
-                        mem_write_fn: jit_mem_write as *const () as usize as u64,
+                        mem_read_fn: jit_mem_read_fill as *const () as usize as u64,
+                        mem_write_fn: jit_mem_write_fill as *const () as usize as u64,
                         mem_atomic_fn: jit_mem_atomic as *const () as usize as u64,
                         v: v_regs,
                         fpcr: cpu.state.fpcr,
                         fpsr: cpu.state.fpsr,
+                        tlb_ptr: self.tlb.as_mut_ptr() as usize as u64,
+                        tlb_dirty_mask: 0,
                     };
                     let mut cur_pc = pc;
                     let mut any_clears_res = false;
@@ -408,6 +414,17 @@ impl A64BlockCache {
                             _ => break,
                         }
                     }
+
+                    let mut dirty = ctx.tlb_dirty_mask;
+                    while dirty != 0 {
+                        let slot = dirty.trailing_zeros() as usize;
+                        dirty &= dirty - 1;
+                        let write_page = self.tlb[slot].write_page;
+                        if write_page != u64::MAX {
+                            memory.jit_bump_write_version(write_page);
+                        }
+                    }
+                    self.tlb.fill(JitTlbEntry::EMPTY);
 
                     cpu.state.x = ctx.x;
                     cpu.state.sp = ctx.sp;

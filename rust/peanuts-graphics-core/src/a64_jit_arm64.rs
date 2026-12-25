@@ -21,13 +21,15 @@ use crate::a64_cpu::sign_extend;
 use crate::guest_memory::GuestMemory;
 
 /// Maximum native ARM64 words emitted per compiled block.
-pub const MAX_JIT_WORDS: usize = 1024;
+pub const MAX_JIT_WORDS: usize = 2048;
 /// Maximum W^X slab capacity (1 MiB, keeps memory minimal on Nothing Phone 3a).
 pub const JIT_SLAB_BYTES: usize = 1024 * 1024;
 /// Maximum distinct guest registers (`X0..=X30` and `SP`) mapped into `X22..=X28`.
 pub const MAX_MAPPED_REGS: usize = 7;
 /// Maximum distinct guest SIMD/FP registers (`V0..=V31`) mapped into `V16..=V23`.
 pub const MAX_MAPPED_VREGS: usize = 8;
+/// Direct-mapped software-TLB slots (64 * 32B = 2 KiB, fits in L1 cache on Snapdragon 7s Gen 3).
+pub const JIT_TLB_ENTRIES: usize = 64;
 
 const HOST_CTX: u32 = 19; // X19 = &mut JitContext
 const HOST_BUDGET: u32 = 20; // X20 = remaining instruction budget
@@ -35,6 +37,8 @@ const HOST_EXEC: u32 = 21; // X21 = executed instructions counter
 const HOST_TMP0: u32 = 9; // X9  = scratch
 const HOST_TMP1: u32 = 10; // X10 = scratch
 const HOST_TMP2: u32 = 11; // X11 = scratch
+// X12 = software-TLB slot scratch (encoded directly in emit_tlb_fastpath)
+const HOST_TLB_NZCV: u32 = 13; // X13 = saved NZCV across software-TLB check (fastpath only)
 const HOST_REG_SLOTS: [u32; MAX_MAPPED_REGS] = [22, 23, 24, 25, 26, 27, 28];
 const HOST_VEC_SLOTS: [u32; MAX_MAPPED_VREGS] = [16, 17, 18, 19, 20, 21, 22, 23];
 
@@ -57,11 +61,39 @@ pub const CTX_OFF_MEM_ATOMIC_FN: u32 = 39 * 8; // 0x138
 pub const CTX_OFF_V: u32 = 40 * 8; // 0x140 (16-byte aligned)
 pub const CTX_OFF_FPCR: u32 = CTX_OFF_V + 32 * 16; // 0x340
 pub const CTX_OFF_FPSR: u32 = CTX_OFF_FPCR + 4; // 0x344
+pub const CTX_OFF_TLB_PTR: u32 = CTX_OFF_FPSR + 4; // 0x348
+pub const CTX_OFF_TLB_DIRTY_MASK: u32 = CTX_OFF_TLB_PTR + 8; // 0x350
 
 pub const JIT_EXIT_OK: u64 = 0;
 pub const JIT_EXIT_MEMORY_FAULT: u64 = 1;
 pub const JIT_EXIT_MISALIGNED_PC: u64 = 2;
 pub const JIT_EXIT_SMC_WRITE: u64 = 3;
+
+/// One 32-byte direct-mapped 4 KiB page entry for single-threaded JIT fastmem.
+/// Cleared before returning `&mut GuestMemory` to callers so no pointer ever outlives its borrow.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JitTlbEntry {
+    pub read_page: u64,
+    pub read_ptr: u64,
+    pub write_page: u64,
+    pub write_ptr: u64,
+}
+
+impl JitTlbEntry {
+    pub const EMPTY: Self = Self {
+        read_page: u64::MAX,
+        read_ptr: 0,
+        write_page: u64::MAX,
+        write_ptr: 0,
+    };
+}
+
+impl Default for JitTlbEntry {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
 
 /// Fixed C-ABI register & trampoline context exchanged between Rust and JIT code.
 #[repr(C)]
@@ -80,6 +112,10 @@ pub struct JitContext {
     pub v: [[u64; 2]; 32],
     pub fpcr: u32,
     pub fpsr: u32,
+    /// Optional pointer to `[JitTlbEntry; JIT_TLB_ENTRIES]`; `0` disables fastmem.
+    pub tlb_ptr: u64,
+    /// Bit `i` set when a fastpath write modified `tlb[i].write_page`.
+    pub tlb_dirty_mask: u64,
 }
 
 impl Default for JitContext {
@@ -98,6 +134,8 @@ impl Default for JitContext {
             v: [[0; 2]; 32],
             fpcr: 0,
             fpsr: 0,
+            tlb_ptr: 0,
+            tlb_dirty_mask: 0,
         }
     }
 }
@@ -122,13 +160,36 @@ pub extern "C" fn jit_mem_read(
 ) -> u32 {
     if mem_ptr.is_null()
         || dst_ptr.is_null()
-        || !matches!(size, 1 | 2 | 4 | 8 | 16)
+        || !matches!(size, 1 | 2 | 4 | 8 | 16 | 32)
     {
         return 1;
     }
     let memory = unsafe { &*(mem_ptr as *const GuestMemory) };
     let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, size as usize) };
     u32::from(memory.read(addr, dst).is_err())
+}
+
+/// Checked C-ABI read trampoline that also populates the caller's software-TLB read slot
+/// when the accessed 4 KiB page is uniquely owned, committed, and readable.
+pub extern "C" fn jit_mem_read_fill(
+    mem_ptr: *mut core::ffi::c_void,
+    addr: u64,
+    dst_ptr: *mut u8,
+    size: u64,
+    tlb_ptr: *mut JitTlbEntry,
+) -> u32 {
+    let status = jit_mem_read(mem_ptr, addr, dst_ptr, size);
+    if status == 0 && !tlb_ptr.is_null() {
+        let page_base = addr & !0xFFF;
+        let memory = unsafe { &mut *(mem_ptr as *mut GuestMemory) };
+        if let Some(host_ptr) = memory.jit_page_ptr(page_base, false) {
+            let slot = ((page_base >> 12) as usize) & (JIT_TLB_ENTRIES - 1);
+            let entry = unsafe { &mut *tlb_ptr.add(slot) };
+            entry.read_page = page_base;
+            entry.read_ptr = host_ptr as usize as u64;
+        }
+    }
+    status
 }
 
 /// Checked C-ABI write trampoline invoked by JIT-compiled `STR`/`STP`.
@@ -144,7 +205,7 @@ pub extern "C" fn jit_mem_write(
 ) -> u32 {
     if mem_ptr.is_null()
         || src_ptr.is_null()
-        || !matches!(size, 1 | 2 | 4 | 8 | 16)
+        || !matches!(size, 1 | 2 | 4 | 8 | 16 | 32)
     {
         return 1;
     }
@@ -155,6 +216,38 @@ pub extern "C" fn jit_mem_write(
     }
     let end = addr.saturating_add(size);
     if addr < block_end && end > block_start { 2 } else { 0 }
+}
+
+/// Checked C-ABI write trampoline that also populates the caller's software-TLB read/write
+/// slots when the page is writable, non-executable, committed, unshared, and disjoint from
+/// the executing block `[block_start, block_end)`.
+pub extern "C" fn jit_mem_write_fill(
+    mem_ptr: *mut core::ffi::c_void,
+    addr: u64,
+    src_ptr: *const u8,
+    size: u64,
+    block_start: u64,
+    block_end: u64,
+    tlb_ptr: *mut JitTlbEntry,
+) -> u32 {
+    let status = jit_mem_write(mem_ptr, addr, src_ptr, size, block_start, block_end);
+    if status == 0 && !tlb_ptr.is_null() {
+        let page_base = addr & !0xFFF;
+        let page_end = page_base.saturating_add(4096);
+        if !(page_base < block_end && page_end > block_start) {
+            let memory = unsafe { &mut *(mem_ptr as *mut GuestMemory) };
+            if let Some(host_ptr) = memory.jit_page_ptr(page_base, true) {
+                let slot = ((page_base >> 12) as usize) & (JIT_TLB_ENTRIES - 1);
+                let entry = unsafe { &mut *tlb_ptr.add(slot) };
+                let p = host_ptr as usize as u64;
+                entry.read_page = page_base;
+                entry.read_ptr = p;
+                entry.write_page = page_base;
+                entry.write_ptr = p;
+            }
+        }
+    }
+    status
 }
 
 /// Checked C-ABI trampoline for ARMv8.1 LSE atomics (`CAS`, `SWP`, `LDADD`,
@@ -629,6 +722,87 @@ fn emit_addr_with_signed_off(words: &mut Vec<u32>, dst: u32, rn_host: u32, offse
     }
 }
 
+#[inline]
+fn enc_gpr_mem_x9(size: u64, is_store: bool, sign_ext: Option<bool>, rt_host: u32) -> u32 {
+    let size_log2 = match size {
+        1 => 0u32,
+        2 => 1u32,
+        4 => 2u32,
+        _ => 3u32,
+    };
+    let opc = if is_store {
+        0u32
+    } else {
+        match sign_ext {
+            None => 1u32,
+            Some(true) => 2u32,
+            Some(false) => 3u32,
+        }
+    };
+    (size_log2 << 30) | 0x3900_0000 | (opc << 22) | (HOST_TMP0 << 5) | rt_host
+}
+
+/// Emit a direct-mapped 4 KiB software-TLB fastpath check. On hit, executes `emit_access`
+/// against `[X9]`, applies optional writeback, restores NZCV from `X13`, and branches to
+/// the returned `done_branch_idx` (caller patches after emitting the slowpath trampoline).
+fn emit_tlb_fastpath(
+    body: &mut Vec<u32>,
+    size: u64,
+    is_store: bool,
+    writeback: Option<(u32, i64)>,
+    emit_addr: impl Fn(&mut Vec<u32>),
+    emit_access: impl FnOnce(&mut Vec<u32>),
+) -> usize {
+    let (tag_off, ptr_off) = if is_store { (16u32, 24u32) } else { (0u32, 8u32) };
+    body.push(0xD53B_4200 | HOST_TLB_NZCV); // MRS X13, NZCV
+    body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_TLB_PTR));
+    let null_idx = body.len();
+    body.push(0); // CBZ X9, miss_restore
+    emit_addr(body); // X1 = guest address
+    let xpage_idx = if size > 1 {
+        body.push(0x9240_2C2A); // AND X10, X1, #0xFFF
+        body.push(enc_cmp_imm(HOST_TMP1, 4096 - (size as u32)));
+        let idx = body.len();
+        body.push(0); // B.HI miss_restore
+        Some(idx)
+    } else {
+        None
+    };
+    body.push(0xD34C_FC2C); // LSR X12, X1, #12
+    body.push(0x9240_158C); // AND X12, X12, #63 (JIT_TLB_ENTRIES - 1)
+    body.push(0x9274_CC2B); // AND X11, X1, #!0xFFF
+    body.push(0x8B0C_1529); // ADD X9, X9, X12, LSL #5 (32B entry)
+    body.push(enc_ldr_x_imm(HOST_TMP1, HOST_TMP0, tag_off));
+    body.push(0xEB0B_015F); // CMP X10, X11
+    let miss_tag_idx = body.len();
+    body.push(0); // B.NE miss_restore
+    body.push(enc_ldr_x_imm(HOST_TMP0, HOST_TMP0, ptr_off));
+    if is_store {
+        body.push(enc_movz_x(HOST_TMP2, 1, 0));
+        body.push(0x9ACC_216B); // LSLV X11, X11, X12
+        body.push(enc_ldr_x_imm(HOST_TMP1, HOST_CTX, CTX_OFF_TLB_DIRTY_MASK));
+        body.push(0xAA0B_014A); // ORR X10, X10, X11
+        body.push(enc_str_x_imm(HOST_TMP1, HOST_CTX, CTX_OFF_TLB_DIRTY_MASK));
+    }
+    body.push(0x9240_2C2A); // AND X10, X1, #0xFFF
+    body.push(0x8B0A_0129); // ADD X9, X9, X10
+    emit_access(body);
+    if let Some((rn_host, wb_off)) = writeback {
+        emit_addr_with_signed_off(body, rn_host, rn_host, wb_off);
+    }
+    body.push(0xD51B_4200 | HOST_TLB_NZCV); // MSR NZCV, X13
+    let done_branch_idx = body.len();
+    body.push(0); // B done
+    let miss_label = body.len();
+    patch_cbz(body, null_idx, miss_label, HOST_TMP0, false, true);
+    if let Some(idx) = xpage_idx {
+        patch_b_cond(body, idx, miss_label, 8); // HI
+    }
+    patch_b_cond(body, miss_tag_idx, miss_label, 1); // NE
+    body.push(0xD51B_4200 | HOST_TLB_NZCV); // MSR NZCV, X13
+    done_branch_idx
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_gpr_load_mem(
     body: &mut Vec<u32>,
@@ -641,8 +815,11 @@ fn emit_gpr_load_mem(
     rt_host: u32,
     sign_ext: Option<bool>,
     writeback: Option<(u32, i64)>,
-    emit_addr: impl FnOnce(&mut Vec<u32>),
+    emit_addr: impl Fn(&mut Vec<u32>),
 ) {
+    let done_idx = emit_tlb_fastpath(body, size, false, writeback, &emit_addr, |b| {
+        b.push(enc_gpr_mem_x9(size, false, sign_ext, rt_host));
+    });
     emit_save_nzcv_stack(body);
     emit_pre_call_fp_save(body, vmap, uses_fp);
     body.push(enc_ldr_x_imm(0, HOST_CTX, CTX_OFF_MEM_PTR));
@@ -650,6 +827,7 @@ fn emit_gpr_load_mem(
     body.push(enc_str_x_imm(31, 31, SCRATCH_BUF_OFF)); // zero-init buffer
     body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
     emit_mov_u64(body, 3, size);
+    body.push(enc_ldr_x_imm(4, HOST_CTX, CTX_OFF_TLB_PTR));
     body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_READ_FN));
     body.push(enc_blr(HOST_TMP0));
     let fail_idx = body.len();
@@ -676,6 +854,8 @@ fn emit_gpr_load_mem(
     }
     emit_post_call_fp_restore(body, vmap, uses_fp);
     emit_restore_nzcv_stack(body);
+    let done_label = body.len();
+    patch_b(body, done_idx, done_label);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -692,8 +872,11 @@ fn emit_gpr_store_mem(
     size: u64,
     rt_host: u32,
     writeback: Option<(u32, i64)>,
-    emit_addr: impl FnOnce(&mut Vec<u32>),
+    emit_addr: impl Fn(&mut Vec<u32>),
 ) {
+    let done_idx = emit_tlb_fastpath(body, size, true, writeback, &emit_addr, |b| {
+        b.push(enc_gpr_mem_x9(size, true, None, rt_host));
+    });
     emit_save_nzcv_stack(body);
     emit_pre_call_fp_save(body, vmap, uses_fp);
     body.push(enc_str_x_imm(rt_host, 31, SCRATCH_BUF_OFF));
@@ -703,6 +886,7 @@ fn emit_gpr_store_mem(
     emit_mov_u64(body, 3, size);
     emit_mov_u64(body, 4, start_pc);
     emit_mov_u64(body, 5, block_end);
+    body.push(enc_ldr_x_imm(6, HOST_CTX, CTX_OFF_TLB_PTR));
     body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_WRITE_FN));
     body.push(enc_blr(HOST_TMP0));
     body.push(enc_cmp_imm(0, 1));
@@ -734,6 +918,8 @@ fn emit_gpr_store_mem(
     });
     emit_post_call_fp_restore(body, vmap, uses_fp);
     emit_restore_nzcv_stack(body);
+    let done_label = body.len();
+    patch_b(body, done_idx, done_label);
 }
 
 fn is_scalar_fp_binary(raw: u32) -> bool {
@@ -1285,7 +1471,7 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
             continue;
         }
         // SIMD/FP unsigned-immediate LDR / STR (B/H/S/D/Q).
-        if (raw & 0x3B00_0000) == 0x3900_0000 && (raw & (1 << 26)) != 0 {
+        if (raw & 0x3F00_0000) == 0x3D00_0000 {
             let size_log2 = (raw >> 30) & 3;
             let opc = (raw >> 22) & 3;
             let (is_load, size) = match (opc, size_log2) {
@@ -1299,6 +1485,16 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
             let offset = i64::from((raw >> 10) & 0xFFF) * (size as i64);
             let rn_host = regmap.map_gpr_or_sp((raw >> 5) & 0x1F)?;
             let vt_host = vmap.alloc_v(raw & 0x1F)?;
+            let fast_inst =
+                (size_log2 << 30) | 0x3D00_0000 | (opc << 22) | (HOST_TMP0 << 5) | vt_host;
+            let done_idx = emit_tlb_fastpath(
+                &mut body,
+                size,
+                !is_load,
+                None,
+                |b| emit_addr_with_signed_off(b, 1, rn_host, offset),
+                |b| b.push(fast_inst),
+            );
             emit_save_nzcv_stack(&mut body);
             emit_pre_call_fp_save(&mut body, &vmap, uses_fp);
             if is_load {
@@ -1308,6 +1504,7 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
                 body.push(enc_str_x_imm(31, 31, SCRATCH_BUF_OFF + 8));
                 body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
                 emit_mov_u64(&mut body, 3, size);
+                body.push(enc_ldr_x_imm(4, HOST_CTX, CTX_OFF_TLB_PTR));
                 body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_READ_FN));
                 body.push(enc_blr(HOST_TMP0));
                 let fail_idx = body.len();
@@ -1332,6 +1529,7 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
                 emit_mov_u64(&mut body, 3, size);
                 emit_mov_u64(&mut body, 4, start_pc);
                 emit_mov_u64(&mut body, 5, block_end);
+                body.push(enc_ldr_x_imm(6, HOST_CTX, CTX_OFF_TLB_PTR));
                 body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_WRITE_FN));
                 body.push(enc_blr(HOST_TMP0));
                 body.push(enc_cmp_imm(0, 1));
@@ -1361,6 +1559,8 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
                 emit_post_call_fp_restore(&mut body, &vmap, uses_fp);
                 emit_restore_nzcv_stack(&mut body);
             }
+            let done_label = body.len();
+            patch_b(&mut body, done_idx, done_label);
             fallthrough_pc = next_pc;
             continue;
         }
@@ -1574,6 +1774,14 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
             };
             body_has_mem = true;
             let vt_host = vmap.alloc_v(raw & 0x1F)?;
+            let done_idx = emit_tlb_fastpath(
+                &mut body,
+                size,
+                false,
+                None,
+                |b| emit_mov_u64(b, 1, addr),
+                |b| b.push(enc_ldr_simd_imm(vt_host, HOST_TMP0, 0, size as u32)),
+            );
             emit_save_nzcv_stack(&mut body);
             emit_pre_call_fp_save(&mut body, &vmap, uses_fp);
             body.push(enc_ldr_x_imm(0, HOST_CTX, CTX_OFF_MEM_PTR));
@@ -1582,6 +1790,7 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
             body.push(enc_str_x_imm(31, 31, SCRATCH_BUF_OFF + 8));
             body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
             emit_mov_u64(&mut body, 3, size);
+            body.push(enc_ldr_x_imm(4, HOST_CTX, CTX_OFF_TLB_PTR));
             body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_READ_FN));
             body.push(enc_blr(HOST_TMP0));
             let fail_idx = body.len();
@@ -1598,6 +1807,8 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
             emit_post_call_fp_restore(&mut body, &vmap, uses_fp);
             body.push(enc_ldr_q_imm(vt_host, 31, SCRATCH_BUF_OFF));
             emit_restore_nzcv_stack(&mut body);
+            let done_label = body.len();
+            patch_b(&mut body, done_idx, done_label);
             fallthrough_pc = next_pc;
             continue;
         }
@@ -1635,6 +1846,7 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
                 emit_addr_with_signed_off(&mut body, 1, rn_host, addr_off);
                 body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
                 emit_mov_u64(&mut body, 3, u64::from(byte_len * 2));
+                body.push(enc_ldr_x_imm(4, HOST_CTX, CTX_OFF_TLB_PTR));
                 body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_READ_FN));
                 body.push(enc_blr(HOST_TMP0));
                 let fail_idx = body.len();
@@ -1664,6 +1876,7 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
                 emit_mov_u64(&mut body, 3, u64::from(byte_len * 2));
                 emit_mov_u64(&mut body, 4, start_pc);
                 emit_mov_u64(&mut body, 5, block_end);
+                body.push(enc_ldr_x_imm(6, HOST_CTX, CTX_OFF_TLB_PTR));
                 body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_WRITE_FN));
                 body.push(enc_blr(HOST_TMP0));
                 body.push(enc_cmp_imm(0, 1));
@@ -1731,6 +1944,7 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
                     emit_addr_with_signed_off(&mut body, 1, rn_host, addr_off);
                     body.push(enc_add_imm(2, 31, SCRATCH_BUF_OFF));
                     emit_mov_u64(&mut body, 3, u64::from(size * 2));
+                    body.push(enc_ldr_x_imm(4, HOST_CTX, CTX_OFF_TLB_PTR));
                     body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_READ_FN));
                     body.push(enc_blr(HOST_TMP0));
                     let fail_idx = body.len();
@@ -1778,6 +1992,7 @@ pub fn compile_block_to_arm64(start_pc: u64, raw_words: &[u32]) -> Option<Compil
                     emit_mov_u64(&mut body, 3, u64::from(size * 2));
                     emit_mov_u64(&mut body, 4, start_pc);
                     emit_mov_u64(&mut body, 5, block_end);
+                    body.push(enc_ldr_x_imm(6, HOST_CTX, CTX_OFF_TLB_PTR));
                     body.push(enc_ldr_x_imm(HOST_TMP0, HOST_CTX, CTX_OFF_MEM_WRITE_FN));
                     body.push(enc_blr(HOST_TMP0));
                     body.push(enc_cmp_imm(0, 1));
@@ -2181,7 +2396,9 @@ impl JitExecSlab {
 }
 
 pub const fn abi_self_check() -> bool {
-    core::mem::size_of::<JitContext>() == 0x348
+    core::mem::size_of::<JitContext>() == 0x358
+        && core::mem::size_of::<JitTlbEntry>() == 32
+        && JIT_TLB_ENTRIES == 64
         && CTX_OFF_SP == 0x0F8
         && CTX_OFF_PC == 0x100
         && CTX_OFF_PSTATE == 0x108
@@ -2194,6 +2411,8 @@ pub const fn abi_self_check() -> bool {
         && CTX_OFF_V == 0x140
         && CTX_OFF_FPCR == 0x340
         && CTX_OFF_FPSR == 0x344
+        && CTX_OFF_TLB_PTR == 0x348
+        && CTX_OFF_TLB_DIRTY_MASK == 0x350
 }
 
 #[cfg(test)]
@@ -2572,5 +2791,123 @@ mod tests {
         assert_eq!(read_u128(&mem, ctx_addr + u64::from(CTX_OFF_V + 3 * 16)), v1);
         assert_eq!(read_u64(&mem, ctx_addr), 0x0123_4567_89AB_CDEF);
         assert_eq!(read_u128(&mem, ctx_addr + u64::from(CTX_OFF_V + 4 * 16)), u128::from(3.5f32.to_bits()));
+    }
+
+    #[test]
+    fn self_hosting_oracle_hits_software_tlb_fastpath_without_trampoline_calls() {
+        let guest_words: [u32; 4] = [
+            0xF940_0001, // LDR X1, [X0, #0]
+            0x9100_1421, // ADD X1, X1, #5
+            0xF900_0401, // STR X1, [X0, #8]
+            0x3DC0_0402, // LDR Q2, [X0, #16]
+        ];
+        let compiled = compile_block_to_arm64(0x10_000, &guest_words).expect("must compile");
+        let (mut mem, mut cpu, ctx_addr) = setup_oracle(&compiled.words, 0x40_400, 100);
+        let tlb_addr = 0x60_000u64;
+        mem.map(tlb_addr, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let page_base = 0x40_000u64;
+        let slot = ((page_base >> 12) as usize) & (JIT_TLB_ENTRIES - 1);
+        let entry_addr = tlb_addr + (slot as u64) * 32;
+        mem.write(entry_addr, &page_base.to_le_bytes()).unwrap();
+        mem.write(entry_addr + 8, &page_base.to_le_bytes()).unwrap();
+        mem.write(entry_addr + 16, &page_base.to_le_bytes()).unwrap();
+        mem.write(entry_addr + 24, &page_base.to_le_bytes()).unwrap();
+        mem.write(ctx_addr + u64::from(CTX_OFF_TLB_PTR), &tlb_addr.to_le_bytes())
+            .unwrap();
+        // Poison trampoline pointers: any unintended slowpath fallback must fault immediately.
+        let poison = 0xDEAD_0000u64;
+        mem.write(ctx_addr + u64::from(CTX_OFF_MEM_READ_FN), &poison.to_le_bytes())
+            .unwrap();
+        mem.write(ctx_addr + u64::from(CTX_OFF_MEM_WRITE_FN), &poison.to_le_bytes())
+            .unwrap();
+        mem.write(ctx_addr, &0x40_100u64.to_le_bytes()).unwrap();
+        mem.write(0x40_100, &40u64.to_le_bytes()).unwrap();
+        let q_val = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128;
+        mem.write(0x40_110, &q_val.to_le_bytes()).unwrap();
+
+        assert_eq!(cpu.run_slice(&mut mem, 4000), CpuExit::Halted);
+        assert_eq!(cpu.state.x[0], 4);
+        assert_eq!(read_u64(&mem, ctx_addr + 8), 45);
+        assert_eq!(read_u64(&mem, 0x40_108), 45);
+        assert_eq!(read_u128(&mem, ctx_addr + u64::from(CTX_OFF_V + 2 * 16)), q_val);
+        assert_eq!(
+            read_u64(&mem, ctx_addr + u64::from(CTX_OFF_TLB_DIRTY_MASK)),
+            1u64 << slot
+        );
+    }
+
+    #[test]
+    fn jit_tlb_fill_enforces_permissions_smc_32byte_and_dirty_version() {
+        let mut mem = GuestMemory::new((PAGE_SIZE * 5) as u64).unwrap();
+        let rw_page = 0x20_000u64;
+        let ro_page = 0x21_000u64;
+        let rwx_page = 0x22_000u64;
+        let sparse_page = 0x23_000u64;
+        mem.map(rw_page, PAGE_SIZE, Permissions::READ_WRITE, Some(&[7u8; 32]))
+            .unwrap();
+        mem.map(ro_page, PAGE_SIZE, Permissions::READ, Some(&[9u8; 16]))
+            .unwrap();
+        mem.map(
+            rwx_page,
+            PAGE_SIZE,
+            Permissions { read: true, write: true, execute: true },
+            Some(&[1u8; 16]),
+        )
+        .unwrap();
+        mem.map(sparse_page, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        assert!(mem.jit_page_ptr(ro_page, false).is_some());
+        assert!(mem.jit_page_ptr(ro_page, true).is_none());
+        assert!(mem.jit_page_ptr(rwx_page, true).is_none());
+        assert!(mem.jit_page_ptr(sparse_page, false).is_none());
+        assert!(mem.jit_page_ptr(rw_page + 4, false).is_none());
+
+        let mut tlb = [JitTlbEntry::EMPTY; JIT_TLB_ENTRIES];
+        let mem_ptr = (&mut mem as *mut GuestMemory) as *mut core::ffi::c_void;
+        let mut buf32 = [0u8; 32];
+        assert_eq!(
+            jit_mem_read_fill(mem_ptr, rw_page, buf32.as_mut_ptr(), 32, tlb.as_mut_ptr()),
+            0
+        );
+        assert_eq!(buf32, [7u8; 32]);
+        let rw_slot = ((rw_page >> 12) as usize) & (JIT_TLB_ENTRIES - 1);
+        assert_eq!(tlb[rw_slot].read_page, rw_page);
+        assert_eq!(tlb[rw_slot].write_page, u64::MAX);
+
+        // Write populates write_page only when disjoint from executing block.
+        let src32 = [0xABu8; 32];
+        assert_eq!(
+            jit_mem_write_fill(
+                mem_ptr,
+                rw_page,
+                src32.as_ptr(),
+                32,
+                0x10_000,
+                0x10_020,
+                tlb.as_mut_ptr(),
+            ),
+            0
+        );
+        assert_eq!(tlb[rw_slot].write_page, rw_page);
+
+        // Overlapping block write returns SMC (2) and never caches RWX page.
+        assert_eq!(
+            jit_mem_write_fill(
+                mem_ptr,
+                rwx_page,
+                src32.as_ptr(),
+                4,
+                rwx_page,
+                rwx_page + 16,
+                tlb.as_mut_ptr(),
+            ),
+            2
+        );
+        let rwx_slot = ((rwx_page >> 12) as usize) & (JIT_TLB_ENTRIES - 1);
+        assert_eq!(tlb[rwx_slot].write_page, u64::MAX);
+
+        let rev_before = mem.read_revision(rw_page, 32).unwrap();
+        mem.jit_bump_write_version(rw_page);
+        assert_eq!(mem.read_revision(rw_page, 32).unwrap(), rev_before + 1);
     }
 }

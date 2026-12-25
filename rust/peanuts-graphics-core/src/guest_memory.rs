@@ -1564,6 +1564,68 @@ impl GuestMemory {
         Ok(revision)
     }
 
+    /// Look up a single 4 KiB page for direct single-threaded JIT access while `&mut self`
+    /// is exclusively held. Uses `Arc::get_mut` + `RwLock::get_mut` so unique ownership is
+    /// proven without `unsafe`. Rejects sparse, unmapped, TLS, shared-alias, split-permission,
+    /// and (for writes) read-only or executable pages so SMC checks always hit slowpath.
+    pub(crate) fn jit_page_ptr(&mut self, guest_page_base: u64, writable: bool) -> Option<*mut u8> {
+        let page_mask = (PAGE_SIZE as u64) - 1;
+        if (guest_page_base & page_mask) != 0 {
+            return None;
+        }
+        let page_end = guest_page_base.checked_add(PAGE_SIZE as u64)?;
+        let (&base, region) = self.regions.range_mut(..=guest_page_base).next_back()?;
+        if guest_page_base < base
+            || page_end > region.end
+            || region.thread_local_page
+            || region.shared_alias
+        {
+            return None;
+        }
+        let start_offset = usize::try_from(guest_page_base - base).ok()?;
+        let end_offset = start_offset.checked_add(PAGE_SIZE)?;
+        let mut active_permissions = region.permissions;
+        let mut permission_end = region.size;
+        for override_range in &region.permission_overrides {
+            if start_offset < override_range.start {
+                permission_end = override_range.start;
+                break;
+            }
+            if start_offset < override_range.end {
+                active_permissions = override_range.permissions;
+                permission_end = override_range.end;
+                break;
+            }
+        }
+        if end_offset > permission_end || !active_permissions.read {
+            return None;
+        }
+        if writable
+            && (!active_permissions.write
+                || active_permissions.execute
+                || region.write_version == 0
+                || region.write_version == u64::MAX)
+        {
+            return None;
+        }
+        let page_idx = start_offset / PAGE_SIZE;
+        let slot = region.pages.get_mut(page_idx)?;
+        let lock = Arc::get_mut(slot)?;
+        let maybe_page = lock.get_mut().ok()?;
+        let page = maybe_page.as_mut()?;
+        Some(page.as_mut_ptr())
+    }
+
+    /// Increment `write_version` for the region containing `guest_page_base` after one or more
+    /// direct JIT fastpath writes completed on that page, keeping exclusive reservations sound.
+    pub(crate) fn jit_bump_write_version(&mut self, guest_page_base: u64) {
+        if let Some((_, region)) = self.regions.range_mut(..=guest_page_base).next_back() {
+            if guest_page_base < region.end && region.write_version != 0 {
+                region.write_version = region.write_version.checked_add(1).unwrap_or(0);
+            }
+        }
+    }
+
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         if let Some((base, region_offset)) =
             self.single_span_region(address, input.len(), false, true, false)?

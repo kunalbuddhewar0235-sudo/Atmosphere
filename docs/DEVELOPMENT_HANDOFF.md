@@ -450,3 +450,21 @@ This file records verified repository state and explicit gaps; it is not evidenc
     - Upgraded `setup_oracle` `read_fn`/`write_fn` stubs to byte-exact copy loops and added 3 self-hosting oracle tests covering all new instruction families.
 - **Validation:** host `cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --offline --locked --lib -- --quiet` passed (**`1104 passed; 0 failed`**, `0.47s`, exact 18 pre-existing warnings, zero new warnings).
 - **Honest scope boundary:** Full ARM64 build and APK packaging run in GitHub Actions CI. Remaining major items before real-game playability on **Nothing Phone 3a (A059)**: direct host-mapped guest RAM fastpath for JIT loads/stores (removing trampoline overhead per memory op on Snapdragon 7s Gen 3), additional verified Horizon OS boot services (`lm`, `time:a`/`s`/`r`, `vi:m`/`s`, `aoc:u`, `pctl`, `nifm:u`), revision-verified `audren:u` wire offsets, and physical A059 hardware testing.
+
+## Step 12 direct-mapped software-TLB fastmem path for pure-Rust ARM64 JIT — 2026-12-25
+
+- **Branch:** `rust/step-12-a64-jit-tlb-fastmem` (stacked on `25591252` / PR #450, targeting `android/accelerated-integration-staging`). PR #450 passed all CI checks (run `51722428803`, 3/3 pass, APK `4,316,815` bytes).
+- **Changes (pure Rust, zero new crates, zero `SIGSEGV` handlers, zero C++/Dynarmic dependency):**
+  - `rust/peanuts-graphics-core/src/guest_memory.rs`:
+    - Added safe, zero-`unsafe` `jit_page_ptr(&mut self, guest_page_base, writable)` using `Arc::get_mut` + `RwLock::get_mut` to prove unique ownership while `&mut GuestMemory` is held. Rejects sparse, unmapped, TLS, shared-alias, split-permission, and (for writes) read-only or executable pages so SMC checks always route through the slowpath.
+    - Added `jit_bump_write_version(&mut self, guest_page_base)` so fastpath writes invalidate exclusive reservations soundly on exit.
+  - `rust/peanuts-graphics-core/src/a64_jit_arm64.rs`:
+    - Raised `MAX_JIT_WORDS` to `2048` (still well inside the 1 MiB W^X slab), added 32-byte `JitTlbEntry` (`JIT_TLB_ENTRIES = 64`, 2 KiB L1-friendly), and extended `JitContext` (`0x358` bytes) with `tlb_ptr` (`0x348`) and `tlb_dirty_mask` (`0x350`), verified in `abi_self_check()`.
+    - Fixed latent `size == 32` rejection in `jit_mem_read()` and `jit_mem_write()` (which previously caused `LDP`/`STP Q` to exit to the interpreter on ARM64 hardware).
+    - Added `jit_mem_read_fill()` and `jit_mem_write_fill()` to lazily populate `JitTlbEntry` slots on miss (only filling write slots when disjoint from `[block_start, block_end)`).
+    - Added `emit_tlb_fastpath()` + `enc_gpr_mem_x9()` wired across all GPR `LDR`/`STR`/`LDRSB`/`LDRSH`/`LDRSW` (unsigned-imm, `LDUR`/`STUR`/pre/post, reg-offset, literal) and SIMD/FP `LDR`/`STR` (`B`/`H`/`S`/`D`/`Q`, unsigned-imm and literal): TLB hits bypass `BLR`, `RwLock`, `BTreeMap`, V-reg spills, `FPCR`/`FPSR` swaps, and stack NZCV saves (saving NZCV in `X13`), guard cross-page accesses via `CMP`, and record dirty write slots in `tlb_dirty_mask`.
+    - Passed `CTX_OFF_TLB_PTR` in `X4`/`X6` on all slowpath calls (including `LDP`/`STP`) for exact `jit_mem_read_fill`/`write_fill` ABI and TLB warming.
+    - Added 2 Step 12 tests: `self_hosting_oracle_hits_software_tlb_fastpath_without_trampoline_calls` (with poisoned trampoline pointers!) and `jit_tlb_fill_enforces_permissions_smc_32byte_and_dirty_version`.
+  - `rust/peanuts-graphics-core/src/a64_block_cache.rs`: owns a heap-allocated `Box<[JitTlbEntry; 64]>`, clears it before and after every JIT loop (zero pointers outlive `&mut GuestMemory`), switches to `jit_mem_read_fill`/`jit_mem_write_fill`, and calls `jit_bump_write_version` for every set bit in `ctx.tlb_dirty_mask`.
+- **Validation:** host `cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --offline --locked --lib -- --quiet` passed (**`1106 passed; 0 failed`**, `0.44s`, exact 18 pre-existing warnings, zero new warnings).
+- **Honest scope boundary:** Full ARM64 build and APK packaging run in GitHub Actions CI. No on-device **Nothing Phone 3a (A059)** speedup benchmark is claimed until measured on hardware. Additional verified Horizon OS boot services (`lm`, `time:a`/`s`/`r`, `vi:m`/`s`, `aoc:u`, `pctl`, `nifm:u`), revision-verified `audren:u` wire offsets, and physical A059 testing remain next.
