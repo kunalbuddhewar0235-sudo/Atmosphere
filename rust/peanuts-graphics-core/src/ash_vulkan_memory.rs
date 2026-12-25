@@ -6,9 +6,11 @@
 //! HOST_VISIBLE memory because GpuMemoryBackend exposes CPU read/write access.
 //! Non-coherent ranges and suballocation boundaries are atom-aligned.
 //!
-//! Images, device-local staging copies and queue/fence ownership remain separate
-//! integration work. A caller must keep the ash::Device alive through the
-//! backend and every backing allocation.
+//! Submission pinning and queue/fence retirement are coordinated by
+//! TegraGpuMemoryManager and the live-frame coordinator; this backend owns
+//! mapped buffer allocation and cache maintenance only. Images and device-local
+//! staging-copy support remain separate integration work. A caller must keep
+//! the ash::Device alive through the backend and every backing allocation.
 
 use ash::{vk, Device};
 use ash::vk::Handle;
