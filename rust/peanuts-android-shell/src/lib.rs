@@ -443,11 +443,13 @@ fn settle_native_gpu_submission(
         match manager.commit_submission(serial) {
             Ok(()) => {
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
+                active.in_flight_gpu_memory_fence_retired = false;
                 active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
             }
             Err(error) => {
                 eprintln!("Native GPU submission {serial} commit failed after queue acceptance: {error:?}");
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
+                active.in_flight_gpu_memory_fence_retired = false;
             }
         }
     } else {
@@ -500,23 +502,32 @@ fn retire_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend,
 ) -> FrameRetireOutcome {
+    let had_in_flight = active.frame_coordinator.has_in_flight();
     let outcome = active.frame_coordinator.retire_in_flight(
         || active._gpu.wait_for_in_flight_frame(),
         backend,
     );
-    if !active.frame_coordinator.has_in_flight() {
-        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} fence retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
+    if had_in_flight && !active.frame_coordinator.has_in_flight() {
+        active.in_flight_gpu_memory_fence_retired = true;
+    }
+    if active.in_flight_gpu_memory_fence_retired {
+        if let Some(serial) = active.in_flight_gpu_memory_submission_serial {
+            match active._gpu.tegra_gpu_memory_manager() {
+                Some(manager) => match manager.complete_submission(serial) {
+                    Ok(_) => {
+                        active.in_flight_gpu_memory_submission_serial = None;
+                        active.in_flight_gpu_memory_fence_retired = false;
                     }
+                    Err(error) => {
+                        eprintln!("Native GPU submission {serial} fence retirement failed after fence confirmation; retaining for acknowledgement retry: {error:?}");
+                    }
+                },
+                None => {
+                    eprintln!("Native GPU manager unavailable after fence confirmation for submission {serial}; retaining ownership");
                 }
-            } else {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
             }
+        } else {
+            active.in_flight_gpu_memory_fence_retired = false;
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
@@ -530,23 +541,32 @@ fn finish_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend,
 ) -> FrameRetireOutcome {
+    let had_in_flight = active.frame_coordinator.has_in_flight();
     let outcome = active.frame_coordinator.finish_and_cancel_all(
         || active._gpu.wait_for_in_flight_frame(),
         backend,
     );
-    if !active.frame_coordinator.has_in_flight() {
-        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} shutdown retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
+    if had_in_flight && !active.frame_coordinator.has_in_flight() {
+        active.in_flight_gpu_memory_fence_retired = true;
+    }
+    if active.in_flight_gpu_memory_fence_retired {
+        if let Some(serial) = active.in_flight_gpu_memory_submission_serial {
+            match active._gpu.tegra_gpu_memory_manager() {
+                Some(manager) => match manager.complete_submission(serial) {
+                    Ok(_) => {
+                        active.in_flight_gpu_memory_submission_serial = None;
+                        active.in_flight_gpu_memory_fence_retired = false;
                     }
+                    Err(error) => {
+                        eprintln!("Native GPU submission {serial} shutdown retirement failed after fence confirmation; retaining for acknowledgement retry: {error:?}");
+                    }
+                },
+                None => {
+                    eprintln!("Native GPU manager unavailable after shutdown fence confirmation for submission {serial}; retaining ownership");
                 }
-            } else {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
             }
+        } else {
+            active.in_flight_gpu_memory_fence_retired = false;
         }
     }
     if !active.frame_coordinator.has_queued() {
@@ -582,6 +602,7 @@ fn has_unretired_gpu_ownership(active: &ActiveVulkanWindow) -> bool {
         || active.frame_coordinator.has_queued()
         || active.pending_gpu_memory_submission_serial.is_some()
         || active.in_flight_gpu_memory_submission_serial.is_some()
+        || active.in_flight_gpu_memory_fence_retired
 }
 
 #[cfg(target_os = "android")]
@@ -614,6 +635,7 @@ struct ActiveVulkanWindow {
     pending_gpu_memory_submission_serial: Option<u64>,
     pending_gpu_memory_session_handle: Option<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
+    in_flight_gpu_memory_fence_retired: bool,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -773,6 +795,7 @@ pub fn android_main(app: AndroidApp) {
                                     pending_gpu_memory_submission_serial: None,
                                     pending_gpu_memory_session_handle: None,
                                     in_flight_gpu_memory_submission_serial: None,
+                                    in_flight_gpu_memory_fence_retired: false,
                                     _gpu: gpu,
                                     _window: window,
                                 });
