@@ -10,7 +10,6 @@
 //! budget overflow. Never silently falls back to bootstrap shaders.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
-use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellDrawEvent;
 use crate::maxwell_pipeline_state::{
     MaxwellPipelineStateError, B197_STAGE_GROUP_FRAGMENT, B197_STAGE_GROUP_VERTEX,
@@ -189,7 +188,7 @@ fn read_gm20b_shader_program<R: GuestGpuMemoryReader>(
             out.extend_from_slice(&word);
             offset = inst_end;
             let raw = u64::from_le_bytes(word);
-            if is_unconditional_exit_word(raw) {
+            if raw == crate::maxwell_gm20b_graphics::encode::exit_al() {
                 return Ok(out);
             }
         }
@@ -453,8 +452,6 @@ mod tests {
 
     impl GuestGpuMemoryReader for FakeGpuMemory {
         type Error = &'static str;
-        fn session_identity(&self) -> (u64, u64) { (1, 1) }
-
         fn session_identity(&self) -> (u64, u64) { (1, 1) }
 
         fn identity_and_revision(
