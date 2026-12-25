@@ -5,19 +5,20 @@
 //! separate integration stages.
 
 mod aaudio_sink;
+mod hid_bridge;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(target_os = "android")]
 use aaudio_sink::AAudioOutputSink;
 #[cfg(target_os = "android")]
-use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+use android_activity::{AndroidApp, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
-    attach_title_audio_sink, detach_title_audio_sink, run_title_session_slice,
-    stop_title_session, AndroidTitleSessionDrawBackend,
+    attach_title_audio_sink, clear_title_hid_touches, detach_title_audio_sink,
+    run_title_session_slice, stop_title_session, AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
@@ -366,6 +367,8 @@ pub fn android_main(app: AndroidApp) {
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
+    let mut hat_dpad_tracker = hid_bridge::HatDpadTracker::new();
+    let mut last_input_session: Option<u64> = None;
 
     while !destroy_requested {
         app.poll_events(Some(Duration::from_millis(8)), |event| {
@@ -513,11 +516,21 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                    // Release any active touches before destroying the window so
+                    // backgrounding mid-gesture cannot leave stuck contacts.
+                    if let Some(handle) = AndroidTitleSessionDrawBackend.active_session_handle() {
+                        let _ = clear_title_hid_touches(handle);
+                    }
                     // Retire/cancel pending live submissions, detach AAudio, and
                     // destroy swapchain/surface/device while keeping any owned
                     // title session alive in RAM for resume.
                     shutdown_active_window(&mut active_vulkan_window);
                     native_window_available = false;
+                }
+                PollEvent::Main(MainEvent::LostFocus) => {
+                    if let Some(handle) = AndroidTitleSessionDrawBackend.active_session_handle() {
+                        let _ = clear_title_hid_touches(handle);
+                    }
                 }
                 PollEvent::Main(MainEvent::WindowResized { .. }) => {
                     let resize_error = active_vulkan_window.as_mut().and_then(|active| {
@@ -553,16 +566,34 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
+                    let current_session = AndroidTitleSessionDrawBackend.active_session_handle();
+                    if current_session != last_input_session {
+                        hat_dpad_tracker.reset();
+                        last_input_session = current_session;
+                    }
+                    let surface_size = active_vulkan_window.as_ref().map(|active| {
+                        (
+                            active._window.width().max(0) as u32,
+                            active._window.height().max(0) as u32,
+                        )
+                    });
                     if let Ok(mut input_events) = app.input_events_iter() {
-                        while input_events.next(|_input| {
+                        while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
-                            InputStatus::Unhandled
+                            hid_bridge::forward_android_input_event(
+                                input,
+                                current_session,
+                                surface_size,
+                                &mut hat_dpad_tracker,
+                            )
                         }) {}
                     }
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
                     shutdown_active_window(&mut active_vulkan_window);
                     release_owned_title_session();
+                    hat_dpad_tracker.reset();
+                    last_input_session = None;
                     destroy_requested = true;
                 }
                 PollEvent::Wake | PollEvent::Timeout => {}

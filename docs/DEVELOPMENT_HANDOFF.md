@@ -371,3 +371,19 @@ This file records verified repository state and explicit gaps; it is not evidenc
 - **Honest scope boundary:** Step 9 completes the end-to-end launcher cutover from minimal Android SAF/`libadrenotools` Turnip setup into the pure-Rust `NativeActivity` CPU+Vulkan+AAudio runtime loop. Forwarding `android_activity::input::InputEvent` (gamepad/axes/touch) directly inside `NativeActivity` (replacing `MainActivity` input forwarding while in-shell), multi-channel `audren:u` mixing/effects, FP/AdvSIMD/LSE JIT lowering, and physical **Nothing Phone 3a (A059)** testing with lawful user-provided keys/homebrew/games remain next. No commercial-game playability or on-device A059 performance/Turnip/AAudio measurement is claimed yet.
 
 
+
+## Step 9b native Rust `NativeActivity` HID input forwarding — 2026-12-25
+
+- **Branch:** `rust/step-9b-native-shell-hid-input` (stacked on `0566740f` / PR #445, targeting `android/accelerated-integration-staging`). PRs #404–#407, #411–#416, #421–#423, #425–#427, and #445 all passed all CI checks.
+- **Changes (pure Rust, zero new crates, zero Kotlin/C++ changes):**
+  - `rust/peanuts-android-shell/src/hid_bridge.rs` (new, host-testable):
+    - Verified all input types and constants directly against local `android-activity = 0.6.2` (`InputEvent`, `KeyEvent`, `MotionEvent`, `Source`, `Axis`, `KeyAction`, `MotionAction`, `PointersIter`).
+    - Source bitmask classification (`is_key_input_source`, `is_controller_motion_source`, `is_touch_source`) handling combined Android source flags (`GAMEPAD | JOYSTICK | KEYBOARD`, `TOUCHSCREEN`).
+    - Axial deadzone normalization (`DEFAULT_STICK_DEADZONE = 0.04`, finite/clamp guards), right-stick selection preferring `AXIS_RX`/`AXIS_RY` with `AXIS_Z`/`AXIS_RZ` fallback, and trigger normalization (`LTRIGGER`/`BRAKE`, `RTRIGGER`/`GAS`).
+    - Zero-allocation `HatDpadTracker` (8 slots matching `hid_input::MAXIMUM_INPUT_DEVICES`) that emits `KEYCODE_DPAD_*` events only on `AXIS_HAT_X`/`AXIS_HAT_Y` transitions so neutral hat values on stick-only `ACTION_MOVE` events never clobber digital D-pad button presses; releases idle slots for reuse.
+    - `forward_android_input_event()` forwarding mapped gamepad/D-pad/keyboard keys (returning `InputStatus::Unhandled` for unmapped keys like Back/Volume), controller analog axes + hat D-pad, and multi-touch (`Down`, `PointerDown`, `Move`, `Up`, `PointerUp` lifting only `pointer_index()`, `Cancel` -> `clear_title_hid_touches`) directly into `android_title_session::update_title_hid_*`.
+  - `rust/peanuts-android-shell/src/lib.rs`: wired `MainEvent::InputAvailable` into `hid_bridge::forward_android_input_event()`, removed unused `InputStatus` import, cleared active touches on `MainEvent::TerminateWindow` and `MainEvent::LostFocus`, and reset `HatDpadTracker` whenever the active session handle changes or on `MainEvent::Destroy`.
+- **Validation:**
+  - `rustc --edition 2021 --test -D warnings rust/peanuts-android-shell/src/hid_bridge.rs` passed (`4 passed; 0 failed`, `0.00s`, zero warnings).
+  - `peanuts-android-shell` itself targets Android unconditionally (`ndk-sys` rejects non-Android host targets), so full `aarch64-linux-android` compilation and APK packaging are validated in GitHub Actions CI.
+- **Honest scope boundary:** Step 9b replaces the no-op `InputAvailable` drain in `NativeActivity` with real Rust HID forwarding while keeping system keys unhandled. On-device **Nothing Phone 3a (A059)** verification (physical Bluetooth/USB gamepad axis layouts, multi-touch responsiveness, Turnip Adreno 810 driver loading, AAudio output, live title boot), multi-channel `audren:u` mixing/effects, and FP/AdvSIMD/LSE JIT lowering remain next.
