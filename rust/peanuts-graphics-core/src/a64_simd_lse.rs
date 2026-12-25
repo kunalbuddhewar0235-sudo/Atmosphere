@@ -910,7 +910,7 @@ pub(crate) fn try_execute_simd_lse(
     }
 
     // 14. ARMv8.1 LSE SWP / LDADD / LDCLR / LDEOR / LDSET / LDSMAX / LDSMIN / LDUMAX / LDUMIN.
-    if (instruction & 0x3B20_0C00) == 0x3820_0000 {
+    if (instruction & 0x3F20_0C00) == 0x3820_0000 {
         let size_log2 = (instruction >> 30) & 3;
         let elem_size = 1usize << size_log2;
         let is_64 = elem_size == 8;

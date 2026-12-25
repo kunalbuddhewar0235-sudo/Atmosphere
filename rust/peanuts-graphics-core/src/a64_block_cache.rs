@@ -175,8 +175,8 @@ impl DecodedInst {
 }
 
 use crate::a64_jit_arm64::{
-    compile_block_to_arm64, jit_mem_read, jit_mem_write, JitContext, JitExecSlab, JIT_EXIT_MEMORY_FAULT,
-    JIT_EXIT_MISALIGNED_PC, JIT_EXIT_OK, JIT_EXIT_SMC_WRITE, JIT_SLAB_BYTES,
+    compile_block_to_arm64, jit_mem_atomic, jit_mem_read, jit_mem_write, JitContext, JitExecSlab,
+    JIT_EXIT_MEMORY_FAULT, JIT_EXIT_MISALIGNED_PC, JIT_EXIT_OK, JIT_EXIT_SMC_WRITE, JIT_SLAB_BYTES,
 };
 
 type JitEntryFn = extern "C" fn(*mut JitContext, u64) -> u64;
@@ -321,6 +321,12 @@ impl A64BlockCache {
 
             if let Some((mut entry, mut clears_res, guest_len)) = jit_to_run {
                 if remaining >= u64::from(guest_len) {
+                    let mut v_regs = [[0u64; 2]; 32];
+                    for (i, slot) in v_regs.iter_mut().enumerate() {
+                        if let Ok(raw) = cpu.state.v.read_raw(i) {
+                            *slot = [raw as u64, (raw >> 64) as u64];
+                        }
+                    }
                     let mut ctx = JitContext {
                         x: cpu.state.x,
                         sp: cpu.state.sp,
@@ -331,6 +337,10 @@ impl A64BlockCache {
                         mem_ptr: 0,
                         mem_read_fn: jit_mem_read as *const () as usize as u64,
                         mem_write_fn: jit_mem_write as *const () as usize as u64,
+                        mem_atomic_fn: jit_mem_atomic as *const () as usize as u64,
+                        v: v_regs,
+                        fpcr: cpu.state.fpcr,
+                        fpsr: cpu.state.fpsr,
                     };
                     let mut cur_pc = pc;
                     let mut any_clears_res = false;
@@ -403,6 +413,11 @@ impl A64BlockCache {
                     cpu.state.sp = ctx.sp;
                     cpu.state.pc = ctx.pc;
                     cpu.state.pstate = ctx.pstate as u32;
+                    for (i, &[lo, hi]) in ctx.v.iter().enumerate() {
+                        let _ = cpu.state.v.write_raw(i, u128::from(lo) | (u128::from(hi) << 64));
+                    }
+                    cpu.state.fpcr = ctx.fpcr;
+                    cpu.state.fpsr = ctx.fpsr;
                     if any_clears_res {
                         cpu.clear_exclusive_state();
                     }

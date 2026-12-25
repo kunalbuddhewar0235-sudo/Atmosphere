@@ -543,8 +543,8 @@ pub(crate) fn try_execute_ext(
         return Ok(true);
     }
 
-    // 11. Unsigned-immediate signed integer loads (LDRSB/LDRSH/LDRSW, opc=2/3).
-    if (instruction & 0x3B00_0000) == 0x3900_0000 {
+    // 11. Unsigned-immediate signed integer loads (LDRSB/LDRSH/LDRSW, opc=2/3, V=0).
+    if (instruction & 0x3F00_0000) == 0x3900_0000 {
         let opc = (instruction >> 22) & 3;
         if opc >= 2 {
             let size_log2 = (instruction >> 30) & 3;
@@ -619,7 +619,7 @@ pub(crate) fn try_execute_ext(
 
     // 13. SIMD/FP loads & stores (B/H/S/D/Q): unsigned-imm, LDUR/STUR/pre/post,
     // register-offset, literal, and LDP/STP/LDNP/STNP.
-    if (instruction & 0x3B00_0000) == 0x3D00_0000 {
+    if (instruction & 0x3F00_0000) == 0x3D00_0000 {
         let size_log2 = (instruction >> 30) & 3;
         let opc = (instruction >> 22) & 3;
         let Some(byte_len) = simd_ls_byte_len(size_log2, opc) else {
@@ -638,7 +638,7 @@ pub(crate) fn try_execute_ext(
         cpu.state.pc = next_pc;
         return Ok(true);
     }
-    if (instruction & 0x3B20_0C00) == 0x3C20_0800 {
+    if (instruction & 0x3F20_0C00) == 0x3C20_0800 {
         let size_log2 = (instruction >> 30) & 3;
         let opc = (instruction >> 22) & 3;
         let Some(byte_len) = simd_ls_byte_len(size_log2, opc) else {
@@ -677,7 +677,7 @@ pub(crate) fn try_execute_ext(
         cpu.state.pc = next_pc;
         return Ok(true);
     }
-    if (instruction & 0x3B20_0000) == 0x3C00_0000 {
+    if (instruction & 0x3F20_0000) == 0x3C00_0000 {
         let size_log2 = (instruction >> 30) & 3;
         let opc = (instruction >> 22) & 3;
         let mode = (instruction >> 10) & 3;
