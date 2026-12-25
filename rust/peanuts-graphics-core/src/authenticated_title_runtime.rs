@@ -22,7 +22,8 @@ use crate::maxwell_shader_execution_context::{
 };
 
 use crate::maxwell_live_draw_resources::{
-    stage_guest_draw_resources, LiveDrawResourceError, StagedGuestDrawResources,
+    stage_guest_draw_resources, stage_guest_draw_resources_with_cache,
+    GuestRenderTargetSnapshotCache, LiveDrawResourceError, StagedGuestDrawResources,
 };
 use crate::maxwell_texture_upload::TextureDeviceCapabilities;
 use crate::maxwell_command_processor::{
@@ -881,13 +882,15 @@ impl AuthenticatedTitleRuntime {
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
         let mut total_bytes = 0u64;
+        let mut render_target_snapshot_cache = GuestRenderTargetSnapshotCache::default();
         for event in events {
             let description = build_maxwell_vulkan_draw_description(event, self)
                 .map_err(PendingDrawStageError::DrawDescription)?;
             let plan = build_vulkan_draw_command_plan(&description, limits)
                 .map_err(PendingDrawStageError::Plan)?;
-            let resources = stage_guest_draw_resources(event, self, texture_caps)
-                .map_err(PendingDrawStageError::LiveDrawResources)?;
+            let resources = stage_guest_draw_resources_with_cache(
+                event, self, texture_caps, &mut render_target_snapshot_cache,
+            ).map_err(PendingDrawStageError::LiveDrawResources)?;
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
                 .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
             let next_total = aligned_offset.checked_add(plan.total_staging_bytes)
