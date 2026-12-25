@@ -563,6 +563,8 @@ pub struct CompiledGuestGraphicsShaderPair {
     pub constant_buffers: BTreeMap<u8, u64>,
     /// Reflected 2D combined image-sampler slots (`set = 1, binding = slot` -> `explicit_lod_only`).
     pub textures: BTreeMap<u16, bool>,
+    /// Fragment render-target output locations actually written by this shader.
+    pub fragment_color_outputs: Vec<u8>,
 }
 
 impl CompiledGuestGraphicsShaderPair {
@@ -603,6 +605,21 @@ impl CompiledGuestGraphicsShaderPair {
             *entry &= info.explicit_lod_only;
         }
 
+        let fragment_color_outputs = fs_ir.fragment_color_outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(location, components)| {
+                components.iter().any(|written| *written).then_some(location as u8)
+            })
+            .collect::<Vec<_>>();
+        if fragment_color_outputs.is_empty() {
+            return Err(Gm20bShaderCompileError::FragmentDecode(
+                Gm20bDecodeError::MissingDeclaredOutput {
+                    detail: "fragment_shader_has_no_color_target_output",
+                },
+            ));
+        }
+
         Ok(Self {
             vertex_spirv,
             fragment_spirv,
@@ -611,6 +628,7 @@ impl CompiledGuestGraphicsShaderPair {
             vertex_inputs: vs_ir.vertex_inputs,
             constant_buffers,
             textures,
+            fragment_color_outputs,
         })
     }
 }
