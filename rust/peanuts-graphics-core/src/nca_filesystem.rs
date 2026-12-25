@@ -34,10 +34,11 @@ use crate::{
         authenticate_ticket, parse_certificate_chain, parse_pki_root_modulus,
         AuthenticatedTicket, PkiRootKeyError, TicketPkiError, MAXIMUM_CERTIFICATE_CHAIN_BYTES,
     },
-    ticket::{parse_ticket, TicketParseError, MAXIMUM_TICKET_FILE_SIZE},
+    ticket::{parse_ticket, TicketParseError, TicketTitleKeyType, MAXIMUM_TICKET_FILE_SIZE},
     ticket_keys::{
-        decrypt_common_ticket_title_key, decrypt_common_ticket_title_key_from_parsed,
-        decrypt_personalized_ticket_title_key, TicketKeyError,
+        common_key_generation_from_parsed_ticket, decrypt_common_ticket_title_key,
+        decrypt_common_ticket_title_key_from_parsed, decrypt_personalized_ticket_title_key,
+        master_key_revision_from_common_key_id, TicketKeyError,
     },
     package::{pfs0::Pfs0Archive, ReadAt, SourceReadError},
 };
@@ -237,10 +238,10 @@ pub(crate) fn resolve_package_title_key_with_source(
     rights_id: &[u8; 16],
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
-) -> Result<(SecretKey16, &'static str), NcaFilesystemOpenError> {
+) -> Result<(SecretKey16, String), NcaFilesystemOpenError> {
     if let Some(title_keys) = title_keys_contents {
         match resolve_title_key(title_keys, rights_id) {
-            Ok(key) => return Ok((key, "title.keys")),
+            Ok(key) => return Ok((key, "title.keys".to_owned())),
             Err(TitleKeyLookupError::Missing) if package.is_some() => {}
             // Only an absent mapping may fall back to an embedded ticket.
             // Malformed or duplicate matching entries must never be silently
@@ -282,9 +283,28 @@ pub(crate) fn resolve_package_title_key_with_source(
                     &chain,
                     &root,
                 ) {
-                    let key = decrypt_common_ticket_title_key(&auth_ticket, prod_keys_contents)
-                        .map_err(NcaFilesystemOpenError::TicketKey)?;
-                    return Ok((key, "embedded .tik (PKI verified)"));
+                    // Use the authenticated ticket resolver so PKI-verified
+                    // personalized RSA2048 tickets are not incorrectly sent
+                    // through the common AES titlekek-only path.
+                    let key = resolve_authenticated_ticket_key(
+                        &auth_ticket,
+                        rights_id,
+                        prod_keys_contents,
+                    )?;
+                    let source = match auth_ticket.title_key_type() {
+                        TicketTitleKeyType::Aes128Cbc => {
+                            let revision = master_key_revision_from_common_key_id(
+                                auth_ticket.common_key_id(),
+                            );
+                            format!(
+                                "embedded .tik (PKI verified) + titlekek_{revision:02x}"
+                            )
+                        }
+                        TicketTitleKeyType::Rsa2048 => {
+                            "embedded .tik (PKI verified; personalized RSA title key)".to_owned()
+                        }
+                    };
+                    return Ok((key, source));
                 }
             }
         }
@@ -292,7 +312,16 @@ pub(crate) fn resolve_package_title_key_with_source(
 
     let key = decrypt_common_ticket_title_key_from_parsed(&parsed_ticket, prod_keys_contents)
         .map_err(NcaFilesystemOpenError::TicketKey)?;
-    Ok((key, "embedded .tik + prod.keys titlekek"))
+    let common_key_generation = common_key_generation_from_parsed_ticket(&parsed_ticket);
+    let revision = master_key_revision_from_common_key_id(common_key_generation);
+    let source = if common_key_generation != parsed_ticket.common_key_id() {
+        format!(
+            "embedded .tik + prod.keys titlekek_{revision:02x} (fake-ticket rights-id generation)"
+        )
+    } else {
+        format!("embedded .tik + prod.keys titlekek_{revision:02x}")
+    };
+    Ok((key, source))
 }
 
 /// Opens a package-sourced NCA only when its decrypted header marks it as a

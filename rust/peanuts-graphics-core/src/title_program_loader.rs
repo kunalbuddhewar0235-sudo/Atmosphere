@@ -497,7 +497,7 @@ pub fn inspect_title_program_readiness_pfs0_json(
             prod_keys_contents,
             title_keys_contents,
         ) {
-            Ok((_k, src)) => src.to_owned(),
+            Ok((_k, src)) => src,
             Err(e) => {
                 return format!(
                     "{{\"ok\":false,\"stage\":\"rightsIdKey\",\"titleId\":\"{:016x}\",\"detail\":\"{}\"}}",
@@ -674,7 +674,7 @@ pub fn inspect_title_program_readiness_xci_json(
             prod_keys_contents,
             title_keys_contents,
         ) {
-            Ok((_k, src)) => src.to_owned(),
+            Ok((_k, src)) => src,
             Err(e) => {
                 return format!(
                     "{{\"ok\":false,\"stage\":\"rightsIdKey\",\"titleId\":\"{:016x}\",\"detail\":\"{}\"}}",
