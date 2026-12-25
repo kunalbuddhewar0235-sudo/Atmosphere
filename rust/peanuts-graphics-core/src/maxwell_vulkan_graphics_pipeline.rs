@@ -70,6 +70,69 @@ pub const MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS: u32 = 256;
 
 const PIPELINE_CACHE_KEY_SCHEMA: u32 = 6;
 
+/// One native Vulkan attachment blend state translated from B197.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GraphicsColorBlendAttachmentState {
+    pub blend_enable: bool,
+    pub src_color_blend_factor: vk::BlendFactor,
+    pub dst_color_blend_factor: vk::BlendFactor,
+    pub color_blend_op: vk::BlendOp,
+    pub src_alpha_blend_factor: vk::BlendFactor,
+    pub dst_alpha_blend_factor: vk::BlendFactor,
+    pub alpha_blend_op: vk::BlendOp,
+}
+
+impl Default for GraphicsColorBlendAttachmentState {
+    fn default() -> Self {
+        Self {
+            blend_enable: false,
+            src_color_blend_factor: vk::BlendFactor::ONE,
+            dst_color_blend_factor: vk::BlendFactor::ZERO,
+            color_blend_op: vk::BlendOp::ADD,
+            src_alpha_blend_factor: vk::BlendFactor::ONE,
+            dst_alpha_blend_factor: vk::BlendFactor::ZERO,
+            alpha_blend_op: vk::BlendOp::ADD,
+        }
+    }
+}
+
+impl GraphicsColorBlendAttachmentState {
+    fn to_vk(self) -> vk::PipelineColorBlendAttachmentState {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(self.blend_enable)
+            .src_color_blend_factor(self.src_color_blend_factor)
+            .dst_color_blend_factor(self.dst_color_blend_factor)
+            .color_blend_op(self.color_blend_op)
+            .src_alpha_blend_factor(self.src_alpha_blend_factor)
+            .dst_alpha_blend_factor(self.dst_alpha_blend_factor)
+            .alpha_blend_op(self.alpha_blend_op)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    }
+}
+
+/// Immutable raster state for a draw. The attachment vector is in Maxwell
+/// RT slot order and therefore matches the framebuffer/pipeline attachment
+/// order used by the MRT path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphicsPipelineRasterState {
+    pub cull_mode: vk::CullModeFlags,
+    pub front_face: vk::FrontFace,
+    pub color_attachments: Vec<GraphicsColorBlendAttachmentState>,
+}
+
+impl GraphicsPipelineRasterState {
+    pub fn default_for_color_targets(color_target_count: usize) -> Self {
+        Self {
+            cull_mode: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            color_attachments: vec![
+                GraphicsColorBlendAttachmentState::default();
+                color_target_count
+            ],
+        }
+    }
+}
+
 /// Optional depth-test/write state hashed into graphics pipeline cache keys
 /// and attached via `VkPipelineDepthStencilStateCreateInfo` when present.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
