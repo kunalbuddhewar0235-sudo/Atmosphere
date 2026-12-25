@@ -38,6 +38,7 @@ use crate::maxwell_shader_state::MaxwellShaderSubchannelState;
 use crate::maxwell_texture_state::MaxwellTextureSubchannelState;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_texture_upload::{
+    GuestTextureImageLease,
     MAX_TEXTURE_DESCRIPTOR_POOL_SAMPLERS, MAX_TEXTURE_DESCRIPTOR_POOL_SETS,
 };
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
@@ -991,12 +992,14 @@ pub(crate) fn plan_constant_buffer_uploads(
 }
 
 /// Live Vulkan combined image-sampler bound at `set = 1, binding = slot`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct GuestSampledTextureBinding {
     pub slot: u16,
     pub image_view: vk::ImageView,
     pub sampler: vk::Sampler,
     pub image_layout: vk::ImageLayout,
+    /// Keeps the VkImageView alive through command submission recording.
+    pub image_lease: GuestTextureImageLease,
 }
 
 /// Per-draw shader and descriptor resources passed to the live frame recorder.
