@@ -650,6 +650,37 @@ mod tests {
     }
 
     #[test]
+    fn shader_reader_rejects_noncontiguous_mapping_with_same_memory_handle() {
+        let (vs_bytes, _fs_bytes) = build_textured_ubo_shaders();
+        assert!(vs_bytes.len() > MAXWELL_SPH_BYTE_LEN);
+        let split = vs_bytes.split_at(MAXWELL_SPH_BYTE_LEN);
+        // Deliberately give both adjacent GPU-VA ranges the same memory handle
+        // and generation while restarting allocation_offset at zero. This is
+        // a remapped/noncontiguous allocation range, not one shader image.
+        let memory = FakeGpuMemory {
+            regions: vec![
+                MapRegion {
+                    base: 0x1_0000_1000,
+                    bytes: split.0.to_vec(),
+                    object_id: 1,
+                    revision: 1,
+                },
+                MapRegion {
+                    base: 0x1_0000_1000 + MAXWELL_SPH_BYTE_LEN as u64,
+                    bytes: split.1.to_vec(),
+                    object_id: 1,
+                    revision: 1,
+                },
+            ],
+        };
+
+        assert_eq!(
+            read_gm20b_shader_program(&memory, 1, 0x1_0000_1000),
+            Err(LiveDrawResourceError::GuestMemoryChanged),
+        );
+    }
+
+    #[test]
     fn fails_closed_when_guest_shader_draw_misses_texture_pool_or_stage() {
         let (vs_bytes, fs_bytes) = build_textured_ubo_shaders();
         let mut handles = vec![0u8; 0x100];
