@@ -430,30 +430,40 @@ fn settle_native_gpu_submission(
     if !submitted && retry_unsubmitted {
         return;
     }
-    let Some(serial) = active.pending_gpu_memory_submission_serial.take() else {
-        active.pending_gpu_memory_session_handle = None;
+    let Some(serial) = active.pending_gpu_memory_submission_serial else {
         return;
     };
-    active.pending_gpu_memory_session_handle = None;
     let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
-        eprintln!("Native GPU manager disappeared with a prepared submission {serial}");
-        active.in_flight_gpu_memory_submission_serial = Some(serial);
+        eprintln!("Native GPU manager disappeared with prepared submission {serial}; retaining its pin");
         return;
     };
     if submitted {
+        active.pending_gpu_memory_submission_serial = None;
+        active.pending_gpu_memory_session_handle = None;
         match manager.commit_submission(serial) {
             Ok(()) => {
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
+                active.in_flight_gpu_memory_fence_retired = false;
                 active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
             }
             Err(error) => {
                 eprintln!("Native GPU submission {serial} commit failed after queue acceptance: {error:?}");
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
+                active.in_flight_gpu_memory_fence_retired = false;
             }
         }
-    } else if let Err(error) = manager.cancel_submission(serial) {
-        eprintln!("Unsubmitted native GPU submission {serial} cancellation failed: {error:?}");
-        active.in_flight_gpu_memory_submission_serial = Some(serial);
+    } else {
+        match manager.cancel_submission(serial) {
+            Ok(_) => {
+                active.pending_gpu_memory_submission_serial = None;
+                active.pending_gpu_memory_session_handle = None;
+            }
+            Err(error) => {
+                // This was never submitted to Vulkan. Keep it in the prepared
+                // slot so recovery retries cancellation rather than completing it.
+                eprintln!("Unsubmitted native GPU submission {serial} cancellation failed; retaining prepared pin: {error:?}");
+            }
+        }
     }
 }
 
@@ -492,26 +502,32 @@ fn retire_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend,
 ) -> FrameRetireOutcome {
+    let had_in_flight = active.frame_coordinator.has_in_flight();
     let outcome = active.frame_coordinator.retire_in_flight(
         || active._gpu.wait_for_in_flight_frame(),
         backend,
     );
-    if matches!(
-        &outcome,
-        FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. }
-    ) {
-        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} fence retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
+    if had_in_flight && !active.frame_coordinator.has_in_flight() {
+        active.in_flight_gpu_memory_fence_retired = true;
+    }
+    if active.in_flight_gpu_memory_fence_retired {
+        if let Some(serial) = active.in_flight_gpu_memory_submission_serial {
+            match active._gpu.tegra_gpu_memory_manager() {
+                Some(manager) => match manager.complete_submission(serial) {
+                    Ok(_) => {
+                        active.in_flight_gpu_memory_submission_serial = None;
+                        active.in_flight_gpu_memory_fence_retired = false;
                     }
+                    Err(error) => {
+                        eprintln!("Native GPU submission {serial} fence retirement failed after fence confirmation; retaining for acknowledgement retry: {error:?}");
+                    }
+                },
+                None => {
+                    eprintln!("Native GPU manager unavailable after fence confirmation for submission {serial}; retaining ownership");
                 }
-            } else {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
             }
+        } else {
+            active.in_flight_gpu_memory_fence_retired = false;
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
@@ -525,44 +541,52 @@ fn finish_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend,
 ) -> FrameRetireOutcome {
+    let had_in_flight = active.frame_coordinator.has_in_flight();
     let outcome = active.frame_coordinator.finish_and_cancel_all(
         || active._gpu.wait_for_in_flight_frame(),
         backend,
     );
-    if matches!(
-        &outcome,
-        FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. }
-    ) {
-        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} shutdown retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
+    if had_in_flight && !active.frame_coordinator.has_in_flight() {
+        active.in_flight_gpu_memory_fence_retired = true;
+    }
+    if active.in_flight_gpu_memory_fence_retired {
+        if let Some(serial) = active.in_flight_gpu_memory_submission_serial {
+            match active._gpu.tegra_gpu_memory_manager() {
+                Some(manager) => match manager.complete_submission(serial) {
+                    Ok(_) => {
+                        active.in_flight_gpu_memory_submission_serial = None;
+                        active.in_flight_gpu_memory_fence_retired = false;
                     }
+                    Err(error) => {
+                        eprintln!("Native GPU submission {serial} shutdown retirement failed after fence confirmation; retaining for acknowledgement retry: {error:?}");
+                    }
+                },
+                None => {
+                    eprintln!("Native GPU manager unavailable after shutdown fence confirmation for submission {serial}; retaining ownership");
                 }
-            } else {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
             }
+        } else {
+            active.in_flight_gpu_memory_fence_retired = false;
         }
     }
-    if let Some(serial) = active.pending_gpu_memory_submission_serial {
-        match active._gpu.tegra_gpu_memory_manager() {
-            Some(manager) => match manager.cancel_submission(serial) {
-                Ok(_) => {
-                    active.pending_gpu_memory_submission_serial = None;
-                    active.pending_gpu_memory_session_handle = None;
+    if !active.frame_coordinator.has_queued() {
+        if let Some(serial) = active.pending_gpu_memory_submission_serial {
+            match active._gpu.tegra_gpu_memory_manager() {
+                Some(manager) => match manager.cancel_submission(serial) {
+                    Ok(_) => {
+                        active.pending_gpu_memory_submission_serial = None;
+                        active.pending_gpu_memory_session_handle = None;
+                    }
+                    Err(error) => {
+                        // Cancellation is not proven. Preserve both the serial and
+                        // its session identity so teardown/recovery can retry; never
+                        // silently lose the allocation pins owned by this batch.
+                        eprintln!("Queued native GPU submission {serial} shutdown cancellation failed; retaining it for retry: {error:?}");
+                    }
+                },
+                None => {
+                    eprintln!("Native GPU manager disappeared with queued shutdown submission {serial}; retaining it for recovery");
                 }
-                Err(error) => {
-                    // Cancellation is not proven. Preserve both the serial and
-                    // its session identity so teardown/recovery can retry; never
-                    // silently lose the allocation pins owned by this batch.
-                    eprintln!("Queued native GPU submission {serial} shutdown cancellation failed; retaining it for retry: {error:?}");
-                }
-            },
-            None => {
-                eprintln!("Native GPU manager disappeared with queued shutdown submission {serial}; retaining it for recovery");
             }
         }
     }
@@ -570,6 +594,33 @@ fn finish_active_frame(
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
     outcome
+}
+
+#[cfg(target_os = "android")]
+fn has_unretired_gpu_ownership(active: &ActiveVulkanWindow) -> bool {
+    active.frame_coordinator.has_in_flight()
+        || active.frame_coordinator.has_queued()
+        || active.pending_gpu_memory_submission_serial.is_some()
+        || active.in_flight_gpu_memory_submission_serial.is_some()
+        || active.in_flight_gpu_memory_fence_retired
+}
+
+#[cfg(target_os = "android")]
+fn retry_retiring_vulkan_windows(retiring: &mut Vec<ActiveVulkanWindow>) {
+    let mut index = 0;
+    while index < retiring.len() {
+        let outcome = {
+            let active = &mut retiring[index];
+            let mut backend = AndroidTitleSessionDrawBackend;
+            finish_active_frame(active, &mut backend)
+        };
+        log_retire_outcome(outcome);
+        if has_unretired_gpu_ownership(&retiring[index]) {
+            index += 1;
+        } else {
+            retiring.swap_remove(index);
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -584,6 +635,7 @@ struct ActiveVulkanWindow {
     pending_gpu_memory_submission_serial: Option<u64>,
     pending_gpu_memory_session_handle: Option<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
+    in_flight_gpu_memory_fence_retired: bool,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -598,7 +650,7 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
             error,
         } => {
             eprintln!(
-                "Peanuts Vulkan fence wait failed for session {session_handle} ({submission_count} submissions cancelled without advancing syncpoints): {error}"
+                "Peanuts Vulkan fence wait failed for session {session_handle} ({submission_count} submissions retained until a successful retry): {error}"
             );
         }
         FrameRetireOutcome::BackendError {
@@ -613,13 +665,19 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
 }
 
 #[cfg(target_os = "android")]
-fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
-    if let Some(active) = active_vulkan_window.as_mut() {
+fn shutdown_active_window(
+    active_vulkan_window: &mut Option<ActiveVulkanWindow>,
+    retiring: &mut Vec<ActiveVulkanWindow>,
+) {
+    if let Some(mut active) = active_vulkan_window.take() {
         let mut backend = AndroidTitleSessionDrawBackend;
-        let outcome = finish_active_frame(active, &mut backend);
+        let outcome = finish_active_frame(&mut active, &mut backend);
         log_retire_outcome(outcome);
+        if has_unretired_gpu_ownership(&active) {
+            eprintln!("Peanuts retains the old Vulkan device/window until its GPU submissions are safely retired");
+            retiring.push(active);
+        }
     }
-    drop(active_vulkan_window.take());
 }
 
 /// Android NativeActivity calls this exported Rust-ABI entry point on its
@@ -633,12 +691,16 @@ pub fn android_main(app: AndroidApp) {
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
+    let mut retiring_vulkan_windows: Vec<ActiveVulkanWindow> = Vec::new();
+    let mut last_retiring_retry = std::time::Instant::now();
 
     while !destroy_requested {
         app.poll_events(Some(Duration::from_millis(8)), |event| {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
-                    shutdown_active_window(&mut active_vulkan_window);
+                    shutdown_active_window(&mut active_vulkan_window, &mut retiring_vulkan_windows);
+                    retry_retiring_vulkan_windows(&mut retiring_vulkan_windows);
+                    last_retiring_retry = std::time::Instant::now();
                     native_window_available = app.native_window().is_some();
                     if let Some(window) = app.native_window() {
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
@@ -733,6 +795,7 @@ pub fn android_main(app: AndroidApp) {
                                     pending_gpu_memory_submission_serial: None,
                                     pending_gpu_memory_session_handle: None,
                                     in_flight_gpu_memory_submission_serial: None,
+                                    in_flight_gpu_memory_fence_retired: false,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -746,7 +809,7 @@ pub fn android_main(app: AndroidApp) {
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
                     // Retire/cancel pending live submissions and destroy
                     // swapchain/surface/device before the Activity releases the window.
-                    shutdown_active_window(&mut active_vulkan_window);
+                    shutdown_active_window(&mut active_vulkan_window, &mut retiring_vulkan_windows);
                     native_window_available = false;
                 }
                 PollEvent::Main(MainEvent::WindowResized { .. }) => {
@@ -788,13 +851,20 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
-                    shutdown_active_window(&mut active_vulkan_window);
+                    shutdown_active_window(&mut active_vulkan_window, &mut retiring_vulkan_windows);
                     destroy_requested = true;
                 }
                 PollEvent::Wake | PollEvent::Timeout => {}
                 _ => {}
             }
         });
+
+        if !retiring_vulkan_windows.is_empty()
+            && last_retiring_retry.elapsed() >= Duration::from_millis(250)
+        {
+            retry_retiring_vulkan_windows(&mut retiring_vulkan_windows);
+            last_retiring_retry = std::time::Instant::now();
+        }
 
         // FIFO presentation remains controlled by the Android surface; the
         // short event-pump wait is only input/lifecycle responsiveness, not a
@@ -947,12 +1017,20 @@ pub fn android_main(app: AndroidApp) {
         }
     }
 
-    shutdown_active_window(&mut active_vulkan_window);
+    shutdown_active_window(&mut active_vulkan_window, &mut retiring_vulkan_windows);
+    retry_retiring_vulkan_windows(&mut retiring_vulkan_windows);
     let _final_state = (
         native_window_available,
         input_events_seen,
         active_vulkan_window.is_some(),
+        retiring_vulkan_windows.len(),
     );
+    if !retiring_vulkan_windows.is_empty() {
+        // The process is terminating and a Vulkan fence/cancellation still
+        // cannot be proven complete. Do not run Rust Drop on resources that
+        // may remain referenced by the device; the OS reclaims them at exit.
+        core::mem::forget(retiring_vulkan_windows);
+    }
 }
 
 #[cfg(test)]
