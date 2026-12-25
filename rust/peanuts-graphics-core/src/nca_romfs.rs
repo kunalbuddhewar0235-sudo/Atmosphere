@@ -582,7 +582,7 @@ pub fn open_program_nca_romfs_from_owned_pfs0(
 ) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
     let archive = Pfs0Archive::parse(source.as_ref()).map_err(|_| NcaRomFsError::SourceChanged)?;
     open_program_nca_romfs_from_owned_package(
-        source, &archive, cnmt, catalog, prod_keys_contents, title_keys_contents, program_id_offset,
+        source.clone(), &archive, cnmt, catalog, prod_keys_contents, title_keys_contents, program_id_offset,
     )
 }
 
