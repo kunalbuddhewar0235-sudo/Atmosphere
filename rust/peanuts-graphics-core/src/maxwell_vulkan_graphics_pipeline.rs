@@ -750,7 +750,7 @@ pub struct StagedUniformBufferBinding {
 /// Validates every required constant-buffer bank against `uploads` and device
 /// limits, returning sorted staging placements starting at or after
 /// `base_offset` plus the total staging byte span required.
-pub pub(crate) fn plan_constant_buffer_uploads(
+pub(crate) fn plan_constant_buffer_uploads(
     required_cbufs: &BTreeMap<u8, u64>,
     uploads: &[GuestConstantBufferUpload<'_>],
     base_offset: u64,
