@@ -615,7 +615,11 @@ mod tests {
                 &section,
                 false,
             ).err(),
-            Some(NcaFsHeaderError::IntegrityNotVerified)
+            Some(NcaFsHeaderError::IntegrityVerificationFailed {
+                error_code: 20,
+                blocks_verified: 0,
+                mismatch_block_index: 0,
+            })
         );
     }
 
