@@ -2104,17 +2104,6 @@ mod android {
                 }
 
                 let depth_index = if let Some(depth_snapshot) = snapshot.depth.as_ref() {
-                    // Packed depth/stencil transfer splitting is not enabled
-                    // yet. Only depth-only D16 and D32 surfaces are accepted.
-                    if depth_snapshot.target.format.has_stencil
-                        || !depth_snapshot.target.format.has_depth
-                        || !matches!(
-                            depth_snapshot.target.format.vk_format,
-                            vk::Format::D16_UNORM | vk::Format::D32_SFLOAT
-                        )
-                    {
-                        return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
-                    }
                     let depth_features = unsafe {
                         self.instance.get_physical_device_format_properties(
                             self.physical_device, depth_snapshot.target.format.vk_format,
@@ -2126,6 +2115,20 @@ mod android {
                             | vk::FormatFeatureFlags::TRANSFER_DST,
                     ) {
                         return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                    }
+                    let (depth_plane, stencil_plane) = split_guest_depth_stencil_planes(
+                        depth_snapshot, first_color_extent.width, first_color_extent.height,
+                    ).map_err(unsubmitted)?;
+                    let draw_state = draw_resources[draw_index].as_ref().unwrap();
+                    if draw_state.depth_state.is_some_and(|state| {
+                        state.depth_test_enable || state.depth_write_enable
+                    }) && !depth_snapshot.target.format.has_depth {
+                        return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+                    }
+                    if draw_state.stencil_state.is_some_and(|state| state.enabled)
+                        && !depth_snapshot.target.format.has_stencil
+                    {
+                        return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
                     }
                     if let Some(index) = depths.iter().position(|entry| {
                         entry.snapshot.identity == depth_snapshot.identity
@@ -2141,38 +2144,55 @@ mod android {
                             depth_snapshot.content_revision,
                             first_color_extent,
                         ).map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
+
+                        let total_plane_bytes = depth_plane.as_ref().map_or(0, Vec::len)
+                            .checked_add(stencil_plane.as_ref().map_or(0, Vec::len))
+                            .ok_or_else(|| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
                         transfer_bytes_total = transfer_bytes_total
-                            .checked_add(depth_snapshot.linear_bytes.len())
+                            .checked_add(total_plane_bytes)
                             .filter(|total| *total <= MAX_GUEST_RENDER_TARGET_FRAME_TRANSFER_BYTES)
                             .ok_or_else(|| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
-                        let mut transfer = GuestRenderTargetTransferBuffer::new(
-                            Arc::clone(&self.device),
-                            &self.memory_properties,
-                            depth_snapshot.linear_bytes.len(),
-                        ).map_err(unsubmitted)?;
-                        transfer.write(&depth_snapshot.linear_bytes).map_err(unsubmitted)?;
+
+                        let depth_transfer = if let Some(bytes) = depth_plane.as_ref() {
+                            let mut transfer = GuestRenderTargetTransferBuffer::new(
+                                Arc::clone(&self.device),
+                                &self.memory_properties,
+                                bytes.len(),
+                            ).map_err(unsubmitted)?;
+                            transfer.write(bytes).map_err(unsubmitted)?;
+                            Some(transfer)
+                        } else {
+                            None
+                        };
+                        let stencil_transfer = if let Some(bytes) = stencil_plane.as_ref() {
+                            let mut transfer = GuestRenderTargetTransferBuffer::new(
+                                Arc::clone(&self.device),
+                                &self.memory_properties,
+                                bytes.len(),
+                            ).map_err(unsubmitted)?;
+                            transfer.write(bytes).map_err(unsubmitted)?;
+                            Some(transfer)
+                        } else {
+                            None
+                        };
                         depths.push(GuestDepthTargetFrameLease {
                             snapshot: depth_snapshot.clone(),
                             image,
-                            transfer,
+                            depth_transfer,
+                            stencil_transfer,
                         });
                         Some(depths.len() - 1)
                     }
                 } else {
+                    let draw_state = draw_resources[draw_index].as_ref().unwrap();
+                    if draw_state.depth_state.is_some_and(|state| {
+                        state.depth_test_enable || state.depth_write_enable
+                    }) || draw_state.stencil_state.is_some_and(|state| state.enabled) {
+                        return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+                    }
                     None
                 };
 
-                let draw_state = draw_resources[draw_index].as_ref().unwrap();
-                if draw_state.depth_state.is_some_and(|state| {
-                    state.depth_test_enable || state.depth_write_enable
-                }) && depth_index.is_none() {
-                    return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
-                }
-                if let Some(index) = depth_index {
-                    if depths[index].image.extent() != first_color_extent {
-                        return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
-                    }
-                }
                 draw_attachment_indices.push((color_indices, depth_index));
             }
 
