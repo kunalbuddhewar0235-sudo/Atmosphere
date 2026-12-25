@@ -2087,7 +2087,7 @@ mod android {
                 }
                 self.device.cmd_pipeline_barrier(
                     frame_sync.command_buffer,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TOP_OF_PIPE | vk::PipelineStageFlags::HOST,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[], &host_upload_barriers, &upload_barriers,
@@ -2272,7 +2272,7 @@ mod android {
                 }
                 self.device.cmd_pipeline_barrier(
                     frame_sync.command_buffer,
-                    attachment_stages,
+                    attachment_stages | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &[], &transfer_buffer_barriers, &readback_barriers,
