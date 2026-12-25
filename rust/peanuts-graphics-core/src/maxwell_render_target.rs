@@ -411,7 +411,7 @@ pub struct OwnedGuestRenderTargetFramebuffer {
     render_pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
     extent: vk::Extent2D,
-    color: Arc<OwnedGuestRenderTargetImage>,
+    colors: Vec<Arc<OwnedGuestRenderTargetImage>>,
     depth: Option<Arc<OwnedGuestRenderTargetImage>>,
 }
 
@@ -421,9 +421,26 @@ impl OwnedGuestRenderTargetFramebuffer {
         color: Arc<OwnedGuestRenderTargetImage>,
         depth: Option<Arc<OwnedGuestRenderTargetImage>>,
     ) -> Result<Self, RenderTargetTranslationError> {
-        let extent = color.extent();
+        Self::create_multiple(device, vec![color], depth)
+    }
+
+    /// Create a framebuffer for the complete Maxwell color-target array and
+    /// optional depth/stencil attachment. Target order is preserved so
+    /// fragment output location N maps to color target N.
+    pub fn create_multiple(
+        device: Arc<Device>,
+        colors: Vec<Arc<OwnedGuestRenderTargetImage>>,
+        depth: Option<Arc<OwnedGuestRenderTargetImage>>,
+    ) -> Result<Self, RenderTargetTranslationError> {
+        if colors.is_empty() || colors.len() > MAX_GUEST_COLOR_TARGETS {
+            return Err(RenderTargetTranslationError::NoColorTarget);
+        }
+        let extent = colors[0].extent();
         if extent.width == 0 || extent.height == 0
-            || !color.aspect().contains(vk::ImageAspectFlags::COLOR)
+            || colors.iter().any(|color| {
+                color.extent() != extent
+                    || !color.aspect().contains(vk::ImageAspectFlags::COLOR)
+            })
             || depth.as_ref().is_some_and(|target| {
                 target.extent() != extent
                     || !target.aspect().intersects(
@@ -434,19 +451,28 @@ impl OwnedGuestRenderTargetFramebuffer {
             return Err(RenderTargetTranslationError::InvalidColorExtent);
         }
 
-        let mut attachments = Vec::with_capacity(if depth.is_some() { 2 } else { 1 });
-        attachments.push(
-            vk::AttachmentDescription::default()
-                .format(color.format())
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
-        );
-        if let Some(depth_target) = depth.as_ref() {
+        let mut attachments = Vec::with_capacity(colors.len() + usize::from(depth.is_some()));
+        let mut color_references = Vec::with_capacity(colors.len());
+        for (index, color) in colors.iter().enumerate() {
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(color.format())
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            );
+            color_references.push(
+                vk::AttachmentReference::default()
+                    .attachment(index as u32)
+                    .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            );
+        }
+
+        let depth_reference = if let Some(depth_target) = depth.as_ref() {
             let has_stencil = depth_target.aspect().contains(vk::ImageAspectFlags::STENCIL);
             attachments.push(
                 vk::AttachmentDescription::default()
@@ -467,18 +493,20 @@ impl OwnedGuestRenderTargetFramebuffer {
                     .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                     .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             );
-        }
-        let color_reference = vk::AttachmentReference::default()
-            .attachment(0)
-            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-        let depth_reference = vk::AttachmentReference::default()
-            .attachment(1)
-            .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            Some(
+                vk::AttachmentReference::default()
+                    .attachment(colors.len() as u32)
+                    .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            )
+        } else {
+            None
+        };
+
         let mut subpass = vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(std::slice::from_ref(&color_reference));
-        if depth.is_some() {
-            subpass = subpass.depth_stencil_attachment(&depth_reference);
+            .color_attachments(&color_references);
+        if let Some(reference) = depth_reference.as_ref() {
+            subpass = subpass.depth_stencil_attachment(reference);
         }
         let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
             | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
@@ -510,8 +538,8 @@ impl OwnedGuestRenderTargetFramebuffer {
         let render_pass = unsafe { device.create_render_pass(&render_pass_info, None) }
             .map_err(|_| RenderTargetTranslationError::AllocationFailure)?;
 
-        let mut views = Vec::with_capacity(if depth.is_some() { 2 } else { 1 });
-        views.push(color.image_view());
+        let mut views = Vec::with_capacity(attachments.len());
+        views.extend(colors.iter().map(|color| color.image_view()));
         if let Some(depth_target) = depth.as_ref() {
             views.push(depth_target.image_view());
         }
@@ -528,14 +556,11 @@ impl OwnedGuestRenderTargetFramebuffer {
                 return Err(RenderTargetTranslationError::AllocationFailure);
             }
         };
-        Ok(Self { device, render_pass, framebuffer, extent, color, depth })
+        Ok(Self { device, render_pass, framebuffer, extent, colors, depth })
     }
 
-    /// Records explicit transitions from the caller-tracked layouts into the
-    /// attachment layouts required by this framebuffer. The caller must update
-    /// its layout tracking only after the command buffer is successfully
-    /// submitted; after fence completion the attachments remain in attachment
-    /// layouts because the render pass preserves those final layouts.
+    /// Explicitly transition every color attachment and the optional depth
+    /// attachment into the layouts expected by the LOAD render pass.
     ///
     /// # Safety
     /// command_buffer must be recording on a queue compatible with the images.
@@ -545,9 +570,6 @@ impl OwnedGuestRenderTargetFramebuffer {
         color_old_layout: vk::ImageLayout,
         depth_old_layout: Option<vk::ImageLayout>,
     ) -> Result<(), RenderTargetTranslationError> {
-        // LOAD attachments must already contain initialized guest data. A
-        // transition from UNDEFINED is deliberately rejected until the caller
-        // has uploaded the guest surface and established TRANSFER_DST_OPTIMAL.
         if color_old_layout == vk::ImageLayout::UNDEFINED {
             return Err(RenderTargetTranslationError::IncompleteColorTarget);
         }
@@ -577,28 +599,24 @@ impl OwnedGuestRenderTargetFramebuffer {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::AccessFlags::SHADER_READ,
             _ => vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
         };
-        let mut barriers = Vec::with_capacity(if self.depth.is_some() { 2 } else { 1 });
-        if color_old_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
-            barriers.push(
-                vk::ImageMemoryBarrier::default()
-                    .old_layout(color_old_layout)
-                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(self.color.image())
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .src_access_mask(source_access(color_old_layout))
-                    .dst_access_mask(
-                        vk::AccessFlags::COLOR_ATTACHMENT_READ
-                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    ),
-            );
+        let mut barriers = Vec::with_capacity(self.colors.len() + usize::from(self.depth.is_some()));
+        for color in &self.colors {
+            if color_old_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+                barriers.push(
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(color_old_layout)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(color.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1).layer_count(1))
+                        .src_access_mask(source_access(color_old_layout))
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+                );
+            }
         }
         if let (Some(depth), Some(old_layout)) = (self.depth.as_ref(), depth_old_layout) {
             if old_layout != vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
@@ -611,16 +629,12 @@ impl OwnedGuestRenderTargetFramebuffer {
                         .image(depth.image())
                         .subresource_range(vk::ImageSubresourceRange {
                             aspect_mask: depth.aspect(),
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
+                            base_mip_level: 0, level_count: 1,
+                            base_array_layer: 0, layer_count: 1,
                         })
                         .src_access_mask(source_access(old_layout))
-                        .dst_access_mask(
-                            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                        ),
+                        .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
                 );
             }
         }
@@ -631,9 +645,7 @@ impl OwnedGuestRenderTargetFramebuffer {
                     vk::PipelineStageFlags::ALL_COMMANDS,
                     attachment_stages,
                     vk::DependencyFlags::BY_REGION,
-                    &[],
-                    &[],
-                    &barriers,
+                    &[], &[], &barriers,
                 );
             }
         }
@@ -643,8 +655,15 @@ impl OwnedGuestRenderTargetFramebuffer {
     pub fn render_pass(&self) -> vk::RenderPass { self.render_pass }
     pub fn framebuffer(&self) -> vk::Framebuffer { self.framebuffer }
     pub fn extent(&self) -> vk::Extent2D { self.extent }
-    pub fn color_target(&self) -> &Arc<OwnedGuestRenderTargetImage> { &self.color }
-    pub fn depth_target(&self) -> Option<&Arc<OwnedGuestRenderTargetImage>> { self.depth.as_ref() }
+    pub fn color_target(&self) -> &Arc<OwnedGuestRenderTargetImage> {
+        &self.colors[0]
+    }
+    pub fn color_targets(&self) -> &[Arc<OwnedGuestRenderTargetImage>] {
+        &self.colors
+    }
+    pub fn depth_target(&self) -> Option<&Arc<OwnedGuestRenderTargetImage>> {
+        self.depth.as_ref()
+    }
 }
 
 impl Drop for OwnedGuestRenderTargetFramebuffer {
