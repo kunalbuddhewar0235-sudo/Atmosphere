@@ -962,6 +962,23 @@ pub fn compute_pipeline_cache_key_full_with_formats(
     depth_state: Option<GraphicsPipelineDepthState>,
     depth_format: Option<vk::Format>,
 ) -> [u8; 32] {
+    compute_pipeline_cache_key_full_with_formats_and_stencil(
+        compatibility_key, color_formats, vertex_shader_digest, fragment_shader_digest,
+        uniform_bindings, texture_slots, depth_state, depth_format, None,
+    )
+}
+
+pub fn compute_pipeline_cache_key_full_with_formats_and_stencil(
+    compatibility_key: u64,
+    color_formats: &[vk::Format],
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+    depth_state: Option<GraphicsPipelineDepthState>,
+    depth_format: Option<vk::Format>,
+    stencil_state: Option<GraphicsPipelineStencilState>,
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
     hash.update(&compatibility_key.to_le_bytes());
@@ -988,6 +1005,21 @@ pub fn compute_pipeline_cache_key_full_with_formats(
         Some(ds) => {
             hash.update(&[1u8, u8::from(ds.depth_test_enable), u8::from(ds.depth_write_enable)]);
             hash.update(&ds.compare_op.as_raw().to_le_bytes());
+        }
+        None => hash.update(&[0u8]),
+    }
+    match stencil_state {
+        Some(stencil) => {
+            hash.update(&[1u8, u8::from(stencil.enabled), u8::from(stencil.two_sided)]);
+            for face in [stencil.front, stencil.back] {
+                hash.update(&face.fail_op.to_le_bytes());
+                hash.update(&face.pass_op.to_le_bytes());
+                hash.update(&face.depth_fail_op.to_le_bytes());
+                hash.update(&face.compare_op.to_le_bytes());
+                hash.update(&face.compare_mask.to_le_bytes());
+                hash.update(&face.write_mask.to_le_bytes());
+                hash.update(&face.reference.to_le_bytes());
+            }
         }
         None => hash.update(&[0u8]),
     }
