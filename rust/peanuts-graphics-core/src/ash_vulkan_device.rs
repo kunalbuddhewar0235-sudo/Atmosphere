@@ -2656,6 +2656,10 @@ mod android {
         fn drop(&mut self) {
             unsafe {
                 let device_idle = self.device.device_wait_idle().is_ok();
+                // Guest images, framebuffers and mapped transfer buffers must
+                // not outlive the VkDevice. On normal shutdown the device-idle
+                // wait proves that all transfer/readback commands have retired.
+                drop(self.guest_render_target_in_flight.take());
                 // Retire the device-owned native guest resources before destroying
                 // their VkDevice. On device loss, abandon wrappers without issuing
                 // further dispatch calls; VkDevice teardown reclaims native memory.
