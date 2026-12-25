@@ -401,3 +401,15 @@ This file records verified repository state and explicit gaps; it is not evidenc
     - D-pad / `A` / `X` / `Y` / `Back` navigation when no title session is active and overlay handling.
   - `app/src/main/java/org/peanuts/atmosphere/MainActivity.kt` (`+102 / -1`, zero backend logic modified): mounts `SwitchHomeView`, routes actions to existing SAF/Turnip/shell/session handlers, mirrors live status `TextView`s via a coalesced `TextWatcher`, delegates keys only when `authenticatedTitleSessionHandle <= 0L`, and pauses/resumes animations in `onPause()`/`onResume()`/`onDestroy()`.
 - **Validation:** delimiter balance and diff-stat verified locally; no `kotlinc`/`gradle` installed on this VM, so full Kotlin compilation, Rust/NDK build, and ARM64 debug APK assembly run in GitHub Actions CI.
+
+## Step 10a multi-channel `audren:u` mixer, 5.1 downmix, DSP effects, and submix graph — 2026-12-25
+
+- **Branch:** `rust/step-10a-audren-multich-submix-dsp` (stacked on `548878a7` / PR #447, targeting `android/accelerated-integration-staging`).
+- **Changes (pure Rust, zero new crates, zero guessed binary offsets):**
+  - `rust/peanuts-graphics-core/src/audren_mixer.rs`:
+    - Multi-channel voice decoding (`decode_wavebuf_channels()`): deinterleaves `PCM8`/`16`/`24`/`32`/`Float` across `1..=6` channels (keeping `ADPCM` mono with anchored initial context), tracks per-channel 2-stage Q14 biquad filter state (`biquads: [[BiquadState; 2]; 6]`), and resolves all `channel_ids[0..ch_count]` at the verified `voff + 0x140 + ci * 4` offset (with finite-gain guards).
+    - Multi-channel device-sink stereo fold-down (`fold_down_device_sink_stereo()`): reads `1..=6` input indices from the verified `soff + 0x20 + 0x100` / `0x104 + ci` fields with ITU-R BS.775 -3 dB center/surround downmix.
+    - `soft_limit_i16()`: linear up to `±0.9` full scale, smooth rational saturation above `±0.9` so loud multi-voice / 5.1 sums never harsh-clip.
+    - Typed pure-Rust audio graph & DSP building blocks ready for revision-verified wire parsing: `SubmixGraphNode`, `sort_submix_order()` (Kahn's DAG sort rejecting cycles honestly), `route_submix_matrix()` (overlap-safe 24×24 matrix mixing), `apply_splitter_route()`, `DelayEffect` (bounded `<= 48_000`-sample feedback ring), `LimiterEffect` (peak envelope follower), and `CircularBufferSink` (wrap-around `GuestMemory` ring writer).
+- **Validation:** host `cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --offline --locked --lib -- --quiet` passed (`1097 passed; 0 failed`, `0.48s`, exact 18 pre-existing warnings, zero new warnings), including 4 new Step 10a tests (swapped-channel stereo routing, 5.1 downmix + soft limiter, submix DAG/cycle/24×24 matrix/splitter, delay/limiter/`CircularBufferSink` wrap-around).
+- **Honest scope boundary:** Binary wire offsets for submix fields inside `AudioRendererMixInfoIn` beyond `volume`, `EffectInfoIn`, `SplitterIn`, and `CircularBufferSinkInfoIn` remain behind typed Rust APIs rather than guessed offsets until verified per revision (REV1..REV9) against headers or real title captures.
