@@ -88,6 +88,62 @@ impl GraphicsPipelineDepthState {
     }
 }
 
+/// One Maxwell stencil-face operation state, stored as raw Vulkan enum values
+/// so pipeline cache keys can include every face mask/reference field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GraphicsStencilFaceState {
+    pub fail_op: u32,
+    pub pass_op: u32,
+    pub depth_fail_op: u32,
+    pub compare_op: u32,
+    pub compare_mask: u32,
+    pub write_mask: u32,
+    pub reference: u32,
+}
+
+impl GraphicsStencilFaceState {
+    fn to_vk(self) -> vk::StencilOpState {
+        vk::StencilOpState::default()
+            .fail_op(vk::StencilOp::from_raw(self.fail_op as i32))
+            .pass_op(vk::StencilOp::from_raw(self.pass_op as i32))
+            .depth_fail_op(vk::StencilOp::from_raw(self.depth_fail_op as i32))
+            .compare_op(vk::CompareOp::from_raw(self.compare_op as i32))
+            .compare_mask(self.compare_mask)
+            .write_mask(self.write_mask)
+            .reference(self.reference)
+    }
+}
+
+/// Maxwell front/back stencil test state captured from the same draw's
+/// render-target state. `two_sided=false` mirrors the front state to back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GraphicsPipelineStencilState {
+    pub enabled: bool,
+    pub two_sided: bool,
+    pub front: GraphicsStencilFaceState,
+    pub back: GraphicsStencilFaceState,
+}
+
+impl GraphicsPipelineStencilState {
+    pub fn from_guest(description: &crate::maxwell_render_target::GuestStencilDescription) -> Self {
+        let convert = |face: vk::StencilOpState| GraphicsStencilFaceState {
+            fail_op: face.fail_op.as_raw() as u32,
+            pass_op: face.pass_op.as_raw() as u32,
+            depth_fail_op: face.depth_fail_op.as_raw() as u32,
+            compare_op: face.compare_op.as_raw() as u32,
+            compare_mask: face.compare_mask,
+            write_mask: face.write_mask,
+            reference: face.reference,
+        };
+        Self {
+            enabled: description.enabled,
+            two_sided: description.two_sided,
+            front: convert(description.front),
+            back: convert(description.back),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GraphicsDeviceLimits {
     pub max_vertex_input_attributes: u32,
@@ -845,6 +901,7 @@ pub struct FrameDrawResourceBinding<'a> {
     pub constant_buffers: &'a [GuestConstantBufferUpload<'a>],
     pub textures: &'a [GuestSampledTextureBinding],
     pub depth_state: Option<GraphicsPipelineDepthState>,
+    pub stencil_state: Option<GraphicsPipelineStencilState>,
 }
 
 
