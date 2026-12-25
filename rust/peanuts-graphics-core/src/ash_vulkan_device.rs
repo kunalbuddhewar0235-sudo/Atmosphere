@@ -1551,6 +1551,8 @@ mod android {
                         for tex in &res.textures {
                             let (image_view, _format, _mips) = cache
                                 .get_or_upload_image_2d(
+                                    tex.session_identity,
+                                    tex.source_identity,
                                     tex.tic_words,
                                     tex.content_revision,
                                     &tex.guest_bytes,
