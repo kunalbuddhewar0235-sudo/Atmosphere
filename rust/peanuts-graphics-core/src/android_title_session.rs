@@ -1646,6 +1646,66 @@ pub unsafe extern "C" fn peanuts_title_session_guest_memory_revision(
     }
 }
 
+/// Fast header-only title readiness probe (no multi-GB SHA-256 hashing).
+/// Takes ownership of `owned_fd` and writes UTF-8 JSON into `output`.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_verify_title_readiness_pfs0_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_len.is_null() {
+        unsafe { out_len.write(0) };
+    }
+    if owned_fd < 0 {
+        return TITLE_SESSION_INVALID_FD;
+    }
+    let file = unsafe { File::from_raw_fd(owned_fd) };
+    if output.is_null()
+        || output_capacity == 0
+        || out_len.is_null()
+        || prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+    {
+        drop(file);
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+    let source = match FileSource::from_file(file) {
+        Ok(s) => s,
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let json = crate::title_program_loader::inspect_title_program_readiness_pfs0_json(
+        &source,
+        prod_key_bytes,
+        title_key_bytes,
+    );
+    let bytes = json.as_bytes();
+    let copy_len = bytes.len().min(output_capacity);
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), output, copy_len);
+        out_len.write(copy_len);
+    }
+    if copy_len < bytes.len() {
+        TITLE_SESSION_INVALID_ARGUMENT
+    } else {
+        TITLE_SESSION_OK
+    }
+}
+
 /// Add a per-title GPU virtual-address region.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_add_gpu_va_region(

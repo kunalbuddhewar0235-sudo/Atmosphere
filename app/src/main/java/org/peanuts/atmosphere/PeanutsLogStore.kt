@@ -171,7 +171,7 @@ object PeanutsLogStore {
         appendLine("[REQUIRED FILES STATUS]")
         appendLine(requiredFilesSummary)
         appendLine()
-        appendLine("[RUN ALL TESTS SUMMARY]")
+        appendLine("[GAMEPLAY READINESS CHECK (ALL-IN-ONE)]")
         appendLine(latestTestSummaryText.ifBlank { "Not run in this session yet." })
         if (latestTestReportJson.isNotBlank()) {
             appendLine()

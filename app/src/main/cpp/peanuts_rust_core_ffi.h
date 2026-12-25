@@ -878,3 +878,12 @@ static_assert(offsetof(PeanutsMaxwellDrawValidationResult, index_start_address) 
               "Rust Maxwell draw-validation result offset mismatch");
 
 extern "C" std::uint64_t peanuts_title_session_active_handle() noexcept;
+extern "C" std::int32_t peanuts_verify_title_readiness_pfs0_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* out_len) noexcept;

@@ -22,13 +22,13 @@ use crate::{
     nca_fs_header::{
         NcaEncryptionType, NcaFsType, NcaHashType, NcaMetadataHashType, NCA_SECTOR_SIZE,
     },
+    nca_filesystem::resolve_package_title_key_with_source,
     nca_header_signature::{verify_production_nca_header_sign1, NcaHeaderSign1Error},
     nca_prod_keys::{parse_header_key_safe, parse_key_area_access_key_safe},
-    nca_title_keys::resolve_title_key,
     package::{pfs0::Pfs0Archive, ReadAt, SourceReadError},
     romfs::{RomFsError, RomFsSource, MAX_ROMFS_READ_BYTES},
     sha256,
-    title_program_loader::CNMT_CONTENT_TYPE_PROGRAM,
+    title_program_loader::{select_program_record, NCA_CONTENT_TYPE_PROGRAM},
 };
 use zeroize::Zeroize;
 
@@ -531,13 +531,24 @@ impl RomFsSource for NcaRomFsSource {
 
 fn unwrap_ctr_key(
     decrypted: &DecryptedNcaHeader,
+    package: Option<&Pfs0Archive<'_>>,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
 ) -> Result<SecretKey16, NcaRomFsError> {
     if decrypted.metadata.has_rights_id != 0 {
-        let title_keys = title_keys_contents.ok_or(NcaRomFsError::RightsIdRequiresTitleKey)?;
-        resolve_title_key(title_keys, &decrypted.metadata.rights_id)
-            .map_err(|_| NcaRomFsError::TitleKeyLookup)
+        resolve_package_title_key_with_source(
+            package,
+            &decrypted.metadata.rights_id,
+            prod_keys_contents,
+            title_keys_contents,
+        )
+        .map(|(key, _)| key)
+        .map_err(|err| match err {
+            crate::nca_filesystem::NcaFilesystemOpenError::RightsIdRequiresTitleKey => {
+                NcaRomFsError::RightsIdRequiresTitleKey
+            }
+            _ => NcaRomFsError::TitleKeyLookup,
+        })
     } else {
         // Match Atmosphère pkg1 generation mapping: max(user_generation - 1, 0).
         let key_area_key_slot = decrypted.metadata.proper_key_generation.saturating_sub(1);
@@ -569,11 +580,8 @@ pub fn open_program_nca_romfs_from_owned_pfs0(
     title_keys_contents: Option<&[u8]>,
     program_id_offset: u8,
 ) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
-    let record = cnmt
-        .content_records()
-        .iter()
-        .find(|r| r.content_type == CNMT_CONTENT_TYPE_PROGRAM && r.id_offset == program_id_offset)
-        .ok_or(NcaRomFsError::MissingProgramRecord)?;
+    let record = select_program_record(cnmt, program_id_offset)
+        .map_err(|_| NcaRomFsError::MissingProgramRecord)?;
     let catalog_entry = catalog
         .find_content(&record.content_id)
         .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
@@ -590,7 +598,7 @@ pub fn open_program_nca_romfs_from_owned_pfs0(
             .ok_or(NcaRomFsError::SectionRangeInvalid)?;
         (abs, pfs0_entry.size)
     };
-    let nca = OwnedRangeReadAt::new(source, nca_abs_offset, pfs0_size)?;
+    let nca = OwnedRangeReadAt::new(source.clone(), nca_abs_offset, pfs0_size)?;
 
     let header_key =
         parse_header_key_safe(prod_keys_contents).map_err(NcaRomFsError::HeaderKeyParse)?;
@@ -602,10 +610,11 @@ pub fn open_program_nca_romfs_from_owned_pfs0(
     let decrypted = dec_res.map_err(NcaRomFsError::HeaderCrypto)?;
     let _sign1 = verify_production_nca_header_sign1(&decrypted.plaintext[..0x400])
         .map_err(NcaRomFsError::HeaderSign1)?;
-    if decrypted.metadata.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+    if decrypted.metadata.content_type != NCA_CONTENT_TYPE_PROGRAM {
         return Err(NcaRomFsError::UnsupportedFsType);
     }
 
+    let archive = Pfs0Archive::parse(source.as_ref()).map_err(|_| NcaRomFsError::SourceChanged)?;
     for fs_idx in 0..decrypted.metadata.file_systems.len() {
         let info = decrypted.metadata.file_systems[fs_idx];
         if info.start_sector == 0 || info.end_sector <= info.start_sector {
@@ -627,7 +636,7 @@ pub fn open_program_nca_romfs_from_owned_pfs0(
         let ctr_key = match fs_meta.encryption_type {
             NcaEncryptionType::None => None,
             NcaEncryptionType::AesCtr => Some((
-                unwrap_ctr_key(&decrypted, prod_keys_contents, title_keys_contents)?,
+                unwrap_ctr_key(&decrypted, Some(&archive), prod_keys_contents, title_keys_contents)?,
                 fs_meta.aes_ctr_upper_iv,
             )),
             other => return Err(NcaRomFsError::UnsupportedEncryption(other as u8)),

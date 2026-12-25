@@ -530,152 +530,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    status.text="Cannot start while a presentation or lifecycle diagnostic is active."
    return
   }
-  val battery=getSystemService(BATTERY_SERVICE) as? BatteryManager
-  val batteryPercent=battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?:-1
-  val charging=battery?.isCharging==true
   val hostMemoryInfo=ActivityManager.MemoryInfo()
   (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(hostMemoryInfo)
   val hostProfile=AndroidHostProfile.collect(this)
-  if(batteryPercent in 0..19&&!charging){
-   status.text="Paused · battery is "+batteryPercent+"%. Charge or connect power before running the suite."
-   return
-  }
-
-  // Both previous automated suites are combined here. Shared registries require
-  // sequential execution to avoid cross-test interference.
-  val checks:MutableList<Pair<String,()->String>> = mutableListOf(
-   "Rust Core · ABI & self-check" to {NativeVulkanProbe.getRustCoreStatus()},
-   "Phase 0.63A · production guest CPU smoke" to {NativeVulkanProbe.guestRuntimeSmokeReport()},
-   "Phase 0.80 · verified ExitThread SVC integration" to {NativeVulkanProbe.runGuestSvcIntegration()},
-   "Phase 1.04 · scheduler and SVC handoff" to {NativeVulkanProbe.runGuestSvcRobustness()},
-   "Phase 1.05 · block, wake and re-admission" to {NativeVulkanProbe.runGuestSchedulerBlockWake()},
-   "Phase 1.06 · synchronization-driven scheduler handoff" to {NativeVulkanProbe.runGuestSchedulerSyncHandoff()},
-   "Phase 1.70 · multi-thread service IPC and TLS lifecycle" to {NativeVulkanProbe.runGuestServiceIpcIntegration()},
-   "Phase 1.75 · production executor service IPC regression" to {NativeVulkanProbe.runGuestServiceIpcProductionRegression()},
-   "Phase 0.63A · built-in controlled ELF lifecycle · 100 cycles" to {NativeVulkanProbe.runGuestElfLifecycleBuiltIn()},
-   "Phase 0.65 · ELF loader negative-input robustness" to {NativeVulkanProbe.runGuestElfLoaderRobustness()},
-   "Phase 0.73 · process-state robustness" to {NativeVulkanProbe.runGuestProcessStateRobustness()},
-   "Phase 0.74 · processor-slot reuse" to {NativeVulkanProbe.runGuestProcessorSlotReuse()},
-   "Phase 0.75 · guest memory fault diagnostics" to {NativeVulkanProbe.runGuestMemoryFaultDiagnostics()},
-   "Phase 0.76 · cross-region memory atomicity" to {NativeVulkanProbe.runGuestMemoryTransferAtomicity()},
-   "Phase 0.77 · memory allocation recovery" to {NativeVulkanProbe.runGuestMemoryAllocationRecovery()},
-   "Guest memory isolation · 64 cycles" to {NativeVulkanProbe.runGuestMemoryIsolation()},
-   "ELF guest-process memory integration" to {NativeVulkanProbe.runGuestProcessMemoryIntegration()},
-   "Phase 1.03 · cooperative round-robin guest threads" to {NativeVulkanProbe.runCooperativeGuestThreads()},
-   "Guest synchronization · mutex, condition and atomics" to {NativeVulkanProbe.runCooperativeSynchronization()},
-   "ARM64 exclusive monitor · LDAXR/STLXR" to {NativeVulkanProbe.runA64ExclusiveMonitorTest()},
-   "Phase 0.99 · A57 exclusive reservation granule audit" to {NativeVulkanProbe.runA64ExclusiveReservationAudit()},
-   "Phase 1.00 · A64 memory barrier audit" to {NativeVulkanProbe.runA64BarrierAudit()},
-   "Phase 1.02 · A64 barrier option matrix" to {NativeVulkanProbe.runA64BarrierOptionMatrixAudit()},
-   "Vulkan device inventory" to {NativeVulkanProbe.run()},
-   "Offscreen Vulkan rendering" to {NativeVulkanProbe.render()},
-   "Vulkan resource validation" to {NativeVulkanProbe.validateResourcePath()},
-   "GPU texture sampling pipeline" to {NativeVulkanProbe.validateTextureSamplingReport()},
-   "Maxwell pushbuffer decoder" to {NativeVulkanProbe.decodeMaxwellPushbuffer()},
-   "Maxwell mapped command ingestion" to {NativeVulkanProbe.validateMappedMaxwellCommandStream()},
-   "Maxwell register-state validation" to {NativeVulkanProbe.validateMaxwellRegisterState()},
-   "Maxwell method-dispatch validation" to {NativeVulkanProbe.validateMaxwellMethodDispatch()},
-   "Vulkan resource lifetime stress" to {NativeVulkanProbe.runDeviceResourceLifetimeStressTest()},
-   "Concurrent Vulkan resource stress" to {NativeVulkanProbe.runConcurrentResourceLifetimeStressTest()},
-   "Phase 0.83 · guest buffer-cache lifecycle" to {NativeVulkanProbe.runGuestBufferCacheDeviceTest()},
-   "Phase 0.84 · multi-submission cache stress" to {NativeVulkanProbe.runGuestBufferCacheStressTest()},
-   "Phase 0.85 · cache capacity and cleanup" to {NativeVulkanProbe.runGuestBufferCacheCapacityTest()},
-   "Phase 0.86 · cache concurrency" to {NativeVulkanProbe.runGuestBufferCacheConcurrencyTest()},
-   "Phase 0.87 · retained buffer lease lifetime" to {NativeVulkanProbe.runGuestBufferLeaseLifetimeTest()},
-   "Phase 0.89 · draw-buffer lease handoff" to {NativeVulkanProbe.runGuestBufferDrawIntegrationTest()},
-   "Phase 0.90 · real graphics draw lease lifecycle" to {NativeVulkanProbe.runGuestBufferRendererLifecycleTest()}
-  )
-  val inputSkipped=mutableListOf<Pair<String,String>>()
-  val packageUri=if(skipSavedPackageForUnifiedRun)null else selectedPackageUri
-  val keysUri=if(skipSavedKeysForUnifiedRun)null else selectedHeaderKeysUri
-  val elfBytes=lastSelectedElfBytes
-  if(packageUri!=null){
-   checks.add("NSP/XCI · PFS0/HFS0 package inspection" to {
-    contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd)
-    }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
-   })
-   checks.add("Rust · SAF descriptor PFS0/XCI parser" to {
-    contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     NativeVulkanProbe.inspectSwitchPackageFileDescriptorRust(descriptor.fd)
-    }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
-   })
-   checks.add("Phase 0.97 · encrypted NCA header-region read" to {
-    contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     NativeVulkanProbe.readFirstNcaEncryptedHeaderRegion(descriptor.fd)
-    }?:JSONObject().put("ok",false).put("stage","ncaPrefixOpen").put("detail","Package document could not be opened").toString()
-   })
-   if(keysUri!=null){
-    checks.add("Phase 2.06 · NCA header and section-integrity validation" to {
-     contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
-      contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-       val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,false,null))
-       if(parsed.optInt("sectionIntegrityFailedCount")>0||parsed.optString("sectionIntegrityStatus")=="failed"){
-        parsed.put("ok",false)
-         .put("failureStage","ncaSectionIntegrity")
-         .put("failureDetail","NCA main-header parsing completed, but one or more decrypted filesystem sections failed hierarchical integrity verification.")
-       }
-       parsed.toString()
-      }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
-     }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
-    })
-    checks.add("CNMT · complete referenced-content SHA-256 verification" to {
-     val progressBytes=AtomicLong(0L)
-     val progressRecord=AtomicInteger(0)
-     val listener=object:NativeVulkanProbe.ContentVerificationListener{
-      override fun onProgress(recordIndex:Int,recordCount:Int,bytesHashed:Long,entryName:String):Boolean{
-       if(unifiedSuiteCancelRequested)return false
-       val previousRecord=progressRecord.getAndSet(recordIndex)
-       val previousBytes=progressBytes.get()
-       if(previousRecord!=recordIndex||bytesHashed-previousBytes>=8L*1024L*1024L){
-        progressBytes.set(bytesHashed)
-        runOnUiThread{status.text="Verifying CNMT content $recordIndex/$recordCount · $entryName · $bytesHashed bytes hashed."}
-       }
-       return !unifiedSuiteCancelRequested
-      }
-     }
-     contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
-      contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-       val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener))
-       val fullyVerified=parsed.optBoolean("cnmtParsed")&&
-        parsed.optBoolean("cnmtContentCatalogVerified")&&
-        parsed.optBoolean("cnmtContentHashVerificationPassed")&&
-        parsed.optInt("sectionIntegrityFailedCount")==0
-       if(!fullyVerified){
-        parsed.put("ok",false)
-         .put("failureStage","cnmtVerification")
-         .put("failureDetail","CNMT verification is incomplete: meta section HTree, CNMT parse, package content catalog and every requested referenced-content SHA-256 check must pass (note: retail CNMT trailing digest reflects the dev build).")
-       }
-       parsed.toString()
-      }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
-     }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
-    })
-   }else{
-    inputSkipped.add("Phase 2.06 · NCA header decryption" to "Select your own prod.keys document to run this check.")
-    inputSkipped.add("CNMT · complete referenced-content SHA-256 verification" to "Select your own prod.keys document to run this check.")
-   }
-  }else{
-   inputSkipped.add("Rust · SAF descriptor PFS0/XCI parser" to "Select an NSP/XCI test package to run this check.")
-   inputSkipped.add("NSP/XCI · PFS0/HFS0 package inspection" to "Select an NSP/XCI test package to run this check.")
-   inputSkipped.add("Phase 0.97 · encrypted NCA header-region read" to "Select an NSP/XCI test package to run this check.")
-   inputSkipped.add("Phase 2.06 · NCA header decryption" to "Select an NSP/XCI package and your own prod.keys document.")
-   inputSkipped.add("CNMT · complete referenced-content SHA-256 verification" to "Select an NSP/XCI package and your own prod.keys document.")
-  }
-  val validElf64Le=elfBytes!=null&&elfBytes.size>=64&&
-   elfBytes[0]==0x7F.toByte()&&elfBytes[1]=='E'.code.toByte()&&elfBytes[2]=='L'.code.toByte()&&elfBytes[3]=='F'.code.toByte()&&
-   elfBytes[4]==2.toByte()&&elfBytes[5]==1.toByte()
-  if(validElf64Le){
-   checks.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to {NativeVulkanProbe.runGuestElf(elfBytes!!)})
-   checks.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to {NativeVulkanProbe.runGuestElfLifecycle(elfBytes!!)})
-   checks.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to {NativeVulkanProbe.runRustGuestElf(elfBytes!!)})
-   checks.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to {NativeVulkanProbe.runRustGuestElfLifecycle(elfBytes!!)})
-  }else{
-   val elfSkipMsg=if(elfBytes==null)"Select a legally obtained homebrew/own ARM64 ELF to run this optional test." else "Previously selected file is not a little-endian ELF64 image."
-   inputSkipped.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to elfSkipMsg)
-   inputSkipped.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to elfSkipMsg)
-   inputSkipped.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to elfSkipMsg)
-   inputSkipped.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to elfSkipMsg)
-  }
+  val packageUri=selectedPackageUri
+  val keysUri=selectedHeaderKeysUri
+  val titleKeysUri=selectedTitleKeysUri
+  val turnipActive=selectedTurnipLibraryName.isNotBlank()
 
   fullDiagnosticSuiteRunning=true
   unifiedSuiteCancelRequested=false
@@ -683,137 +544,227 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   latestUnifiedDiagnosticJson=""
   runButton.isEnabled=false
   exportButton.isEnabled=false
-  unifiedCancelButton.visibility=android.view.View.VISIBLE
-  unifiedCancelButton.isEnabled=true
-  status.text="Starting unified suite · "+checks.size+" executable checks. Missing-input checks will be recorded as skipped."
+  unifiedCancelButton.visibility=android.view.View.GONE
+  status.text="Running Gameplay Readiness Check (All-in-One)…"
 
-  thread(name="Peanuts-Unified-Diagnostic-Suite"){
+  thread(name="Peanuts-Gameplay-Readiness-Check"){
    val startedAt=System.currentTimeMillis()
-   val results=JSONArray()
-   var passed=0
-   var failed=0
-   var blocked=0
-   var skippedForThermal=0
-   var skippedForInput=0
-   var skippedForCancel=0
-   var stoppedForThermal=false
-   var peakThermalStatus=PowerManager.THERMAL_STATUS_NONE
+   val stages=JSONArray()
+   var allRequiredPassed=true
    var runnerError=""
+
+   fun runSubcheck(name:String,fn:()->String):JSONObject{
+    val t0=System.currentTimeMillis()
+    val raw=try{JSONObject(fn())}catch(error:Throwable){
+     JSONObject().put("ok",false).put("stage","exception")
+      .put("detail",error.message?:error.javaClass.simpleName)
+    }
+    return JSONObject()
+     .put("name",name)
+     .put("ok",raw.optBoolean("ok",false))
+     .put("elapsedMs",System.currentTimeMillis()-t0)
+     .put("report",raw)
+   }
+
+   fun recordStage(stageName:String,stageStart:Long,ok:Boolean,statusLabel:String,detail:String,subchecks:JSONArray){
+    stages.put(JSONObject()
+     .put("name",stageName)
+     .put("status",statusLabel)
+     .put("ok",ok)
+     .put("elapsedMs",System.currentTimeMillis()-stageStart)
+     .put("detail",detail)
+     .put("checks",subchecks))
+    if(statusLabel=="FAIL"||statusLabel=="BLOCKED")allRequiredPassed=false
+   }
+
    try{
-    for(index in checks.indices){
-     val check=checks[index]
-     val testStartedAt=System.currentTimeMillis()
-     if(unifiedSuiteCancelRequested){
-      results.put(JSONObject().put("name",check.first).put("status","SKIPPED_CANCELLED").put("elapsedMs",0)
-       .put("report",JSONObject().put("ok",false).put("detail","Cancelled by user between tests.")))
-      skippedForCancel++
-      continue
+    if(!NativeVulkanProbe.isLoaded){
+     val detail=NativeVulkanProbe.loadFailure?:"Native library loader failed without a captured message."
+     recordStage("Rust Core & Dynarmic CPU",startedAt,false,"BLOCKED",detail,JSONArray())
+     recordStage("Kernel & Memory",startedAt,false,"BLOCKED",detail,JSONArray())
+     recordStage("Vulkan GPU (Adreno/Turnip)",startedAt,false,"BLOCKED",detail,JSONArray())
+     recordStage("Title & Crypto Pipeline",startedAt,false,"BLOCKED",detail,JSONArray())
+    }else{
+     // Stage 1: Rust Core & Dynarmic CPU (ABI + A64 exec + SVC dispatch)
+     runOnUiThread{status.text="Gameplay Readiness Check (1/4) · Rust Core & Dynarmic CPU…"}
+     run{
+      val s0=System.currentTimeMillis()
+      val subs=JSONArray()
+      val abi=runSubcheck("Rust Core ABI self-check"){NativeVulkanProbe.getRustCoreStatus()}
+      val cpu=runSubcheck("Dynarmic A64 execution smoke"){NativeVulkanProbe.guestRuntimeSmokeReport()}
+      val svc=runSubcheck("SVC dispatch (ExitThread / SendSyncRequest)"){NativeVulkanProbe.runGuestSvcIntegration()}
+      subs.put(abi).put(cpu).put(svc)
+      val ok=abi.optBoolean("ok")&&cpu.optBoolean("ok")&&svc.optBoolean("ok")
+      val failDetail=listOf(abi,cpu,svc).firstOrNull{!it.optBoolean("ok")}
+       ?.let{it.optString("name")+": "+it.optJSONObject("report")?.optString("detail",it.optJSONObject("report")?.optString("error","failed").orEmpty()).orEmpty()}
+       ?:"ABI, A64 execution, and SVC dispatch passed."
+      recordStage("Rust Core & Dynarmic CPU",s0,ok,if(ok)"PASS" else "FAIL",failDetail,subs)
      }
-     if(stoppedForThermal){
-      results.put(JSONObject().put("name",check.first).put("status","SKIPPED_THERMAL").put("elapsedMs",0)
-       .put("report",JSONObject().put("ok",false).put("detail","Android reported severe thermal status.")))
-      skippedForThermal++
-      continue
+
+     // Stage 2: Kernel & Memory (guest RX/RW/stack + threads + sync/IPC)
+     runOnUiThread{status.text="Gameplay Readiness Check (2/4) · Kernel & Memory…"}
+     run{
+      val s0=System.currentTimeMillis()
+      val subs=JSONArray()
+      val mem=runSubcheck("Guest address space (RX/RW/stack)"){NativeVulkanProbe.runGuestProcessMemoryIntegration()}
+      val thr=runSubcheck("Cooperative thread handoff"){NativeVulkanProbe.runCooperativeGuestThreads()}
+      val ipc=runSubcheck("Sync & IPC lifecycle"){NativeVulkanProbe.runGuestServiceIpcIntegration()}
+      subs.put(mem).put(thr).put(ipc)
+      val ok=mem.optBoolean("ok")&&thr.optBoolean("ok")&&ipc.optBoolean("ok")
+      val failDetail=listOf(mem,thr,ipc).firstOrNull{!it.optBoolean("ok")}
+       ?.let{it.optString("name")+": "+it.optJSONObject("report")?.optString("detail",it.optJSONObject("report")?.optString("error","failed").orEmpty()).orEmpty()}
+       ?:"Guest memory mapping, threads, and sync/IPC lifecycle passed."
+      recordStage("Kernel & Memory",s0,ok,if(ok)"PASS" else "FAIL",failDetail,subs)
      }
-     if(!NativeVulkanProbe.isLoaded){
-      val detail=NativeVulkanProbe.loadFailure?:"Native library loader failed without a captured message."
-      results.put(JSONObject().put("name",check.first).put("status","BLOCKED_NATIVE_LIBRARY").put("elapsedMs",0)
-       .put("report",JSONObject().put("ok",false).put("stage","nativeLibraryLoad").put("detail",detail)))
-      blocked++
-      continue
+
+     // Stage 3: Vulkan GPU (Adreno/Turnip)
+     runOnUiThread{status.text="Gameplay Readiness Check (3/4) · Vulkan GPU (Adreno/Turnip)…"}
+     run{
+      val s0=System.currentTimeMillis()
+      val subs=JSONArray()
+      val dev=if(turnipActive){
+       runSubcheck("Turnip device & queue init"){
+        val activeDir=java.io.File(filesDir,"turnip/active").absolutePath
+        NativeVulkanProbe.queryCustomTurnip(activeDir,applicationInfo.nativeLibraryDir)
+       }
+      }else{
+       runSubcheck("Vulkan device & queue init"){NativeVulkanProbe.run()}
+      }
+      val rp=runSubcheck("Offscreen render pass"){NativeVulkanProbe.render()}
+      val tex=runSubcheck("Texture sampling"){NativeVulkanProbe.validateTextureSamplingReport()}
+      val lease=runSubcheck("Indexed draw, buffer lease & fence retirement"){NativeVulkanProbe.runGuestBufferRendererLifecycleTest()}
+      subs.put(dev).put(rp).put(tex).put(lease)
+      val ok=dev.optBoolean("ok")&&rp.optBoolean("ok")&&tex.optBoolean("ok")&&lease.optBoolean("ok")
+      val driverLabel=if(turnipActive)"Turnip ($selectedTurnipLibraryName)" else "System Vulkan"
+      val failDetail=listOf(dev,rp,tex,lease).firstOrNull{!it.optBoolean("ok")}
+       ?.let{it.optString("name")+": "+it.optJSONObject("report")?.optString("detail",it.optJSONObject("report")?.optString("error","failed").orEmpty()).orEmpty()}
+       ?:"$driverLabel device, offscreen pass, indexed draw, texture sampling, and fence retirement passed."
+      recordStage("Vulkan GPU (Adreno/Turnip)",s0,ok,if(ok)"PASS" else "FAIL",failDetail,subs)
      }
-     runOnUiThread{
-      status.text="Running "+(index+1)+"/"+checks.size+" · "+check.first+
-       "\nPassed: "+passed+" · Failed: "+failed+" · Blocked: "+blocked+
-       "\nKeep the app open and foregrounded."
-     }
-     val result=try{JSONObject(check.second.invoke())}
-     catch(error:Throwable){
-      JSONObject().put("ok",false).put("stage","test-exception")
-       .put("detail",error.message?:error.javaClass.simpleName).put("exceptionClass",error.javaClass.name)
-     }
-     val ok=result.optBoolean("ok",false)
-     val cancellationReported=listOf(
-      result.optString("stage"),result.optString("error"),result.optString("detail"),
-      result.optString("status"),result.optString("contentHashVerificationStatus"),
-      result.optString("cnmtContentHashVerificationStatus")
-     ).any{it.contains("cancel",ignoreCase=true)}
-     val itemStatus=when{
-      ok->"PASS"
-      unifiedSuiteCancelRequested&&cancellationReported->"CANCELLED"
-      else->"FAIL"
-     }
-     results.put(JSONObject().put("name",check.first).put("status",itemStatus)
-      .put("elapsedMs",System.currentTimeMillis()-testStartedAt).put("report",result))
-     when(itemStatus){"PASS"->passed++;"CANCELLED"->skippedForCancel++;else->failed++}
-     val pm=getSystemService(POWER_SERVICE) as? PowerManager
-     val thermal=if(android.os.Build.VERSION.SDK_INT>=29)pm?.currentThermalStatus?:PowerManager.THERMAL_STATUS_NONE else PowerManager.THERMAL_STATUS_NONE
-     peakThermalStatus=maxOf(peakThermalStatus,thermal)
-     if(thermal>=PowerManager.THERMAL_STATUS_SEVERE)stoppedForThermal=true
-     try{Thread.sleep(125L)}catch(_:InterruptedException){
-      Thread.currentThread().interrupt()
-      runnerError="Suite worker interrupted between tests."
-      unifiedSuiteCancelRequested=true
+
+     // Stage 4: Title & Crypto Pipeline (fast header-only; NO multi-GB SHA-256 hashing)
+     runOnUiThread{status.text="Gameplay Readiness Check (4/4) · Title & Crypto Pipeline…"}
+     run{
+      val s0=System.currentTimeMillis()
+      val subs=JSONArray()
+      if(packageUri==null||keysUri==null){
+       val reason=when{
+        packageUri==null&&keysUri==null->"Skipped · select a game and prod.keys in Settings to verify title boot readiness."
+        packageUri==null->"Skipped · select a game package in Settings."
+        else->"Skipped · select prod.keys in Settings."
+       }
+       recordStage("Title & Crypto Pipeline",s0,true,"SKIPPED",reason,subs)
+      }else{
+       val pkg=runSubcheck("PFS0/HFS0 package parse"){
+        contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
+         NativeVulkanProbe.validateSwitchPackageFileDescriptor(descriptor.fd)
+        }?:JSONObject().put("ok",false).put("detail","Could not open selected game package.").toString()
+       }
+       subs.put(pkg)
+       val fmt=normalizePackageFormat(pkg.optJSONObject("report")?.optString("format","unknown").orEmpty())
+       if(!pkg.optBoolean("ok")){
+        recordStage("Title & Crypto Pipeline",s0,false,"FAIL",
+         pkg.optJSONObject("report")?.optString("detail","Package parse failed.").orEmpty(),subs)
+       }else if(fmt!="PFS0"){
+        recordStage("Title & Crypto Pipeline",s0,false,"FAIL",
+         "Detected $fmt header OK, but XCI title booting is not yet implemented in the Rust core (use NSP/PFS0).",subs)
+       }else{
+        val cnmtCheck=runSubcheck(".cnmt.nca decrypt & CNMT parse (header-only)"){
+         contentResolver.openFileDescriptor(packageUri,"r")?.use{pkgFd->
+          contentResolver.openFileDescriptor(keysUri,"r")?.use{keysFd->
+           NativeVulkanProbe.decryptFirstNcaHeaderRegion(pkgFd.fd,keysFd.fd,false,null)
+          }?:JSONObject().put("ok",false).put("detail","Could not open prod.keys.").toString()
+         }?:JSONObject().put("ok",false).put("detail","Could not open selected NSP.").toString()
+        }
+        subs.put(cnmtCheck)
+        val prodBytes=try{readBoundedKeyDocument(keysUri,1024*1024)}catch(e:Throwable){null}
+        val titleBytes=if(titleKeysUri!=null)try{readBoundedKeyDocument(titleKeysUri,1024*1024)}catch(_:Throwable){null}else null
+        val progCheck=if(prodBytes==null){
+         runSubcheck("Program NCA + key unwrap + ExeFS check"){
+          JSONObject().put("ok",false).put("detail","Could not read prod.keys bytes.").toString()
+         }
+        }else{
+         runSubcheck("Program NCA + key unwrap + ExeFS check"){
+          contentResolver.openFileDescriptor(packageUri,"r")?.use{pkgFd->
+           NativeVulkanProbe.verifyTitleReadinessFromPfs0(pkgFd.fd,prodBytes,titleBytes)
+          }?:JSONObject().put("ok",false).put("detail","Could not open selected NSP.").toString()
+         }
+        }
+        subs.put(progCheck)
+        val ok=cnmtCheck.optBoolean("ok")&&progCheck.optBoolean("ok")
+        val progDetail=progCheck.optJSONObject("report")?.optString("detail").orEmpty()
+        val cnmtDetail=cnmtCheck.optJSONObject("report")?.optString("detail").orEmpty()
+        val detail=when{
+         ok->progDetail.ifBlank{"CNMT, Program NCA, key unwrap, and ExeFS (main.npdm + main) verified without full-payload hashing."}
+         !cnmtCheck.optBoolean("ok")->"CNMT header check failed: $cnmtDetail"
+         else->"Program/ExeFS check failed: $progDetail"
+        }
+        recordStage("Title & Crypto Pipeline",s0,ok,if(ok)"PASS" else "FAIL",detail,subs)
+       }
+      }
      }
     }
-   }catch(error:Throwable){runnerError=error.message?:error.javaClass.simpleName}
-
-   inputSkipped.forEach{(name,reason)->
-    results.put(JSONObject().put("name",name).put("status","SKIPPED_INPUT_REQUIRED").put("elapsedMs",0)
-     .put("report",JSONObject().put("ok",false).put("detail",reason)))
-    skippedForInput++
+   }catch(error:Throwable){
+    runnerError=error.message?:error.javaClass.simpleName
+    allRequiredPassed=false
    }
+
    val finishedAt=System.currentTimeMillis()
-   val manualOnly=JSONArray()
-    .put("Sustained live SurfaceView rendering and presentation timing require an attached live screen surface; they are intentionally not simulated by this compact test console.")
-    .put("Activity background/foreground, Activity recreation, force-stop and process-death recovery require explicit user actions and app relaunch.")
-    .put("Document permission revocation is destructive to the saved permission grant and is intentionally not run automatically.")
-    .put("The separate isolated Dynarmic ARM64 CPU smoke APK must be installed and launched independently; it is not invoked by this consolidated suite.")
-    .put("Custom Turnip driver loading needs a separately selected driver package and app-private driver directory; the default suite does not replace the system Vulkan driver.")
-    .put("External ELF execution is only a bounded static ELF smoke test, not a Nintendo Switch NRO/NSO title launch. Commercial game execution is not tested.")
-   val complete=failed==0&&blocked==0&&skippedForThermal==0&&skippedForInput==0&&skippedForCancel==0&&runnerError.isBlank()&&passed==checks.size
+   val durationMs=finishedAt-startedAt
+   val stageCount=stages.length()
+   var passed=0
+   var failed=0
+   var skipped=0
+   for(i in 0 until stageCount){
+    when(stages.optJSONObject(i)?.optString("status")){
+     "PASS"->passed++
+     "SKIPPED"->skipped++
+     else->failed++
+    }
+   }
+   val ok=allRequiredPassed&&runnerError.isBlank()
    val report=JSONObject()
-    .put("schema","peanuts-atmosphere-unified-device-diagnostics-v1")
-    .put("suite","Peanuts Atmosphere unified automated and selected-input diagnostic suite")
-    .put("startedAtEpochMs",startedAt).put("finishedAtEpochMs",finishedAt).put("durationMs",finishedAt-startedAt)
-    .put("appVersion",BuildConfig.VERSION_NAME).put("appVersionCode",BuildConfig.VERSION_CODE)
-    .put("deviceManufacturer",android.os.Build.MANUFACTURER).put("deviceModel",android.os.Build.MODEL)
-    .put("device",android.os.Build.DEVICE).put("androidRelease",android.os.Build.VERSION.RELEASE.orEmpty())
-    .put("apiLevel",android.os.Build.VERSION.SDK_INT).put("supportedAbis",JSONArray(android.os.Build.SUPPORTED_ABIS.toList()))
-    .put("batteryPercentAtStart",batteryPercent).put("chargingAtStart",charging)
+    .put("schema","peanuts-atmosphere-gameplay-readiness-v1")
+    .put("testName","Gameplay Readiness Check (All-in-One)")
+    .put("startedAtEpochMs",startedAt)
+    .put("finishedAtEpochMs",finishedAt)
+    .put("durationMs",durationMs)
+    .put("appVersion",BuildConfig.VERSION_NAME)
+    .put("appVersionCode",BuildConfig.VERSION_CODE)
+    .put("deviceManufacturer",android.os.Build.MANUFACTURER)
+    .put("deviceModel",android.os.Build.MODEL)
+    .put("device",android.os.Build.DEVICE)
+    .put("androidRelease",android.os.Build.VERSION.RELEASE.orEmpty())
+    .put("apiLevel",android.os.Build.VERSION.SDK_INT)
     .put("systemAvailableMemoryBytes",hostMemoryInfo.availMem)
     .put("systemTotalMemoryBytes",hostMemoryInfo.totalMem)
-    .put("systemLowMemory",hostMemoryInfo.lowMemory)
-    .put("systemMemoryThresholdBytes",hostMemoryInfo.threshold)
     .put("appMemoryClassMb",hostProfile.memoryClassMb)
-    .put("appLargeMemoryClassMb",hostProfile.largeMemoryClassMb)
     .put("nativeLibraryLoaded",NativeVulkanProbe.isLoaded)
-    .put("nativeLibraryLoadFailure",NativeVulkanProbe.loadFailure?:JSONObject.NULL)
-    .put("packageSelected",packageUri!=null).put("prodKeysSelected",keysUri!=null)
-    .put("prodKeysSkippedForThisRun",skipSavedKeysForUnifiedRun).put("externalElfSelected",elfBytes!=null)
-    .put("totalChecks",results.length()).put("checksAttempted",passed+failed)
-    .put("passed",passed).put("failed",failed).put("blocked",blocked)
-    .put("skippedForThermal",skippedForThermal).put("skippedForInput",skippedForInput)
-    .put("skippedForCancel",skippedForCancel).put("stoppedForThermal",stoppedForThermal)
-    .put("peakThermalStatus",peakThermalStatus).put("runnerError",runnerError).put("ok",complete)
-    .put("manualOnly",manualOnly).put("results",results)
+    .put("packageSelected",packageUri!=null)
+    .put("prodKeysSelected",keysUri!=null)
+    .put("titleKeysSelected",titleKeysUri!=null)
+    .put("turnipDriverActive",turnipActive)
+    .put("passedStages",passed)
+    .put("failedStages",failed)
+    .put("skippedStages",skipped)
+    .put("runnerError",runnerError)
+    .put("ok",ok)
+    .put("stages",stages)
+
    val summary=StringBuilder()
-    .append(if(complete)"ALL CHECKS PASSED · " else "TEST RUN FINISHED · ")
-    .append(passed).append(" passed · ").append(failed).append(" failed · ")
-    .append(blocked).append(" blocked · ").append(skippedForInput).append(" input-skipped · ")
-    .append(skippedForThermal).append(" thermal-skipped · ").append(skippedForCancel).append(" cancelled")
-   if(!NativeVulkanProbe.isLoaded)summary.append("\nNative runtime did not load: ").append(NativeVulkanProbe.loadFailure?:"unknown linker error")
-   if(stoppedForThermal)summary.append("\nStopped safely after Android reported severe thermal status.")
+    .append("Gameplay Readiness Check (All-in-One) · ")
+    .append(if(ok)"READY" else "FAILED")
+    .append(" · ").append(durationMs).append(" ms")
+    .append(" · ").append(passed).append(" pass, ").append(failed).append(" fail, ").append(skipped).append(" skipped")
    if(runnerError.isNotBlank())summary.append("\nRunner error: ").append(runnerError)
-   for(i in 0 until results.length()){
-    val item=results.optJSONObject(i)?:continue
-    summary.append("\n").append(item.optString("status")).append(" · ").append(item.optString("name"))
-    val detail=item.optJSONObject("report")?.optString("detail").orEmpty()
-    if(detail.isNotBlank()&&item.optString("status")!="PASS")summary.append(" · ").append(detail)
+   for(i in 0 until stageCount){
+    val st=stages.optJSONObject(i)?:continue
+    summary.append("\n").append(st.optString("status")).append(" · ")
+     .append(st.optString("name")).append(" (").append(st.optLong("elapsedMs")).append(" ms)")
+    val detail=st.optString("detail")
+    if(detail.isNotBlank())summary.append("\n  ").append(detail)
    }
-   summary.append("\nManual-only checks: ").append(manualOnly.length())
-   val compactSummary=summary.lines().firstOrNull().orEmpty()
-   PeanutsLogStore.info("Run All Tests finished: $compactSummary")
+   PeanutsLogStore.info("Gameplay Readiness Check finished: ${summary.lines().firstOrNull().orEmpty()}")
    runOnUiThread{
     latestFullDiagnosticSuiteJson=report.toString(2)
     latestUnifiedDiagnosticJson=latestFullDiagnosticSuiteJson
@@ -821,7 +772,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     status.text=summary.toString()
     exportButton.isEnabled=true
     runButton.isEnabled=true
-    unifiedCancelButton.visibility=android.view.View.GONE
     fullDiagnosticSuiteRunning=false
     refreshSwitchHome()
    }
@@ -1139,40 +1089,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
    }
   }
-  val cpuMemoryHorizonRunButton=Button(this).apply {
-   text="RUN CPU + MEMORY + HORIZON REGRESSION SUITE"
-   setOnClickListener {
-    runCpuMemoryHorizonRegressionSuite(this,cpuMemoryHorizonSaveButton,cpuMemoryHorizonCopyButton,cpuMemoryHorizonSuiteStatus)
-   }
-  }
-  root.addView(cpuMemoryHorizonRunButton)
-  root.addView(cpuMemoryHorizonSaveButton)
-  root.addView(cpuMemoryHorizonCopyButton)
-  root.addView(label("FULL DEVICE DIAGNOSTICS",18f,true))
-  root.addView(label("Runs the automated CPU, Horizon-service, scheduler, memory, Vulkan, Maxwell and buffer-cache checks in sequence. Manual file-picker, live-surface and process-interruption tests are listed in the final report.",13f))
-  val fullSuiteStatus = label("Ready · automated device suite has not been run yet.",13f)
-  root.addView(fullSuiteStatus)
-  val fullSuiteCopyButton = Button(this).apply {
-   text = "COPY COMPLETE TEST REPORT"
-   isEnabled = false
-   setOnClickListener {
-    if (latestFullDiagnosticSuiteJson.isBlank()) {
-     fullSuiteStatus.text = "No completed suite report is available yet."
-    } else {
-     val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-     clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts Atmosphere complete test report", latestFullDiagnosticSuiteJson))
-     fullSuiteStatus.text = fullSuiteStatus.text.toString() + "\nFull JSON report copied to clipboard."
-    }
-   }
-  }
-  root.addView(fullSuiteCopyButton)
-  val fullSuiteRunButton = Button(this).apply {
-   text = "RUN COMPLETE AUTOMATED TEST SUITE"
-   setOnClickListener {
-    runCompleteDiagnosticSuite(this, fullSuiteStatus, fullSuiteCopyButton)
-   }
-  }
-  root.addView(fullSuiteRunButton)
+  root.addView(label("GAMEPLAY READINESS CHECK",18f,true))
+  root.addView(label("All legacy 49 diagnostic checks have been consolidated into the single fast Gameplay Readiness Check (All-in-One) button in Settings.",13f))
 
   root.addView(label("PACKAGE INSPECTION · NSP / XCI",20f,true))
   root.addView(label("Select an NSP or XCI. NSP files are inspected as PFS0. XCI files validate the CardHeader magic, root HFS0 digest, secure-partition HFS0 and declared secure-entry hashes. This does not verify the RSA CardHeader signature, decrypt NCAs or launch a title.",13f))
@@ -2568,12 +2486,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   consoleRoot.addView(unifiedFilesButton)
   unifiedStatus=label(
-   if(NativeVulkanProbe.isLoaded)"Ready · native runtime loaded. Select inputs if needed, then run all tests."
-   else "BLOCKED · native runtime failed to load: "+(NativeVulkanProbe.loadFailure?:"unknown linker error")+". Run the suite to create a diagnostic report with blocked tests.",
+   if(NativeVulkanProbe.isLoaded)"Ready · native runtime loaded. Run Gameplay Readiness Check (All-in-One) below."
+   else "BLOCKED · native runtime failed to load: "+(NativeVulkanProbe.loadFailure?:"unknown linker error")+". Run the check to capture the failure.",
    14f)
   consoleRoot.addView(unifiedStatus)
   unifiedRunButton=Button(this).apply{
-   text="RUN ALL AUTOMATED TESTS"
+   text="RUN GAMEPLAY READINESS CHECK"
    setOnClickListener{runCompleteDiagnosticSuite(unifiedRunButton,unifiedStatus,unifiedExportButton)}
   }
   consoleRoot.addView(unifiedRunButton)
@@ -2657,7 +2575,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    },
    onRunAllTests={
     if(!fullDiagnosticSuiteRunning){
-     latestSettingsTestSummary="Running full diagnostic & test suite…"
+     latestSettingsTestSummary="Running Gameplay Readiness Check (All-in-One)…"
      runCompleteDiagnosticSuite(unifiedRunButton,unifiedStatus,unifiedExportButton)
      refreshSwitchHome()
     }

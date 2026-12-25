@@ -15,7 +15,7 @@ use crate::{
     cnmt_catalog::CnmtHashMatchedNcaEntry,
     nca_crypto::{
         decrypt_aes_ctr_key, decrypt_nca_header_region, DecryptedNcaHeader, NcaCryptoError,
-        NCA_HEADER_REGION_SIZE, SECTION_HEADER_OFFSET, SECTION_HEADER_SIZE,
+        SecretKey16, NCA_HEADER_REGION_SIZE, SECTION_HEADER_OFFSET, SECTION_HEADER_SIZE,
     },
     nca_ctr_reader::{NcaCtrReaderError, NcaCtrSectionSource},
     nca_fs_header::{
@@ -32,13 +32,14 @@ use crate::{
     nca_title_keys::{resolve_title_key, TitleKeyLookupError},
     ticket_pki::{
         authenticate_ticket, parse_certificate_chain, parse_pki_root_modulus,
-        AuthenticatedTicket, PkiRootKeyError, TicketPkiError,
+        AuthenticatedTicket, PkiRootKeyError, TicketPkiError, MAXIMUM_CERTIFICATE_CHAIN_BYTES,
     },
-    ticket::{parse_ticket, TicketParseError},
+    ticket::{parse_ticket, TicketParseError, MAXIMUM_TICKET_FILE_SIZE},
     ticket_keys::{
-        decrypt_common_ticket_title_key, decrypt_personalized_ticket_title_key, TicketKeyError,
+        decrypt_common_ticket_title_key, decrypt_common_ticket_title_key_from_parsed,
+        decrypt_personalized_ticket_title_key, TicketKeyError,
     },
-    package::{ReadAt, SourceReadError},
+    package::{pfs0::Pfs0Archive, ReadAt, SourceReadError},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,7 +197,104 @@ pub(crate) fn inspect_nca_content_type(
     Ok(decrypted.metadata.content_type)
 }
 
+/// NCA main header content-type value (`offset 0x205`) for Program NCAs.
+/// Note: differs from CNMT `PackagedContentInfo` offset `0x36` where Program is `1`.
+pub const NCA_CONTENT_TYPE_PROGRAM: u8 = 0;
 pub const NCA_CONTENT_TYPE_META: u8 = 1;
+
+fn format_rights_id_hex(rights_id: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in rights_id {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn read_bounded_pfs0_entry(
+    package: &Pfs0Archive<'_>,
+    name: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let src = package.entry_source(name).ok()?;
+    let len = usize::try_from(src.len()).ok()?;
+    if len == 0 || len > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    src.read_exact_at(0, &mut buf, src.len()).ok()?;
+    Some(buf)
+}
+
+/// Resolves a Rights-ID AES-CTR content key from user-supplied `title.keys`
+/// first, falling back to an embedded `<rights_id>.tik` in the outer PFS0
+/// decrypted via `prod.keys` (`titlekek_XX` / `ticket_commonkey_XX` or
+/// `titlekek_source` + `master_key_XX`). When a matching `.cert` and
+/// `pki_root_sign_key_modulus` are present, full ES PKI verification is attempted first.
+pub(crate) fn resolve_package_title_key_with_source(
+    package: Option<&Pfs0Archive<'_>>,
+    rights_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+) -> Result<(SecretKey16, &'static str), NcaFilesystemOpenError> {
+    if let Some(title_keys) = title_keys_contents {
+        match resolve_title_key(title_keys, rights_id) {
+            Ok(key) => return Ok((key, "title.keys")),
+            Err(TitleKeyLookupError::Missing) if package.is_some() => {}
+            Err(err) => {
+                if package.is_none() {
+                    return Err(NcaFilesystemOpenError::TitleKeyLookup(err));
+                }
+            }
+        }
+    }
+    let Some(pkg) = package else {
+        return Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey);
+    };
+    let expected_tik = format!("{}.tik", format_rights_id_hex(rights_id));
+    let expected_cert = format!("{}.cert", format_rights_id_hex(rights_id));
+    let tik_name = pkg
+        .entries()
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(&expected_tik))
+        .map(|e| e.name.clone())
+        .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
+    let tik_bytes = read_bounded_pfs0_entry(pkg, &tik_name, MAXIMUM_TICKET_FILE_SIZE)
+        .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
+    let parsed_ticket = parse_ticket(&tik_bytes).map_err(NcaFilesystemOpenError::TicketParse)?;
+    if parsed_ticket.rights_id() != rights_id {
+        return Err(NcaFilesystemOpenError::TicketRightsIdMismatch);
+    }
+
+    if let Some(cert_name) = pkg
+        .entries()
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(&expected_cert))
+        .map(|e| e.name.clone())
+    {
+        if let (Ok(root), Some(cert_bytes)) = (
+            parse_pki_root_modulus(prod_keys_contents),
+            read_bounded_pfs0_entry(pkg, &cert_name, MAXIMUM_CERTIFICATE_CHAIN_BYTES),
+        ) {
+            if let Ok(chain) = parse_certificate_chain(&cert_bytes) {
+                if let Ok(auth_ticket) = authenticate_ticket(
+                    parse_ticket(&tik_bytes).map_err(NcaFilesystemOpenError::TicketParse)?,
+                    &chain,
+                    &root,
+                ) {
+                    let key = decrypt_common_ticket_title_key(&auth_ticket, prod_keys_contents)
+                        .map_err(NcaFilesystemOpenError::TicketKey)?;
+                    return Ok((key, "embedded .tik (PKI verified)"));
+                }
+            }
+        }
+    }
+
+    let key = decrypt_common_ticket_title_key_from_parsed(&parsed_ticket, prod_keys_contents)
+        .map_err(NcaFilesystemOpenError::TicketKey)?;
+    Ok((key, "embedded .tik + prod.keys titlekek"))
+}
 
 /// Opens a package-sourced NCA only when its decrypted header marks it as a
 /// Meta NCA, then verifies production Sign1 and the selected filesystem's
@@ -294,8 +392,71 @@ pub(crate) fn resolve_authenticated_ticket_key(
     }
 }
 
+/// Fast header-only opener for Program NCAs: validates NCA AES-XTS header,
+/// production Sign1, FsHeader SHA-256, Rights-ID key resolution (`title.keys`
+/// or embedded `.tik` + `prod.keys` `titlekek_XX`), and the selected section's
+/// hierarchical integrity tree without hashing multi-GB payloads.
+pub(crate) fn with_authenticated_nca_filesystem_from_source_with_decrypted_header<R>(
+    entry: &dyn ReadAt,
+    package_for_ticket: Option<&Pfs0Archive<'_>>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    expected_content_type: Option<u8>,
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner_with_package(
+        entry,
+        package_for_ticket,
+        prod_keys_contents,
+        title_keys_contents,
+        None,
+        None,
+        true,
+        expected_content_type,
+        filesystem_index,
+        consume,
+    )
+}
+
 fn with_verified_nca_filesystem_inner<R>(
     entry: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    authenticated_ticket: Option<&AuthenticatedTicket<'_>>,
+    ticket_key_file_contents: Option<&[u8]>,
+    require_production_sign1: bool,
+    expected_content_type: Option<u8>,
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner_with_package(
+        entry,
+        None,
+        prod_keys_contents,
+        title_keys_contents,
+        authenticated_ticket,
+        ticket_key_file_contents,
+        require_production_sign1,
+        expected_content_type,
+        filesystem_index,
+        consume,
+    )
+}
+
+fn with_verified_nca_filesystem_inner_with_package<R>(
+    entry: &dyn ReadAt,
+    package_for_ticket: Option<&Pfs0Archive<'_>>,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
     authenticated_ticket: Option<&AuthenticatedTicket<'_>>,
@@ -405,10 +566,13 @@ fn with_verified_nca_filesystem_inner<R>(
                         .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
                     resolve_authenticated_ticket_key(ticket, &metadata.rights_id, key_file)?
                 } else {
-                    let title_keys = title_keys_contents
-                        .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
-                    resolve_title_key(title_keys, &metadata.rights_id)
-                        .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
+                    resolve_package_title_key_with_source(
+                        package_for_ticket,
+                        &metadata.rights_id,
+                        prod_keys_contents,
+                        title_keys_contents,
+                    )?
+                    .0
                 }
             } else {
                 // Atmosphère spl::smc::GenerateAesKek maps user_generation ->

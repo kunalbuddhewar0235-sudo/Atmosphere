@@ -410,7 +410,7 @@ class SwitchHomeView(
         CircleSpec("Settings", CircleIcon.SETTINGS) { showOverlay(OverlayMode.SETTINGS) },
         CircleSpec("Game Session", CircleIcon.SESSION) { showSessionDialog() },
         CircleSpec("Vulkan Driver", CircleIcon.DRIVER) { showTurnipDialog() },
-        CircleSpec("Run All Tests", CircleIcon.TESTS) {
+        CircleSpec("Readiness Check", CircleIcon.TESTS) {
             showOverlay(OverlayMode.SETTINGS)
             actions.onRunAllTests()
         },
@@ -1084,14 +1084,14 @@ class SwitchHomeView(
         sectionHeader("TESTS & LOG EXPORT")
         val testCard = makeCard()
         testCard.addView(TextView(activity).apply {
-            text = "Run All Tests & Diagnostics"
+            text = "Gameplay Readiness Check (All-in-One)"
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(palette.textPrimary)
         })
         testCard.addView(TextView(activity).apply {
             text = state.testSummaryText.ifBlank {
-                "Runs required file checks, Rust core self-check, Vulkan/driver probe, CPU/memory/Horizon tests, and audio/input diagnostics."
+                "Single fast check (< 3s, no multi-GB hashing): Rust Core & Dynarmic CPU, Kernel & Memory, Vulkan GPU (Adreno/Turnip), and Title & Crypto Pipeline."
             }
             textSize = 12f
             setTextColor(palette.textSecondary)
@@ -1099,7 +1099,7 @@ class SwitchHomeView(
         })
         val testRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         testRow.addView(Button(activity).apply {
-            text = if (state.testRunning) "Running Tests…" else "Run All Tests"
+            text = if (state.testRunning) "Running Check…" else "Run Gameplay Readiness Check"
             isEnabled = !state.testRunning
             setOnClickListener { actions.onRunAllTests() }
         })
@@ -1376,7 +1376,7 @@ class SwitchHomeView(
                 CircleIcon.SETTINGS -> "Required files, tests runner, logs export & viewport options"
                 CircleIcon.SESSION -> state.sessionSummary
                 CircleIcon.DRIVER -> state.turnipSummary
-                CircleIcon.TESTS -> state.testSummaryText.ifBlank { "Run all automated core, graphics, audio & input tests" }
+                CircleIcon.TESTS -> state.testSummaryText.ifBlank { "Gameplay Readiness Check (All-in-One) — fast 4-stage check (< 3s)" }
                 CircleIcon.THEME -> if (theme == SwitchTheme.DARK) "Dark (#2D2D2D)" else "Light (#EBEBEB)"
                 CircleIcon.INFO -> state.appVersion
             }

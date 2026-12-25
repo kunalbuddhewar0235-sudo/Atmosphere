@@ -197,8 +197,8 @@ fn resolve_ticket_common_key(
 /// Only the common AES128_CBC ticket mode is currently supported; in the
 /// ticket's existing v2 field encoding this mode's title-key block is
 /// decrypted with the revision's ticket_commonkey/titlekek AES-ECB key.
-pub fn decrypt_common_ticket_title_key(
-    ticket: &AuthenticatedTicket<'_>,
+pub(crate) fn decrypt_common_ticket_title_key_from_parsed(
+    ticket: &crate::ticket::ParsedTicket<'_>,
     key_file_contents: &[u8],
 ) -> Result<SecretKey16, TicketKeyError> {
     validate_key_file_size(key_file_contents)?;
@@ -214,6 +214,28 @@ pub fn decrypt_common_ticket_title_key(
 
     // The ticket carries one AES block. Do not decrypt or materialize any
     // trailing ticket section metadata as key material.
+    let mut decrypted = aes128_decrypt_block(titlekek.as_bytes(), encrypted_title_key);
+    let result = SecretKey16::from_bytes(&decrypted)
+        .map_err(|_| TicketKeyError::InvalidKeyMaterial);
+    decrypted.zeroize();
+    result
+}
+
+pub fn decrypt_common_ticket_title_key(
+    ticket: &AuthenticatedTicket<'_>,
+    key_file_contents: &[u8],
+) -> Result<SecretKey16, TicketKeyError> {
+    validate_key_file_size(key_file_contents)?;
+    if ticket.title_key_type() != TicketTitleKeyType::Aes128Cbc {
+        return Err(TicketKeyError::PersonalizedTitleKeyUnsupported);
+    }
+
+    let encrypted_title_key = ticket
+        .encrypted_common_title_key()
+        .ok_or(TicketKeyError::MissingCommonTitleKey)?;
+    let revision = master_key_revision_from_common_key_id(ticket.common_key_id());
+    let titlekek = resolve_ticket_common_key(key_file_contents, revision)?;
+
     let mut decrypted = aes128_decrypt_block(titlekek.as_bytes(), encrypted_title_key);
     let result = SecretKey16::from_bytes(&decrypted)
         .map_err(|_| TicketKeyError::InvalidKeyMaterial);

@@ -722,3 +722,47 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_stopAuthenticatedTitleSes
             R"({"ok":false,"stage":"authenticatedTitleSessionStop","error":"nativeException"})");
     }
 }
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_verifyTitleReadinessFromPfs0(
+    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+    jbyteArray titleKeysArray) {
+    try {
+        if (fileDescriptor < 0) {
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"titleReadinessFd","detail":"Invalid file descriptor."})");
+        }
+        ZeroizingByteVector prodKeys;
+        ZeroizingByteVector titleKeys;
+        const char* keyFailure = "invalidKeys";
+        if (!copyJavaBytes(env, prodKeysArray, prodKeys, true, &keyFailure) ||
+            !copyJavaBytes(env, titleKeysArray, titleKeys, false, &keyFailure)) {
+            return makeJsonString(env,
+                std::string("{\"ok\":false,\"stage\":\"titleReadinessKeys\",\"detail\":\"")
+                + keyFailure + "\"}");
+        }
+        ScopedFd ownedFd(::dup(fileDescriptor));
+        if (ownedFd.get() < 0) {
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"titleReadinessFd","detail":"Could not duplicate package descriptor."})");
+        }
+        std::vector<std::uint8_t> buffer(8192, 0);
+        std::size_t outLen = 0;
+        const std::int32_t status = peanuts_verify_title_readiness_pfs0_owned_fd(
+            ownedFd.release(),
+            prodKeys.bytes.data(), prodKeys.bytes.size(),
+            titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+            titleKeys.bytes.size(),
+            buffer.data(), buffer.size(), &outLen);
+        if (outLen > 0 && outLen <= buffer.size()) {
+            return makeJsonString(env,
+                std::string(reinterpret_cast<const char*>(buffer.data()), outLen));
+        }
+        return makeJsonString(env,
+            std::string("{\"ok\":false,\"stage\":\"titleReadinessFfi\",\"detail\":\"status ")
+            + std::to_string(status) + "\"}");
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"titleReadinessException","detail":"nativeException"})");
+    }
+}
