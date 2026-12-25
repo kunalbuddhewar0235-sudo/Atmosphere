@@ -1910,66 +1910,82 @@ mod android {
             let mut colors: Vec<GuestColorTargetFrameLease> = Vec::new();
             let mut depths: Vec<GuestDepthTargetFrameLease> = Vec::new();
             let mut transfer_bytes_total = 0usize;
-            let mut draw_attachment_indices: Vec<(usize, Option<usize>)> =
+            let mut draw_attachment_indices: Vec<(Vec<usize>, Option<usize>)> =
                 Vec::with_capacity(draw_resources.len());
 
             for (draw_index, snapshot) in snapshots.iter().enumerate() {
                 let snapshot = snapshot.as_ref().copied()
                     .ok_or_else(|| unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
-                if snapshot.colors.len() != 1 {
+                if snapshot.colors.is_empty()
+                    || snapshot.colors.len() > crate::maxwell_render_target::MAX_GUEST_COLOR_TARGETS
+                {
                     return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
                 }
-                let color_snapshot = &snapshot.colors[0];
-                let color_format = color_snapshot.target.format.vk_format;
-                let color_features = unsafe {
-                    self.instance.get_physical_device_format_properties(
-                        self.physical_device, color_format,
-                    ).optimal_tiling_features
-                };
-                let required_color_features = vk::FormatFeatureFlags::COLOR_ATTACHMENT
-                    | vk::FormatFeatureFlags::TRANSFER_SRC
-                    | vk::FormatFeatureFlags::TRANSFER_DST
-                    | vk::FormatFeatureFlags::BLIT_SRC;
-                if !color_features.contains(required_color_features) {
-                    return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                let session_identity = draw_resources[draw_index].as_ref().unwrap().session_identity;
+                let mut color_indices = Vec::with_capacity(snapshot.colors.len());
+                for (attachment_index, color_snapshot) in snapshot.colors.iter().enumerate() {
+                    if usize::from(color_snapshot.target.index) != attachment_index {
+                        return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+                    }
+                    let color_format = color_snapshot.target.format.vk_format;
+                    let color_features = unsafe {
+                        self.instance.get_physical_device_format_properties(
+                            self.physical_device, color_format,
+                        ).optimal_tiling_features
+                    };
+                    let mut required_color_features = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                        | vk::FormatFeatureFlags::TRANSFER_SRC
+                        | vk::FormatFeatureFlags::TRANSFER_DST;
+                    if attachment_index == 0 {
+                        required_color_features |= vk::FormatFeatureFlags::BLIT_SRC;
+                    }
+                    if !color_features.contains(required_color_features) {
+                        return Err(unsubmitted(vk::Result::ERROR_FORMAT_NOT_SUPPORTED));
+                    }
+
+                    let color_index = if let Some(index) = colors.iter().position(|entry| {
+                        entry.snapshot.identity == color_snapshot.identity
+                            && entry.snapshot.content_revision == color_snapshot.content_revision
+                            && entry.snapshot.target == color_snapshot.target
+                    }) {
+                        index
+                    } else {
+                        let image = target_cache.get_or_create_color(
+                            session_identity,
+                            color_snapshot.target,
+                            color_snapshot.identity,
+                            color_snapshot.content_revision,
+                        ).map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
+                        transfer_bytes_total = transfer_bytes_total
+                            .checked_add(color_snapshot.linear_bytes.len())
+                            .filter(|total| *total <= MAX_GUEST_RENDER_TARGET_FRAME_TRANSFER_BYTES)
+                            .ok_or_else(|| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
+                        let mut transfer = GuestRenderTargetTransferBuffer::new(
+                            Arc::clone(&self.device),
+                            &self.memory_properties,
+                            color_snapshot.linear_bytes.len(),
+                        ).map_err(unsubmitted)?;
+                        transfer.write(&color_snapshot.linear_bytes).map_err(unsubmitted)?;
+                        colors.push(GuestColorTargetFrameLease {
+                            snapshot: color_snapshot.clone(),
+                            image,
+                            transfer,
+                        });
+                        colors.len() - 1
+                    };
+                    color_indices.push(color_index);
                 }
 
-                let color_index = if let Some(index) = colors.iter().position(|entry| {
-                    entry.snapshot.identity == color_snapshot.identity
-                        && entry.snapshot.content_revision == color_snapshot.content_revision
-                        && entry.snapshot.target == color_snapshot.target
+                let first_color_extent = colors[color_indices[0]].image.extent();
+                if color_indices.iter().any(|&index| {
+                    colors[index].image.extent() != first_color_extent
                 }) {
-                    index
-                } else {
-                    let image = target_cache.get_or_create_color(
-                        draw_resources[draw_index].as_ref().unwrap().session_identity,
-                        color_snapshot.target,
-                        color_snapshot.identity,
-                        color_snapshot.content_revision,
-                    ).map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
-                    transfer_bytes_total = transfer_bytes_total
-                        .checked_add(color_snapshot.linear_bytes.len())
-                        .filter(|total| *total <= MAX_GUEST_RENDER_TARGET_FRAME_TRANSFER_BYTES)
-                        .ok_or_else(|| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
-                    let mut transfer = GuestRenderTargetTransferBuffer::new(
-                        Arc::clone(&self.device),
-                        &self.memory_properties,
-                        color_snapshot.linear_bytes.len(),
-                    ).map_err(unsubmitted)?;
-                    transfer.write(&color_snapshot.linear_bytes).map_err(unsubmitted)?;
-                    colors.push(GuestColorTargetFrameLease {
-                        snapshot: color_snapshot.clone(),
-                        image,
-                        transfer,
-                    });
-                    colors.len() - 1
-                };
+                    return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
+                }
 
                 let depth_index = if let Some(depth_snapshot) = snapshot.depth.as_ref() {
-                    // Combined depth/stencil guest encodings need separate
-                    // aspect unpack/pack rules. Reject them until those rules
-                    // are implemented; never reinterpret packed D24S8 bytes
-                    // as a depth-only transfer.
+                    // Packed depth/stencil transfer splitting is not enabled
+                    // yet. Only depth-only D16 and D32 surfaces are accepted.
                     if depth_snapshot.target.format.has_stencil
                         || !depth_snapshot.target.format.has_depth
                         || !matches!(
@@ -1998,13 +2014,12 @@ mod android {
                     }) {
                         Some(index)
                     } else {
-                        let color_extent = colors[color_index].image.extent();
                         let image = target_cache.get_or_create_depth(
-                            draw_resources[draw_index].as_ref().unwrap().session_identity,
+                            session_identity,
                             depth_snapshot.target,
                             depth_snapshot.identity,
                             depth_snapshot.content_revision,
-                            color_extent,
+                            first_color_extent,
                         ).map_err(|_| unsubmitted(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
                         transfer_bytes_total = transfer_bytes_total
                             .checked_add(depth_snapshot.linear_bytes.len())
@@ -2034,11 +2049,11 @@ mod android {
                     return Err(unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT));
                 }
                 if let Some(index) = depth_index {
-                    if depths[index].image.extent() != colors[color_index].image.extent() {
+                    if depths[index].image.extent() != first_color_extent {
                         return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
                     }
                 }
-                draw_attachment_indices.push((color_index, depth_index));
+                draw_attachment_indices.push((color_indices, depth_index));
             }
 
             let mut framebuffers = Vec::with_capacity(pass_plan.len());
