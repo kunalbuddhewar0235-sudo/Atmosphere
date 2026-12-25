@@ -234,6 +234,9 @@ struct GuestRenderTargetImageCacheEntry {
 }
 
 pub const MAX_CACHED_GUEST_RENDER_TARGET_IMAGES: usize = 64;
+/// Hard cap for host-visible upload/readback transfer allocations retained
+/// by one in-flight guest render-target frame (128 MiB).
+pub const MAX_GUEST_RENDER_TARGET_FRAME_TRANSFER_BYTES: usize = 128 * 1024 * 1024;
 
 /// Revision-aware guest attachment image cache. Each returned Arc is a
 /// submission pin: callers must retain it until the corresponding Vulkan fence
