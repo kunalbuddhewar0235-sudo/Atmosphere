@@ -1146,11 +1146,23 @@ mod android {
                 });
             }
             for depth in &lease.depths {
+                let depth_plane = depth.depth_transfer.as_ref()
+                    .map(GuestRenderTargetTransferBuffer::read_after_fence)
+                    .transpose()?;
+                let stencil_plane = depth.stencil_transfer.as_ref()
+                    .map(GuestRenderTargetTransferBuffer::read_after_fence)
+                    .transpose()?;
                 readbacks.depths.push(GuestDepthTargetReadback {
                     snapshot: depth.snapshot.clone(),
                     width: depth.image.extent().width,
                     height: depth.image.extent().height,
-                    linear_bytes: depth.transfer.read_after_fence()?,
+                    linear_bytes: merge_guest_depth_stencil_planes(
+                        &depth.snapshot,
+                        depth.image.extent().width,
+                        depth.image.extent().height,
+                        depth_plane.as_deref(),
+                        stencil_plane.as_deref(),
+                    )?,
                 });
             }
             Ok(Some(readbacks))
