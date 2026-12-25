@@ -542,6 +542,7 @@ mod tests {
             render_target_state: MaxwellRenderTargetState::default(),
             shader_state: MaxwellShaderSubchannelState::default(),
             texture_state: MaxwellTextureSubchannelState::default(),
+            pipeline_state: crate::maxwell_pipeline_state::MaxwellSubchannelPipelineState::default(),
         }
     }
 
