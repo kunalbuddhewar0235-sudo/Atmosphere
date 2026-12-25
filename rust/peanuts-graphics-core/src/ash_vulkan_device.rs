@@ -1141,7 +1141,8 @@ mod android {
                 .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
             for color in &lease.colors {
                 readbacks.colors.push(GuestColorTargetReadback {
-                    snapshot: color.snapshot.clone(),
+                    snapshot: Arc::clone(&color.snapshot),
+                    attachment_index: color.attachment_index,
                     linear_bytes: color.transfer.read_after_fence()?,
                 });
             }
@@ -1152,12 +1153,14 @@ mod android {
                 let stencil_plane = depth.stencil_transfer.as_ref()
                     .map(GuestRenderTargetTransferBuffer::read_after_fence)
                     .transpose()?;
+                let depth_snapshot = depth.snapshot.depth.as_ref()
+                    .ok_or(vk::Result::ERROR_VALIDATION_FAILED_EXT)?;
                 readbacks.depths.push(GuestDepthTargetReadback {
-                    snapshot: depth.snapshot.clone(),
+                    snapshot: Arc::clone(&depth.snapshot),
                     width: depth.image.extent().width,
                     height: depth.image.extent().height,
                     linear_bytes: merge_guest_depth_stencil_planes(
-                        &depth.snapshot,
+                        depth_snapshot,
                         depth.image.extent().width,
                         depth.image.extent().height,
                         depth_plane.as_deref(),
@@ -1904,12 +1907,14 @@ mod android {
                 return Err(unsubmitted(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
             }
 
-            let snapshots: Vec<Option<&GuestRenderTargetMemorySnapshot>> = draw_resources
-                .iter()
-                .map(|entry| entry.as_ref().and_then(|resources| {
-                    resources.render_targets.as_ref().map(Arc::as_ref)
-                }))
-                .collect();
+            let target_snapshot_owners: Vec<Option<Arc<GuestRenderTargetMemorySnapshot>>> =
+                draw_resources.iter().map(|entry| {
+                    entry.as_ref().and_then(|resources| {
+                        resources.render_targets.as_ref().map(Arc::clone)
+                    })
+                }).collect();
+            let snapshots: Vec<Option<&GuestRenderTargetMemorySnapshot>> =
+                target_snapshot_owners.iter().map(|snapshot| snapshot.as_deref()).collect();
             let pass_plan = plan_guest_render_target_passes(&snapshots)
                 .map_err(|_| unsubmitted(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
             if pass_plan.is_empty() {
@@ -2099,7 +2104,8 @@ mod android {
                         ).map_err(unsubmitted)?;
                         transfer.write(&color_snapshot.linear_bytes).map_err(unsubmitted)?;
                         colors.push(GuestColorTargetFrameLease {
-                            snapshot: color_snapshot.clone(),
+                            snapshot: Arc::clone(target_snapshot_owners[draw_index].as_ref().unwrap()),
+                            attachment_index,
                             image,
                             transfer,
                         });
@@ -2188,7 +2194,7 @@ mod android {
                             None
                         };
                         depths.push(GuestDepthTargetFrameLease {
-                            snapshot: depth_snapshot.clone(),
+                            snapshot: Arc::clone(target_snapshot_owners[draw_index].as_ref().unwrap()),
                             image,
                             depth_transfer,
                             stencil_transfer,
