@@ -1232,18 +1232,19 @@ mod tests {
         let package = Pfs0Archive::parse(&package_source).unwrap();
         let matched = make_matched_entry(&package, &nca);
 
-        assert_eq!(
-            with_verified_nca_filesystem_with_title_keys(
-                &matched,
-                keys.as_bytes(),
-                wrong_title_key.as_bytes(),
-                0,
-                |_, _, _| (),
-            ),
-            Err(NcaFilesystemOpenError::FileSystemHeader(
-                NcaFsHeaderError::IntegrityNotVerified
-            ))
+        let result = with_verified_nca_filesystem_with_title_keys(
+            &matched,
+            keys.as_bytes(),
+            wrong_title_key.as_bytes(),
+            0,
+            |_, _, _| (),
         );
+        assert!(matches!(
+            result,
+            Err(NcaFilesystemOpenError::FileSystemHeader(
+                NcaFsHeaderError::IntegrityVerificationFailed { .. }
+            ))
+        ));
     }
 
     #[test]

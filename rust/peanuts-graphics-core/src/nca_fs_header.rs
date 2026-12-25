@@ -77,6 +77,11 @@ pub enum NcaFsHeaderError {
     UnsupportedStorageTransform,
     UnsupportedPfs0Layout,
     IntegrityNotVerified,
+    IntegrityVerificationFailed {
+        error_code: i32,
+        blocks_verified: u64,
+        mismatch_block_index: u64,
+    },
     SourceChanged,
     SectionRangeInvalid,
     DataRegionOutOfBounds,
@@ -290,7 +295,11 @@ pub fn verify_nca_section_and_open_pfs0<'a>(
         aes_ctr_plaintext_reads,
     );
     if integrity.error != 0 || integrity.blocks_verified == 0 {
-        return Err(NcaFsHeaderError::IntegrityNotVerified);
+        return Err(NcaFsHeaderError::IntegrityVerificationFailed {
+            error_code: integrity.error,
+            blocks_verified: integrity.blocks_verified,
+            mismatch_block_index: integrity.mismatch_block_index,
+        });
     }
 
     NcaVerifiedDataSource::from_integrity_result(
