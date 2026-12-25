@@ -2344,17 +2344,20 @@ impl VulkanGraphicsDrawExecutor {
         initial_upload_cursor: u64,
         reset_descriptors: bool,
     ) -> Result<u64, VulkanGraphicsExecutorError> {
-        self.record_frame_draws_with_resources_impl(
-            command_buffer, color_format, render_pass, extent, batch, limits,
-            per_draw, native_buffers, depth_format, initial_upload_cursor, reset_descriptors,
+        self.record_frame_draws_with_resources_mrt_range(
+            command_buffer, &[color_format], render_pass, extent, batch, limits,
+            per_draw, native_buffers, depth_format, initial_upload_cursor,
+            reset_descriptors,
         )
     }
 
+    /// MRT-capable resource recorder. `color_formats[n]` corresponds to
+    /// fragment output location / Maxwell render target RTn.
     #[allow(clippy::too_many_arguments)]
-    fn record_frame_draws_with_resources_impl(
+    pub fn record_frame_draws_with_resources_mrt_range(
         &mut self,
         command_buffer: vk::CommandBuffer,
-        color_format: vk::Format,
+        color_formats: &[vk::Format],
         render_pass: vk::RenderPass,
         extent: vk::Extent2D,
         batch: &StagedGraphicsDrawBatch,
@@ -2365,6 +2368,31 @@ impl VulkanGraphicsDrawExecutor {
         initial_upload_cursor: u64,
         reset_descriptors: bool,
     ) -> Result<u64, VulkanGraphicsExecutorError> {
+        self.record_frame_draws_with_resources_impl(
+            command_buffer, color_formats, render_pass, extent, batch, limits,
+            per_draw, native_buffers, depth_format, initial_upload_cursor,
+            reset_descriptors,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_frame_draws_with_resources_impl(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_formats: &[vk::Format],
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+        depth_format: Option<vk::Format>,
+        initial_upload_cursor: u64,
+        reset_descriptors: bool,
+    ) -> Result<u64, VulkanGraphicsExecutorError> {
+        if color_formats.is_empty() || color_formats.len() > crate::maxwell_render_target::MAX_GUEST_COLOR_TARGETS {
+            return Err(VulkanGraphicsPlanError::GuestFragmentOutputMissingTarget(0).into());
+        }
         if extent.width == 0 || extent.height == 0 {
             return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
         }
@@ -2405,6 +2433,14 @@ impl VulkanGraphicsDrawExecutor {
         for (draw, res_opt) in batch.draws.iter().zip(per_draw.iter()) {
             if let Some(res) = res_opt {
                 validate_draw_inputs_for_guest_shaders(&draw.plan, res.guest_shaders)?;
+                if let Some(&missing_location) = res.guest_shaders.fragment_color_outputs
+                    .iter()
+                    .find(|&&location| usize::from(location) >= color_formats.len())
+                {
+                    return Err(VulkanGraphicsPlanError::GuestFragmentOutputMissingTarget(
+                        missing_location,
+                    ).into());
+                }
                 let (cbuf_placements, next_cursor) = plan_constant_buffer_uploads(
                     &res.guest_shaders.constant_buffers,
                     res.constant_buffers,
@@ -2538,9 +2574,9 @@ impl VulkanGraphicsDrawExecutor {
             } else {
                 (None, None)
             };
-            let (pipeline_layout, pipeline) = self.ensure_pipeline(
+            let (pipeline_layout, pipeline) = self.ensure_pipeline_with_color_formats(
                 &draw.plan,
-                color_format,
+                color_formats,
                 render_pass,
                 prep.vs_mod,
                 prep.vs_digest,
