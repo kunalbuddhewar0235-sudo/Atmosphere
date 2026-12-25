@@ -18,9 +18,11 @@
 //! SCOPE BOUNDARY:
 //! Predicated GM20B Vertex/Fragment programs with structured `if`/`else`/`do-while`,
 //! uniform constant buffers (`set = 0, binding = bank`), and 2D sampled textures
-//! (`set = 1, binding = slot`) execute end-to-end here; guest depth/stencil render
-//! targets, live `VkImage` cache orchestration inside `ash_vulkan_device.rs`, and
-//! `TLD`/`TXQ` remain upcoming Step 4d work.
+//! (`set = 1, binding = slot`) are translated and recorded by the live guest path.
+//! Guest color/depth image caches, ordered multi-attachment framebuffer passes,
+//! layout transitions, readback and fence-retained leases are integrated by
+//! `maxwell_render_target.rs` and `ash_vulkan_device.rs`. Unsupported shader
+//! instructions such as unimplemented `TLD`/`TXQ` variants still fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
@@ -38,6 +40,7 @@ use crate::maxwell_shader_state::MaxwellShaderSubchannelState;
 use crate::maxwell_texture_state::MaxwellTextureSubchannelState;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_texture_upload::{
+    GuestTextureImageLease,
     MAX_TEXTURE_DESCRIPTOR_POOL_SAMPLERS, MAX_TEXTURE_DESCRIPTOR_POOL_SETS,
 };
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
@@ -67,7 +70,80 @@ pub const MAX_DESCRIPTOR_POOL_SETS: u32 = 64;
 /// Upper bound on per-frame `UNIFORM_BUFFER` descriptors allocated from the pool.
 pub const MAX_DESCRIPTOR_POOL_UNIFORM_BUFFERS: u32 = 256;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 4;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 7;
+
+/// One native Vulkan attachment blend state translated from B197.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GraphicsColorBlendAttachmentState {
+    pub blend_enable: bool,
+    pub src_color_blend_factor: vk::BlendFactor,
+    pub dst_color_blend_factor: vk::BlendFactor,
+    pub color_blend_op: vk::BlendOp,
+    pub src_alpha_blend_factor: vk::BlendFactor,
+    pub dst_alpha_blend_factor: vk::BlendFactor,
+    pub alpha_blend_op: vk::BlendOp,
+}
+
+impl Default for GraphicsColorBlendAttachmentState {
+    fn default() -> Self {
+        Self {
+            blend_enable: false,
+            src_color_blend_factor: vk::BlendFactor::ONE,
+            dst_color_blend_factor: vk::BlendFactor::ZERO,
+            color_blend_op: vk::BlendOp::ADD,
+            src_alpha_blend_factor: vk::BlendFactor::ONE,
+            dst_alpha_blend_factor: vk::BlendFactor::ZERO,
+            alpha_blend_op: vk::BlendOp::ADD,
+        }
+    }
+}
+
+impl GraphicsColorBlendAttachmentState {
+    fn to_vk(self) -> vk::PipelineColorBlendAttachmentState {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(self.blend_enable)
+            .src_color_blend_factor(self.src_color_blend_factor)
+            .dst_color_blend_factor(self.dst_color_blend_factor)
+            .color_blend_op(self.color_blend_op)
+            .src_alpha_blend_factor(self.src_alpha_blend_factor)
+            .dst_alpha_blend_factor(self.dst_alpha_blend_factor)
+            .alpha_blend_op(self.alpha_blend_op)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    }
+}
+
+/// Immutable raster state for a draw. The attachment vector is in Maxwell
+/// RT slot order and therefore matches the framebuffer/pipeline attachment
+/// order used by the MRT path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphicsPipelineRasterState {
+    pub cull_mode: vk::CullModeFlags,
+    pub front_face: vk::FrontFace,
+    pub polygon_mode: vk::PolygonMode,
+    pub depth_bias_enable: bool,
+    pub depth_bias_constant_factor_bits: u32,
+    pub depth_bias_clamp_bits: u32,
+    pub depth_bias_slope_factor_bits: u32,
+    pub color_attachments: Vec<GraphicsColorBlendAttachmentState>,
+}
+
+impl GraphicsPipelineRasterState {
+    pub fn default_for_color_targets(color_target_count: usize) -> Self {
+        Self {
+            cull_mode: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            polygon_mode: vk::PolygonMode::FILL,
+            depth_bias_enable: false,
+            depth_bias_constant_factor_bits: 0.0f32.to_bits(),
+            depth_bias_clamp_bits: 0.0f32.to_bits(),
+            depth_bias_slope_factor_bits: 0.0f32.to_bits(),
+            color_attachments: vec![
+                GraphicsColorBlendAttachmentState::default();
+                color_target_count
+            ],
+        }
+    }
+}
 
 /// Optional depth-test/write state hashed into graphics pipeline cache keys
 /// and attached via `VkPipelineDepthStencilStateCreateInfo` when present.
@@ -84,6 +160,62 @@ impl GraphicsPipelineDepthState {
             depth_test_enable: true,
             depth_write_enable: true,
             compare_op: vk::CompareOp::LESS,
+        }
+    }
+}
+
+/// One Maxwell stencil-face operation state, stored as raw Vulkan enum values
+/// so pipeline cache keys can include every face mask/reference field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GraphicsStencilFaceState {
+    pub fail_op: u32,
+    pub pass_op: u32,
+    pub depth_fail_op: u32,
+    pub compare_op: u32,
+    pub compare_mask: u32,
+    pub write_mask: u32,
+    pub reference: u32,
+}
+
+impl GraphicsStencilFaceState {
+    fn to_vk(self) -> vk::StencilOpState {
+        vk::StencilOpState::default()
+            .fail_op(vk::StencilOp::from_raw(self.fail_op as i32))
+            .pass_op(vk::StencilOp::from_raw(self.pass_op as i32))
+            .depth_fail_op(vk::StencilOp::from_raw(self.depth_fail_op as i32))
+            .compare_op(vk::CompareOp::from_raw(self.compare_op as i32))
+            .compare_mask(self.compare_mask)
+            .write_mask(self.write_mask)
+            .reference(self.reference)
+    }
+}
+
+/// Maxwell front/back stencil test state captured from the same draw's
+/// render-target state. `two_sided=false` mirrors the front state to back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GraphicsPipelineStencilState {
+    pub enabled: bool,
+    pub two_sided: bool,
+    pub front: GraphicsStencilFaceState,
+    pub back: GraphicsStencilFaceState,
+}
+
+impl GraphicsPipelineStencilState {
+    pub fn from_guest(description: &crate::maxwell_render_target::GuestStencilDescription) -> Self {
+        let convert = |face: vk::StencilOpState| GraphicsStencilFaceState {
+            fail_op: face.fail_op.as_raw() as u32,
+            pass_op: face.pass_op.as_raw() as u32,
+            depth_fail_op: face.depth_fail_op.as_raw() as u32,
+            compare_op: face.compare_op.as_raw() as u32,
+            compare_mask: face.compare_mask,
+            write_mask: face.write_mask,
+            reference: face.reference,
+        };
+        Self {
+            enabled: description.enabled,
+            two_sided: description.two_sided,
+            front: convert(description.front),
+            back: convert(description.back),
         }
     }
 }
@@ -162,6 +294,10 @@ pub enum VulkanGraphicsPlanError {
     ArithmeticOverflow,
     IncompatibleBootstrapShaderInput,
     IncompatibleGuestShaderInput,
+    GuestFragmentOutputMissingTarget(u8),
+    InvalidGuestViewportTransform,
+    InvalidGuestScissorState,
+    InvalidRasterStateAttachmentCount,
     UnsupportedDescriptorBindings,
     MissingConstantBuffer(u8),
     DuplicateConstantBufferBinding(u8),
@@ -184,6 +320,108 @@ pub struct GuestBufferUploadSpec {
     pub staging_offset: u64,
     pub identity: GuestGpuBufferIdentity,
     pub content_revision: u64,
+}
+
+/// Fully translated Maxwell viewport/scissor state for one draw.
+#[derive(Clone, Copy, Debug)]
+pub struct GuestViewportScissorState {
+    pub viewport: vk::Viewport,
+    pub scissor: vk::Rect2D,
+}
+
+/// Translate viewport 0 from the captured Maxwell transform and scissor
+/// registers. Vulkan 1.1 permits a negative viewport height, which preserves
+/// the sign of Maxwell ScaleY (the usual NVN Y-up clip convention uses a
+/// negative ScaleY). Scissor registers are packed as min | max<<16.
+pub fn translate_guest_viewport_scissor(
+    state: &crate::maxwell_render_state::MaxwellRenderStateSnapshot,
+    extent: vk::Extent2D,
+) -> Result<GuestViewportScissorState, VulkanGraphicsPlanError> {
+    if extent.width == 0 || extent.height == 0 {
+        return Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform);
+    }
+    let transform = state.viewport_transforms[0];
+    let transform_values = [
+        transform.scale_x,
+        transform.scale_y,
+        transform.offset_x,
+        transform.offset_y,
+    ];
+    let any_transform = transform_values.iter().any(|v| v.valid != 0);
+    let all_transform = transform_values.iter().all(|v| v.valid != 0);
+
+    let (x, y, width, height) = if !any_transform {
+        (0.0, 0.0, extent.width as f32, extent.height as f32)
+    } else {
+        if !all_transform {
+            return Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform);
+        }
+        let scale_x = f32::from_bits(transform.scale_x.raw);
+        let scale_y = f32::from_bits(transform.scale_y.raw);
+        let offset_x = f32::from_bits(transform.offset_x.raw);
+        let offset_y = f32::from_bits(transform.offset_y.raw);
+        if !scale_x.is_finite() || !scale_y.is_finite()
+            || !offset_x.is_finite() || !offset_y.is_finite()
+            || scale_x <= 0.0 || scale_y == 0.0
+        {
+            return Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform);
+        }
+        (
+            offset_x - scale_x,
+            offset_y - scale_y,
+            scale_x * 2.0,
+            scale_y * 2.0,
+        )
+    };
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite()
+        || width <= 0.0 || height == 0.0
+    {
+        return Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform);
+    }
+
+    let clip = state.viewport_clips[0];
+    let (min_depth, max_depth) = if clip.min_z.valid != 0 && clip.max_z.valid != 0 {
+        let min = f32::from_bits(clip.min_z.raw);
+        let max = f32::from_bits(clip.max_z.raw);
+        if !min.is_finite() || !max.is_finite() || min < 0.0 || max > 1.0 || min > max {
+            return Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform);
+        }
+        (min, max)
+    } else {
+        (0.0, 1.0)
+    };
+    let viewport = vk::Viewport {
+        x, y, width, height, min_depth, max_depth,
+    };
+
+    let scissor_state = state.scissors[0];
+    let scissor = if scissor_state.enable.valid != 0 && scissor_state.enable.raw & 1 != 0 {
+        if scissor_state.horizontal.valid == 0 || scissor_state.vertical.valid == 0 {
+            return Err(VulkanGraphicsPlanError::InvalidGuestScissorState);
+        }
+        let min_x = scissor_state.horizontal.raw & 0xffff;
+        let max_x = scissor_state.horizontal.raw >> 16;
+        let min_y = scissor_state.vertical.raw & 0xffff;
+        let max_y = scissor_state.vertical.raw >> 16;
+        let left = min_x.min(extent.width);
+        let right = max_x.min(extent.width).max(left);
+        let top = min_y.min(extent.height);
+        let bottom = max_y.min(extent.height).max(top);
+        vk::Rect2D {
+            offset: vk::Offset2D { x: left as i32, y: top as i32 },
+            extent: vk::Extent2D {
+                width: right - left,
+                height: bottom - top,
+            },
+        }
+    } else {
+        vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent,
+        }
+    };
+
+    Ok(GuestViewportScissorState { viewport, scissor })
 }
 
 /// Backend-ready, device-limit-validated Vulkan draw command description.
@@ -563,6 +801,8 @@ pub struct CompiledGuestGraphicsShaderPair {
     pub constant_buffers: BTreeMap<u8, u64>,
     /// Reflected 2D combined image-sampler slots (`set = 1, binding = slot` -> `explicit_lod_only`).
     pub textures: BTreeMap<u16, bool>,
+    /// Fragment render-target output locations actually written by this shader.
+    pub fragment_color_outputs: Vec<u8>,
 }
 
 impl CompiledGuestGraphicsShaderPair {
@@ -603,6 +843,21 @@ impl CompiledGuestGraphicsShaderPair {
             *entry &= info.explicit_lod_only;
         }
 
+        let fragment_color_outputs = fs_ir.fragment_color_outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(location, components)| {
+                components.iter().any(|written| *written).then_some(location as u8)
+            })
+            .collect::<Vec<_>>();
+        if fragment_color_outputs.is_empty() {
+            return Err(Gm20bShaderCompileError::FragmentDecode(
+                Gm20bDecodeError::MissingDeclaredOutput {
+                    detail: "fragment_shader_has_no_color_target_output",
+                },
+            ));
+        }
+
         Ok(Self {
             vertex_spirv,
             fragment_spirv,
@@ -611,6 +866,7 @@ impl CompiledGuestGraphicsShaderPair {
             vertex_inputs: vs_ir.vertex_inputs,
             constant_buffers,
             textures,
+            fragment_color_outputs,
         })
     }
 }
@@ -750,7 +1006,7 @@ pub struct StagedUniformBufferBinding {
 /// Validates every required constant-buffer bank against `uploads` and device
 /// limits, returning sorted staging placements starting at or after
 /// `base_offset` plus the total staging byte span required.
-pub fn plan_constant_buffer_uploads(
+pub(crate) fn plan_constant_buffer_uploads(
     required_cbufs: &BTreeMap<u8, u64>,
     uploads: &[GuestConstantBufferUpload<'_>],
     base_offset: u64,
@@ -812,13 +1068,26 @@ pub fn plan_constant_buffer_uploads(
 }
 
 /// Live Vulkan combined image-sampler bound at `set = 1, binding = slot`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct GuestSampledTextureBinding {
     pub slot: u16,
     pub image_view: vk::ImageView,
     pub sampler: vk::Sampler,
     pub image_layout: vk::ImageLayout,
+    /// Keeps the VkImageView alive through command submission recording.
+    pub image_lease: GuestTextureImageLease,
 }
+
+/// Per-draw shader and descriptor resources passed to the live frame recorder.
+pub struct FrameDrawResourceBinding<'a> {
+    pub guest_shaders: &'a CompiledGuestGraphicsShaderPair,
+    pub constant_buffers: &'a [GuestConstantBufferUpload<'a>],
+    pub textures: &'a [GuestSampledTextureBinding],
+    pub depth_state: Option<GraphicsPipelineDepthState>,
+    pub stencil_state: Option<GraphicsPipelineStencilState>,
+    pub raster_state: Option<&'a GraphicsPipelineRasterState>,
+}
+
 
 /// Validates that `provided_slots` exactly covers every texture slot required
 /// by a compiled guest shader pair (sorted output for deterministic layout keys).
@@ -858,11 +1127,67 @@ pub fn compute_pipeline_cache_key_full(
     uniform_bindings: &[u8],
     texture_slots: &[u16],
     depth_state: Option<GraphicsPipelineDepthState>,
+    depth_format: Option<vk::Format>,
+) -> [u8; 32] {
+    compute_pipeline_cache_key_full_with_formats(
+        compatibility_key, &[color_format], vertex_shader_digest,
+        fragment_shader_digest, uniform_bindings, texture_slots,
+        depth_state, depth_format,
+    )
+}
+
+pub fn compute_pipeline_cache_key_full_with_formats(
+    compatibility_key: u64,
+    color_formats: &[vk::Format],
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+    depth_state: Option<GraphicsPipelineDepthState>,
+    depth_format: Option<vk::Format>,
+) -> [u8; 32] {
+    compute_pipeline_cache_key_full_with_formats_and_stencil(
+        compatibility_key, color_formats, vertex_shader_digest, fragment_shader_digest,
+        uniform_bindings, texture_slots, depth_state, depth_format, None,
+    )
+}
+
+pub fn compute_pipeline_cache_key_full_with_formats_and_stencil(
+    compatibility_key: u64,
+    color_formats: &[vk::Format],
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+    depth_state: Option<GraphicsPipelineDepthState>,
+    depth_format: Option<vk::Format>,
+    stencil_state: Option<GraphicsPipelineStencilState>,
+) -> [u8; 32] {
+    compute_pipeline_cache_key_full_with_formats_stencil_and_raster(
+        compatibility_key, color_formats, vertex_shader_digest, fragment_shader_digest,
+        uniform_bindings, texture_slots, depth_state, depth_format, stencil_state, None,
+    )
+}
+
+pub fn compute_pipeline_cache_key_full_with_formats_stencil_and_raster(
+    compatibility_key: u64,
+    color_formats: &[vk::Format],
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    uniform_bindings: &[u8],
+    texture_slots: &[u16],
+    depth_state: Option<GraphicsPipelineDepthState>,
+    depth_format: Option<vk::Format>,
+    stencil_state: Option<GraphicsPipelineStencilState>,
+    raster_state: Option<&GraphicsPipelineRasterState>,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
     hash.update(&compatibility_key.to_le_bytes());
-    hash.update(&color_format.as_raw().to_le_bytes());
+    hash.update(&(color_formats.len() as u32).to_le_bytes());
+    for format in color_formats {
+        hash.update(&format.as_raw().to_le_bytes());
+    }
     hash.update(&vertex_shader_digest);
     hash.update(&fragment_shader_digest);
     hash.update(&(uniform_bindings.len() as u32).to_le_bytes());
@@ -871,14 +1196,59 @@ pub fn compute_pipeline_cache_key_full(
     for &slot in texture_slots {
         hash.update(&slot.to_le_bytes());
     }
+    match depth_format {
+        Some(format) => {
+            hash.update(&[1u8]);
+            hash.update(&format.as_raw().to_le_bytes());
+        }
+        None => hash.update(&[0u8]),
+    }
     match depth_state {
         Some(ds) => {
             hash.update(&[1u8, u8::from(ds.depth_test_enable), u8::from(ds.depth_write_enable)]);
             hash.update(&ds.compare_op.as_raw().to_le_bytes());
         }
-        None => {
-            hash.update(&[0u8]);
+        None => hash.update(&[0u8]),
+    }
+    match stencil_state {
+        Some(stencil) => {
+            hash.update(&[1u8, u8::from(stencil.enabled), u8::from(stencil.two_sided)]);
+            for face in [stencil.front, stencil.back] {
+                hash.update(&face.fail_op.to_le_bytes());
+                hash.update(&face.pass_op.to_le_bytes());
+                hash.update(&face.depth_fail_op.to_le_bytes());
+                hash.update(&face.compare_op.to_le_bytes());
+                hash.update(&face.compare_mask.to_le_bytes());
+                hash.update(&face.write_mask.to_le_bytes());
+                hash.update(&face.reference.to_le_bytes());
+            }
         }
+        None => hash.update(&[0u8]),
+    }
+    match raster_state {
+        Some(raster) => {
+            hash.update(&[1u8]);
+            hash.update(&raster.cull_mode.as_raw().to_le_bytes());
+            hash.update(&raster.front_face.as_raw().to_le_bytes());
+            hash.update(&raster.polygon_mode.as_raw().to_le_bytes());
+            hash.update(&[
+                u8::from(raster.depth_bias_enable),
+            ]);
+            hash.update(&raster.depth_bias_constant_factor_bits.to_le_bytes());
+            hash.update(&raster.depth_bias_clamp_bits.to_le_bytes());
+            hash.update(&raster.depth_bias_slope_factor_bits.to_le_bytes());
+            hash.update(&(raster.color_attachments.len() as u32).to_le_bytes());
+            for attachment in &raster.color_attachments {
+                hash.update(&[u8::from(attachment.blend_enable)]);
+                hash.update(&attachment.src_color_blend_factor.as_raw().to_le_bytes());
+                hash.update(&attachment.dst_color_blend_factor.as_raw().to_le_bytes());
+                hash.update(&attachment.color_blend_op.as_raw().to_le_bytes());
+                hash.update(&attachment.src_alpha_blend_factor.as_raw().to_le_bytes());
+                hash.update(&attachment.dst_alpha_blend_factor.as_raw().to_le_bytes());
+                hash.update(&attachment.alpha_blend_op.as_raw().to_le_bytes());
+            }
+        }
+        None => hash.update(&[0u8]),
     }
     hash.finalize()
 }
@@ -901,6 +1271,7 @@ pub fn compute_pipeline_cache_key_with_all_descriptors(
         fragment_shader_digest,
         uniform_bindings,
         texture_slots,
+        None,
         None,
     )
 }
@@ -1802,15 +2173,75 @@ impl VulkanGraphicsDrawExecutor {
         texture_slots: &[u16],
         sampler_set_layout: Option<vk::DescriptorSetLayout>,
         depth_state: Option<GraphicsPipelineDepthState>,
+        depth_format: Option<vk::Format>,
     ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
-        let key = compute_pipeline_cache_key_full(
+        self.ensure_pipeline_with_color_formats(
+            plan, &[color_format], render_pass, vertex_module, vertex_digest,
+            fragment_module, fragment_digest, uniform_bindings, ubo_set_layout,
+            texture_slots, sampler_set_layout, depth_state, depth_format,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_pipeline_with_color_formats(
+        &mut self,
+        plan: &VulkanDrawCommandPlan,
+        color_formats: &[vk::Format],
+        render_pass: vk::RenderPass,
+        vertex_module: vk::ShaderModule,
+        vertex_digest: [u8; 32],
+        fragment_module: vk::ShaderModule,
+        fragment_digest: [u8; 32],
+        uniform_bindings: &[u8],
+        ubo_set_layout: Option<vk::DescriptorSetLayout>,
+        texture_slots: &[u16],
+        sampler_set_layout: Option<vk::DescriptorSetLayout>,
+        depth_state: Option<GraphicsPipelineDepthState>,
+        depth_format: Option<vk::Format>,
+    ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
+        self.ensure_pipeline_with_color_formats_and_stencil(
+            plan, color_formats, render_pass, vertex_module, vertex_digest,
+            fragment_module, fragment_digest, uniform_bindings, ubo_set_layout,
+            texture_slots, sampler_set_layout, depth_state, depth_format, None, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_pipeline_with_color_formats_and_stencil(
+        &mut self,
+        plan: &VulkanDrawCommandPlan,
+        color_formats: &[vk::Format],
+        render_pass: vk::RenderPass,
+        vertex_module: vk::ShaderModule,
+        vertex_digest: [u8; 32],
+        fragment_module: vk::ShaderModule,
+        fragment_digest: [u8; 32],
+        uniform_bindings: &[u8],
+        ubo_set_layout: Option<vk::DescriptorSetLayout>,
+        texture_slots: &[u16],
+        sampler_set_layout: Option<vk::DescriptorSetLayout>,
+        depth_state: Option<GraphicsPipelineDepthState>,
+        depth_format: Option<vk::Format>,
+        stencil_state: Option<GraphicsPipelineStencilState>,
+        raster_state: Option<&GraphicsPipelineRasterState>,
+    ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
+        if color_formats.is_empty() || color_formats.len() > crate::maxwell_render_target::MAX_GUEST_COLOR_TARGETS {
+            return Err(VulkanGraphicsPlanError::GuestFragmentOutputMissingTarget(0).into());
+        }
+        if raster_state.is_some_and(|state| state.color_attachments.len() != color_formats.len()) {
+            return Err(VulkanGraphicsPlanError::InvalidRasterStateAttachmentCount.into());
+        }
+        let key = compute_pipeline_cache_key_full_with_formats_stencil_and_raster(
             plan.compatibility_key,
-            color_format,
+            color_formats,
             vertex_digest,
             fragment_digest,
             uniform_bindings,
             texture_slots,
             depth_state,
+            depth_format,
+            stencil_state,
+            raster_state,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline));
@@ -1841,23 +2272,51 @@ impl VulkanGraphicsDrawExecutor {
             .viewport_count(1)
             .scissor_count(1);
         let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
+            .polygon_mode(raster_state.map_or(vk::PolygonMode::FILL, |state| state.polygon_mode))
             .line_width(1.0)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
+            .cull_mode(raster_state.map_or(vk::CullModeFlags::NONE, |state| state.cull_mode))
+            .front_face(raster_state.map_or(vk::FrontFace::COUNTER_CLOCKWISE, |state| state.front_face))
+            .depth_bias_enable(raster_state.is_some_and(|state| state.depth_bias_enable))
+            .depth_bias_constant_factor(raster_state.map_or(0.0, |state| f32::from_bits(state.depth_bias_constant_factor_bits)))
+            .depth_bias_clamp(raster_state.map_or(0.0, |state| f32::from_bits(state.depth_bias_clamp_bits)))
+            .depth_bias_slope_factor(raster_state.map_or(0.0, |state| f32::from_bits(state.depth_bias_slope_factor_bits)));
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let depth_stencil = depth_state.map(|ds| {
-            vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(ds.depth_test_enable)
-                .depth_write_enable(ds.depth_write_enable)
-                .depth_compare_op(ds.compare_op)
-        });
-        let color_blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(false)];
+        let depth_stencil = if depth_state.is_some() || stencil_state.is_some() {
+            let mut state = vk::PipelineDepthStencilStateCreateInfo::default();
+            if let Some(ds) = depth_state {
+                state = state
+                    .depth_test_enable(ds.depth_test_enable)
+                    .depth_write_enable(ds.depth_write_enable)
+                    .depth_compare_op(ds.compare_op);
+            }
+            if let Some(stencil) = stencil_state {
+                state = state
+                    .stencil_test_enable(stencil.enabled)
+                    .front(stencil.front.to_vk())
+                    .back(stencil.back.to_vk());
+            }
+            Some(state)
+        } else {
+            None
+        };
+        let mut color_blend_attachments = Vec::new();
+        color_blend_attachments.try_reserve_exact(color_formats.len())
+            .map_err(|_| VulkanGraphicsExecutorError::Vulkan(vk::Result::ERROR_OUT_OF_HOST_MEMORY))?;
+        if let Some(raster) = raster_state {
+            color_blend_attachments.extend(
+                raster.color_attachments.iter().copied().map(GraphicsColorBlendAttachmentState::to_vk)
+            );
+        } else {
+            color_blend_attachments.resize(
+                color_formats.len(),
+                vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::RGBA)
+                    .blend_enable(false),
+            );
+        }
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
-            .attachments(&color_blend_attachment);
+            .attachments(&color_blend_attachments);
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
@@ -1912,6 +2371,16 @@ impl VulkanGraphicsDrawExecutor {
         Ok((layout, pipeline))
     }
 
+    /// Reserve one contiguous per-frame uniform upload arena before any
+    /// command buffer references it. This prevents later target-pass segments
+    /// from replacing a VkBuffer already referenced by earlier recorded draws.
+    pub(crate) fn reserve_frame_upload_capacity(
+        &mut self,
+        required: u64,
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        self.ensure_upload_capacity(required)
+    }
+
     fn ensure_upload_capacity(&mut self, required: u64) -> Result<(), VulkanGraphicsExecutorError> {
         if required <= self.upload_buffer.capacity {
             return Ok(());
@@ -1959,7 +2428,7 @@ impl VulkanGraphicsDrawExecutor {
         Ok(binding)
     }
 
-    fn validate_native_batch(batch: &StagedGraphicsDrawBatch, bindings: &[NativeGpuBufferBinding]) -> Result<(), VulkanGraphicsExecutorError> {
+    pub(crate) fn validate_native_batch(batch: &StagedGraphicsDrawBatch, bindings: &[NativeGpuBufferBinding]) -> Result<(), VulkanGraphicsExecutorError> {
         for draw in &batch.draws {
             for spec in &draw.plan.vertex_uploads { let _ = Self::native_binding_for_upload(spec, bindings)?; }
             if let Some(spec) = &draw.plan.index_upload { let _ = Self::native_binding_for_upload(spec, bindings)?; }
@@ -2043,6 +2512,7 @@ impl VulkanGraphicsDrawExecutor {
                 texture_slots,
                 sampler_set_layout,
                 depth_state,
+                None,
             )?;
             unsafe {
                 self.device.cmd_bind_pipeline(
@@ -2172,6 +2642,414 @@ impl VulkanGraphicsDrawExecutor {
             None,
         )
     }
+
+    /// Uploads vertex/index bytes plus every draw's UBOs into a single
+    /// non-overlapping staging buffer pass, resets the per-frame descriptor pool
+    /// once, and records all draws with their individual guest shaders,
+    /// `set = 0` UBOs, `set = 1` combined image-samplers, and depth state.
+    ///
+    /// Draws with `None` in `per_draw` use the bootstrap passthrough shaders
+    /// and are validated via `validate_bootstrap_passthrough_inputs`.
+    #[allow(clippy::too_many_arguments)]
+    /// Record one render-pass segment after resetting the per-frame descriptor pool.
+    /// Subsequent target segments in the same command buffer must use
+    /// `record_frame_draws_with_resources_continued` so descriptor sets used by
+    /// earlier commands are not invalidated before the GPU executes them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame_draws_with_resources(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        self.record_frame_draws_with_resources_impl(
+            command_buffer, &[color_format], render_pass, extent, batch, limits,
+            per_draw, native_buffers, None, 0, true,
+        ).map(|_| ())
+    }
+
+    /// Record another target segment in the same frame without resetting the
+    /// descriptor pool. The caller must have invoked the non-continuation
+    /// method first after confirming the previous frame fence has signaled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame_draws_with_resources_continued(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        self.record_frame_draws_with_resources_impl(
+            command_buffer, &[color_format], render_pass, extent, batch, limits,
+            per_draw, native_buffers, None, 0, false,
+        ).map(|_| ())
+    }
+
+    /// Record a render-pass segment at an explicit upload-buffer cursor.
+    /// This keeps UBO ranges for A -> B -> A target passes disjoint: descriptor
+    /// sets recorded for an earlier pass must not observe later pass uploads
+    /// overwriting the same bytes before the GPU executes the command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame_draws_with_resources_range(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+        depth_format: Option<vk::Format>,
+        initial_upload_cursor: u64,
+        reset_descriptors: bool,
+    ) -> Result<u64, VulkanGraphicsExecutorError> {
+        self.record_frame_draws_with_resources_mrt_range(
+            command_buffer, &[color_format], render_pass, extent, batch, limits,
+            per_draw, native_buffers, depth_format, initial_upload_cursor,
+            reset_descriptors,
+        )
+    }
+
+    /// MRT-capable resource recorder. `color_formats[n]` corresponds to
+    /// fragment output location / Maxwell render target RTn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_frame_draws_with_resources_mrt_range(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_formats: &[vk::Format],
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+        depth_format: Option<vk::Format>,
+        initial_upload_cursor: u64,
+        reset_descriptors: bool,
+    ) -> Result<u64, VulkanGraphicsExecutorError> {
+        self.record_frame_draws_with_resources_impl(
+            command_buffer, color_formats, render_pass, extent, batch, limits,
+            per_draw, native_buffers, depth_format, initial_upload_cursor,
+            reset_descriptors,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_frame_draws_with_resources_impl(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_formats: &[vk::Format],
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        limits: &GraphicsDeviceLimits,
+        per_draw: &[Option<FrameDrawResourceBinding<'_>>],
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+        depth_format: Option<vk::Format>,
+        initial_upload_cursor: u64,
+        reset_descriptors: bool,
+    ) -> Result<u64, VulkanGraphicsExecutorError> {
+        if color_formats.is_empty() || color_formats.len() > crate::maxwell_render_target::MAX_GUEST_COLOR_TARGETS {
+            return Err(VulkanGraphicsPlanError::GuestFragmentOutputMissingTarget(0).into());
+        }
+        if extent.width == 0 || extent.height == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        if per_draw.len() != batch.draws.len() {
+            return Err(VulkanGraphicsExecutorError::Plan(
+                VulkanGraphicsPlanError::MissingVertexBindings,
+            ));
+        }
+        if let Some(bindings) = native_buffers {
+            Self::validate_native_batch(batch, bindings)?;
+        }
+
+        // Caller guarantees the single in-flight frame fence has signaled.
+        // Repeated render-pass segments must not invalidate descriptor sets
+        // already referenced by commands recorded earlier in this frame.
+        if reset_descriptors {
+            self.reset_frame_descriptors()?;
+        }
+
+        struct PreparedDraw {
+            vs_mod: vk::ShaderModule,
+            vs_digest: [u8; 32],
+            fs_mod: vk::ShaderModule,
+            fs_digest: [u8; 32],
+            cbuf_placements: Vec<StagedUniformBufferBinding>,
+            texture_slots: Vec<u16>,
+            depth_state: Option<GraphicsPipelineDepthState>,
+            stencil_state: Option<GraphicsPipelineStencilState>,
+            raster_state: Option<GraphicsPipelineRasterState>,
+        }
+
+        let mut cursor = if native_buffers.is_some() {
+            initial_upload_cursor
+        } else {
+            (batch.staging_bytes.len() as u64).checked_add(initial_upload_cursor)
+                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?
+        };
+        let mut prepared = Vec::with_capacity(batch.draws.len());
+        let mut cbuf_writes: Vec<(StagedUniformBufferBinding, &[u8])> = Vec::new();
+        for (draw, res_opt) in batch.draws.iter().zip(per_draw.iter()) {
+            if let Some(res) = res_opt {
+                validate_draw_inputs_for_guest_shaders(&draw.plan, res.guest_shaders)?;
+                if let Some(&missing_location) = res.guest_shaders.fragment_color_outputs
+                    .iter()
+                    .find(|&&location| usize::from(location) >= color_formats.len())
+                {
+                    return Err(VulkanGraphicsPlanError::GuestFragmentOutputMissingTarget(
+                        missing_location,
+                    ).into());
+                }
+                let (cbuf_placements, next_cursor) = plan_constant_buffer_uploads(
+                    &res.guest_shaders.constant_buffers,
+                    res.constant_buffers,
+                    cursor,
+                    limits,
+                )?;
+                cursor = next_cursor;
+                for placement in &cbuf_placements {
+                    let upload = res
+                        .constant_buffers
+                        .iter()
+                        .find(|u| u.binding == placement.binding)
+                        .ok_or(VulkanGraphicsPlanError::MissingConstantBuffer(
+                            placement.binding,
+                        ))?;
+                    cbuf_writes.push((*placement, upload.bytes));
+                }
+                let provided_slots: Vec<u16> = res.textures.iter().map(|t| t.slot).collect();
+                let texture_slots =
+                    validate_texture_slots(&res.guest_shaders.textures, &provided_slots)?;
+                let (vs_mod, vs_digest) = self.get_or_create_guest_shader_module(
+                    &res.guest_shaders.vertex_spirv,
+                    res.guest_shaders.vertex_digest,
+                )?;
+                let (fs_mod, fs_digest) = self.get_or_create_guest_shader_module(
+                    &res.guest_shaders.fragment_spirv,
+                    res.guest_shaders.fragment_digest,
+                )?;
+                prepared.push(PreparedDraw {
+                    vs_mod,
+                    vs_digest,
+                    fs_mod,
+                    fs_digest,
+                    cbuf_placements,
+                    texture_slots,
+                    depth_state: res.depth_state,
+                    stencil_state: res.stencil_state,
+                    raster_state: res.raster_state.cloned(),
+                });
+            } else {
+                validate_bootstrap_passthrough_inputs(&draw.plan)?;
+                prepared.push(PreparedDraw {
+                    vs_mod: self.vertex_module,
+                    vs_digest: self.vertex_digest,
+                    fs_mod: self.fragment_module,
+                    fs_digest: self.fragment_digest,
+                    cbuf_placements: Vec::new(),
+                    texture_slots: Vec::new(),
+                    depth_state: None,
+                    stencil_state: None,
+                    raster_state: None,
+                });
+            }
+        }
+
+        let total_upload_bytes = cursor;
+        self.ensure_upload_capacity(total_upload_bytes)?;
+        if total_upload_bytes > self.upload_buffer.capacity {
+            return Err(VulkanGraphicsExecutorError::UploadBudgetExceeded);
+        }
+        // Production uses generation-qualified native guest VkBuffers for
+        // vertex/index data. Copy the shared draw staging block only for the
+        // legacy bring-up path; production uploads only the actual UBO ranges.
+        if native_buffers.is_none() && !batch.staging_bytes.is_empty() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    batch.staging_bytes.as_ptr(),
+                    self.upload_buffer.mapped,
+                    batch.staging_bytes.len(),
+                );
+            }
+        }
+        for (placement, bytes) in &cbuf_writes {
+            let end = placement
+                .offset
+                .checked_add(bytes.len() as u64)
+                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            if end > total_upload_bytes || end > self.upload_buffer.capacity {
+                return Err(VulkanGraphicsExecutorError::UploadBudgetExceeded);
+            }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.upload_buffer.mapped.add(placement.offset as usize),
+                    bytes.len(),
+                );
+            }
+        }
+        if total_upload_bytes > 0 && !self.upload_buffer.coherent {
+            let aligned = align_up_u64(total_upload_bytes, self.upload_buffer.non_coherent_atom_size)
+                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            let range = [vk::MappedMemoryRange::default()
+                .memory(self.upload_buffer.memory)
+                .offset(0)
+                .size(aligned)];
+            unsafe {
+                self.device.flush_mapped_memory_ranges(&range)?;
+            }
+        }
+
+        let staging_handle = self.upload_buffer.buffer;
+        for ((draw, res_opt), prep) in batch.draws.iter().zip(per_draw.iter()).zip(prepared.iter()) {
+            let uniform_bindings: Vec<u8> =
+                prep.cbuf_placements.iter().map(|p| p.binding).collect();
+            let (ubo_set_layout, ubo_descriptor_set) = if !uniform_bindings.is_empty() {
+                let layout = self.ensure_descriptor_set_layout(&uniform_bindings)?;
+                let set =
+                    self.allocate_and_write_ubo_descriptor_set(layout, &prep.cbuf_placements)?;
+                (Some(layout), Some(set))
+            } else {
+                (None, None)
+            };
+            let (sampler_set_layout, sampler_descriptor_set) = if !prep.texture_slots.is_empty() {
+                let textures = res_opt.as_ref().map_or(&[][..], |r| r.textures);
+                let layout = self.ensure_sampler_set_layout(&prep.texture_slots)?;
+                let set = self.allocate_and_write_sampler_descriptor_set(layout, textures)?;
+                (Some(layout), Some(set))
+            } else {
+                (None, None)
+            };
+            let raster_state = translate_guest_viewport_scissor(&draw.render_state, extent)?;
+            let viewport = [raster_state.viewport];
+            let scissor = [raster_state.scissor];
+            unsafe {
+                self.device.cmd_set_viewport(command_buffer, 0, &viewport);
+                self.device.cmd_set_scissor(command_buffer, 0, &scissor);
+            }
+            let (pipeline_layout, pipeline) = self.ensure_pipeline_with_color_formats_and_stencil(
+                &draw.plan,
+                color_formats,
+                render_pass,
+                prep.vs_mod,
+                prep.vs_digest,
+                prep.fs_mod,
+                prep.fs_digest,
+                &uniform_bindings,
+                ubo_set_layout,
+                &prep.texture_slots,
+                sampler_set_layout,
+                prep.depth_state,
+                depth_format,
+                prep.stencil_state,
+                prep.raster_state.as_ref(),
+            )?;
+            unsafe {
+                self.device.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline,
+                );
+                if let Some(set0) = ubo_descriptor_set {
+                    self.device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline_layout,
+                        0,
+                        &[set0],
+                        &[],
+                    );
+                }
+                if let Some(set1) = sampler_descriptor_set {
+                    self.device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        pipeline_layout,
+                        1,
+                        &[set1],
+                        &[],
+                    );
+                }
+            }
+            for upload in &draw.plan.vertex_uploads {
+                let binding = u32::from(upload.binding_id.unwrap_or(0));
+                let (buffer, offset) = if let Some(native_buffers) = native_buffers {
+                    let native = Self::native_binding_for_upload(upload, native_buffers)?;
+                    (native.buffer, native.buffer_offset)
+                } else {
+                    let offset = draw.upload_offset.checked_add(upload.staging_offset)
+                        .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                    (staging_handle, offset)
+                };
+                unsafe {
+                    self.device.cmd_bind_vertex_buffers(
+                        command_buffer,
+                        binding,
+                        &[buffer],
+                        &[offset],
+                    );
+                }
+            }
+            if draw.plan.indexed {
+                let index_spec = draw
+                    .plan
+                    .index_upload
+                    .ok_or(VulkanGraphicsPlanError::MissingIndexBinding)?;
+                let index_type = draw
+                    .plan
+                    .index_type
+                    .ok_or(VulkanGraphicsPlanError::MissingIndexBinding)?;
+                let (buffer, offset) = if let Some(native_buffers) = native_buffers {
+                    let native = Self::native_binding_for_upload(&index_spec, native_buffers)?;
+                    (native.buffer, native.buffer_offset)
+                } else {
+                    let offset = draw.upload_offset.checked_add(index_spec.staging_offset)
+                        .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+                    (staging_handle, offset)
+                };
+                unsafe {
+                    self.device.cmd_bind_index_buffer(
+                        command_buffer,
+                        buffer,
+                        offset,
+                        index_type,
+                    );
+                    self.device.cmd_draw_indexed(
+                        command_buffer,
+                        draw.plan.element_count,
+                        1,
+                        draw.plan.first_vertex_or_index,
+                        0,
+                        0,
+                    );
+                }
+            } else {
+                unsafe {
+                    self.device.cmd_draw(
+                        command_buffer,
+                        draw.plan.element_count,
+                        1,
+                        draw.plan.first_vertex_or_index,
+                        0,
+                    );
+                }
+            }
+        }
+        Ok(cursor)
+    }
+
 
     /// Uploads staged vertex/index/UBO bytes, binds `set = 0` UBOs and
     /// `set = 1` combined image-samplers, optionally enables depth testing/writes,
@@ -2427,6 +3305,67 @@ mod tests {
     use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 
     #[test]
+    fn translates_maxwell_viewport_transform_and_packed_scissor() {
+        use crate::maxwell_render_state::RawMethodValue;
+        let mut state = crate::maxwell_render_state::MaxwellRenderStateSnapshot::default();
+        let extent = vk::Extent2D { width: 1280, height: 720 };
+        let defaults = translate_guest_viewport_scissor(&state, extent).unwrap();
+        assert_eq!(defaults.viewport.x, 0.0);
+        assert_eq!(defaults.viewport.y, 0.0);
+        assert_eq!(defaults.viewport.width, 1280.0);
+        assert_eq!(defaults.viewport.height, 720.0);
+        assert_eq!(defaults.scissor.offset, vk::Offset2D { x: 0, y: 0 });
+        assert_eq!(defaults.scissor.extent, extent);
+
+        let transform = &mut state.viewport_transforms[0];
+        transform.scale_x = RawMethodValue { raw: 640.0f32.to_bits(), valid: 1 };
+        transform.scale_y = RawMethodValue { raw: (-360.0f32).to_bits(), valid: 1 };
+        transform.offset_x = RawMethodValue { raw: 640.0f32.to_bits(), valid: 1 };
+        transform.offset_y = RawMethodValue { raw: 360.0f32.to_bits(), valid: 1 };
+        let clip = &mut state.viewport_clips[0];
+        clip.min_z = RawMethodValue { raw: 0.0f32.to_bits(), valid: 1 };
+        clip.max_z = RawMethodValue { raw: 1.0f32.to_bits(), valid: 1 };
+        let scissor = &mut state.scissors[0];
+        scissor.enable = RawMethodValue { raw: 1, valid: 1 };
+        scissor.horizontal = RawMethodValue { raw: (400 << 16) | 100, valid: 1 };
+        scissor.vertical = RawMethodValue { raw: (250 << 16) | 50, valid: 1 };
+
+        let translated = translate_guest_viewport_scissor(&state, extent).unwrap();
+        assert_eq!(translated.viewport.x, 0.0);
+        assert_eq!(translated.viewport.y, 720.0);
+        assert_eq!(translated.viewport.width, 1280.0);
+        assert_eq!(translated.viewport.height, -720.0);
+        assert_eq!(translated.viewport.min_depth, 0.0);
+        assert_eq!(translated.viewport.max_depth, 1.0);
+        assert_eq!(translated.scissor.offset, vk::Offset2D { x: 100, y: 50 });
+        assert_eq!(translated.scissor.extent, vk::Extent2D { width: 300, height: 200 });
+    }
+
+    #[test]
+    fn clamps_scissor_to_guest_framebuffer_and_rejects_partial_viewport_state() {
+        use crate::maxwell_render_state::RawMethodValue;
+        let mut state = crate::maxwell_render_state::MaxwellRenderStateSnapshot::default();
+        state.scissors[0].enable = RawMethodValue { raw: 1, valid: 1 };
+        state.scissors[0].horizontal = RawMethodValue { raw: (1500 << 16) | 1200, valid: 1 };
+        state.scissors[0].vertical = RawMethodValue { raw: (900 << 16) | 700, valid: 1 };
+        let clamped = translate_guest_viewport_scissor(
+            &state, vk::Extent2D { width: 1280, height: 720 },
+        ).unwrap();
+        assert_eq!(clamped.scissor.offset, vk::Offset2D { x: 1200, y: 700 });
+        assert_eq!(clamped.scissor.extent, vk::Extent2D { width: 80, height: 20 });
+
+        state.viewport_transforms[0].scale_x = RawMethodValue {
+            raw: 640.0f32.to_bits(), valid: 1,
+        };
+        assert!(matches!(
+            translate_guest_viewport_scissor(
+                &state, vk::Extent2D { width: 1280, height: 720 },
+            ),
+            Err(VulkanGraphicsPlanError::InvalidGuestViewportTransform),
+        ));
+    }
+
+    #[test]
     fn maps_every_supported_vertex_format_and_rejects_unsupported() {
         assert_eq!(
             map_backend_vertex_format_to_vk(BackendVertexFormat::R32G32B32A32_SFLOAT),
@@ -2558,11 +3497,32 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_cache_key_binds_mrt_attachment_count_and_order() {
+        let single = compute_pipeline_cache_key_full_with_formats(
+            42, &[vk::Format::B8G8R8A8_UNORM], [1; 32], [2; 32],
+            &[], &[], None, None,
+        );
+        let mrt = compute_pipeline_cache_key_full_with_formats(
+            42,
+            &[vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM],
+            [1; 32], [2; 32], &[], &[], None, None,
+        );
+        let swapped = compute_pipeline_cache_key_full_with_formats(
+            42,
+            &[vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM],
+            [1; 32], [2; 32], &[], &[], None, None,
+        );
+        assert_ne!(single, mrt);
+        assert_ne!(mrt, swapped);
+    }
+
+    #[test]
     fn guest_gm20b_shader_pair_matches_bringup_triangle_and_rejects_mismatches() {
         let (vs_bytes, fs_bytes) =
             crate::maxwell_gm20b_graphics::build_gm20b_passthrough_program_pair();
         let pair = CompiledGuestGraphicsShaderPair::from_gm20b_programs(&vs_bytes, &fs_bytes).unwrap();
         assert!(pair.constant_buffers.is_empty());
+        assert_eq!(pair.fragment_color_outputs, vec![0]);
         assert_ne!(pair.vertex_digest, pair.fragment_digest);
 
         let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
@@ -2789,6 +3749,7 @@ mod tests {
             &[1],
             &[2],
             Some(GraphicsPipelineDepthState::default_less_write()),
+            None,
         );
         assert_ne!(with_tex, with_depth);
     }

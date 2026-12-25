@@ -41,6 +41,17 @@ pub struct GuestGpuBufferIdentity {
     pub allocation_offset: u64,
 }
 
+/// One validated-after-fence guest GPU memory write request. Batch writers
+/// must prevalidate every mapping/generation/revision before committing any
+/// member so a stale second target cannot leave the first target half-committed.
+#[derive(Clone, Copy, Debug)]
+pub struct GuestGpuMemoryWriteRequest<'a> {
+    pub gpu_virtual_address: u64,
+    pub identity: GuestGpuBufferIdentity,
+    pub expected_revision: u64,
+    pub bytes: &'a [u8],
+}
+
 /// Cache identity for a guest-buffer snapshot. Guest memory handles and
 /// generations are process-local, so the authenticated title-session handle is
 /// part of the key as well as the exact mapping and byte range.
@@ -134,6 +145,7 @@ impl<T> GuestGpuUploadRevisionCache<T> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GuestGpuMemoryMapError {
     InvalidArgument,
+    AllocationFailure,
     AccessDenied,
     GenerationExhausted,
     TooManyMemoryObjects,
@@ -427,6 +439,73 @@ impl GuestGpuMemoryMap {
     /// identity/generation and current VA mapping still match. This is used
     /// for GPU render-target readback and is never available for read-only
     /// registered buffers.
+    /// Prevalidate every target range before mutating GuestMemory, then
+    /// commit all validated writes while the caller holds the process/session
+    /// lock. This prevents a later stale attachment from leaving earlier
+    /// attachments updated while the overall GPU submission remains pending.
+    pub fn write_batch_with_expected_identity_and_revision(
+        &self,
+        guest_memory: &mut GuestMemory,
+        writes: &[GuestGpuMemoryWriteRequest<'_>],
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let mut resolved = Vec::new();
+        resolved.try_reserve_exact(writes.len())
+            .map_err(|_| GuestGpuMemoryMapError::AllocationFailure)?;
+        for write in writes {
+            if write.bytes.is_empty() {
+                return Err(GuestGpuMemoryMapError::InvalidArgument);
+            }
+            let byte_len = u64::try_from(write.bytes.len())
+                .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+            let (object, mapping, guest_cpu_address) =
+                self.resolve_write(write.gpu_virtual_address, byte_len)?;
+            let actual = GuestGpuBufferIdentity {
+                memory_handle: mapping.memory_handle,
+                allocation_generation: mapping.allocation_generation,
+                allocation_offset: mapping.buffer_offset,
+            };
+            if actual != write.identity {
+                return Err(GuestGpuMemoryMapError::StaleMappingIdentity);
+            }
+            if guest_memory.mapped_region_identity(guest_cpu_address, write.bytes.len())?
+                != object.guest_region_identity
+            {
+                return Err(GuestGpuMemoryMapError::GuestMemory(
+                    crate::guest_memory::MemoryError::StaleMappingIdentity,
+                ));
+            }
+            let actual_revision = guest_memory.mapped_region_revision(
+                object.guest_region_identity,
+                guest_cpu_address,
+                write.bytes.len(),
+            )?;
+            if actual_revision != write.expected_revision {
+                return Err(GuestGpuMemoryMapError::StaleContentRevision {
+                    expected: write.expected_revision,
+                    actual: actual_revision,
+                });
+            }
+            resolved.push((object.guest_region_identity, guest_cpu_address));
+        }
+
+        // Build the complete transaction before GuestMemory is mutated.
+        // GuestMemory reserves every missing backing page and checks all
+        // revision increments before committing any attachment bytes.
+        let mut batch = Vec::new();
+        batch.try_reserve_exact(writes.len())
+            .map_err(|_| GuestGpuMemoryMapError::AllocationFailure)?;
+        for (write, (region_identity, guest_cpu_address)) in
+            writes.iter().zip(resolved.into_iter())
+        {
+            batch.push((region_identity, guest_cpu_address, write.bytes));
+        }
+        guest_memory.write_batch_in_regions(&batch)?;
+        Ok(())
+    }
+
     pub fn write_with_expected_identity_and_revision(
         &self,
         guest_memory: &mut GuestMemory,

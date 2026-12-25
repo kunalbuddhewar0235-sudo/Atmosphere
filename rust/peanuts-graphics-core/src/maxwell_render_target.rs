@@ -9,8 +9,9 @@ use crate::maxwell_render_state::{
     MaxwellRenderStateSnapshot, MaxwellRenderTargetState, RawColorTargetState,
     RawDepthTargetState, RawStencilFaceState,
 };
-use ash::vk;
-use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use ash::{vk, Device};
+use std::sync::Arc;
+use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryWriteRequest};
 use crate::maxwell_vulkan_draw_description::{GuestGpuMemoryReader, GuestGpuMemoryWriter};
 use crate::maxwell_texture_upload::{ImageLevelFormatInfo, deswizzle_block_linear_2d, swizzle_block_linear_2d};
 
@@ -103,11 +104,579 @@ pub struct GuestStencilDescription {
     pub back: vk::StencilOpState,
 }
 
+
+/// Device-owned Vulkan image backing for one guest render target.
+///
+/// An Arc returned by the cache is intended to be retained by every recorded
+/// or in-flight submission that references the image. Removing an entry from
+/// the cache therefore cannot destroy an image still used by the GPU.
+pub struct OwnedGuestRenderTargetImage {
+    device: Arc<Device>,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    image_view: vk::ImageView,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    aspect: vk::ImageAspectFlags,
+    allocation_size: u64,
+}
+
+impl OwnedGuestRenderTargetImage {
+    fn create(
+        device: Arc<Device>,
+        memory_properties: &vk::PhysicalDeviceMemoryProperties,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        aspect: vk::ImageAspectFlags,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Self, RenderTargetTranslationError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(RenderTargetTranslationError::InvalidColorExtent);
+        }
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { device.create_image(&image_info, None) }
+            .map_err(|_| RenderTargetTranslationError::AllocationFailure)?;
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory_type = (0..memory_properties.memory_type_count)
+            .find(|index| {
+                (requirements.memory_type_bits & (1u32 << *index)) != 0
+                    && memory_properties.memory_types[*index as usize]
+                        .property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            });
+        let Some(memory_type) = memory_type else {
+            unsafe { device.destroy_image(image, None); }
+            return Err(RenderTargetTranslationError::AllocationFailure);
+        };
+        let allocation = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type);
+        let memory = match unsafe { device.allocate_memory(&allocation, None) } {
+            Ok(memory) => memory,
+            Err(_) => {
+                unsafe { device.destroy_image(image, None); }
+                return Err(RenderTargetTranslationError::AllocationFailure);
+            }
+        };
+        if unsafe { device.bind_image_memory(image, memory, 0) }.is_err() {
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+            }
+            return Err(RenderTargetTranslationError::AllocationFailure);
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let image_view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(_) => {
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(RenderTargetTranslationError::AllocationFailure);
+            }
+        };
+        Ok(Self { device, image, memory, image_view, format, extent, aspect, allocation_size: requirements.size })
+    }
+
+    pub fn image(&self) -> vk::Image { self.image }
+    pub fn image_view(&self) -> vk::ImageView { self.image_view }
+    pub fn format(&self) -> vk::Format { self.format }
+    pub fn extent(&self) -> vk::Extent2D { self.extent }
+    pub fn aspect(&self) -> vk::ImageAspectFlags { self.aspect }
+    pub fn allocation_size(&self) -> u64 { self.allocation_size }
+}
+
+impl Drop for OwnedGuestRenderTargetImage {
+    fn drop(&mut self) {
+        unsafe {
+            if self.image_view != vk::ImageView::null() {
+                self.device.destroy_image_view(self.image_view, None);
+            }
+            if self.image != vk::Image::null() {
+                self.device.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GuestRenderTargetImageCacheEntry {
+    session_identity: (u64, u64),
+    identity: GuestGpuBufferIdentity,
+    content_revision: u64,
+    color: Option<GuestColorTargetDescription>,
+    depth: Option<GuestDepthTargetDescription>,
+    extent: vk::Extent2D,
+    image: Arc<OwnedGuestRenderTargetImage>,
+}
+
+pub const MAX_CACHED_GUEST_RENDER_TARGET_IMAGES: usize = 64;
+/// Hard cap for host-visible upload/readback transfer allocations retained
+/// by one in-flight guest render-target frame (128 MiB).
+pub const MAX_GUEST_RENDER_TARGET_FRAME_TRANSFER_BYTES: usize = 128 * 1024 * 1024;
+
+/// Revision-aware guest attachment image cache. Each returned Arc is a
+/// submission pin: callers must retain it until the corresponding Vulkan fence
+/// has signaled. Cache invalidation drops only the cache reference, never an
+/// image still held by an in-flight frame.
+pub struct GuestRenderTargetImageCache {
+    device: Arc<Device>,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    entries: Vec<GuestRenderTargetImageCacheEntry>,
+    total_allocation_bytes: u64,
+}
+
+impl GuestRenderTargetImageCache {
+    pub fn new(
+        device: Arc<Device>,
+        memory_properties: vk::PhysicalDeviceMemoryProperties,
+    ) -> Self {
+        Self { device, memory_properties, entries: Vec::new(), total_allocation_bytes: 0 }
+    }
+
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    /// Call only after all submissions that may reference cached images have
+    /// retired. In-flight users must retain their own Arc pins until the fence.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_allocation_bytes = 0;
+    }
+
+    fn find(
+        &self,
+        session_identity: (u64, u64),
+        identity: GuestGpuBufferIdentity,
+        content_revision: u64,
+        color: Option<GuestColorTargetDescription>,
+        depth: Option<GuestDepthTargetDescription>,
+        extent: vk::Extent2D,
+    ) -> Option<Arc<OwnedGuestRenderTargetImage>> {
+        self.entries.iter().find(|entry| {
+            entry.session_identity == session_identity
+                && entry.identity == identity
+                && entry.content_revision == content_revision
+                && entry.color == color
+                && entry.depth == depth
+                && entry.extent == extent
+        }).map(|entry| Arc::clone(&entry.image))
+    }
+
+    fn insert(
+        &mut self,
+        session_identity: (u64, u64),
+        identity: GuestGpuBufferIdentity,
+        content_revision: u64,
+        color: Option<GuestColorTargetDescription>,
+        depth: Option<GuestDepthTargetDescription>,
+        extent: vk::Extent2D,
+        image: Arc<OwnedGuestRenderTargetImage>,
+    ) -> Result<Arc<OwnedGuestRenderTargetImage>, RenderTargetTranslationError> {
+        let image_bytes = image.allocation_size();
+        let budget = MAX_GUEST_COLOR_TARGET_TOTAL_BYTES as u64;
+        if image_bytes > budget {
+            return Err(RenderTargetTranslationError::ColorTargetBudgetExceeded);
+        }
+        // Evict only cache-owned images. Any Arc held by a command batch or
+        // in-flight fence raises the strong count and protects that resource.
+        while self.entries.len() >= MAX_CACHED_GUEST_RENDER_TARGET_IMAGES
+            || self.total_allocation_bytes
+                .checked_add(image_bytes)
+                .map_or(true, |total| total > budget)
+        {
+            let Some(index) = self.entries.iter()
+                .position(|entry| Arc::strong_count(&entry.image) == 1)
+            else {
+                return Err(RenderTargetTranslationError::AllocationFailure);
+            };
+            let evicted = self.entries.remove(index);
+            self.total_allocation_bytes = self.total_allocation_bytes
+                .saturating_sub(evicted.image.allocation_size());
+        }
+        let next_total = self.total_allocation_bytes
+            .checked_add(image_bytes)
+            .ok_or(RenderTargetTranslationError::ColorTargetBudgetExceeded)?;
+        self.entries.push(GuestRenderTargetImageCacheEntry {
+            session_identity, identity, content_revision, color, depth, extent,
+            image: Arc::clone(&image),
+        });
+        self.total_allocation_bytes = next_total;
+        Ok(image)
+    }
+
+    pub fn get_or_create_color(
+        &mut self,
+        session_identity: (u64, u64),
+        target: GuestColorTargetDescription,
+        identity: GuestGpuBufferIdentity,
+        content_revision: u64,
+    ) -> Result<Arc<OwnedGuestRenderTargetImage>, RenderTargetTranslationError> {
+        let backing = target.required_backing_bytes()?;
+        if session_identity.0 == 0 || session_identity.1 == 0
+            || identity.memory_handle == 0 || identity.allocation_generation == 0
+            || backing == 0
+        {
+            return Err(RenderTargetTranslationError::InvalidColorAddress);
+        }
+        let extent = vk::Extent2D { width: target.width, height: target.height };
+        if let Some(image) = self.find(session_identity, identity, content_revision, Some(target), None, extent) {
+            return Ok(image);
+        }
+        // A changed revision receives a fresh image. Existing Arc pins keep the
+        // previous image alive until every referencing frame retires.
+        let image = Arc::new(OwnedGuestRenderTargetImage::create(
+            Arc::clone(&self.device), &self.memory_properties, target.format.vk_format,
+            extent, vk::ImageAspectFlags::COLOR,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )?);
+        self.insert(session_identity, identity, content_revision, Some(target), None, extent, image)
+    }
+
+    pub fn get_or_create_depth(
+        &mut self,
+        session_identity: (u64, u64),
+        target: GuestDepthTargetDescription,
+        identity: GuestGpuBufferIdentity,
+        content_revision: u64,
+        extent: vk::Extent2D,
+    ) -> Result<Arc<OwnedGuestRenderTargetImage>, RenderTargetTranslationError> {
+        let backing = target.required_backing_bytes(extent.width, extent.height)?;
+        if session_identity.0 == 0 || session_identity.1 == 0
+            || identity.memory_handle == 0 || identity.allocation_generation == 0
+            || backing == 0
+        {
+            return Err(RenderTargetTranslationError::InvalidDepthAddress);
+        }
+        if let Some(image) = self.find(session_identity, identity, content_revision, None, Some(target), extent) {
+            return Ok(image);
+        }
+        let aspect = if target.format.has_depth && target.format.has_stencil {
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        } else if target.format.has_stencil {
+            vk::ImageAspectFlags::STENCIL
+        } else {
+            vk::ImageAspectFlags::DEPTH
+        };
+        let image = Arc::new(OwnedGuestRenderTargetImage::create(
+            Arc::clone(&self.device), &self.memory_properties, target.format.vk_format,
+            extent, aspect,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        )?);
+        self.insert(session_identity, identity, content_revision, None, Some(target), extent, image)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GuestRenderTargetDescription {
     pub colors: Vec<GuestColorTargetDescription>,
     pub depth: Option<GuestDepthTargetDescription>,
     pub stencil: Option<GuestStencilDescription>,
+}
+
+
+/// A Vulkan render pass and framebuffer that bind one guest color target and
+/// an optional guest depth/stencil target. The Arc fields pin every attachment
+/// for the full framebuffer lifetime; the caller must additionally retain this
+/// object through the fence of every command buffer that uses it.
+pub struct OwnedGuestRenderTargetFramebuffer {
+    device: Arc<Device>,
+    render_pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    extent: vk::Extent2D,
+    colors: Vec<Arc<OwnedGuestRenderTargetImage>>,
+    depth: Option<Arc<OwnedGuestRenderTargetImage>>,
+}
+
+impl OwnedGuestRenderTargetFramebuffer {
+    pub fn create(
+        device: Arc<Device>,
+        color: Arc<OwnedGuestRenderTargetImage>,
+        depth: Option<Arc<OwnedGuestRenderTargetImage>>,
+    ) -> Result<Self, RenderTargetTranslationError> {
+        Self::create_multiple(device, vec![color], depth)
+    }
+
+    /// Create a framebuffer for the complete Maxwell color-target array and
+    /// optional depth/stencil attachment. Target order is preserved so
+    /// fragment output location N maps to color target N.
+    pub fn create_multiple(
+        device: Arc<Device>,
+        colors: Vec<Arc<OwnedGuestRenderTargetImage>>,
+        depth: Option<Arc<OwnedGuestRenderTargetImage>>,
+    ) -> Result<Self, RenderTargetTranslationError> {
+        if colors.is_empty() || colors.len() > MAX_GUEST_COLOR_TARGETS {
+            return Err(RenderTargetTranslationError::NoColorTarget);
+        }
+        let extent = colors[0].extent();
+        if extent.width == 0 || extent.height == 0
+            || colors.iter().any(|color| {
+                color.extent() != extent
+                    || !color.aspect().contains(vk::ImageAspectFlags::COLOR)
+            })
+            || depth.as_ref().is_some_and(|target| {
+                target.extent() != extent
+                    || !target.aspect().intersects(
+                        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                    )
+            })
+        {
+            return Err(RenderTargetTranslationError::InvalidColorExtent);
+        }
+
+        let mut attachments = Vec::with_capacity(colors.len() + if depth.is_some() { 1 } else { 0 });
+        let mut color_references = Vec::with_capacity(colors.len());
+        for (index, color) in colors.iter().enumerate() {
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(color.format())
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            );
+            color_references.push(
+                vk::AttachmentReference::default()
+                    .attachment(index as u32)
+                    .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            );
+        }
+
+        let depth_reference = if let Some(depth_target) = depth.as_ref() {
+            let has_stencil = depth_target.aspect().contains(vk::ImageAspectFlags::STENCIL);
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(depth_target.format())
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(if has_stencil {
+                        vk::AttachmentLoadOp::LOAD
+                    } else {
+                        vk::AttachmentLoadOp::DONT_CARE
+                    })
+                    .stencil_store_op(if has_stencil {
+                        vk::AttachmentStoreOp::STORE
+                    } else {
+                        vk::AttachmentStoreOp::DONT_CARE
+                    })
+                    .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            );
+            Some(
+                vk::AttachmentReference::default()
+                    .attachment(colors.len() as u32)
+                    .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            )
+        } else {
+            None
+        };
+
+        let mut subpass = vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_references);
+        if let Some(reference) = depth_reference.as_ref() {
+            subpass = subpass.depth_stencil_attachment(reference);
+        }
+        let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let attachment_access = vk::AccessFlags::COLOR_ATTACHMENT_READ
+            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(vk::PipelineStageFlags::ALL_COMMANDS)
+                .dst_stage_mask(attachment_stages)
+                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(attachment_access),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(attachment_stages)
+                .dst_stage_mask(vk::PipelineStageFlags::ALL_COMMANDS)
+                .src_access_mask(attachment_access)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE),
+        ];
+        let render_pass_info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(std::slice::from_ref(&subpass))
+            .dependencies(&dependencies);
+        let render_pass = unsafe { device.create_render_pass(&render_pass_info, None) }
+            .map_err(|_| RenderTargetTranslationError::AllocationFailure)?;
+
+        let mut views = Vec::with_capacity(attachments.len());
+        views.extend(colors.iter().map(|color| color.image_view()));
+        if let Some(depth_target) = depth.as_ref() {
+            views.push(depth_target.image_view());
+        }
+        let framebuffer_info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&views)
+            .width(extent.width)
+            .height(extent.height)
+            .layers(1);
+        let framebuffer = match unsafe { device.create_framebuffer(&framebuffer_info, None) } {
+            Ok(framebuffer) => framebuffer,
+            Err(_) => {
+                unsafe { device.destroy_render_pass(render_pass, None); }
+                return Err(RenderTargetTranslationError::AllocationFailure);
+            }
+        };
+        Ok(Self { device, render_pass, framebuffer, extent, colors, depth })
+    }
+
+    /// Explicitly transition every color attachment and the optional depth
+    /// attachment into the layouts expected by the LOAD render pass.
+    ///
+    /// # Safety
+    /// command_buffer must be recording on a queue compatible with the images.
+    pub unsafe fn record_layout_transitions(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        color_old_layout: vk::ImageLayout,
+        depth_old_layout: Option<vk::ImageLayout>,
+    ) -> Result<(), RenderTargetTranslationError> {
+        if color_old_layout == vk::ImageLayout::UNDEFINED {
+            return Err(RenderTargetTranslationError::IncompleteColorTarget);
+        }
+        match (self.depth.is_some(), depth_old_layout) {
+            (true, Some(vk::ImageLayout::UNDEFINED)) | (true, None) => {
+                return Err(RenderTargetTranslationError::IncompleteDepthTarget);
+            }
+            (false, Some(_)) => {
+                return Err(RenderTargetTranslationError::IncompleteDepthTarget);
+            }
+            _ => {}
+        }
+        let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let source_access = |layout: vk::ImageLayout| match layout {
+            vk::ImageLayout::UNDEFINED => vk::AccessFlags::empty(),
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL => vk::AccessFlags::TRANSFER_WRITE,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => vk::AccessFlags::TRANSFER_READ,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => {
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            }
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => {
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+            }
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::AccessFlags::SHADER_READ,
+            _ => vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        };
+        let mut barriers = Vec::with_capacity(self.colors.len() + if self.depth.is_some() { 1 } else { 0 });
+        for color in &self.colors {
+            if color_old_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+                barriers.push(
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(color_old_layout)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(color.image())
+                        .subresource_range(vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1).layer_count(1))
+                        .src_access_mask(source_access(color_old_layout))
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+                );
+            }
+        }
+        if let (Some(depth), Some(old_layout)) = (self.depth.as_ref(), depth_old_layout) {
+            if old_layout != vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+                barriers.push(
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(old_layout)
+                        .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(depth.image())
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: depth.aspect(),
+                            base_mip_level: 0, level_count: 1,
+                            base_array_layer: 0, layer_count: 1,
+                        })
+                        .src_access_mask(source_access(old_layout))
+                        .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
+                );
+            }
+        }
+        if !barriers.is_empty() {
+            unsafe {
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    attachment_stages,
+                    vk::DependencyFlags::BY_REGION,
+                    &[], &[], &barriers,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn render_pass(&self) -> vk::RenderPass { self.render_pass }
+    pub fn framebuffer(&self) -> vk::Framebuffer { self.framebuffer }
+    pub fn extent(&self) -> vk::Extent2D { self.extent }
+    pub fn color_target(&self) -> &Arc<OwnedGuestRenderTargetImage> {
+        &self.colors[0]
+    }
+    pub fn color_targets(&self) -> &[Arc<OwnedGuestRenderTargetImage>] {
+        &self.colors
+    }
+    pub fn depth_target(&self) -> Option<&Arc<OwnedGuestRenderTargetImage>> {
+        self.depth.as_ref()
+    }
+}
+
+impl Drop for OwnedGuestRenderTargetFramebuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if self.framebuffer != vk::Framebuffer::null() {
+                self.device.destroy_framebuffer(self.framebuffer, None);
+            }
+            if self.render_pass != vk::RenderPass::null() {
+                self.device.destroy_render_pass(self.render_pass, None);
+            }
+        }
+    }
 }
 
 pub const MAX_GUEST_COLOR_TARGETS: usize = 8;
@@ -494,7 +1063,7 @@ pub fn translate_render_targets(
     Ok(GuestRenderTargetDescription { colors, depth, stencil })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GuestRenderTargetMemoryError<E> {
     GuestMemory(E),
     GuestMemoryChanged,
@@ -502,9 +1071,11 @@ pub enum GuestRenderTargetMemoryError<E> {
     Translation(RenderTargetTranslationError),
     TextureUpload(crate::maxwell_texture_upload::TextureUploadError),
     LengthMismatch,
+    MissingColorTarget,
+    MissingDepthTarget,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestColorTargetMemorySnapshot {
     pub target: GuestColorTargetDescription,
     pub identity: GuestGpuBufferIdentity,
@@ -512,7 +1083,7 @@ pub struct GuestColorTargetMemorySnapshot {
     pub linear_bytes: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestDepthTargetMemorySnapshot {
     pub target: GuestDepthTargetDescription,
     pub identity: GuestGpuBufferIdentity,
@@ -520,7 +1091,7 @@ pub struct GuestDepthTargetMemorySnapshot {
     pub linear_bytes: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestRenderTargetMemorySnapshot {
     pub colors: Vec<GuestColorTargetMemorySnapshot>,
     pub depth: Option<GuestDepthTargetMemorySnapshot>,
@@ -770,6 +1341,122 @@ pub fn write_back_guest_depth_target_snapshot<W: GuestGpuMemoryWriter>(
         snapshot.target.gpu_address, snapshot.identity, snapshot.content_revision, &guest_bytes,
     ).map_err(GuestRenderTargetMemoryError::GuestMemory)
 }
+
+/// Linear attachment bytes copied from the guest Vulkan images after a
+/// successful queue fence wait. These are the only bytes permitted to be
+/// written back into the process-owned guest address space.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestColorTargetReadback {
+    /// Shared parent snapshot keeps the original mapping identity/revision
+    /// alive without copying its framebuffer-sized linear byte vector.
+    pub snapshot: Arc<GuestRenderTargetMemorySnapshot>,
+    pub attachment_index: usize,
+    pub linear_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestDepthTargetReadback {
+    /// Shared parent snapshot keeps the original depth/stencil bytes alive
+    /// without another framebuffer-sized clone in the in-flight lease.
+    pub snapshot: Arc<GuestRenderTargetMemorySnapshot>,
+    pub width: u32,
+    pub height: u32,
+    pub linear_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+pub struct GuestRenderTargetReadbackBatch {
+    pub colors: Vec<GuestColorTargetReadback>,
+    pub depths: Vec<GuestDepthTargetReadback>,
+}
+
+/// Commit the exact post-GPU attachment contents after the owning Vulkan
+/// fence signals. Identity/generation and content revision are checked again
+/// by the GuestGpuMemoryWriter on every write.
+pub fn write_back_guest_render_target_readbacks<W: GuestGpuMemoryWriter>(
+    readbacks: &GuestRenderTargetReadbackBatch,
+    writer: &mut W,
+) -> Result<(), GuestRenderTargetMemoryError<W::Error>> {
+    struct PreparedWrite {
+        gpu_virtual_address: u64,
+        identity: GuestGpuBufferIdentity,
+        expected_revision: u64,
+        bytes: Vec<u8>,
+    }
+
+    let write_count = readbacks.colors.len().checked_add(readbacks.depths.len())
+        .ok_or(GuestRenderTargetMemoryError::AllocationFailure)?;
+    let mut prepared = Vec::new();
+    prepared.try_reserve_exact(write_count)
+        .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
+
+    for color in &readbacks.colors {
+        let snapshot = color.snapshot.colors.get(color.attachment_index)
+            .ok_or(GuestRenderTargetMemoryError::MissingColorTarget)?;
+        let guest_bytes = pack_guest_surface(
+            &color.linear_bytes,
+            snapshot.target.width,
+            snapshot.target.height,
+            snapshot.target.layout,
+            color_surface_format(&snapshot.target),
+        ).map_err(GuestRenderTargetMemoryError::TextureUpload)?;
+        let required = snapshot.target.required_backing_bytes()
+            .map_err(GuestRenderTargetMemoryError::Translation)?;
+        if guest_bytes.len() != required {
+            return Err(GuestRenderTargetMemoryError::LengthMismatch);
+        }
+        prepared.push(PreparedWrite {
+            gpu_virtual_address: snapshot.target.gpu_address,
+            identity: snapshot.identity,
+            expected_revision: snapshot.content_revision,
+            bytes: guest_bytes,
+        });
+    }
+
+    for depth in &readbacks.depths {
+        let snapshot = depth.snapshot.depth.as_ref()
+            .ok_or(GuestRenderTargetMemoryError::MissingDepthTarget)?;
+        let layout = GuestSurfaceLayout::BlockLinear {
+            gobs_per_block_width: snapshot.target.block_width_gobs,
+            gobs_per_block_height: snapshot.target.block_height_gobs,
+            gobs_per_block_depth: snapshot.target.block_depth_gobs,
+            third_dimension_is_depth: false,
+        };
+        let guest_bytes = pack_guest_surface(
+            &depth.linear_bytes,
+            depth.width,
+            depth.height,
+            layout,
+            depth_surface_format(&snapshot.target),
+        ).map_err(GuestRenderTargetMemoryError::TextureUpload)?;
+        let required = snapshot.target.required_backing_bytes(depth.width, depth.height)
+            .map_err(GuestRenderTargetMemoryError::Translation)?;
+        if guest_bytes.len() != required {
+            return Err(GuestRenderTargetMemoryError::LengthMismatch);
+        }
+        prepared.push(PreparedWrite {
+            gpu_virtual_address: snapshot.target.gpu_address,
+            identity: snapshot.identity,
+            expected_revision: snapshot.content_revision,
+            bytes: guest_bytes,
+        });
+    }
+
+    let mut writes = Vec::new();
+    writes.try_reserve_exact(prepared.len())
+        .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
+    for write in &prepared {
+        writes.push(GuestGpuMemoryWriteRequest {
+            gpu_virtual_address: write.gpu_virtual_address,
+            identity: write.identity,
+            expected_revision: write.expected_revision,
+            bytes: &write.bytes,
+        });
+    }
+    writer.write_batch_with_expected_identity_and_revision(&writes)
+        .map_err(GuestRenderTargetMemoryError::GuestMemory)
+}
+
 
 /// Read every active color target in slot order, plus the optional Zeta target.
 /// The returned snapshots are normalized but no Vulkan images are allocated.

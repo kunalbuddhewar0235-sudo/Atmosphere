@@ -18,6 +18,8 @@ use crate::{
     guest_scheduler::GuestSchedulerDisposition,
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
+    maxwell_texture_upload::TextureDeviceCapabilities,
+    maxwell_render_target::{write_back_guest_render_target_readbacks, GuestRenderTargetReadbackBatch},
     nvdrv::{
         NvDrvDevice, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
     },
@@ -618,9 +620,10 @@ pub fn active_title_session_handle() -> Option<u64> {
 
 /// Atomically drain and stage pending Maxwell draws from `session_handle`
 /// without advancing any `nvhost` syncpoint `min_value`.
-pub fn drain_title_pending_maxwell_draws(
+pub fn drain_title_pending_maxwell_draws_with_caps(
     session_handle: u64,
     limits: &GraphicsDeviceLimits,
+    texture_caps: &TextureDeviceCapabilities,
 ) -> Result<Option<PendingGpuDrawBatch>, TitleDrawSessionError> {
     if session_handle == 0 {
         return Err(TitleDrawSessionError::InvalidArgument);
@@ -631,10 +634,20 @@ pub fn drain_title_pending_maxwell_draws(
     let session = sessions
         .get_mut(&session_handle)
         .ok_or(TitleDrawSessionError::SessionNotFound)?;
-    session
-        .runtime
-        .drain_and_stage_pending_maxwell_draws(limits)
+    session.runtime
+        .drain_and_stage_pending_maxwell_draws_with_caps(limits, texture_caps)
         .map_err(TitleDrawSessionError::Stage)
+}
+
+pub fn drain_title_pending_maxwell_draws(
+    session_handle: u64,
+    limits: &GraphicsDeviceLimits,
+) -> Result<Option<PendingGpuDrawBatch>, TitleDrawSessionError> {
+    drain_title_pending_maxwell_draws_with_caps(
+        session_handle,
+        limits,
+        &TextureDeviceCapabilities::vulkan_1_1_adreno_baseline(),
+    )
 }
 
 /// Retire `submission_ids` on `session_handle` after the real Vulkan fence
@@ -699,6 +712,15 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
         drain_title_pending_maxwell_draws(session_handle, limits)
     }
 
+    fn drain_pending_draws_with_caps(
+        &mut self,
+        session_handle: u64,
+        limits: &GraphicsDeviceLimits,
+        texture_caps: &TextureDeviceCapabilities,
+    ) -> Result<Option<PendingGpuDrawBatch>, Self::Error> {
+        drain_title_pending_maxwell_draws_with_caps(session_handle, limits, texture_caps)
+    }
+
     fn complete_submissions(
         &mut self,
         session_handle: u64,
@@ -714,6 +736,26 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
     ) -> Result<(), Self::Error> {
         fail_title_gpu_submissions(session_handle, submission_ids)
     }
+}
+
+/// Write GPU-produced guest color/depth surface data back into the owning
+/// title's GuestMemory. Call only after the submission's Vulkan fence signals,
+/// and before completing the corresponding NvDrv syncpoint submissions.
+pub fn write_title_guest_render_target_readbacks(
+    session_handle: u64,
+    readbacks: &GuestRenderTargetReadbackBatch,
+) -> Result<(), TitleDrawSessionError> {
+    if session_handle == 0 {
+        return Err(TitleDrawSessionError::InvalidArgument);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TitleDrawSessionError::RegistryPoisoned)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TitleDrawSessionError::SessionNotFound)?;
+    write_back_guest_render_target_readbacks(readbacks, &mut session.runtime)
+        .map_err(|_| TitleDrawSessionError::RuntimeStatus(TITLE_SESSION_RUNTIME_FAILED))
 }
 
 pub fn copy_guest_gpu_memory_with_revision(

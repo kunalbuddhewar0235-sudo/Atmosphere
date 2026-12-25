@@ -6,7 +6,7 @@
 //! vertex fetch ranges, and emits backend-neutral input descriptions. It does
 //! not create Vulkan objects or interpret unresolved render-target semantics.
 
-use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryWriteRequest};
 use crate::maxwell_b_state_core::{IndexElementSize, VertexStreamState};
 use crate::maxwell_command_processor::MaxwellDrawEvent;
 use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
@@ -54,6 +54,25 @@ pub trait GuestGpuMemoryWriter: GuestGpuMemoryReader {
         expected_revision: u64,
         input: &[u8],
     ) -> Result<u64, Self::Error>;
+
+    /// Commit a set of guest target writes. Implementations with process-level
+    /// locking should override this and prevalidate the complete set before
+    /// writing any member; the default preserves compatibility for readers
+    /// that can only provide per-range writes.
+    fn write_batch_with_expected_identity_and_revision(
+        &mut self,
+        writes: &[GuestGpuMemoryWriteRequest<'_>],
+    ) -> Result<(), Self::Error> {
+        for write in writes {
+            self.write_with_expected_identity_and_revision(
+                write.gpu_virtual_address,
+                write.identity,
+                write.expected_revision,
+                write.bytes,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -542,6 +561,7 @@ mod tests {
             render_target_state: MaxwellRenderTargetState::default(),
             shader_state: MaxwellShaderSubchannelState::default(),
             texture_state: MaxwellTextureSubchannelState::default(),
+            pipeline_state: crate::maxwell_pipeline_state::MaxwellSubchannelPipelineState::default(),
         }
     }
 

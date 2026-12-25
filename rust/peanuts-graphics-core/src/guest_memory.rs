@@ -1519,6 +1519,45 @@ impl GuestMemory {
         Ok(revision)
     }
 
+    /// Atomically commit multiple writes to exact guest mapping generations.
+    ///
+    /// All ranges, write permissions, mapping identities, backing-page budgets,
+    /// page allocations and revision increments are validated/reserved together.
+    /// A region touched by multiple writes receives one revision increment for
+    /// the whole transaction. Writes are applied in input order, so overlapping
+    /// ranges have deterministic last-write-wins semantics.
+    pub fn write_batch_in_regions(
+        &mut self,
+        writes: &[(GuestMemoryRegionIdentity, u64, &[u8])],
+    ) -> Result<(), MemoryError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let mut spans = Vec::<(u64, usize, usize)>::new();
+        let mut combined = Vec::<u8>::new();
+        let mut total_len = 0usize;
+        for (identity, address, bytes) in writes {
+            if bytes.is_empty() {
+                return Err(MemoryError::InvalidInput);
+            }
+            if self.mapped_region_identity(*address, bytes.len())? != *identity {
+                return Err(MemoryError::StaleMappingIdentity);
+            }
+            let range = self.range_regions(*address, bytes.len(), false, true, false)?;
+            spans.try_reserve(range.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            spans.extend(range);
+            total_len = total_len.checked_add(bytes.len())
+                .ok_or(MemoryError::AllocationFailure)?;
+        }
+        combined.try_reserve_exact(total_len)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for (_, _, bytes) in writes {
+            combined.extend_from_slice(bytes);
+        }
+        self.write_spans(spans, &combined)
+    }
+
     pub fn read(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
         if let Some((base, region_offset)) =
             self.single_span_region(address, output.len(), true, false, false)?
@@ -2294,6 +2333,55 @@ mod tests {
             memory.read_revision_in_region(first, 0x5000, 4),
             Err(MemoryError::StaleMappingIdentity)
         );
+    }
+
+
+    #[test]
+    fn batch_write_commits_multiple_regions_atomically_and_increments_each_revision_once() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x10000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let first = memory.mapped_region_identity(0x10000, 4).unwrap();
+        let second = memory.mapped_region_identity(0x20000, 4).unwrap();
+        let first_revision = memory.mapped_region_revision(first, 0x10000, 4).unwrap();
+        let second_revision = memory.mapped_region_revision(second, 0x20000, 4).unwrap();
+
+        memory.write_batch_in_regions(&[
+            (first, 0x10000, &[1, 2, 3, 4]),
+            (first, 0x10002, &[8, 9]),
+            (second, 0x20000, &[5, 6, 7, 8]),
+        ]).unwrap();
+
+        let mut first_bytes = [0; 4];
+        let mut second_bytes = [0; 4];
+        memory.read(0x10000, &mut first_bytes).unwrap();
+        memory.read(0x20000, &mut second_bytes).unwrap();
+        assert_eq!(first_bytes, [1, 2, 8, 9]);
+        assert_eq!(second_bytes, [5, 6, 7, 8]);
+        assert_eq!(memory.mapped_region_revision(first, 0x10000, 4).unwrap(), first_revision + 1);
+        assert_eq!(memory.mapped_region_revision(second, 0x20000, 4).unwrap(), second_revision + 1);
+    }
+
+    #[test]
+    fn batch_write_prevalidation_failure_leaves_all_regions_unchanged() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x30000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.map(0x40000, PAGE_SIZE, Permissions::READ, None).unwrap();
+        let first = memory.mapped_region_identity(0x30000, 4).unwrap();
+        let second = memory.mapped_region_identity(0x40000, 4).unwrap();
+        let before = memory.mapped_region_revision(first, 0x30000, 4).unwrap();
+
+        assert_eq!(
+            memory.write_batch_in_regions(&[
+                (first, 0x30000, &[0xaa, 0xbb, 0xcc, 0xdd]),
+                (second, 0x40000, &[1, 2, 3, 4]),
+            ]),
+            Err(MemoryError::PermissionDenied),
+        );
+        let mut bytes = [0xff; 4];
+        memory.read(0x30000, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 4]);
+        assert_eq!(memory.mapped_region_revision(first, 0x30000, 4).unwrap(), before);
     }
 
 
