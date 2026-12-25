@@ -517,7 +517,22 @@ impl OwnedGuestRenderTargetFramebuffer {
         command_buffer: vk::CommandBuffer,
         color_old_layout: vk::ImageLayout,
         depth_old_layout: Option<vk::ImageLayout>,
-    ) {
+    ) -> Result<(), RenderTargetTranslationError> {
+        // LOAD attachments must already contain initialized guest data. A
+        // transition from UNDEFINED is deliberately rejected until the caller
+        // has uploaded the guest surface and established TRANSFER_DST_OPTIMAL.
+        if color_old_layout == vk::ImageLayout::UNDEFINED {
+            return Err(RenderTargetTranslationError::IncompleteColorTarget);
+        }
+        match (self.depth.is_some(), depth_old_layout) {
+            (true, Some(vk::ImageLayout::UNDEFINED)) | (true, None) => {
+                return Err(RenderTargetTranslationError::IncompleteDepthTarget);
+            }
+            (false, Some(_)) => {
+                return Err(RenderTargetTranslationError::IncompleteDepthTarget);
+            }
+            _ => {}
+        }
         let attachment_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
             | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
             | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
@@ -595,6 +610,7 @@ impl OwnedGuestRenderTargetFramebuffer {
                 );
             }
         }
+        Ok(())
     }
 
     pub fn render_pass(&self) -> vk::RenderPass { self.render_pass }
