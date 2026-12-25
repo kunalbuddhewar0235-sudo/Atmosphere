@@ -1071,6 +1071,8 @@ pub enum GuestRenderTargetMemoryError<E> {
     Translation(RenderTargetTranslationError),
     TextureUpload(crate::maxwell_texture_upload::TextureUploadError),
     LengthMismatch,
+    MissingColorTarget,
+    MissingDepthTarget,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1345,13 +1347,18 @@ pub fn write_back_guest_depth_target_snapshot<W: GuestGpuMemoryWriter>(
 /// written back into the process-owned guest address space.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestColorTargetReadback {
-    pub snapshot: GuestColorTargetMemorySnapshot,
+    /// Shared parent snapshot keeps the original mapping identity/revision
+    /// alive without copying its framebuffer-sized linear byte vector.
+    pub snapshot: Arc<GuestRenderTargetMemorySnapshot>,
+    pub attachment_index: usize,
     pub linear_bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestDepthTargetReadback {
-    pub snapshot: GuestDepthTargetMemorySnapshot,
+    /// Shared parent snapshot keeps the original depth/stencil bytes alive
+    /// without another framebuffer-sized clone in the in-flight lease.
+    pub snapshot: Arc<GuestRenderTargetMemorySnapshot>,
     pub width: u32,
     pub height: u32,
     pub linear_bytes: Vec<u8>,
@@ -1384,31 +1391,35 @@ pub fn write_back_guest_render_target_readbacks<W: GuestGpuMemoryWriter>(
         .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
 
     for color in &readbacks.colors {
+        let snapshot = color.snapshot.colors.get(color.attachment_index)
+            .ok_or(GuestRenderTargetMemoryError::MissingColorTarget)?;
         let guest_bytes = pack_guest_surface(
             &color.linear_bytes,
-            color.snapshot.target.width,
-            color.snapshot.target.height,
-            color.snapshot.target.layout,
-            color_surface_format(&color.snapshot.target),
+            snapshot.target.width,
+            snapshot.target.height,
+            snapshot.target.layout,
+            color_surface_format(&snapshot.target),
         ).map_err(GuestRenderTargetMemoryError::TextureUpload)?;
-        let required = color.snapshot.target.required_backing_bytes()
+        let required = snapshot.target.required_backing_bytes()
             .map_err(GuestRenderTargetMemoryError::Translation)?;
         if guest_bytes.len() != required {
             return Err(GuestRenderTargetMemoryError::LengthMismatch);
         }
         prepared.push(PreparedWrite {
-            gpu_virtual_address: color.snapshot.target.gpu_address,
-            identity: color.snapshot.identity,
-            expected_revision: color.snapshot.content_revision,
+            gpu_virtual_address: snapshot.target.gpu_address,
+            identity: snapshot.identity,
+            expected_revision: snapshot.content_revision,
             bytes: guest_bytes,
         });
     }
 
     for depth in &readbacks.depths {
+        let snapshot = depth.snapshot.depth.as_ref()
+            .ok_or(GuestRenderTargetMemoryError::MissingDepthTarget)?;
         let layout = GuestSurfaceLayout::BlockLinear {
-            gobs_per_block_width: depth.snapshot.target.block_width_gobs,
-            gobs_per_block_height: depth.snapshot.target.block_height_gobs,
-            gobs_per_block_depth: depth.snapshot.target.block_depth_gobs,
+            gobs_per_block_width: snapshot.target.block_width_gobs,
+            gobs_per_block_height: snapshot.target.block_height_gobs,
+            gobs_per_block_depth: snapshot.target.block_depth_gobs,
             third_dimension_is_depth: false,
         };
         let guest_bytes = pack_guest_surface(
@@ -1416,17 +1427,17 @@ pub fn write_back_guest_render_target_readbacks<W: GuestGpuMemoryWriter>(
             depth.width,
             depth.height,
             layout,
-            depth_surface_format(&depth.snapshot.target),
+            depth_surface_format(&snapshot.target),
         ).map_err(GuestRenderTargetMemoryError::TextureUpload)?;
-        let required = depth.snapshot.target.required_backing_bytes(depth.width, depth.height)
+        let required = snapshot.target.required_backing_bytes(depth.width, depth.height)
             .map_err(GuestRenderTargetMemoryError::Translation)?;
         if guest_bytes.len() != required {
             return Err(GuestRenderTargetMemoryError::LengthMismatch);
         }
         prepared.push(PreparedWrite {
-            gpu_virtual_address: depth.snapshot.target.gpu_address,
-            identity: depth.snapshot.identity,
-            expected_revision: depth.snapshot.content_revision,
+            gpu_virtual_address: snapshot.target.gpu_address,
+            identity: snapshot.identity,
+            expected_revision: snapshot.content_revision,
             bytes: guest_bytes,
         });
     }
