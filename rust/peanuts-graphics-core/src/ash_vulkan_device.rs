@@ -2151,6 +2151,7 @@ mod android {
                     &[], &[], &attachment_barriers,
                 );
 
+                let mut upload_cursor = 0u64;
                 for (pass_index, pass) in pass_plan.iter().enumerate() {
                     let framebuffer = &framebuffers[pass_index];
                     let begin = vk::RenderPassBeginInfo::default()
@@ -2171,33 +2172,22 @@ mod android {
                     };
                     let segment_bindings = &per_draw[pass.draw_range.clone()];
                     let limits = self.graphics_limits;
-                    let record = if pass_index == 0 {
-                        executor.record_frame_draws_with_resources(
-                            frame_sync.command_buffer,
-                            framebuffer.color_target().format(),
-                            framebuffer.render_pass(),
-                            framebuffer.extent(),
-                            &segment_batch,
-                            &limits,
-                            segment_bindings,
-                            Some(native_buffers),
-                        )
-                    } else {
-                        executor.record_frame_draws_with_resources_continued(
-                            frame_sync.command_buffer,
-                            framebuffer.color_target().format(),
-                            framebuffer.render_pass(),
-                            framebuffer.extent(),
-                            &segment_batch,
-                            &limits,
-                            segment_bindings,
-                            Some(native_buffers),
-                        )
-                    };
+                    let record = executor.record_frame_draws_with_resources_range(
+                        frame_sync.command_buffer,
+                        framebuffer.color_target().format(),
+                        framebuffer.render_pass(),
+                        framebuffer.extent(),
+                        &segment_batch,
+                        &limits,
+                        segment_bindings,
+                        Some(native_buffers),
+                        upload_cursor,
+                        pass_index == 0,
+                    );
                     unsafe {
                         self.device.cmd_end_render_pass(frame_sync.command_buffer);
                     }
-                    record.map_err(|error| match error {
+                    upload_cursor = record.map_err(|error| match error {
                         VulkanGraphicsExecutorError::Vulkan(result) => result,
                         _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
                     })?;
