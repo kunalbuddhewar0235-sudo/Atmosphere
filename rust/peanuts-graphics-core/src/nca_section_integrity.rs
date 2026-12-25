@@ -30,8 +30,6 @@ const ERROR_SOURCE_READ_FAILURE: i32 = 18;
 const ERROR_MASTER_HASH_MISMATCH: i32 = 19;
 const ERROR_DATA_HASH_MISMATCH: i32 = 20;
 const NO_MISMATCH: u64 = u64::MAX;
-// Maximum temporary I/O window for arbitrarily large hierarchical hash tables.
-const HASH_IO_CHUNK_SIZE: usize = 1024 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -199,9 +197,8 @@ fn parse_layout(
     }
 
     let block_size = block_size_u32 as usize;
-    // This is a two-layer hierarchy: the master hash authenticates one hash
-    // layer, which must fit in a single target block. The upstream
-    // HierarchicalSha256Storage implementation relies on this invariant.
+    // The master hash authenticates this single hash layer; the two-layer
+    // HierarchicalSha256Storage format requires it to fit in one data block.
     if hash_region.size > u64::from(block_size_u32) {
         return Err(ERROR_HASH_REGION_TOO_LARGE);
     }
@@ -273,15 +270,11 @@ where
         Err(error) => return failure(error, 0, NO_MISMATCH),
     };
 
-    // Hash tables grow with the number of data blocks. Stream the master-hash
-    // pass and keep only a bounded window for the per-block comparisons;
-    // never allocate the complete ExeFS/PFS0 hash table on the Android heap.
-    let hash_window_capacity = core::cmp::min(layout.hash_size, HASH_IO_CHUNK_SIZE);
     let mut hash_bytes = Vec::new();
-    if hash_bytes.try_reserve_exact(hash_window_capacity).is_err() {
+    if hash_bytes.try_reserve_exact(layout.hash_size).is_err() {
         return failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH);
     }
-    hash_bytes.resize(hash_window_capacity, 0);
+    hash_bytes.resize(layout.hash_size, 0);
 
     let mut block_bytes = Vec::new();
     if block_bytes.try_reserve_exact(layout.block_size).is_err() {
@@ -289,37 +282,15 @@ where
     }
     block_bytes.resize(layout.block_size, 0);
 
-    // The NCA filesystem-header master hash covers the complete declared
-    // hash region, including any format-defined padding.
-    let mut master_hasher = crate::sha256::Sha256::new();
-    let mut hash_region_cursor = 0usize;
-    while hash_region_cursor < layout.hash_size {
-        let amount = core::cmp::min(
-            hash_bytes.len(),
-            layout.hash_size - hash_region_cursor,
-        );
-        let relative = match u64::try_from(hash_region_cursor)
-            .ok()
-            .and_then(|offset| layout.hash_offset.checked_add(offset))
-        {
-            Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, 0, NO_MISMATCH),
-        };
-        if !read_exact(relative, &mut hash_bytes[..amount]) {
-            return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
-        }
-        master_hasher.update(&hash_bytes[..amount]);
-        hash_region_cursor += amount;
+    if !read_exact(layout.hash_offset, &mut hash_bytes) {
+        return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
     }
-
-    let master_hash = master_hasher.finalize();
+    let master_hash = hash(&hash_bytes);
     if !constant_time_equal(&master_hash, &header[0x08..0x28]) {
         return failure(ERROR_MASTER_HASH_MISMATCH, 0, NO_MISMATCH);
     }
 
     let mut blocks_verified = 0u64;
-    let mut active_hash_window_start = usize::MAX;
-    let mut active_hash_window_len = 0usize;
     for block_index in 0..layout.block_count {
         let block_offset = match block_index.checked_mul(layout.block_size as u64) {
             Some(value) => value,
@@ -350,42 +321,8 @@ where
             Some(value) => value,
             None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
         };
-        if expected_end > layout.hash_size {
-            return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH);
-        }
-
-        if expected_offset < active_hash_window_start
-            || expected_end > active_hash_window_start.saturating_add(active_hash_window_len)
-        {
-            let window_start = (expected_offset / hash_bytes.len()) * hash_bytes.len();
-            let amount = core::cmp::min(
-                hash_bytes.len(),
-                layout.hash_size - window_start,
-            );
-            let relative = match u64::try_from(window_start)
-                .ok()
-                .and_then(|offset| layout.hash_offset.checked_add(offset))
-            {
-                Some(value) => value,
-                None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
-            };
-            if !read_exact(relative, &mut hash_bytes[..amount]) {
-                return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
-            }
-            active_hash_window_start = window_start;
-            active_hash_window_len = amount;
-        }
-
-        let local_hash_offset = expected_offset - active_hash_window_start;
-        let local_hash_end = match local_hash_offset.checked_add(HASH_SIZE) {
-            Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
-        };
-        if local_hash_end > active_hash_window_len
-            || !constant_time_equal(
-                &calculated_hash,
-                &hash_bytes[local_hash_offset..local_hash_end],
-            )
+        if expected_end > hash_bytes.len()
+            || !constant_time_equal(&calculated_hash, &hash_bytes[expected_offset..expected_end])
         {
             return failure(ERROR_DATA_HASH_MISMATCH, blocks_verified, block_index);
         }
@@ -402,6 +339,7 @@ where
         data_size_bytes: layout.data_size,
     }
 }
+
 /// Verify a HierarchicalSha256Hash section through a section-relative source.
 ///
 /// plaintext_section must expose exactly the selected NCA filesystem section
@@ -792,8 +730,7 @@ mod tests {
             reserved: 0,
         };
         // Three data blocks need only 96 digest bytes, but the full declared
-        // hash layer still cannot exceed the single target block in this
-        // two-layer NCA hierarchy.
+        // hash layer still cannot exceed the single target block.
         header[0x38..0x40].copy_from_slice(&0x420u64.to_le_bytes());
         assert_eq!(
             parse_layout(&header, info, 0xC00 + 0x5000, false),
@@ -802,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn verifies_encrypted_nca_section_through_ctr_and_integrity_readers() { {
+    fn verifies_encrypted_nca_section_through_ctr_and_integrity_readers() {
         let (mut fs_header, info, storage, layout) = valid_section_fixture();
         fs_header[0..2].copy_from_slice(
             &crate::nca_ctr_reader::NCA_FS_HEADER_VERSION.to_le_bytes(),
