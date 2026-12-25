@@ -10,11 +10,13 @@
 //! budget overflow. Never silently falls back to bootstrap shaders.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use std::sync::Arc;
 use crate::maxwell_command_processor::MaxwellDrawEvent;
 use crate::maxwell_render_target::{
     read_guest_render_target_memory, translate_render_targets,
-    GuestRenderTargetMemoryError, GuestRenderTargetMemorySnapshot,
-    RenderTargetTranslationError,
+    GuestColorTargetDescription, GuestDepthTargetDescription,
+    GuestRenderTargetDescription, GuestRenderTargetMemoryError,
+    GuestRenderTargetMemorySnapshot, RenderTargetTranslationError,
 };
 use crate::maxwell_pipeline_state::{
     MaxwellPipelineStateError, B197_STAGE_GROUP_FRAGMENT, B197_STAGE_GROUP_VERTEX,
@@ -37,6 +39,8 @@ pub const MAX_GUEST_SHADER_CODE_BYTES: usize = 64 * 1024;
 pub const GM20B_BUNDLE_BYTES: usize = 32;
 /// Maximum live textures staged per single draw event.
 pub const MAX_LIVE_TEXTURES_PER_DRAW: usize = 16;
+/// Maximum unique guest target snapshots staged for one GPFIFO submission batch.
+pub const MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveDrawResourceError<E> {
@@ -60,6 +64,7 @@ pub enum LiveDrawResourceError<E> {
     DepthState(MaxwellPipelineStateError),
     RenderTargetTranslation(RenderTargetTranslationError),
     RenderTargetMemory(GuestRenderTargetMemoryError<E>),
+    RenderTargetSnapshotBudgetExceeded,
     GuestMemoryChanged,
     ArithmeticOverflow,
     GuestMemory(E),
@@ -82,6 +87,179 @@ pub struct StagedGuestTextureResource {
     pub guest_bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GuestColorTargetSnapshotKey {
+    target: GuestColorTargetDescription,
+    identity: GuestGpuBufferIdentity,
+    content_revision: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GuestDepthTargetSnapshotKey {
+    target: GuestDepthTargetDescription,
+    width: u32,
+    height: u32,
+    identity: GuestGpuBufferIdentity,
+    content_revision: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GuestRenderTargetSnapshotKey {
+    session_identity: (u64, u64),
+    colors: Vec<GuestColorTargetSnapshotKey>,
+    depth: Option<GuestDepthTargetSnapshotKey>,
+}
+
+#[derive(Default)]
+struct GuestRenderTargetSnapshotCacheEntry {
+    key: GuestRenderTargetSnapshotKey,
+    snapshot: Arc<GuestRenderTargetMemorySnapshot>,
+    byte_len: usize,
+}
+
+/// Batch-local render-target snapshot interner.
+///
+/// Consecutive draws targeting the same guest surface at the same mapping
+/// generation and content revision share the exact same Arc-backed linear
+/// snapshot. This prevents a command stream with thousands of draws from
+/// duplicating framebuffer-sized host allocations. It is intentionally scoped
+/// to one atomic GPFIFO drain so guest writes/revisions cannot go stale across
+/// unrelated submissions.
+#[derive(Default)]
+pub struct GuestRenderTargetSnapshotCache {
+    entries: Vec<GuestRenderTargetSnapshotCacheEntry>,
+    total_bytes: usize,
+}
+
+impl GuestRenderTargetSnapshotCache {
+    fn key_for_description<R: GuestGpuMemoryReader>(
+        description: &GuestRenderTargetDescription,
+        reader: &R,
+    ) -> Result<GuestRenderTargetSnapshotKey, LiveDrawResourceError<R::Error>> {
+        let session_identity = reader.session_identity();
+        if session_identity.0 == 0 || session_identity.1 == 0 {
+            return Err(LiveDrawResourceError::GuestMemoryChanged);
+        }
+        let mut colors = Vec::new();
+        colors.try_reserve_exact(description.colors.len())
+            .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+        for &target in &description.colors {
+            let byte_len = target.required_backing_bytes()
+                .map_err(LiveDrawResourceError::RenderTargetTranslation)?;
+            let (identity, content_revision) = reader
+                .identity_and_revision(target.gpu_address, byte_len)
+                .map_err(LiveDrawResourceError::GuestMemory)?;
+            colors.push(GuestColorTargetSnapshotKey {
+                target,
+                identity,
+                content_revision,
+            });
+        }
+        let depth = if let Some(target) = description.depth {
+            let color = description.colors.first()
+                .ok_or(LiveDrawResourceError::RenderTargetTranslation(
+                    RenderTargetTranslationError::NoColorTarget,
+                ))?;
+            let width = color.width;
+            let height = color.height;
+            let byte_len = target.required_backing_bytes(width, height)
+                .map_err(LiveDrawResourceError::RenderTargetTranslation)?;
+            let (identity, content_revision) = reader
+                .identity_and_revision(target.gpu_address, byte_len)
+                .map_err(LiveDrawResourceError::GuestMemory)?;
+            Some(GuestDepthTargetSnapshotKey {
+                target,
+                width,
+                height,
+                identity,
+                content_revision,
+            })
+        } else {
+            None
+        };
+        Ok(GuestRenderTargetSnapshotKey {
+            session_identity,
+            colors,
+            depth,
+        })
+    }
+
+    fn key_for_snapshot(
+        session_identity: (u64, u64),
+        snapshot: &GuestRenderTargetMemorySnapshot,
+    ) -> GuestRenderTargetSnapshotKey {
+        GuestRenderTargetSnapshotKey {
+            session_identity,
+            colors: snapshot.colors.iter().map(|color| GuestColorTargetSnapshotKey {
+                target: color.target,
+                identity: color.identity,
+                content_revision: color.content_revision,
+            }).collect(),
+            depth: snapshot.depth.as_ref().map(|depth| {
+                let (width, height) = snapshot.colors.first()
+                    .map(|color| (color.target.width, color.target.height))
+                    .unwrap_or((0, 0));
+                GuestDepthTargetSnapshotKey {
+                    target: depth.target,
+                    width,
+                    height,
+                    identity: depth.identity,
+                    content_revision: depth.content_revision,
+                }
+            }),
+        }
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn read_or_get<R: GuestGpuMemoryReader>(
+        &mut self,
+        description: &GuestRenderTargetDescription,
+        reader: &R,
+    ) -> Result<Arc<GuestRenderTargetMemorySnapshot>, LiveDrawResourceError<R::Error>> {
+        let key = Self::key_for_description(description, reader)?;
+        if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
+            return Ok(Arc::clone(&entry.snapshot));
+        }
+
+        let snapshot = read_guest_render_target_memory(description, reader)
+            .map_err(LiveDrawResourceError::RenderTargetMemory)?;
+        let actual_key = Self::key_for_snapshot(reader.session_identity(), &snapshot);
+        if actual_key != key {
+            return Err(LiveDrawResourceError::GuestMemoryChanged);
+        }
+
+        let mut byte_len = 0usize;
+        for color in &snapshot.colors {
+            byte_len = byte_len.checked_add(color.linear_bytes.len())
+                .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+        }
+        if let Some(depth) = snapshot.depth.as_ref() {
+            byte_len = byte_len.checked_add(depth.linear_bytes.len())
+                .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+        }
+        let next_total = self.total_bytes.checked_add(byte_len)
+            .filter(|total| *total <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
+            .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+        self.entries.try_reserve(1)
+            .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+        let snapshot = Arc::new(snapshot);
+        self.entries.push(GuestRenderTargetSnapshotCacheEntry {
+            key,
+            snapshot: Arc::clone(&snapshot),
+            byte_len,
+        });
+        self.total_bytes = next_total;
+        Ok(snapshot)
+    }
+}
+
 /// Complete CPU-staged guest GPU resources for one live draw event.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StagedGuestDrawResources {
@@ -89,7 +267,7 @@ pub struct StagedGuestDrawResources {
     pub shaders: CompiledGuestGraphicsShaderPair,
     pub constant_buffers: Vec<StagedGuestConstantBuffer>,
     pub textures: Vec<StagedGuestTextureResource>,
-    pub render_targets: Option<GuestRenderTargetMemorySnapshot>,
+    pub render_targets: Option<Arc<GuestRenderTargetMemorySnapshot>>,
     pub depth_state: Option<GraphicsPipelineDepthState>,
 }
 
@@ -322,6 +500,18 @@ pub fn stage_guest_draw_resources<R: GuestGpuMemoryReader>(
     reader: &R,
     texture_caps: &TextureDeviceCapabilities,
 ) -> Result<Option<StagedGuestDrawResources>, LiveDrawResourceError<R::Error>> {
+    let mut cache = GuestRenderTargetSnapshotCache::default();
+    stage_guest_draw_resources_with_cache(event, reader, texture_caps, &mut cache)
+}
+
+/// Resource staging variant that shares one revision-qualified render-target
+/// snapshot cache across every draw in the same GPFIFO submission batch.
+pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
+    event: &MaxwellDrawEvent,
+    reader: &R,
+    texture_caps: &TextureDeviceCapabilities,
+    snapshot_cache: &mut GuestRenderTargetSnapshotCache,
+) -> Result<Option<StagedGuestDrawResources>, LiveDrawResourceError<R::Error>> {
     if !has_enabled_guest_shaders(event) {
         return Ok(None);
     }
@@ -500,10 +690,7 @@ pub fn stage_guest_draw_resources<R: GuestGpuMemoryReader>(
         &event.render_state,
         &event.render_target_state,
     ) {
-        Ok(description) => Some(
-            read_guest_render_target_memory(&description, reader)
-                .map_err(LiveDrawResourceError::RenderTargetMemory)?,
-        ),
+        Ok(description) => Some(snapshot_cache.read_or_get(&description, reader)?),
         // Some shader compiler/resource tests intentionally omit framebuffer
         // state. Preserve their shader-staging coverage, but carry None so the
         // Android executor can refuse to present such a draw as guest output.
