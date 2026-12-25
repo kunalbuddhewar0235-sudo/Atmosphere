@@ -488,3 +488,38 @@ This file records verified repository state and explicit gaps; it is not evidenc
 - **Validation:** host `cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --offline --locked --lib` passed (**`1148 passed; 0 failed`**, `0.51s`); both `Cargo.lock` files pass `cargo metadata --locked`.
 - **Honest scope boundary:** Full ARM64 build, `peanuts-android-shell` compilation, and APK packaging run in GitHub Actions CI. Physical **Nothing Phone 3a (A059)** validation (Android 17 W^X JIT behavior, Turnip A810 import via SAF, AAudio latency, HID responsiveness, and logcat-driven game compatibility) remains required on device.
 
+## Priority 1 guest GPU execution handoff — 2026-12-26
+
+### Active scope and integration state
+- **Active priority:** Priority 1 only — connect the existing guest GPFIFO/NvDrv submission path through Maxwell draw decoding, guest shader/resource staging, Vulkan graphics recording/submission/presentation, real fence completion, syncpoint completion, memory coherency, and safe resource retirement.
+- **Staging base:** `android/accelerated-integration-staging` at `74084f4de4cea668878e3e15f9dff33841e7541a`.
+- **Active integration PR:** [#454](https://github.com/kunalbuddhewar0235-sudo/Atmosphere/pull/454), draft, targeting staging.
+- **Feature branch:** `rust/priority1-gpu-fence-retention-new-pr`.
+- **Head at handoff:** `534c944377a6ba814f5ba99be0285d253924916d` — `test(gpu): correct hardware GPFIFO flag validation`.
+- **Other open integration refs:** PR #453 remains open and untouched at head `db87448e5defeaec742dfd723f42430b820fed41`. Older PR #452 is a separate draft and is not the active integration base. Do not use `master`.
+- PR #454 currently carries the #453 runtime tree as an inherited dependency, including non-Priority-1 CPU/Horizon/audio/HID/UI files. Do not expand those areas as parallel priorities. Before merge, review whether any inherited non-GPU files can be excluded without breaking the title-session/GPU call path; keep the PR draft until that scope review and the Priority 1 gates pass.
+
+### Verified source call path on this branch
+1. `NvDrvManager::ioctl2` dispatches `NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2` to `NvHostGpuDevice::submit_gpfifo2`.
+2. `submit_gpfifo2` validates the channel, nvmap fd, GPFIFO entries/flags/ranges, reads pushbuffer words through `NvDrvMemoryApi`, and calls `process_maxwell_pushbuffer_segments`. Submission IDs and optional syncpoint fences remain pending; `min_value` is not advanced at decode time.
+3. `AuthenticatedTitleRuntime::drain_and_stage_pending_maxwell_draws_with_caps` transactionally builds draw plans and stages guest shader pairs, UBOs, bindless textures/samplers, render-target snapshots, and depth/stencil/raster state from process-owned guest memory. Draw and submission queues are consumed only after all staging succeeds.
+4. `LiveTitleFrameCoordinator::prepare_next_batch_with_caps` hands the staged batch and per-draw resources to the Android frame loop.
+5. `prepare_native_gpu_submission` resolves native vertex/index VkBuffers, uploads revision-qualified snapshots, and prepares/pins their allocation identities. `TegraGpuMemoryManager::prepare_submission` flushes all dirty CPU ranges before queue submission and refuses poisoned/incomplete uploads.
+6. `VulkanAndroidDevice::present_guest_render_target_draws_tracked` resolves texture/sampler leases, creates/reuses guest color/depth images and framebuffers, validates render-target formats/ranges, uploads guest surfaces, and records each pass in order. `VulkanGraphicsDrawExecutor::record_frame_draws_with_resources_mrt_range` binds translated guest shader pipelines/descriptors and issues `vkCmdDraw` or `vkCmdDrawIndexed`.
+7. The device records target readback and final swapchain blit, calls `vkQueueSubmit`, then presents through `vkQueuePresentKHR`. Target/framebuffer/image leases remain in the device's in-flight record.
+8. `retire_active_frame` waits for the actual Vulkan fence. Only after successful fence completion are guest render-target readbacks written back, the native resource submission completed/unpinned, and the guest NvHost syncpoint submission acknowledged. Failed fence waits retain the in-flight record and do not advance syncpoints.
+
+### Work completed in this run
+- Corrected a host-test compile failure in `rust/peanuts-graphics-core/src/nvdrv.rs`. The stale test referenced the undefined `NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8`; bit 8 is already defined as `NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED` and must fail closed as `NotSupported`, not `InvalidArgument`. The test now uses the correct privileged flag and separately asserts rejection of subroutine-level and sync-wait flags.
+- Commit: `534c944377a6ba814f5ba99be0285d253924916d`.
+- Exact-head workflows triggered for this commit: push run #5446 (`51864544651`) and pull-request run #5447 (`51864549953`). At handoff time they were still running. On #5446 the deterministic host regression suite and production Rust core library compile had passed; host static-library, Android ARM64, NativeActivity, and APK packaging stages were still in progress. Do not treat the earlier failed #5444/#5445 runs as final-head validation.
+- No staging merge or post-merge CI has occurred.
+
+### Remaining Priority 1 gates / known gaps
+- Obtain passing results for every required job on the exact final head: host tests, production compile, host static library, shader compiler, Android ARM64 core build, NativeActivity ARM64 build/entry-point verification, debug APK assembly, JNI/manifest/package verification, and artifact upload.
+- Add or verify a lawful synthetic guest graphics fixture that demonstrably travels through NvDrv GPFIFO submission, Maxwell decoding, guest shader compilation, UBO/texture/target staging, actual Vulkan draw recording, queue submission, fence retirement, syncpoint completion, and presented output. Existing coordinator tests prove fence/syncpoint state transitions, but are not by themselves proof that a guest draw reaches the real Vulkan recorder and presentation path.
+- Validate A→B→A render-target switching, depth/stencil attachments, multiple render targets, image layouts/barriers, readback coherency, and resource lifetime under the exact production path. Do not relax fail-closed validation to make unsupported guest commands appear successful.
+- Run the documented physical Nothing Phone 3a A059 gate with a lawful homebrew/test fixture. No A059 guest-draw screenshot/log sequence or gameplay/performance measurement is currently recorded.
+- Keep the 4 GiB hard guest-memory ceiling, 1 GiB default logical title budget, bounded reads, native game resolution, and native game frame cadence. Do not add downscaling, frame generation, FPS unlocking, proprietary firmware/keys, or copyrighted ROM fixtures.
+- **Priority 1 is not complete.** Do not start or expand shader-coverage, CPU/Horizon, input/audio, launcher, or device-optimization priorities. After exact-head CI and the real guest draw/present proof pass, integrate into staging and verify post-merge CI before declaring completion.
+- **Next action:** inspect #5446/#5447 to completion; fix any exact-head failure on this same focused Priority 1 branch, then rerun all required workflows before the integration gate.
