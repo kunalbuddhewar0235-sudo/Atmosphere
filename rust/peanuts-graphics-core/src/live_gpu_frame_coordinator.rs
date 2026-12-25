@@ -143,11 +143,15 @@ impl LiveTitleFrameCoordinator {
                 },
             },
             Err(fence_error) => {
-                let _ = backend
-                    .fail_submissions(in_flight.session_handle, &in_flight.submission_ids);
+                // A failed fence wait does not prove GPU quiescence. Retain
+                // the in-flight batch and its resource ownership; retry the
+                // wait rather than cancelling guest work or retiring memory.
+                let session_handle = in_flight.session_handle;
+                let submission_count = in_flight.submission_ids.len();
+                self.in_flight = Some(in_flight);
                 FrameRetireOutcome::FenceFailed {
-                    session_handle: in_flight.session_handle,
-                    submission_count: in_flight.submission_ids.len(),
+                    session_handle,
+                    submission_count,
                     error: format!("{fence_error:?}"),
                 }
             }
@@ -581,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn out_of_date_before_submit_preserves_batch_and_errors_cancel_without_advancing() {
+    fn out_of_date_before_submit_and_fence_wait_failure_preserve_guest_work() {
         let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
         let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
         let mut coord = LiveTitleFrameCoordinator::new();
@@ -596,20 +600,33 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Submit succeeds, then fence wait fails -> cancels without advancing min_value.
+        // Submit succeeds, but an unsuccessful fence wait leaves GPU
+        // completion unknown. Keep the batch and guest syncpoint pending.
         coord.record_present_result(true, false, &mut backend).unwrap();
-        let failed = coord.retire_in_flight(|| Err("ERROR_DEVICE_LOST"), &mut backend);
+        let failed = coord.retire_in_flight(|| Err("TRANSIENT_WAIT_ERROR"), &mut backend);
         assert!(matches!(failed, FrameRetireOutcome::FenceFailed { submission_count: 1, .. }));
+        assert!(coord.has_in_flight());
+        assert_eq!(coord.in_flight_session_handle(), Some(42));
+        assert!(backend.cancelled_calls.is_empty());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Unrecoverable record error cancels queued batch without wedging the loop.
-        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        // A later successful wait is the only event that permits completion.
+        let retried = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert_eq!(retried, FrameRetireOutcome::Completed {
+            session_handle: 42,
+            fences: vec![NvHostFence { id: 0, value: 1 }],
+        });
+        assert!(!coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+
+        // A separate pre-submit recording error is safe to cancel.
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
         assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
         coord.record_present_result(false, false, &mut backend).unwrap();
         assert!(!coord.has_queued());
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
         backend.runtime.stop_and_release().unwrap();
     }
