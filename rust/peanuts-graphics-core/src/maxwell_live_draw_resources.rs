@@ -798,6 +798,57 @@ mod tests {
         }
     }
 
+    #[test]
+    fn render_target_snapshot_cache_reuses_same_revision_and_invalidates_new_revision() {
+        let target = GuestColorTargetDescription {
+            index: 0,
+            gpu_address: 0x70_000,
+            width: 4,
+            height: 4,
+            format: crate::maxwell_render_target::map_color_format(0xd5).unwrap(),
+            layout: crate::maxwell_render_target::GuestSurfaceLayout::Pitch {
+                pitch_bytes: 32,
+                third_dimension_is_depth: false,
+            },
+            third_dimension: Some(1),
+            array_pitch: 128,
+            layer_offset: 0,
+        };
+        let description = GuestRenderTargetDescription {
+            colors: vec![target],
+            depth: None,
+            stencil: None,
+        };
+        let mut memory = FakeGpuMemory {
+            regions: vec![MapRegion {
+                base: target.gpu_address,
+                bytes: vec![0x5a; 128],
+                object_id: 9,
+                revision: 3,
+            }],
+        };
+        let mut cache = GuestRenderTargetSnapshotCache::default();
+
+        let first = cache.read_or_get(&description, &memory).unwrap();
+        let second = cache.read_or_get(&description, &memory).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(cache.total_bytes(), 64);
+
+        // A CPU write changes content revision without changing the mapping
+        // identity. The next capture must not reuse the earlier GPU image data.
+        memory.regions[0].bytes.fill(0xa5);
+        memory.regions[0].revision = 4;
+        let refreshed = cache.read_or_get(&description, &memory).unwrap();
+        assert!(!Arc::ptr_eq(&first, &refreshed));
+        assert_eq!(refreshed.colors[0].content_revision, 4);
+        assert_eq!(refreshed.colors[0].linear_bytes, vec![0xa5; 64]);
+        assert_eq!(cache.entry_count(), 2);
+        assert_eq!(cache.total_bytes(), 128);
+        assert_eq!(cache.total_bytes(), MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES
+            .min(cache.total_bytes()));
+    }
+
     fn pkt_inc(method: u16, values: &[u32]) -> Vec<u32> {
         let mut out = Vec::with_capacity(1 + values.len());
         out.push((PACKET_INCREMENTING << 29) | ((values.len() as u32) << 16) | u32::from(method >> 2));
