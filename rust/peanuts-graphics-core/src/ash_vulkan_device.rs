@@ -1,9 +1,13 @@
 //! Android Vulkan instance, surface, device and bounded frame path owned by Rust.
 //!
 //! This module owns the Android surface swapchain, Ash buffer-memory backend,
-//! one-frame command/fence/semaphore resources and a FIFO clear-only acquire,
-//! record, submit and present loop. Guest Maxwell/NVN command execution and
-//! game rendering are still separate, unimplemented integration layers.
+//! tracked command/fence/semaphore resources, and both bootstrap and guest-driven
+//! acquire/record/submit/present paths. The guest path stages supported Maxwell
+//! draws, binds guest vertex/index/UBO/texture resources and guest color/depth
+//! attachments, records ordered target passes, blits the final guest color image
+//! to the Android swapchain, and retains readback/resource leases through fence
+//! completion. End-to-end guest fixture proof and device validation remain
+//! separate completion gates; unsupported shader instructions still fail closed.
 
 use ash::vk;
 
