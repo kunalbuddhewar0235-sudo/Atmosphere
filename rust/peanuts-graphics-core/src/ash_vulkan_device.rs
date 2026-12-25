@@ -217,6 +217,7 @@ mod android {
         NoSurfaceFormats,
         NoFifoPresentMode,
         NoColorAttachmentUsage,
+        NoTransferDestinationUsage,
         InvalidWindowExtent,
         NoCompositeAlphaMode,
     }
@@ -1099,6 +1100,10 @@ mod android {
                 return Err(VulkanAndroidBootstrapError::NoFifoPresentMode);
             }
 
+            if !capabilities.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+                return Err(VulkanAndroidBootstrapError::NoTransferDestinationUsage);
+            }
+
             let extent = select_surface_extent(
                 capabilities.current_extent,
                 capabilities.min_image_extent,
@@ -1149,7 +1154,7 @@ mod android {
                 .image_color_space(surface_format.color_space)
                 .image_extent(extent)
                 .image_array_layers(1)
-                .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
                 .image_sharing_mode(sharing_mode)
                 .queue_family_indices(queue_indices)
                 .pre_transform(capabilities.current_transform)
@@ -1856,7 +1861,7 @@ mod android {
                     index
                 } else {
                     let image = target_cache.get_or_create_color(
-                        draw_resources[draw_index].as_ref().unwrap().shaders.session_identity,
+                        draw_resources[draw_index].as_ref().unwrap().session_identity,
                         color_snapshot.target,
                         color_snapshot.identity,
                         color_snapshot.content_revision,
