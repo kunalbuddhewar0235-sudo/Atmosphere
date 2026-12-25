@@ -1602,7 +1602,7 @@ pub(crate) mod tests {
         );
 
         // Hardware GPFIFO entries encode GET as a dword address and use
-        // LENGTH[30:10]; bit 9 is LEVEL, not the Switch SW-format PUSHBUFFER bit.
+        // LENGTH[30:10]. Only USER/MAIN/PROCEED semantics are accepted here.
         let entry0 = (push_gpu_va as u32) & 0xFFFF_FFFC;
         let entry1 = ((push_gpu_va >> 32) as u32 & 0xff)
             | ((fixture.pushbuffer_words.len() as u32) << 10);

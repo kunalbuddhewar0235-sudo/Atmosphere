@@ -59,11 +59,11 @@ pub const NVGPU_GPFIFO_ENTRY_SIZE_MASK: u32 = 0x001F_FFFF;
 const NVGPU_HW_GPFIFO_ENTRY_ADDRESS_MASK: u32 = 0xFFFF_FFFC;
 const NVGPU_HW_GPFIFO_ENTRY_FETCH_CONDITIONAL: u32 = 1;
 const NVGPU_HW_GPFIFO_ENTRY_RESERVED_BIT1: u32 = 1 << 1;
-const NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8: u32 = 1 << 8;
+const NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED: u32 = 1 << 8;
 const NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE: u32 = 1 << 9;
 const NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT: u32 = 10;
 const NVGPU_HW_GPFIFO_ENTRY1_LENGTH_MASK: u32 = 0x001F_FFFF;
-const NVGPU_HW_GPFIFO_ENTRY1_SYNC: u32 = 1 << 31;
+const NVGPU_HW_GPFIFO_ENTRY1_SYNC_WAIT: u32 = 1 << 31;
 
 /// Decode one inline SUBMIT_GPFIFO2 entry. None is a supported hardware
 /// control NOP; unsupported control opcodes and conditional fetches fail closed.
@@ -75,25 +75,27 @@ fn decode_gpfifo_entry(
     if hardware_format {
         let words = ((entry1 >> NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT)
             & NVGPU_HW_GPFIFO_ENTRY1_LENGTH_MASK) as usize;
+        if entry0 & NVGPU_HW_GPFIFO_ENTRY_RESERVED_BIT1 != 0 {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        // This backend currently serializes ordinary user/main/proceed
+        // pushbuffers. Do not silently discard hardware privilege, subroutine
+        // stack-level, or wait semantics while flattening entries.
+        if entry1 & (NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED
+            | NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE
+            | NVGPU_HW_GPFIFO_ENTRY1_SYNC_WAIT) != 0
+        {
+            return Err(NvDrvError::NotSupported);
+        }
         if words == 0 {
             // For a control entry, GP_ENTRY0 is the opcode operand, not an
-            // address: its low bits must not be validated as GET flags.
-            // Support NOP (including SYNC ordering) and reject CRC/unknown
-            // operations until their stateful semantics are implemented.
-            if entry1 & NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8 != 0 {
-                return Err(NvDrvError::InvalidArgument);
-            }
+            // address. Only NOP is currently a supported no-op.
             let opcode = entry1 & 0xff;
             return if opcode == 0 {
                 Ok(None)
             } else {
                 Err(NvDrvError::NotSupported)
             };
-        }
-        if entry0 & NVGPU_HW_GPFIFO_ENTRY_RESERVED_BIT1 != 0
-            || entry1 & NVGPU_HW_GPFIFO_ENTRY1_RESERVED_BIT8 != 0
-        {
-            return Err(NvDrvError::InvalidArgument);
         }
         if entry0 & NVGPU_HW_GPFIFO_ENTRY_FETCH_CONDITIONAL != 0 {
             return Err(NvDrvError::NotSupported);
@@ -103,10 +105,6 @@ fn decode_gpfifo_entry(
         if gpu_va == 0 {
             return Err(NvDrvError::InvalidAddress);
         }
-        // LEVEL affects USERD progress reporting; SYNC is safe to serialize
-        // because segments are read and decoded in GPFIFO order.
-        let _level_is_subroutine = entry1 & NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE != 0;
-        let _sync = entry1 & NVGPU_HW_GPFIFO_ENTRY1_SYNC != 0;
         Ok(Some((gpu_va, words)))
     } else {
         let gpu_va = (u64::from(entry1 & 0xff) << 32) | u64::from(entry0);
@@ -1773,14 +1771,12 @@ mod gpfifo_entry_format_tests {
     }
 
     #[test]
-    fn hardware_format_decodes_dword_address_and_level_flags() {
+    fn hardware_format_decodes_unprivileged_main_proceed_dword_address() {
         let byte_address = 0xAB_1234_5000u64;
         let words = 0x12345u32;
         let entry0 = (byte_address as u32) & NVGPU_HW_GPFIFO_ENTRY_ADDRESS_MASK;
         let entry1 = ((byte_address >> 32) as u32)
-            | NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE
-            | (words << NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT)
-            | NVGPU_HW_GPFIFO_ENTRY1_SYNC;
+            | (words << NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT);
         assert_eq!(
             decode_gpfifo_entry(entry0, entry1, true),
             Ok(Some((byte_address, words as usize)))
@@ -1788,9 +1784,25 @@ mod gpfifo_entry_format_tests {
     }
 
     #[test]
-    fn hardware_format_accepts_ordered_nop_control_entry() {
+    fn hardware_format_rejects_unimplemented_privilege_level_and_wait_semantics() {
+        let address = 0x10_000u32;
+        let length = 4u32 << NVGPU_HW_GPFIFO_ENTRY1_LENGTH_SHIFT;
+        for unsupported in [
+            NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED,
+            NVGPU_HW_GPFIFO_ENTRY1_LEVEL_SUBROUTINE,
+            NVGPU_HW_GPFIFO_ENTRY1_SYNC_WAIT,
+        ] {
+            assert_eq!(
+                decode_gpfifo_entry(address, length | unsupported, true),
+                Err(NvDrvError::NotSupported)
+            );
+        }
+    }
+
+    #[test]
+    fn hardware_format_accepts_plain_nop_control_entry() {
         let entry0 = 0x1234_5678;
-        let entry1 = NVGPU_HW_GPFIFO_ENTRY1_SYNC;
+        let entry1 = 0;
         assert_eq!(decode_gpfifo_entry(entry0, entry1, true), Ok(None));
     }
 
@@ -1805,12 +1817,12 @@ mod gpfifo_entry_format_tests {
     }
 
     #[test]
-    fn hardware_format_rejects_reserved_control_entry1_bit() {
+    fn hardware_format_rejects_privileged_control_entry() {
         let entry0 = 0xCAFE_BABE;
-        let entry1 = (1 << 8) | 2;
+        let entry1 = NVGPU_HW_GPFIFO_ENTRY1_PRIVILEGED;
         assert_eq!(
             decode_gpfifo_entry(entry0, entry1, true),
-            Err(NvDrvError::InvalidArgument)
+            Err(NvDrvError::NotSupported)
         );
     }
 
