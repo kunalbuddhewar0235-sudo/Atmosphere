@@ -1950,6 +1950,7 @@ pub unsafe extern "C" fn peanuts_verify_title_readiness_pfs0_owned_fd(
     }
 }
 
+#[no_mangle]
 pub unsafe extern "C" fn peanuts_verify_title_readiness_xci_owned_fd(
     owned_fd: i32,
     prod_keys: *const u8,
