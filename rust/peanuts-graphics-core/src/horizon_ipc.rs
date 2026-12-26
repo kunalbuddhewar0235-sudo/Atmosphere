@@ -626,6 +626,24 @@ impl GuestIpcRuntime {
         self.fsp.attach_mounted_title_filesystem(filesystem);
     }
 
+    /// Attach a single verified DLC Data RomFS to an already-mounted title.
+    /// The guest-visible AOC index list is updated only after FSP accepts the
+    /// new isolated namespace entry.
+    pub fn attach_verified_dlc_reader(
+        &mut self,
+        dlc_index: u32,
+        reader: Arc<crate::romfs::RomFsReader>,
+    ) -> Result<(), u64> {
+        self.fsp.attach_verified_dlc_reader(dlc_index, reader)?;
+        let mut indices = self.boot.installed_dlc_indices().to_vec();
+        if !indices.contains(&dlc_index) {
+            indices.push(dlc_index);
+            indices.sort_unstable();
+            self.boot.set_installed_dlc_indices(indices);
+        }
+        Ok(())
+    }
+
     pub fn fsp_state(&self) -> &FspServiceState {
         &self.fsp
     }
