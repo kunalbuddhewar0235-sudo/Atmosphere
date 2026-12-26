@@ -8,9 +8,12 @@
 //!
 //! Submission pinning and queue/fence retirement are coordinated by
 //! TegraGpuMemoryManager and the live-frame coordinator; this backend owns
-//! mapped buffer allocation and cache maintenance only. Images and device-local
-//! staging-copy support remain separate integration work. A caller must keep
-//! the ash::Device alive through the backend and every backing allocation.
+//! mapped buffer allocation and cache maintenance only. Sampled 2D texture
+//! images and guest color/depth attachments use separate image caches with
+//! per-image VkDeviceMemory allocations and temporary host-visible staging
+//! copies; image-memory suballocation and a reusable asynchronous upload ring
+//! are not provided by this buffer backend. A caller must keep the ash::Device
+//! alive through the backend and every backing allocation.
 
 use ash::{vk, Device};
 use ash::vk::Handle;
