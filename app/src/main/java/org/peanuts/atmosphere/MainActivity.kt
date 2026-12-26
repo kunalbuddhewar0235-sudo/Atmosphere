@@ -40,6 +40,7 @@ import org.peanuts.atmosphere.runtime.OperationGeneration
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
 import org.peanuts.atmosphere.ui.GameLibraryItem
+import org.peanuts.atmosphere.ui.GameUpdateOption
 import org.peanuts.atmosphere.ui.GameLibraryStore
 import org.peanuts.atmosphere.ui.SwitchHomeActions
 import org.peanuts.atmosphere.ui.SwitchHomeState
@@ -4830,6 +4831,26 @@ private fun saveActivityLifecycleReport(){
    )
    return
   }
+  val options=game.updateOptions.distinctBy{it.version}.sortedBy{it.version}
+  if(options.size>1){
+   val labels=(listOf("Base game — no update")+options.map{it.label}).toTypedArray()
+   var selectedIndex=options.size
+   AlertDialog.Builder(this)
+    .setTitle("Choose Game Update")
+    .setMessage("The highest verified version is selected by default. You can choose another version for this launch.")
+    .setSingleChoiceItems(labels,selectedIndex){_,which->selectedIndex=which}
+    .setPositiveButton("Launch"){_,_->
+     val selected=options.getOrNull(selectedIndex-1)
+     prepareAndLaunchLibraryGame(game,selected?.uri.orEmpty())
+    }
+    .setNegativeButton("Cancel",null)
+    .show()
+   return
+  }
+  prepareAndLaunchLibraryGame(game,options.lastOrNull()?.uri?:game.latestUpdateUri)
+ }
+
+ private fun prepareAndLaunchLibraryGame(game:GameLibraryItem,updateUri:String){
   val titleId=normalizeModTitleId(game.titleId).orEmpty()
   selectedModFolderTitleId=titleId
   selectedModFolderUri=if(titleId.isNotBlank()){
@@ -4843,7 +4864,7 @@ private fun saveActivityLifecycleReport(){
   }else null
   val uri=Uri.parse(game.uri)
   selectedPackageUri=uri
-  selectedUpdatePackageUri=game.latestUpdateUri.takeIf{it.isNotBlank()}?.let(Uri::parse)
+  selectedUpdatePackageUri=updateUri.takeIf{it.isNotBlank()}?.let(Uri::parse)
   selectedDlcPackageUris=game.dlcPackageUris.take(256)
   selectedPackageDisplayName=game.displayName
   selectedPackageSizeBytes=game.sizeBytes
@@ -7985,8 +8006,14 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     totalUpdates+=upds.size
     totalDlc+=dlcs.size
     val latestVer=upds.lastOrNull()?.version?.let{formatCnmtVersion(it)}.orEmpty()
-    val latestMountableUpdate=upds.filter{it.format=="NSP"||it.format=="PFS0"}
-     .maxByOrNull{it.version?:Long.MIN_VALUE}
+    val mountableUpdates=upds.filter{
+     it.format=="NSP"||it.format=="PFS0"||(base.format=="XCI"&&it.format=="XCI")
+    }
+    val latestMountableUpdate=mountableUpdates.maxByOrNull{it.version?:Long.MIN_VALUE}
+    val updateOptions=mountableUpdates.mapNotNull{candidate->
+     val candidateVersion=candidate.version?:return@mapNotNull null
+     GameUpdateOption(candidate.uri,candidateVersion,formatCnmtVersion(candidateVersion))
+    }.sortedBy{it.version}
     val mountableDlcPackages=dlcs.filter{it.format=="NSP"||it.format=="PFS0"}
     val control=controlByBase[bid]
     grouped+=GameLibraryItem(
@@ -8000,6 +8027,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
      displayVersion=control?.displayVersion.orEmpty(),
      iconFileName=control?.iconFileName.orEmpty(),
      latestUpdateUri=latestMountableUpdate?.uri.orEmpty(),
+     updateOptions=updateOptions,
      dlcPackageUris=mountableDlcPackages.map{it.uri},
     )
    }

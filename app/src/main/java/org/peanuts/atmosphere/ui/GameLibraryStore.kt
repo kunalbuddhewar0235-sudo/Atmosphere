@@ -91,11 +91,20 @@ object GameLibraryStore {
                 put("displayVersion", game.displayVersion)
                 put("iconFile", game.iconFileName)
                 put("latestUpdateUri", game.latestUpdateUri)
+                put("updateOptions", JSONArray().apply {
+                    game.updateOptions.take(64).forEach { option ->
+                        put(JSONObject().apply {
+                            put("uri", option.uri)
+                            put("version", option.version.coerceAtLeast(0L))
+                            put("label", option.label.take(32))
+                        })
+                    }
+                })
                 put("dlcPackages", JSONArray(game.dlcPackageUris.take(256)))
             })
         }
         val bytes = JSONObject()
-            .put("schema", 4)
+            .put("schema", 5)
             .put("entries", array)
             .toString()
             .toByteArray(Charsets.UTF_8)
@@ -124,7 +133,7 @@ object GameLibraryStore {
         if (!file.isFile || file.length() !in 1..MAX_INDEX_BYTES.toLong()) return emptyList()
         return runCatching {
             val root = JSONObject(file.readText(Charsets.UTF_8))
-            require(root.optInt("schema", -1) in 1..4)
+            require(root.optInt("schema", -1) in 1..5)
             val entries = root.optJSONArray("entries") ?: return@runCatching emptyList()
             buildList {
                 val count = minOf(entries.length(), MAX_ENTRIES)
@@ -152,6 +161,18 @@ object GameLibraryStore {
                         displayVersion = row.optString("displayVersion"),
                         iconFileName = row.optString("iconFile").takeIf { iconFile(context, it) != null }.orEmpty(),
                         latestUpdateUri = row.optString("latestUpdateUri"),
+                        updateOptions = row.optJSONArray("updateOptions")?.let { array ->
+                            (0 until minOf(array.length(), 64)).mapNotNull { i ->
+                                val option = array.optJSONObject(i) ?: return@mapNotNull null
+                                val optionUri = option.optString("uri")
+                                val optionVersion = option.optLong("version", -1L)
+                                val optionLabel = option.optString("label")
+                                if (optionUri.isBlank() || optionUri.length > 4096
+                                    || optionVersion < 0L || optionLabel.isBlank()
+                                    || optionLabel.length > 32) null
+                                else GameUpdateOption(optionUri, optionVersion, optionLabel)
+                            }.distinctBy { it.version }.sortedBy { it.version }
+                        }.orEmpty(),
                         dlcPackageUris = row.optJSONArray("dlcPackages")?.let { array ->
                             (0 until minOf(array.length(), 256)).mapNotNull { i ->
                                 array.optString(i).takeIf { it.isNotBlank() && it.length <= 4096 }

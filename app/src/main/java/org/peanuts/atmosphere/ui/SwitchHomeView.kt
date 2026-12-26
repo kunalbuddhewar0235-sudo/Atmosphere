@@ -51,6 +51,13 @@ import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
+/** One verified update candidate. URI is reauthenticated against CNMT at mount. */
+data class GameUpdateOption(
+    val uri: String,
+    val version: Long,
+    val label: String,
+)
+
 /**
  * One real game entry shown on the Switch-style home menu tile row.
  * Non-game items (keys, drivers, shell bring-up, empty slots) never appear here.
@@ -72,6 +79,8 @@ data class GameLibraryItem(
     val iconFileName: String = "",
     /** Locator for the highest verified, supported PFS0 update; always reauthenticated at mount. */
     val latestUpdateUri: String = "",
+    /** Verified, ordered update choices; the last entry is the highest version. */
+    val updateOptions: List<GameUpdateOption> = emptyList(),
     /** Package locators for distinct verified DLC CNMT identities; reauthenticated at mount. */
     val dlcPackageUris: List<String> = emptyList(),
 )
