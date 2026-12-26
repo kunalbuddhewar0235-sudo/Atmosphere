@@ -49,6 +49,12 @@ pub enum VulkanShaderModuleError {
 /// Creates a Vulkan shader module. The supplied VkDevice and PFN must belong to
 /// the same live VkDevice/instance dispatch table. The returned handle is owned
 /// by the caller and must be destroyed before its device is destroyed.
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
+
 pub unsafe fn create_vulkan_shader_module(
     device: VkDevice,
     create_shader_module: PfnVkCreateShaderModule,
@@ -94,6 +100,12 @@ pub unsafe fn create_vulkan_shader_module(
 
 /// Destroys a shader module created by create_vulkan_shader_module.
 /// A null handle is ignored; the device must still be live for non-null handles.
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
+
 pub unsafe fn destroy_vulkan_shader_module(
     device: VkDevice,
     destroy_shader_module: PfnVkDestroyShaderModule,
