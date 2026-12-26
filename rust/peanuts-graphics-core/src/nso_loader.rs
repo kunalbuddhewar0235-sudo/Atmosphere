@@ -51,7 +51,7 @@ pub struct LoadedNsoModule {
 
 fn backing_bytes_for_region(size: u64) -> Result<u64, NsoLoadError> {
     let page_size = PAGE_SIZE as u64;
-    let pages = size / page_size + (if size % page_size != 0 { 1 } else { 0 });
+    let pages = size.div_ceil(page_size);
     pages.checked_mul(page_size)
         .ok_or(NsoLoadError::Memory(MemoryError::BackingBudgetExceeded))
 }
