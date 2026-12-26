@@ -11,7 +11,7 @@ use crate::parallel_runtime_contracts::{GpuAllocationIdentity, PreparedGpuSubmis
 use crate::resource_registry::{ResourceRegistry, PIN_KIND_GPU_MAPPING, PIN_KIND_IN_FLIGHT};
 use crate::submission_tracker::SubmissionTracker;
 use crate::tegra_gpu_address_space::{GpuAddressSpaceError, TegraGpuAddressSpace};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet, BTreeMap};
 use std::fmt::Debug;
 use std::sync::{Mutex, MutexGuard};
 
@@ -99,6 +99,7 @@ pub enum GpuMemoryError<E: Copy + Debug + Eq + PartialEq> {
     ResourceRegistry(i32),
     SubmissionTracker(i32),
     VramAccounting(i32),
+    MetadataAllocationFailure,
     Backend(E),
 }
 
@@ -143,9 +144,9 @@ struct AllocationRecord<T> {
     invalid_cpu_ranges: Vec<GpuByteRange>,
     /// Every prepared or committed GPU access pins the contents against CPU
     /// writes until its actual completion fence enters the contiguous watermark.
-    pending_gpu_access_serials: BTreeSet<u64>,
+    pending_gpu_access_serials: HashSet<u64>,
     /// Prepared GPU writes block CPU reads before queue submission is committed.
-    pending_gpu_write_serials: BTreeSet<u64>,
+    pending_gpu_write_serials: HashSet<u64>,
     last_gpu_write_serial: u64,
 }
 struct SubmissionRecord {
@@ -155,12 +156,12 @@ struct SubmissionRecord {
 }
 struct ManagerState<T> {
     next_memory_handle: u32,
-    allocations: BTreeMap<u64, AllocationRecord<T>>,
-    submissions: BTreeMap<u64, SubmissionRecord>,
+    allocations: HashMap<u64, AllocationRecord<T>>,
+    submissions: HashMap<u64, SubmissionRecord>,
 }
 impl<T> Default for ManagerState<T> {
     fn default() -> Self {
-        Self { next_memory_handle: 1, allocations: BTreeMap::new(), submissions: BTreeMap::new() }
+        Self { next_memory_handle: 1, allocations: HashMap::new(), submissions: HashMap::new() }
     }
 }
 
@@ -285,6 +286,10 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
 
         let mut state = self.lock();
         if state.allocations.len() >= MAX_GPU_MEMORY_ALLOCATIONS { return Err(GpuMemoryError::AllocationLimitReached); }
+        // Reserve the final owner slot before acquiring any backend, VA, pin or
+        // accounting resources. The final insertion cannot allocate.
+        state.allocations.try_reserve(1)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
         let memory_handle = state.next_memory_handle;
         if memory_handle == 0 { return Err(GpuMemoryError::MemoryHandleExhausted); }
         state.next_memory_handle = memory_handle.checked_add(1).unwrap_or(0);
@@ -372,8 +377,8 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         state.allocations.insert(resource_id, AllocationRecord {
             identity, memory_handle, page_count, accounting_id, backing,
             dirty_cpu_ranges: Vec::new(), invalid_cpu_ranges: Vec::new(),
-            pending_gpu_access_serials: BTreeSet::new(),
-            pending_gpu_write_serials: BTreeSet::new(), last_gpu_write_serial: 0,
+            pending_gpu_access_serials: HashSet::new(),
+            pending_gpu_write_serials: HashSet::new(), last_gpu_write_serial: 0,
         });
         Ok(identity)
     }
@@ -439,11 +444,14 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         // Poison the entire destination before touching mapped memory. A backend
         // may fail after a partial write; only a successful complete write clears
         // this poison and makes the bytes eligible for GPU submission.
-        insert_dirty_range(&mut record.dirty_cpu_ranges, range);
-        insert_dirty_range(&mut record.invalid_cpu_ranges, range);
+        insert_dirty_range(&mut record.dirty_cpu_ranges, range)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        insert_dirty_range(&mut record.invalid_cpu_ranges, range)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
         self.backend.cpu_write(&record.backing, offset, bytes)
             .map_err(|error| GpuMemoryError::Backend(error))?;
-        subtract_dirty_range(&mut record.invalid_cpu_ranges, range);
+        subtract_dirty_range(&mut record.invalid_cpu_ranges, range)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
         Ok(())
     }
 
@@ -485,7 +493,8 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         insert_dirty_range(&mut record.invalid_cpu_ranges, range);
         match self.backend.cpu_write_with(&record.backing, offset, size, writer) {
             Ok(Ok(())) => {
-                subtract_dirty_range(&mut record.invalid_cpu_ranges, range);
+                subtract_dirty_range(&mut record.invalid_cpu_ranges, range)
+                    .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
                 Ok(Ok(()))
             }
             Ok(Err(source_error)) => Ok(Err(source_error)),
@@ -512,7 +521,8 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             return Err(GpuMemoryError::PendingGpuAccess);
         }
         self.backend.flush_cpu_writes(&record.backing, offset, size).map_err(GpuMemoryError::Backend)?;
-        subtract_dirty_range(&mut record.dirty_cpu_ranges, range);
+        subtract_dirty_range(&mut record.dirty_cpu_ranges, range)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
         Ok(())
     }
 
@@ -548,10 +558,14 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             self.backend.flush_cpu_writes(
                 &record.backing, dirty.offset, dirty.size,
             ).map_err(GpuMemoryError::Backend)?;
-            subtract_dirty_range(&mut record.dirty_cpu_ranges, dirty);
+            subtract_dirty_range(&mut record.dirty_cpu_ranges, dirty)
+                .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
         }
         self.backend.invalidate_cpu_reads(&record.backing, offset, byte_len).map_err(GpuMemoryError::Backend)?;
-        let mut output = vec![0; size];
+        let mut output = Vec::new();
+        output.try_reserve_exact(size)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        output.resize(size, 0);
         self.backend.cpu_read(&record.backing, offset, &mut output).map_err(GpuMemoryError::Backend)?;
         Ok(output)
     }
@@ -794,13 +808,12 @@ impl<B: GpuMemoryBackend> Drop for TegraGpuMemoryManager<B> {
         let state = self.state.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
         // Prepared submissions are included as well as queue-accepted submissions:
         // teardown cannot prove whether an external queue submit raced with Drop.
-        let referenced: BTreeSet<u64> = state.submissions.values()
-            .flat_map(|submission| submission.resource_ids.iter().copied())
-            .collect();
         let allocations = core::mem::take(&mut state.allocations);
         for (resource_id, allocation) in allocations {
             let backing = allocation.backing;
-            if referenced.contains(&resource_id) {
+            let referenced = state.submissions.values()
+                .any(|submission| submission.resource_ids.contains(&resource_id));
+            if referenced {
                 // Safety over reclamation: without a live fence collector, freeing
                 // this backing could invalidate a command buffer still in flight.
                 // Normal shutdown must retire submissions before dropping the manager.
@@ -812,40 +825,60 @@ impl<B: GpuMemoryBackend> Drop for TegraGpuMemoryManager<B> {
     }
 }
 
-fn insert_dirty_range(ranges: &mut Vec<GpuByteRange>, mut incoming: GpuByteRange) {
-    let Some(mut end) = incoming.end() else { return; };
-    let mut merged = Vec::with_capacity(ranges.len() + 1);
-    for existing in ranges.drain(..) {
-        let Some(existing_end) = existing.end() else { continue; };
+fn insert_dirty_range(
+    ranges: &mut Vec<GpuByteRange>,
+    mut incoming: GpuByteRange,
+) -> Result<(), ()> {
+    let Some(mut end) = incoming.end() else { return Ok(()); };
+    // Reserve the one possible new interval before changing the current set.
+    ranges.try_reserve(1).map_err(|_| ())?;
+    let mut index = 0;
+    while index < ranges.len() {
+        let existing = ranges[index];
+        let Some(existing_end) = existing.end() else {
+            ranges.remove(index);
+            continue;
+        };
         if existing_end < incoming.offset || end < existing.offset {
-            merged.push(existing);
-        } else {
-            incoming.offset = incoming.offset.min(existing.offset);
-            end = end.max(existing_end);
+            index += 1;
+            continue;
         }
+        incoming.offset = incoming.offset.min(existing.offset);
+        end = end.max(existing_end);
+        ranges.remove(index);
     }
-    incoming.size = end - incoming.offset;
-    merged.push(incoming);
-    merged.sort_unstable_by_key(|r| r.offset);
-    *ranges = merged;
+    incoming.size = end.checked_sub(incoming.offset).ok_or(())?;
+    ranges.push(incoming);
+    ranges.sort_unstable_by_key(|range| range.offset);
+    Ok(())
 }
-fn subtract_dirty_range(ranges: &mut Vec<GpuByteRange>, cut: GpuByteRange) {
-    let Some(cut_end) = cut.end() else { return; };
-    let mut remaining = Vec::with_capacity(ranges.len() + 1);
+
+fn subtract_dirty_range(
+    ranges: &mut Vec<GpuByteRange>,
+    cut: GpuByteRange,
+) -> Result<(), ()> {
+    let Some(cut_end) = cut.end() else { return Ok(()); };
+    // A subtraction can split one interval into two. Reserve before draining
+    // so OOM leaves the original dirty/invalid coverage unchanged.
+    ranges.try_reserve(1).map_err(|_| ())?;
+    let old_len = ranges.len();
+    let mut rebuilt = Vec::new();
+    rebuilt.try_reserve_exact(old_len.saturating_add(1)).map_err(|_| ())?;
     for existing in ranges.drain(..) {
         let Some(existing_end) = existing.end() else { continue; };
         if cut_end <= existing.offset || existing_end <= cut.offset {
-            remaining.push(existing);
+            rebuilt.push(existing);
         } else {
             if existing.offset < cut.offset {
-                remaining.push(GpuByteRange { offset: existing.offset, size: cut.offset - existing.offset });
+                rebuilt.push(GpuByteRange { offset: existing.offset, size: cut.offset - existing.offset });
             }
             if cut_end < existing_end {
-                remaining.push(GpuByteRange { offset: cut_end, size: existing_end - cut_end });
+                rebuilt.push(GpuByteRange { offset: cut_end, size: existing_end - cut_end });
             }
         }
     }
-    *ranges = remaining;
+    *ranges = rebuilt;
+    Ok(())
 }
 
 pub const fn abi_self_check() -> bool {
