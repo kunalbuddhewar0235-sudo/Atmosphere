@@ -17,6 +17,7 @@ type GuestBackingSlot = Arc<RwLock<Option<GuestBackingPage>>>;
 enum GuestPageCompressionCodec {
     Lz4Block,
     ZstdRleFrame,
+    ZstdFrame,
 }
 
 #[derive(Clone, Debug)]
@@ -215,18 +216,27 @@ fn zstd_rle_decompress_page(input: &[u8], output: &mut [u8; PAGE_SIZE]) -> Resul
 }
 
 fn compress_guest_page(page: &[u8; PAGE_SIZE]) -> Result<Option<CompressedGuestPage>, MemoryError> {
+    // Keep the tiny, standards-compliant Zstd RLE frame for constant pages.
     if let Some(bytes) = zstd_rle_compress_page(page) {
         return Ok(Some(CompressedGuestPage {
             codec: GuestPageCompressionCodec::ZstdRleFrame,
             bytes,
         }));
     }
-    let bytes = lz4_compress_page(page)?;
+
+    // Try both codecs for non-constant pages. Zstd level 1 is selected only
+    // when it produces a smaller complete frame; otherwise the lower-latency
+    // LZ4 block remains the preferred representation.
+    let lz4_bytes = lz4_compress_page(page)?;
+    let zstd_bytes = zstd::bulk::compress(page, 1)
+        .map_err(|_| MemoryError::CompressionCodecFailure)?;
+    let (codec, bytes) = if zstd_bytes.len() < lz4_bytes.len() {
+        (GuestPageCompressionCodec::ZstdFrame, zstd_bytes)
+    } else {
+        (GuestPageCompressionCodec::Lz4Block, lz4_bytes)
+    };
     if bytes.len() < PAGE_SIZE {
-        Ok(Some(CompressedGuestPage {
-            codec: GuestPageCompressionCodec::Lz4Block,
-            bytes,
-        }))
+        Ok(Some(CompressedGuestPage { codec, bytes }))
     } else {
         Ok(None)
     }
@@ -239,6 +249,15 @@ fn decompress_guest_page(
     match compressed.codec {
         GuestPageCompressionCodec::Lz4Block => lz4_decompress_page(&compressed.bytes, output),
         GuestPageCompressionCodec::ZstdRleFrame => zstd_rle_decompress_page(&compressed.bytes, output),
+        GuestPageCompressionCodec::ZstdFrame => {
+            let decoded = zstd::bulk::decompress(&compressed.bytes, PAGE_SIZE)
+                .map_err(|_| MemoryError::CompressionCodecFailure)?;
+            if decoded.len() != PAGE_SIZE {
+                return Err(MemoryError::CompressionCodecFailure);
+            }
+            output.copy_from_slice(&decoded);
+            Ok(())
+        }
     }
 }
 
@@ -721,7 +740,9 @@ impl GuestMemory {
             let stored = compressed.bytes.len() as u64;
             match compressed.codec {
                 GuestPageCompressionCodec::Lz4Block => report.lz4_pages += 1,
-                GuestPageCompressionCodec::ZstdRleFrame => report.zstd_pages += 1,
+                GuestPageCompressionCodec::ZstdRleFrame | GuestPageCompressionCodec::ZstdFrame => {
+                report.zstd_pages += 1
+            }
             }
             report.resident_bytes_released = report.resident_bytes_released
                 .saturating_add(PAGE_SIZE as u64);
@@ -3711,6 +3732,37 @@ mod tests {
         assert_eq!(memory.read_u64(0x1000).unwrap(), 11);
     }
     #[test]
+    fn full_zstd_frame_round_trips_non_constant_guest_pages() {
+        let mut page = [0u8; PAGE_SIZE];
+        for (index, byte) in page.iter_mut().enumerate() {
+            *byte = ((index / 64) % 7) as u8 ^ ((index % 13) as u8);
+        }
+        let frame = zstd::bulk::compress(&page, 1).unwrap();
+        assert!(frame.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]));
+        assert!(frame.len() < PAGE_SIZE);
+        let compressed = CompressedGuestPage {
+            codec: GuestPageCompressionCodec::ZstdFrame,
+            bytes: frame,
+        };
+        let mut decoded = [0u8; PAGE_SIZE];
+        decompress_guest_page(&compressed, &mut decoded).unwrap();
+        assert_eq!(decoded, page);
+    }
+
+    #[test]
+    fn lz4_block_decoder_round_trips_general_guest_pages() {
+        let mut page = [0u8; PAGE_SIZE];
+        for (index, byte) in page.iter_mut().enumerate() {
+            *byte = (index % 16) as u8;
+        }
+        let compressed = lz4_compress_page(&page).unwrap();
+        assert!(compressed.len() < PAGE_SIZE);
+        let mut decoded = [0u8; PAGE_SIZE];
+        lz4_decompress_page(&compressed, &mut decoded).unwrap();
+        assert_eq!(decoded, page);
+    }
+
+    #[test]
     fn lz4_and_zstd_page_backing_round_trip_and_restore_on_write() {
         let mut memory = GuestMemory::new_with_backing_budget(
             (PAGE_SIZE * 4) as u64,
@@ -3727,8 +3779,8 @@ mod tests {
 
         let report = memory.compress_backing_pages().unwrap();
         assert_eq!(report.pages_examined, 2);
-        assert_eq!(report.zstd_pages, 1);
-        assert_eq!(report.lz4_pages, 1);
+        assert_eq!(report.zstd_pages + report.lz4_pages, 2);
+        assert!(report.zstd_pages >= 1);
         assert_eq!(report.resident_bytes_released, (PAGE_SIZE * 2) as u64);
         assert_eq!(memory.committed_bytes(), 0);
         assert_eq!(memory.compressed_backing_page_count(), 2);
