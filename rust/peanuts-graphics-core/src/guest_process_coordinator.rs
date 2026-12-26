@@ -531,8 +531,8 @@ impl GuestProcessSessionCoordinator {
                 .checked_add(stack_size_u64)
                 .ok_or(GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
             if stack_size < 16
-                || stack_base % crate::guest_memory::PAGE_SIZE as u64 != 0
-                || stack_size % crate::guest_memory::PAGE_SIZE != 0
+                || !stack_base.is_multiple_of(crate::guest_memory::PAGE_SIZE as u64)
+                || !stack_size.is_multiple_of(crate::guest_memory::PAGE_SIZE)
                 || stack_top & 0xF != 0
                 || !memory.validate_write(stack_base, stack_size)
                 || (stack_base < image_end && stack_top > loaded.module.module_base)
