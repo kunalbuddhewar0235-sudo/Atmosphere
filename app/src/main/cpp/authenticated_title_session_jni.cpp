@@ -428,6 +428,41 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setAuthenticatedTitleChea
 }
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setAuthenticatedTitleCheatPaused(
+    JNIEnv* env, jobject, jlong sessionHandle, jboolean paused) {
+    if (sessionHandle <= 0) {
+        return makeJsonString(env, createFailureJson(-1, "setCheatPausedArguments"));
+    }
+    const std::int32_t status = peanuts_title_session_set_cheat_paused(
+        static_cast<std::uint64_t>(sessionHandle), paused == JNI_TRUE ? 1u : 0u);
+    if (status != 0) {
+        return makeJsonString(env, createFailureJson(status, "setCheatPaused"));
+    }
+    return makeJsonString(env,
+        paused == JNI_TRUE
+            ? R"({"ok":true,"stage":"cheatsPaused","enabled":false})"
+            : R"({"ok":true,"stage":"cheatsResumed","enabled":true})");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_registerAuthenticatedTitleCheatMemoryRegion(
+    JNIEnv* env, jobject, jlong sessionHandle, jint memoryType, jlong base, jlong size) {
+    if (sessionHandle <= 0 || memoryType < 1 || memoryType > 3 || base <= 0 || size <= 0) {
+        return makeJsonString(env, createFailureJson(-1, "registerCheatMemoryRegionArguments"));
+    }
+    const std::int32_t status = peanuts_title_session_register_cheat_memory_region(
+        static_cast<std::uint64_t>(sessionHandle),
+        static_cast<std::uint32_t>(memoryType),
+        static_cast<std::uint64_t>(base),
+        static_cast<std::uint64_t>(size));
+    if (status != 0) {
+        return makeJsonString(env, createFailureJson(status, "registerCheatMemoryRegion"));
+    }
+    return makeJsonString(env,
+        R"({"ok":true,"stage":"cheatMemoryRegionRegistered","status":0})");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runAuthenticatedTitleSessionSlice(
     JNIEnv* env, jobject, jlong sessionHandle, jlong instructionBudget) {
     try {
