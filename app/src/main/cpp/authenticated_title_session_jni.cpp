@@ -287,6 +287,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
              << ",\"entryPoint\":\"0x" << std::hex << report.entry_point << "\""
              << ",\"guestMemoryBudgetBytes\":" << std::dec
              << report.guest_memory_budget_bytes
+              << ",\"applicationPoolBytes\":" << report.application_pool_bytes
+              << ",\"applicationGameplayBytes\":" << report.application_gameplay_bytes
+              << ",\"applicationEmergencyBorrowBytes\":" << report.application_emergency_borrow_bytes
+              << ",\"appletGameplayBytes\":" << report.applet_gameplay_bytes
+              << ",\"systemCoreBytes\":" << report.system_core_bytes
+              << ",\"systemModAssetHeapBytes\":" << report.system_mod_asset_heap_bytes
              << ",\"memoryBudgetPlan\":" << guestMemoryPlanJson(0, memoryPlan)
              << ",\"launchState\":\"readyForBoundedCpuSlices\""
              << ",\"graphicsSubmissionConnected\":false}";
