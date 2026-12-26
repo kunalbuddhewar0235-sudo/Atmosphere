@@ -55,6 +55,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --all-targets -- -D warnings -D dead_code -D unused_imports
+          cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --target aarch64-linux-android --locked --all-targets -- -D warnings -D dead_code -D unused_imports
           cargo clippy --manifest-path rust/peanuts-android-shell/Cargo.toml --target aarch64-linux-android --locked --all-targets -- -D warnings -D dead_code -D unused_imports
           cargo clippy --manifest-path rust/peanuts-shader-tool/Cargo.toml --all-targets -- -D dead_code -D unused_imports
       - name: Compile Rust core production library
