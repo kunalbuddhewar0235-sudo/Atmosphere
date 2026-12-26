@@ -75,6 +75,8 @@ impl Default for GuestProcessManager {
 }
 
 impl GuestProcessManager {
+    // Keep fetch_update for the crate's Rust 1.89 MSRV.
+    #[allow(deprecated)]
     pub fn new() -> Self {
         Self {
             identity: Self::allocate_identity(),
