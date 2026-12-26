@@ -22,7 +22,7 @@ fn validate_span(bytes:*const u8,size:usize)->Result<usize,i32>{
 fn constant_time_equal(lhs:&[u8;CNMT_DIGEST_SIZE],rhs:&[u8])->bool{
     if rhs.len()!=CNMT_DIGEST_SIZE{return false;}
     let mut difference=0u8;
-    for index in 0..CNMT_DIGEST_SIZE{difference|=lhs[index]^rhs[index];}
+    for (left, right) in lhs.iter().zip(rhs.iter()) { difference |= *left ^ *right; }
     difference==0
 }
 
@@ -80,9 +80,9 @@ mod tests{
     use super::*;
     #[test]fn validates_null_short_and_oversized_spans_without_dereferencing(){
         assert_eq!(validate_span(core::ptr::null(),0),Err(CNMT_DIGEST_INVALID_INPUT));
-        assert_eq!(validate_span(1usize as *const u8,CNMT_HEADER_SIZE+CNMT_DIGEST_SIZE-1),Err(CNMT_DIGEST_FILE_TOO_SMALL));
-        assert_eq!(validate_span(1usize as *const u8,CNMT_MAXIMUM_FILE_SIZE+1),Err(CNMT_DIGEST_FILE_TOO_LARGE));
-        assert_eq!(validate_span(1usize as *const u8,CNMT_HEADER_SIZE+CNMT_DIGEST_SIZE),Ok(CNMT_HEADER_SIZE));
+        assert_eq!(validate_span(ptr::dangling::<u8>(),CNMT_HEADER_SIZE+CNMT_DIGEST_SIZE-1),Err(CNMT_DIGEST_FILE_TOO_SMALL));
+        assert_eq!(validate_span(ptr::dangling::<u8>(),CNMT_MAXIMUM_FILE_SIZE+1),Err(CNMT_DIGEST_FILE_TOO_LARGE));
+        assert_eq!(validate_span(ptr::dangling::<u8>(),CNMT_HEADER_SIZE+CNMT_DIGEST_SIZE),Ok(CNMT_HEADER_SIZE));
     }
     #[test]fn comparison_rejects_each_changed_digest_byte(){
         let expected=[0xA5u8;CNMT_DIGEST_SIZE];assert!(constant_time_equal(&expected,&expected));
