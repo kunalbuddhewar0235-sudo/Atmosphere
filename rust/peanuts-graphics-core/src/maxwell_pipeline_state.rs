@@ -881,7 +881,7 @@ mod tests {
         assert!(apply_one(&mut state, rt1 + 0x04, 0x800b).unwrap());
         assert!(apply_one(&mut state, rt1 + 0x08, 0x4302).unwrap());
         assert!(apply_one(&mut state, rt1 + 0x0c, 0x4303).unwrap());
-        assert!(apply_one(&mut state, rt1 + 0x00, 1).unwrap());
+        assert!(apply_one(&mut state, rt1, 1).unwrap());
         assert!(apply_one(&mut state, rt1 + 0x10, 0x8006).unwrap());
         assert!(apply_one(&mut state, rt1 + 0x14, 0x4001).unwrap());
         assert!(apply_one(&mut state, rt1 + 0x18, 0x4000).unwrap());
@@ -921,7 +921,7 @@ mod tests {
             Err(MaxwellPipelineStateError::InvalidDepthFunc(0x999))
         );
         assert_eq!(
-            apply_one(&mut s, METHOD_BIND_GROUP_CONSTANT_BUFFER_BASE, 1 | (0 << 4)),
+            apply_one(&mut s, METHOD_BIND_GROUP_CONSTANT_BUFFER_BASE, 1),
             Err(MaxwellPipelineStateError::IncompleteConstbufSelector)
         );
         assert_eq!(
