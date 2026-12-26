@@ -703,6 +703,7 @@ impl GuestIpcRuntime {
             .map_err(HorizonIpcError::Synchronization)
     }
 
+    #[allow(clippy::too_many_arguments)] // IPC service creation updates several independent HIPC response fields.
     fn issue_service_object(
         &mut self,
         process: &mut GuestProcessSession,
@@ -769,6 +770,7 @@ impl GuestIpcRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // SVC dispatch receives the process, thread and live runtime subsystems.
     pub fn dispatch_svc(
         &mut self,
         process: &mut GuestProcessSession,
@@ -1139,7 +1141,7 @@ impl GuestIpcRuntime {
             }
             if domain_command != 1 || payload_size < CMIF_HEADER_SIZE
                 || DOMAIN_HEADER_SIZE.checked_add(payload_size)
-                    .map_or(true, |end| end > request.raw_len)
+                    .is_none_or(|end| end > request.raw_len)
             {
                 return Err(HorizonIpcError::InvalidMessage);
             }
@@ -1349,7 +1351,7 @@ impl GuestIpcRuntime {
                                 let mut first_player_index = None;
                                 let mut handheld_supported = false;
                                 let mut unknown_supported = false;
-                                for raw in bytes[..size].chunks_exact(4) {
+                                for raw in bytes[..size].as_chunks::<4>().0.iter() {
                                     let npad_id = i32::from_le_bytes([
                                         raw[0], raw[1], raw[2], raw[3],
                                     ]);
