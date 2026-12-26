@@ -14,7 +14,7 @@ use crate::{
         DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
     },
     guest_process::GuestProcessState,
-    guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
+    guest_memory_budget::{calculate_guest_memory_budget, calculate_guest_memory_budget_for_mode, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
     guest_scheduler::GuestSchedulerDisposition,
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
@@ -232,16 +232,31 @@ pub fn apply_title_memory_pressure_sample(
     if session_handle == 0 {
         return Err(TITLE_SESSION_INVALID_ARGUMENT);
     }
-    let plan = calculate_guest_memory_budget(sample);
+    let mut sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    // Reuse the selected guest mode for pressure recalculation. Android totalMem
+    // is host capacity, never a substitute for Switch guest physical-memory mode.
+    let pool_plan = session.runtime.memory_pool_plan()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    let plan = calculate_guest_memory_budget_for_mode(
+        sample,
+        pool_plan.requested_mode,
+        Some(pool_plan.guest_physical_limit_bytes),
+    );
     let requested = if plan.status == 0 {
         plan.guest_memory_budget_bytes
     } else {
         0
     };
-    let mut sessions = registry().lock()
-        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
-    let session = sessions.get_mut(&session_handle)
-        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    if plan.status == 0 {
+        session.runtime.restore_memory_pool_applet_limit();
+    } else {
+        // Keep live applet allocations valid; the 16 MiB target is applied only
+        // when the caller has already released enough evictable overlay buffers.
+        let _ = session.runtime.apply_memory_pool_low_memory_pressure();
+    }
     let released = session.runtime.trim_cached_guest_memory()
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
     let (previous, applied, committed) = session.runtime
@@ -794,6 +809,7 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
     match error {
         AuthenticatedTitleRuntimeError::InvalidConfiguration => TITLE_SESSION_INVALID_ARGUMENT,
         AuthenticatedTitleRuntimeError::Memory(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::MemoryPool(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Catalog(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
