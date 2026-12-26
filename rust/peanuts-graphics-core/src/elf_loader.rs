@@ -420,8 +420,8 @@ pub unsafe extern "C" fn peanuts_elf64_aarch64_plan(
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<StaticElfLoadPlanFfi>() == 48
         && core::mem::size_of::<StaticElfLoadSegmentFfi>() == 56
-        && STACK_BASE % PAGE_SIZE == 0
-        && STACK_SIZE % PAGE_SIZE == 0
+        && STACK_BASE.is_multiple_of(PAGE_SIZE)
+        && STACK_SIZE.is_multiple_of(PAGE_SIZE)
         && MAX_LOAD_SEGMENTS == 16
 }
 
