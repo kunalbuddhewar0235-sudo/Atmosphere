@@ -23,6 +23,10 @@ pub enum SourceReadError {
 pub trait ReadAt {
     fn len(&self) -> u64;
 
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Return false when the underlying object has changed since it was opened.
     /// Implementations backed by mutable sources should bind this to an
     /// identity/version check, not merely compare file size.
