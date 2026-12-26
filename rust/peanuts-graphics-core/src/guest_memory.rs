@@ -5,7 +5,7 @@ use crate::guest_memory_budget::{
     DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES,
     MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 #[cfg(test)]
 use crate::guest_memory_budget::{SWITCH_STANDARD_APPLICATION_POOL_BYTES, SWITCH_STANDARD_DRAM_BYTES};
@@ -13,6 +13,255 @@ use crate::guest_memory_budget::{SWITCH_STANDARD_APPLICATION_POOL_BYTES, SWITCH_
 pub const PAGE_SIZE: usize = 4096;
 type GuestBackingPage = Box<[u8; PAGE_SIZE]>;
 type GuestBackingSlot = Arc<RwLock<Option<GuestBackingPage>>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestPageCompressionCodec {
+    Lz4Block,
+    ZstdRleFrame,
+    ZstdFrame,
+}
+
+#[derive(Clone, Debug)]
+struct CompressedGuestPage {
+    codec: GuestPageCompressionCodec,
+    bytes: Vec<u8>,
+}
+
+/// Hard upper bound for one background Zstandard recompression slice.
+pub const MAXIMUM_ZSTD_RECOMPRESSION_PAGES_PER_SWEEP: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestMemoryZstdRecompressionReport {
+    pub pages_examined: usize,
+    pub pages_recompressed: usize,
+    pub bytes_reclaimed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestMemoryCompressionReport {
+    pub pages_examined: usize,
+    pub lz4_pages: usize,
+    pub zstd_pages: usize,
+    pub resident_bytes_released: u64,
+    pub compressed_bytes_stored: u64,
+}
+
+fn push_lz4_length(output: &mut Vec<u8>, mut length: usize) {
+    while length >= 255 {
+        output.push(255);
+        length -= 255;
+    }
+    output.push(length as u8);
+}
+
+fn lz4_compress_page(input: &[u8; PAGE_SIZE]) -> Result<Vec<u8>, MemoryError> {
+    let mut output = Vec::new();
+    output.try_reserve_exact(PAGE_SIZE)
+        .map_err(|_| MemoryError::AllocationFailure)?;
+    let mut table = Vec::<u16>::new();
+    table.try_reserve_exact(PAGE_SIZE)
+        .map_err(|_| MemoryError::AllocationFailure)?;
+    table.resize(PAGE_SIZE, u16::MAX);
+
+    let hash4 = |at: usize| -> usize {
+        let word = u32::from_le_bytes([
+            input[at], input[at + 1], input[at + 2], input[at + 3],
+        ]);
+        (word.wrapping_mul(2_654_435_761) >> 20) as usize
+    };
+    let mut anchor = 0usize;
+    let mut cursor = 0usize;
+    // LZ4's block format requires a final literal run and leaves five bytes
+    // untouched at the end of a block.
+    let match_limit = PAGE_SIZE.saturating_sub(5);
+    let search_limit = PAGE_SIZE.saturating_sub(12);
+
+    while cursor <= search_limit {
+        let hash = hash4(cursor);
+        let previous = table[hash];
+        table[hash] = cursor as u16;
+        let candidate = usize::from(previous);
+        if previous == u16::MAX
+            || candidate >= cursor
+            || cursor - candidate > u16::MAX as usize
+            || input[candidate..candidate + 4] != input[cursor..cursor + 4]
+        {
+            cursor += 1;
+            continue;
+        }
+
+        let mut match_end = cursor + 4;
+        let mut candidate_end = candidate + 4;
+        while match_end < match_limit && input[match_end] == input[candidate_end] {
+            match_end += 1;
+            candidate_end += 1;
+        }
+        let literal_len = cursor - anchor;
+        let match_len = match_end - cursor - 4;
+        let token_index = output.len();
+        output.push(0);
+        let literal_nibble = literal_len.min(15);
+        let match_nibble = match_len.min(15);
+        output[token_index] = ((literal_nibble as u8) << 4) | match_nibble as u8;
+        if literal_len >= 15 {
+            push_lz4_length(&mut output, literal_len - 15);
+        }
+        output.extend_from_slice(&input[anchor..cursor]);
+        let offset = (cursor - candidate) as u16;
+        output.extend_from_slice(&offset.to_le_bytes());
+        if match_len >= 15 {
+            push_lz4_length(&mut output, match_len - 15);
+        }
+
+        cursor = match_end;
+        anchor = cursor;
+        // Refresh the small hash table around the match end so repetitive
+        // data later in the block can reuse a recent candidate.
+        if cursor >= 2 && cursor <= search_limit {
+            let refresh = cursor - 2;
+            if refresh + 4 <= PAGE_SIZE {
+                let h = hash4(refresh);
+                table[h] = refresh as u16;
+            }
+        }
+    }
+
+    let literal_len = PAGE_SIZE - anchor;
+    output.push((literal_len.min(15) as u8) << 4);
+    if literal_len >= 15 {
+        push_lz4_length(&mut output, literal_len - 15);
+    }
+    output.extend_from_slice(&input[anchor..]);
+    // The caller only publishes genuinely smaller blocks.
+    Ok(output)
+}
+
+fn read_lz4_length(input: &[u8], cursor: &mut usize, initial: usize) -> Result<usize, MemoryError> {
+    if initial != 15 {
+        return Ok(initial);
+    }
+    let mut length = 15usize;
+    loop {
+        let value = *input.get(*cursor).ok_or(MemoryError::InvalidInput)? as usize;
+        *cursor += 1;
+        length = length.checked_add(value).ok_or(MemoryError::InvalidInput)?;
+        if value != 255 {
+            return Ok(length);
+        }
+    }
+}
+
+fn lz4_decompress_page(input: &[u8], output: &mut [u8; PAGE_SIZE]) -> Result<(), MemoryError> {
+    let mut source = 0usize;
+    let mut destination = 0usize;
+    while source < input.len() {
+        let token = input[source];
+        source += 1;
+        let literal_len = read_lz4_length(input, &mut source, usize::from(token >> 4))?;
+        let literal_end = source.checked_add(literal_len).ok_or(MemoryError::InvalidInput)?;
+        let output_end = destination.checked_add(literal_len).ok_or(MemoryError::InvalidInput)?;
+        if literal_end > input.len() || output_end > PAGE_SIZE {
+            return Err(MemoryError::InvalidInput);
+        }
+        output[destination..output_end].copy_from_slice(&input[source..literal_end]);
+        source = literal_end;
+        destination = output_end;
+        if source == input.len() {
+            break;
+        }
+        if source + 2 > input.len() {
+            return Err(MemoryError::InvalidInput);
+        }
+        let offset = usize::from(u16::from_le_bytes([input[source], input[source + 1]]));
+        source += 2;
+        if offset == 0 || offset > destination {
+            return Err(MemoryError::InvalidInput);
+        }
+        let encoded_match_len = read_lz4_length(input, &mut source, usize::from(token & 0x0F))?;
+        let match_len = encoded_match_len.checked_add(4).ok_or(MemoryError::InvalidInput)?;
+        let match_end = destination.checked_add(match_len).ok_or(MemoryError::InvalidInput)?;
+        if match_end > PAGE_SIZE {
+            return Err(MemoryError::InvalidInput);
+        }
+        for index in destination..match_end {
+            output[index] = output[index - offset];
+        }
+        destination = match_end;
+    }
+    if destination != PAGE_SIZE {
+        return Err(MemoryError::InvalidInput);
+    }
+    Ok(())
+}
+
+/// A standards-conformant Zstandard frame containing one RLE block. This
+/// small encoder intentionally targets zero/repeated-byte guest pages; general
+/// data uses LZ4 blocks instead. The decoder validates the complete frame and
+/// expands only the single 4 KiB page size used by this backing store.
+fn zstd_rle_compress_page(input: &[u8; PAGE_SIZE]) -> Option<Vec<u8>> {
+    if input.iter().any(|byte| *byte != input[0]) {
+        return None;
+    }
+    // Magic, single-segment frame descriptor with a two-byte content size
+    // (the stored value is content_size - 256), then one final RLE block.
+    let mut frame = Vec::with_capacity(11);
+    frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x60]);
+    frame.extend_from_slice(&((PAGE_SIZE - 256) as u16).to_le_bytes());
+    let block_header = ((PAGE_SIZE as u32) << 3) | (1 << 1) | 1;
+    frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+    frame.push(input[0]);
+    Some(frame)
+}
+
+fn zstd_rle_decompress_page(input: &[u8], output: &mut [u8; PAGE_SIZE]) -> Result<(), MemoryError> {
+    if input.len() != 11
+        || input[..5] != [0x28, 0xB5, 0x2F, 0xFD, 0x60]
+        || u16::from_le_bytes([input[5], input[6]]) as usize != PAGE_SIZE - 256
+        || input[7..10] != [0x03, 0x80, 0x00]
+    {
+        return Err(MemoryError::InvalidInput);
+    }
+    output.fill(input[10]);
+    Ok(())
+}
+
+fn compress_guest_page(
+    page: &[u8; PAGE_SIZE],
+) -> Result<Option<CompressedGuestPage>, MemoryError> {
+    // Tier 1 deliberately uses only the low-latency LZ4 block path. Zstandard
+    // is reserved for a separate, bounded idle-page sweep.
+    let bytes = lz4_compress_page(page)?;
+    if bytes.len() < PAGE_SIZE {
+        Ok(Some(CompressedGuestPage {
+            codec: GuestPageCompressionCodec::Lz4Block,
+            bytes,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn decompress_guest_page(
+    compressed: &CompressedGuestPage,
+    output: &mut [u8; PAGE_SIZE],
+) -> Result<(), MemoryError> {
+    match compressed.codec {
+        GuestPageCompressionCodec::Lz4Block => lz4_decompress_page(&compressed.bytes, output),
+        GuestPageCompressionCodec::ZstdRleFrame => zstd_rle_decompress_page(&compressed.bytes, output),
+        GuestPageCompressionCodec::ZstdFrame => {
+            let decoded = rusty_zstd::decompress_with_limit(
+                &compressed.bytes,
+                rusty_zstd::DecompressOptions::default(),
+                PAGE_SIZE,
+            ).map_err(|_| MemoryError::InvalidInput)?;
+            if decoded.len() != PAGE_SIZE {
+                return Err(MemoryError::InvalidInput);
+            }
+            output.copy_from_slice(&decoded);
+            Ok(())
+        }
+    }
+}
+
 /// Maximum number of empty 4 KiB pages retained for reuse (4 MiB).
 /// The cache stays small relative to the title budget and is dropped on
 /// Android memory-pressure notifications.
@@ -84,6 +333,36 @@ pub struct GuestMemoryRegionIdentity {
     pub generation: u64,
 }
 
+/// SVC 0x06 QueryMemory result matching Atmosphère's lp64::MemoryInfo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestMemoryInfo {
+    pub base_address: u64,
+    pub size: u64,
+    pub state: u32,
+    pub attribute: u32,
+    pub permission: u32,
+    pub ipc_count: u32,
+    pub device_count: u32,
+    pub padding: u32,
+}
+
+pub const MEMORY_STATE_FREE: u32 = 0x00;
+pub const MEMORY_STATE_CODE: u32 = 0x03;
+pub const MEMORY_STATE_CODE_DATA: u32 = 0x04;
+pub const MEMORY_STATE_NORMAL: u32 = 0x05;
+pub const MEMORY_STATE_STACK: u32 = 0x0B;
+pub const MEMORY_STATE_THREAD_LOCAL: u32 = 0x0C;
+pub const MEMORY_STATE_TRANSFERED: u32 = 0x0D;
+pub const MEMORY_STATE_SHARED_TRANSFERED: u32 = 0x0E;
+pub const MEMORY_STATE_INACCESSIBLE: u32 = 0x10;
+pub const MEMORY_ATTRIBUTE_LOCKED: u32 = 1 << 0;
+
+/// Current ARM64 user-address envelope used by the Rust guest address space.
+/// The low 128 MiB null guard and 47-bit upper bound follow the project's
+/// Switch ARM64 virtual-address profile.
+pub const USER_ADDRESS_SPACE_START: u64 = 0x0800_0000;
+pub const USER_ADDRESS_SPACE_END: u64 = 0x0000_8000_0000_0000;
+
 #[derive(Debug)]
 struct Region {
     end: u64,
@@ -98,6 +377,9 @@ struct Region {
     /// Direct-indexed slots keep sparse backing metadata compact and cache-friendly.
     pages: Vec<Option<GuestBackingSlot>>,
     shared_alias: bool,
+    /// 0 denotes a generic MapMemory stack alias; nonzero values are
+    /// Horizon transfer-memory states (Transfered / SharedTransfered).
+    shared_alias_state: u32,
     /// Set on a source region after another VMA aliases one of its pages.
     /// This lets writes update all shared region revisions without scanning
     /// page metadata for ordinary, unaliased regions.
@@ -132,6 +414,10 @@ pub struct GuestMemory {
     thread_local_pages: Vec<ThreadLocalPage>,
     /// Recycled, zeroed 4 KiB pages. Bounded to 4 MiB to cap retained RSS.
     cached_backing_pages: Vec<GuestBackingPage>,
+    /// Compressed pages keyed by the identity of their shared lazy backing slot.
+    /// Aliased mappings therefore resolve one compressed copy of the same page.
+    compressed_pages: HashMap<usize, CompressedGuestPage>,
+    compressed_bytes: u64,
 }
 
 
@@ -140,16 +426,23 @@ impl Clone for GuestMemory {
     /// preserving shared-page relationships among its own transfer aliases.
     fn clone(&self) -> Self {
         let mut cloned_slots = HashMap::<usize, GuestBackingSlot>::new();
+        let mut cloned_compressed_pages = HashMap::<usize, CompressedGuestPage>::new();
         let mut regions = BTreeMap::new();
         for (base, region) in &self.regions {
             let pages = region.pages.iter().map(|maybe_slot| {
                 maybe_slot.as_ref().map(|slot| {
                     let identity = Arc::as_ptr(slot) as usize;
-                    cloned_slots.entry(identity).or_insert_with(|| {
+                    let cloned_slot = cloned_slots.entry(identity).or_insert_with(|| {
                         let contents = slot.read()
                             .unwrap_or_else(|error| error.into_inner()).clone();
                         Arc::new(RwLock::new(contents))
-                    }).clone()
+                    }).clone();
+                    if let Some(compressed) = self.compressed_pages.get(&identity) {
+                        cloned_compressed_pages
+                            .entry(Arc::as_ptr(&cloned_slot) as usize)
+                            .or_insert_with(|| compressed.clone());
+                    }
+                    cloned_slot
                 })
             }).collect();
             regions.insert(*base, Region {
@@ -163,6 +456,7 @@ impl Clone for GuestMemory {
                 memory_attributes: region.memory_attributes.clone(),
                 pages,
                 shared_alias: region.shared_alias,
+                shared_alias_state: region.shared_alias_state,
                 has_shared_page_aliases: region.has_shared_page_aliases,
                 write_version: region.write_version,
             });
@@ -177,6 +471,8 @@ impl Clone for GuestMemory {
             next_mapping_generation: self.next_mapping_generation,
             thread_local_pages: self.thread_local_pages.clone(),
             cached_backing_pages: self.cached_backing_pages.clone(),
+            compressed_pages: cloned_compressed_pages,
+            compressed_bytes: self.compressed_bytes,
         }
     }
 }
@@ -228,6 +524,8 @@ impl GuestMemory {
             next_mapping_generation: 1,
             thread_local_pages: Vec::new(),
             cached_backing_pages: Vec::new(),
+            compressed_pages: HashMap::new(),
+            compressed_bytes: 0,
         })
     }
 
@@ -253,12 +551,266 @@ impl GuestMemory {
         (previous, applied, self.committed_bytes)
     }
 
+    fn effective_permissions(region: &Region, offset: usize) -> Permissions {
+        region.permission_overrides.iter()
+            .find(|range| range.start <= offset && offset < range.end)
+            .map_or(region.permissions, |range| range.permissions)
+    }
+
+    fn query_page_attribute(region: &Region, page_index: usize) -> u32 {
+        let mut attribute = u32::from(
+            region.memory_attributes.get(page_index).copied().unwrap_or(0),
+        );
+        let page_start = page_index.saturating_mul(PAGE_SIZE);
+        let page_end = page_start.saturating_add(PAGE_SIZE);
+        let locked = region.permission_locks.iter().any(|range| {
+            range.start < page_end && page_start < range.end
+        });
+        if locked && attribute & MEMORY_ATTRIBUTE_PERMISSION_LOCKED == 0 {
+            attribute |= MEMORY_ATTRIBUTE_LOCKED;
+        }
+        attribute
+    }
+
+    fn permission_bits(permissions: Permissions) -> u32 {
+        u32::from(permissions.read)
+            | (u32::from(permissions.write) << 1)
+            | (u32::from(permissions.execute) << 2)
+    }
+
+    fn state_for_region(region: &Region, permissions: Permissions) -> u32 {
+        if region.thread_local_page {
+            MEMORY_STATE_THREAD_LOCAL
+        } else if region.shared_alias {
+            if region.shared_alias_state == 0 {
+                MEMORY_STATE_STACK
+            } else {
+                region.shared_alias_state
+            }
+        } else if permissions.execute {
+            MEMORY_STATE_CODE
+        } else if permissions.read && !permissions.write {
+            MEMORY_STATE_CODE_DATA
+        } else if permissions.read || permissions.write {
+            MEMORY_STATE_NORMAL
+        } else {
+            MEMORY_STATE_INACCESSIBLE
+        }
+    }
+
+    /// Return the memory block containing the queried address, or its enclosing
+    /// free block when the address lies in a user-space gap. Adjacent pages with
+    /// different permission/attribute metadata are reported as separate blocks.
+    /// PageInfo flags are zero on Atmosphère's current QueryInfoImpl path.
+    pub fn query_info(&self, address: u64) -> GuestMemoryInfo {
+        if address < USER_ADDRESS_SPACE_START || address >= USER_ADDRESS_SPACE_END {
+            return GuestMemoryInfo {
+                base_address: USER_ADDRESS_SPACE_END,
+                size: USER_ADDRESS_SPACE_END.wrapping_neg(),
+                state: MEMORY_STATE_INACCESSIBLE,
+                ..GuestMemoryInfo::default()
+            };
+        }
+
+        if let Some((&base, region)) = self.regions.range(..=address).next_back() {
+            if address < region.end {
+                let offset = usize::try_from(address - base).unwrap_or(0);
+                let permissions = Self::effective_permissions(region, offset);
+                let page_index = offset / PAGE_SIZE;
+                let attribute = Self::query_page_attribute(region, page_index);
+
+                let mut block_start = page_index.saturating_mul(PAGE_SIZE);
+                let mut block_end = block_start.saturating_add(PAGE_SIZE).min(region.size);
+                while block_start >= PAGE_SIZE {
+                    let previous_page = block_start / PAGE_SIZE - 1;
+                    if Self::query_page_attribute(region, previous_page) != attribute {
+                        break;
+                    }
+                    block_start -= PAGE_SIZE;
+                }
+                while block_end < region.size {
+                    let next_page = block_end / PAGE_SIZE;
+                    if Self::query_page_attribute(region, next_page) != attribute {
+                        break;
+                    }
+                    block_end = block_end.saturating_add(PAGE_SIZE).min(region.size);
+                }
+
+                let mut permission_start = 0usize;
+                let mut permission_end = region.size;
+                for override_range in &region.permission_overrides {
+                    if override_range.start <= offset && offset < override_range.end {
+                        permission_start = override_range.start;
+                        permission_end = override_range.end;
+                        break;
+                    }
+                    if override_range.end <= offset {
+                        permission_start = permission_start.max(override_range.end);
+                    } else if override_range.start > offset {
+                        permission_end = permission_end.min(override_range.start);
+                        break;
+                    }
+                }
+                block_start = block_start.max(permission_start);
+                block_end = block_end.min(permission_end);
+
+                let info_base = base.saturating_add(block_start as u64);
+                return GuestMemoryInfo {
+                    base_address: info_base,
+                    size: (block_end.saturating_sub(block_start)) as u64,
+                    state: Self::state_for_region(region, permissions),
+                    attribute,
+                    permission: Self::permission_bits(permissions),
+                    ipc_count: 0,
+                    device_count: 0,
+                    padding: 0,
+                };
+            }
+        }
+
+        let previous_end = self.regions.range(..=address).next_back()
+            .map(|(_, region)| region.end)
+            .unwrap_or(USER_ADDRESS_SPACE_START)
+            .max(USER_ADDRESS_SPACE_START);
+        let next_start = self.regions.range(address..).next()
+            .map(|(&base, _)| base)
+            .unwrap_or(USER_ADDRESS_SPACE_END)
+            .min(USER_ADDRESS_SPACE_END);
+        let base = previous_end.min(next_start);
+        GuestMemoryInfo {
+            base_address: base,
+            size: next_start.saturating_sub(base),
+            state: MEMORY_STATE_FREE,
+            ..GuestMemoryInfo::default()
+        }
+    }
+
     pub fn mapped_bytes(&self) -> u64 { self.mapped_bytes }
     pub fn committed_bytes(&self) -> u64 { self.committed_bytes }
     pub fn region_count(&self) -> usize { self.regions.len() }
     pub fn is_empty(&self) -> bool { self.regions.is_empty() }
     pub fn cached_backing_bytes(&self) -> u64 {
         (self.cached_backing_pages.len() as u64).saturating_mul(PAGE_SIZE as u64)
+    }
+    pub fn compressed_backing_bytes(&self) -> u64 { self.compressed_bytes }
+    pub fn compressed_backing_page_count(&self) -> usize { self.compressed_pages.len() }
+
+    /// Tier 1: compress resident guest pages with LZ4 only. Zstandard is not
+    /// run on this pressure-sensitive path; long-idle LZ4 pages are handled by
+    /// the separate bounded recompression sweep below. Only pages that become
+    /// smaller are evicted from resident backing. Shared aliases are deduplicated
+    /// by their common page-slot identity.
+    pub fn compress_backing_pages(&mut self) -> Result<GuestMemoryCompressionReport, MemoryError> {
+        let maximum_slots = self.regions.values()
+            .map(|region| region.pages.len())
+            .sum::<usize>();
+        let mut seen = HashSet::<usize>::new();
+        seen.try_reserve(maximum_slots).map_err(|_| MemoryError::AllocationFailure)?;
+        let mut staged = Vec::<(usize, GuestBackingSlot, CompressedGuestPage)>::new();
+        staged.try_reserve(maximum_slots).map_err(|_| MemoryError::AllocationFailure)?;
+
+        for region in self.regions.values() {
+            // TLRs are tiny, latency-sensitive kernel structures; do not page
+            // them out while the scheduler may use them.
+            if region.thread_local_page { continue; }
+            for slot in region.pages.iter().flatten() {
+                let identity = Arc::as_ptr(slot) as usize;
+                if !seen.insert(identity) || self.compressed_pages.contains_key(&identity) {
+                    continue;
+                }
+                let compressed = {
+                    let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+                    let Some(page) = guard.as_ref() else { continue; };
+                    compress_guest_page(page)?
+                };
+                if let Some(compressed) = compressed {
+                    staged.push((identity, Arc::clone(slot), compressed));
+                }
+            }
+        }
+        self.compressed_pages.try_reserve(staged.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+
+        let mut report = GuestMemoryCompressionReport {
+            pages_examined: seen.len(),
+            ..GuestMemoryCompressionReport::default()
+        };
+        for (identity, slot, compressed) in staged {
+            let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
+            let Some(_resident_page) = guard.take() else { continue; };
+            let stored = compressed.bytes.len() as u64;
+            report.lz4_pages += 1;
+            report.resident_bytes_released = report.resident_bytes_released
+                .saturating_add(PAGE_SIZE as u64);
+            report.compressed_bytes_stored = report.compressed_bytes_stored.saturating_add(stored);
+            self.compressed_bytes = self.compressed_bytes.saturating_add(stored);
+            self.compressed_pages.insert(identity, compressed);
+        }
+        self.committed_bytes = self.committed_bytes.saturating_sub(report.resident_bytes_released);
+        Ok(report)
+    }
+
+    /// Tier 2: recompress a bounded number of already-evicted LZ4 pages with
+    /// Zstandard. Intended for a low-priority delayed worker, never the
+    /// immediate Android memory-pressure callback. Replacements are staged
+    /// before publication and retained only when Zstandard is strictly smaller.
+    pub fn recompress_idle_backing_pages_zstd(
+        &mut self,
+        maximum_pages: usize,
+    ) -> Result<GuestMemoryZstdRecompressionReport, MemoryError> {
+        let limit = maximum_pages.min(MAXIMUM_ZSTD_RECOMPRESSION_PAGES_PER_SWEEP);
+        let mut staged = Vec::<(usize, GuestPageCompressionCodec, Vec<u8>, usize)>::new();
+        staged.try_reserve(limit).map_err(|_| MemoryError::AllocationFailure)?;
+
+        let mut pages_examined = 0usize;
+        for (&identity, current) in &self.compressed_pages {
+            if pages_examined >= limit {
+                break;
+            }
+            if current.codec != GuestPageCompressionCodec::Lz4Block {
+                continue;
+            }
+            pages_examined += 1;
+
+            let mut page = [0u8; PAGE_SIZE];
+            decompress_guest_page(current, &mut page)?;
+            let (codec, bytes) = if let Some(rle) = zstd_rle_compress_page(&page) {
+                (GuestPageCompressionCodec::ZstdRleFrame, rle)
+            } else {
+                (
+                    GuestPageCompressionCodec::ZstdFrame,
+                    rusty_zstd::compress(&page, 1)
+                        .map_err(|_| MemoryError::InvalidInput)?,
+                )
+            };
+            if bytes.len() < current.bytes.len() {
+                staged.push((identity, codec, bytes, current.bytes.len()));
+            }
+        }
+
+        let mut report = GuestMemoryZstdRecompressionReport {
+            pages_examined,
+            ..GuestMemoryZstdRecompressionReport::default()
+        };
+        for (identity, codec, bytes, previous_len) in staged {
+            let Some(current) = self.compressed_pages.get_mut(&identity) else {
+                continue;
+            };
+            if current.codec != GuestPageCompressionCodec::Lz4Block
+                || current.bytes.len() != previous_len
+                || bytes.len() >= previous_len
+            {
+                continue;
+            }
+            report.bytes_reclaimed = report.bytes_reclaimed
+                .saturating_add((previous_len - bytes.len()) as u64);
+            report.pages_recompressed += 1;
+            self.compressed_bytes = self.compressed_bytes
+                .saturating_sub(previous_len as u64)
+                .saturating_add(bytes.len() as u64);
+            *current = CompressedGuestPage { codec, bytes };
+        }
+        Ok(report)
     }
 
     /// Drop recycled pages promptly when Android reports memory pressure.
@@ -288,6 +840,30 @@ impl GuestMemory {
         }
     }
 
+    fn copy_backing_slot_chunk(
+        &self,
+        slot: &GuestBackingSlot,
+        page_offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        let identity = Arc::as_ptr(slot) as usize;
+        {
+            let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+            if let Some(page) = guard.as_ref() {
+                output.copy_from_slice(&page[page_offset..page_offset + output.len()]);
+                return Ok(());
+            }
+        }
+        if let Some(compressed) = self.compressed_pages.get(&identity) {
+            let mut page = [0u8; PAGE_SIZE];
+            decompress_guest_page(compressed, &mut page)?;
+            output.copy_from_slice(&page[page_offset..page_offset + output.len()]);
+        } else {
+            output.fill(0);
+        }
+        Ok(())
+    }
+
     fn zero_page() -> Result<GuestBackingPage, MemoryError> {
         let mut page = Vec::new();
         page.try_reserve_exact(PAGE_SIZE).map_err(|_| MemoryError::AllocationFailure)?;
@@ -303,6 +879,141 @@ impl GuestMemory {
         initial: Option<&[u8]>,
     ) -> Result<(), MemoryError> {
         self.map_with_data(base, size, permissions, 0, initial)
+    }
+
+    /// Find a page-aligned free range in a caller-selected virtual-address
+    /// window. This is used by kernel SVC emulation for process-owned regions;
+    /// it does not reserve memory, so callers must map the returned range while
+    /// holding exclusive access to this GuestMemory.
+    pub fn find_free_range(
+        &self,
+        search_start: u64,
+        search_end: u64,
+        size: u64,
+        alignment: u64,
+    ) -> Result<u64, MemoryError> {
+        if search_start >= search_end || size == 0 || alignment == 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let align = |value: u64| -> Result<u64, MemoryError> {
+            let remainder = value % alignment;
+            if remainder == 0 {
+                Ok(value)
+            } else {
+                value.checked_add(alignment - remainder)
+                    .ok_or(MemoryError::AddressOverflow)
+            }
+        };
+        let mut candidate = align(search_start)?;
+        loop {
+            let end = candidate.checked_add(size).ok_or(MemoryError::AddressOverflow)?;
+            if end > search_end {
+                return Err(MemoryError::BudgetExceeded);
+            }
+            if let Some((_, previous)) = self.regions.range(..=candidate).next_back() {
+                if previous.end > candidate {
+                    candidate = align(previous.end)?;
+                    continue;
+                }
+            }
+            if let Some((&next_base, next)) = self.regions.range(candidate..).next() {
+                if end > next_base {
+                    candidate = align(next.end)?;
+                    continue;
+                }
+            }
+            return Ok(candidate);
+        }
+    }
+
+    /// Resize an existing private mapping without replacing its resident pages.
+    /// New pages remain sparse; shrinking drops only the removed tail pages.
+    /// Shared-alias and TLS mappings are deliberately excluded.
+    pub fn resize_region(&mut self, base: u64, new_size: usize) -> Result<(), MemoryError> {
+        if new_size == 0 || !new_size.is_multiple_of(PAGE_SIZE) {
+            return Err(MemoryError::InvalidInput);
+        }
+        let new_size_u64 = u64::try_from(new_size).map_err(|_| MemoryError::AddressOverflow)?;
+        let new_end = base.checked_add(new_size_u64).ok_or(MemoryError::AddressOverflow)?;
+        let (old_size, old_end, old_permissions, old_write_version, old_page_count) = {
+            let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+            if region.thread_local_page || region.shared_alias || region.has_shared_page_aliases {
+                return Err(MemoryError::PermissionLocked);
+            }
+            (
+                region.size,
+                region.end,
+                region.permissions,
+                region.write_version,
+                region.pages.len(),
+            )
+        };
+        if old_size == new_size {
+            return Ok(());
+        }
+        if old_write_version == u64::MAX {
+            return Err(MemoryError::VersionExhausted);
+        }
+        if new_size > old_size {
+            if let Some((&next_base, _)) = self.regions.range((base + 1)..).next() {
+                if next_base < new_end {
+                    return Err(MemoryError::OverlappingMapping);
+                }
+            }
+            let new_total = self.mapped_bytes.checked_add(new_size_u64 - old_size as u64)
+                .ok_or(MemoryError::BudgetExceeded)?;
+            if new_total > self.budget_bytes {
+                return Err(MemoryError::BudgetExceeded);
+            }
+            let new_page_count = new_size / PAGE_SIZE;
+            let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+            region.pages.try_reserve_exact(new_page_count.saturating_sub(old_page_count))
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            region.memory_attributes.try_reserve_exact(new_page_count.saturating_sub(region.memory_attributes.len()))
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            region.pages.resize_with(new_page_count, || None);
+            region.memory_attributes.resize(new_page_count, 0);
+            region.size = new_size;
+            region.end = new_end;
+            region.write_version += 1;
+            self.mapped_bytes = new_total;
+            return Ok(());
+        }
+
+        let new_page_count = new_size / PAGE_SIZE;
+        let mut removed_slots = Vec::new();
+        removed_slots.try_reserve_exact(old_page_count.saturating_sub(new_page_count))
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        {
+            let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+            removed_slots.extend(region.pages.drain(new_page_count..).flatten());
+            region.memory_attributes.truncate(new_page_count);
+            region.size = new_size;
+            region.end = new_end;
+            region.write_version += 1;
+        }
+        let mut released_resident_pages = 0u64;
+        for slot in removed_slots {
+            if Arc::strong_count(&slot) != 1 {
+                return Err(MemoryError::PermissionLocked);
+            }
+            let identity = Arc::as_ptr(&slot) as usize;
+            if let Some(compressed) = self.compressed_pages.remove(&identity) {
+                self.compressed_bytes = self.compressed_bytes
+                    .saturating_sub(compressed.bytes.len() as u64);
+            }
+            if let Some(page) = slot.write().unwrap_or_else(|error| error.into_inner()).take() {
+                released_resident_pages = released_resident_pages.saturating_add(1);
+                self.release_backing_page(page);
+            }
+        }
+        self.committed_bytes = self.committed_bytes.saturating_sub(
+            released_resident_pages.saturating_mul(PAGE_SIZE as u64),
+        );
+        self.mapped_bytes = self.mapped_bytes.saturating_sub((old_size - new_size) as u64);
+        let _ = old_end;
+        let _ = old_permissions;
+        Ok(())
     }
 
     /// Map a region and initialize a bounded byte range at an offset within it.
@@ -398,11 +1109,108 @@ impl GuestMemory {
             end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(), memory_attributes, pages,
-            shared_alias: false, has_shared_page_aliases: false, write_version: 1,
+            shared_alias: false, shared_alias_state: 0,
+            has_shared_page_aliases: false, write_version: 1,
         });
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         self.committed_bytes = new_committed;
+        Ok(())
+    }
+
+    /// Lock a user RW source range for a Horizon transfer-memory object.
+    /// The source permissions are changed to the requested owner permission and
+    /// restored only when the final transfer-memory handle is closed unmapped.
+    pub fn lock_transfer_memory_range(
+        &mut self,
+        address: u64,
+        size: usize,
+        owner_permissions: Permissions,
+    ) -> Result<(GuestMemoryRegionIdentity, Permissions), MemoryError> {
+        if size == 0
+            || !address.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
+            || !(owner_permissions == Permissions::default()
+                || owner_permissions == Permissions::READ
+                || owner_permissions == Permissions::READ_WRITE)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let identity = self.mapped_region_identity(address, size)?;
+        let end = address.checked_add(size as u64).ok_or(MemoryError::AddressOverflow)?;
+        let (&base, region) = self.regions.range(..=address).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let start_offset = usize::try_from(address - base).map_err(|_| MemoryError::AddressOverflow)?;
+        let end_offset = start_offset.checked_add(size).ok_or(MemoryError::AddressOverflow)?;
+        if address < base || end > region.end || end_offset > region.size
+            || region.thread_local_page || region.shared_alias || region.has_shared_page_aliases
+            || region.permissions != Permissions::READ_WRITE
+            || !region.permission_overrides.is_empty()
+            || !region.permission_locks.is_empty()
+        {
+            return Err(MemoryError::PermissionDenied);
+        }
+        let first_page = start_offset / PAGE_SIZE;
+        let page_count = size / PAGE_SIZE;
+        if region.memory_attributes.get(first_page..first_page + page_count)
+            .ok_or(MemoryError::InvalidMemoryAttribute)?
+            .iter().any(|attribute| *attribute != 0)
+        {
+            return Err(MemoryError::PermissionDenied);
+        }
+        let original = region.permissions;
+        self.protect_and_lock(address, size, owner_permissions)?;
+        Ok((identity, original))
+    }
+
+    /// Restore the source permissions captured by LockForTransferMemory. The
+    /// exact generation and lock extent are required, so a stale handle cannot
+    /// unlock a replacement mapping.
+    pub fn unlock_transfer_memory_range(
+        &mut self,
+        address: u64,
+        size: usize,
+        expected_region: GuestMemoryRegionIdentity,
+        owner_permissions: Permissions,
+        original_permissions: Permissions,
+    ) -> Result<(), MemoryError> {
+        if size == 0 || !address.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.mapped_region_identity(address, size)? != expected_region {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        let end = address.checked_add(size as u64).ok_or(MemoryError::AddressOverflow)?;
+        let (&base, region) = self.regions.range(..=address).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let start_offset = usize::try_from(address - base).map_err(|_| MemoryError::AddressOverflow)?;
+        let end_offset = start_offset.checked_add(size).ok_or(MemoryError::AddressOverflow)?;
+        if address < base || end > region.end || end_offset > region.size
+            || region.permission_locks.len() != 1
+            || region.permission_locks[0] != (LockedRange {
+                start: start_offset,
+                end: end_offset,
+            })
+            || region.write_version == u64::MAX
+        {
+            return Err(MemoryError::PermissionLocked);
+        }
+        let active_permissions = Self::effective_permissions(region, start_offset);
+        if active_permissions != owner_permissions
+            || original_permissions != region.permissions
+            || original_permissions != Permissions::READ_WRITE
+        {
+            return Err(MemoryError::PermissionDenied);
+        }
+        // Source regions eligible for transfer memory were required to have
+        // no permission overrides or locks before creation; the original base
+        // permission therefore becomes effective again when the range unlocks.
+        let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+        region.permission_overrides.clear();
+        region.permission_locks.clear();
+        region.write_version += 1;
         Ok(())
     }
 
@@ -457,6 +1265,12 @@ impl GuestMemory {
         {
             return Err(MemoryError::InvalidInput);
         }
+        let owner_permissions = Self::effective_permissions(source_region, source_offset);
+        let alias_state = if owner_permissions == Permissions::default() {
+            MEMORY_STATE_TRANSFERED
+        } else {
+            MEMORY_STATE_SHARED_TRANSFERED
+        };
         let first_page = source_offset / PAGE_SIZE;
         let page_count = size / PAGE_SIZE;
         let last_page = first_page.checked_add(page_count)
@@ -512,6 +1326,7 @@ impl GuestMemory {
             memory_attributes,
             pages,
             shared_alias: true,
+            shared_alias_state: alias_state,
             has_shared_page_aliases: false,
             write_version: initial_revision.max(1),
         });
@@ -519,6 +1334,74 @@ impl GuestMemory {
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
     }
+    /// Implement Horizon SVC 0x04 MapMemory for an already-mapped, user
+    /// read/write source. The destination shares the exact sparse backing pages;
+    /// the source becomes inaccessible and permission-locked until the matching
+    /// UnmapMemory call restores it.
+    pub fn map_memory_alias(
+        &mut self,
+        destination: u64,
+        source: u64,
+        size: usize,
+    ) -> Result<(GuestMemoryRegionIdentity, GuestMemoryRegionIdentity), MemoryError> {
+        if size == 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        source.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
+        destination.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
+
+        let source_identity = self.mapped_region_identity(source, size)?;
+        let (&source_base, source_region) = self.regions.range(..=source).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let source_offset = usize::try_from(source - source_base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let source_end = source_offset.checked_add(size)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if source < source_base || source_end > source_region.size
+            || source_region.thread_local_page
+            || source_region.shared_alias
+            || source_region.has_shared_page_aliases
+            || source_region.permissions != Permissions::READ_WRITE
+            || !source_region.permission_overrides.is_empty()
+            || !source_region.permission_locks.is_empty()
+        {
+            return Err(MemoryError::PermissionDenied);
+        }
+        let first_page = source_offset / PAGE_SIZE;
+        let last_page = first_page.checked_add(size / PAGE_SIZE)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if source_region.memory_attributes.get(first_page..last_page)
+            .ok_or(MemoryError::InvalidMemoryAttribute)?
+            .iter().any(|attribute| *attribute != 0)
+        {
+            return Err(MemoryError::PermissionDenied);
+        }
+
+        let destination_identity = self.map_transfer_memory_alias(
+            destination,
+            source,
+            size,
+            Permissions::READ_WRITE,
+            source_identity,
+        )?;
+        // SVC 0x04 uses Stack state, not transfer-memory states.
+        if let Some(destination_region) = self.regions.get_mut(&destination) {
+            destination_region.shared_alias_state = 0;
+        }
+        if let Err(error) = self.protect_and_lock(source, size, Permissions::default()) {
+            // The source permission transition is still all-or-nothing. If its
+            // metadata allocation failed, remove the just-published alias.
+            let _ = self.unmap_transfer_memory_alias(destination, size);
+            return Err(error);
+        }
+        Ok((source_identity, destination_identity))
+    }
+
     /// Apply Horizon SVC 0x03 memory-attribute changes to page-aligned
     /// guest ranges. Only Uncached and PermissionLocked are supported by the
     /// Switch kernel interface. Validation completes before any page is changed.
@@ -656,9 +1539,12 @@ impl GuestMemory {
         size: usize,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        if size == 0
-            || (!permissions.read && !permissions.write && !permissions.execute)
-        {
+        // Horizon memory-permission SVCs accept only None, Read, and ReadWrite.
+        if size == 0 || !(
+            permissions == Permissions::default()
+                || permissions == Permissions::READ
+                || permissions == Permissions::READ_WRITE
+        ) {
             return Err(MemoryError::InvalidInput);
         }
 
@@ -766,9 +1652,13 @@ impl GuestMemory {
         size: usize,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        if size == 0
-            || (!permissions.read && !permissions.write && !permissions.execute)
-        {
+        // SVC 0x04 MapMemory and transfer-memory ownership use Permission_None;
+        // all user protection requests remain in the kernel's None/Read/RW set.
+        if size == 0 || !(
+            permissions == Permissions::default()
+                || permissions == Permissions::READ
+                || permissions == Permissions::READ_WRITE
+        ) {
             return Err(MemoryError::InvalidInput);
         }
 
@@ -950,7 +1840,9 @@ impl GuestMemory {
     }
 
     pub fn unmap(&mut self, base: u64) -> Result<(), MemoryError> {
-        if self.regions.get(&base).is_some_and(|region| region.thread_local_page) {
+        if self.regions.get(&base).is_some_and(|region| {
+            region.thread_local_page || !region.permission_locks.is_empty()
+        }) {
             return Err(MemoryError::PermissionLocked);
         }
         let region = self.regions.remove(&base).ok_or(MemoryError::MissingMapping)?;
@@ -964,12 +1856,76 @@ impl GuestMemory {
                     released_pages = released_pages.saturating_add(1);
                     self.release_backing_page(page);
                 }
+                if let Some(compressed) = self.compressed_pages.remove(&(Arc::as_ptr(&slot) as usize)) {
+                    self.compressed_bytes = self.compressed_bytes
+                        .saturating_sub(compressed.bytes.len() as u64);
+                }
             }
         }
         self.committed_bytes = self.committed_bytes.saturating_sub(
             released_pages.saturating_mul(PAGE_SIZE as u64),
         );
         Ok(())
+    }
+
+    /// Unmap one exact SVC 0x51 transfer-memory alias. The source and
+    /// destination mapping generations plus shared page-slot identity are
+    /// verified before the destination VMA is removed.
+    pub fn unmap_transfer_memory_alias_exact(
+        &mut self,
+        destination: u64,
+        source: u64,
+        size: usize,
+        expected_source: GuestMemoryRegionIdentity,
+        expected_destination: GuestMemoryRegionIdentity,
+    ) -> Result<(), MemoryError> {
+        if size == 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.mapped_region_identity(source, size)? != expected_source
+            || self.mapped_region_identity(destination, size)? != expected_destination
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+
+        let (&source_base, source_region) = self.regions.range(..=source).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let (&destination_base, destination_region) = self.regions.range(..=destination).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let source_offset = usize::try_from(source - source_base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let source_end = source_offset.checked_add(size)
+            .ok_or(MemoryError::AddressOverflow)?;
+        let first_page = source_offset / PAGE_SIZE;
+        let page_count = size / PAGE_SIZE;
+        let last_page = first_page.checked_add(page_count)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if source < source_base || source_end > source_region.size
+            || source_region.thread_local_page
+            || destination_base != destination
+            || destination_region.size != size
+            || destination_region.mapping_generation != expected_destination.generation
+            || !destination_region.shared_alias
+            || destination_region.pages.len() != page_count
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        let source_pages = source_region.pages.get(first_page..last_page)
+            .ok_or(MemoryError::MissingMapping)?;
+        for (source_slot, destination_slot) in source_pages.iter()
+            .zip(destination_region.pages.iter())
+        {
+            let source_slot = source_slot.as_ref().ok_or(MemoryError::MissingMapping)?;
+            let destination_slot = destination_slot.as_ref().ok_or(MemoryError::MissingMapping)?;
+            if !Arc::ptr_eq(source_slot, destination_slot) {
+                return Err(MemoryError::StaleMappingIdentity);
+            }
+        }
+        self.unmap_transfer_memory_alias(destination, size)
     }
 
     /// SVC 0x52 is restricted to a destination created by SVC 0x51.
@@ -982,7 +1938,99 @@ impl GuestMemory {
         if !region.shared_alias || region.size != size {
             return Err(MemoryError::InvalidInput);
         }
-        self.unmap(base)
+        self.unmap(base)?;
+        // Recompute source-side alias markers from live page-slot references.
+        // A marker must not remain sticky after the final alias is removed,
+        // but it must stay set while any other VMA still shares a slot.
+        for region in self.regions.values_mut() {
+            region.has_shared_page_aliases = region.pages.iter().flatten()
+                .any(|slot| Arc::strong_count(slot) > 1);
+        }
+        Ok(())
+    }
+
+    /// Unmap the exact alias created by SVC 0x04 and restore its source.
+    /// Both mapping generations and the shared backing-slot relationship are
+    /// checked before the destination is removed.
+    pub fn unmap_memory_alias(
+        &mut self,
+        destination: u64,
+        source: u64,
+        size: usize,
+        expected_source: GuestMemoryRegionIdentity,
+        expected_destination: GuestMemoryRegionIdentity,
+    ) -> Result<(), MemoryError> {
+        if size == 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.mapped_region_identity(source, size)? != expected_source
+            || self.mapped_region_identity(destination, size)? != expected_destination
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        let (&source_base, source_region) = self.regions.range(..=source).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let (&destination_base, destination_region) = self.regions.range(..=destination).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let source_offset = usize::try_from(source - source_base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let source_end = source_offset.checked_add(size)
+            .ok_or(MemoryError::AddressOverflow)?;
+        let source_first_page = source_offset / PAGE_SIZE;
+        let page_count = size / PAGE_SIZE;
+        let source_last_page = source_first_page.checked_add(page_count)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if source < source_base || source_end > source_region.size
+            || source_region.permissions != Permissions::READ_WRITE
+            || source_region.thread_local_page
+            || source_region.permission_overrides.len() != 1
+            || source_region.permission_locks.len() != 1
+            || source_region.permission_overrides[0] != (PermissionRange {
+                start: source_offset,
+                end: source_end,
+                permissions: Permissions::default(),
+            })
+            || source_region.permission_locks[0] != (LockedRange {
+                start: source_offset,
+                end: source_end,
+            })
+            || source_region.write_version == u64::MAX
+        {
+            return Err(MemoryError::PermissionLocked);
+        }
+        if destination_base != destination
+            || destination_region.size != size
+            || destination_region.mapping_generation != expected_destination.generation
+            || !destination_region.shared_alias
+            || destination_region.pages.len() != page_count
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        let source_pages = source_region.pages.get(source_first_page..source_last_page)
+            .ok_or(MemoryError::MissingMapping)?;
+        for (source_slot, destination_slot) in source_pages.iter()
+            .zip(destination_region.pages.iter())
+        {
+            let source_slot = source_slot.as_ref().ok_or(MemoryError::MissingMapping)?;
+            let destination_slot = destination_slot.as_ref().ok_or(MemoryError::MissingMapping)?;
+            if !Arc::ptr_eq(source_slot, destination_slot) {
+                return Err(MemoryError::StaleMappingIdentity);
+            }
+        }
+
+        // All source metadata is validated and no allocation is needed below.
+        self.unmap_transfer_memory_alias(destination, size)?;
+        let source_region = self.regions.get_mut(&source_base)
+            .ok_or(MemoryError::MissingMapping)?;
+        source_region.permission_overrides.clear();
+        source_region.permission_locks.clear();
+        source_region.has_shared_page_aliases = false;
+        source_region.write_version += 1;
+        Ok(())
     }
 
     fn range_regions(
@@ -1236,12 +2284,7 @@ impl GuestMemory {
             if let Some(slot) = region.pages.get(page_index)
                 .ok_or(MemoryError::MissingMapping)?.as_ref()
             {
-                let guard = slot.read().unwrap_or_else(|error| error.into_inner());
-                if let Some(page) = guard.as_ref() {
-                    destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
-                } else {
-                    destination.fill(0);
-                }
+                self.copy_backing_slot_chunk(slot, page_offset, destination)?;
             } else {
                 destination.fill(0);
             }
@@ -1269,12 +2312,7 @@ impl GuestMemory {
                 if let Some(slot) = region.pages.get(page_index)
                     .ok_or(MemoryError::MissingMapping)?.as_ref()
                 {
-                    let guard = slot.read().unwrap_or_else(|error| error.into_inner());
-                    if let Some(page) = guard.as_ref() {
-                        destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
-                    } else {
-                        destination.fill(0);
-                    }
+                    self.copy_backing_slot_chunk(slot, page_offset, destination)?;
                 } else {
                     destination.fill(0);
                 }
@@ -1825,7 +2863,7 @@ impl GuestMemory {
         let mut staged_pages = Vec::<GuestBackingPage>::new();
         staged_pages.try_reserve_exact(additional_pages)
             .map_err(|_| MemoryError::AllocationFailure)?;
-        let mut staged_existing = Vec::<(GuestBackingSlot, GuestBackingPage)>::new();
+        let mut staged_existing = Vec::<(usize, GuestBackingSlot, GuestBackingPage)>::new();
         staged_existing.try_reserve_exact(missing_existing_slots.len())
             .map_err(|_| MemoryError::AllocationFailure)?;
         let mut staged_new_slots = Vec::<(u64, usize, GuestBackingSlot)>::new();
@@ -1845,9 +2883,14 @@ impl GuestMemory {
         }
 
         let mut page_iter = staged_pages.into_iter();
-        for (_, slot) in missing_existing_slots {
-            let page = page_iter.next().expect("staged page count prevalidated");
-            staged_existing.push((slot, page));
+        for (identity, slot) in missing_existing_slots {
+            let mut page = page_iter.next().expect("staged page count prevalidated");
+            // A missing resident slot can represent either an untouched sparse
+            // page or a compressed page. Restore the latter before publishing.
+            if let Some(compressed) = self.compressed_pages.get(&identity) {
+                decompress_guest_page(compressed, &mut page)?;
+            }
+            staged_existing.push((identity, slot, page));
         }
         for (base, page_index) in missing_page_indices {
             let page = page_iter.next().expect("staged page count prevalidated");
@@ -1856,10 +2899,14 @@ impl GuestMemory {
 
         // Publish the complete staged set. All capacity and budget checks have
         // already passed; the following operations cannot return allocation errors.
-        for (slot, page) in staged_existing {
+        for (identity, slot, page) in staged_existing {
             let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
             if guard.is_none() {
                 *guard = Some(page);
+                if let Some(compressed) = self.compressed_pages.remove(&identity) {
+                    self.compressed_bytes = self.compressed_bytes
+                        .saturating_sub(compressed.bytes.len() as u64);
+                }
             } else {
                 self.release_backing_page(page);
             }
@@ -2257,7 +3304,7 @@ mod tests {
             Err(MemoryError::MissingMapping)
         );
         assert_eq!(
-            memory.protect_and_lock(0x80000, PAGE_SIZE, Permissions::default()),
+            memory.protect_and_lock(0x80000, PAGE_SIZE, Permissions { read: false, write: true, execute: false }),
             Err(MemoryError::InvalidInput)
         );
         memory.write_u64(0x80000, 0x1234).unwrap();
@@ -2349,6 +3396,35 @@ mod tests {
     }
 
     #[test]
+    fn free_range_search_and_resize_preserve_heap_contents() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE * 2, Permissions::READ_EXECUTE, None).unwrap();
+        memory.map(0x6000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        assert_eq!(
+            memory.find_free_range(0x1000, 0x20_000, PAGE_SIZE as u64 * 2, PAGE_SIZE as u64),
+            Ok(0x3000),
+        );
+        let heap_base = memory.find_free_range(
+            0x20_000, 0x80_000, (PAGE_SIZE * 2) as u64, (PAGE_SIZE * 2) as u64,
+        ).unwrap();
+        memory.map(heap_base, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        memory.write(heap_base, b"heap-data").unwrap();
+        memory.resize_region(heap_base, PAGE_SIZE * 4).unwrap();
+        let mut output = [0u8; 9];
+        memory.read(heap_base, &mut output).unwrap();
+        assert_eq!(&output, b"heap-data");
+        memory.write(heap_base + (PAGE_SIZE * 3) as u64, b"tail").unwrap();
+        memory.resize_region(heap_base, PAGE_SIZE * 2).unwrap();
+        assert_eq!(memory.read(heap_base, &mut output), Ok(()));
+        assert_eq!(memory.find_free_range(
+            heap_base + (PAGE_SIZE * 2) as u64,
+            heap_base + (PAGE_SIZE * 4) as u64,
+            PAGE_SIZE as u64,
+            PAGE_SIZE as u64,
+        ), Ok(heap_base + (PAGE_SIZE * 2) as u64));
+    }
+
+    #[test]
     fn page_range_protection_can_grant_permissions_beyond_region_defaults() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
         memory.map(0x7000, PAGE_SIZE * 2, Permissions::READ, None).unwrap();
@@ -2379,7 +3455,7 @@ mod tests {
         memory.map(0x10000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
         assert_eq!(memory.protect(0x10001, PAGE_SIZE, Permissions::READ), Err(MemoryError::UnalignedProtection));
         assert_eq!(memory.protect(0x10000, PAGE_SIZE * 3, Permissions::READ), Err(MemoryError::MissingMapping));
-        assert_eq!(memory.protect(0x10000, PAGE_SIZE, Permissions::default()), Err(MemoryError::InvalidInput));
+        assert_eq!(memory.protect(0x10000, PAGE_SIZE, Permissions { read: false, write: true, execute: false }), Err(MemoryError::InvalidInput));
         memory.write_u64(0x10000, 7).unwrap();
         assert_eq!(memory.read_u64(0x10000).unwrap(), 7);
     }
@@ -2573,6 +3649,47 @@ mod tests {
     }
 
     #[test]
+    fn query_memory_distinguishes_transfer_and_stack_alias_states() {
+        const SOURCE: u64 = USER_ADDRESS_SPACE_START + 0x1000;
+        let mut memory = GuestMemory::new(16 * PAGE_SIZE as u64).unwrap();
+        memory.map(SOURCE, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let identity = memory.mapped_region_identity(SOURCE, PAGE_SIZE).unwrap();
+
+        // A normal RW transfer-memory owner is exposed as SharedTransfered.
+        let shared_destination = SOURCE + 0x3000;
+        memory.map_transfer_memory_alias(
+            shared_destination, SOURCE, PAGE_SIZE, Permissions::READ_WRITE, identity,
+        ).unwrap();
+        assert_eq!(memory.query_info(shared_destination).state, MEMORY_STATE_SHARED_TRANSFERED);
+        memory.unmap_transfer_memory_alias(shared_destination, PAGE_SIZE).unwrap();
+
+        // A None-permission transfer owner is exposed as Transfered.
+        memory.protect_and_lock(SOURCE, PAGE_SIZE, Permissions::default()).unwrap();
+        let none_destination = SOURCE + 0x5000;
+        memory.map_transfer_memory_alias(
+            none_destination, SOURCE, PAGE_SIZE, Permissions::READ_WRITE, identity,
+        ).unwrap();
+        assert_eq!(memory.query_info(none_destination).state, MEMORY_STATE_TRANSFERED);
+        memory.unmap_transfer_memory_alias(none_destination, PAGE_SIZE).unwrap();
+        memory.unlock_transfer_memory_range(
+            SOURCE,
+            PAGE_SIZE,
+            identity,
+            Permissions::default(),
+            Permissions::READ_WRITE,
+        ).unwrap();
+
+        // SVC 0x04 MapMemory uses the Stack state, not transfer-memory states.
+        let stack_destination = SOURCE + 0x7000;
+        memory.map_memory_alias(stack_destination, SOURCE, PAGE_SIZE).unwrap();
+        assert_eq!(memory.query_info(stack_destination).state, MEMORY_STATE_STACK);
+        let destination = memory.mapped_region_identity(stack_destination, PAGE_SIZE).unwrap();
+        memory.unmap_memory_alias(
+            stack_destination, SOURCE, PAGE_SIZE, identity, destination,
+        ).unwrap();
+    }
+
+    #[test]
     fn transfer_memory_alias_materializes_only_shared_slots_and_retires_once() {
         let mut memory = GuestMemory::new(16 * PAGE_SIZE as u64).unwrap();
         memory.map(0x1000, 2 * PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
@@ -2673,6 +3790,128 @@ mod tests {
         assert!(memory.store_exclusive_u64(0x1000, version, 11).unwrap());
         assert_eq!(memory.read_u64(0x1000).unwrap(), 11);
     }
+    #[test]
+    fn full_zstd_frame_round_trips_non_constant_guest_pages() {
+        let mut page = [0u8; PAGE_SIZE];
+        for (index, byte) in page.iter_mut().enumerate() {
+            *byte = ((index / 64) % 7) as u8 ^ ((index % 13) as u8);
+        }
+        let frame = rusty_zstd::compress(&page, 1).unwrap();
+        assert!(frame.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]));
+        assert!(frame.len() < PAGE_SIZE);
+        let compressed = CompressedGuestPage {
+            codec: GuestPageCompressionCodec::ZstdFrame,
+            bytes: frame,
+        };
+        let mut decoded = [0u8; PAGE_SIZE];
+        decompress_guest_page(&compressed, &mut decoded).unwrap();
+        assert_eq!(decoded, page);
+    }
+
+    #[test]
+    fn lz4_block_decoder_round_trips_general_guest_pages() {
+        let mut page = [0u8; PAGE_SIZE];
+        for (index, byte) in page.iter_mut().enumerate() {
+            *byte = (index % 16) as u8;
+        }
+        let compressed = lz4_compress_page(&page).unwrap();
+        assert!(compressed.len() < PAGE_SIZE);
+        let mut decoded = [0u8; PAGE_SIZE];
+        lz4_decompress_page(&compressed, &mut decoded).unwrap();
+        assert_eq!(decoded, page);
+    }
+
+    #[test]
+    fn lz4_and_zstd_page_backing_round_trip_and_restore_on_write() {
+        let mut memory = GuestMemory::new_with_backing_budget(
+            (PAGE_SIZE * 4) as u64,
+            (PAGE_SIZE * 2) as u64,
+        ).unwrap();
+        let zeros = [0u8; PAGE_SIZE];
+        let mut repeating = [0u8; PAGE_SIZE];
+        for (index, byte) in repeating.iter_mut().enumerate() {
+            *byte = (index % 16) as u8;
+        }
+        memory.map(0x4000, PAGE_SIZE, Permissions::READ_WRITE, Some(&zeros)).unwrap();
+        memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, Some(&repeating)).unwrap();
+        assert_eq!(memory.committed_bytes(), (PAGE_SIZE * 2) as u64);
+
+        let report = memory.compress_backing_pages().unwrap();
+        assert_eq!(report.pages_examined, 2);
+        assert_eq!(report.zstd_pages, 0, "Tier 1 must not run Zstandard");
+        assert_eq!(report.lz4_pages, 2);
+        assert_eq!(report.resident_bytes_released, (PAGE_SIZE * 2) as u64);
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.compressed_backing_page_count(), 2);
+        assert!(memory.compressed_backing_bytes() < (PAGE_SIZE * 2) as u64);
+
+        let secondary = memory.recompress_idle_backing_pages_zstd(2).unwrap();
+        assert_eq!(secondary.pages_examined, 2);
+        assert!(secondary.pages_recompressed >= 1);
+        assert!(secondary.bytes_reclaimed > 0);
+
+        let mut read_zeros = [0u8; PAGE_SIZE];
+        let mut read_repeating = [0u8; PAGE_SIZE];
+        memory.read(0x4000, &mut read_zeros).unwrap();
+        memory.read(0x5000, &mut read_repeating).unwrap();
+        assert_eq!(read_zeros, zeros);
+        assert_eq!(read_repeating, repeating);
+
+        // Cloning remaps compressed slot identities but retains their payloads.
+        let cloned = memory.clone();
+        let mut cloned_bytes = [0u8; PAGE_SIZE];
+        cloned.read(0x5000, &mut cloned_bytes).unwrap();
+        assert_eq!(cloned_bytes, repeating);
+
+        // A CPU write materializes only the touched page, decompressing its
+        // previous bytes before applying the change.
+        memory.write(0x4007, &[0xA5]).unwrap();
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.compressed_backing_page_count(), 1);
+        let mut one = [0u8; 1];
+        memory.read(0x4007, &mut one).unwrap();
+        assert_eq!(one, [0xA5]);
+        let mut preserved = [0u8; PAGE_SIZE];
+        memory.read(0x4000, &mut preserved).unwrap();
+        assert_eq!(preserved[0..7], [0; 7]);
+        assert_eq!(preserved[7], 0xA5);
+        assert_eq!(preserved[8..], [0; PAGE_SIZE - 8]);
+
+        memory.unmap(0x5000).unwrap();
+        assert_eq!(memory.compressed_backing_page_count(), 0);
+        assert_eq!(memory.compressed_backing_bytes(), 0);
+    }
+
+    #[test]
+    fn compressed_shared_transfer_alias_is_restored_once_for_both_views() {
+        let mut memory = GuestMemory::new_with_backing_budget(
+            (PAGE_SIZE * 3) as u64,
+            PAGE_SIZE as u64,
+        ).unwrap();
+        let source = [0x5Au8; PAGE_SIZE];
+        memory.map(0x8000, PAGE_SIZE, Permissions::READ_WRITE, Some(&source)).unwrap();
+        let identity = memory.region_identity(0x8000, PAGE_SIZE).unwrap();
+        memory.map_transfer_memory_alias(
+            0xA000, 0x8000, PAGE_SIZE, Permissions::READ_WRITE, identity,
+        ).unwrap();
+        let report = memory.compress_backing_pages().unwrap();
+        assert_eq!(report.zstd_pages, 0);
+        assert_eq!(report.lz4_pages, 1);
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.compressed_backing_page_count(), 1);
+
+        memory.write(0xA001, &[0x33]).unwrap();
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.compressed_backing_page_count(), 0);
+        let mut source_read = [0u8; PAGE_SIZE];
+        let mut alias_read = [0u8; PAGE_SIZE];
+        memory.read(0x8000, &mut source_read).unwrap();
+        memory.read(0xA000, &mut alias_read).unwrap();
+        assert_eq!(source_read[1], 0x33);
+        assert_eq!(alias_read[1], 0x33);
+        assert_eq!(source_read, alias_read);
+    }
+
     #[test]
     fn remapping_same_guest_address_gets_a_new_region_identity() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();

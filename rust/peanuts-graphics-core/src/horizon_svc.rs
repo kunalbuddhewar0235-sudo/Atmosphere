@@ -25,7 +25,12 @@ use crate::guest_thread_transaction::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum HorizonSvcId {
+    SetHeapSize = 0x01,
+    SetMemoryPermission = 0x02,
     SetMemoryAttribute = 0x03,
+    MapMemory = 0x04,
+    UnmapMemory = 0x05,
+    QueryMemory = 0x06,
     ExitProcess = 0x07,
     CreateThread = 0x08,
     StartThread = 0x09,
@@ -52,6 +57,12 @@ pub enum HorizonMemorySvcResult {
     InvalidAddress = (102 << 9) | 1,
     InvalidCurrentMemory = (106 << 9) | 1,
     InvalidCombination = (116 << 9) | 1,
+    OutOfResource = (103 << 9) | 1,
+    OutOfMemory = (104 << 9) | 1,
+    LimitReached = (132 << 9) | 1,
+    InvalidMemoryRegion = (110 << 9) | 1,
+    InvalidNewMemoryPermission = (108 << 9) | 1,
+    InvalidPointer = (115 << 9) | 1,
 }
 
 /// Guest result values mirror GuestThreadSvcAbi::Result in
@@ -619,7 +630,18 @@ pub fn run_guest_slice_with_svc_dispatch(
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<GuestSvcContext>() == 96
         && core::mem::size_of::<GuestSvcResult>() == 8
+        && HorizonSvcId::SetHeapSize as u32 == 0x01
+        && HorizonSvcId::SetMemoryPermission as u32 == 0x02
+        && HorizonMemorySvcResult::InvalidNewMemoryPermission as u32 == 0xD801
+        && HorizonMemorySvcResult::OutOfResource as u32 == 0xCE01
+        && HorizonMemorySvcResult::OutOfMemory as u32 == 0xD001
+        && HorizonMemorySvcResult::LimitReached as u32 == 0x10801
         && HorizonSvcId::SetMemoryAttribute as u32 == 0x03
+        && HorizonSvcId::MapMemory as u32 == 0x04
+        && HorizonSvcId::UnmapMemory as u32 == 0x05
+        && HorizonSvcId::QueryMemory as u32 == 0x06
+        && HorizonMemorySvcResult::InvalidPointer as u32 == 0xE601
+        && HorizonMemorySvcResult::InvalidMemoryRegion as u32 == 0xDC01
         && HorizonMemorySvcResult::InvalidSize as u32 == 0xCA01
         && HorizonMemorySvcResult::InvalidAddress as u32 == 0xCC01
         && HorizonMemorySvcResult::InvalidCurrentMemory as u32 == 0xD401

@@ -418,6 +418,7 @@ dependencies = [
  "aes",
  "ash",
  "rsa",
+ "rusty_zstd",
  "zeroize",
 ]
 
@@ -477,6 +478,12 @@ dependencies = [
  "signature",
  "zeroize",
 ]
+
+[[package]]
+name = "rusty_zstd"
+version = "0.5.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36dab56cb89c1483150a1aee9db1c351da7012bb2dfc73798af577d1ff766ba7"
 
 [[package]]
 name = "rustc_version"

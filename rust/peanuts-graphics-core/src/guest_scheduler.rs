@@ -653,6 +653,242 @@ impl GuestRoundRobinScheduler {
                 } else if let Some(result) = sync_result {
                     result
                 } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::SetHeapSize as u32
+                {
+                    // Switch SVC 0x01 ABI: X1 is the requested heap size; on
+                    // success X1 is replaced with the fixed process heap base.
+                    const HEAP_ALIGNMENT: u64 = 0x20_0000;
+                    const MAXIMUM_HEAP_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+                    let requested_size = context.x[1];
+                    let code = if requested_size > MAXIMUM_HEAP_SIZE
+                        || !requested_size.is_multiple_of(HEAP_ALIGNMENT)
+                    {
+                        context.x[1] = 0;
+                        HorizonMemorySvcResult::InvalidSize
+                    } else {
+                        match process.set_heap_size(requested_size) {
+                            Ok(base) => {
+                                context.x[1] = base;
+                                HorizonMemorySvcResult::Success
+                            }
+                            Err(MemoryError::BudgetExceeded) => {
+                                context.x[1] = 0;
+                                HorizonMemorySvcResult::LimitReached
+                            }
+                            Err(MemoryError::AllocationFailure
+                                | MemoryError::BackingBudgetExceeded) => {
+                                context.x[1] = 0;
+                                HorizonMemorySvcResult::OutOfResource
+                            }
+                            Err(MemoryError::OverlappingMapping
+                                | MemoryError::MissingMapping
+                                | MemoryError::PermissionLocked
+                                | MemoryError::InvalidInput
+                                | MemoryError::AddressOverflow
+                                | MemoryError::PermissionDenied
+                                | MemoryError::VersionExhausted
+                                | MemoryError::MappingGenerationExhausted
+                                | MemoryError::StaleMappingIdentity
+                                | MemoryError::UnalignedProtection
+                                | MemoryError::InvalidMemoryAttribute
+                                | MemoryError::EmptyMapping) => {
+                                context.x[1] = 0;
+                                HorizonMemorySvcResult::InvalidCurrentMemory
+                            }
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::QueryMemory as u32
+                {
+                    // Atmosphère kern_svc_query_memory.cpp QueryMemory64:
+                    // X0=MemoryInfo*, X1=PageInfo*, X2=address. The output
+                    // layouts are 40 bytes and 4 bytes respectively.
+                    const MEMORY_INFO_SIZE: usize = 40;
+                    const PAGE_INFO_SIZE: usize = 4;
+                    let info_pointer = context.x[0];
+                    let page_pointer = context.x[1];
+                    let address = context.x[2];
+                    let code = if info_pointer == 0 || page_pointer == 0 {
+                        HorizonMemorySvcResult::InvalidPointer
+                    } else {
+                        match process.address_space_mut() {
+                            Some(memory) => {
+                                if !memory.validate_write(info_pointer, MEMORY_INFO_SIZE)
+                                    || !memory.validate_write(page_pointer, PAGE_INFO_SIZE)
+                                {
+                                    HorizonMemorySvcResult::InvalidPointer
+                                } else {
+                                    let info = memory.query_info(address);
+                                    let mut encoded = [0u8; MEMORY_INFO_SIZE];
+                                    encoded[0..8].copy_from_slice(&info.base_address.to_le_bytes());
+                                    encoded[8..16].copy_from_slice(&info.size.to_le_bytes());
+                                    encoded[16..20].copy_from_slice(&info.state.to_le_bytes());
+                                    encoded[20..24].copy_from_slice(&info.attribute.to_le_bytes());
+                                    encoded[24..28].copy_from_slice(&info.permission.to_le_bytes());
+                                    encoded[28..32].copy_from_slice(&info.ipc_count.to_le_bytes());
+                                    encoded[32..36].copy_from_slice(&info.device_count.to_le_bytes());
+                                    encoded[36..40].copy_from_slice(&info.padding.to_le_bytes());
+                                    let page_info_flags = 0u32.to_le_bytes();
+                                    match memory.write(info_pointer, &encoded)
+                                        .and_then(|()| memory.write(page_pointer, &page_info_flags))
+                                    {
+                                        Ok(()) => HorizonMemorySvcResult::Success,
+                                        Err(MemoryError::AllocationFailure
+                                            | MemoryError::BackingBudgetExceeded
+                                            | MemoryError::BudgetExceeded) =>
+                                            HorizonMemorySvcResult::OutOfResource,
+                                        Err(_) => HorizonMemorySvcResult::InvalidPointer,
+                                    }
+                                }
+                            }
+                            None => HorizonMemorySvcResult::InvalidPointer,
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::SetMemoryPermission as u32
+                {
+                    // Atmosphere kern_svc_memory.cpp SetMemoryPermission64:
+                    // X0=address, X1=size, W2=Permission_None/Read/ReadWrite.
+                    let address = context.x[0];
+                    let size = context.x[1];
+                    let permission = context.x[2];
+                    let code = if !address.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidAddress
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize
+                    } else if address.checked_add(size).is_none_or(|end| end <= address) {
+                        HorizonMemorySvcResult::InvalidCurrentMemory
+                    } else {
+                        let permissions = match permission {
+                            0 => Some(crate::guest_memory::Permissions::default()),
+                            1 => Some(crate::guest_memory::Permissions::READ),
+                            3 => Some(crate::guest_memory::Permissions::READ_WRITE),
+                            _ => None,
+                        };
+                        match permissions {
+                            None => HorizonMemorySvcResult::InvalidNewMemoryPermission,
+                            Some(permissions) => match usize::try_from(size) {
+                                Ok(length) => match process.address_space_mut() {
+                                    Some(memory) => match memory.protect(address, length, permissions) {
+                                        Ok(()) => HorizonMemorySvcResult::Success,
+                                        Err(MemoryError::AllocationFailure) =>
+                                            HorizonMemorySvcResult::OutOfResource,
+                                        Err(_) => HorizonMemorySvcResult::InvalidCurrentMemory,
+                                    },
+                                    None => HorizonMemorySvcResult::InvalidCurrentMemory,
+                                },
+                                Err(_) => HorizonMemorySvcResult::InvalidSize,
+                            },
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::MapMemory as u32
+                {
+                    // Atmosphere kern_svc_memory.cpp MapMemory64:
+                    // X0=destination, X1=source, X2=size; X0 returns Result.
+                    let destination = context.x[0];
+                    let source = context.x[1];
+                    let size = context.x[2];
+                    let code = if !destination.is_multiple_of(PAGE_SIZE as u64)
+                        || !source.is_multiple_of(PAGE_SIZE as u64)
+                    {
+                        HorizonMemorySvcResult::InvalidAddress
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize
+                    } else if destination.checked_add(size).is_none_or(|end| end <= destination)
+                        || source.checked_add(size).is_none_or(|end| end <= source)
+                    {
+                        HorizonMemorySvcResult::InvalidCurrentMemory
+                    } else {
+                        match process.map_memory(destination, source, size) {
+                            Ok(()) => HorizonMemorySvcResult::Success,
+                            Err(MemoryError::OverlappingMapping) =>
+                                HorizonMemorySvcResult::InvalidMemoryRegion,
+                            Err(MemoryError::AllocationFailure
+                                | MemoryError::BackingBudgetExceeded
+                                | MemoryError::BudgetExceeded) =>
+                                HorizonMemorySvcResult::OutOfResource,
+                            Err(MemoryError::EmptyMapping
+                                | MemoryError::AddressOverflow
+                                | MemoryError::MissingMapping
+                                | MemoryError::PermissionDenied
+                                | MemoryError::InvalidInput
+                                | MemoryError::VersionExhausted
+                                | MemoryError::MappingGenerationExhausted
+                                | MemoryError::StaleMappingIdentity
+                                | MemoryError::UnalignedProtection
+                                | MemoryError::PermissionLocked
+                                | MemoryError::InvalidMemoryAttribute) =>
+                                HorizonMemorySvcResult::InvalidCurrentMemory,
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::UnmapMemory as u32
+                {
+                    // Atmosphere kern_svc_memory.cpp UnmapMemory64 uses the
+                    // same destination/source/size register order as MapMemory.
+                    let destination = context.x[0];
+                    let source = context.x[1];
+                    let size = context.x[2];
+                    let code = if !destination.is_multiple_of(PAGE_SIZE as u64)
+                        || !source.is_multiple_of(PAGE_SIZE as u64)
+                    {
+                        HorizonMemorySvcResult::InvalidAddress
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize
+                    } else if destination.checked_add(size).is_none_or(|end| end <= destination)
+                        || source.checked_add(size).is_none_or(|end| end <= source)
+                    {
+                        HorizonMemorySvcResult::InvalidCurrentMemory
+                    } else {
+                        match process.unmap_memory(destination, source, size) {
+                            Ok(()) => HorizonMemorySvcResult::Success,
+                            Err(MemoryError::StaleMappingIdentity
+                                | MemoryError::OverlappingMapping) =>
+                                HorizonMemorySvcResult::InvalidMemoryRegion,
+                            Err(MemoryError::AllocationFailure
+                                | MemoryError::BackingBudgetExceeded
+                                | MemoryError::BudgetExceeded) =>
+                                HorizonMemorySvcResult::OutOfResource,
+                            Err(MemoryError::EmptyMapping
+                                | MemoryError::AddressOverflow
+                                | MemoryError::MissingMapping
+                                | MemoryError::PermissionDenied
+                                | MemoryError::InvalidInput
+                                | MemoryError::VersionExhausted
+                                | MemoryError::MappingGenerationExhausted
+                                | MemoryError::UnalignedProtection
+                                | MemoryError::PermissionLocked
+                                | MemoryError::InvalidMemoryAttribute) =>
+                                HorizonMemorySvcResult::InvalidCurrentMemory,
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::SetMemoryAttribute as u32
                 {
                     // Atmosphere kern_svc_memory.cpp: SetMemoryAttribute64
@@ -696,6 +932,141 @@ impl GuestRoundRobinScheduler {
                         }
                     };
                     context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::CreateTransferMemory as u32
+                {
+                    // Atmosphère CreateTransferMemory64 ABI:
+                    // X0=out handle pointer, X1=source VA, X2=size, W3=owner permission.
+                    let output_pointer = context.x[0];
+                    let source = context.x[1];
+                    let size = context.x[2];
+                    let permission = context.x[3];
+                    let code = if output_pointer == 0 {
+                        HorizonMemorySvcResult::InvalidPointer as u32
+                    } else if !source.is_multiple_of(PAGE_SIZE as u64) || source == 0 {
+                        HorizonMemorySvcResult::InvalidAddress as u32
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize as u32
+                    } else if source.checked_add(size).is_none_or(|end| end <= source) {
+                        HorizonMemorySvcResult::InvalidCurrentMemory as u32
+                    } else if !matches!(permission, 0 | 1 | 3) {
+                        HorizonMemorySvcResult::InvalidNewMemoryPermission as u32
+                    } else if !process.address_space().is_some_and(|memory| {
+                        memory.validate_write(output_pointer, core::mem::size_of::<u32>())
+                    }) {
+                        HorizonMemorySvcResult::InvalidPointer as u32
+                    } else {
+                        match process.create_transfer_memory(source, size, permission as u32) {
+                            Ok(handle) => {
+                                let encoded_handle = handle.to_le_bytes();
+                                let write_result = process.address_space_mut()
+                                    .ok_or(MemoryError::MissingMapping)
+                                    .and_then(|memory| memory.write(output_pointer, &encoded_handle));
+                                match write_result {
+                                    Ok(()) => HorizonMemorySvcResult::Success as u32,
+                                    Err(MemoryError::AllocationFailure
+                                        | MemoryError::BackingBudgetExceeded
+                                        | MemoryError::BudgetExceeded) => {
+                                        let _ = process.close_handle(handle);
+                                        HorizonMemorySvcResult::OutOfResource as u32
+                                    }
+                                    Err(_) => {
+                                        let _ = process.close_handle(handle);
+                                        HorizonMemorySvcResult::InvalidPointer as u32
+                                    }
+                                }
+                            }
+                            Err(GuestProcessError::InvalidTransferMemoryPermission) =>
+                                HorizonMemorySvcResult::InvalidNewMemoryPermission as u32,
+                            Err(GuestProcessError::Handle(
+                                crate::guest_handles::GuestHandleError::OutOfHandles,
+                            )) => HorizonThreadSvcResult::OutOfHandles as u32,
+                            Err(GuestProcessError::InvalidTransferMemory) =>
+                                HorizonMemorySvcResult::InvalidCurrentMemory as u32,
+                            Err(GuestProcessError::InvalidState) =>
+                                HorizonThreadSvcResult::InvalidState as u32,
+                            Err(_) => HorizonMemorySvcResult::OutOfResource as u32,
+                        }
+                    };
+                    context.x[0] = u64::from(code);
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::MapTransferMemory as u32
+                {
+                    // Atmosphère MapTransferMemory64 ABI:
+                    // X0=transfer handle, X1=destination VA, X2=size, W3=map permission.
+                    let handle = u32::try_from(context.x[0]).ok();
+                    let destination = context.x[1];
+                    let size = context.x[2];
+                    let permission = context.x[3];
+                    let code = if !destination.is_multiple_of(PAGE_SIZE as u64) || destination == 0 {
+                        HorizonMemorySvcResult::InvalidAddress as u32
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize as u32
+                    } else if destination.checked_add(size).is_none_or(|end| end <= destination) {
+                        HorizonMemorySvcResult::InvalidCurrentMemory as u32
+                    } else if !matches!(permission, 0 | 1 | 3) {
+                        HorizonThreadSvcResult::InvalidState as u32
+                    } else if let Some(handle) = handle {
+                        match process.map_transfer_memory(handle, destination, size, permission as u32) {
+                            Ok(_) => HorizonMemorySvcResult::Success as u32,
+                            Err(GuestProcessError::InvalidTransferMemoryPermission) =>
+                                HorizonThreadSvcResult::InvalidState as u32,
+                            Err(GuestProcessError::Handle(
+                                crate::guest_handles::GuestHandleError::OutOfHandles,
+                            )) => HorizonThreadSvcResult::OutOfHandles as u32,
+                            Err(GuestProcessError::Handle(_)) =>
+                                HorizonThreadSvcResult::InvalidHandle as u32,
+                            Err(GuestProcessError::InvalidTransferMemory) =>
+                                HorizonMemorySvcResult::InvalidMemoryRegion as u32,
+                            Err(GuestProcessError::InvalidState) =>
+                                HorizonThreadSvcResult::InvalidState as u32,
+                            Err(_) => HorizonMemorySvcResult::OutOfResource as u32,
+                        }
+                    } else {
+                        HorizonThreadSvcResult::InvalidHandle as u32
+                    };
+                    context.x[0] = u64::from(code);
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::UnmapTransferMemory as u32
+                {
+                    // Atmosphère UnmapTransferMemory64 ABI:
+                    // X0=transfer handle, X1=destination VA, X2=size.
+                    let handle = u32::try_from(context.x[0]).ok();
+                    let destination = context.x[1];
+                    let size = context.x[2];
+                    let code = if !destination.is_multiple_of(PAGE_SIZE as u64) || destination == 0 {
+                        HorizonMemorySvcResult::InvalidAddress as u32
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize as u32
+                    } else if destination.checked_add(size).is_none_or(|end| end <= destination) {
+                        HorizonMemorySvcResult::InvalidCurrentMemory as u32
+                    } else if let Some(handle) = handle {
+                        match process.unmap_transfer_memory(handle, destination, size) {
+                            Ok(()) => HorizonMemorySvcResult::Success as u32,
+                            Err(GuestProcessError::Handle(_)) =>
+                                HorizonThreadSvcResult::InvalidHandle as u32,
+                            Err(GuestProcessError::InvalidTransferMemory) =>
+                                HorizonMemorySvcResult::InvalidMemoryRegion as u32,
+                            Err(GuestProcessError::InvalidState) =>
+                                HorizonThreadSvcResult::InvalidState as u32,
+                            Err(_) => HorizonMemorySvcResult::InvalidCurrentMemory as u32,
+                        }
+                    } else {
+                        HorizonThreadSvcResult::InvalidHandle as u32
+                    };
+                    context.x[0] = u64::from(code);
                     GuestSvcResult {
                         disposition: GuestSvcDisposition::Handled,
                         svc_number: u32::from(svc_number),
@@ -1680,6 +2051,392 @@ mod tests {
                 .unwrap();
         }
         process
+    }
+
+    #[test]
+    fn set_heap_size_svc_maps_sparse_heap_and_returns_kernel_selected_base() {
+        const MIB: u64 = 1024 * 1024;
+        let mut memory = GuestMemory::new(8 * MIB).unwrap();
+        let code = [svc(HorizonSvcId::SetHeapSize as u16), NOP]
+            .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+        ).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut context = A64State { pc: 0x1000, sp: 0x8000, ..A64State::default() };
+        context.x[1] = 2 * MIB;
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let step = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(step.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(step.svc_result.map(|result| result.svc_number), Some(HorizonSvcId::SetHeapSize as u32));
+        let thread = process.thread(1).unwrap();
+        assert_eq!(thread.context.x[0], HorizonMemorySvcResult::Success as u64);
+        let heap_base = thread.context.x[1];
+        assert!(heap_base >= 0x8000_0000);
+        assert_eq!(heap_base % 0x20_0000, 0);
+        assert_eq!(process.heap_region(), Some((heap_base, 2 * MIB)));
+
+        process.address_space_mut().unwrap().write(heap_base, b"svcheap").unwrap();
+        assert_eq!(process.set_heap_size(4 * MIB), Ok(heap_base));
+        let mut bytes = [0u8; 7];
+        process.address_space().unwrap().read(heap_base, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"svcheap");
+    }
+
+    #[test]
+    fn transfer_memory_svc_creates_maps_and_unmaps_shared_guest_pages() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        let code = [
+            svc(HorizonSvcId::CreateTransferMemory as u16),
+            svc(HorizonSvcId::MapTransferMemory as u16),
+            svc(HorizonSvcId::UnmapTransferMemory as u16),
+            NOP,
+        ].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+        ).unwrap();
+        memory.map(
+            0x2000, PAGE_SIZE, Permissions::READ_WRITE, Some(b"transfer"),
+        ).unwrap();
+        memory.map(
+            0x9000, PAGE_SIZE, Permissions::READ_WRITE, None,
+        ).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut context = A64State {
+            pc: 0x1000,
+            sp: 0x8000,
+            ..A64State::default()
+        };
+        context.x[0] = 0x9000; // output handle
+        context.x[1] = 0x2000; // source mapping
+        context.x[2] = PAGE_SIZE as u64;
+        context.x[3] = 3; // owner RW
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let created = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(created.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        let mut handle_bytes = [0u8; 4];
+        process.address_space().unwrap().read(0x9000, &mut handle_bytes).unwrap();
+        let handle = u32::from_le_bytes(handle_bytes);
+        assert_ne!(handle, 0);
+
+        // Map into a separate VMA with owner permission reduced to read-only.
+        let mut map_context = process.thread(1).unwrap().context.clone();
+        map_context.x[0] = u64::from(handle);
+        map_context.x[1] = 0x4000;
+        map_context.x[2] = PAGE_SIZE as u64;
+        map_context.x[3] = 3; // Must match the owner permission captured at creation.
+        process.update_ready_thread_context(1, map_context).unwrap();
+        let mapped = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(mapped.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        let mut bytes = [0u8; 8];
+        process.address_space().unwrap().read(0x4000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"transfer");
+        process.address_space_mut().unwrap().write(0x4000, b"changed!").unwrap();
+        process.address_space().unwrap().read(0x2000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"changed!");
+
+        let mut unmap_context = process.thread(1).unwrap().context.clone();
+        unmap_context.x[0] = u64::from(handle);
+        unmap_context.x[1] = 0x4000;
+        unmap_context.x[2] = PAGE_SIZE as u64;
+        process.update_ready_thread_context(1, unmap_context).unwrap();
+        let unmapped = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(unmapped.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        process.address_space().unwrap().read(0x2000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"changed!");
+        assert_eq!(
+            process.address_space().unwrap().read(0x4000, &mut [0u8; 1]),
+            Err(MemoryError::MissingMapping),
+        );
+        process.close_handle(handle).unwrap();
+    }
+
+    #[test]
+    fn query_memory_svc_reports_mapped_and_free_ranges_and_rejects_bad_outputs() {
+        const CODE_BASE: u64 = crate::guest_memory::USER_ADDRESS_SPACE_START + 0x1000;
+        const OUTPUT_BASE: u64 = crate::guest_memory::USER_ADDRESS_SPACE_START + 0x1_0000;
+        const INFO_POINTER: u64 = OUTPUT_BASE;
+        const PAGE_POINTER: u64 = OUTPUT_BASE + 0x40;
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        let code = [
+            svc(HorizonSvcId::QueryMemory as u16),
+            svc(HorizonSvcId::QueryMemory as u16),
+            svc(HorizonSvcId::QueryMemory as u16),
+            NOP,
+        ].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        memory.map(
+            CODE_BASE, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+        ).unwrap();
+        memory.map(
+            OUTPUT_BASE, PAGE_SIZE, Permissions::READ_WRITE, None,
+        ).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut context = A64State {
+            pc: CODE_BASE,
+            sp: 0x8000,
+            ..A64State::default()
+        };
+        context.x[0] = INFO_POINTER;
+        context.x[1] = PAGE_POINTER;
+        context.x[2] = CODE_BASE;
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let mapped = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(mapped.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            mapped.svc_result.map(|result| result.svc_number),
+            Some(HorizonSvcId::QueryMemory as u32),
+        );
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        let mut encoded = [0u8; 40];
+        process.address_space().unwrap().read(INFO_POINTER, &mut encoded).unwrap();
+        assert_eq!(u64::from_le_bytes(encoded[0..8].try_into().unwrap()), CODE_BASE);
+        assert_eq!(u64::from_le_bytes(encoded[8..16].try_into().unwrap()), PAGE_SIZE as u64);
+        assert_eq!(u32::from_le_bytes(encoded[16..20].try_into().unwrap()), crate::guest_memory::MEMORY_STATE_CODE);
+        assert_eq!(u32::from_le_bytes(encoded[20..24].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(encoded[24..28].try_into().unwrap()), 5); // User R|X
+        assert_eq!(u32::from_le_bytes(encoded[28..32].try_into().unwrap()), 0);
+        let mut page_flags = [0u8; 4];
+        process.address_space().unwrap().read(PAGE_POINTER, &mut page_flags).unwrap();
+        assert_eq!(u32::from_le_bytes(page_flags), 0);
+
+        // The next SVC asks about an unmapped address in the gap before the
+        // output buffer. QueryMemory returns the enclosing free block.
+        let mut next = process.thread(1).unwrap().context.clone();
+        next.x[0] = INFO_POINTER;
+        next.x[1] = PAGE_POINTER;
+        next.x[2] = CODE_BASE + 0x2000;
+        process.update_ready_thread_context(1, next).unwrap();
+        let free = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(free.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        process.address_space().unwrap().read(INFO_POINTER, &mut encoded).unwrap();
+        assert_eq!(u64::from_le_bytes(encoded[0..8].try_into().unwrap()), CODE_BASE + PAGE_SIZE as u64);
+        assert_eq!(u64::from_le_bytes(encoded[8..16].try_into().unwrap()), OUTPUT_BASE - (CODE_BASE + PAGE_SIZE as u64));
+        assert_eq!(u32::from_le_bytes(encoded[16..20].try_into().unwrap()), crate::guest_memory::MEMORY_STATE_FREE);
+        assert_eq!(u32::from_le_bytes(encoded[24..28].try_into().unwrap()), 0);
+
+        // Invalid output pointers fail with the source-defined InvalidPointer result.
+        let mut invalid = process.thread(1).unwrap().context.clone();
+        invalid.x[0] = 0x5000;
+        invalid.x[1] = 0x6000;
+        invalid.x[2] = CODE_BASE;
+        process.update_ready_thread_context(1, invalid).unwrap();
+        let rejected = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(rejected.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::InvalidPointer as u64,
+        );
+    }
+
+    #[test]
+    fn set_memory_permission_svc_applies_read_only_and_rejects_invalid_permission() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        let code = [
+            svc(HorizonSvcId::SetMemoryPermission as u16),
+            svc(HorizonSvcId::SetMemoryPermission as u16),
+            NOP,
+        ].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+        ).unwrap();
+        memory.map(
+            0x2000, PAGE_SIZE, Permissions::READ_WRITE, Some(b"permission"),
+        ).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut context = A64State {
+            pc: 0x1000,
+            sp: 0x8000,
+            ..A64State::default()
+        };
+        context.x[0] = 0x2000;
+        context.x[1] = PAGE_SIZE as u64;
+        context.x[2] = 1; // MemoryPermission_Read
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let protected = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(protected.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        let mut bytes = [0u8; 10];
+        process.address_space().unwrap().read(0x2000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"permission");
+        assert_eq!(
+            process.address_space_mut().unwrap().write(0x2000, b"x"),
+            Err(MemoryError::PermissionDenied),
+        );
+
+        let mut invalid = process.thread(1).unwrap().context.clone();
+        invalid.x[0] = 0x2000;
+        invalid.x[1] = PAGE_SIZE as u64;
+        invalid.x[2] = 2; // Execute-only is not accepted by SetMemoryPermission.
+        process.update_ready_thread_context(1, invalid).unwrap();
+        let rejected = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(rejected.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::InvalidNewMemoryPermission as u64,
+        );
+    }
+
+    #[test]
+    fn map_memory_svc_aliases_source_and_unmap_memory_restores_it() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 16) as u64).unwrap();
+        let code = [
+            svc(HorizonSvcId::MapMemory as u16),
+            svc(HorizonSvcId::UnmapMemory as u16),
+            NOP,
+        ].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+        ).unwrap();
+        memory.map(
+            0x2000, PAGE_SIZE, Permissions::READ_WRITE, Some(b"svc-map-memory"),
+        ).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut context = A64State {
+            pc: 0x1000,
+            sp: 0x8000,
+            ..A64State::default()
+        };
+        context.x[0] = 0x4000; // destination
+        context.x[1] = 0x2000; // source
+        context.x[2] = PAGE_SIZE as u64;
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let mapped = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(mapped.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            mapped.svc_result.map(|result| result.svc_number),
+            Some(HorizonSvcId::MapMemory as u32),
+        );
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        let mut source_bytes = [0u8; 14];
+        assert_eq!(
+            process.address_space().unwrap().read(0x2000, &mut source_bytes),
+            Err(MemoryError::PermissionDenied),
+        );
+        process.address_space().unwrap().read(0x4000, &mut source_bytes).unwrap();
+        assert_eq!(&source_bytes, b"svc-map-memory");
+
+        let mut unmap_context = process.thread(1).unwrap().context.clone();
+        unmap_context.x[0] = 0x4000;
+        unmap_context.x[1] = 0x2000;
+        unmap_context.x[2] = PAGE_SIZE as u64;
+        process.update_ready_thread_context(1, unmap_context).unwrap();
+        let unmapped = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(unmapped.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            unmapped.svc_result.map(|result| result.svc_number),
+            Some(HorizonSvcId::UnmapMemory as u32),
+        );
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        process.address_space().unwrap().read(0x2000, &mut source_bytes).unwrap();
+        assert_eq!(&source_bytes, b"svc-map-memory");
+        assert_eq!(
+            process.address_space().unwrap().read(0x4000, &mut [0u8; 1]),
+            Err(MemoryError::MissingMapping),
+        );
     }
 
     #[test]

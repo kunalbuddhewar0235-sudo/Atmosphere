@@ -192,14 +192,18 @@ pub fn aspect_fit_blit_region(
     }
     let dst_w = destination.width as u64;
     let dst_h = destination.height as u64;
-    // Compare dst_w / dst_h against aspect_num / aspect_den with integer cross-multiplication.
+    // Compare dst_w / dst_h against aspect_num / aspect_den with integer
+    // cross-multiplication, then round the fitted edge to the nearest pixel.
+    // This keeps the portrait 1080x608 viewport aligned with the Android stage.
     let (fit_w, fit_h) = if dst_w.saturating_mul(aspect_den) >= dst_h.saturating_mul(aspect_num) {
         let h = dst_h;
-        let w = (h.saturating_mul(aspect_num) / aspect_den).clamp(1, dst_w);
+        let numerator = h.saturating_mul(aspect_num).saturating_add(aspect_den / 2);
+        let w = (numerator / aspect_den).clamp(1, dst_w);
         (w as u32, h as u32)
     } else {
         let w = dst_w;
-        let h = (w.saturating_mul(aspect_den) / aspect_num).clamp(1, dst_h);
+        let numerator = w.saturating_mul(aspect_den).saturating_add(aspect_num / 2);
+        let h = (numerator / aspect_num).clamp(1, dst_h);
         (w as u32, h as u32)
     };
     Some(AspectFitBlitRegion {
@@ -222,6 +226,18 @@ pub fn abi_self_check() -> bool {
         16,
         9,
     );
+    let fit_a059_portrait = aspect_fit_blit_region(
+        vk::Extent2D { width: 1280, height: 720 },
+        vk::Extent2D { width: 1080, height: 2392 },
+        16,
+        9,
+    );
+    let fit_a059_landscape = aspect_fit_blit_region(
+        vk::Extent2D { width: 1280, height: 720 },
+        vk::Extent2D { width: 2392, height: 1080 },
+        16,
+        9,
+    );
     queue_supports_graphics_compute_present(
         vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
         true,
@@ -233,6 +249,16 @@ pub fn abi_self_check() -> bool {
         && fit_a059 == Some(AspectFitBlitRegion {
             source_extent: vk::Extent2D { width: 1280, height: 720 },
             destination_offset: vk::Offset2D { x: 240, y: 0 },
+            destination_extent: vk::Extent2D { width: 1920, height: 1080 },
+        })
+        && fit_a059_portrait == Some(AspectFitBlitRegion {
+            source_extent: vk::Extent2D { width: 1280, height: 720 },
+            destination_offset: vk::Offset2D { x: 0, y: 892 },
+            destination_extent: vk::Extent2D { width: 1080, height: 608 },
+        })
+        && fit_a059_landscape == Some(AspectFitBlitRegion {
+            source_extent: vk::Extent2D { width: 1280, height: 720 },
+            destination_offset: vk::Offset2D { x: 236, y: 0 },
             destination_extent: vk::Extent2D { width: 1920, height: 1080 },
         })
         && choose_swapchain_image_count(2, 3) == Some(3)
@@ -1403,6 +1429,20 @@ mod android {
             &self,
         ) -> Option<&TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>> {
             self.gpu_memory_manager.as_ref()
+        }
+
+        /// Rebudget the device-owned guest GPU allocator after Android reports
+        /// memory pressure. Live allocations remain accounted and fence-pinned;
+        /// a reduced limit blocks further growth until safe releases complete.
+        pub fn set_guest_gpu_memory_budget(&self, requested_bytes: u64) -> Option<u64> {
+            self.gpu_memory_manager
+                .as_ref()
+                .map(|manager| manager.set_budget_bytes(requested_bytes))
+        }
+
+        /// Current committed Vulkan backing bytes for the active guest GPU allocator.
+        pub fn guest_gpu_memory_used_bytes(&self) -> Option<u64> {
+            self.gpu_memory_manager.as_ref().map(|manager| manager.stats().used_bytes)
         }
 
         /// Creates or replaces the window swapchain and its image views.

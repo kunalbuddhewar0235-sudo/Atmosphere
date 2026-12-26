@@ -320,6 +320,21 @@ impl GuestProcessSessionCoordinator {
         Ok(())
     }
 
+    /// Return the program identity already bound from authenticated NPDM metadata.
+    /// This never accepts caller-supplied title IDs and fails closed before the
+    /// guest process has completed authenticated program binding.
+    pub fn authenticated_program_id(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes.get(slot)
+            .and_then(Option::as_ref)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.session.authenticated_program_id()
+            .ok_or(GuestProcessCoordinatorError::MissingAuthenticatedMainThreadPolicy)
+    }
+
     /// Run the production CNMT/catalog -> Program NCA -> authenticated
     /// NPDM -> NSO pipeline directly against this coordinator-owned process
     /// address space. This prevents callers from loading into a temporary
@@ -887,8 +902,29 @@ impl GuestProcessSessionCoordinator {
                     GuestProcessError::AddressSpaceNotOwned,
                 ),
             )?;
+            let compressed = memory.compress_backing_pages()?;
+            let recycled = memory.trim_cached_backing_pages();
             Ok::<u64, GuestProcessCoordinatorError>(
-                memory.trim_cached_backing_pages(),
+                compressed.resident_bytes_released.saturating_add(recycled),
+            )
+        })?
+    }
+
+    /// Recompress only already-paged-out LZ4 pages. Call this on a delayed,
+    /// low-priority worker after the immediate pressure path has completed.
+    pub fn recompress_idle_guest_memory_zstd(
+        &mut self,
+        token: &GuestProcessToken,
+        maximum_pages: usize,
+    ) -> Result<crate::guest_memory::GuestMemoryZstdRecompressionReport, GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, _, _| {
+            let memory = session.address_space_mut().ok_or(
+                GuestProcessCoordinatorError::Process(
+                    GuestProcessError::AddressSpaceNotOwned,
+                ),
+            )?;
+            Ok::<crate::guest_memory::GuestMemoryZstdRecompressionReport, GuestProcessCoordinatorError>(
+                memory.recompress_idle_backing_pages_zstd(maximum_pages)?,
             )
         })?
     }
@@ -981,6 +1017,22 @@ impl GuestProcessSessionCoordinator {
                 GuestProcessError::AddressSpaceNotOwned,
             ))?;
         Ok(memory.read_revision(guest_address, length)?)
+    }
+
+    /// Return physical host pages currently committed by this process's
+    /// GuestMemory. Aliased transfer pages are counted once by the owner.
+    pub fn guest_memory_committed_bytes(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(memory.committed_bytes())
     }
 
     fn process_slot_for_token(
@@ -1429,6 +1481,79 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         Ok(record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id))
+    }
+
+    /// Publish the authenticated title's installed AOC/DLC indices to
+    /// the per-process aoc:u service. The IPC runtime sorts and deduplicates
+    /// this list before guest queries can observe it.
+    pub fn set_installed_dlc_indices(
+        &mut self,
+        token: &GuestProcessToken,
+        indices: Vec<u32>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.set_installed_dlc_indices(indices);
+        Ok(())
+    }
+
+    pub fn installed_dlc_indices(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<Vec<u32>, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.ipc_runtime.installed_dlc_indices().to_vec())
+    }
+
+    /// Attach the complete mod > update > base filesystem to the guest's
+    /// fsp-srv and publish its distinct DLC indices to the process aoc:u
+    /// service as one title-scoped operation.
+    pub fn attach_mounted_title_filesystem(
+        &mut self,
+        token: &GuestProcessToken,
+        filesystem: crate::mounted_title_fs::MountedTitleFileSystem,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let dlc_indices = filesystem.dlc_indices().collect();
+        record.ipc_runtime.set_installed_dlc_indices(dlc_indices);
+        record.ipc_runtime.attach_mounted_title_filesystem(filesystem);
+        Ok(())
+    }
+
+    /// Add authenticated DLC content to an already-running title. FSP's
+    /// isolated namespace and the title-scoped aoc:u index list are changed
+    /// within the same process-record operation.
+    pub fn attach_verified_dlc_reader(
+        &mut self,
+        token: &GuestProcessToken,
+        base_title_id: u64,
+        dlc_index: u32,
+        reader: std::sync::Arc<crate::romfs::RomFsReader>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.attach_verified_dlc_reader(base_title_id, dlc_index, reader)
+            .map_err(|_| GuestProcessCoordinatorError::Ipc(HorizonIpcError::InvalidState))
+    }
+
+    /// Attach a filesystem-backed LayeredFS mod to one live guest title.
+    pub fn attach_layeredfs_mod(
+        &mut self,
+        token: &GuestProcessToken,
+        base_title_id: u64,
+        layer: std::sync::Arc<dyn crate::layered_fs::ReadOnlyLayer>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.attach_layeredfs_mod(base_title_id, layer)
+            .map_err(|_| GuestProcessCoordinatorError::Ipc(HorizonIpcError::InvalidState))
     }
 
     pub fn attach_romfs(
@@ -2597,6 +2722,10 @@ mod tests {
         assert_eq!(
             coordinator.session_state(&process),
             Ok(GuestProcessState::Ready)
+        );
+        assert_eq!(
+            coordinator.authenticated_program_id(&process),
+            Ok(expected_program_id)
         );
         assert_eq!(
             coordinator.thread_resource_snapshot(&process),

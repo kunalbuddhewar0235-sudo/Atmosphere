@@ -10,6 +10,10 @@ use crate::{
         parse_cnmt, CnmtContentMetaRecordFfi, CnmtContentRecordFfi, CnmtSummaryFfi,
         ParsedCnmt, CNMT_MAXIMUM_FILE_SIZE,
     },
+    cnmt_extended_header::{
+        peanuts_cnmt_extended_header_parse, CnmtExtendedHeaderInputFfi,
+        CnmtExtendedMetadataSummaryFfi,
+    },
     cnmt_digest::verify_cnmt_digest,
     nca_fs_header::NcaVerifiedDataSource,
     package::{
@@ -29,6 +33,7 @@ pub enum VerifiedCnmtLoadError {
     SourceRead(SourceReadError),
     Digest(i32),
     Parse(i32),
+    ExtendedHeader(i32),
 }
 
 /// CNMT data exposed only after both the containing NCA section and the
@@ -38,6 +43,8 @@ pub struct VerifiedCnmt {
     summary: CnmtSummaryFfi,
     content_records: Vec<CnmtContentRecordFfi>,
     content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+    extended_metadata_status: i32,
+    extended_metadata: CnmtExtendedMetadataSummaryFfi,
 }
 
 impl VerifiedCnmt {
@@ -53,6 +60,14 @@ impl VerifiedCnmt {
         &self.content_meta_records
     }
 
+    pub fn extended_metadata_status(&self) -> i32 {
+        self.extended_metadata_status
+    }
+
+    pub fn extended_metadata(&self) -> &CnmtExtendedMetadataSummaryFfi {
+        &self.extended_metadata
+    }
+
     /// Synthetic construction is available only to this crate's unit tests.
     /// Production callers can obtain this type only from the verified loader.
     #[cfg(test)]
@@ -65,6 +80,8 @@ impl VerifiedCnmt {
             summary,
             content_records,
             content_meta_records,
+            extended_metadata_status: crate::cnmt_extended_header::INVALID_INPUT,
+            extended_metadata: CnmtExtendedMetadataSummaryFfi::default(),
         }
     }
 }
@@ -150,10 +167,32 @@ fn load_verified_cnmt_from_pfs0_archive(
     let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
     parsed.summary.trailing_digest_verified = trailing_digest_verified;
 
+    let extended_input = CnmtExtendedHeaderInputFfi {
+        content_meta_type: parsed.summary.content_meta_type,
+        extended_header_size: parsed.summary.extended_header_size,
+        content_count: parsed.summary.content_count,
+        content_meta_count: parsed.summary.content_meta_count,
+        opaque_extended_data_bytes: parsed.summary.opaque_extended_data_bytes,
+        ..CnmtExtendedHeaderInputFfi::default()
+    };
+    let mut extended_metadata = CnmtExtendedMetadataSummaryFfi::default();
+    // The bytes remain alive for this synchronous parser call; the verified
+    // result owns only fixed-size metadata and never retains the package buffer.
+    let extended_metadata_status = unsafe {
+        peanuts_cnmt_extended_header_parse(
+            bytes.as_ptr(),
+            bytes.len(),
+            &extended_input,
+            &mut extended_metadata,
+        )
+    };
+
     Ok(VerifiedCnmt {
         summary: parsed.summary,
         content_records: parsed.content_records,
         content_meta_records: parsed.content_meta_records,
+        extended_metadata_status,
+        extended_metadata,
     })
 }
 

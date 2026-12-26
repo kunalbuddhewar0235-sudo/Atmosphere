@@ -1,5 +1,6 @@
 package org.peanuts.atmosphere.ui
 
+import org.peanuts.atmosphere.runtime.AndroidCpuAffinity
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.app.Activity
@@ -8,7 +9,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Paint
@@ -27,6 +32,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.text.format.DateFormat
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -37,11 +43,21 @@ import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.util.Date
+import java.util.WeakHashMap
+import java.util.concurrent.Executors
 import kotlin.math.abs
+
+/** One verified update candidate. URI is reauthenticated against CNMT at mount. */
+data class GameUpdateOption(
+    val uri: String,
+    val version: Long,
+    val label: String,
+)
 
 /**
  * One real game entry shown on the Switch-style home menu tile row.
@@ -58,6 +74,16 @@ data class GameLibraryItem(
     val updateCount: Int = 0,
     val latestUpdateLabel: String = "",
     val dlcCount: Int = 0,
+    val verificationStatus: String = "VERIFIED",
+    val publisher: String = "",
+    val displayVersion: String = "",
+    val iconFileName: String = "",
+    /** Locator for the highest verified, supported PFS0 update; always reauthenticated at mount. */
+    val latestUpdateUri: String = "",
+    /** Verified, ordered update choices; the last entry is the highest version. */
+    val updateOptions: List<GameUpdateOption> = emptyList(),
+    /** Package locators for distinct verified DLC CNMT identities; reauthenticated at mount. */
+    val dlcPackageUris: List<String> = emptyList(),
 )
 
 /**
@@ -98,6 +124,12 @@ data class SwitchHomeActions(
     val onClearUpdatesFolder: () -> Unit,
     val onSelectDlcFolder: () -> Unit,
     val onClearDlcFolder: () -> Unit,
+    val onSelectModFolder: (GameLibraryItem) -> Unit,
+    val onClearModFolder: (GameLibraryItem) -> Unit,
+    val onSelectCheatFile: (GameLibraryItem) -> Unit,
+    val onClearCheatFile: (GameLibraryItem) -> Unit,
+    val onPauseCheats: (GameLibraryItem) -> Unit,
+    val onResumeCheats: (GameLibraryItem) -> Unit,
     val onSelectPackage: () -> Unit,
     val onOpenRustShellBringUp: () -> Unit,
     val onSelectTurnipDriver: () -> Unit,
@@ -142,13 +174,13 @@ private data class SwitchPalette(
     companion object {
         fun forTheme(theme: SwitchTheme): SwitchPalette = when (theme) {
             SwitchTheme.DARK -> SwitchPalette(
-                outerPillarbox = 0xFF0E1013.toInt(),
+                outerPillarbox = Color.BLACK,
                 background = 0xFF14161A.toInt(),
-                surface = 0xFF21242B.toInt(),
-                cardBorder = 0x24FFFFFF,
-                circleFill = 0xFF21242B.toInt(),
-                circleBorder = 0x28FFFFFF,
-                divider = 0x14FFFFFF,
+                surface = 0xB82A303A.toInt(),
+                cardBorder = 0x70FFFFFF,
+                circleFill = 0xA82A303A.toInt(),
+                circleBorder = 0x70FFFFFF,
+                divider = 0x28FFFFFF,
                 textPrimary = 0xFFFFFFFF.toInt(),
                 textSecondary = 0xFFB0B0B0.toInt(),
                 iconTint = 0xFFF2F2F2.toInt(),
@@ -160,15 +192,15 @@ private data class SwitchPalette(
                 badgeError = 0xFFEC5353.toInt(),
                 keycapFill = 0xFFFFFFFF.toInt(),
                 keycapText = 0xFF14161A.toInt(),
-                overlayBg = 0xFF191C21.toInt(),
+                overlayBg = 0xD2191C21.toInt(),
             )
             SwitchTheme.LIGHT -> SwitchPalette(
-                outerPillarbox = 0xFFD8D8D8.toInt(),
+                outerPillarbox = Color.BLACK,
                 background = 0xFFEBEBEB.toInt(),
-                surface = 0xFFFFFFFF.toInt(),
-                cardBorder = 0xFFD0D0D0.toInt(),
-                circleFill = 0xFFFFFFFF.toInt(),
-                circleBorder = 0xFFD0D0D0.toInt(),
+                surface = 0xDFFFFFFF.toInt(),
+                cardBorder = 0xA0FFFFFF.toInt(),
+                circleFill = 0xCFFFFFFF.toInt(),
+                circleBorder = 0xA0FFFFFF.toInt(),
                 divider = 0xFFC2C2C2.toInt(),
                 textPrimary = 0xFF2D2D2D.toInt(),
                 textSecondary = 0xFF5F5F5F.toInt(),
@@ -181,7 +213,7 @@ private data class SwitchPalette(
                 badgeError = 0xFFD13F3F.toInt(),
                 keycapFill = 0xFF2D2D2D.toInt(),
                 keycapText = 0xFFFFFFFF.toInt(),
-                overlayBg = 0xFFF2F2F2.toInt(),
+                overlayBg = 0xE6F2F2F2.toInt(),
             )
         }
     }
@@ -310,6 +342,15 @@ class SwitchHomeView(
     private var overlayMode: OverlayMode = OverlayMode.NONE
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val iconDecodeExecutor = Executors.newFixedThreadPool(2) { task ->
+        Thread({
+            AndroidCpuAffinity.bindEfficiencyThread()
+            task.run()
+        }, "Peanuts-Logo-Decode").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
     private var statusReceiverRegistered = false
     private val systemStatusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -427,6 +468,12 @@ class SwitchHomeView(
     private var safeRightPx = 0
     private var safeTopPx = 0
     private var safeBottomPx = 0
+    private var settingsBackdropBitmap: Bitmap? = null
+    private val springCallbacks = WeakHashMap<View, Choreographer.FrameCallback>()
+    private val settingsBackdrop = ImageView(activity).apply {
+        visibility = View.GONE
+        scaleType = ImageView.ScaleType.FIT_XY
+    }
 
     private val stageContainer = object : FrameLayout(activity) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -435,7 +482,7 @@ class SwitchHomeView(
             val (w, h) = if (maxW * 9L > maxH * 16L) {
                 ((maxH * 16L) / 9L).toInt() to maxH
             } else {
-                maxW to ((maxW * 9L) / 16L).toInt()
+                maxW to ((maxW * 9L + 8L) / 16L).toInt()
             }
             super.onMeasure(
                 MeasureSpec.makeMeasureSpec(w.coerceAtLeast(1), MeasureSpec.EXACTLY),
@@ -474,6 +521,7 @@ class SwitchHomeView(
         buildHomeLayout()
         buildSettingsOverlay()
         stageContainer.addView(homeContainer, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stageContainer.addView(settingsBackdrop, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         stageContainer.addView(settingsOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         stageContainer.addView(consoleOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         stageContainer.addView(diagnosticsOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -802,11 +850,24 @@ class SwitchHomeView(
             val cleanName = cleanDisplayTitle(game.displayName)
             val color = TILE_COLORS[abs(cleanName.hashCode()) % TILE_COLORS.size]
             val card = FrameLayout(activity).apply {
-                background = GradientDrawable().apply {
-                    cornerRadius = dpF(6f)
-                    setColor(color)
+                // Liquid-glass tile: translucent tinted gradient, fine specular
+                // edge and restrained elevation. The 16:9 stage remains the
+                // layout authority; these tiles only adapt within that viewport.
+                val glassTop = Color.argb(218, Color.red(color), Color.green(color), Color.blue(color))
+                val glassBottom = Color.argb(176, Color.red(color) / 2, Color.green(color) / 2, Color.blue(color) / 2)
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(glassTop, glassBottom),
+                ).apply {
+                    cornerRadius = dpF(10f)
+                    setStroke(maxOf(1, dp(1)), 0x66FFFFFF)
                 }
-                elevation = dpF(3f)
+                foreground = GradientDrawable().apply {
+                    cornerRadius = dpF(10f)
+                    setColor(Color.TRANSPARENT)
+                    setStroke(maxOf(1, dp(1)), 0x44FFFFFF)
+                }
+                elevation = dpF(5f)
                 setOnClickListener {
                     if (!focusInCircles && focusedTileIndex == index) {
                         actions.onLaunchGame(game)
@@ -817,6 +878,7 @@ class SwitchHomeView(
                     }
                 }
             }
+            card.clipToOutline = true
             val monogram = TextView(activity).apply {
                 text = gameMonogram(cleanName)
                 textSize = 32f
@@ -824,14 +886,100 @@ class SwitchHomeView(
                 setTextColor(Color.argb(235, 255, 255, 255))
                 gravity = Gravity.CENTER
             }
-            card.addView(monogram, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            card.addView(
+                monogram,
+                LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+            )
+            val cachedIcon = game.iconFileName.takeIf { it.isNotBlank() }
+                ?.let { GameLibraryStore.iconFile(activity, it) }
+            if (cachedIcon != null) {
+                val iconKey = cachedIcon.name
+                val artwork = ImageView(activity).apply {
+                    alpha = 0f
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    contentDescription = cleanName
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    tag = iconKey
+                }
+                card.addView(
+                    artwork,
+                    LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+                )
+                // NACP artwork is decoded away from the UI thread and sampled
+                // to a bounded 512 px edge. Keep the monogram until decoding wins.
+                iconDecodeExecutor.execute {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    runCatching { BitmapFactory.decodeFile(cachedIcon.absolutePath, bounds) }
+                    val width = bounds.outWidth
+                    val height = bounds.outHeight
+                    val decoded = if (width in 1..8192 && height in 1..8192) {
+                        var sample = 1
+                        while (width / sample > 512 || height / sample > 512) {
+                            sample *= 2
+                        }
+                        runCatching {
+                            BitmapFactory.decodeFile(
+                                cachedIcon.absolutePath,
+                                BitmapFactory.Options().apply {
+                                    inSampleSize = sample
+                                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                                },
+                            )
+                        }.getOrNull()
+                    } else null
+                    if (decoded != null) {
+                        uiHandler.post {
+                            if (artwork.isAttachedToWindow && artwork.tag == iconKey) {
+                                artwork.setImageBitmap(decoded)
+                                artwork.animate().alpha(1f).setDuration(160L).start()
+                                monogram.visibility = View.GONE
+                            } else {
+                                decoded.recycle()
+                            }
+                        }
+                    }
+                }
+            }
+            val specularHighlight = View(activity).apply {
+                isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(0x38FFFFFF, 0x00FFFFFF),
+                ).apply { cornerRadius = dpF(10f) }
+            }
+            card.addView(
+                specularHighlight,
+                LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (size * 0.38f).toInt(), Gravity.TOP),
+            )
+
+            if (game.verificationStatus != "VERIFIED") {
+                val diagnosticBadge = TextView(activity).apply {
+                    text = game.verificationStatus
+                    textSize = 8f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(6), dp(3), dp(6), dp(3))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dpF(4f)
+                        setColor(0xE0B3261E.toInt())
+                    }
+                }
+                card.addView(
+                    diagnosticBadge,
+                    LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                        setMargins(0, 0, dp(6), dp(34))
+                    },
+                )
+            }
 
             if (game.updateCount > 0 || game.dlcCount > 0) {
                 val extraLabel = buildString {
-                    if (game.updateCount > 0) append("UPD")
+                    if (game.latestUpdateLabel.isNotBlank()) append(game.latestUpdateLabel)
+                    else if (game.updateCount > 0) append("UPDATE")
                     if (game.dlcCount > 0) {
-                        if (isNotEmpty()) append("·")
-                        append("${game.dlcCount}D")
+                        if (isNotEmpty()) append(" · ")
+                        append("${game.dlcCount} DLC")
                     }
                 }
                 val extraBadge = TextView(activity).apply {
@@ -1076,7 +1224,7 @@ class SwitchHomeView(
         })
         addonCard.addView(TextView(activity).apply {
             text = state.updatesDlcSummary.ifBlank {
-                "Place update/DLC .nsp files in the same game folder using [TitleID][vN] naming. They group onto their base game tile automatically."
+                "Choose separate Games, Updates and DLC folders. Put base NSP/XCI titles in Games, Patch packages in Updates, and AddOnContent in DLC. Binary CNMT authentication validates type, title identity and version; misplaced, corrupted or orphaned packages are shown with diagnostic badges."
             }
             textSize = 12f
             setTextColor(palette.textSecondary)
@@ -1104,6 +1252,52 @@ class SwitchHomeView(
                 text = "Clear DLC Folder"
                 isAllCaps = false
                 setOnClickListener { actions.onClearDlcFolder() }
+            })
+            addView(Button(activity).apply {
+                text = "Choose LayeredFS Mods Folder for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onSelectModFolder)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Clear LayeredFS Mods for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onClearModFolder)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Choose Atmosphère Cheat File for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onSelectCheatFile)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Clear Cheat File for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onClearCheatFile)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Pause Atmosphère Cheats for Active Game"
+                isAllCaps = false
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onPauseCheats)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Resume Atmosphère Cheats for Active Game"
+                isAllCaps = false
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onResumeCheats)
+                }
             })
         }
         settingsBody.addView(updateFolderActions)
@@ -1215,7 +1409,102 @@ class SwitchHomeView(
         return wrapper
     }
 
+    private fun captureSettingsBackdrop() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+            || stageContainer.width <= 0 || stageContainer.height <= 0) {
+            releaseSettingsBackdrop()
+            return
+        }
+        val source = when {
+            homeContainer.visibility == View.VISIBLE -> homeContainer
+            consoleOverlay.visibility == View.VISIBLE -> consoleOverlay
+            diagnosticsOverlay.visibility == View.VISIBLE -> diagnosticsOverlay
+            else -> homeContainer
+        }
+        val bitmapWidth = (stageContainer.width / 4).coerceAtLeast(1)
+        val bitmapHeight = (stageContainer.height / 4).coerceAtLeast(1)
+        val bitmap = runCatching {
+            Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
+        }.getOrNull() ?: run {
+            releaseSettingsBackdrop()
+            return
+        }
+        runCatching {
+            val canvas = Canvas(bitmap)
+            canvas.scale(
+                bitmapWidth.toFloat() / stageContainer.width,
+                bitmapHeight.toFloat() / stageContainer.height,
+            )
+            source.draw(canvas)
+        }.onFailure {
+            bitmap.recycle()
+            releaseSettingsBackdrop()
+            return
+        }
+        settingsBackdropBitmap?.recycle()
+        settingsBackdropBitmap = bitmap
+        settingsBackdrop.setImageBitmap(bitmap)
+        settingsBackdrop.setRenderEffect(
+            RenderEffect.createBlurEffect(6f, 6f, Shader.TileMode.CLAMP),
+        )
+        settingsBackdrop.visibility = View.VISIBLE
+    }
+
+    private fun releaseSettingsBackdrop() {
+        settingsBackdrop.visibility = View.GONE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            settingsBackdrop.setRenderEffect(null)
+        }
+        settingsBackdrop.setImageDrawable(null)
+        settingsBackdropBitmap?.recycle()
+        settingsBackdropBitmap = null
+    }
+
+    fun releaseTransientUiResources() {
+        releaseSettingsBackdrop()
+        springCallbacks.values.forEach { Choreographer.getInstance().removeFrameCallback(it) }
+        springCallbacks.clear()
+    }
+
+    private fun animateScaleSpring(view: View, target: Float) {
+        val choreographer = Choreographer.getInstance()
+        springCallbacks.remove(view)?.let(choreographer::removeFrameCallback)
+        view.animate().cancel()
+        var scale = view.scaleX
+        var velocity = 0f
+        var previousFrameNanos = 0L
+        lateinit var callback: Choreographer.FrameCallback
+        callback = Choreographer.FrameCallback { frameTimeNanos ->
+            val deltaSeconds = if (previousFrameNanos == 0L) {
+                1f / 120f
+            } else {
+                ((frameTimeNanos - previousFrameNanos) / 1_000_000_000.0)
+                    .toFloat().coerceIn(1f / 240f, 1f / 30f)
+            }
+            previousFrameNanos = frameTimeNanos
+            val acceleration = (target - scale) * 560f - velocity * 40f
+            velocity += acceleration * deltaSeconds
+            scale += velocity * deltaSeconds
+            view.scaleX = scale
+            view.scaleY = scale
+            if (abs(target - scale) < 0.001f && abs(velocity) < 0.01f) {
+                view.scaleX = target
+                view.scaleY = target
+                springCallbacks.remove(view)
+            } else {
+                choreographer.postFrameCallback(callback)
+            }
+        }
+        springCallbacks[view] = callback
+        choreographer.postFrameCallback(callback)
+    }
+
     fun showOverlay(mode: OverlayMode) {
+        if (mode == OverlayMode.SETTINGS) {
+            captureSettingsBackdrop()
+        } else {
+            releaseSettingsBackdrop()
+        }
         overlayMode = mode
         homeContainer.visibility = if (mode == OverlayMode.NONE) View.VISIBLE else View.GONE
         settingsOverlay.visibility = if (mode == OverlayMode.SETTINGS) View.VISIBLE else View.GONE
@@ -1266,7 +1555,7 @@ class SwitchHomeView(
     }
 
     private fun applyTheme() {
-        setBackgroundColor(palette.outerPillarbox)
+        setBackgroundColor(Color.BLACK)
         stageContainer.setBackgroundColor(palette.background)
         homeContainer.setBackgroundColor(palette.background)
         activeTitleText.setTextColor(palette.titleCyan)
@@ -1370,7 +1659,7 @@ class SwitchHomeView(
             val active = !focusInCircles && index == focusedTileIndex
             tileGlows[index].active = active
             val scale = if (active) 1.035f else 1.0f
-            wrapper.animate().scaleX(scale).scaleY(scale).setDuration(120L).start()
+            animateScaleSpring(wrapper, scale)
             if (active && animateScroll) {
                 tileScrollView.post {
                     val left = (wrapper.left - dp(36)).coerceAtLeast(0)
@@ -1387,7 +1676,7 @@ class SwitchHomeView(
             val active = focusInCircles && index == focusedCircleIndex
             circleGlows[index].active = active
             val scale = if (active) 1.08f else 1.0f
-            wrapper.animate().scaleX(scale).scaleY(scale).setDuration(120L).start()
+            animateScaleSpring(wrapper, scale)
         }
         updateActiveHeader()
     }

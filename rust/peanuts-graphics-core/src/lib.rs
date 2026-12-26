@@ -12,6 +12,10 @@
 
 pub mod graphics_batch;
 pub mod memory;
+pub mod memory_pools;
+pub mod layered_fs;
+pub mod cheat_vm;
+pub mod mounted_title_fs;
 pub mod diagnostic_input;
 pub mod runtime_policy;
 pub mod submission_tracker;
@@ -99,6 +103,7 @@ pub mod hid_shared_memory;
 pub mod horizon_ipc;
 pub mod romfs;
 pub mod nca_romfs;
+pub mod bktr;
 pub mod horizon_fsp;
 pub mod horizon_am;
 pub mod horizon_vi;
@@ -132,6 +137,8 @@ pub mod guest_scheduler;
 pub mod package;
 pub mod metadata_nca_loader;
 pub mod title_catalog;
+pub mod nacp;
+pub mod persistent_cache;
 #[cfg(unix)]
 pub mod android_title_session;
 #[cfg(unix)]
@@ -175,6 +182,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
     i32::from(
         core::mem::size_of::<usize>() == core::mem::size_of::<u64>()
             && memory::abi_self_check()
+            && memory_pools::abi_self_check()
             && diagnostic_input::abi_self_check()
             && guest_memory::thread_local_abi_self_check()
             && guest_memory_budget::abi_self_check()
@@ -187,6 +195,10 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && horizon_ipc::abi_self_check()
             && romfs::abi_self_check()
             && nca_romfs::abi_self_check()
+            && bktr::abi_self_check()
+            && layered_fs::abi_self_check()
+            && cheat_vm::abi_self_check()
+            && mounted_title_fs::abi_self_check()
             && horizon_fsp::abi_self_check()
             && horizon_am::abi_self_check()
             && horizon_vi::abi_self_check()
@@ -286,6 +298,8 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && package_fd_abi_self_check()
             && metadata_nca_loader::abi_self_check()
             && title_catalog::abi_self_check()
+            && nacp::abi_self_check()
+            && persistent_cache::abi_self_check()
             && android_title_session_abi_self_check(),
     )
 }

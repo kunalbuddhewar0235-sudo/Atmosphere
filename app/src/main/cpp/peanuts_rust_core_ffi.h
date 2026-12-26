@@ -182,6 +182,17 @@ static_assert(sizeof(PeanutsTitleSessionMemoryPressureReport) == 56,
 static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40,
               "Rust title memory-pressure report offset mismatch");
 
+struct PeanutsTitleSessionZstdRecompressionReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t pages_examined;
+    std::uint32_t pages_recompressed;
+    std::uint64_t bytes_reclaimed;
+    std::uint64_t reserved;
+};
+static_assert(sizeof(PeanutsTitleSessionZstdRecompressionReport) == 32,
+              "Rust Zstandard recompression report ABI size mismatch");
+
 struct PeanutsGuestMemoryBudgetReport {
     // guest_memory_budget_bytes is the resident backing allowance from the
     // current Android sample. effective/absolute caps are the Switch ApplicationPool.
@@ -279,6 +290,50 @@ std::int32_t peanuts_title_session_create_from_xci_owned_fd(
     std::size_t title_keys_size,
     std::uint64_t guest_memory_budget_bytes,
     PeanutsTitleSessionCreateReport* output) noexcept;
+std::int32_t peanuts_title_session_mount_bktr_update_from_pfs0_owned_fds(
+    std::uint64_t session_handle,
+    std::int32_t owned_base_fd,
+    std::int32_t owned_update_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint32_t program_id_offset) noexcept;
+std::int32_t peanuts_title_session_mount_bktr_update_from_xci_owned_fds(
+    std::uint64_t session_handle,
+    std::int32_t owned_base_fd,
+    std::int32_t owned_update_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint32_t program_id_offset) noexcept;
+
+std::int32_t peanuts_title_session_attach_dlc_from_pfs0_owned_fd(
+    std::uint64_t session_handle,
+    std::int32_t owned_dlc_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size) noexcept;
+std::int32_t peanuts_title_session_attach_layeredfs_mod_directory(
+    std::uint64_t session_handle,
+    const std::uint8_t* path_bytes,
+    std::size_t path_len) noexcept;
+
+std::int32_t peanuts_title_session_set_cheat_program(
+    std::uint64_t session_handle,
+    const std::uint32_t* program_words,
+    std::size_t program_word_count,
+    std::uint32_t enabled) noexcept;
+std::int32_t peanuts_title_session_set_cheat_paused(
+    std::uint64_t session_handle,
+    std::uint32_t paused) noexcept;
+std::int32_t peanuts_title_session_register_cheat_memory_region(
+    std::uint64_t session_handle,
+    std::uint32_t memory_type,
+    std::uint64_t base,
+    std::uint64_t size) noexcept;
 std::int32_t peanuts_title_session_run_slice(
     std::uint64_t session_handle,
     std::uint64_t instruction_budget,
@@ -419,6 +474,10 @@ std::int32_t peanuts_title_session_hid_clear_touches(
 std::int32_t peanuts_title_session_trim_cached_guest_memory(
     std::uint64_t session_handle,
     std::uint64_t* output_released_bytes) noexcept;
+std::int32_t peanuts_title_session_recompress_idle_guest_memory_zstd(
+    std::uint64_t session_handle,
+    std::uint32_t maximum_pages,
+    PeanutsTitleSessionZstdRecompressionReport* output) noexcept;
 std::int32_t peanuts_title_session_apply_memory_pressure(
     std::uint64_t session_handle,
     std::uint64_t total_memory_bytes,
@@ -902,6 +961,61 @@ static_assert(sizeof(PeanutsMaxwellDrawValidationResult) == 32,
 static_assert(offsetof(PeanutsMaxwellDrawValidationResult, index_start_address) == 16,
               "Rust Maxwell draw-validation result offset mismatch");
 
+struct PeanutsControlMetadataReportFfi {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint64_t title_id;
+    std::uint32_t title_version;
+    std::uint32_t language;
+    std::uint32_t title_len;
+    std::uint32_t publisher_len;
+    std::uint32_t display_version_len;
+    std::uint32_t icon_len;
+};
+static_assert(sizeof(PeanutsControlMetadataReportFfi) == 40,
+              "Rust Control metadata report ABI layout mismatch");
+
+extern "C" {
+std::int32_t peanuts_control_metadata_extract_from_pfs0_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_len,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_len,
+    std::uint64_t metadata_filesystem_index,
+    const std::uint32_t* language_preferences,
+    std::size_t language_preference_count,
+    std::uint8_t* title_out,
+    std::size_t title_capacity,
+    std::uint8_t* publisher_out,
+    std::size_t publisher_capacity,
+    std::uint8_t* display_version_out,
+    std::size_t display_version_capacity,
+    std::uint8_t* icon_out,
+    std::size_t icon_capacity,
+    PeanutsControlMetadataReportFfi* report) noexcept;
+
+std::int32_t peanuts_control_metadata_extract_from_xci_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_len,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_len,
+    std::uint64_t metadata_filesystem_index,
+    const std::uint32_t* language_preferences,
+    std::size_t language_preference_count,
+    std::uint8_t* title_out,
+    std::size_t title_capacity,
+    std::uint8_t* publisher_out,
+    std::size_t publisher_capacity,
+    std::uint8_t* display_version_out,
+    std::size_t display_version_capacity,
+    std::uint8_t* icon_out,
+    std::size_t icon_capacity,
+    PeanutsControlMetadataReportFfi* report) noexcept;
+
+}
+
 extern "C" std::uint64_t peanuts_title_session_active_handle() noexcept;
 extern "C" std::int32_t peanuts_verify_title_readiness_pfs0_owned_fd(
     std::int32_t owned_fd,
@@ -913,6 +1027,25 @@ extern "C" std::int32_t peanuts_verify_title_readiness_pfs0_owned_fd(
     std::size_t output_capacity,
     std::size_t* out_len) noexcept;
 extern "C" std::int32_t peanuts_verify_title_readiness_xci_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* out_len) noexcept;
+
+extern "C" std::int32_t peanuts_inspect_verified_cnmt_pfs0_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* out_len) noexcept;
+extern "C" std::int32_t peanuts_inspect_verified_cnmt_xci_owned_fd(
     std::int32_t owned_fd,
     const std::uint8_t* prod_keys,
     std::size_t prod_keys_size,
