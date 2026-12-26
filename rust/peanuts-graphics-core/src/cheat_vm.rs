@@ -955,9 +955,9 @@ mod tests {
         // 0xC0 register conditional and 0xFF0 pause / 0xFF1 resume / 0xFFF
         // debug-log instructions must pass the same production validator.
         assert!(validate_cheat_program(&[
-            0xC0_00_00_00, 0x20_00_00_00, 0x2_00_00_00,
-            0xFF0_00_00_00, 0xFF1_00_00_00,
-            0xFFF_00_00_00,
+            0xC0_00_00_00, 0x20_00_00_00, 0x02_00_00_00,
+            0xFF00_0000, 0xFF10_0000,
+            0xFFF0_0000,
         ]).is_ok());
     }
 
