@@ -389,7 +389,10 @@ pub fn extract_base_control_library_metadata_from_owned_xci(
     if !source.is_stable() {
         return Err(NacpError::Xci(XciError::SourceChanged));
     }
-    let inspection = XciReader::parse(source.clone().as_ref()).map_err(NacpError::Xci)?;
+    // Keep a separate Arc alive for the borrowed XCI inspection/archive;
+    // the original Arc can then be moved into the authenticated Control loader.
+    let xci_source = source.clone();
+    let inspection = XciReader::parse(xci_source.as_ref()).map_err(NacpError::Xci)?;
     let archive = inspection.secure_package_archive().map_err(NacpError::Package)?;
     let cnmt = discover_verified_cnmt_from_xci_inspection(
         &inspection,
