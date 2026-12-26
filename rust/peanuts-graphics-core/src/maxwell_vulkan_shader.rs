@@ -76,7 +76,7 @@ pub unsafe fn create_vulkan_shader_module(
         s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         p_next: ptr::null(),
         flags: 0,
-        code_size: words.len() * core::mem::size_of::<u32>(),
+        code_size: core::mem::size_of_val(words),
         p_code: words.as_ptr(),
     };
     let mut shader_module: VkShaderModule = ptr::null_mut();
