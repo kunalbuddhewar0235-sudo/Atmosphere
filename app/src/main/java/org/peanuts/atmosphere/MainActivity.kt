@@ -63,6 +63,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var gameLibraryTreeUri: Uri? = null
  @Volatile private var updateLibraryTreeUri: Uri? = null
  @Volatile private var selectedUpdatePackageUri: Uri? = null
+ @Volatile private var selectedDlcPackageUris: List<String> = emptyList()
  @Volatile private var dlcLibraryTreeUri: Uri? = null
  @Volatile private var gameFolderLabel: String = ""
  @Volatile private var folderGames: List<GameLibraryItem> = emptyList()
@@ -4803,6 +4804,7 @@ private fun saveActivityLifecycleReport(){
   val uri=Uri.parse(game.uri)
   selectedPackageUri=uri
   selectedUpdatePackageUri=game.latestUpdateUri.takeIf{it.isNotBlank()}?.let(Uri::parse)
+  selectedDlcPackageUris=game.dlcPackageUris.take(256)
   selectedPackageDisplayName=game.displayName
   selectedPackageSizeBytes=game.sizeBytes
   selectedPackageFormat=normalizePackageFormat(game.format)
@@ -4812,6 +4814,7 @@ private fun saveActivityLifecycleReport(){
  private fun launchAuthenticatedTitleInRustShell(){
   val packageUri=selectedPackageUri
   val updatePackageUri=selectedUpdatePackageUri
+  val dlcPackageUris=selectedDlcPackageUris.take(256)
   val keysUri=selectedHeaderKeysUri
   if(packageUri==null){
    val msg="No game selected. Choose a game folder or .nsp package in Settings first."
@@ -4906,6 +4909,23 @@ private fun saveActivityLifecycleReport(){
       PeanutsLogStore.warn("Skipped update mount: current verified BKTR package entry point requires a PFS0/NSP base")
      }
     }
+
+    var attachedDlcCount=0
+    for(dlcUri in dlcPackageUris){
+     val dlcReport=contentResolver.openFileDescriptor(Uri.parse(dlcUri),"r")?.use{dlcDescriptor->
+      JSONObject(NativeVulkanProbe.attachAuthenticatedTitleDlcFromPfs0(
+       createdHandle,dlcDescriptor.fd,prodKeys!!,titleKeys
+      ))
+     }?:throw IllegalStateException("A selected DLC document is no longer readable. Regrant the DLC folder permission and rescan.")
+     if(!dlcReport.optBoolean("ok")){
+      throw IllegalStateException(
+       "DLC mount failed · "+dlcReport.optString("stage","AOC")+
+        " · status "+dlcReport.optInt("status")
+      )
+     }
+     attachedDlcCount++
+    }
+    if(attachedDlcCount>0)updateMountStatus+=" · $attachedDlcCount authenticated DLC package(s) mounted"
 
     NativeVulkanProbe.setRustShellMemoryPoolSample(
      memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
@@ -5165,6 +5185,7 @@ private fun saveActivityLifecycleReport(){
    }
    selectedPackageUri=uri
    selectedUpdatePackageUri=null
+   selectedDlcPackageUris=emptyList()
    selectedPackageFormat=normalizePackageFormat(validation.optString("format","unknown"))
    val meta=queryDocumentMeta(uri)
    selectedPackageDisplayName=meta.first
@@ -7527,6 +7548,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     val latestVer=upds.lastOrNull()?.version?.let{formatCnmtVersion(it)}.orEmpty()
     val latestMountableUpdate=upds.filter{it.format=="NSP"||it.format=="PFS0"}
      .maxByOrNull{it.version?:Long.MIN_VALUE}
+    val mountableDlcPackages=dlcs.filter{it.format=="NSP"||it.format=="PFS0"}
     val control=controlByBase[bid]
     grouped+=GameLibraryItem(
      uri=base.uri,
@@ -7539,6 +7561,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
      displayVersion=control?.displayVersion.orEmpty(),
      iconFileName=control?.iconFileName.orEmpty(),
      latestUpdateUri=latestMountableUpdate?.uri.orEmpty(),
+     dlcPackageUris=mountableDlcPackages.map{it.uri},
     )
    }
    updatesByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedUpdates+=updatesByBase[it]?.size?:0}
