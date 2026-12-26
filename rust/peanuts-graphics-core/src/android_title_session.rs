@@ -2170,6 +2170,61 @@ pub unsafe extern "C" fn peanuts_title_session_set_cheat_program(
     }
 }
 
+/// Pause or resume the title-scoped Atmosphère DMNT VM. Guest execution
+/// continues; only cheat instruction dispatch is stopped while paused.
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_set_cheat_paused(
+    session_handle: u64,
+    paused: u32,
+) -> i32 {
+    if session_handle == 0 || paused > 1 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    match session.runtime.set_cheat_process_paused(paused != 0) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => {
+            record_session_error(format!("Atmosphere cheat pause control failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        }
+    }
+}
+
+/// Bind one already mapped process memory extent to an Atmosphère memory area.
+/// This registers metadata only; it never maps memory or relaxes GuestMemory
+/// permissions. Types 1, 2 and 3 are heap, alias and ASLR respectively.
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_register_cheat_memory_region(
+    session_handle: u64,
+    memory_type: u32,
+    base: u64,
+    size: u64,
+) -> i32 {
+    if session_handle == 0 || memory_type > u8::MAX as u32 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    match session.runtime.register_cheat_memory_region(memory_type as u8, base, size) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => {
+            record_session_error(format!("Atmosphere cheat memory region rejected: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_run_slice(
     session_handle: u64,
