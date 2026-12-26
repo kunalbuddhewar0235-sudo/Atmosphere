@@ -8,13 +8,12 @@
 
 namespace peanuts::vulkan {
 
-inline constexpr uint64_t kDefaultVramBudgetBytes = 1'395'864'371ULL;
 inline constexpr uint32_t kDefaultVramSoftLimitPercent = 80;
 
 class VramMemoryManager {
 public:
     explicit VramMemoryManager(
-        uint64_t budgetBytes = kDefaultVramBudgetBytes,
+        uint64_t budgetBytes,
         uint32_t softLimitPercent = kDefaultVramSoftLimitPercent)
         : handle_(peanuts_vram_manager_create(budgetBytes, softLimitPercent)) {}
 
