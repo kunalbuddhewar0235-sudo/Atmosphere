@@ -849,10 +849,11 @@ class SwitchHomeView(
 
             if (game.updateCount > 0 || game.dlcCount > 0) {
                 val extraLabel = buildString {
-                    if (game.updateCount > 0) append("UPD")
+                    if (game.latestUpdateLabel.isNotBlank()) append(game.latestUpdateLabel)
+                    else if (game.updateCount > 0) append("UPDATE")
                     if (game.dlcCount > 0) {
-                        if (isNotEmpty()) append("·")
-                        append("${game.dlcCount}D")
+                        if (isNotEmpty()) append(" · ")
+                        append("${game.dlcCount} DLC")
                     }
                 }
                 val extraBadge = TextView(activity).apply {
