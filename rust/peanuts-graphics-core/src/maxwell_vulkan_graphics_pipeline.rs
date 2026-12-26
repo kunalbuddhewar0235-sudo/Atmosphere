@@ -52,7 +52,11 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use crate::memory_pools::{
+    reserve_active_memory_pool, resize_active_memory_pool_lease, MemoryPoolError,
+    MemoryPoolKind, MemoryPoolLease,
+};
 
 /// Hard per-batch upper bound for transient vertex/index/UBO staging (16 MiB).
 /// This upload bound is independent of the 3,285 MiB Switch guest ApplicationPool
@@ -1567,6 +1571,8 @@ pub enum VulkanGraphicsExecutorError {
     MissingNativeResourceBinding,
     InvalidNativeResourceBinding,
     MissingGuestShaderForDraw,
+    MemoryPool(MemoryPoolError),
+    AllocationFailure,
 }
 
 impl From<vk::Result> for VulkanGraphicsExecutorError {
@@ -1606,6 +1612,18 @@ struct OwnedCachedShaderModule {
     device: Arc<Device>,
     words: Vec<u32>,
     module: vk::ShaderModule,
+    pool_bytes: u64,
+    pool_lease: Mutex<Option<MemoryPoolLease>>,
+}
+
+impl OwnedCachedShaderModule {
+    fn ensure_pool_accounted(&self) -> Result<(), VulkanGraphicsExecutorError> {
+        resize_active_memory_pool_lease(
+            &mut self.pool_lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            MemoryPoolKind::System,
+            self.pool_bytes,
+        ).map_err(VulkanGraphicsExecutorError::MemoryPool)
+    }
 }
 
 impl Drop for OwnedCachedShaderModule {
@@ -1643,8 +1661,10 @@ struct StagingUploadBuffer {
     memory: vk::DeviceMemory,
     mapped: *mut u8,
     capacity: u64,
+    allocation_size: u64,
     coherent: bool,
     non_coherent_atom_size: u64,
+    pool_lease: Mutex<Option<MemoryPoolLease>>,
 }
 
 // SAFETY: Access to `mapped` is strictly serialized behind `&mut self`.
@@ -1716,6 +1736,16 @@ impl StagingUploadBuffer {
                 unsafe { device.destroy_buffer(buffer, None); }
                 VulkanGraphicsExecutorError::ArithmeticOverflow
             })?;
+        let pool_lease = match reserve_active_memory_pool(
+            MemoryPoolKind::Application,
+            alloc_size,
+        ) {
+            Ok(lease) => lease,
+            Err(error) => {
+                unsafe { device.destroy_buffer(buffer, None); }
+                return Err(VulkanGraphicsExecutorError::MemoryPool(error));
+            }
+        };
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(alloc_size)
             .memory_type_index(memory_type_index);
@@ -1751,8 +1781,10 @@ impl StagingUploadBuffer {
             memory,
             mapped,
             capacity,
+            allocation_size: alloc_size,
             coherent,
             non_coherent_atom_size: atom,
+            pool_lease: Mutex::new(pool_lease),
         })
     }
 
@@ -1763,6 +1795,11 @@ impl StagingUploadBuffer {
         cbuf_uploads: &[GuestConstantBufferUpload<'_>],
         total_bytes: u64,
     ) -> Result<(), VulkanGraphicsExecutorError> {
+        resize_active_memory_pool_lease(
+            &mut self.pool_lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            MemoryPoolKind::Application,
+            self.allocation_size,
+        ).map_err(VulkanGraphicsExecutorError::MemoryPool)?;
         if total_bytes > self.capacity {
             return Err(VulkanGraphicsExecutorError::UploadBudgetExceeded);
         }
@@ -2214,6 +2251,7 @@ impl VulkanGraphicsDrawExecutor {
         }
         if let Some(existing) = self.guest_shader_modules.get(&digest) {
             if existing.words.as_slice() == spirv.words() {
+                existing.ensure_pool_accounted()?;
                 return Ok((existing.module, digest));
             }
             return Err(VulkanGraphicsExecutorError::ShaderModuleCacheFull);
@@ -2221,14 +2259,38 @@ impl VulkanGraphicsDrawExecutor {
         if self.guest_shader_modules.len() >= MAX_CACHED_GUEST_SHADER_MODULES {
             return Err(VulkanGraphicsExecutorError::ShaderModuleCacheFull);
         }
+        let requested_pool_bytes = spirv.words().len()
+            .checked_mul(core::mem::size_of::<u32>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .filter(|bytes| *bytes > 0)
+            .ok_or(VulkanGraphicsExecutorError::AllocationFailure)?;
+        let mut pool_lease = reserve_active_memory_pool(
+            MemoryPoolKind::System,
+            requested_pool_bytes,
+        ).map_err(VulkanGraphicsExecutorError::MemoryPool)?;
+        let mut words = Vec::new();
+        words.try_reserve_exact(spirv.words().len())
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        words.extend_from_slice(spirv.words());
+        let actual_pool_bytes = words.capacity()
+            .checked_mul(core::mem::size_of::<u32>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(VulkanGraphicsExecutorError::AllocationFailure)?;
+        resize_active_memory_pool_lease(
+            &mut pool_lease,
+            MemoryPoolKind::System,
+            actual_pool_bytes,
+        ).map_err(VulkanGraphicsExecutorError::MemoryPool)?;
         let info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
         let module = unsafe { self.device.create_shader_module(&info, None)? };
         self.guest_shader_modules.insert(
             digest,
             OwnedCachedShaderModule {
                 device: Arc::clone(&self.device),
-                words: spirv.words().to_vec(),
+                words,
                 module,
+                pool_bytes: actual_pool_bytes,
+                pool_lease: Mutex::new(pool_lease),
             },
         );
         Ok((module, digest))
