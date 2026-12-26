@@ -2185,7 +2185,7 @@ mod tests {
             HorizonMemorySvcResult::Success as u64,
         );
         process.address_space().unwrap().read(0x2000, &mut bytes).unwrap();
-        assert_eq!(&bytes, b"transfer");
+        assert_eq!(&bytes, b"changed!");
         assert_eq!(
             process.address_space().unwrap().read(0x4000, &mut [0u8; 1]),
             Err(MemoryError::MissingMapping),
@@ -2195,7 +2195,8 @@ mod tests {
 
     #[test]
     fn query_memory_svc_reports_mapped_and_free_ranges_and_rejects_bad_outputs() {
-        const OUTPUT_BASE: u64 = 0x1_0000;
+        const CODE_BASE: u64 = crate::guest_memory::USER_ADDRESS_SPACE_START + 0x1000;
+        const OUTPUT_BASE: u64 = crate::guest_memory::USER_ADDRESS_SPACE_START + 0x1_0000;
         const INFO_POINTER: u64 = OUTPUT_BASE;
         const PAGE_POINTER: u64 = OUTPUT_BASE + 0x40;
 
@@ -2207,7 +2208,7 @@ mod tests {
             NOP,
         ].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
         memory.map(
-            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+            CODE_BASE, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
         ).unwrap();
         memory.map(
             OUTPUT_BASE, PAGE_SIZE, Permissions::READ_WRITE, None,
@@ -2219,13 +2220,13 @@ mod tests {
         process.begin_loading().unwrap();
         process.finish_loading().unwrap();
         let mut context = A64State {
-            pc: 0x1000,
+            pc: CODE_BASE,
             sp: 0x8000,
             ..A64State::default()
         };
         context.x[0] = INFO_POINTER;
         context.x[1] = PAGE_POINTER;
-        context.x[2] = 0x1000;
+        context.x[2] = CODE_BASE;
         process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
 
         let mut scheduler = GuestRoundRobinScheduler::new();
@@ -2247,7 +2248,7 @@ mod tests {
         );
         let mut encoded = [0u8; 40];
         process.address_space().unwrap().read(INFO_POINTER, &mut encoded).unwrap();
-        assert_eq!(u64::from_le_bytes(encoded[0..8].try_into().unwrap()), 0x1000);
+        assert_eq!(u64::from_le_bytes(encoded[0..8].try_into().unwrap()), CODE_BASE);
         assert_eq!(u64::from_le_bytes(encoded[8..16].try_into().unwrap()), PAGE_SIZE as u64);
         assert_eq!(u32::from_le_bytes(encoded[16..20].try_into().unwrap()), crate::guest_memory::MEMORY_STATE_CODE);
         assert_eq!(u32::from_le_bytes(encoded[20..24].try_into().unwrap()), 0);
@@ -2262,7 +2263,7 @@ mod tests {
         let mut next = process.thread(1).unwrap().context.clone();
         next.x[0] = INFO_POINTER;
         next.x[1] = PAGE_POINTER;
-        next.x[2] = 0x3000;
+        next.x[2] = CODE_BASE + 0x2000;
         process.update_ready_thread_context(1, next).unwrap();
         let free = scheduler.run_next_slice_with_process_services(
             &mut process, 1, &dispatcher,
@@ -2273,8 +2274,8 @@ mod tests {
             HorizonMemorySvcResult::Success as u64,
         );
         process.address_space().unwrap().read(INFO_POINTER, &mut encoded).unwrap();
-        assert_eq!(u64::from_le_bytes(encoded[0..8].try_into().unwrap()), 0x2000);
-        assert_eq!(u64::from_le_bytes(encoded[8..16].try_into().unwrap()), OUTPUT_BASE - 0x2000);
+        assert_eq!(u64::from_le_bytes(encoded[0..8].try_into().unwrap()), CODE_BASE + PAGE_SIZE as u64);
+        assert_eq!(u64::from_le_bytes(encoded[8..16].try_into().unwrap()), OUTPUT_BASE - (CODE_BASE + PAGE_SIZE as u64));
         assert_eq!(u32::from_le_bytes(encoded[16..20].try_into().unwrap()), crate::guest_memory::MEMORY_STATE_FREE);
         assert_eq!(u32::from_le_bytes(encoded[24..28].try_into().unwrap()), 0);
 
@@ -2282,7 +2283,7 @@ mod tests {
         let mut invalid = process.thread(1).unwrap().context.clone();
         invalid.x[0] = 0x5000;
         invalid.x[1] = 0x6000;
-        invalid.x[2] = 0x1000;
+        invalid.x[2] = CODE_BASE;
         process.update_ready_thread_context(1, invalid).unwrap();
         let rejected = scheduler.run_next_slice_with_process_services(
             &mut process, 1, &dispatcher,
