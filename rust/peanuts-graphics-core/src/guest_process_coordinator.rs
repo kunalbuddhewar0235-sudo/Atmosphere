@@ -1495,13 +1495,14 @@ impl GuestProcessSessionCoordinator {
     pub fn attach_verified_dlc_reader(
         &mut self,
         token: &GuestProcessToken,
+        base_title_id: u64,
         dlc_index: u32,
         reader: std::sync::Arc<crate::romfs::RomFsReader>,
     ) -> Result<(), GuestProcessCoordinatorError> {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        record.ipc_runtime.attach_verified_dlc_reader(dlc_index, reader)
+        record.ipc_runtime.attach_verified_dlc_reader(base_title_id, dlc_index, reader)
             .map_err(|_| GuestProcessCoordinatorError::Ipc(HorizonIpcError::InvalidState))
     }
 
