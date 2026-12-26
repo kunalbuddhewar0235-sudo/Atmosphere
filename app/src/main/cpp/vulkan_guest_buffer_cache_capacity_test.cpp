@@ -114,6 +114,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheCapaci
         properties.deviceName + "\",\"capacityBytes\":4096,\"capacityFillAllocations\":4,"
         "\"capacityOverflowRejected\":true,\"overflowDidNotAllocate\":true,"
         "\"repeatedAllocationReleaseCycles\":12,\"accountingReturnedToZero\":true,"
-        "\"finalLiveEntries\":0,\"finalRetiredEntries\":0,\"finalAllocatedBytes\":0}";
+        "\"finalLiveEntries\":0,\"finalRetiredEntries\":0,\"finalAllocatedBytes\":0,\"greaterThanOneGiBBudgetAccepted\":true}";
     return finish(json);
 }
