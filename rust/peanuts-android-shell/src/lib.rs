@@ -1602,24 +1602,16 @@ pub fn android_main(app: AndroidApp) {
                                 "Low-memory trim retained Vulkan pipelines because fence completion was not proven".to_owned(),
                             );
                         }
-                        let refreshed_plan = calculate_memory_pool_plan(
-                            current_memory_pool_sample(),
-                            true,
-                        );
-                        let cpu_committed_bytes = active_title_session_handle()
-                            .and_then(|handle| guest_memory_committed_bytes(handle).ok())
-                            .unwrap_or(0);
-                        let requested_gpu_budget = application_gpu_backing_limit_bytes(
-                            refreshed_plan,
-                            cpu_committed_bytes,
-                            RENDERER_STAGING_RESERVE_BYTES,
-                        );
-                        if let Some(applied) = active._gpu.set_guest_gpu_memory_budget(requested_gpu_budget) {
-                            push_shell_log(false, format!(
-                                "Android memory pressure updated Vulkan backing limit to {} MiB (requested {} MiB; live allocations remain retained)",
-                                applied / (1024 * 1024),
-                                requested_gpu_budget / (1024 * 1024),
-                            ));
+                        if let Some(handle) = active_title_session_handle() {
+                            refresh_shared_backing_budgets(&active._gpu, handle);
+                        } else {
+                            let plan = calculate_memory_pool_plan(current_memory_pool_sample(), true);
+                            let requested = application_gpu_backing_limit_bytes(
+                                plan,
+                                0,
+                                RENDERER_STAGING_RESERVE_BYTES,
+                            );
+                            let _ = active._gpu.set_guest_gpu_memory_budget(requested);
                         }
                     }
                 }
