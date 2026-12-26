@@ -844,8 +844,6 @@ mod aes_ctr_ex_tests {
         let key_bytes = [0x37u8; 16];
         let upper_iv = ((secure_value as u64) << 32) | generation as u64;
 
-        let mut expected = *b"PLAIN-TEXT-000000123456789ABCDE";
-        assert_eq!(expected.len(), 31); // add one byte for a complete 16-byte second block
         let mut plain = [0u8; data_size];
         plain[..16].copy_from_slice(b"PLAIN-TEXT-00000");
         plain[16..].copy_from_slice(b"ENCRYPTED-SEG-01");
