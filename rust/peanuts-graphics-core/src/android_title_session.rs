@@ -1959,6 +1959,146 @@ pub unsafe extern "C" fn peanuts_title_session_mount_bktr_update_from_pfs0_owned
     }
 }
 
+/// Authenticate one DLC NSP/PFS0 through Meta NCA, CNMT and package
+/// reconciliation, then attach its unique Data NCA RomFS to the live title's
+/// isolated AOC namespace. The AOC index is derived from CNMT title identity.
+/// The descriptor is owned and closed on every path.
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_attach_dlc_from_pfs0_owned_fd(
+    session_handle: u64,
+    owned_dlc_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+) -> i32 {
+    if owned_dlc_fd < 0 {
+        return TITLE_SESSION_INVALID_FD;
+    }
+    let dlc_file = unsafe { File::from_raw_fd(owned_dlc_fd) };
+    if session_handle == 0
+        || prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+    {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let base_title_id = {
+        let sessions = match registry().lock() {
+            Ok(sessions) => sessions,
+            Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+        };
+        let Some(session) = sessions.get(&session_handle) else {
+            return TITLE_SESSION_NOT_FOUND;
+        };
+        match session.runtime.base_application_id() {
+            Ok(title_id) => title_id,
+            Err(error) => return runtime_error_status(&error),
+        }
+    };
+
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+    let source = match FileSource::from_file(dlc_file) {
+        Ok(source) => std::sync::Arc::new(source),
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let source: std::sync::Arc<dyn ReadAt + Send + Sync> = source;
+
+    let archive = match Pfs0Archive::parse(source.as_ref()) {
+        Ok(archive) => archive,
+        Err(error) => {
+            record_session_error(format!("DLC PFS0 parse failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let cnmt = match discover_verified_cnmt_from_pfs0_package(
+        source.as_ref(),
+        prod_key_bytes,
+        title_key_bytes,
+        0,
+    ) {
+        Ok(cnmt) => cnmt,
+        Err(error) => {
+            record_session_error(format!("DLC Meta/CNMT authentication failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    if cnmt.extended_metadata_status() != crate::cnmt_extended_header::OK
+        || cnmt.summary().trailing_digest_present != 1
+    {
+        return TITLE_SESSION_LOAD_FAILED;
+    }
+    let matched = match match_verified_cnmt_metadata(
+        cnmt.summary(),
+        cnmt.extended_metadata(),
+        Some(base_title_id),
+    ) {
+        Ok(matched) if matched.kind == TitleContentKind::Dlc
+            && matched.base_application_id == base_title_id => matched,
+        _ => {
+            record_session_error("DLC CNMT does not belong to the active base Application ID");
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let catalog = match reconcile_verified_cnmt_with_pfs0(&archive, &cnmt) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            record_session_error(format!("DLC package/CNMT reconciliation failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+
+    let mut data_records = cnmt.content_records().iter()
+        .filter(|record| record.content_type == crate::nca_romfs::CNMT_CONTENT_TYPE_DATA);
+    let Some(data_record) = data_records.next() else {
+        record_session_error("DLC CNMT has no Data content record");
+        return TITLE_SESSION_LOAD_FAILED;
+    };
+    if data_records.next().is_some() {
+        record_session_error("DLC CNMT contains multiple Data records; explicit multi-content AOC layout is required");
+        return TITLE_SESSION_LOAD_FAILED;
+    }
+
+    let (dlc_index, reader) = match crate::mounted_title_fs::MountedTitleFileSystem::open_verified_dlc_reader(
+        source,
+        &archive,
+        &cnmt,
+        &catalog,
+        prod_key_bytes,
+        title_key_bytes,
+        base_title_id,
+        &data_record.content_id,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            record_session_error(format!("DLC Data NCA authentication/mount failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let _verified_match = matched;
+
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    match session.runtime.attach_verified_dlc_reader(dlc_index, reader) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => runtime_error_status(&error),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_run_slice(
     session_handle: u64,
