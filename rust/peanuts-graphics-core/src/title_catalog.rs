@@ -306,6 +306,71 @@ impl VerifiedGroupedBaseTitle {
     }
 }
 
+/// UI-ready library entry. Identity, version, update selection and DLC
+/// ownership remain grounded in verified CNMT; NACP contributes display-only
+/// title/publisher/version strings and an optional validated icon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedTitleLibraryEntry {
+    pub title: VerifiedGroupedBaseTitle,
+    pub control_metadata: Option<crate::nacp::ExtractedControlLibraryMetadata>,
+}
+
+impl VerifiedTitleLibraryEntry {
+    pub fn display_name(&self) -> &str {
+        self.control_metadata.as_ref()
+            .map(|metadata| metadata.title.as_str())
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.title.base_entry.as_ref().map(|entry| entry.filename.as_str()))
+            .unwrap_or("Unknown title")
+    }
+
+    pub fn publisher(&self) -> &str {
+        self.control_metadata.as_ref()
+            .map(|metadata| metadata.publisher.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn display_version(&self) -> &str {
+        self.control_metadata.as_ref()
+            .map(|metadata| metadata.display_version.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn icon_bytes(&self) -> Option<&[u8]> {
+        self.control_metadata.as_ref().map(|metadata| metadata.icon_bytes.as_slice())
+    }
+
+    pub fn is_launchable(&self) -> bool {
+        self.title.is_launchable()
+    }
+}
+
+/// Attach authenticated Control-NCA metadata to CNMT-reconciled title groups.
+/// Duplicate metadata snapshots for one title are resolved by the highest
+/// verified CNMT version; entries without Control metadata remain visible and
+/// use their package filename as the display fallback.
+pub fn build_verified_title_library(
+    groups: Vec<VerifiedGroupedBaseTitle>,
+    control_metadata: impl IntoIterator<Item = crate::nacp::ExtractedControlLibraryMetadata>,
+) -> Vec<VerifiedTitleLibraryEntry> {
+    let mut by_title_id = BTreeMap::new();
+    for metadata in control_metadata {
+        let should_replace = by_title_id.get(&metadata.title_id)
+            .map(|current: &crate::nacp::ExtractedControlLibraryMetadata| {
+                metadata.title_version > current.title_version
+            })
+            .unwrap_or(true);
+        if should_replace {
+            by_title_id.insert(metadata.title_id, metadata);
+        }
+    }
+
+    groups.into_iter().map(|title| {
+        let control_metadata = by_title_id.remove(&title.base_title_id);
+        VerifiedTitleLibraryEntry { title, control_metadata }
+    }).collect()
+}
+
 /// Reconcile packages using only identities already authenticated by the
 /// verified CNMT matcher. Orphaned updates/DLC remain visible as groups with
 /// no base package so callers can report them instead of silently mounting.
