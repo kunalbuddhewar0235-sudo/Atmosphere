@@ -378,6 +378,8 @@ impl GuestRoundRobinScheduler {
 
     /// Guest execution with authenticated thread creation, synchronization,
     /// named-port/CMIF IPC, shared-memory SVCs and guest HID publication.
+    // This integration entry point binds all independent guest execution services to one turn.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_next_slice_with_thread_sync_and_ipc_services(
         &mut self,
         process: &mut GuestProcessSession,
