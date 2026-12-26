@@ -1027,6 +1027,109 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Lock a user RW source range for a Horizon transfer-memory object.
+    /// The source permissions are changed to the requested owner permission and
+    /// restored only when the final transfer-memory handle is closed unmapped.
+    pub fn lock_transfer_memory_range(
+        &mut self,
+        address: u64,
+        size: usize,
+        owner_permissions: Permissions,
+    ) -> Result<(GuestMemoryRegionIdentity, Permissions), MemoryError> {
+        if size == 0
+            || !address.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
+            || (!owner_permissions.read && !owner_permissions.write && !owner_permissions.execute)
+                && owner_permissions != Permissions::default()
+            || owner_permissions.execute
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let identity = self.mapped_region_identity(address, size)?;
+        let end = address.checked_add(size as u64).ok_or(MemoryError::AddressOverflow)?;
+        let (&base, region) = self.regions.range(..=address).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let start_offset = usize::try_from(address - base).map_err(|_| MemoryError::AddressOverflow)?;
+        let end_offset = start_offset.checked_add(size).ok_or(MemoryError::AddressOverflow)?;
+        if address < base || end > region.end || end_offset > region.size
+            || region.thread_local_page || region.shared_alias || region.has_shared_page_aliases
+            || region.permissions != Permissions::READ_WRITE
+            || !region.permission_overrides.is_empty()
+            || !region.permission_locks.is_empty()
+        {
+            return Err(MemoryError::PermissionDenied);
+        }
+        let first_page = start_offset / PAGE_SIZE;
+        let page_count = size / PAGE_SIZE;
+        if region.memory_attributes.get(first_page..first_page + page_count)
+            .ok_or(MemoryError::InvalidMemoryAttribute)?
+            .iter().any(|attribute| *attribute != 0)
+        {
+            return Err(MemoryError::PermissionDenied);
+        }
+        let original = region.permissions;
+        self.protect_and_lock(address, size, owner_permissions)?;
+        Ok((identity, original))
+    }
+
+    /// Restore the source permissions captured by LockForTransferMemory. The
+    /// exact generation and lock extent are required, so a stale handle cannot
+    /// unlock a replacement mapping.
+    pub fn unlock_transfer_memory_range(
+        &mut self,
+        address: u64,
+        size: usize,
+        expected_region: GuestMemoryRegionIdentity,
+        owner_permissions: Permissions,
+        original_permissions: Permissions,
+    ) -> Result<(), MemoryError> {
+        if size == 0 || !address.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.mapped_region_identity(address, size)? != expected_region {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        let end = address.checked_add(size as u64).ok_or(MemoryError::AddressOverflow)?;
+        let (&base, region) = self.regions.range(..=address).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let start_offset = usize::try_from(address - base).map_err(|_| MemoryError::AddressOverflow)?;
+        let end_offset = start_offset.checked_add(size).ok_or(MemoryError::AddressOverflow)?;
+        if address < base || end > region.end || end_offset > region.size
+            || region.permission_locks.len() != 1
+            || region.permission_locks[0] != (LockedRange {
+                start: start_offset,
+                end: end_offset,
+            })
+            || region.write_version == u64::MAX
+        {
+            return Err(MemoryError::PermissionLocked);
+        }
+        let active_permissions = Self::effective_permissions(region, start_offset);
+        if active_permissions != owner_permissions {
+            return Err(MemoryError::PermissionDenied);
+        }
+        let mut overrides = Vec::new();
+        overrides.try_reserve_exact(1).map_err(|_| MemoryError::AllocationFailure)?;
+        if original_permissions != region.permissions {
+            // The source mapping was validated to have no pre-existing override;
+            // restore the exact original permission over the transfer extent.
+            if owner_permissions != region.permissions {
+                overrides.push(PermissionRange {
+                    start: start_offset,
+                    end: end_offset,
+                    permissions: original_permissions,
+                });
+            }
+        }
+        let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+        region.permission_overrides = overrides;
+        region.permission_locks.clear();
+        region.write_version += 1;
+        Ok(())
+    }
+
     /// Map a generation-checked transfer-memory view. The new virtual region
     /// shares the source's lazy page slots, including uncommitted slots, so a
     /// first write through either alias commits once and becomes visible to both.
