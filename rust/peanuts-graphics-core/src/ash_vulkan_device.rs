@@ -179,7 +179,7 @@ mod android {
     };
     use crate::ash_vulkan_memory::{
         create_ash_vulkan_tegra_gpu_memory_manager,
-        AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
+        AshVulkanBufferMemoryBackend, AshVulkanMemoryError, FallibleArc,
     };
     use crate::maxwell_vulkan_graphics_pipeline::{
         GraphicsDeviceLimits, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
@@ -510,6 +510,9 @@ mod android {
         surface_loader: ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
         device: Arc<Device>,
+        // Separate dispatch wrapper for the pool-backed Rust memory manager.
+        // Its shared control block must be fallibly allocated.
+        gpu_memory_device: FallibleArc<Device>,
         graphics_queue: vk::Queue,
         present_queue: vk::Queue,
         graphics_queue_family: u32,
@@ -626,8 +629,14 @@ mod android {
                 false,
                 true,
             );
+            // Ash's Device is a borrowed dispatch wrapper around the same raw
+            // VkDevice. Give the memory backend its own fallibly allocated
+            // owner so a host allocation failure can be returned as a status.
+            let gpu_memory_device = FallibleArc::try_new(unsafe {
+                Device::load(instance.fp_v1_0(), device.handle())
+            }).map_err(|_device| VulkanAndroidBootstrapError::MetadataAllocationFailure)?;
             let buffer_memory_backend = AshVulkanBufferMemoryBackend::default_config(
-                Arc::clone(&device),
+                FallibleArc::clone(&gpu_memory_device),
                 memory_properties,
                 atom_size,
             )
@@ -657,6 +666,7 @@ mod android {
                 surface_loader,
                 surface,
                 device,
+                gpu_memory_device,
                 graphics_queue,
                 present_queue,
                 graphics_queue_family: choice.graphics_family,
@@ -710,7 +720,7 @@ mod android {
             budget_bytes: u64,
         ) -> Result<VulkanAndroidGpuMemoryManager<'_>, VulkanAndroidBootstrapError> {
             let manager = create_ash_vulkan_tegra_gpu_memory_manager(
-                Arc::clone(&self.device),
+                FallibleArc::clone(&self.gpu_memory_device),
                 self.memory_properties,
                 self.non_coherent_atom_size,
                 gpu_va_base,
@@ -741,7 +751,7 @@ mod android {
                 ));
             }
             let manager = create_ash_vulkan_tegra_gpu_memory_manager(
-                Arc::clone(&self.device),
+                FallibleArc::clone(&self.gpu_memory_device),
                 self.memory_properties,
                 self.non_coherent_atom_size,
                 gpu_va_base,
