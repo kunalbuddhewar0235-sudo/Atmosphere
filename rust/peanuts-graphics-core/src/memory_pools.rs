@@ -243,7 +243,7 @@ pub struct MemoryPoolManager {
 impl MemoryPoolManager {
     pub fn new(plan: MemoryPoolPlan) -> Result<Self, MemoryPoolError> {
         if plan.status != MemoryPoolPlanStatus::Ready.code()
-            || !(MEMORY_POOL_PAGE_SIZE..=SWITCH_APPLICATION_POOL_LIMIT_BYTES)
+            || !(MINIMUM_APPLICATION_POOL_BYTES..=SWITCH_APPLICATION_POOL_LIMIT_BYTES)
                 .contains(&plan.application_pool_limit_bytes)
             || !(APPLET_POOL_GAMEPLAY_BYTES..=APPLET_POOL_IDLE_LIMIT_BYTES)
                 .contains(&plan.applet_pool_limit_bytes)
@@ -393,7 +393,7 @@ impl MemoryPoolManager {
         }
         let mut state = self.lock();
         let index = MemoryPoolKind::Application.index();
-        state.limits[index] = requested_bytes.max(state.used[index]).max(MEMORY_POOL_PAGE_SIZE);
+        state.limits[index] = requested_bytes.max(state.used[index]).max(MINIMUM_APPLICATION_POOL_BYTES);
         Ok(state.snapshot())
     }
     /// Change limits after a new Android sample. Existing leases are never
@@ -401,7 +401,7 @@ impl MemoryPoolManager {
     /// retire naturally.
     pub fn reconfigure(&self, plan: MemoryPoolPlan) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
         if plan.status != MemoryPoolPlanStatus::Ready.code()
-            || !(MEMORY_POOL_PAGE_SIZE..=SWITCH_APPLICATION_POOL_LIMIT_BYTES)
+            || !(MINIMUM_APPLICATION_POOL_BYTES..=SWITCH_APPLICATION_POOL_LIMIT_BYTES)
                 .contains(&plan.application_pool_limit_bytes)
             || !(APPLET_POOL_GAMEPLAY_BYTES..=APPLET_POOL_IDLE_LIMIT_BYTES)
                 .contains(&plan.applet_pool_limit_bytes)
@@ -466,7 +466,10 @@ impl TemporaryMemoryBorrow {
         self.lease.as_ref().map_or(0, MemoryPoolLease::bytes)
     }
 
-    pub fn release(self) {}
+    pub fn release(mut self) {
+        // Taking the lease drops it immediately and returns bytes to its source pool.
+        self.lease.take();
+    }
 }
 
 pub fn abi_self_check() -> bool {
@@ -675,6 +678,43 @@ mod tests {
         ));
         drop(lease);
         assert_eq!(pools.snapshot().applet.used_bytes, 0);
+    }
+
+    #[test]
+    fn application_pool_rejects_limits_below_the_minimum_backing_budget() {
+        let pools = manager();
+        assert_eq!(
+            pools.set_application_limit(MINIMUM_APPLICATION_POOL_BYTES - 1).err(),
+            Some(MemoryPoolError::InvalidConfiguration),
+        );
+        let mut plan = MemoryPoolPlan {
+            status: 0,
+            application_pool_limit_bytes: MINIMUM_APPLICATION_POOL_BYTES - 1,
+            applet_pool_limit_bytes: APPLET_POOL_GAMEPLAY_BYTES,
+            system_pool_limit_bytes: SYSTEM_POOL_LIMIT_BYTES,
+            temporary_borrow_limit_bytes: TEMPORARY_BORROW_LIMIT_BYTES,
+            ..MemoryPoolPlan::default()
+        };
+        assert_eq!(
+            MemoryPoolManager::new(plan).err(),
+            Some(MemoryPoolError::InvalidConfiguration),
+        );
+        plan.application_pool_limit_bytes = MINIMUM_APPLICATION_POOL_BYTES;
+        assert!(MemoryPoolManager::new(plan).is_ok());
+    }
+
+    #[test]
+    fn explicit_temporary_borrow_release_returns_bytes_immediately() {
+        let pools = manager();
+        let borrowed = pools.borrow_temporary(
+            MemoryPoolKind::System,
+            MemoryPoolKind::Application,
+            1024,
+        ).unwrap();
+        assert_eq!(pools.snapshot().total_temporary_borrowed_bytes, 1024);
+        borrowed.release();
+        assert_eq!(pools.snapshot().total_temporary_borrowed_bytes, 0);
+        assert_eq!(pools.snapshot().system.used_bytes, 0);
     }
 
     #[test]
