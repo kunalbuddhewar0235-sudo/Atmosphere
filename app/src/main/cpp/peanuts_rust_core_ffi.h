@@ -271,6 +271,24 @@ std::int32_t peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     PeanutsTitleSessionCreateReport* output,
     PeanutsGuestMemoryBudgetReport* plan_output) noexcept;
 
+// Mode-aware variant: 0 Auto, 1 4 GB, 2 6 GB, 3 8 GB.
+// guest_physical_memory_bytes is guest-console metadata, never Android totalMem.
+std::int32_t peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample_and_mode(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint64_t total_memory_bytes,
+    std::uint64_t available_memory_bytes,
+    std::uint64_t memory_threshold_bytes,
+    std::uint32_t low_memory,
+    std::uint32_t low_ram_device,
+    std::uint32_t guest_memory_mode,
+    std::uint64_t guest_physical_memory_bytes,
+    PeanutsTitleSessionCreateReport* output,
+    PeanutsGuestMemoryBudgetReport* plan_output) noexcept;
+
 std::int32_t peanuts_title_session_create_from_pfs0_owned_fd(
     std::int32_t owned_fd,
     const std::uint8_t* prod_keys,
