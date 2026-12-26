@@ -652,6 +652,40 @@ mod tests {
     }
 
     #[test]
+    fn resource_aware_path_keeps_guest_fifo_pending_until_previous_fence_retires() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let caps = TextureDeviceCapabilities::vulkan_1_1_adreno_baseline();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch_with_caps(&limits, &caps, &mut backend).unwrap().is_some());
+        coord.record_present_result(true, false, &mut backend).unwrap();
+
+        // Keep the second guest submission in the runtime while frame 1 is
+        // still in flight; the production resource-aware path must not drain it.
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
+        assert!(coord.prepare_next_batch_with_caps(&limits, &caps, &mut backend).unwrap().is_none());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
+
+        assert!(matches!(
+            coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend),
+            FrameRetireOutcome::Completed { session_handle: 42, .. }
+        ));
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+
+        assert!(coord.prepare_next_batch_with_caps(&limits, &caps, &mut backend).unwrap().is_some());
+        coord.record_present_result(true, false, &mut backend).unwrap();
+        assert!(matches!(
+            coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend),
+            FrameRetireOutcome::Completed { session_handle: 42, .. }
+        ));
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 2);
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
     fn backend_acknowledgement_failure_retains_fenced_batch_for_retry() {
         let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
         let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
