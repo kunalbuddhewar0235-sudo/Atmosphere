@@ -345,6 +345,9 @@ class SwitchHomeView(
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val decodedIconBitmaps = IdentityHashMap<ImageView, Bitmap>()
+    private var pendingIconDecodeBytes = 0L
+    private var pendingBackdropBytes = 0L
+    private var disposed = false
     private val appletUiSurfaceReserveBytes = 1024L * 1024L
     private val iconDecodeExecutor = Executors.newFixedThreadPool(2) { task ->
         Thread({
@@ -911,45 +914,62 @@ class SwitchHomeView(
                     artwork,
                     LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
                 )
-                // NACP artwork is decoded away from the UI thread and sampled
-                // to a bounded 512 px edge. Keep the monogram until decoding wins.
-                iconDecodeExecutor.execute {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    runCatching { BitmapFactory.decodeFile(cachedIcon.absolutePath, bounds) }
-                    val width = bounds.outWidth
-                    val height = bounds.outHeight
-                    val decoded = if (width in 1..8192 && height in 1..8192) {
-                        var sample = 1
-                        while (width / sample > 512 || height / sample > 512) {
-                            sample *= 2
-                        }
-                        runCatching {
-                            BitmapFactory.decodeFile(
-                                cachedIcon.absolutePath,
-                                BitmapFactory.Options().apply {
-                                    inSampleSize = sample
-                                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                                },
-                            )
-                        }.getOrNull()
-                    } else null
-                    if (decoded != null) {
-                        uiHandler.post {
-                            if (artwork.isAttachedToWindow && artwork.tag == iconKey) {
-                                artwork.setImageBitmap(decoded)
-                                decodedIconBitmaps[artwork] = decoded
-                                if (publishAppletPoolUsage()) {
-                                    artwork.animate().alpha(1f).setDuration(160L).start()
-                                    monogram.visibility = View.GONE
-                                } else {
-                                    decodedIconBitmaps.remove(artwork)
-                                    artwork.setImageDrawable(null)
-                                    decoded.recycle()
+                // Reserve the worst-case 512x512 ARGB bitmap before decoding so
+                // concurrent workers cannot create unaccounted UI allocations.
+                val decodeReservationBytes = 512L * 512L * 4L
+                pendingIconDecodeBytes = (pendingIconDecodeBytes + decodeReservationBytes)
+                    .coerceAtMost(Long.MAX_VALUE)
+                if (disposed || !publishAppletPoolUsage()) {
+                    pendingIconDecodeBytes = (pendingIconDecodeBytes - decodeReservationBytes).coerceAtLeast(0L)
+                    publishAppletPoolUsage()
+                } else {
+                    runCatching {
+                        iconDecodeExecutor.execute {
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            runCatching { BitmapFactory.decodeFile(cachedIcon.absolutePath, bounds) }
+                            val width = bounds.outWidth
+                            val height = bounds.outHeight
+                            val decoded = if (width in 1..8192 && height in 1..8192) {
+                                var sample = 1
+                                while (width / sample > 512 || height / sample > 512) {
+                                    sample *= 2
                                 }
-                            } else {
-                                decoded.recycle()
+                                runCatching {
+                                    BitmapFactory.decodeFile(
+                                        cachedIcon.absolutePath,
+                                        BitmapFactory.Options().apply {
+                                            inSampleSize = sample
+                                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                                        },
+                                    )
+                                }.getOrNull()
+                            } else null
+                            uiHandler.post {
+                                pendingIconDecodeBytes =
+                                    (pendingIconDecodeBytes - decodeReservationBytes).coerceAtLeast(0L)
+                                if (!disposed && decoded != null
+                                    && artwork.isAttachedToWindow && artwork.tag == iconKey) {
+                                    artwork.setImageBitmap(decoded)
+                                    decodedIconBitmaps[artwork] = decoded
+                                    if (publishAppletPoolUsage()) {
+                                        artwork.animate().alpha(1f).setDuration(160L).start()
+                                        monogram.visibility = View.GONE
+                                    } else {
+                                        decodedIconBitmaps.remove(artwork)
+                                        artwork.setImageDrawable(null)
+                                        decoded.recycle()
+                                        publishAppletPoolUsage()
+                                    }
+                                } else {
+                                    decoded?.recycle()
+                                    publishAppletPoolUsage()
+                                }
                             }
                         }
+                    }.onFailure {
+                        pendingIconDecodeBytes =
+                            (pendingIconDecodeBytes - decodeReservationBytes).coerceAtLeast(0L)
+                        publishAppletPoolUsage()
                     }
                 }
             }
@@ -1436,9 +1456,16 @@ class SwitchHomeView(
         }
         val bitmapWidth = (stageContainer.width / 4).coerceAtLeast(1)
         val bitmapHeight = (stageContainer.height / 4).coerceAtLeast(1)
+        pendingBackdropBytes = bitmapWidth.toLong() * bitmapHeight.toLong() * 4L
+        if (!publishAppletPoolUsage()) {
+            pendingBackdropBytes = 0L
+            releaseSettingsBackdrop()
+            return
+        }
         val bitmap = runCatching {
             Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
         }.getOrNull() ?: run {
+            pendingBackdropBytes = 0L
             releaseSettingsBackdrop()
             return
         }
@@ -1456,6 +1483,7 @@ class SwitchHomeView(
         }
         settingsBackdropBitmap?.recycle()
         settingsBackdropBitmap = bitmap
+        pendingBackdropBytes = 0L
         settingsBackdrop.setImageBitmap(bitmap)
         settingsBackdrop.setRenderEffect(
             RenderEffect.createBlurEffect(6f, 6f, Shader.TileMode.CLAMP),
@@ -1472,6 +1500,7 @@ class SwitchHomeView(
         settingsBackdrop.setImageDrawable(null)
         settingsBackdropBitmap?.recycle()
         settingsBackdropBitmap = null
+        pendingBackdropBytes = 0L
         publishAppletPoolUsage()
     }
 
@@ -1490,9 +1519,10 @@ class SwitchHomeView(
             val bytes = bitmap.allocationByteCount.toLong()
             if (bytes > 0 && total > Long.MAX_VALUE - bytes) Long.MAX_VALUE else total + bytes
         }
-        val tileAllowance = tileWrappers.size.toLong() * (32L * 1024L)
+        val tileAllowance = tileWrappers.size.toLong() * (4L * 1024L)
         val backdropBytes = settingsBackdropBitmap?.allocationByteCount?.toLong() ?: 0L
-        val requested = appletUiSurfaceReserveBytes + tileAllowance + iconBytes + backdropBytes
+        val requested = appletUiSurfaceReserveBytes + tileAllowance + iconBytes
+            + pendingIconDecodeBytes + backdropBytes + pendingBackdropBytes
         return runCatching { NativeVulkanProbe.setRustShellAppletPoolUsage(requested) == 0 }
             .getOrDefault(false)
     }
@@ -1502,6 +1532,9 @@ class SwitchHomeView(
     }
 
     fun dispose() {
+        disposed = true
+        pendingIconDecodeBytes = 0L
+        pendingBackdropBytes = 0L
         iconDecodeExecutor.shutdownNow()
         releaseTransientUiResources()
         clearDecodedGameArtwork()
