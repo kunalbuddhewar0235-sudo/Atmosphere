@@ -113,6 +113,17 @@ pub struct GuestTransferMemoryInfo {
     pub(crate) region: GuestMemoryRegionIdentity,
 }
 
+/// Exact source/destination identity retained by SVC 0x04 until SVC 0x05
+/// restores the source's original read/write mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuestMemoryAliasInfo {
+    destination: u64,
+    source: u64,
+    size: u64,
+    source_region: GuestMemoryRegionIdentity,
+    destination_region: GuestMemoryRegionIdentity,
+}
+
 /// Single-owner process lifecycle and saved-thread-context table.
 ///
 /// This mirrors the narrow responsibilities of the prior session layer:
@@ -133,6 +144,8 @@ pub struct GuestProcessSession {
     threads: BTreeMap<u64, GuestThreadRecord>,
     handles: GuestHandleTable,
     transfer_memories: BTreeMap<u64, GuestTransferMemoryInfo>,
+    /// Paired SVC 0x04/0x05 aliases. These remain process-owned, not handle-owned.
+    memory_aliases: Vec<GuestMemoryAliasInfo>,
     /// Kernel-owned virtual heap mapping established by SVC 0x01.
     heap_base: u64,
     heap_size: u64,
@@ -204,6 +217,7 @@ impl GuestProcessSession {
             threads: BTreeMap::new(),
             handles: GuestHandleTable::new(),
             transfer_memories: BTreeMap::new(),
+            memory_aliases: Vec::new(),
             heap_base: 0,
             heap_size: 0,
         }
@@ -354,6 +368,74 @@ impl GuestProcessSession {
         self.heap_base = base;
         self.heap_size = size;
         Ok(base)
+    }
+
+    /// Map a user read/write source into a free stack-area destination using
+    /// shared backing pages, matching Atmosphère SVC 0x04. The source VA is
+    /// inaccessible until the exact paired UnmapMemory request succeeds.
+    pub fn map_memory(
+        &mut self,
+        destination: u64,
+        source: u64,
+        size: u64,
+    ) -> Result<(), MemoryError> {
+        if self.state != GuestProcessState::Ready
+            || destination == 0 || source == 0 || size == 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE as u64)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.memory_aliases.iter().any(|alias| alias.destination == destination) {
+            return Err(MemoryError::OverlappingMapping);
+        }
+        self.memory_aliases.try_reserve(1).map_err(|_| MemoryError::AllocationFailure)?;
+        let length = usize::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let memory = self.address_space.as_mut().ok_or(MemoryError::MissingMapping)?;
+        let (source_region, destination_region) =
+            memory.map_memory_alias(destination, source, length)?;
+        self.memory_aliases.push(GuestMemoryAliasInfo {
+            destination,
+            source,
+            size,
+            source_region,
+            destination_region,
+        });
+        Ok(())
+    }
+
+    /// Unmap only the exact destination/source pair created by this process's
+    /// MapMemory call. Reversed, partial, stale, or mismatched pairs are rejected.
+    pub fn unmap_memory(
+        &mut self,
+        destination: u64,
+        source: u64,
+        size: u64,
+    ) -> Result<(), MemoryError> {
+        if self.state != GuestProcessState::Ready
+            || destination == 0 || source == 0 || size == 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE as u64)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let index = self.memory_aliases.iter().position(|alias| {
+            alias.destination == destination && alias.source == source && alias.size == size
+        }).ok_or(MemoryError::StaleMappingIdentity)?;
+        let alias = self.memory_aliases[index];
+        let length = usize::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let memory = self.address_space.as_mut().ok_or(MemoryError::MissingMapping)?;
+        memory.unmap_memory_alias(
+            destination,
+            source,
+            length,
+            alias.source_region,
+            alias.destination_region,
+        )?;
+        self.memory_aliases.swap_remove(index);
+        Ok(())
     }
 
     pub fn has_address_space(&self) -> bool {
@@ -1224,6 +1306,7 @@ impl GuestProcessSession {
         // counter is retained so these aliases cannot be reused accidentally.
         self.handles.remove_all_of_type(GuestHandleType::TransferMemory);
         self.transfer_memories.clear();
+        self.memory_aliases.clear();
         self.destroyed_address_space_identity = self.address_space_identity;
         self.destroyed_address_space_generation = self.lifecycle_generation;
         self.address_space = None;
@@ -1242,6 +1325,7 @@ impl GuestProcessSession {
         self.threads.clear();
         self.handles.reset();
         self.transfer_memories.clear();
+        self.memory_aliases.clear();
         self.address_space = None;
         self.heap_base = 0;
         self.heap_size = 0;
