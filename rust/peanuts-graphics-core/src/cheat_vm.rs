@@ -173,7 +173,6 @@ enum Instruction {
     DebugLog { width: u8, log_id: u8, operand_type: u8, memory_type: u8, address_register: u8, value_register: u8, offset_register: u8, relative_address: u64 },
 }
 
-#[derive(Default)]
 pub struct AtmosphereCheatVm {
     registers: [u64; REGISTER_COUNT],
     loop_tops: [usize; REGISTER_COUNT],
@@ -182,6 +181,20 @@ pub struct AtmosphereCheatVm {
     previous_held_key_mask: u64,
     paused: bool,
     executed_instructions: u64,
+}
+
+impl Default for AtmosphereCheatVm {
+    fn default() -> Self {
+        Self {
+            registers: [0; REGISTER_COUNT],
+            loop_tops: [0; REGISTER_COUNT],
+            saved_registers: [0; REGISTER_COUNT],
+            static_registers: [0; 256],
+            previous_held_key_mask: 0,
+            paused: false,
+            executed_instructions: 0,
+        }
+    }
 }
 
 impl AtmosphereCheatVm {
@@ -700,7 +713,7 @@ fn decode_program(words: &[u32]) -> Result<Vec<Instruction>, CheatVmError> {
             },
             0xC4 => {
                 let auto_repeat = ((first >> 20) & 0xf) != 0;
-                let key_mask = (u64::from(next_word(words, &mut cursor)) << 32)
+                let key_mask = (u64::from(next_word(words, &mut cursor)?) << 32)
                     | u64::from(next_word(words, &mut cursor));
                 Instruction::BeginExtendedKeypressConditional { key_mask, auto_repeat }
             }
