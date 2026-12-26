@@ -1,8 +1,11 @@
-//! Experimental Rust-only Android NativeActivity entry point.
+//! Rust NativeActivity shell for authenticated title execution and guest rendering.
 //!
-//! This shell owns Activity lifecycle, the native window and the Vulkan
-//! instance/surface/device. Swapchain creation, UI, rendering and SAF remain
-//! separate integration stages.
+//! The shell owns Activity/window lifecycle and the Android Vulkan device/swapchain.
+//! It coordinates title-session stepping, live guest-frame batching, revision-checked
+//! GPU resource preparation, guest draw presentation, and fence-gated resource and
+//! syncpoint retirement. The full launcher/library UI and document/SAF selection
+//! remain separate Android integration surfaces; CI packaging does not prove A059
+//! execution or complete commercial-title compatibility.
 
 #[cfg(target_os = "android")]
 mod aaudio_sink;
