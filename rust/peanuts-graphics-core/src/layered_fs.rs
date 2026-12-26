@@ -235,6 +235,11 @@ fn map_romfs_error(error: RomFsError) -> LayeredFsError {
     }
 }
 
+pub const fn abi_self_check() -> bool {
+    MAX_ROMFS_READ_BYTES == 1024 * 1024
+        && core::mem::size_of::<EntryType>() == 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
