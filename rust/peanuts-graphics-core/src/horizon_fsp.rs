@@ -95,6 +95,21 @@ impl FspServiceState {
         self.open_files.fill_with(|| None);
     }
 
+    /// Attach one authenticated DLC RomFS to the existing composed title.
+    /// AOC index identity is supplied by the CNMT-derived caller and remains
+    /// outside the base game's root namespace.
+    pub fn attach_verified_dlc_reader(
+        &mut self,
+        dlc_index: u32,
+        reader: Arc<RomFsReader>,
+    ) -> Result<(), u64> {
+        let Some(MountedFileSystem::Composed(mounted)) = self.romfs.as_mut() else {
+            return Err(RESULT_FS_TARGET_NOT_FOUND);
+        };
+        mounted.attach_verified_dlc_reader(dlc_index, reader)
+            .map_err(map_layered_error)
+    }
+
     pub fn has_romfs(&self) -> bool {
         self.romfs.is_some()
     }
