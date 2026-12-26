@@ -42,6 +42,58 @@ private:
     int fd_;
 };
 
+jstring makeJavaStringFromUtf8(JNIEnv* env, const std::uint8_t* bytes, std::size_t length) {
+    if (length > static_cast<std::size_t>(std::numeric_limits<jsize>::max())) return nullptr;
+
+    std::vector<jchar> utf16;
+    utf16.reserve(length);
+    std::size_t offset = 0;
+    while (offset < length) {
+        const std::uint8_t first = bytes[offset];
+        std::uint32_t codePoint = 0;
+        std::size_t width = 0;
+        if (first <= 0x7f) {
+            codePoint = first;
+            width = 1;
+        } else if (first >= 0xc2 && first <= 0xdf) {
+            codePoint = first & 0x1f;
+            width = 2;
+        } else if (first >= 0xe0 && first <= 0xef) {
+            codePoint = first & 0x0f;
+            width = 3;
+        } else if (first >= 0xf0 && first <= 0xf4) {
+            codePoint = first & 0x07;
+            width = 4;
+        } else {
+            return nullptr;
+        }
+        if (width > length - offset) return nullptr;
+        for (std::size_t index = 1; index < width; ++index) {
+            const std::uint8_t continuation = bytes[offset + index];
+            if ((continuation & 0xc0) != 0x80) return nullptr;
+            codePoint = (codePoint << 6) | (continuation & 0x3f);
+        }
+        if ((width == 2 && codePoint < 0x80) ||
+            (width == 3 && (codePoint < 0x800 ||
+                (codePoint >= 0xd800 && codePoint <= 0xdfff))) ||
+            (width == 4 && (codePoint < 0x10000 || codePoint > 0x10ffff))) {
+            return nullptr;
+        }
+        if (codePoint <= 0xffff) {
+            utf16.push_back(static_cast<jchar>(codePoint));
+        } else {
+            codePoint -= 0x10000;
+            utf16.push_back(static_cast<jchar>(0xd800 + (codePoint >> 10)));
+            utf16.push_back(static_cast<jchar>(0xdc00 + (codePoint & 0x3ff)));
+        }
+        offset += width;
+    }
+
+    static constexpr jchar kEmptyString = 0;
+    const jchar* data = utf16.empty() ? &kEmptyString : utf16.data();
+    return env->NewString(data, static_cast<jsize>(utf16.size()));
+}
+
 jstring makeJsonString(JNIEnv* env, const std::string& json) {
     return env->NewStringUTF(json.c_str());
 }
@@ -1118,17 +1170,20 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_extractControlMetadataFro
             if (name != nullptr) env->DeleteLocalRef(name);
         };
         auto putText = [&](const char* key, const std::vector<std::uint8_t>& bytes, std::size_t length) {
-            std::string value(reinterpret_cast<const char*>(bytes.data()), length);
-            jstring textValue = env->NewStringUTF(value.c_str());
-            if (textValue != nullptr) {
-                putString(bundle, key, textValue);
-                env->DeleteLocalRef(textValue);
-            }
+            jstring textValue = makeJavaStringFromUtf8(env, bytes.data(), length);
+            if (textValue == nullptr) return false;
+            putString(bundle, key, textValue);
+            env->DeleteLocalRef(textValue);
+            return !env->ExceptionCheck();
         };
         putLong("titleId", static_cast<jlong>(report.title_id));
-        putText("title", title, report.title_len);
-        putText("publisher", publisher, report.publisher_len);
-        putText("displayVersion", displayVersion, report.display_version_len);
+        if (!putText("title", title, report.title_len) ||
+            !putText("publisher", publisher, report.publisher_len) ||
+            !putText("displayVersion", displayVersion, report.display_version_len)) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(bundleClass);
+            return fail(-5);
+        }
 
         jbyteArray iconArray = env->NewByteArray(static_cast<jsize>(report.icon_len));
         if (iconArray == nullptr) {
@@ -1282,17 +1337,20 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_extractControlMetadataFro
             if (name != nullptr) env->DeleteLocalRef(name);
         };
         auto putText = [&](const char* key, const std::vector<std::uint8_t>& bytes, std::size_t length) {
-            std::string value(reinterpret_cast<const char*>(bytes.data()), length);
-            jstring textValue = env->NewStringUTF(value.c_str());
-            if (textValue != nullptr) {
-                putString(bundle, key, textValue);
-                env->DeleteLocalRef(textValue);
-            }
+            jstring textValue = makeJavaStringFromUtf8(env, bytes.data(), length);
+            if (textValue == nullptr) return false;
+            putString(bundle, key, textValue);
+            env->DeleteLocalRef(textValue);
+            return !env->ExceptionCheck();
         };
         putLong("titleId", static_cast<jlong>(report.title_id));
-        putText("title", title, report.title_len);
-        putText("publisher", publisher, report.publisher_len);
-        putText("displayVersion", displayVersion, report.display_version_len);
+        if (!putText("title", title, report.title_len) ||
+            !putText("publisher", publisher, report.publisher_len) ||
+            !putText("displayVersion", displayVersion, report.display_version_len)) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(bundleClass);
+            return fail(-5);
+        }
 
         jbyteArray iconArray = env->NewByteArray(static_cast<jsize>(report.icon_len));
         if (iconArray == nullptr) {
