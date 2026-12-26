@@ -84,6 +84,24 @@ pub enum GpuAddressSpaceError {
     GpuMappingNotFoundForAddress,
 }
 
+fn try_reserve_metadata_with<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    reserve: impl FnOnce(&mut Vec<T>, usize) -> Result<(), ()>,
+) -> Result<(), GpuAddressSpaceError> {
+    reserve(values, additional)
+        .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)
+}
+
+fn try_reserve_metadata<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), GpuAddressSpaceError> {
+    try_reserve_metadata_with(values, additional, |values, additional| {
+        values.try_reserve(additional).map_err(|_| ())
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Reservation {
     base: u64,
@@ -159,8 +177,9 @@ impl TegraGpuAddressSpace {
             return Err(GpuAddressSpaceError::InvalidVaRegionGeometry);
         }
         let mut proposed = Vec::new();
-        proposed.try_reserve_exact(regions.len())
-            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        try_reserve_metadata_with(&mut proposed, regions.len(), |values, additional| {
+            values.try_reserve_exact(additional).map_err(|_| ())
+        })?;
         for &(base, page_size, page_count) in regions {
             if page_size == 0 || page_count == 0 {
                 return Err(GpuAddressSpaceError::InvalidVaRegionGeometry);
@@ -192,8 +211,7 @@ impl TegraGpuAddressSpace {
                 }
             }
         }
-        state.va_regions.try_reserve(proposed.len())
-            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        try_reserve_metadata(&mut state.va_regions, proposed.len())?;
         for (region, _) in proposed {
             state.va_regions.push(region);
         }
@@ -240,8 +258,7 @@ impl TegraGpuAddressSpace {
         if state.memory_objects.iter().any(|object| object.handle == handle) {
             return Err(GpuAddressSpaceError::DuplicateMemoryHandle);
         }
-        state.memory_objects.try_reserve(1)
-            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        try_reserve_metadata(&mut state.memory_objects, 1)?;
         state.memory_objects.push(MemoryObject {
             handle,
             size: allocation_size,
@@ -311,8 +328,7 @@ impl TegraGpuAddressSpace {
 
                 match collision_end {
                     None => {
-                        state.reservations.try_reserve(1)
-                            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+                        try_reserve_metadata(&mut state.reservations, 1)?;
                         state.reservations.push(Reservation {
                             base: candidate,
                             size,
@@ -369,8 +385,7 @@ impl TegraGpuAddressSpace {
         }) {
             return Err(GpuAddressSpaceError::ReservationOverlap);
         }
-        state.reservations.try_reserve(1)
-            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        try_reserve_metadata(&mut state.reservations, 1)?;
         state.reservations.push(Reservation { base: gpu_va, size, page_size });
         Ok(gpu_va)
     }
@@ -423,8 +438,9 @@ impl TegraGpuAddressSpace {
             return Err(GpuAddressSpaceError::InvalidFreeGeometry);
         }
         let mut proposed = Vec::new();
-        proposed.try_reserve_exact(spaces.len())
-            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        try_reserve_metadata_with(&mut proposed, spaces.len(), |values, additional| {
+            values.try_reserve_exact(additional).map_err(|_| ())
+        })?;
         for &(gpu_va, pages, page_size) in spaces {
             if pages == 0 || page_size == 0 {
                 return Err(GpuAddressSpaceError::InvalidFreeGeometry);
@@ -550,8 +566,7 @@ impl TegraGpuAddressSpace {
             return Err(GpuAddressSpaceError::TooManyMappings);
         }
 
-        state.mappings.try_reserve(1)
-            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
+        try_reserve_metadata(&mut state.mappings, 1)?;
         state.mappings.push(Mapping {
             gpu_va,
             size: mapping_size,
@@ -682,6 +697,14 @@ mod tests {
         let space = TegraGpuAddressSpace::new();
         space.add_va_region(base, page_size, page_count).unwrap();
         space
+    }
+
+    #[test]
+    fn metadata_reservation_failure_does_not_change_existing_vector() {
+        let mut values = vec![11u32, 22];
+        let result = try_reserve_metadata_with(&mut values, 1, |_values, _additional| Err(()));
+        assert_eq!(result, Err(GpuAddressSpaceError::MetadataAllocationFailure));
+        assert_eq!(values, vec![11, 22]);
     }
 
     #[test]

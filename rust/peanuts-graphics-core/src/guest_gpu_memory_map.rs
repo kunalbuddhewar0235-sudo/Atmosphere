@@ -100,7 +100,22 @@ impl<T> GuestGpuUploadRevisionCache<T> {
         content_revision: u64,
         value: T,
     ) -> Result<Option<T>, (GuestGpuMemoryMapError, T)> {
-        if self.entries.try_reserve(1).is_err() {
+        self.try_insert_with(key, content_revision, value, |entries, additional| {
+            entries.try_reserve(additional).map_err(|_| ())
+        })
+    }
+
+    fn try_insert_with(
+        &mut self,
+        key: GuestGpuUploadCacheKey,
+        content_revision: u64,
+        value: T,
+        reserve: impl FnOnce(
+            &mut HashMap<GuestGpuUploadCacheKey, (u64, T)>,
+            usize,
+        ) -> Result<(), ()>,
+    ) -> Result<Option<T>, (GuestGpuMemoryMapError, T)> {
+        if reserve(&mut self.entries, 1).is_err() {
             return Err((GuestGpuMemoryMapError::MetadataAllocationFailure, value));
         }
         Ok(self.entries.insert(key, (content_revision, value))
@@ -305,6 +320,21 @@ impl GuestGpuMemoryMap {
         access: ResourceAccess,
         guest_memory: &GuestMemory,
     ) -> Result<GuestGpuMemoryObjectIdentity, GuestGpuMemoryMapError> {
+        self.register_guest_memory_with(memory_handle, guest_cpu_base, byte_len, access,
+            guest_memory, |objects, additional| {
+                objects.try_reserve(additional).map_err(|_| ())
+            })
+    }
+
+    fn register_guest_memory_with(
+        &mut self,
+        memory_handle: u32,
+        guest_cpu_base: u64,
+        byte_len: u64,
+        access: ResourceAccess,
+        guest_memory: &GuestMemory,
+        reserve_objects: impl FnOnce(&mut HashMap<u32, GuestGpuMemoryObject>, usize) -> Result<(), ()>,
+    ) -> Result<GuestGpuMemoryObjectIdentity, GuestGpuMemoryMapError> {
         if memory_handle == 0
             || byte_len == 0
             || guest_cpu_base.checked_add(byte_len).is_none()
@@ -330,7 +360,7 @@ impl GuestGpuMemoryMap {
         // Reserve the owner-map slot before registering the corresponding VA
         // object. This prevents an allocation failure from publishing only one
         // half of the memory-object identity.
-        self.objects.try_reserve(1)
+        reserve_objects(&mut self.objects, 1)
             .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
         self.address_space
             .register_memory(memory_handle, byte_len, generation)?;
@@ -638,6 +668,41 @@ mod tests {
         let map = GuestGpuMemoryMap::new();
         map.add_va_region(0x4000_0000, PAGE_SIZE as u32, 64).unwrap();
         map
+    }
+
+    #[test]
+    fn guest_gpu_upload_cache_reservation_failure_preserves_previous_revision() {
+        let identity = GuestGpuBufferIdentity {
+            memory_handle: 7,
+            allocation_generation: 3,
+            allocation_offset: 0x80,
+        };
+        let key = GuestGpuUploadCacheKey::new(101, identity, 0x100).unwrap();
+        let mut cache = GuestGpuUploadRevisionCache::default();
+        cache.insert(key, 11, 0xA0u64);
+        let result = cache.try_insert_with(key, 12, 0xB0u64, |_entries, _additional| Err(()));
+        assert!(matches!(
+            result,
+            Err((GuestGpuMemoryMapError::MetadataAllocationFailure, 0xB0))
+        ));
+        assert_eq!(cache.get_if_revision(key, 11), Some(&0xA0));
+        assert_eq!(cache.get_if_revision(key, 12), None);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn guest_memory_registration_reserve_failure_publishes_nothing() {
+        let memory = guest_memory();
+        let mut gpu_map = map();
+        let result = gpu_map.register_guest_memory_with(
+            7, 0x1000, PAGE_SIZE as u64, ResourceAccess::ReadWrite, &memory,
+            |_objects, _additional| Err(()),
+        );
+        assert_eq!(result, Err(GuestGpuMemoryMapError::MetadataAllocationFailure));
+        assert!(gpu_map.objects.is_empty());
+        assert_eq!(gpu_map.next_generation, 1);
+        assert_eq!(gpu_map.address_space.stats().memory_objects, 0);
+        assert_eq!(gpu_map.address_space.stats().reservations, 0);
     }
 
     #[test]
