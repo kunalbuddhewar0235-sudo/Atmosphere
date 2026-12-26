@@ -1735,39 +1735,47 @@ impl GuestMemory {
             maximum_touched_pages = maximum_touched_pages.checked_add(last - first + 1)
                 .ok_or(MemoryError::AllocationFailure)?;
         }
+
         let mut touched_page_ids = Vec::<usize>::new();
         touched_page_ids.try_reserve_exact(maximum_touched_pages)
             .map_err(|_| MemoryError::AllocationFailure)?;
-        let mut missing_slots = Vec::<(usize, GuestBackingSlot)>::new();
-        missing_slots.try_reserve_exact(maximum_touched_pages)
+        let mut missing_existing_slots = Vec::<(usize, GuestBackingSlot)>::new();
+        missing_existing_slots.try_reserve_exact(maximum_touched_pages)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let mut missing_page_indices = Vec::<(u64, usize)>::new();
+        missing_page_indices.try_reserve_exact(maximum_touched_pages)
             .map_err(|_| MemoryError::AllocationFailure)?;
 
-        // Only touched pages need a shared slot object. Sparse, untouched pages
-        // retain a single None pointer in the page-index vector instead of
-        // allocating one Arc<RwLock> heap object per 4 KiB of virtual space.
+        // Read current metadata without materializing empty sparse slots.
+        // Empty slots are only published after all range, revision, budget and
+        // backing-allocation checks have completed.
         for (base, region_offset, len) in &spans {
-            let region = self.regions.get_mut(base).ok_or(MemoryError::MissingMapping)?;
+            let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
             let first = *region_offset / PAGE_SIZE;
             let last = (*region_offset + *len - 1) / PAGE_SIZE;
             for page_index in first..=last {
-                let page_slot = region.pages.get_mut(page_index)
-                    .ok_or(MemoryError::MissingMapping)?;
-                let slot = page_slot.get_or_insert_with(|| Arc::new(RwLock::new(None)));
-                let id = Arc::as_ptr(slot) as usize;
-                touched_page_ids.push(id);
-                if slot.read().unwrap_or_else(|error| error.into_inner()).is_none() {
-                    missing_slots.push((id, Arc::clone(slot)));
+                match region.pages.get(page_index).ok_or(MemoryError::MissingMapping)? {
+                    Some(slot) => {
+                        let id = Arc::as_ptr(slot) as usize;
+                        touched_page_ids.push(id);
+                        if slot.read().unwrap_or_else(|error| error.into_inner()).is_none() {
+                            missing_existing_slots.push((id, Arc::clone(slot)));
+                        }
+                    }
+                    None => missing_page_indices.push((*base, page_index)),
                 }
             }
         }
         touched_page_ids.sort_unstable();
         touched_page_ids.dedup();
-        missing_slots.sort_unstable_by_key(|(id, _)| *id);
-        missing_slots.dedup_by_key(|(id, _)| *id);
+        missing_existing_slots.sort_unstable_by_key(|(id, _)| *id);
+        missing_existing_slots.dedup_by_key(|(id, _)| *id);
+        missing_page_indices.sort_unstable();
+        missing_page_indices.dedup();
 
         // The span owner is always affected. Other regions only need revision
-        // updates when they are explicit transfer aliases of the same pages.
-        // Avoid walking every page in every ordinary VMA on a small CPU write.
+        // updates when they are explicit transfer aliases of already-materialized
+        // slots; absent slots cannot be shared with another mapping.
         let alias_count = self.regions.values()
             .filter(|region| region.shared_alias || region.has_shared_page_aliases).count();
         let mut touched_regions = Vec::<u64>::new();
@@ -1786,8 +1794,9 @@ impl GuestMemory {
             for (base, region) in &self.regions {
                 if (region.shared_alias || region.has_shared_page_aliases)
                     && region.pages.iter().flatten().any(|slot| {
-                    touched_page_ids.binary_search(&(Arc::as_ptr(slot) as usize)).is_ok()
-                }) && !touched_regions.contains(base) {
+                        touched_page_ids.binary_search(&(Arc::as_ptr(slot) as usize)).is_ok()
+                    }) && !touched_regions.contains(base)
+                {
                     if region.write_version == u64::MAX {
                         return Err(MemoryError::VersionExhausted);
                     }
@@ -1796,7 +1805,10 @@ impl GuestMemory {
             }
         }
 
-        let additional_backing = (missing_slots.len() as u64)
+        let additional_pages = missing_existing_slots.len()
+            .checked_add(missing_page_indices.len())
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        let additional_backing = (additional_pages as u64)
             .checked_mul(PAGE_SIZE as u64)
             .ok_or(MemoryError::BackingBudgetExceeded)?;
         let new_committed = self.committed_bytes
@@ -1806,21 +1818,44 @@ impl GuestMemory {
             return Err(MemoryError::BackingBudgetExceeded);
         }
 
-        let mut staged = Vec::<(GuestBackingSlot, GuestBackingPage)>::new();
-        staged.try_reserve_exact(missing_slots.len())
+        // Reserve every staging container before removing pages from the recycle
+        // cache. If any reserve or page allocation fails, GuestMemory metadata
+        // remains unchanged and all staged pages return to the bounded cache.
+        let mut staged_pages = Vec::<GuestBackingPage>::new();
+        staged_pages.try_reserve_exact(additional_pages)
             .map_err(|_| MemoryError::AllocationFailure)?;
-        for (_, slot) in missing_slots {
+        let mut staged_existing = Vec::<(GuestBackingSlot, GuestBackingPage)>::new();
+        staged_existing.try_reserve_exact(missing_existing_slots.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let mut staged_new_slots = Vec::<(u64, usize, GuestBackingSlot)>::new();
+        staged_new_slots.try_reserve_exact(missing_page_indices.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+
+        for _ in 0..additional_pages {
             match self.allocate_backing_page() {
-                Ok(page) => staged.push((slot, page)),
+                Ok(page) => staged_pages.push(page),
                 Err(error) => {
-                    for (_, page) in staged.drain(..) {
+                    for page in staged_pages.drain(..) {
                         self.release_backing_page(page);
                     }
                     return Err(error);
                 }
             }
         }
-        for (slot, page) in staged {
+
+        let mut page_iter = staged_pages.into_iter();
+        for (_, slot) in missing_existing_slots {
+            let page = page_iter.next().expect("staged page count prevalidated");
+            staged_existing.push((slot, page));
+        }
+        for (base, page_index) in missing_page_indices {
+            let page = page_iter.next().expect("staged page count prevalidated");
+            staged_new_slots.push((base, page_index, Arc::new(RwLock::new(Some(page)))));
+        }
+
+        // Publish the complete staged set. All capacity and budget checks have
+        // already passed; the following operations cannot return allocation errors.
+        for (slot, page) in staged_existing {
             let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
             if guard.is_none() {
                 *guard = Some(page);
@@ -1828,19 +1863,29 @@ impl GuestMemory {
                 self.release_backing_page(page);
             }
         }
+        for (base, page_index, slot) in staged_new_slots {
+            let region = self.regions.get_mut(&base)
+                .expect("validated write span remains mapped");
+            let target = region.pages.get_mut(page_index)
+                .expect("validated write page remains mapped");
+            debug_assert!(target.is_none());
+            *target = Some(slot);
+        }
 
         let mut input_offset = 0usize;
         for (base, region_offset, mut remaining) in spans {
-            let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+            let region = self.regions.get(&base)
+                .expect("validated write span remains mapped");
             let mut cursor = region_offset;
             while remaining != 0 {
                 let page_index = cursor / PAGE_SIZE;
                 let page_offset = cursor % PAGE_SIZE;
                 let chunk = remaining.min(PAGE_SIZE - page_offset);
                 let slot = region.pages.get(page_index)
-                    .and_then(Option::as_ref).ok_or(MemoryError::MissingMapping)?;
+                    .and_then(Option::as_ref)
+                    .expect("staged write page is present");
                 let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
-                let page = guard.as_mut().ok_or(MemoryError::MissingMapping)?;
+                let page = guard.as_mut().expect("staged backing page is present");
                 page[page_offset..page_offset + chunk]
                     .copy_from_slice(&input[input_offset..input_offset + chunk]);
                 cursor += chunk;
@@ -1850,7 +1895,8 @@ impl GuestMemory {
         }
         for base in touched_regions {
             self.regions.get_mut(&base)
-                .ok_or(MemoryError::MissingMapping)?.write_version += 1;
+                .expect("validated touched region remains mapped")
+                .write_version += 1;
         }
         self.committed_bytes = new_committed;
         Ok(())
@@ -2591,6 +2637,8 @@ mod tests {
         memory.read(0x1000, &mut observed).unwrap();
         assert_eq!(observed, [1, 2, 3, 4, 0, 0, 0, 0]);
         assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        // A rejected commitment must not leave an empty Arc/RwLock slot behind.
+        assert!(memory.regions.get(&0x1004).unwrap().pages[0].is_none());
     }
 
     #[test]
