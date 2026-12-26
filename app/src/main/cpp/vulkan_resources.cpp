@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <cstdint>
+#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -99,7 +100,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateResources(JNIEnv*
  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};dci.queueCreateInfoCount=1;dci.pQueueCreateInfos=&qci;
  r=vkCreateDevice(g.physical,&dci,nullptr,&g.device);if(r!=VK_SUCCESS){auto s=fail(g,"vkCreateDevice",r);return env->NewStringUTF(s.c_str());}
  vkGetDeviceQueue(g.device,g.family,0,&g.queue);
- g.deviceResources=std::make_unique<peanuts::vulkan::VulkanDeviceResourceManager>(g.physical,g.device);
+ try {
+  g.deviceResources=std::make_unique<peanuts::vulkan::VulkanDeviceResourceManager>(g.physical,g.device);
+ } catch (const std::bad_alloc&) {
+  auto s=fail(g,"deviceResourceManagerHostAllocation",VK_ERROR_OUT_OF_HOST_MEMORY);
+  return env->NewStringUTF(s.c_str());
+ }
  std::string resourceManagerError;
  if(!g.deviceResources->initialize(resourceManagerError)){auto s=fail(g,"deviceResourceManager",VK_ERROR_INITIALIZATION_FAILED);return env->NewStringUTF(s.c_str());}
  constexpr uint32_t width=4,height=4;constexpr VkDeviceSize uploadBytes=width*height*4;

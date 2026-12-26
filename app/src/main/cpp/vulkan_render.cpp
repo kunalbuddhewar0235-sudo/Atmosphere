@@ -19,6 +19,7 @@
 #include "tegra_gpu_address_space.h"
 #include "tegra_gpu_buffer_validation.h"
 #include <cstdint>
+#include <new>
 #include <chrono>
 #include <cstring>
 #include <sstream>
@@ -106,7 +107,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_Native
  R g; struct DeferredDeviceCleanup { R& resources; ~DeferredDeviceCleanup() { destroy(resources); } } cleanup{g}; VkResult r;const uint32_t w=256,h=256;uint32_t loaderApiVersion=VK_API_VERSION_1_0;auto enumerateInstanceVersion=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(vkGetInstanceProcAddr(VK_NULL_HANDLE,"vkEnumerateInstanceVersion"));if(!enumerateInstanceVersion||enumerateInstanceVersion(&loaderApiVersion)!=VK_SUCCESS||loaderApiVersion<VK_API_VERSION_1_1){auto s=error("vulkan11Required",VK_ERROR_INCOMPATIBLE_DRIVER);return e->NewStringUTF(s.c_str());}VkApplicationInfo a{VK_STRUCTURE_TYPE_APPLICATION_INFO};a.pApplicationName="Peanuts offscreen renderer";a.apiVersion=VK_API_VERSION_1_1;VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ic.pApplicationInfo=&a;r=vkCreateInstance(&ic,nullptr,&g.i);if(r){auto s=error("instance",r);return e->NewStringUTF(s.c_str());}
  uint32_t n=0;r=vkEnumeratePhysicalDevices(g.i,&n,nullptr);if(r||!n){return e->NewStringUTF("{\"ok\":false,\"stage\":\"physicalDevices\"}");}std::vector<VkPhysicalDevice> ps(n);vkEnumeratePhysicalDevices(g.i,&n,ps.data());g.p=ps[0];VkPhysicalDeviceProperties deviceProperties{};vkGetPhysicalDeviceProperties(g.p,&deviceProperties);if(deviceProperties.apiVersion<VK_API_VERSION_1_1){auto s=error("vulkan11Required",VK_ERROR_FEATURE_NOT_PRESENT);return e->NewStringUTF(s.c_str());}VkPhysicalDeviceFeatures deviceFeatures{};vkGetPhysicalDeviceFeatures(g.p,&deviceFeatures);VkFormatProperties colorFormatProperties{};vkGetPhysicalDeviceFormatProperties(g.p,VK_FORMAT_R8G8B8A8_UNORM,&colorFormatProperties);const VkFormatFeatureFlags requiredColorFeatures=VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT|VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;if((colorFormatProperties.optimalTilingFeatures&requiredColorFeatures)!=requiredColorFeatures){return e->NewStringUTF("{\"ok\":false,\"stage\":\"formatSupport\",\"format\":\"R8G8B8A8_UNORM\"}");}uint32_t qn=0;vkGetPhysicalDeviceQueueFamilyProperties(g.p,&qn,nullptr);std::vector<VkQueueFamilyProperties> qs(qn);vkGetPhysicalDeviceQueueFamilyProperties(g.p,&qn,qs.data());bool found=false;for(uint32_t x=0;x<qn;x++)if(qs[x].queueCount&&(qs[x].queueFlags&VK_QUEUE_GRAPHICS_BIT)){g.family=x;found=true;break;}if(!found){return e->NewStringUTF("{\"ok\":false,\"stage\":\"graphicsQueue\"}");}
  float pr=1;VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qi.queueFamilyIndex=g.family;qi.queueCount=1;qi.pQueuePriorities=&pr;VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;r=vkCreateDevice(g.p,&di,nullptr,&g.d);if(r){auto s=error("device",r);return e->NewStringUTF(s.c_str());}vkGetDeviceQueue(g.d,g.family,0,&g.q);
- g.deviceResources=std::make_unique<peanuts::vulkan::VulkanDeviceResourceManager>(g.i,g.p,g.d);
+ try {
+  g.deviceResources=std::make_unique<peanuts::vulkan::VulkanDeviceResourceManager>(g.i,g.p,g.d);
+ } catch (const std::bad_alloc&) {
+  auto s=error("deviceResourceManagerHostAllocation",VK_ERROR_OUT_OF_HOST_MEMORY);
+  return e->NewStringUTF(s.c_str());
+ }
  std::string deviceResourceError;
  if(!g.deviceResources->initialize(deviceResourceError)){std::string message=R"({"ok":false,"stage":"deviceResourceManager","detail":")"+deviceResourceError+R"("})";return e->NewStringUTF(message.c_str());}
  r=makeImage(g,w,h);if(r){auto s=error("image",r);return e->NewStringUTF(s.c_str());}
