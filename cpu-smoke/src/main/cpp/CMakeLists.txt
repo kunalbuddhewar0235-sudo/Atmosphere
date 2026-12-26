@@ -24,5 +24,5 @@ target_include_directories(peanuts_cpu_smoke PRIVATE
     ../../../../app/src/main/cpp "${PEANUTS_BOOST_INCLUDE_DIR}"
 )
 target_compile_features(peanuts_cpu_smoke PRIVATE cxx_std_20)
-target_compile_options(peanuts_cpu_smoke PRIVATE -Wall -Wextra -Werror=return-type)
+target_compile_options(peanuts_cpu_smoke PRIVATE -Wall -Wextra -Werror=return-type -Werror=unused-function -Werror=unused-variable)
 target_link_libraries(peanuts_cpu_smoke PRIVATE dynarmic android log)
