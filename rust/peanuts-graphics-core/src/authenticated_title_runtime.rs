@@ -319,7 +319,6 @@ impl AuthenticatedTitleRuntime {
         token: GuestProcessToken,
         loaded_program: LoadedAuthenticatedProgramNso,
         config: &AuthenticatedTitleRuntimeConfig,
-        memory_pools: Option<GuestMemoryPools>,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         Self::publish_loaded_program(coordinator, token, loaded_program, config, None)
     }
@@ -329,6 +328,7 @@ impl AuthenticatedTitleRuntime {
         token: GuestProcessToken,
         loaded_program: LoadedAuthenticatedProgramNso,
         config: &AuthenticatedTitleRuntimeConfig,
+        memory_pools: Option<GuestMemoryPools>,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         let expected_program_id = loaded_program.npdm.program_id();
         let thread_policy = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
