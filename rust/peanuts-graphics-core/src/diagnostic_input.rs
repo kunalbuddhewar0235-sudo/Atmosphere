@@ -57,7 +57,6 @@ pub fn detect_package_format(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_diagnostic_detect_package_format(
     file_size: u64,
     package_prefix: *const u8,
