@@ -32,6 +32,10 @@ use crate::{
 };
 use zeroize::Zeroize;
 
+/// Switch CNMT PackagedContentInfo::ContentType value for Data content.
+pub const CNMT_CONTENT_TYPE_DATA: u8 = 2;
+/// Switch NCA main-header content type for Data NCA.
+pub const NCA_CONTENT_TYPE_DATA: u8 = 4;
 pub const IVFC_MAGIC: [u8; 4] = *b"IVFC";
 pub const IVFC_VERSION_MAJOR_MASK: u32 = 0xFFFF_0000;
 pub const IVFC_SUPPORTED_VERSION: u32 = 0x0002_0000;
@@ -75,6 +79,7 @@ pub enum NcaRomFsError {
     ProgramNotFoundInPackage,
     UnsupportedFsType,
     UnsupportedHashType(u8),
+    InvalidDlcTitleIdentity,
     UnsupportedEncryption(u8),
     UnsupportedStorageTransform,
     Bktr(crate::bktr::BktrError),
@@ -952,6 +957,42 @@ pub fn open_cnmt_bktr_update_romfs_from_owned_package(
         return Ok(Arc::new(mounted));
     }
     Err(NcaRomFsError::UnsupportedFsType)
+}
+
+/// Open one verified DLC Data NCA's RomFS as a separate AOC namespace
+/// source. The DLC Application ID is checked against the authenticated base
+/// Application ID. The caller supplies the AOC index assigned by its verified
+/// add-on-content catalog; no index is inferred from a filename.
+pub fn open_verified_dlc_data_romfs_from_owned_package(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    archive: &Pfs0Archive<'_>,
+    dlc_cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    expected_base_title_id: u64,
+    content_id: &[u8; 16],
+) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
+    let title_id = dlc_cnmt.summary().title_id;
+    if expected_base_title_id == 0
+        || expected_base_title_id & 0x1fff != 0
+        || title_id & !0x1fff != expected_base_title_id
+        || title_id & 0x1fff < 0x1000
+        || dlc_cnmt.summary().trailing_digest_present != 1
+    {
+        return Err(NcaRomFsError::InvalidDlcTitleIdentity);
+    }
+    open_cnmt_content_romfs_from_owned_package(
+        source,
+        archive,
+        dlc_cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        content_id,
+        CNMT_CONTENT_TYPE_DATA,
+        NCA_CONTENT_TYPE_DATA,
+    )
 }
 
 /// Open the Program NCA RomFS using its authenticated CNMT record.
