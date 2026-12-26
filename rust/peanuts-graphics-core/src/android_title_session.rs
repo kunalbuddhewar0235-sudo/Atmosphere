@@ -14,7 +14,7 @@ use crate::{
         DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
     },
     guest_process::GuestProcessState,
-    guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
+    guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan},
     guest_scheduler::GuestSchedulerDisposition,
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,

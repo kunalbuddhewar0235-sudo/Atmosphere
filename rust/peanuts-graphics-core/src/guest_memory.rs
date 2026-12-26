@@ -361,7 +361,7 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailure)?;
         memory_attributes.resize(attribute_page_count, 0);
 
-        let mut pages = Vec::new();
+        let mut pages: Vec<Option<GuestBackingSlot>> = Vec::new();
         pages.try_reserve_exact(attribute_page_count)
             .map_err(|_| MemoryError::AllocationFailure)?;
         pages.resize_with(attribute_page_count, || None);
@@ -481,7 +481,7 @@ impl GuestMemory {
         if mapping_generation == 0 {
             return Err(MemoryError::MappingGenerationExhausted);
         }
-        let mut pages = Vec::new();
+        let mut pages: Vec<Option<GuestBackingSlot>> = Vec::new();
         pages.try_reserve_exact(page_count)
             .map_err(|_| MemoryError::AllocationFailure)?;
 
@@ -495,7 +495,7 @@ impl GuestMemory {
                 .ok_or(MemoryError::MissingMapping)?;
             for source_slot in source_pages {
                 let slot = source_slot.get_or_insert_with(|| Arc::new(RwLock::new(None)));
-                pages.push(Arc::clone(slot));
+                pages.push(Some(Arc::clone(slot)));
             }
             source_region.has_shared_page_aliases = true;
         }
