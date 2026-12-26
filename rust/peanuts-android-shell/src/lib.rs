@@ -1704,7 +1704,10 @@ pub fn android_main(app: AndroidApp) {
                             }
                         }
                     }
-                } else if !live_stage_failed {
+                } else if !live_stage_failed
+                    && !coordinator_has_in_flight
+                    && active.in_flight_gpu_memory_submission_serial.is_none()
+                {
                     let has_live_session = backend.active_session_handle().is_some();
                     // Never draw the bring-up triangle or emit fake vsync ticks over an active game session.
                     let present_result = if has_live_session {
