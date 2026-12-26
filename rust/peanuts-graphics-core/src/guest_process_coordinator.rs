@@ -902,8 +902,10 @@ impl GuestProcessSessionCoordinator {
                     GuestProcessError::AddressSpaceNotOwned,
                 ),
             )?;
+            let compressed = memory.compress_backing_pages()?;
+            let recycled = memory.trim_cached_backing_pages();
             Ok::<u64, GuestProcessCoordinatorError>(
-                memory.trim_cached_backing_pages(),
+                compressed.resident_bytes_released.saturating_add(recycled),
             )
         })?
     }
