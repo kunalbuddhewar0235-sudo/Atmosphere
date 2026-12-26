@@ -1514,10 +1514,10 @@ fn parse_hex_256(input: &str) -> Result<[u8; RSA2048_BYTES], NpdmError> {
         return Err(NpdmError::InvalidTrustAnchor);
     }
     let mut result = [0u8; RSA2048_BYTES];
-    for index in 0..RSA2048_BYTES {
+    for (index, byte) in result.iter_mut().enumerate() {
         let high = hex_nibble(input.as_bytes()[index * 2]).ok_or(NpdmError::InvalidTrustAnchor)?;
         let low = hex_nibble(input.as_bytes()[index * 2 + 1]).ok_or(NpdmError::InvalidTrustAnchor)?;
-        result[index] = (high << 4) | low;
+        *byte = (high << 4) | low;
     }
     Ok(result)
 }
@@ -1918,7 +1918,7 @@ mod tests {
 
     fn encode_sac_entry(name: &[u8], is_host: bool) -> Vec<u8> {
         assert!(!name.is_empty() && name.len() <= 8);
-        assert!(!name.iter().any(|value| *value == 0));
+        assert!(!name.contains(&0));
         let header = ((name.len() - 1) as u8) | if is_host { 0x80 } else { 0 };
         let mut entry = Vec::with_capacity(name.len() + 1);
         entry.push(header);
