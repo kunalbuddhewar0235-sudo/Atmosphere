@@ -6,7 +6,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
-import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler

@@ -1,11 +1,9 @@
 package org.peanuts.atmosphere.runtime
 
 /**
- * Contracts only: these interfaces deliberately have no fake emulator implementation.
- * Horizon OS compatibility must be implemented and validated subsystem by subsystem.
+ * Runtime readiness model used by the diagnostic UI. Backend interfaces that
+ * had no implementation or call sites were removed during Stage 1 cleanup.
  */
-enum class CpuExecutionMode { INTERPRETER, DYNAMIC_RECOMPILER, NATIVE_CODE_EXECUTION }
-
 enum class RuntimeCapability {
     VULKAN_HOST_RENDERING,
     VULKAN_RESOURCE_PIPELINE,
@@ -47,39 +45,4 @@ data class RuntimeReadiness(
         RuntimeStatus.PARTIAL -> "PARTIAL · limited diagnostic/model"
         RuntimeStatus.NOT_IMPLEMENTED -> "not implemented"
     }
-}
-
-
-data class GuestLaunchRequest(
-    val displayName: String,
-    val contentUri: String,
-    val cpuMode: CpuExecutionMode = CpuExecutionMode.DYNAMIC_RECOMPILER
-)
-
-interface GuestCpuBackend {
-    val mode: CpuExecutionMode
-    fun initialize(): BackendResult
-    fun execute(entryPoint: Long): BackendResult
-    fun close()
-}
-
-interface GuestGpuBackend {
-    fun initialize(): BackendResult
-    fun submit(commands: ByteArray): BackendResult
-    fun close()
-}
-
-interface HorizonService {
-    val serviceName: String
-    fun handleRequest(request: ByteArray): BackendResult
-}
-
-interface GuestContentProvider {
-    fun open(contentUri: String): BackendResult
-}
-
-sealed class BackendResult {
-    data object Success : BackendResult()
-    data class Unsupported(val reason: String) : BackendResult()
-    data class Failure(val reason: String) : BackendResult()
 }

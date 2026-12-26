@@ -50,18 +50,6 @@ void destroy(R&g){
  if(g.i)vkDestroyInstance(g.i,nullptr);
 }
 bool memtype(R&g,uint32_t bits,VkMemoryPropertyFlags flags,uint32_t&idx){VkPhysicalDeviceMemoryProperties m{};vkGetPhysicalDeviceMemoryProperties(g.p,&m);for(uint32_t n=0;n<m.memoryTypeCount;n++)if((bits&(1u<<n))&&(m.memoryTypes[n].propertyFlags&flags)==flags){idx=n;return true;}return false;}
-VkResult makeHostBuffer(R&g,const uint8_t*data,VkDeviceSize size,VkBufferUsageFlags usage,VkBuffer&buffer,VkDeviceMemory&memory){
- if(!data||size==0)return VK_ERROR_INITIALIZATION_FAILED;
- VkBufferCreateInfo b{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};b.size=size;b.usage=usage;b.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
- VkResult r=vkCreateBuffer(g.d,&b,nullptr,&buffer);if(r)return r;
- VkMemoryRequirements req{};vkGetBufferMemoryRequirements(g.d,buffer,&req);uint32_t type=0;
- if(!memtype(g,req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,type))return VK_ERROR_FEATURE_NOT_PRESENT;
- VkMemoryAllocateInfo a{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};a.allocationSize=req.size;a.memoryTypeIndex=type;
- r=vkAllocateMemory(g.d,&a,nullptr,&memory);if(r)return r;
- r=vkBindBufferMemory(g.d,buffer,memory,0);if(r)return r;
- void*mapped=nullptr;r=vkMapMemory(g.d,memory,0,size,0,&mapped);if(r)return r;
- std::memcpy(mapped,data,static_cast<size_t>(size));vkUnmapMemory(g.d,memory);return VK_SUCCESS;
-}
 void pushMethod(std::vector<uint32_t>&words,uint16_t method,uint32_t value){words.push_back((5u<<29u)|(1u<<16u)|(method>>2u));words.push_back(value);}
 bool buildGuestDrawFixture(peanuts::runtime::GuestDrawRuntime& guestRuntime,peanuts::maxwell::VulkanPipelineStateDescription&description,std::string&failure,size_t&mappedPackets,size_t&mappedWrites){
  mappedPackets=0;mappedWrites=0;using namespace peanuts;

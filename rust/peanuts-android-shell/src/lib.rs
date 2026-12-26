@@ -49,11 +49,9 @@ use peanuts_graphics_core::maxwell_sm53_fadd::{
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::maxwell_texture_upload::{TextureDeviceCapabilities, VulkanTextureCache};
+use peanuts_graphics_core::maxwell_texture_upload::VulkanTextureCache;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::maxwell_render_target::{
-    GuestRenderTargetImageCache, GuestRenderTargetReadbackBatch,
-};
+use peanuts_graphics_core::maxwell_render_target::GuestRenderTargetImageCache;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
     GuestBufferUploadSpec, MaxwellBringupTriangleFixture, NativeGpuBufferBinding,

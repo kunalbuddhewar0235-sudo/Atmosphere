@@ -74,7 +74,7 @@ mod android {
         create_ash_vulkan_tegra_gpu_memory_manager,
     };
     use crate::android_title_session::{
-        copy_guest_gpu_memory_with_expected_identity, copy_guest_gpu_memory_with_revision,
+        copy_guest_gpu_memory_with_expected_identity,
         copy_guest_memory_with_revision, MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES,
     };
     use crate::parallel_runtime_contracts::{
@@ -91,7 +91,6 @@ mod android {
 
     const STATUS_OK: i32 = 0;
     const STATUS_INVALID_ARGUMENT: i32 = -1;
-    const STATUS_CONTEXT_INVALID: i32 = -2;
     const STATUS_BACKEND_FAILURE: i32 = -3;
     const STATUS_STALE_ALLOCATION: i32 = -4;
     const STATUS_ALLOCATION_IN_USE: i32 = -5;

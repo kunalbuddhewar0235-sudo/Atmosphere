@@ -36,10 +36,6 @@ pub fn set_global_audio_muted(muted: bool) {
     GLOBAL_AUDIO_MUTED.store(muted, Ordering::Release);
 }
 
-pub fn is_global_audio_muted() -> bool {
-    GLOBAL_AUDIO_MUTED.load(Ordering::Acquire)
-}
-
 pub fn set_global_audio_paused(paused: bool) {
     GLOBAL_AUDIO_PAUSED.store(paused, Ordering::Release);
 }

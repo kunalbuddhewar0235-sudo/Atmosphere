@@ -17,7 +17,6 @@ android {
         targetSdk = 35
         versionCode = 119
         versionName = "0.76.42-phase-3.33-title-gpu-va-android-bridge"
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
@@ -31,7 +30,11 @@ android {
     // Legacy extraction is required; direct-from-APK JNI loading is incompatible.
     packaging { jniLibs { useLegacyPackaging = true } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
-    kotlinOptions { jvmTarget = "17" }
     testOptions { unitTests.isReturnDefaultValues = true }
+}
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
 }
 dependencies { testImplementation("junit:junit:4.13.2") }

@@ -118,7 +118,7 @@ set_target_properties(peanuts_rust_android_shell PROPERTIES
 
 target_compile_features(peanuts_vulkan PRIVATE cxx_std_20)
 target_compile_options(peanuts_vulkan PRIVATE
-    -Wall -Wextra -Werror=return-type
+    -Wall -Wextra -Werror=return-type -Werror=unused-function -Werror=unused-variable
     # The installed/debug APK is also used for on-device validation. Keep
     # useful symbols/assertions while avoiding an -O0 interpreter hot path.
     # Do not pin -mcpu: Snapdragon 7s Gen 3 has heterogeneous CPU cores and
@@ -129,7 +129,6 @@ target_compile_options(peanuts_vulkan PRIVATE
 
 # Phase 0.63A: production Android runtime now owns the pinned Dynarmic A64 backend.
 # The controlled JNI fixture exercises the existing process executor; this is not a Horizon loader or scheduler.
-include(FetchContent)
 
 # Dynarmic's Boost dependency is header-only for this build. Android NDK
 # cross-compilation must use the runner's architecture-neutral Boost headers,
@@ -142,22 +141,7 @@ set(PEANUTS_BOOST_INCLUDE_DIR "$ENV{PEANUTS_BOOST_INCLUDE_DIR}")
 set(Boost_INCLUDE_DIR "${PEANUTS_BOOST_INCLUDE_DIR}" CACHE PATH "Isolated Boost headers" FORCE)
 set(Boost_NO_BOOST_CMAKE ON CACHE BOOL "" FORCE)
 
-set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
-set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
-set(DYNARMIC_TESTS_USE_UNICORN OFF CACHE BOOL "" FORCE)
-set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)
-set(DYNARMIC_USE_PRECOMPILED_HEADERS OFF CACHE BOOL "" FORCE)
-set(DYNARMIC_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(dynarmic
-    GIT_REPOSITORY https://github.com/azahar-emu/dynarmic.git
-    GIT_TAG a46601580d5512d324104f985b5f0209dc980ddc
-    GIT_SHALLOW FALSE
-    GIT_SUBMODULES_RECURSE TRUE
-)
-FetchContent_MakeAvailable(dynarmic)
-
-include("${CMAKE_CURRENT_SOURCE_DIR}/../../../../cmake/ApplyDynarmicExclusiveMonitorPatch.cmake")
-peanuts_apply_dynarmic_exclusive_monitor_patch("${dynarmic_SOURCE_DIR}")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../../../cmake/UsePinnedDynarmic.cmake")
 
 # Dynarmic's target does not propagate Boost headers for this Android cross-build;
 # explicitly expose the host's architecture-neutral header tree to the NDK compiler.
@@ -167,7 +151,7 @@ add_library(peanuts_dynarmic_a64 STATIC dynarmic_a64_build_probe.cpp dynarmic_a6
 target_include_directories(peanuts_dynarmic_a64 SYSTEM PRIVATE "${PEANUTS_BOOST_INCLUDE_DIR}")
 target_compile_features(peanuts_dynarmic_a64 PRIVATE cxx_std_20)
 target_compile_options(peanuts_dynarmic_a64 PRIVATE
-    -Wall -Wextra -Werror=return-type
+    -Wall -Wextra -Werror=return-type -Werror=unused-function -Werror=unused-variable
     $<$<CONFIG:Debug>:-O2>
 )
 target_compile_options(dynarmic PRIVATE $<$<CONFIG:Debug>:-O2>)

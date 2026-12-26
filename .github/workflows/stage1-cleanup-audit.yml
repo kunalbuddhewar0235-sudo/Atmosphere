@@ -1,0 +1,105 @@
+name: Stage 1 cleanup and lint baseline
+on:
+  push:
+    branches:
+      - 'rust/stage1-*'
+  pull_request:
+    branches:
+      - 'android/**'
+      - 'rust/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: peanuts-stage1-${{ github.event_name }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  strict-rust-lints:
+    name: Strict Rust dead-code and import baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Audit unused Cargo dependencies
+        run: |
+          cargo install cargo-machete --locked
+          cargo machete
+      - name: Run strict Clippy across every Rust crate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --all-targets -- -D dead_code -D unused_imports
+          cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --target aarch64-linux-android --all-targets -- -D dead_code -D unused_imports
+          cargo clippy --manifest-path rust/peanuts-android-shell/Cargo.toml --target aarch64-linux-android --all-targets -- -D dead_code -D unused_imports
+          cargo clippy --manifest-path rust/peanuts-shader-tool/Cargo.toml --all-targets -- -D dead_code -D unused_imports
+      - name: Set up Java 17 for Gradle dependency audit
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install native test headers and CMake
+        run: |
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$source" ] || continue
+            if grep -q "packages.microsoft.com" "$source"; then
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install --yes cmake ninja-build libboost-dev libvulkan-dev
+      - name: Syntax-check every native regression source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' test_sources < <(find app/src/test/cpp -maxdepth 1 -type f -name '*.cpp' \
+            ! -name 'dynarmic_a64_execution_smoke_test.cpp' \
+            ! -name 'guest_thread_lifecycle_stress_test.cpp' -print0 | sort -z)
+          for source in "${test_sources[@]}"; do
+            echo "Syntax-checking ${source}"
+            test_definitions=()
+            if [[ "${source}" == "app/src/test/cpp/guest_npdm_authentication_test.cpp" ]]; then
+              test_definitions+=("-DPEANUTS_NPDM_TESTING=1")
+            fi
+            g++ -std=c++20 -fsyntax-only -Wall -Wextra -Werror=return-type -Werror=unused-function -Werror=unused-variable \
+              "${test_definitions[@]}" \
+              -I app/src/main/cpp -I app/src/test/cpp -I libraries/libvapours/include \
+              -I "${JAVA_HOME}/include" -I "${JAVA_HOME}/include/linux" "${source}"
+          done
+      - name: Build and run pinned Dynarmic host smoke tests
+        run: |
+          cmake -S tests/dynarmic-smoke -B build/dynarmic-smoke -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/dynarmic-smoke --parallel 2
+          ctest --test-dir build/dynarmic-smoke --output-on-failure
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          set -o pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "cmake;3.22.1" \
+            "ndk;27.2.12479018"
+      - name: Verify Android Gradle dependency report is available
+        run: gradle :app:dependencies --configuration debugRuntimeClasspath --no-daemon
+      - name: Audit all Android module dependency configurations
+        run: |
+          gradle :app:dependencies --no-daemon
+          gradle :cpu-smoke:dependencies --no-daemon
+      - name: Run Kotlin unit tests and Android resource lint
+        run: gradle :app:testDebugUnitTest :app:lintDebug :cpu-smoke:lintDebug --no-daemon
+      - name: Build CPU smoke Android module
+        run: gradle :cpu-smoke:assembleDebug --no-daemon
