@@ -69,7 +69,8 @@ use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 /// Default logical title-memory budget (800 MiB). Guest backing pages are
 /// committed lazily on demand; the adaptive Android planner may select a larger
 /// budget when verified available memory permits, never above the 3.2 GiB cap.
-pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 = 800 * 1024 * 1024;
+pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 =
+    crate::guest_memory_budget::DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES;
 pub const DEFAULT_PROGRAM_MODULE_BASE: u64 = 0x0800_0000;
 pub const DEFAULT_MAIN_STACK_BASE: u64 = 0x6000_0000;
 pub const DEFAULT_MAIN_STACK_SIZE: usize = 1024 * 1024;

@@ -7,6 +7,8 @@
 
 pub const GUEST_MEMORY_PAGE_SIZE: u64 = 4096;
 pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// Default logical title budget and initial guest backing commitment ceiling (800 MiB).
+pub const DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = 800 * 1024 * 1024;
 pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = 768 * 1024 * 1024;
 pub const MAXIMUM_HOST_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// 3.2 GiB in binary units, rounded down to a complete 4 KiB guest page.
@@ -115,6 +117,9 @@ pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMe
 pub fn abi_self_check() -> bool {
     GUEST_MEMORY_PAGE_SIZE == 0x1000
         && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 64 * 1024 * 1024
+        && DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES == 800 * 1024 * 1024
+        && DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
+        && DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES % GUEST_MEMORY_PAGE_SIZE == 0
         && MINIMUM_HOST_HEADROOM_BYTES == 768 * 1024 * 1024
         && MAXIMUM_HOST_RESERVE_BYTES == 1024 * 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 3_435_970_560

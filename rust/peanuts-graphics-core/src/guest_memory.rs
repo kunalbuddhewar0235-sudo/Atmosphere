@@ -1,7 +1,9 @@
 //! Sparse, permission-checked guest virtual memory owned entirely by Rust.
 //! Logical mappings reserve guest address space; 4 KiB host backing pages are
 //! committed lazily on writes, keeping large guest heaps sparse.
-use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
+use crate::guest_memory_budget::{
+    DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
@@ -173,7 +175,9 @@ impl GuestMemory {
         // Small unit-test regions still need one host page for their first write.
         Ok(Self {
             budget_bytes,
-            backing_budget_bytes: budget_bytes.max(PAGE_SIZE as u64),
+            backing_budget_bytes: budget_bytes
+                .min(DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES)
+                .max(PAGE_SIZE as u64),
             mapped_bytes: 0,
             committed_bytes: 0,
             regions: BTreeMap::new(),
@@ -2320,11 +2324,24 @@ mod tests {
     
 
     #[test]
-    fn guest_memory_enforces_the_device_hard_cap_without_eager_commitment() {
-        let memory = GuestMemory::new(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES).unwrap();
+    fn guest_memory_enforces_hard_cap_and_uses_bounded_initial_backing() {
+        let mut memory = GuestMemory::new(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES).unwrap();
         assert_eq!(memory.budget_bytes(), MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
-        assert_eq!(memory.backing_budget_bytes(), MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(memory.backing_budget_bytes(), DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES);
         assert_eq!(memory.committed_bytes(), 0);
+
+        // A fresh, validated memory sample can raise the backing limit, but
+        // never beyond the title's logical budget or the device hard cap.
+        let (previous, applied, committed) =
+            memory.set_backing_budget_limit(1024 * 1024 * 1024);
+        assert_eq!(previous, DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(applied, 1024 * 1024 * 1024);
+        assert_eq!(committed, 0);
+        let (_, capped, _) = memory.set_backing_budget_limit(
+            MAXIMUM_GUEST_MEMORY_BUDGET_BYTES + PAGE_SIZE as u64,
+        );
+        assert_eq!(capped, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+
         assert!(matches!(
             GuestMemory::new(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES + PAGE_SIZE as u64),
             Err(MemoryError::BudgetExceeded)
