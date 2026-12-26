@@ -94,7 +94,7 @@ fn lane_width(element_bits: u32) -> Result<u128, VectorRegisterError> {
 
 /// Errors for the deliberately bounded scalar floating-point arithmetic path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarAddError {
+pub enum ScalarAddError {
     UnsupportedElementWidth,
     UnsupportedFpcr,
     NonFiniteOperand,
@@ -718,10 +718,6 @@ impl FmaWide {
             }
         }
         result
-    }
-
-    fn is_zero(&self) -> bool {
-        self.0.iter().all(|word| *word == 0)
     }
 
     fn compare(&self, other: &Self) -> core::cmp::Ordering {
