@@ -398,7 +398,11 @@ fn write_plan(
         *out_projected_after_bytes = plan.projected_after_bytes;
         *out_flags = (if plan.soft_pressure { 1 } else { 0 })
             | ((if plan.reaches_soft_limit { 1 } else { 0 }) << 1)
-            | ((if plan.hard_limit_blocked { 1 } else { 0 }) << 2);
+            | ((if plan.hard_limit_blocked { 1 } else { 0 }) << 2)
+            | ((if plan.allocation_failure { 1 } else { 0 }) << 3);
+    }
+    if plan.allocation_failure {
+        return STATUS_ALLOCATION_FAILURE;
     }
     if plan.allocation_ids.len() > output_capacity {
         return STATUS_BUFFER_TOO_SMALL;
@@ -837,5 +841,30 @@ mod tests {
         assert!(state.allocations[&20].last_touch < state.allocations[&30].last_touch);
         assert!(state.allocations[&30].last_touch < state.allocations[&10].last_touch);
         assert!(state.allocations[&10].last_touch < state.allocations[&40].last_touch);
+    }
+
+    #[test]
+    fn eviction_plan_allocation_failure_flag_has_stable_ffi_encoding() {
+        let plan = EvictionPlan {
+            projected_after_bytes: 101,
+            soft_pressure: true,
+            allocation_failure: true,
+            ..EvictionPlan::default()
+        };
+        let mut count = 99usize;
+        let mut projected = 0u64;
+        let mut flags = 0u32;
+        let status = write_plan(
+            plan,
+            core::ptr::null_mut(),
+            0,
+            &mut count,
+            &mut projected,
+            &mut flags,
+        );
+        assert_eq!(status, STATUS_ALLOCATION_FAILURE);
+        assert_eq!(count, 0);
+        assert_eq!(projected, 101);
+        assert_eq!(flags & (1 << 3), 1 << 3);
     }
 }

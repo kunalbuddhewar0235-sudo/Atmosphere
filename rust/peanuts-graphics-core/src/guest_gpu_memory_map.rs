@@ -5,7 +5,7 @@
 //! memory-object handle/offset, then validates and reads the corresponding
 //! GuestMemory range. It does not construct hardware PTEs or emulate nvhost-AS.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use crate::guest_memory::{GuestMemory, GuestMemoryRegionIdentity, MemoryError};
 use crate::parallel_runtime_contracts::ResourceAccess;
@@ -34,7 +34,7 @@ pub struct GuestGpuMemoryObjectInfo {
 /// Exact guest allocation/range identity for a resolved GPU virtual address.
 /// Content revision is returned separately because bytes may change without
 /// changing the mapping identity.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct GuestGpuBufferIdentity {
     pub memory_handle: u32,
     pub allocation_generation: u64,
@@ -44,7 +44,7 @@ pub struct GuestGpuBufferIdentity {
 /// Cache identity for a guest-buffer snapshot. Guest memory handles and
 /// generations are process-local, so the authenticated title-session handle is
 /// part of the key as well as the exact mapping and byte range.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct GuestGpuUploadCacheKey {
     session_handle: u64,
     identity: GuestGpuBufferIdentity,
@@ -73,12 +73,12 @@ impl GuestGpuUploadCacheKey {
 /// A cached object is reusable only when session, guest mapping, byte length,
 /// and content revision all match exactly.
 pub struct GuestGpuUploadRevisionCache<T> {
-    entries: BTreeMap<GuestGpuUploadCacheKey, (u64, T)>,
+    entries: HashMap<GuestGpuUploadCacheKey, (u64, T)>,
 }
 
 impl<T> Default for GuestGpuUploadRevisionCache<T> {
     fn default() -> Self {
-        Self { entries: BTreeMap::new() }
+        Self { entries: HashMap::new() }
     }
 }
 
@@ -94,24 +94,59 @@ impl<T> GuestGpuUploadRevisionCache<T> {
 
     /// Replaces the prior object for this key and returns it for fence-delayed
     /// retirement. The caller publishes only fully initialized values.
+    pub fn try_insert(
+        &mut self,
+        key: GuestGpuUploadCacheKey,
+        content_revision: u64,
+        value: T,
+    ) -> Result<Option<T>, (GuestGpuMemoryMapError, T)> {
+        if self.entries.try_reserve(1).is_err() {
+            return Err((GuestGpuMemoryMapError::MetadataAllocationFailure, value));
+        }
+        Ok(self.entries.insert(key, (content_revision, value))
+            .map(|(_, previous)| previous))
+    }
+
+    /// Compatibility wrapper for callers that cannot recover from allocator
+    /// exhaustion. Recoverable callers must use try_insert().
     pub fn insert(
         &mut self,
         key: GuestGpuUploadCacheKey,
         content_revision: u64,
         value: T,
     ) -> Option<T> {
-        self.entries.insert(key, (content_revision, value))
-            .map(|(_, previous)| previous)
+        self.try_insert(key, content_revision, value)
+            .unwrap_or_else(|(_error, _value)| std::process::abort())
     }
 
-    pub fn remove_other_sessions(&mut self, session_handle: u64) -> Vec<T> {
-        let stale: Vec<_> = self.entries.keys()
+    pub fn try_remove_other_sessions(
+        &mut self,
+        session_handle: u64,
+    ) -> Result<Vec<T>, GuestGpuMemoryMapError> {
+        let stale_count = self.entries.keys()
             .filter(|key| key.session_handle != session_handle)
-            .copied()
-            .collect();
-        stale.into_iter()
-            .filter_map(|key| self.entries.remove(&key).map(|(_, value)| value))
-            .collect()
+            .count();
+        let mut stale = Vec::new();
+        stale.try_reserve_exact(stale_count)
+            .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
+        stale.extend(self.entries.keys()
+            .filter(|key| key.session_handle != session_handle)
+            .copied());
+        let mut removed = Vec::new();
+        removed.try_reserve_exact(stale_count)
+            .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
+        for key in stale {
+            if let Some((_, value)) = self.entries.remove(&key) {
+                removed.push(value);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Compatibility wrapper; use try_remove_other_sessions in recoverable paths.
+    pub fn remove_other_sessions(&mut self, session_handle: u64) -> Vec<T> {
+        self.try_remove_other_sessions(session_handle)
+            .unwrap_or_else(|_| std::process::abort())
     }
 
     /// Evict one oldest-by-key entry other than the key just inserted.
@@ -136,6 +171,7 @@ pub enum GuestGpuMemoryMapError {
     InvalidArgument,
     AccessDenied,
     GenerationExhausted,
+    MetadataAllocationFailure,
     TooManyMemoryObjects,
     DuplicateMemoryHandle,
     MemoryObjectNotFound,
@@ -167,7 +203,7 @@ struct GuestGpuMemoryObject {
 /// monotonically increasing generation to reject stale mappings.
 pub struct GuestGpuMemoryMap {
     address_space: TegraGpuAddressSpace,
-    objects: BTreeMap<u32, GuestGpuMemoryObject>,
+    objects: HashMap<u32, GuestGpuMemoryObject>,
     next_generation: u64,
 }
 
@@ -181,7 +217,7 @@ impl GuestGpuMemoryMap {
     pub fn new() -> Self {
         Self {
             address_space: TegraGpuAddressSpace::new(),
-            objects: BTreeMap::new(),
+            objects: HashMap::new(),
             next_generation: 1,
         }
     }
@@ -290,7 +326,11 @@ impl GuestGpuMemoryMap {
         if generation == 0 {
             return Err(GuestGpuMemoryMapError::GenerationExhausted);
         }
-        self.next_generation = generation.checked_add(1).unwrap_or(0);
+        // Reserve the owner-map slot before registering the corresponding VA
+        // object. This prevents an allocation failure from publishing only one
+        // half of the memory-object identity.
+        self.objects.try_reserve(1)
+            .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
         self.address_space
             .register_memory(memory_handle, byte_len, generation)?;
         let identity = GuestGpuMemoryObjectIdentity {
@@ -309,6 +349,7 @@ impl GuestGpuMemoryMap {
                 },
             },
         );
+        self.next_generation = generation.checked_add(1).unwrap_or(0);
         Ok(identity)
     }
 
