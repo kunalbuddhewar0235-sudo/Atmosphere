@@ -819,8 +819,8 @@ impl GuestIpcRuntime {
             return HorizonMemorySvcResult::InvalidAddress as u32;
         }
         if address == 0 || size == 0
-            || address % PAGE_SIZE as u64 != 0
-            || size % PAGE_SIZE as u64 != 0
+            || !address.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE as u64)
         {
             return HorizonMemorySvcResult::InvalidSize as u32;
         }
@@ -863,10 +863,10 @@ impl GuestIpcRuntime {
             Ok(value) => value,
             Err(_) => return HorizonMemorySvcResult::InvalidCombination as u32,
         };
-        if destination == 0 || destination % PAGE_SIZE as u64 != 0 {
+        if destination == 0 || !destination.is_multiple_of(PAGE_SIZE as u64) {
             return HorizonMemorySvcResult::InvalidAddress as u32;
         }
-        if size == 0 || size % PAGE_SIZE as u64 != 0
+        if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64)
             || usize::try_from(size).is_err()
         {
             return HorizonMemorySvcResult::InvalidSize as u32;
@@ -900,10 +900,10 @@ impl GuestIpcRuntime {
             Ok(value) => value,
             Err(_) => return HorizonMemorySvcResult::InvalidSize as u32,
         };
-        if address == 0 || address % PAGE_SIZE as u64 != 0 {
+        if address == 0 || !address.is_multiple_of(PAGE_SIZE as u64) {
             return HorizonMemorySvcResult::InvalidAddress as u32;
         }
-        if size == 0 || size % PAGE_SIZE != 0 {
+        if size == 0 || !size.is_multiple_of(PAGE_SIZE) {
             return HorizonMemorySvcResult::InvalidSize as u32;
         }
         let Some(memory) = process.address_space_mut() else {
@@ -1333,7 +1333,7 @@ impl GuestIpcRuntime {
                         let pointer = request.pointer_buffers[0];
                         if pointer.address == 0 || pointer.size == 0
                             || pointer.size > (MAXIMUM_SUPPORTED_NPAD_IDS * 4) as u64
-                            || pointer.size % 4 != 0
+                            || !pointer.size.is_multiple_of(4)
                         {
                             result = RESULT_NOT_SUPPORTED;
                         } else {
@@ -2944,10 +2944,10 @@ impl GuestIpcRuntime {
             Ok(permission) => permission,
             Err(_) => return GuestSyncSvcResult::InvalidState as u32,
         };
-        if address == 0 || address % PAGE_SIZE as u64 != 0 {
+        if address == 0 || !address.is_multiple_of(PAGE_SIZE as u64) {
             return ((102 << 9) | 1) as u32;
         }
-        if size != HID_SHARED_MEMORY_SIZE || size % PAGE_SIZE != 0 {
+        if size != HID_SHARED_MEMORY_SIZE || !size.is_multiple_of(PAGE_SIZE) {
             return ((101 << 9) | 1) as u32;
         }
         let Some(shared) = self.hid_shared_memory.as_mut() else {
@@ -2989,10 +2989,10 @@ impl GuestIpcRuntime {
             Ok(size) => size,
             Err(_) => return GuestSyncSvcResult::OutOfRange as u32,
         };
-        if address == 0 || address % PAGE_SIZE as u64 != 0 {
+        if address == 0 || !address.is_multiple_of(PAGE_SIZE as u64) {
             return ((102 << 9) | 1) as u32;
         }
-        if size != HID_SHARED_MEMORY_SIZE || size % PAGE_SIZE != 0 {
+        if size != HID_SHARED_MEMORY_SIZE || !size.is_multiple_of(PAGE_SIZE) {
             return ((101 << 9) | 1) as u32;
         }
         let Some(shared) = self.hid_shared_memory.as_mut() else {
