@@ -784,6 +784,8 @@ pub fn load_program_nso_from_verified_title(
 
 /// Production Program NCA -> authenticated NPDM -> NSO loader. The default
 /// API name requires NCA Sign1 before NPDM ExeFS parsing and guest-memory mapping.
+// Authenticated loader keeps each trust input and content selector explicit at the security boundary.
+#[allow(clippy::too_many_arguments)]
 pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
