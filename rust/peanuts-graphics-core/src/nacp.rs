@@ -725,6 +725,185 @@ pub unsafe extern "C" fn peanuts_control_metadata_extract_from_pfs0_owned_fd(
     output.status
 }
 
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_control_metadata_extract_from_xci_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_len: usize,
+    title_keys: *const u8,
+    title_keys_len: usize,
+    metadata_filesystem_index: u64,
+    language_preferences: *const u32,
+    language_preference_count: usize,
+    title_out: *mut u8,
+    title_capacity: usize,
+    publisher_out: *mut u8,
+    publisher_capacity: usize,
+    display_version_out: *mut u8,
+    display_version_capacity: usize,
+    icon_out: *mut u8,
+    icon_capacity: usize,
+    report: *mut PeanutsControlMetadataReportFfi,
+) -> i32 {
+    use std::{fs::File, os::fd::FromRawFd};
+    use crate::package::{FileSource, ReadAt};
+
+    if owned_fd < 0 {
+        if let Some(output) = unsafe { report.as_mut() } {
+            *output = PeanutsControlMetadataReportFfi {
+                abi_version: CONTROL_METADATA_ABI_VERSION,
+                status: CONTROL_METADATA_INVALID_FD,
+                ..Default::default()
+            };
+        }
+        return CONTROL_METADATA_INVALID_FD;
+    }
+
+    let file = unsafe { File::from_raw_fd(owned_fd) };
+    let Some(output) = (unsafe { report.as_mut() }) else {
+        drop(file);
+        return CONTROL_METADATA_INVALID_ARGUMENT;
+    };
+    *output = PeanutsControlMetadataReportFfi {
+        abi_version: CONTROL_METADATA_ABI_VERSION,
+        status: CONTROL_METADATA_SOURCE_OPEN_FAILED,
+        ..Default::default()
+    };
+
+    const MAX_KEY_INPUT_BYTES: usize = 1024 * 1024;
+    if prod_keys.is_null() || prod_keys_len == 0 || prod_keys_len > MAX_KEY_INPUT_BYTES
+        || (title_keys.is_null() && title_keys_len != 0)
+        || title_keys_len > MAX_KEY_INPUT_BYTES
+        || language_preference_count > NACP_LANGUAGE_COUNT
+        || (language_preferences.is_null() && language_preference_count != 0)
+        || title_capacity > 4096
+        || publisher_capacity > 2048
+        || display_version_capacity > 256
+        || icon_capacity > MAX_CONTROL_ICON_BYTES
+        || (title_out.is_null() && title_capacity != 0)
+        || (publisher_out.is_null() && publisher_capacity != 0)
+        || (display_version_out.is_null() && display_version_capacity != 0)
+        || (icon_out.is_null() && icon_capacity != 0)
+    {
+        output.status = CONTROL_METADATA_INVALID_ARGUMENT;
+        drop(file);
+        return output.status;
+    }
+
+    let prod_keys_slice = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_len) };
+    let title_keys_slice = if title_keys_len == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_len) })
+    };
+
+    let mut preferences = Vec::new();
+    if preferences.try_reserve_exact(language_preference_count).is_err() {
+        output.status = CONTROL_METADATA_INVALID_ARGUMENT;
+        drop(file);
+        return output.status;
+    }
+    if language_preference_count == 0 {
+        preferences.push(NacpLanguage::AmericanEnglish);
+    } else {
+        let raw = unsafe {
+            core::slice::from_raw_parts(language_preferences, language_preference_count)
+        };
+        for &index in raw {
+            let Some(language) = NacpLanguage::from_index(index) else {
+                output.status = CONTROL_METADATA_INVALID_ARGUMENT;
+                drop(file);
+                return output.status;
+            };
+            if !preferences.contains(&language) {
+                preferences.push(language);
+            }
+        }
+    }
+
+    let source = match FileSource::from_file(file) {
+        Ok(source) => Arc::new(source),
+        Err(_) => {
+            output.status = CONTROL_METADATA_SOURCE_OPEN_FAILED;
+            return output.status;
+        }
+    };
+    let source: Arc<dyn ReadAt + Send + Sync> = source;
+    let metadata = match extract_base_control_library_metadata_from_owned_xci(
+        source,
+        prod_keys_slice,
+        title_keys_slice,
+        metadata_filesystem_index as usize,
+        &preferences,
+        None,
+    ) {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            output.status = CONTROL_METADATA_EXTRACTION_FAILED;
+            return output.status;
+        }
+    };
+
+    let title_bytes = metadata.title.as_bytes();
+    let publisher_bytes = metadata.publisher.as_bytes();
+    let version_bytes = metadata.display_version.as_bytes();
+    let icon_bytes = metadata.icon_bytes.as_slice();
+    output.title_id = metadata.title_id;
+    output.title_version = metadata.title_version;
+    output.language = metadata.language as u32;
+    output.title_len = match u32::try_from(title_bytes.len()) {
+        Ok(value) => value,
+        Err(_) => { output.status = CONTROL_METADATA_EXTRACTION_FAILED; return output.status; }
+    };
+    output.publisher_len = match u32::try_from(publisher_bytes.len()) {
+        Ok(value) => value,
+        Err(_) => { output.status = CONTROL_METADATA_EXTRACTION_FAILED; return output.status; }
+    };
+    output.display_version_len = match u32::try_from(version_bytes.len()) {
+        Ok(value) => value,
+        Err(_) => { output.status = CONTROL_METADATA_EXTRACTION_FAILED; return output.status; }
+    };
+    output.icon_len = match u32::try_from(icon_bytes.len()) {
+        Ok(value) => value,
+        Err(_) => { output.status = CONTROL_METADATA_EXTRACTION_FAILED; return output.status; }
+    };
+
+    let buffers_fit = title_bytes.len() <= title_capacity
+        && publisher_bytes.len() <= publisher_capacity
+        && version_bytes.len() <= display_version_capacity
+        && icon_bytes.len() <= icon_capacity;
+    let buffers_valid = (title_bytes.is_empty() || !title_out.is_null())
+        && (publisher_bytes.is_empty() || !publisher_out.is_null())
+        && (version_bytes.is_empty() || !display_version_out.is_null())
+        && (icon_bytes.is_empty() || !icon_out.is_null());
+    if !buffers_fit || !buffers_valid {
+        output.status = CONTROL_METADATA_BUFFER_TOO_SMALL;
+        return output.status;
+    }
+
+    unsafe {
+        if !title_bytes.is_empty() {
+            core::ptr::copy_nonoverlapping(title_bytes.as_ptr(), title_out, title_bytes.len());
+        }
+        if !publisher_bytes.is_empty() {
+            core::ptr::copy_nonoverlapping(
+                publisher_bytes.as_ptr(), publisher_out, publisher_bytes.len()
+            );
+        }
+        if !version_bytes.is_empty() {
+            core::ptr::copy_nonoverlapping(
+                version_bytes.as_ptr(), display_version_out, version_bytes.len()
+            );
+        }
+        if !icon_bytes.is_empty() {
+            core::ptr::copy_nonoverlapping(icon_bytes.as_ptr(), icon_out, icon_bytes.len());
+        }
+    }
+    output.status = CONTROL_METADATA_OK;
+    output.status
+}
+
 
 pub const fn abi_self_check() -> bool {
     NACP_SIZE == 0x4000
