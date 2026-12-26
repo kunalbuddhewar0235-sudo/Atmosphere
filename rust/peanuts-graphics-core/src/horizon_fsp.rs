@@ -430,6 +430,48 @@ mod mounted_title_tests {
     }
 
     #[test]
+    fn fsp_reads_staged_directory_mod_after_promoting_base_only_mount() {
+        use crate::layered_fs::DirectoryReadOnlyLayer;
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "peanuts-fsp-layeredfs-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("shared.bin"), b"directory-mod").unwrap();
+
+        let base_title_id = 0x0100_0000_0000_0000;
+        let base = reader(&[
+            ("shared.bin", b"base"),
+            ("base-only.bin", b"base-data"),
+        ]);
+        let mut fsp = FspServiceState::new();
+        // This is the normal launch shape when the title has no BKTR update.
+        fsp.romfs = Some(MountedFileSystem::RomFs((*base).clone()));
+
+        let mod_layer = Arc::new(DirectoryReadOnlyLayer::open(&root).unwrap());
+        fsp.attach_layeredfs_mod(base_title_id, mod_layer.clone()).unwrap();
+
+        let shared = fsp.open_file("shared.bin").unwrap();
+        assert_eq!(read_all(&fsp, shared), b"directory-mod");
+        fsp.close_file(shared);
+
+        let base_only = fsp.open_file("base-only.bin").unwrap();
+        assert_eq!(read_all(&fsp, base_only), b"base-data");
+        fsp.close_file(base_only);
+
+        assert_eq!(
+            fsp.attach_layeredfs_mod(base_title_id + 0x1000, mod_layer),
+            Err(RESULT_FS_TARGET_NOT_FOUND),
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn fsp_guest_file_access_uses_mod_update_base_mount_precedence() {
         let base = reader(&[
             ("shared.bin", b"base"),
