@@ -17,7 +17,10 @@ jobs:
   strict-rust-lints:
     name: Strict Rust dead-code and import baseline
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v4
       - name: Install stable Rust toolchain
@@ -43,6 +46,12 @@ jobs:
           java-version: '17'
       - name: Install native test headers and CMake
         run: |
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$source" ] || continue
+            if grep -q "packages.microsoft.com" "$source"; then
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
           sudo apt-get update
           sudo apt-get install --yes cmake ninja-build libboost-dev libvulkan-dev
       - name: Syntax-check every native regression source
@@ -67,9 +76,25 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          set -o pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "cmake;3.22.1" \
+            "ndk;27.2.12479018"
       - name: Verify Android Gradle dependency report is available
         run: gradle :app:dependencies --configuration debugRuntimeClasspath --no-daemon
       - name: Audit all Android module dependency configurations
         run: |
           gradle :app:dependencies --no-daemon
           gradle :cpu-smoke:dependencies --no-daemon
+      - name: Run Kotlin unit tests and Android resource lint
+        run: gradle :app:testDebugUnitTest :app:lintDebug :cpu-smoke:lintDebug --no-daemon
+      - name: Build CPU smoke Android module
+        run: gradle :cpu-smoke:assembleDebug --no-daemon
