@@ -256,7 +256,7 @@ pub struct VerifiedGroupedBaseTitle {
     pub base_entry: Option<TitlePackageEntry>,
     pub update_entries: Vec<(u32, TitlePackageEntry)>,
     /// One entry per DLC index; duplicate package copies do not inflate count.
-    pub dlc_entries: Vec<(u32, TitlePackageEntry)>,
+    pub dlc_entries: Vec<(u32, u32, TitlePackageEntry)>,
 }
 
 impl VerifiedGroupedBaseTitle {
@@ -296,19 +296,19 @@ pub fn group_verified_titles(
             }
             TitleContentKind::Dlc => {
                 let Some(index) = dlc_index(metadata.cnmt_title_id) else { continue };
-                if let Some(existing) = group.dlc_entries.iter_mut().find(|(old_index, _)| *old_index == index) {
-                    if metadata.version > existing.0 {
-                        *existing = (metadata.version, package.entry.clone());
+                if let Some(existing) = group.dlc_entries.iter_mut().find(|(old_index, _, _)| *old_index == index) {
+                    if metadata.version > existing.1 {
+                        *existing = (index, metadata.version, package.entry.clone());
                     }
                 } else {
-                    group.dlc_entries.push((index, package.entry.clone()));
+                    group.dlc_entries.push((index, metadata.version, package.entry.clone()));
                 }
             }
         }
     }
     for group in groups.values_mut() {
         group.update_entries.sort_by_key(|(version, _)| *version);
-        group.dlc_entries.sort_by_key(|(index, _)| *index);
+        group.dlc_entries.sort_by_key(|(index, _, _)| *index);
     }
     groups.into_values().collect()
 }
@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(group.selected_update().unwrap().1.filename, "update-new.nsp");
         assert_eq!(group.dlc_entries.len(), 2);
         assert_eq!(group.dlc_entries[0].0, 1);
-        assert_eq!(group.dlc_entries[0].1.filename, "dlc-one-new.nsp");
+        assert_eq!(group.dlc_entries[0].2.filename, "dlc-one-new.nsp");
         assert_eq!(group.dlc_entries[1].0, 2);
     }
 
