@@ -434,7 +434,7 @@ mod tests {
         base_cnmt.content_meta_type = 0x81;
         assert_eq!(
             match_verified_cnmt_metadata(&base_cnmt, &base_ext, Some(base)),
-            Err(CnmtTitleIdMatchError::ContentMetaTypeMismatch)
+            Err(CnmtTitleIdMatchError::ExtendedHeaderNotVerified)
         );
         base_ext.patch_id = base + 0x1000;
         assert_eq!(
