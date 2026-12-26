@@ -7301,6 +7301,13 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   val kind:String, // BASE, UPDATE, DLC
  )
 
+ private data class ScannedControlPresentation(
+  val title:String,
+  val publisher:String,
+  val displayVersion:String,
+  val iconFileName:String,
+ )
+
  private fun parseTitlePackageMeta(uri:String,filename:String,format:String,sizeBytes:Long):ScannedPackage{
   val stem=filename.substringBeforeLast('.')
   val tidRegex=Regex("\\[([0-9A-Fa-f]{16})\\]")
@@ -7346,6 +7353,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  private fun scanGameLibraryFoldersAsync(){
   thread(name="Peanuts-Scan-Library"){
    val raw=mutableListOf<ScannedPackage>()
+   val controlByBase=LinkedHashMap<Long,ScannedControlPresentation>()
    val sources=listOfNotNull(
     gameLibraryTreeUri?.let{it to "GAMES"},
     updateLibraryTreeUri?.let{it to "UPDATES"},
@@ -7419,6 +7427,38 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
          unverifiedPackages++
          continue
         }
+        if(role=="GAMES"&&kind=="BASE"&&fmt=="NSP"){
+         val control=runCatching{
+          contentResolver.openFileDescriptor(docUri,"r")?.use{controlDescriptor->
+           NativeVulkanProbe.extractControlMetadataFromPfs0(
+            controlDescriptor.fd,keys,titleKeys,intArrayOf(0)
+           )
+          }
+         }.getOrNull()
+         if(control?.getBoolean("ok",false)==true){
+          val controlTitleId=control.getLong("titleId")
+          if(controlTitleId==baseId){
+           val iconBytes=control.getByteArray("iconBytes")
+           val iconFile=if(!iconBytes.isNullOrEmpty()){
+            runCatching{
+             GameLibraryStore.saveIcon(
+              applicationContext,controlTitleId,control.getInt("titleVersion"),iconBytes
+             )
+            }.getOrDefault("")
+           }else ""
+           controlByBase[baseId]=ScannedControlPresentation(
+            title=control.getString("title").orEmpty(),
+            publisher=control.getString("publisher").orEmpty(),
+            displayVersion=control.getString("displayVersion").orEmpty(),
+            iconFileName=iconFile,
+           )
+          }else{
+           PeanutsLogStore.warn("Ignored Control metadata with mismatched title identity for $name")
+          }
+         }else{
+          PeanutsLogStore.info("Control NACP/icon metadata unavailable for $name")
+         }
+        }
         raw+=parsedName.copy(titleId=titleId,baseId=baseId,version=version,kind=kind)
        }
       }
@@ -7451,11 +7491,17 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     totalUpdates+=upds.size
     totalDlc+=dlcs.size
     val latestVer=upds.lastOrNull()?.version?.let{formatCnmtVersion(it)}.orEmpty()
+    val control=controlByBase[bid]
     grouped+=GameLibraryItem(
-     uri=base.uri,displayName=base.cleanName,format=base.format,sizeBytes=base.sizeBytes,
+     uri=base.uri,
+     displayName=control?.title?.takeIf{it.isNotBlank()}?:base.cleanName,
+     format=base.format,sizeBytes=base.sizeBytes,
      fromFolder=true,titleId=base.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
      versionTag=base.version?.let{formatCnmtVersion(it)}.orEmpty(),updateCount=upds.size,
      latestUpdateLabel=latestVer,dlcCount=dlcs.size,
+     publisher=control?.publisher.orEmpty(),
+     displayVersion=control?.displayVersion.orEmpty(),
+     iconFileName=control?.iconFileName.orEmpty(),
     )
    }
    updatesByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedUpdates+=updatesByBase[it]?.size?:0}
