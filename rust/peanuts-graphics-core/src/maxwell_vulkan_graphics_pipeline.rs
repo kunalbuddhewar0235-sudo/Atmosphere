@@ -2444,7 +2444,7 @@ impl VulkanGraphicsDrawExecutor {
     /// Reserve one contiguous per-frame uniform upload arena before any
     /// command buffer references it. This prevents later target-pass segments
     /// from replacing a VkBuffer already referenced by earlier recorded draws.
-    pub(crate) fn reserve_frame_upload_capacity(
+    pub fn reserve_frame_upload_capacity(
         &mut self,
         required: u64,
     ) -> Result<(), VulkanGraphicsExecutorError> {
