@@ -253,6 +253,18 @@ fn memory_pool_kind_from_id(pool_id: u32) -> Option<MemoryPoolKind> {
     }
 }
 
+fn sync_application_guest_backing_limit(
+    session: &mut ActiveTitleSession,
+) -> Result<(u64, u64, u64, u64), i32> {
+    let guest_backing_limit = session.memory_pools.application_guest_backing_limit_bytes();
+    let (previous, applied, committed) = session.runtime
+        .set_guest_memory_backing_budget(guest_backing_limit)
+        .map_err(|error| runtime_error_status(&error))?;
+    session.memory_pools.set_application_usage(committed)
+        .map_err(memory_pool_error_status)?;
+    Ok((guest_backing_limit, previous, applied, committed))
+}
+
 fn hid_input_state() -> &'static Mutex<HidInputState> {
     HID_INPUT_STATE.get_or_init(|| Mutex::new(HidInputState::default()))
 }
@@ -299,12 +311,8 @@ pub fn apply_title_memory_pressure_sample(
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
     session.memory_pools.set_application_limit(requested)
         .map_err(memory_pool_error_status)?;
-    let guest_backing_limit = session.memory_pools.application_guest_backing_limit_bytes();
-    let (previous, applied, committed) = session.runtime
-        .set_guest_memory_backing_budget(guest_backing_limit)
-        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-    session.memory_pools.set_application_usage(committed)
-        .map_err(memory_pool_error_status)?;
+    let (guest_backing_limit, previous, applied, committed) =
+        sync_application_guest_backing_limit(session)?;
     Ok((plan.status, released, previous, guest_backing_limit, applied, committed))
 }
 
@@ -1638,19 +1646,7 @@ pub unsafe extern "C" fn peanuts_title_session_run_slice(
         }
     };
     session.slices_completed = session.slices_completed.saturating_add(1);
-    let application_limit = session.memory_pools.application_guest_backing_limit_bytes();
-    let (_, _, committed_guest_bytes) = match session.runtime
-        .set_guest_memory_backing_budget(application_limit)
-    {
-        Ok(report) => report,
-        Err(error) => {
-            let status = runtime_error_status(&error);
-            output_ref.status = status;
-            return status;
-        }
-    };
-    if let Err(error) = session.memory_pools.set_application_usage(committed_guest_bytes) {
-        let status = memory_pool_error_status(error);
+    if let Err(status) = sync_application_guest_backing_limit(session) {
         output_ref.status = status;
         return status;
     }
