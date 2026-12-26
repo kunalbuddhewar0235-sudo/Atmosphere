@@ -1413,7 +1413,7 @@ impl GuestMemory {
         if region.write_version == u64::MAX {
             return Err(MemoryError::VersionExhausted);
         }
-        let page_slot = region.pages.get(0).and_then(Option::as_ref)
+        let page_slot = region.pages.first().and_then(Option::as_ref)
             .ok_or(MemoryError::MissingMapping)?;
         let mut backing_guard = page_slot.write().unwrap_or_else(|error| error.into_inner());
         let backing = backing_guard.as_mut().ok_or(MemoryError::MissingMapping)?;
