@@ -1347,6 +1347,37 @@ mod tests {
     }
 
     #[test]
+    fn set_heap_size_maps_resizes_preserves_and_releases_live_process_heap() {
+        const MIB: u64 = 1024 * 1024;
+        let mut session = GuestProcessSession::new();
+        session.create(GuestMemory::new(16 * MIB).unwrap()).unwrap();
+        session.bind_address_space_owner(0x5151).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+
+        assert_eq!(
+            session.set_heap_size(2 * MIB - PAGE_SIZE as u64),
+            Err(MemoryError::InvalidInput),
+        );
+        let base = session.set_heap_size(2 * MIB).unwrap();
+        assert!(base >= 0x8000_0000);
+        assert_eq!(session.heap_region(), Some((base, 2 * MIB)));
+
+        session.address_space_mut().unwrap().write(base, b"live-heap").unwrap();
+        session.set_heap_size(4 * MIB).unwrap();
+        let mut observed = [0u8; 9];
+        session.address_space().unwrap().read(base, &mut observed).unwrap();
+        assert_eq!(&observed, b"live-heap");
+        assert_eq!(session.heap_region(), Some((base, 4 * MIB)));
+
+        session.set_heap_size(2 * MIB).unwrap();
+        assert_eq!(session.heap_region(), Some((base, 2 * MIB)));
+        session.set_heap_size(0).unwrap();
+        assert_eq!(session.heap_region(), None);
+        assert_eq!(session.set_heap_size(2 * MIB), Ok(base));
+    }
+
+    #[test]
     fn process_session_provider_rejects_unbound_or_not_ready_allocations() {
         use crate::guest_thread_resources::GuestThreadLocalRegionRegistry;
 
