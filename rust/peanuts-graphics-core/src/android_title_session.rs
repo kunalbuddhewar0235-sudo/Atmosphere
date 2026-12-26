@@ -323,6 +323,35 @@ pub fn trim_cached_guest_memory(session_handle: u64) -> Result<u64, i32> {
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
+/// Apply a shared-envelope CPU backing limit without revoking live guest pages.
+pub fn set_guest_memory_backing_budget(
+    session_handle: u64,
+    requested_bytes: u64,
+) -> Result<(u64, u64, u64), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.set_guest_memory_backing_budget(requested_bytes)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Query resident guest CPU backing for dynamic CPU/GPU budget coordination.
+pub fn guest_memory_committed_bytes(session_handle: u64) -> Result<u64, i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.guest_memory_committed_bytes()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
 /// Copy a readable range from a live title's process-owned GuestMemory.
 /// The registry mutex serializes this snapshot against the bounded CPU slice
 /// and process teardown; the revision is captured with the copied bytes.

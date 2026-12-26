@@ -29,9 +29,8 @@ pub const SYSTEM_POOL_LIMIT_BYTES: u64 = 48 * 1024 * 1024;
 pub const SYSTEM_CORE_TARGET_BYTES: u64 = 12 * 1024 * 1024;
 pub const SYSTEM_MOD_ASSET_HEAP_BYTES: u64 = 32 * 1024 * 1024;
 pub const SYSTEM_METADATA_RESERVE_BYTES: u64 = 4 * 1024 * 1024;
-/// Split dynamic resident Application backing between guest CPU pages and Vulkan
-/// staging/device resources. Both share the same host-available budget.
-pub const APPLICATION_GPU_BACKING_SHARE_PERCENT: u64 = 50;
+/// Upper bound for the renderer's transient vertex/index/UBO staging allocation.
+pub const RENDERER_STAGING_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
 pub const TEMPORARY_BORROW_LIMIT_BYTES: u64 = 10 * 1024 * 1024;
 
 pub const POOL_PLAN_FLAG_LOW_MEMORY: u32 = 1 << 0;
@@ -79,23 +78,38 @@ pub struct MemoryPoolPlan {
     pub flags: u32,
 }
 
-/// Compute the share of the resident Application budget available to Vulkan
-/// backing. This is a host-RAM policy, not the Switch guest GPU VA limit.
-pub fn application_gpu_backing_limit_bytes(plan: MemoryPoolPlan) -> u64 {
+/// Compute the Vulkan backing allowance from the *remaining* Application
+/// envelope after CPU-committed guest pages and the renderer's bounded staging
+/// reservation. This avoids a fixed CPU/GPU percentage split while ensuring
+/// the two independent allocators cannot spend the same host bytes.
+pub fn application_gpu_backing_limit_bytes(
+    plan: MemoryPoolPlan,
+    cpu_committed_bytes: u64,
+    renderer_reserved_bytes: u64,
+) -> u64 {
     if plan.status != MemoryPoolPlanStatus::Ready.code() {
         return 0;
     }
-    let requested = plan.application_pool_limit_bytes
-        .saturating_mul(APPLICATION_GPU_BACKING_SHARE_PERCENT)
-        / 100;
-    requested - (requested % MEMORY_POOL_PAGE_SIZE)
+    let remaining = plan.application_pool_limit_bytes
+        .saturating_sub(cpu_committed_bytes)
+        .saturating_sub(renderer_reserved_bytes);
+    remaining - (remaining % MEMORY_POOL_PAGE_SIZE)
 }
 
-/// Compute the matching resident allowance for CPU-backed guest pages. The
-/// CPU and GPU shares always sum to the dynamic Application backing envelope.
-pub fn application_cpu_backing_limit_bytes(plan: MemoryPoolPlan) -> u64 {
-    plan.application_pool_limit_bytes
-        .saturating_sub(application_gpu_backing_limit_bytes(plan))
+/// Compute the CPU guest-page ceiling from the same shared Application
+/// envelope after subtracting live Vulkan allocations and renderer staging.
+pub fn application_cpu_backing_limit_bytes(
+    plan: MemoryPoolPlan,
+    gpu_committed_bytes: u64,
+    renderer_reserved_bytes: u64,
+) -> u64 {
+    if plan.status != MemoryPoolPlanStatus::Ready.code() {
+        return 0;
+    }
+    let remaining = plan.application_pool_limit_bytes
+        .saturating_sub(gpu_committed_bytes)
+        .saturating_sub(renderer_reserved_bytes);
+    remaining - (remaining % MEMORY_POOL_PAGE_SIZE)
 }
 
 /// Calculate the three-pool limits from a fresh Android memory observation.
@@ -515,7 +529,7 @@ pub fn abi_self_check() -> bool {
         && SYSTEM_CORE_TARGET_BYTES + SYSTEM_MOD_ASSET_HEAP_BYTES
             + SYSTEM_METADATA_RESERVE_BYTES == SYSTEM_POOL_LIMIT_BYTES
         && TEMPORARY_BORROW_LIMIT_BYTES == 10 * 1024 * 1024
-        && APPLICATION_GPU_BACKING_SHARE_PERCENT == 50
+        && RENDERER_STAGING_RESERVE_BYTES == 16 * 1024 * 1024
 }
 
 #[cfg(test)]
@@ -530,6 +544,37 @@ mod tests {
             low_memory: false,
             low_ram_device: false,
         }
+    }
+
+    #[test]
+    fn gpu_backing_uses_remaining_application_envelope_without_fixed_split() {
+        let plan = calculate_memory_pool_plan(
+            sample(8 * 1024 * 1024 * 1024, 5 * 1024 * 1024 * 1024),
+            true,
+        );
+        let cpu_committed = 700 * 1024 * 1024;
+        let renderer_reserve = RENDERER_STAGING_RESERVE_BYTES;
+        let expected = plan.application_pool_limit_bytes - cpu_committed - renderer_reserve;
+        assert_eq!(
+            application_gpu_backing_limit_bytes(plan, cpu_committed, renderer_reserve),
+            expected - expected % MEMORY_POOL_PAGE_SIZE,
+        );
+    }
+
+    #[test]
+    fn gpu_backing_fails_closed_when_cpu_and_renderer_consume_the_application_envelope() {
+        let plan = calculate_memory_pool_plan(
+            sample(8 * 1024 * 1024 * 1024, 5 * 1024 * 1024 * 1024),
+            true,
+        );
+        assert_eq!(
+            application_gpu_backing_limit_bytes(
+                plan,
+                plan.application_pool_limit_bytes,
+                RENDERER_STAGING_RESERVE_BYTES,
+            ),
+            0,
+        );
     }
 
     #[test]
@@ -752,25 +797,34 @@ mod tests {
     }
 
     #[test]
-    fn cpu_and_gpu_resident_shares_never_exceed_the_dynamic_application_envelope() {
+    fn failed_memory_sample_produces_no_gpu_backing_allowance() {
+        let plan = calculate_memory_pool_plan(sample(0, 0), true);
+        assert_eq!(application_gpu_backing_limit_bytes(plan, 0, RENDERER_STAGING_RESERVE_BYTES), 0);
+    }
+
+    #[test]
+    fn cpu_and_gpu_limits_are_symmetric_residuals_of_one_envelope() {
         let plan = calculate_memory_pool_plan(
             sample(8 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024),
             true,
         );
-        assert_eq!(plan.status, 0);
-        let cpu = application_cpu_backing_limit_bytes(plan);
-        let gpu = application_gpu_backing_limit_bytes(plan);
-        assert_eq!(cpu + gpu, plan.application_pool_limit_bytes);
-        assert_eq!(cpu % MEMORY_POOL_PAGE_SIZE, 0);
-        assert_eq!(gpu % MEMORY_POOL_PAGE_SIZE, 0);
-        assert!(cpu > 0 && gpu > 0);
+        let cpu = application_cpu_backing_limit_bytes(plan, 128 * 1024 * 1024, RENDERER_STAGING_RESERVE_BYTES);
+        let gpu = application_gpu_backing_limit_bytes(plan, 256 * 1024 * 1024, RENDERER_STAGING_RESERVE_BYTES);
+        assert_eq!(cpu, plan.application_pool_limit_bytes - 128 * 1024 * 1024 - RENDERER_STAGING_RESERVE_BYTES);
+        assert_eq!(gpu, plan.application_pool_limit_bytes - 256 * 1024 * 1024 - RENDERER_STAGING_RESERVE_BYTES);
+        assert_eq!(application_cpu_backing_limit_bytes(plan, u64::MAX, 0), 0);
     }
 
     #[test]
-    fn failed_memory_sample_produces_no_gpu_backing_allowance() {
-        let plan = calculate_memory_pool_plan(sample(0, 0), true);
-        assert_eq!(application_gpu_backing_limit_bytes(plan), 0);
-        assert_eq!(application_cpu_backing_limit_bytes(plan), 0);
+    fn gpu_budget_is_page_aligned_and_saturates_at_zero() {
+        let plan = calculate_memory_pool_plan(
+            sample(8 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024),
+            true,
+        );
+        let budget = application_gpu_backing_limit_bytes(plan, 128 * 1024 * 1024, RENDERER_STAGING_RESERVE_BYTES);
+        assert_eq!(budget % MEMORY_POOL_PAGE_SIZE, 0);
+        assert!(budget < plan.application_pool_limit_bytes);
+        assert_eq!(application_gpu_backing_limit_bytes(plan, u64::MAX, 0), 0);
     }
 
     #[test]

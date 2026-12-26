@@ -527,6 +527,16 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    /// Return resident guest CPU backing committed by this authenticated title.
+    pub fn guest_memory_committed_bytes(
+        &self,
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.guest_memory_committed_bytes(&self.token)?)
+    }
+
     pub fn guest_memory_revision(
         &self,
         guest_address: u64,

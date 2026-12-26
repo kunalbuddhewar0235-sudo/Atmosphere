@@ -1414,6 +1414,11 @@ mod android {
                 .map(|manager| manager.set_budget_bytes(requested_bytes))
         }
 
+        /// Current committed Vulkan backing bytes for the active guest GPU allocator.
+        pub fn guest_gpu_memory_used_bytes(&self) -> Option<u64> {
+            self.gpu_memory_manager.as_ref().map(|manager| manager.stats().used_bytes)
+        }
+
         /// Creates or replaces the window swapchain and its image views.
         ///
         /// FIFO is selected explicitly so the presentation queue applies the

@@ -160,7 +160,7 @@ pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMe
         total_memory_bytes: pool.total_memory_bytes,
         available_memory_bytes: pool.available_memory_bytes,
         host_reserve_bytes: pool.host_reserve_bytes,
-        guest_memory_budget_bytes: crate::memory_pools::application_cpu_backing_limit_bytes(pool),
+        guest_memory_budget_bytes: crate::memory_pools::application_cpu_backing_limit_bytes(pool, 0, crate::memory_pools::RENDERER_STAGING_RESERVE_BYTES),
         effective_cap_bytes: MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
         absolute_cap_bytes: MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
         flags: pool.flags,
@@ -263,6 +263,8 @@ mod tests {
                 },
                 true,
             ),
+            0,
+            crate::memory_pools::RENDERER_STAGING_RESERVE_BYTES,
         );
         assert_eq!(plan.guest_memory_budget_bytes, total_backing);
     }
@@ -279,7 +281,13 @@ mod tests {
         assert_eq!(plan.status, 0);
         assert_eq!(plan.host_reserve_bytes, MAXIMUM_HOST_RESERVE_BYTES);
         assert_eq!(plan.absolute_cap_bytes, 3285 * 1024 * 1024);
-        assert_eq!(plan.guest_memory_budget_bytes, 370 * 1024 * 1024);
+        let available_for_application = plan.available_memory_bytes
+            - plan.host_reserve_bytes
+            - crate::memory_pools::APPLET_POOL_GAMEPLAY_BYTES
+            - crate::memory_pools::SYSTEM_POOL_LIMIT_BYTES;
+        let expected = available_for_application
+            - crate::memory_pools::RENDERER_STAGING_RESERVE_BYTES;
+        assert_eq!(plan.guest_memory_budget_bytes, expected);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }
 
@@ -299,7 +307,8 @@ mod tests {
             - crate::memory_pools::SYSTEM_POOL_LIMIT_BYTES;
         let combined = remaining.min(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
         let combined = combined - (combined % GUEST_MEMORY_PAGE_SIZE);
-        let expected = combined - (combined / 2);
+        let expected = combined.saturating_sub(crate::memory_pools::RENDERER_STAGING_RESERVE_BYTES)
+            & !(GUEST_MEMORY_PAGE_SIZE - 1);
         assert_eq!(plan.status, 0);
         assert_eq!(plan.host_reserve_bytes, expected_reserve);
         assert_eq!(plan.guest_memory_budget_bytes, expected);
@@ -349,7 +358,11 @@ mod tests {
     fn u64_limit_samples_do_not_overflow_reserve_or_budget_arithmetic() {
         let plan = calculate_guest_memory_budget(sample(u64::MAX, u64::MAX, 0));
         assert_eq!(plan.status, GuestMemoryBudgetStatus::Ready.code());
-        assert_eq!(plan.guest_memory_budget_bytes, SWITCH_STANDARD_APPLICATION_POOL_BYTES / 2);
+        assert_eq!(
+            plan.guest_memory_budget_bytes,
+            SWITCH_STANDARD_APPLICATION_POOL_BYTES
+                - crate::memory_pools::RENDERER_STAGING_RESERVE_BYTES,
+        );
         assert_eq!(plan.absolute_cap_bytes, SWITCH_STANDARD_APPLICATION_POOL_BYTES);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }

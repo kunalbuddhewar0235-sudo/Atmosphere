@@ -288,6 +288,22 @@ impl VerifiedGroupedBaseTitle {
     pub fn selected_update(&self) -> Option<&(u32, TitlePackageEntry)> {
         self.update_entries.last()
     }
+
+    /// Orphaned update/DLC packages remain visible but cannot launch without a base.
+    pub fn is_launchable(&self) -> bool {
+        self.base_entry.is_some()
+    }
+
+    /// Return the highest verified version for a DLC index.
+    pub fn selected_dlc(&self, index: u32) -> Option<&(u32, u32, TitlePackageEntry)> {
+        self.dlc_entries.iter().filter(|(dlc_index, _, _)| *dlc_index == index)
+            .max_by_key(|(_, version, _)| *version)
+    }
+
+    /// Sorted DLC indices, de-duplicated for AOC service reporting.
+    pub fn installed_dlc_indices(&self) -> impl Iterator<Item = u32> + '_ {
+        self.dlc_entries.iter().map(|(index, _, _)| *index)
+    }
 }
 
 /// Reconcile packages using only identities already authenticated by the
@@ -447,6 +463,22 @@ mod tests {
         assert_eq!(group.dlc_entries[0].0, 1);
         assert_eq!(group.dlc_entries[0].2.filename, "dlc-one-new.nsp");
         assert_eq!(group.dlc_entries[1].0, 2);
+    }
+
+    #[test]
+    fn verified_group_exposes_launchability_and_highest_dlc_version() {
+        let base = 0x0100_DCA0_064A_6000;
+        let entries = vec![
+            verified_package(base | 0x1002, TitleContentKind::Dlc, 1, "dlc-two-old.nsp"),
+            verified_package(base | 0x1002, TitleContentKind::Dlc, 4, "dlc-two-new.nsp"),
+            verified_package(base, TitleContentKind::BaseGame, 0, "base.nsp"),
+        ];
+        let groups = group_verified_titles(&entries);
+        let group = &groups[0];
+        assert!(group.is_launchable());
+        assert_eq!(group.selected_dlc(2).map(|(_, version, entry)| (*version, entry.filename.as_str())),
+            Some((4, "dlc-two-new.nsp")));
+        assert_eq!(group.installed_dlc_indices().collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]
