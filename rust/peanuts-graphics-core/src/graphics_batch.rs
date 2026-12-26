@@ -623,7 +623,7 @@ mod tests {
             flags: 0,
             divisor: 0,
             guest_gpu_address: 0x1000,
-            required_bytes: if indexed { 36 } else { 36 },
+            required_bytes: 36,
         };
         let attribute = GraphicsVertexAttributePayload {
             attribute_index: 0,
