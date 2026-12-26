@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <cctype>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -10,6 +11,14 @@ namespace {
 std::string ver(uint32_t v){std::ostringstream s;s<<VK_VERSION_MAJOR(v)<<"."<<VK_VERSION_MINOR(v)<<"."<<VK_VERSION_PATCH(v);return s.str();}
 std::string esc(const char*p){std::string o;if(p)for(unsigned char c:std::string(p)){if(c=='"'||c=='\\'){o+='\\';o+=char(c);}else if(c>=32)o+=char(c);}return o;}
 bool has(const std::vector<VkExtensionProperties>&v,const char*n){return std::any_of(v.begin(),v.end(),[n](const auto&e){return std::string(e.extensionName)==n;});}
+bool contains_icase(std::string value, const std::string& needle) {
+    std::transform(value.begin(), value.end(), value.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string lower_needle = needle;
+    std::transform(lower_needle.begin(), lower_needle.end(), lower_needle.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value.find(lower_needle) != std::string::npos;
+}
 }
 extern "C" JNIEXPORT jstring JNICALL Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_query(JNIEnv*env,jobject){
  uint32_t loader=VK_API_VERSION_1_0;auto ev=reinterpret_cast<PFN_vkEnumerateInstanceVersion>(vkGetInstanceProcAddr(VK_NULL_HANDLE,"vkEnumerateInstanceVersion"));if(ev)ev(&loader);
@@ -326,7 +335,27 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_activateCustomTurnipForSh
             }
         }
     }
+    const std::string deviceName = properties.deviceName;
+    const bool adreno810 = properties.vendorID == 0x5143 &&
+        contains_icase(deviceName, "adreno") && contains_icase(deviceName, "810");
+    const bool turnip = contains_icase(driverName, "turnip") ||
+        contains_icase(driverInfo, "turnip") ||
+        contains_icase(driverName, "freedreno") ||
+        contains_icase(driverInfo, "freedreno");
+    const bool api13 = properties.apiVersion >= VK_API_VERSION_1_3;
     destroyInstance(instance, nullptr);
+
+    if (!adreno810 || !turnip || !api13) {
+        dlclose(loader);
+        std::ostringstream rejected;
+        rejected << "{\\"ok\\":false,\\"stage\\":\\"customDriverRejected\\","
+                 << "\\"deviceName\\":\\"" << esc(deviceName.c_str())
+                 << "\\",\\"driverName\\":\\"" << esc(driverName.c_str())
+                 << "\\",\\"driverInfo\\":\\"" << esc(driverInfo.c_str())
+                 << "\\",\\"apiVersion\\":\\"" << ver(properties.apiVersion)
+                 << "\\",\\"reason\\":\\"A059 custom Turnip activation requires Qualcomm Adreno 810, Vulkan 1.3+, and Turnip driver properties\\"}";
+        return env->NewStringUTF(rejected.str().c_str());
+    }
 
     // Keep the custom loader handle resident for the lifetime of the process so
     // VulkanAndroidDevice instances never observe a dlclose()d proc table.
@@ -336,12 +365,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_activateCustomTurnipForSh
     g_custom_driver_lib = libraryName;
     peanuts_android_shell_set_vulkan_loader(reinterpret_cast<const void*>(gipa), 1);
 
-    const bool turnip = driverName.find("Turnip") != std::string::npos ||
-        driverName.find("turnip") != std::string::npos ||
-        driverInfo.find("Turnip") != std::string::npos ||
-        driverInfo.find("turnip") != std::string::npos ||
-        driverName.find("freedreno") != std::string::npos ||
-        driverInfo.find("freedreno") != std::string::npos;
     std::ostringstream output;
     output << "{\"ok\":true,\"loader\":\"adrenotools-custom-turnip\",\"deviceName\":\""
            << esc(properties.deviceName) << "\",\"driverName\":\"" << esc(driverName.c_str())
