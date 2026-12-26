@@ -2289,7 +2289,7 @@ mod tests {
         );
 
         assert_eq!(
-            checked_data_region(&vec![0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE + 8],
+            checked_data_region(&[0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE + 8],
                 FS_ACCESS_CONTROL_DATA_HEADER_SIZE as u32, 0)
                 .err(),
             Some(NpdmError::InvalidFsAccessControlLayout)
