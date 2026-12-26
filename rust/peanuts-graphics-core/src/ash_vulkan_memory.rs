@@ -1412,7 +1412,9 @@ mod tests {
         let mut allocator = VulkanFreeRangeAllocator::new(1024);
         let a = allocator.allocate_range(128, 64).unwrap();
         let b = allocator.allocate_range(96, 128).unwrap();
-        let c = allocator.allocate_range(256, 32).unwrap();
+        // 224 is not aligned to 64, so this request intentionally leaves
+        // a 32-byte prefix and validates the three-way split.
+        let c = allocator.allocate_range(256, 64).unwrap();
         assert_eq!((a, b, c), (0, 128, 256));
         assert!(allocator.partition_is_valid());
 

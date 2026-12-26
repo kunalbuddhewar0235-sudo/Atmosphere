@@ -171,10 +171,17 @@ impl ResourceRegistry {
             reserve_vec(&mut state.slots, 1)?;
             state.slots.len()
         };
-        let generation = state.slots[index].generation;
-        if generation == 0 || state.slots[index].record.is_some() {
-            return Err(STATUS_STALE_ID);
-        }
+        // New slots have generation 1 and are not in the vector until the
+        // allocation-free publish section below. Only reused slots may be read.
+        let generation = if reuse_index.is_some() {
+            let slot = state.slots.get(index).ok_or(STATUS_STALE_ID)?;
+            if slot.generation == 0 || slot.record.is_some() {
+                return Err(STATUS_STALE_ID);
+            }
+            slot.generation
+        } else {
+            1
+        };
 
         // From here onward every operation is allocation-free.
         if let Some(free_index) = reuse_index {
