@@ -25,6 +25,29 @@ pub const SWITCH_STANDARD_APPLET_POOL_BYTES_NO_TRACE: u64 =
 pub const SWITCH_STANDARD_APPLET_POOL_BYTES_WITH_TRACE: u64 =
     SWITCH_STANDARD_APPLET_POOL_BYTES_NO_TRACE - SWITCH_KTRACE_BUFFER_BYTES;
 
+/// Residual DRAM envelope after the standard ApplicationPool and the
+/// Atmosphere 23+ AppletPool. This is a conservative System+reserved budget
+/// envelope for Peanut's three-pool accounting, NOT the exact kernel SystemPool:
+/// firmware carveouts, management regions and early reservations are contained
+/// within this remainder and must not be exposed as title memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchMemoryPoolLayout {
+    pub application_pool_bytes: u64,
+    pub applet_pool_bytes: u64,
+    pub system_and_reserved_pool_bytes: u64,
+}
+
+pub const fn switch_standard_memory_pool_layout(ktrace_enabled: bool) -> SwitchMemoryPoolLayout {
+    let applet_pool_bytes = switch_standard_applet_pool_bytes(ktrace_enabled);
+    SwitchMemoryPoolLayout {
+        application_pool_bytes: SWITCH_STANDARD_APPLICATION_POOL_BYTES,
+        applet_pool_bytes,
+        system_and_reserved_pool_bytes: SWITCH_STANDARD_DRAM_BYTES
+            - SWITCH_STANDARD_APPLICATION_POOL_BYTES
+            - applet_pool_bytes,
+    }
+}
+
 /// Upstream defines MainMemorySizeMax as 8 GiB for memory-layout sizing, but the
 /// standard Switch 1 runtime configuration exposed to titles is 4 GiB DRAM.
 pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = SWITCH_STANDARD_DRAM_BYTES;
@@ -220,6 +243,20 @@ mod tests {
         assert_eq!(SWITCH_NONSECURE_SYSTEM_POOL_FW16_MINIMUM_BYTES, 0x2C04000);
         assert_eq!(SWITCH_PAGE_HEAP_BLOCK_SIZES_BYTES[0], 4 * 1024);
         assert_eq!(SWITCH_PAGE_HEAP_BLOCK_SIZES_BYTES[6], 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn three_pool_envelope_partitions_standard_four_gib_without_exposing_reserved_ram() {
+        let normal = switch_standard_memory_pool_layout(false);
+        assert_eq!(normal.application_pool_bytes, 3285 * 1024 * 1024);
+        assert_eq!(normal.applet_pool_bytes, 467 * 1024 * 1024);
+        assert_eq!(normal.system_and_reserved_pool_bytes, 344 * 1024 * 1024);
+        assert_eq!(normal.application_pool_bytes + normal.applet_pool_bytes + normal.system_and_reserved_pool_bytes, SWITCH_STANDARD_DRAM_BYTES);
+
+        let tracing = switch_standard_memory_pool_layout(true);
+        assert_eq!(tracing.applet_pool_bytes, 451 * 1024 * 1024);
+        assert_eq!(tracing.system_and_reserved_pool_bytes, 360 * 1024 * 1024);
+        assert_eq!(tracing.application_pool_bytes + tracing.applet_pool_bytes + tracing.system_and_reserved_pool_bytes, SWITCH_STANDARD_DRAM_BYTES);
     }
 
     #[test]
