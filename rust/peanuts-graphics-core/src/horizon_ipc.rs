@@ -3107,8 +3107,8 @@ fn parse_hipc_request(
         let word0 = u64::from(read_u32(bytes, cursor)?);
         let word1 = u64::from(read_u32(bytes, cursor.checked_add(4)?)?);
         let address = word1
-            | ((word0 << 20) & 0x0F00_0000_00)
-            | ((word0 << 30) & 0x7000_0000_00);
+            | ((word0 << 20) & 0x000F_0000_0000)
+            | ((word0 << 30) & 0x0070_0000_0000);
         // Pointer0: 4-bit index, reserved bits 4..5 and 9..11,
         // 7 high address bits, and a 16-bit size.
         if (word0 as u32) & 0x0E30 != 0 {
