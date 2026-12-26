@@ -79,7 +79,7 @@ use peanuts_graphics_core::memory_pools::{
     application_cpu_backing_limit_bytes, application_gpu_backing_limit_bytes,
     calculate_memory_pool_plan, clear_active_memory_pools, configure_active_memory_pools,
     set_active_application_usage, set_active_applet_usage,
-    MemoryPoolSample, RENDERER_STAGING_RESERVE_BYTES,
+    active_application_reserved_bytes, MemoryPoolSample, RENDERER_STAGING_RESERVE_BYTES,
 };
 
 #[cfg(target_os = "android")]
@@ -1124,9 +1124,10 @@ fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64
         clear_active_memory_pools();
     }
     let gpu_committed_bytes = gpu.guest_gpu_memory_used_bytes().unwrap_or(0);
+    let auxiliary_application_bytes = active_application_reserved_bytes();
     let requested_cpu = application_cpu_backing_limit_bytes(
         plan,
-        gpu_committed_bytes,
+        gpu_committed_bytes.saturating_add(auxiliary_application_bytes),
         RENDERER_STAGING_RESERVE_BYTES,
     );
     let committed_cpu_bytes = match set_guest_memory_backing_budget(session_handle, requested_cpu) {
@@ -1151,7 +1152,7 @@ fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64
     };
     let requested_gpu = application_gpu_backing_limit_bytes(
         plan,
-        committed_cpu_bytes,
+        committed_cpu_bytes.saturating_add(active_application_reserved_bytes()),
         RENDERER_STAGING_RESERVE_BYTES,
     );
     if let Some(applied) = gpu.set_guest_gpu_memory_budget(requested_gpu) {
@@ -1605,7 +1606,7 @@ pub fn android_main(app: AndroidApp) {
                                     .unwrap_or(0);
                                 let guest_gpu_budget = application_gpu_backing_limit_bytes(
                                     memory_plan,
-                                    cpu_committed_bytes,
+                                    cpu_committed_bytes.saturating_add(active_application_reserved_bytes()),
                                     RENDERER_STAGING_RESERVE_BYTES,
                                 );
                                 if memory_plan.status == 0 && guest_gpu_budget >= 4096 {
@@ -1843,7 +1844,7 @@ pub fn android_main(app: AndroidApp) {
                             let plan = calculate_memory_pool_plan(current_memory_pool_sample(), true);
                             let requested = application_gpu_backing_limit_bytes(
                                 plan,
-                                0,
+                                active_application_reserved_bytes(),
                                 RENDERER_STAGING_RESERVE_BYTES,
                             );
                             let _ = active._gpu.set_guest_gpu_memory_budget(requested);

@@ -369,6 +369,15 @@ pub fn set_active_applet_usage(
         .transpose()
 }
 
+/// Return the bytes held by independent Application-pool RAII leases.
+pub fn active_application_reserved_bytes() -> u64 {
+    active_memory_pool_manager_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map_or(0, MemoryPoolManager::application_reserved_bytes)
+}
+
 /// Reserve memory in the active process-wide pool. `Ok(None)` means Android
 /// has not supplied a valid memory sample; a configured limit is enforced.
 pub fn reserve_active_memory_pool(
@@ -452,6 +461,10 @@ impl MemoryPoolManager {
 
     pub fn snapshot(&self) -> MemoryPoolSnapshot {
         self.lock().snapshot()
+    }
+
+    pub fn application_reserved_bytes(&self) -> u64 {
+        self.lock().application_reserved_bytes
     }
 
     /// Reserve bytes from one pool. The returned lease releases the reservation
