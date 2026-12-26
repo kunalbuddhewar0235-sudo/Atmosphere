@@ -15,7 +15,7 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 /// Missing, empty, non-regular and oversized files are cache misses.
 pub fn load_bounded(path: &Path, maximum_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
     if maximum_bytes == 0 { return Ok(None); }
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
