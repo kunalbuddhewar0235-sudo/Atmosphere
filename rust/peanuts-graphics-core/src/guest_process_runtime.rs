@@ -59,6 +59,8 @@ pub struct GuestProcessRuntime {
 impl GuestProcessRuntime {
     /// Load a bounded static ELF and transfer its memory into a persistent
     /// process before publishing the bootstrap thread.
+    // Keep fetch_update for the crate's Rust 1.89 MSRV.
+    #[allow(deprecated)]
     pub fn from_static_elf(image: &[u8], process_memory_budget: u64)
         -> Result<Self, GuestProcessRuntimeError>
     {
