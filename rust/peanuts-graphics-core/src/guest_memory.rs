@@ -167,6 +167,10 @@ impl Clone for GuestMemory {
 }
 
 impl GuestMemory {
+    /// Create a bounded logical guest address space without eagerly reserving RAM.
+    /// Initial physical backing is capped at 800 MiB (or the smaller logical
+    /// budget); the authenticated title's adaptive memory-pressure path may
+    /// raise it later, never beyond this address space's hard logical limit.
     pub fn new(budget_bytes: u64) -> Result<Self, MemoryError> {
         if budget_bytes == 0 { return Err(MemoryError::InvalidInput); }
         if budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES {
