@@ -1014,7 +1014,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    selectedPackageSizeBytes=meta.second
    revalidateRestoredPackageAsync(uri)
   }
-  gameLibraryTreeUri?.let{tree->scanGameLibraryFolderAsync(tree)}
+  if(gameLibraryTreeUri!=null||updateLibraryTreeUri!=null||dlcLibraryTreeUri!=null)scanGameLibraryFoldersAsync()
   selectedTurnipLibraryName=packagePrefs.getString(TURNIP_LIB_NAME_KEY,"").orEmpty()
   val activeDisplay = runCatching {
    if (android.os.Build.VERSION.SDK_INT >= 30) display
@@ -2523,7 +2523,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     folderGames=emptyList()
     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(GAME_FOLDER_URI_KEY).apply()
     PeanutsLogStore.info("Cleared game library folder selection")
-    refreshSwitchHome()
+    scanGameLibraryFoldersAsync()
    },
    onSelectUpdatesFolder={openLibraryFolderPicker(9070,"Updates")},
    onClearUpdatesFolder={
