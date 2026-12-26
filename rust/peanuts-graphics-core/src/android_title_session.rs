@@ -1035,6 +1035,7 @@ pub fn title_guest_gpu_memory_revision(
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
+#[allow(deprecated)] // fetch_update remains available on the crate's Rust 1.89 MSRV.
 fn next_session_handle() -> Option<u64> {
     NEXT_SESSION_HANDLE
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
