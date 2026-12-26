@@ -229,7 +229,7 @@ pub(crate) fn scalar_add(
         // subnormal quantum. No rounding or underflow flag is needed.
         let subnormal_exponent = minimum_exponent - fraction_bits as i32;
         let shift = base_exponent - subnormal_exponent;
-        if shift < 0 || shift >= 128 {
+        if !(0..128).contains(&shift) {
             return Err(ScalarAddError::UnsupportedElementWidth);
         }
         let fraction = magnitude << shift as u32;
@@ -1311,6 +1311,7 @@ pub(crate) fn scalar_min_max_number(
 
 /// Errors for bounded scalar signed/unsigned integer-to-floating conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // Each unsupported field names the architectural constraint that rejected conversion.
 pub(crate) enum ScalarIntToFpError {
     UnsupportedIntegerWidth,
     UnsupportedElementWidth,
