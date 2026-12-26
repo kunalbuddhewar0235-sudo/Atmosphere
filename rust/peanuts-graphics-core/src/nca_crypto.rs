@@ -197,8 +197,8 @@ fn decrypt_xts_sector(
     tweak.copy_from_slice(&tweak_block);
 
     for (ciphertext_block, plaintext_block) in encrypted
-        .chunks_exact(AES_BLOCK_SIZE)
-        .zip(plaintext.chunks_exact_mut(AES_BLOCK_SIZE))
+        .as_chunks::<AES_BLOCK_SIZE>().0.iter()
+        .zip(plaintext.as_chunks_mut::<AES_BLOCK_SIZE>().0.iter_mut())
     {
         let mut block = Array::from([0u8; AES_BLOCK_SIZE]);
         for index in 0..AES_BLOCK_SIZE {
@@ -387,8 +387,8 @@ pub(crate) fn encrypt_nca2_header_for_test(
         tweak.copy_from_slice(&tweak_block);
 
         for (plain, cipher_text) in plaintext[offset..offset + NCA_HEADER_SECTOR_SIZE]
-            .chunks_exact(AES_BLOCK_SIZE)
-            .zip(encrypted[offset..offset + NCA_HEADER_SECTOR_SIZE].chunks_exact_mut(AES_BLOCK_SIZE))
+            .as_chunks::<AES_BLOCK_SIZE>().0.iter()
+            .zip(encrypted[offset..offset + NCA_HEADER_SECTOR_SIZE].as_chunks_mut::<AES_BLOCK_SIZE>().0.iter_mut())
         {
             let mut block = Array::from([0u8; AES_BLOCK_SIZE]);
             for index in 0..AES_BLOCK_SIZE {
@@ -431,8 +431,8 @@ mod tests {
         tweak_cipher.encrypt_block(&mut tweak_block);
         let mut tweak = [0u8; AES_BLOCK_SIZE];
         tweak.copy_from_slice(&tweak_block);
-        for (plain, cipher_text) in plaintext.chunks_exact(AES_BLOCK_SIZE)
-            .zip(ciphertext.chunks_exact_mut(AES_BLOCK_SIZE))
+        for (plain, cipher_text) in plaintext.as_chunks::<AES_BLOCK_SIZE>().0.iter()
+            .zip(ciphertext.as_chunks_mut::<AES_BLOCK_SIZE>().0.iter_mut())
         {
             let mut block = Array::from([0u8; AES_BLOCK_SIZE]);
             for index in 0..AES_BLOCK_SIZE {
