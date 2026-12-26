@@ -1,14 +1,98 @@
 //! Sparse, permission-checked guest virtual memory owned entirely by Rust.
 //! Logical mappings reserve guest address space; 4 KiB host backing pages are
 //! committed lazily on writes, keeping large guest heaps sparse.
-use std::alloc::{alloc, Layout};
+use std::alloc::{alloc, dealloc, Layout};
 use std::collections::{BTreeMap, HashMap};
 use std::ptr::NonNull;
-use std::sync::{Arc, RwLock};
+use std::sync::{atomic::{fence, AtomicUsize, Ordering}, RwLock};
 
 pub const PAGE_SIZE: usize = 4096;
 type GuestBackingPage = Box<[u8; PAGE_SIZE]>;
-type GuestBackingSlot = Arc<RwLock<Option<GuestBackingPage>>>;
+
+struct SharedAllocation<T> {
+    strong: AtomicUsize,
+    value: T,
+}
+
+/// Fallible shared owner for sparse page slots. Slot creation returns an
+/// allocation error before a guest-memory region is published.
+struct FallibleShared<T> {
+    pointer: NonNull<SharedAllocation<T>>,
+}
+
+impl<T> FallibleShared<T> {
+    fn try_new_with(
+        value: T,
+        allocate: impl FnOnce(Layout) -> *mut u8,
+    ) -> Result<Self, T> {
+        let layout = Layout::new::<SharedAllocation<T>>();
+        let Some(pointer) = NonNull::new(allocate(layout).cast::<SharedAllocation<T>>()) else {
+            return Err(value);
+        };
+        // SAFETY: pointer is a fresh allocation with the exact required layout.
+        unsafe {
+            pointer.as_ptr().write(SharedAllocation {
+                strong: AtomicUsize::new(1),
+                value,
+            });
+        }
+        Ok(Self { pointer })
+    }
+
+    fn try_new(value: T) -> Result<Self, T> {
+        Self::try_new_with(value, |layout| unsafe { alloc(layout) })
+    }
+
+    fn as_ptr(&self) -> *const T {
+        // SAFETY: this owner keeps the allocation alive for the returned borrow.
+        unsafe { &self.pointer.as_ref().value as *const T }
+    }
+
+    fn strong_count(owner: &Self) -> usize {
+        owner.pointer.as_ref().strong.load(Ordering::Acquire)
+    }
+}
+
+impl<T> Clone for FallibleShared<T> {
+    fn clone(&self) -> Self {
+        let count = self.pointer.as_ref().strong.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| current.checked_add(1).filter(|next| *next <= isize::MAX as usize),
+        );
+        if count.is_err() {
+            std::process::abort();
+        }
+        Self { pointer: self.pointer }
+    }
+}
+
+impl<T> std::ops::Deref for FallibleShared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: at least one strong owner exists while self is borrowed.
+        unsafe { &self.pointer.as_ref().value }
+    }
+}
+
+impl<T> Drop for FallibleShared<T> {
+    fn drop(&mut self) {
+        // SAFETY: this owner contributes exactly one strong reference.
+        if unsafe { self.pointer.as_ref().strong.fetch_sub(1, Ordering::Release) } == 1 {
+            fence(Ordering::Acquire);
+            unsafe {
+                std::ptr::drop_in_place(std::ptr::addr_of_mut!((*self.pointer.as_ptr()).value));
+                dealloc(self.pointer.as_ptr().cast::<u8>(), Layout::new::<SharedAllocation<T>>());
+            }
+        }
+    }
+}
+
+unsafe impl<T: Send> Send for FallibleShared<T> {}
+unsafe impl<T: Send + Sync> Sync for FallibleShared<T> {}
+
+type GuestBackingSlot = FallibleShared<RwLock<Option<GuestBackingPage>>>;
 /// Maximum number of empty 4 KiB pages retained for reuse (4 MiB).
 /// The cache stays small relative to the title budget and is dropped on
 /// Android memory-pressure notifications.
@@ -176,17 +260,18 @@ impl GuestMemory {
             pages.try_reserve_exact(region.pages.len())
                 .map_err(|_| MemoryError::AllocationFailure)?;
             for slot in &region.pages {
-                let identity = Arc::as_ptr(slot) as usize;
+                let identity = FallibleShared::as_ptr(slot) as usize;
                 let cloned_slot = if let Some(existing) = cloned_slots.get(&identity) {
-                    Arc::clone(existing)
+                    existing.clone()
                 } else {
                     let contents = slot.read()
                         .unwrap_or_else(|error| error.into_inner());
                     let contents = contents.as_ref().map(try_clone_backing_page).transpose()?;
                     // Arc's stable allocator API is infallible; OOM is explicitly
                     // process-fatal, so no surviving map can expose half a clone.
-                    let cloned = Arc::new(RwLock::new(contents));
-                    cloned_slots.insert(identity, Arc::clone(&cloned));
+                    let cloned = FallibleShared::try_new(RwLock::new(contents))
+                        .map_err(|_| MemoryError::AllocationFailure)?;
+                    cloned_slots.insert(identity, cloned.clone());
                     cloned
                 };
                 pages.push(cloned_slot);
@@ -380,7 +465,11 @@ impl GuestMemory {
         let mut pages = Vec::new();
         pages.try_reserve_exact(attribute_page_count)
             .map_err(|_| MemoryError::AllocationFailure)?;
-        pages.resize_with(attribute_page_count, || Arc::new(RwLock::new(None)));
+        for _ in 0..attribute_page_count {
+            let slot = FallibleShared::try_new(RwLock::new(None))
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            pages.push(slot);
+        }
         if !initial_bytes.is_empty() {
             for page_index in first_page..=last_page {
                 let page_start = page_index * PAGE_SIZE;
@@ -393,7 +482,7 @@ impl GuestMemory {
                     Ok(page) => page,
                     Err(error) => {
                         for slot in pages {
-                            if Arc::strong_count(&slot) == 1 {
+                            if FallibleShared::strong_count(&slot) == 1 {
                                 if let Some(staged_page) = slot.write()
                                     .unwrap_or_else(|error| error.into_inner()).take()
                                 {
@@ -952,7 +1041,7 @@ impl GuestMemory {
         let mut released_pages = 0u64;
         for slot in region.pages {
             // The last virtual mapping owns release of the backing page.
-            if Arc::strong_count(&slot) == 1 {
+            if FallibleShared::strong_count(&slot) == 1 {
                 let page = slot.write().unwrap_or_else(|error| error.into_inner()).take();
                 if let Some(page) = page {
                     released_pages = released_pages.saturating_add(1);
@@ -1148,8 +1237,8 @@ impl GuestMemory {
                 if slot.read().unwrap_or_else(|error| error.into_inner()).is_none() {
                     return Ok(false);
                 }
-                if Arc::strong_count(slot) > 1 {
-                    shared_page_ids.push(Arc::as_ptr(slot) as usize);
+                if FallibleShared::strong_count(slot) > 1 {
+                    shared_page_ids.push(FallibleShared::as_ptr(slot) as usize);
                 }
             }
         }
@@ -1162,7 +1251,7 @@ impl GuestMemory {
                 .map_err(|_| MemoryError::AllocationFailure)?;
             for (region_base, region) in &self.regions {
                 if region.pages.iter().any(|slot| {
-                    shared_page_ids.binary_search(&(Arc::as_ptr(slot) as usize)).is_ok()
+                    shared_page_ids.binary_search(&(FallibleShared::as_ptr(slot) as usize)).is_ok()
                 }) {
                     if region.write_version == u64::MAX {
                         return Err(MemoryError::VersionExhausted);
@@ -1404,7 +1493,7 @@ impl GuestMemory {
             self.mapped_bytes = self.mapped_bytes.saturating_sub(region.end - page_base);
             let mut released_pages = 0u64;
             for slot in region.pages {
-                if Arc::strong_count(&slot) == 1 {
+                if FallibleShared::strong_count(&slot) == 1 {
                     let page = slot.write().unwrap_or_else(|error| error.into_inner()).take();
                     if let Some(page) = page {
                         released_pages = released_pages.saturating_add(1);
@@ -1681,10 +1770,10 @@ impl GuestMemory {
             let last = (*region_offset + *len - 1) / PAGE_SIZE;
             for page_index in first..=last {
                 let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-                let id = Arc::as_ptr(slot) as usize;
+                let id = FallibleShared::as_ptr(slot) as usize;
                 touched_page_ids.push(id);
                 if slot.read().unwrap_or_else(|error| error.into_inner()).is_none() {
-                    missing_slots.push((id, Arc::clone(slot)));
+                    missing_slots.push((id, slot.clone()));
                 }
             }
         }
@@ -1698,7 +1787,7 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailure)?;
         for (base, region) in &self.regions {
             if region.pages.iter().any(|slot| {
-                touched_page_ids.binary_search(&(Arc::as_ptr(slot) as usize)).is_ok()
+                touched_page_ids.binary_search(&(FallibleShared::as_ptr(slot) as usize)).is_ok()
             }) {
                 if region.write_version == u64::MAX {
                     return Err(MemoryError::VersionExhausted);
@@ -2444,5 +2533,32 @@ mod tests {
         let mut alias_bytes = [0; 4];
         snapshot.read(0x4000, &mut alias_bytes).unwrap();
         assert_eq!(alias_bytes, [9, 8, 7, 6]);
+    }
+
+    #[test]
+    fn fallible_page_slot_owner_returns_value_when_control_block_allocation_fails() {
+        let value = RwLock::new(Some(Box::new([0x33u8; PAGE_SIZE])));
+        let result = FallibleShared::try_new_with(value, |_layout| core::ptr::null_mut());
+        let value = match result {
+            Ok(_) => panic!("injected page-slot allocation failure unexpectedly succeeded"),
+            Err(value) => value,
+        };
+        assert_eq!(value.read().unwrap().as_ref().unwrap()[0], 0x33);
+    }
+
+    #[test]
+    fn fallible_page_slot_owner_shares_and_drops_exactly_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct DropProbe<'a>(&'a AtomicUsize);
+        impl Drop for DropProbe<'_> {
+            fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
+        }
+        let dropped = AtomicUsize::new(0);
+        let first = FallibleShared::try_new(DropProbe(&dropped)).unwrap();
+        let second = first.clone();
+        drop(first);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        drop(second);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 }
