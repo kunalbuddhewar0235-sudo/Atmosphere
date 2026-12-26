@@ -7451,7 +7451,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    }
    updatesByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedUpdates+=updatesByBase[it]?.size?:0}
    dlcByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedDlc+=dlcByBase[it]?.size?:0}
-   standalone.forEach{pkg->grouped+=GameLibraryItem(uri=pkg.uri,displayName=pkg.cleanName,format=pkg.format,sizeBytes=pkg.sizeBytes,fromFolder=true)}
+   standalone.forEach{pkg->grouped+=GameLibraryItem(uri=pkg.uri,displayName=pkg.cleanName,format=pkg.format,sizeBytes=pkg.sizeBytes,fromFolder=true,verificationStatus=if(pkg.kind=="UNVERIFIED")"UNVERIFIED" else "VERIFIED")}
    val deduped=LinkedHashMap<String,GameLibraryItem>()
    grouped.sortedBy{it.displayName.lowercase(Locale.US)}.forEach{item->
     val sig="${item.displayName.lowercase(Locale.US)}|${item.format}|${item.sizeBytes}"
