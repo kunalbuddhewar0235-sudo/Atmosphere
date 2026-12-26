@@ -402,7 +402,6 @@ pub extern "C" fn peanuts_vram_manager_create_default() -> *mut VramManagerOpaqu
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vram_manager_destroy(manager: *mut VramManagerOpaque) {
     if !manager.is_null() {
         drop(unsafe { Box::from_raw(manager) });
@@ -427,7 +426,6 @@ pub unsafe extern "C" fn peanuts_vram_manager_allocate_id(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vram_manager_track(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
@@ -447,7 +445,6 @@ pub unsafe extern "C" fn peanuts_vram_manager_track(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vram_manager_touch(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
@@ -465,7 +462,6 @@ pub unsafe extern "C" fn peanuts_vram_manager_touch(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vram_manager_set_pinned(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
@@ -483,7 +479,6 @@ pub unsafe extern "C" fn peanuts_vram_manager_set_pinned(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vram_manager_commit_eviction(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
@@ -503,7 +498,6 @@ pub unsafe extern "C" fn peanuts_vram_manager_commit_eviction(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vram_manager_forget(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
@@ -520,7 +514,6 @@ pub unsafe extern "C" fn peanuts_vram_manager_forget(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vram_manager_plan_eviction(
     manager: *mut VramManagerOpaque,
     additional_bytes: u64,
@@ -552,7 +545,6 @@ pub unsafe extern "C" fn peanuts_vram_manager_plan_eviction(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vram_manager_plan_trim(
     manager: *mut VramManagerOpaque,
     target_bytes: u64,
@@ -584,7 +576,6 @@ pub unsafe extern "C" fn peanuts_vram_manager_plan_trim(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vram_manager_get_stats(
     manager: *mut VramManagerOpaque,
     output: *mut VramManagerStatsFfi,
