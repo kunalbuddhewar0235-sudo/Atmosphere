@@ -945,8 +945,10 @@ mod tests {
         ).unwrap();
         assert_eq!(pools.snapshot().total_temporary_borrowed_bytes, 1024);
         borrowed.release();
-        assert_eq!(pools.snapshot().total_temporary_borrowed_bytes, 0);
-        assert_eq!(pools.snapshot().system.used_bytes, 0);
+        let snapshot = pools.snapshot();
+        assert_eq!(snapshot.total_temporary_borrowed_bytes, 0);
+        assert_eq!(snapshot.system.borrowed_bytes, 0);
+        assert_eq!(snapshot.system.used_bytes, SYSTEM_BASE_RESERVED_BYTES);
     }
 
     #[test]
