@@ -1183,7 +1183,9 @@ impl GuestMemory {
         size: usize,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        if size == 0 {
+        if size == 0
+            || (!permissions.read && !permissions.write && !permissions.execute)
+        {
             return Err(MemoryError::InvalidInput);
         }
 
@@ -1291,9 +1293,9 @@ impl GuestMemory {
         size: usize,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        if size == 0
-            || (!permissions.read && !permissions.write && !permissions.execute)
-        {
+        // SVC 0x04 MapMemory marks the source VA NotMapped while the alias is
+        // active; the mapping must be restored only by the paired UnmapMemory.
+        if size == 0 {
             return Err(MemoryError::InvalidInput);
         }
 
@@ -1554,15 +1556,15 @@ impl GuestMemory {
             || source_region.thread_local_page
             || source_region.permission_overrides.len() != 1
             || source_region.permission_locks.len() != 1
-            || source_region.permission_overrides[0] != PermissionRange {
+            || source_region.permission_overrides[0] != (PermissionRange {
                 start: source_offset,
                 end: source_end,
                 permissions: Permissions::default(),
-            }
-            || source_region.permission_locks[0] != LockedRange {
+            })
+            || source_region.permission_locks[0] != (LockedRange {
                 start: source_offset,
                 end: source_end,
-            }
+            })
             || source_region.write_version == u64::MAX
         {
             return Err(MemoryError::PermissionLocked);
@@ -1593,6 +1595,7 @@ impl GuestMemory {
             .ok_or(MemoryError::MissingMapping)?;
         source_region.permission_overrides.clear();
         source_region.permission_locks.clear();
+        source_region.has_shared_page_aliases = false;
         source_region.write_version += 1;
         Ok(())
     }
