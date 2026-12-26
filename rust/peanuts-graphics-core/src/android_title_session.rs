@@ -209,7 +209,6 @@ pub fn last_session_error() -> String {
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_last_error(
     out_ptr: *mut u8,
     out_cap: usize,
@@ -538,7 +537,6 @@ pub fn title_hid_input_snapshot(session_handle: u64) -> Result<HidInputSnapshot,
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_hid_update_key(
     session_handle: u64, device_id: i32, android_key_code: i32,
     pressed: u32, output_mapped: *mut u32,
@@ -1094,7 +1092,6 @@ fn write_create_report(output: &mut PeanutsTitleSessionCreateReport, status: i32
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_guest_memory_budget_plan(
     total_memory_bytes: u64,
     available_memory_bytes: u64,
@@ -1150,7 +1147,6 @@ pub struct PeanutsTitleSessionMemoryPressureReport {
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
     session_handle: u64,
     total_memory_bytes: u64,
@@ -1207,7 +1203,6 @@ pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
     session_handle: u64,
     output_released_bytes: *mut u64,
@@ -1234,7 +1229,6 @@ pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -1315,7 +1309,6 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_create_from_xci_owned_fd_with_memory_sample(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -1568,7 +1561,6 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_create_from_xci_owned_fd(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -1953,7 +1945,6 @@ pub unsafe extern "C" fn peanuts_title_session_guest_memory_revision(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_verify_title_readiness_pfs0_owned_fd(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -2017,7 +2008,6 @@ pub unsafe extern "C" fn peanuts_verify_title_readiness_pfs0_owned_fd(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_verify_title_readiness_xci_owned_fd(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -2082,7 +2072,6 @@ pub unsafe extern "C" fn peanuts_verify_title_readiness_xci_owned_fd(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_add_gpu_va_region(
     session_handle: u64,
     base: u64,
@@ -2103,7 +2092,6 @@ pub unsafe extern "C" fn peanuts_title_session_add_gpu_va_region(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_reserve_gpu_va(
     session_handle: u64,
     pages: u64,
@@ -2130,7 +2118,6 @@ pub unsafe extern "C" fn peanuts_title_session_reserve_gpu_va(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_free_gpu_va(
     session_handle: u64,
     gpu_va: u64,
@@ -2152,7 +2139,6 @@ pub unsafe extern "C" fn peanuts_title_session_free_gpu_va(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_register_gpu_memory(
     session_handle: u64,
     memory_handle: u32,
@@ -2188,7 +2174,6 @@ pub unsafe extern "C" fn peanuts_title_session_register_gpu_memory(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_map_gpu_buffer(
     session_handle: u64,
     memory_handle: u32,
@@ -2212,7 +2197,6 @@ pub unsafe extern "C" fn peanuts_title_session_map_gpu_buffer(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_unmap_gpu_buffer(
     session_handle: u64,
     gpu_va: u64,
@@ -2393,7 +2377,6 @@ pub unsafe extern "C" fn peanuts_title_session_guest_gpu_memory_revision(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_nvdrv_open(
     session_handle: u64,
     device_kind: u32,
@@ -2535,7 +2518,6 @@ pub unsafe extern "C" fn peanuts_title_session_nvdrv_ioctl2(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_nvdrv_close(
     session_handle: u64,
     fd: u32,
@@ -2554,7 +2536,6 @@ pub unsafe extern "C" fn peanuts_title_session_nvdrv_close(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_title_session_stop_and_release(
     session_handle: u64,
 ) -> i32 {
