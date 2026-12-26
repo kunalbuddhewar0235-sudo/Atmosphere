@@ -1110,21 +1110,11 @@ impl GuestMemory {
         if active_permissions != owner_permissions {
             return Err(MemoryError::PermissionDenied);
         }
-        let mut overrides = Vec::new();
-        overrides.try_reserve_exact(1).map_err(|_| MemoryError::AllocationFailure)?;
-        if original_permissions != region.permissions {
-            // The source mapping was validated to have no pre-existing override;
-            // restore the exact original permission over the transfer extent.
-            if owner_permissions != region.permissions {
-                overrides.push(PermissionRange {
-                    start: start_offset,
-                    end: end_offset,
-                    permissions: original_permissions,
-                });
-            }
-        }
+        // Source regions eligible for transfer memory were required to have
+        // no permission overrides or locks before creation; the original base
+        // permission therefore becomes effective again when the range unlocks.
         let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
-        region.permission_overrides = overrides;
+        region.permission_overrides.clear();
         region.permission_locks.clear();
         region.write_version += 1;
         Ok(())
