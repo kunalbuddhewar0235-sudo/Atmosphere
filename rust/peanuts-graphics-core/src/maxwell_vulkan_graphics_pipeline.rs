@@ -52,7 +52,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Hard upper bound for transient vertex/index/UBO staging per draw batch (16 MiB)
-/// to preserve Nothing Phone 3a (A059) memory headroom under the 4 GiB ceiling.
+/// to preserve Nothing Phone 3a (A059) memory headroom under the 3.2 GiB guest ceiling.
 pub const MAX_GRAPHICS_DRAW_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
 /// Minimum buffer-offset alignment inside the shared staging buffer.
 pub const DRAW_STAGING_ALIGNMENT_BYTES: u64 = 16;

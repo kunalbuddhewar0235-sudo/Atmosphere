@@ -43,7 +43,7 @@
 - The Android app still has platform UI/SAF/JNI boundaries; a packaged Rust NativeActivity build does not establish that the entire installed app UI/runtime is already 100% Rust.
 - Physical Nothing Phone 3a execution and sustained GPU/memory/thermal validation remain outstanding. CI compilation does not prove the runtime works on the device.
 - Do not claim Switch-game compatibility or native-resolution/native-frame-cadence performance without measured A059 results. Preserve native game resolution and native frame cadence; do not add resolution downscaling, frame generation or FPS unlocking.
-- Keep the app's conservative usable-memory ceiling at approximately 4 GiB. The authenticated title runtime's current default logical guest-memory budget is 1 GiB; do not silently raise it.
+- Keep the authenticated guest-memory hard ceiling at 3.2 GiB (page-aligned to 3,435,970,560 bytes). The default logical title-memory budget is 800 MiB; guest backing remains lazy and must not be eagerly reserved.
 - Use only lawful homebrew/test fixtures and user-provided content/keys. Do not add proprietary firmware, keys or copyrighted ROMs to the repository or modify user-owned content.
 
 ## Next development phase
@@ -641,3 +641,12 @@ The current diagnostics prove two connected-but-separate halves, not one end-to-
 - **Inherited unrelated behavior to review, not expand:** `peanuts-android-shell/src/lib.rs` contains a performance-core affinity routine. CPU affinity/device tuning is outside Priority 1 and must not be expanded; ensure it does not become a prerequisite or an unconditional policy for the GPU integration gate.
 - No source code behavior was changed in this audit pass. The PR remains draft; no staging merge or post-merge CI is recorded. Next action: trace the JNI session-creation response and ownership handoff, then build one lawful test-only guest fixture that enters via NvDrv GPFIFO and traverses the active-title coordinator, real Vulkan draw recording, accepted queue submission, successful fence wait, output/readback evidence and guest syncpoint completion. Reconcile the module-scope documentation against that verified call path, run exact-head host/native/Android/ARM64 workflows, then merge only after all gates pass.
 - Priority 1 remains the only active priority. Physical A059 verification remains a separate device gate. Preserve native resolution/cadence and the existing 4 GiB hard guest-memory ceiling / 1 GiB default logical title budget; no gameplay or performance claims without device measurements.
+
+
+## Memory budget revision — 2026-12-26
+
+- The absolute guest-memory ceiling is now 3.2 GiB in binary units, rounded down to the largest 4 KiB page boundary: **3,435,970,560 bytes**. The limit is enforced by the adaptive budget planner, authenticated runtime configuration/session creation, and `GuestMemory::new`, so direct memory-owner construction cannot bypass it.
+- The default logical title-memory budget is now **800 MiB** (838,860,800 bytes). Direct/default title creation uses this value. The Android sample-based planner remains availability-aware and can choose a larger startup budget up to the 3.2 GiB hard ceiling after retaining the existing host reserve; the previously recorded A059 sample (1,828 MiB available with a 1 GiB host reserve) yields 804 MiB.
+- Guest memory remains sparse: logical mappings do not eagerly allocate backing pages, backing pages are committed on writes, and the 4 MiB recycled-page cache remains bounded and can be released on memory pressure. A low-memory signal still refuses new title allocations; budget reductions never evict pages that live guest work may reference.
+- **Scope clarification:** this is the guest logical/backing-memory budget, not a process-wide Android RSS limit. Vulkan allocations, image caches, driver bookkeeping, executable/runtime metadata and the Android shell have separate allocators/budgets and must be included in any future whole-process RSS accounting. The existing GPU buffer-manager budget is separate and is not re-labelled as title RAM.
+- Priority 1 remains the only active development priority. No change is made to GPU pipeline scope or the physical A059 verification gate.

@@ -2471,7 +2471,7 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
-        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
+        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 3_435_970_560
         && core::mem::size_of::<PeanutsGuestMemoryBudgetReport>() == 64
         && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 56
         && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40
@@ -2540,7 +2540,9 @@ mod tests {
 
     #[test]
     fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
-        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 4 * 1024 * 1024 * 1024);
+        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 3_435_970_560);
+        assert_eq!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES, 800 * 1024 * 1024);
+        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES % 4096, 0);
         assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
     }
 

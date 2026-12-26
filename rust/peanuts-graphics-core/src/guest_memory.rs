@@ -1,6 +1,7 @@
 //! Sparse, permission-checked guest virtual memory owned entirely by Rust.
 //! Logical mappings reserve guest address space; 4 KiB host backing pages are
 //! committed lazily on writes, keeping large guest heaps sparse.
+use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
@@ -166,6 +167,9 @@ impl Clone for GuestMemory {
 impl GuestMemory {
     pub fn new(budget_bytes: u64) -> Result<Self, MemoryError> {
         if budget_bytes == 0 { return Err(MemoryError::InvalidInput); }
+        if budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES {
+            return Err(MemoryError::BudgetExceeded);
+        }
         // Small unit-test regions still need one host page for their first write.
         Ok(Self {
             budget_bytes,
@@ -2315,7 +2319,19 @@ mod tests {
 
     
 
-    #[test]
+        #[test]
+    fn guest_memory_enforces_the_device_hard_cap_without_eager_commitment() {
+        let memory = GuestMemory::new(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES).unwrap();
+        assert_eq!(memory.budget_bytes(), MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(memory.backing_budget_bytes(), MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(memory.committed_bytes(), 0);
+        assert!(matches!(
+            GuestMemory::new(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES + PAGE_SIZE as u64),
+            Err(MemoryError::BudgetExceeded)
+        ));
+    }
+
+#[test]
     
 
     fn maps_reads_writes_and_enforces_permissions() {
@@ -2330,7 +2346,7 @@ mod tests {
 
     #[test]
     fn large_guest_regions_remain_uncommitted_until_written() {
-        let mut memory = GuestMemory::new(4 * 1024 * 1024 * 1024).unwrap();
+        let mut memory = GuestMemory::new(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES).unwrap();
         memory.map(0x1000, 2 * 1024 * 1024 * 1024usize, Permissions::READ_WRITE, None).unwrap();
         assert_eq!(memory.mapped_bytes(), 2 * 1024 * 1024 * 1024);
         assert_eq!(memory.committed_bytes(), 0);

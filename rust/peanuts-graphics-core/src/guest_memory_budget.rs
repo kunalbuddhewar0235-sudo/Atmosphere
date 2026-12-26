@@ -2,14 +2,16 @@
 //!
 //! Android supplies raw ActivityManager memory observations. This module owns
 //! the policy: host reserve, low-memory refusal, low-RAM cap, page alignment,
-//! minimum launch budget and the absolute 4 GiB limit. The budget bounds sparse
+//! minimum launch budget and the absolute 3.2 GiB page-aligned limit. The budget bounds sparse
 //! guest backing commitment; it is not an eager allocation or RAM reservation.
 
 pub const GUEST_MEMORY_PAGE_SIZE: u64 = 4096;
 pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = 768 * 1024 * 1024;
 pub const MAXIMUM_HOST_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
-pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// 3.2 GiB in binary units, rounded down to a complete 4 KiB guest page.
+pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 =
+    (32 * 1024 * 1024 * 1024 / 10 / GUEST_MEMORY_PAGE_SIZE) * GUEST_MEMORY_PAGE_SIZE;
 pub const MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 
 pub const MEMORY_PLAN_FLAG_LOW_MEMORY: u32 = 1 << 0;
@@ -115,7 +117,7 @@ pub fn abi_self_check() -> bool {
         && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 64 * 1024 * 1024
         && MINIMUM_HOST_HEADROOM_BYTES == 768 * 1024 * 1024
         && MAXIMUM_HOST_RESERVE_BYTES == 1024 * 1024 * 1024
-        && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
+        && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 3_435_970_560
         && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES == 512 * 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES % GUEST_MEMORY_PAGE_SIZE == 0
         && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES % GUEST_MEMORY_PAGE_SIZE == 0
@@ -144,7 +146,7 @@ mod tests {
         ));
         assert_eq!(plan.status, 0);
         assert_eq!(plan.host_reserve_bytes, MAXIMUM_HOST_RESERVE_BYTES);
-        assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
+        assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
     }
 
     #[test]
@@ -158,12 +160,12 @@ mod tests {
         ));
         assert_eq!(plan.status, 0);
         assert_eq!(plan.host_reserve_bytes, MAXIMUM_HOST_RESERVE_BYTES);
-        assert!(plan.guest_memory_budget_bytes >= 800 * 1024 * 1024);
+        assert_eq!(plan.guest_memory_budget_bytes, 804 * 1024 * 1024);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }
 
     #[test]
-    fn budget_is_capped_at_four_gibibytes_and_page_aligned() {
+    fn budget_is_capped_at_three_point_two_gibibytes_and_page_aligned() {
         let plan = calculate_guest_memory_budget(sample(
             16 * 1024 * 1024 * 1024,
             15 * 1024 * 1024 * 1024,
@@ -171,6 +173,7 @@ mod tests {
         ));
         assert_eq!(plan.status, 0);
         assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES, 3_435_970_560);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }
 
