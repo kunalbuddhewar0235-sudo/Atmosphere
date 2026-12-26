@@ -41,6 +41,7 @@ impl<'a> ProcessNvDrvMemoryApi<'a> {
             GuestGpuMemoryMapError::AccessDenied => NvDrvError::UncachedRequired,
             GuestGpuMemoryMapError::GenerationExhausted => NvDrvError::CounterExhausted,
             GuestGpuMemoryMapError::TooManyMemoryObjects => NvDrvError::AllocationFailure,
+            GuestGpuMemoryMapError::MetadataAllocationFailure => NvDrvError::AllocationFailure,
             GuestGpuMemoryMapError::DuplicateMemoryHandle => NvDrvError::AlreadyAllocated,
             GuestGpuMemoryMapError::MemoryObjectNotFound => NvDrvError::InvalidHandle,
             GuestGpuMemoryMapError::StaleMemoryObject

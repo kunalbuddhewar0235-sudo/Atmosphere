@@ -444,10 +444,20 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         // Poison the entire destination before touching mapped memory. A backend
         // may fail after a partial write; only a successful complete write clears
         // this poison and makes the bytes eligible for GPU submission.
-        insert_dirty_range(&mut record.dirty_cpu_ranges, range)
+        let mut staged_dirty = Vec::new();
+        staged_dirty.try_reserve_exact(record.dirty_cpu_ranges.len().saturating_add(1))
             .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
-        insert_dirty_range(&mut record.invalid_cpu_ranges, range)
+        staged_dirty.extend_from_slice(&record.dirty_cpu_ranges);
+        insert_dirty_range(&mut staged_dirty, range)
             .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        let mut staged_invalid = Vec::new();
+        staged_invalid.try_reserve_exact(record.invalid_cpu_ranges.len().saturating_add(1))
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        staged_invalid.extend_from_slice(&record.invalid_cpu_ranges);
+        insert_dirty_range(&mut staged_invalid, range)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        record.dirty_cpu_ranges = staged_dirty;
+        record.invalid_cpu_ranges = staged_invalid;
         self.backend.cpu_write(&record.backing, offset, bytes)
             .map_err(|error| GpuMemoryError::Backend(error))?;
         subtract_dirty_range(&mut record.invalid_cpu_ranges, range)
@@ -673,7 +683,8 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
     pub fn commit_submission(&self, serial: u64) -> Result<(), GpuMemoryError<B::Error>> {
         let mut state = self.lock();
         {
-            let (allocations, submissions) = (&mut state.allocations, &mut state.submissions);
+            let state_ref = &mut *state;
+            let (allocations, submissions) = (&mut state_ref.allocations, &mut state_ref.submissions);
             let record = submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?;
             if record.committed {
                 return Err(GpuMemoryError::SubmissionAlreadyCommitted);

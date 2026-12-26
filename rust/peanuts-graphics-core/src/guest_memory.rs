@@ -9,6 +9,7 @@ use std::sync::{atomic::{fence, AtomicUsize, Ordering}, RwLock};
 pub const PAGE_SIZE: usize = 4096;
 type GuestBackingPage = Box<[u8; PAGE_SIZE]>;
 
+#[derive(Debug)]
 struct SharedAllocation<T> {
     strong: AtomicUsize,
     value: T,
@@ -16,6 +17,7 @@ struct SharedAllocation<T> {
 
 /// Fallible shared owner for sparse page slots. Slot creation returns an
 /// allocation error before a guest-memory region is published.
+#[derive(Debug)]
 struct FallibleShared<T> {
     pointer: NonNull<SharedAllocation<T>>,
 }
@@ -49,17 +51,19 @@ impl<T> FallibleShared<T> {
     }
 
     fn strong_count(owner: &Self) -> usize {
-        owner.pointer.as_ref().strong.load(Ordering::Acquire)
+        // SAFETY: owner maintains a live strong reference to this allocation.
+        unsafe { owner.pointer.as_ref().strong.load(Ordering::Acquire) }
     }
 }
 
 impl<T> Clone for FallibleShared<T> {
     fn clone(&self) -> Self {
-        let count = self.pointer.as_ref().strong.fetch_update(
+        // SAFETY: self owns a live reference; atomic count protects concurrent clones/drops.
+        let count = unsafe { self.pointer.as_ref().strong.fetch_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |current| current.checked_add(1).filter(|next| *next <= isize::MAX as usize),
-        );
+        ) };
         if count.is_err() {
             std::process::abort();
         }
@@ -2549,6 +2553,7 @@ mod tests {
     #[test]
     fn fallible_page_slot_owner_shares_and_drops_exactly_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Debug)]
         struct DropProbe<'a>(&'a AtomicUsize);
         impl Drop for DropProbe<'_> {
             fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }

@@ -781,6 +781,11 @@ pub fn abi_self_check() -> bool {
     let released = registry.release(child) == STATUS_OK
         && registry.release(root) == STATUS_OK;
     valid && released && registry.stats().active_resources == 0
+}
+
+#[cfg(test)]
+mod allocation_failure_tests {
+    use super::*;
 
     #[test]
     fn fallible_heap_owner_returns_value_on_allocation_failure() {
