@@ -228,6 +228,15 @@ impl PoolLedger {
         if bytes == 0 {
             return Err(GuestMemoryPoolError::InvalidAllocationSize);
         }
+        if matches!(class, AllocationClass::SystemCoreTemporary | AllocationClass::FatalCrash) {
+            let combined = self.system_core_used_bytes
+                .checked_add(self.fatal_crash_buffer_bytes)
+                .and_then(|used| used.checked_add(bytes))
+                .ok_or(GuestMemoryPoolError::ArithmeticOverflow)?;
+            if combined > self.plan.system_core_bytes {
+                return Err(GuestMemoryPoolError::PoolExhausted);
+            }
+        }
         let (used, limit) = match class {
             AllocationClass::ApplicationEmergency => (
                 &mut self.application_emergency_borrowed_bytes,
@@ -254,18 +263,6 @@ impl PoolLedger {
                 _ => GuestMemoryPoolError::PoolExhausted,
             });
         }
-        if class == AllocationClass::FatalCrash
-            && self.system_core_used_bytes.checked_add(bytes)
-                .ok_or(GuestMemoryPoolError::ArithmeticOverflow)? > self.plan.system_core_bytes
-        {
-            return Err(GuestMemoryPoolError::PoolExhausted);
-        }
-        if class == AllocationClass::SystemCoreTemporary
-            && self.fatal_crash_buffer_bytes.checked_add(bytes)
-                .ok_or(GuestMemoryPoolError::ArithmeticOverflow)? > self.plan.system_core_bytes
-        {
-            return Err(GuestMemoryPoolError::PoolExhausted);
-        }
         *used = next;
         Ok(())
     }
@@ -288,6 +285,7 @@ fn lock_ledger(ledger: &Mutex<PoolLedger>) -> MutexGuard<'_, PoolLedger> {
     ledger.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[derive(Debug)]
 struct PoolLease {
     ledger: Arc<Mutex<PoolLedger>>,
     class: AllocationClass,
@@ -301,6 +299,7 @@ impl Drop for PoolLease {
 }
 
 /// Owned host buffer whose quota is returned automatically when dropped.
+#[derive(Debug)]
 pub struct PoolBuffer {
     bytes: Vec<u8>,
     _lease: PoolLease,
