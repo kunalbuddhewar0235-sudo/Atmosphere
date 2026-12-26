@@ -14,6 +14,7 @@ pub mod graphics_batch;
 pub mod memory;
 pub mod memory_pools;
 pub mod layered_fs;
+pub mod cheat_vm;
 pub mod mounted_title_fs;
 pub mod diagnostic_input;
 pub mod runtime_policy;
@@ -194,6 +195,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && romfs::abi_self_check()
             && nca_romfs::abi_self_check()
             && layered_fs::abi_self_check()
+            && cheat_vm::abi_self_check()
             && mounted_title_fs::abi_self_check()
             && horizon_fsp::abi_self_check()
             && horizon_am::abi_self_check()
