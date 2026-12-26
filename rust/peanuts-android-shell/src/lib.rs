@@ -23,6 +23,7 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, attach_title_audio_sink, clear_title_hid_touches,
+    guest_memory_committed_bytes,
     detach_title_audio_sink, last_session_error, run_title_session_slice, stop_title_session,
     write_title_guest_render_target_readbacks, AndroidTitleSessionDrawBackend,
 };
@@ -75,6 +76,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use peanuts_graphics_core::memory_pools::{
     application_gpu_backing_limit_bytes, calculate_memory_pool_plan, MemoryPoolSample,
+    RENDERER_STAGING_RESERVE_BYTES,
 };
 
 #[cfg(target_os = "android")]
@@ -979,6 +981,29 @@ fn release_owned_title_session(reason: Option<String>) {
 }
 
 #[cfg(target_os = "android")]
+fn refresh_gpu_backing_budget(active: &mut ActiveVulkanWindow, session_handle: u64) {
+    let plan = calculate_memory_pool_plan(current_memory_pool_sample(), true);
+    let cpu_committed_bytes = guest_memory_committed_bytes(session_handle).unwrap_or(0);
+    let requested = application_gpu_backing_limit_bytes(
+        plan,
+        cpu_committed_bytes,
+        RENDERER_STAGING_RESERVE_BYTES,
+    );
+    if let Some(applied) = active._gpu.set_guest_gpu_memory_budget(requested) {
+        if applied < requested {
+            push_shell_log(
+                false,
+                format!(
+                    "GPU backing constrained to {} MiB after {} MiB CPU commitment",
+                    applied / (1024 * 1024),
+                    cpu_committed_bytes / (1024 * 1024),
+                ),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
 fn step_owned_title_session(active: &mut ActiveVulkanWindow) {
     let handle = SHELL_OWNED_SESSION_HANDLE.load(Ordering::Acquire);
     if handle == 0 || SHELL_PAUSED.load(Ordering::Acquire) {
@@ -986,6 +1011,7 @@ fn step_owned_title_session(active: &mut ActiveVulkanWindow) {
     }
     match run_title_session_slice(handle, SHELL_SLICE_INSTRUCTION_BUDGET) {
         Ok(outcome) => {
+            refresh_gpu_backing_budget(active, handle);
             if let Ok(mut t) = telemetry().lock() {
                 t.slices_completed = outcome.slices_completed;
             }
@@ -1337,7 +1363,14 @@ pub fn android_main(app: AndroidApp) {
                                     current_memory_pool_sample(),
                                     true,
                                 );
-                                let guest_gpu_budget = application_gpu_backing_limit_bytes(memory_plan);
+                                let cpu_committed_bytes = active_title_session_handle()
+                                    .and_then(|handle| guest_memory_committed_bytes(handle).ok())
+                                    .unwrap_or(0);
+                                let guest_gpu_budget = application_gpu_backing_limit_bytes(
+                                    memory_plan,
+                                    cpu_committed_bytes,
+                                    RENDERER_STAGING_RESERVE_BYTES,
+                                );
                                 if memory_plan.status == 0 && guest_gpu_budget >= 4096 {
                                     if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
                                         0x4000_0000,
@@ -1348,9 +1381,10 @@ pub fn android_main(app: AndroidApp) {
                                         push_shell_log(true, format!("Native guest GPU memory manager unavailable: {error:?}"));
                                     } else {
                                         push_shell_log(false, format!(
-                                            "Dynamic Vulkan guest backing budget: {} MiB (50% of {} MiB resident Application envelope)",
+                                            "Dynamic Vulkan guest backing budget: {} MiB ({} MiB CPU committed; {} MiB renderer reserve)",
                                             guest_gpu_budget / (1024 * 1024),
-                                            memory_plan.application_pool_limit_bytes / (1024 * 1024),
+                                            cpu_committed_bytes / (1024 * 1024),
+                                            RENDERER_STAGING_RESERVE_BYTES / (1024 * 1024),
                                         ));
                                     }
                                 } else {
@@ -1545,8 +1579,14 @@ pub fn android_main(app: AndroidApp) {
                             current_memory_pool_sample(),
                             true,
                         );
-                        let requested_gpu_budget =
-                            application_gpu_backing_limit_bytes(refreshed_plan);
+                        let cpu_committed_bytes = active_title_session_handle()
+                            .and_then(|handle| guest_memory_committed_bytes(handle).ok())
+                            .unwrap_or(0);
+                        let requested_gpu_budget = application_gpu_backing_limit_bytes(
+                            refreshed_plan,
+                            cpu_committed_bytes,
+                            RENDERER_STAGING_RESERVE_BYTES,
+                        );
                         if let Some(applied) = active._gpu.set_guest_gpu_memory_budget(requested_gpu_budget) {
                             push_shell_log(false, format!(
                                 "Android memory pressure updated Vulkan backing limit to {} MiB (requested {} MiB; live allocations remain retained)",
