@@ -152,7 +152,9 @@ pub struct CompiledArm64Block {
 
 /// Checked C-ABI read trampoline invoked by JIT-compiled `LDR`/`LDP`.
 /// Returns `0` on success, `1` on `MemoryError` (caller exits cleanly to interpreter).
-pub extern "C" fn jit_mem_read(
+/// # Safety
+/// The guest-memory pointer must reference a live `GuestMemory`; any raw input or output buffer pointer must be valid for the declared transfer size and must not alias mutable guest-memory state.
+pub unsafe extern "C" fn jit_mem_read(
     mem_ptr: *mut core::ffi::c_void,
     addr: u64,
     dst_ptr: *mut u8,
@@ -171,14 +173,16 @@ pub extern "C" fn jit_mem_read(
 
 /// Checked C-ABI read trampoline that also populates the caller's software-TLB read slot
 /// when the accessed 4 KiB page is uniquely owned, committed, and readable.
-pub extern "C" fn jit_mem_read_fill(
+/// # Safety
+/// The guest-memory pointer must reference a live `GuestMemory`, and every output buffer or TLB entry pointer must be valid for the full access performed by this trampoline.
+pub unsafe extern "C" fn jit_mem_read_fill(
     mem_ptr: *mut core::ffi::c_void,
     addr: u64,
     dst_ptr: *mut u8,
     size: u64,
     tlb_ptr: *mut JitTlbEntry,
 ) -> u32 {
-    let status = jit_mem_read(mem_ptr, addr, dst_ptr, size);
+    let status = unsafe { jit_mem_read(mem_ptr, addr, dst_ptr, size) };
     if status == 0 && !tlb_ptr.is_null() {
         let page_base = addr & !0xFFF;
         let memory = unsafe { &mut *(mem_ptr as *mut GuestMemory) };
@@ -195,7 +199,9 @@ pub extern "C" fn jit_mem_read_fill(
 /// Checked C-ABI write trampoline invoked by JIT-compiled `STR`/`STP`.
 /// Returns `0` on success, `1` on `MemoryError`, or `2` if the write overlapped
 /// the currently executing block `[block_start, block_end)` (SMC exit).
-pub extern "C" fn jit_mem_write(
+/// # Safety
+/// The guest-memory pointer must reference a live `GuestMemory`; any raw input or output buffer pointer must be valid for the declared transfer size and must not alias mutable guest-memory state.
+pub unsafe extern "C" fn jit_mem_write(
     mem_ptr: *mut core::ffi::c_void,
     addr: u64,
     src_ptr: *const u8,
@@ -221,7 +227,9 @@ pub extern "C" fn jit_mem_write(
 /// Checked C-ABI write trampoline that also populates the caller's software-TLB read/write
 /// slots when the page is writable, non-executable, committed, unshared, and disjoint from
 /// the executing block `[block_start, block_end)`.
-pub extern "C" fn jit_mem_write_fill(
+/// # Safety
+/// The guest-memory pointer must reference a live `GuestMemory`, and every output buffer or TLB entry pointer must be valid for the full access performed by this trampoline.
+pub unsafe extern "C" fn jit_mem_write_fill(
     mem_ptr: *mut core::ffi::c_void,
     addr: u64,
     src_ptr: *const u8,
@@ -230,7 +238,7 @@ pub extern "C" fn jit_mem_write_fill(
     block_end: u64,
     tlb_ptr: *mut JitTlbEntry,
 ) -> u32 {
-    let status = jit_mem_write(mem_ptr, addr, src_ptr, size, block_start, block_end);
+    let status = unsafe { jit_mem_write(mem_ptr, addr, src_ptr, size, block_start, block_end) };
     if status == 0 && !tlb_ptr.is_null() {
         let page_base = addr & !0xFFF;
         let page_end = page_base.saturating_add(4096);
@@ -253,7 +261,9 @@ pub extern "C" fn jit_mem_write_fill(
 /// Checked C-ABI trampoline for ARMv8.1 LSE atomics (`CAS`, `SWP`, `LDADD`,
 /// `LDCLR`, `LDEOR`, `LDSET`, `LDSMAX`, `LDSMIN`, `LDUMAX`, `LDUMIN`).
 /// Returns `0` on success, `1` on `MemoryError`, or `2` on SMC overlap.
-pub extern "C" fn jit_mem_atomic(
+/// # Safety
+/// The guest-memory pointer must reference a live `GuestMemory`; any raw input or output buffer pointer must be valid for the declared transfer size and must not alias mutable guest-memory state.
+pub unsafe extern "C" fn jit_mem_atomic(
     mem_ptr: *mut core::ffi::c_void,
     addr: u64,
     rs_val: u64,
