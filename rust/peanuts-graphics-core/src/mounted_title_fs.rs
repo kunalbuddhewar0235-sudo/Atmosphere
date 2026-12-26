@@ -16,6 +16,9 @@ use std::sync::Arc;
 use crate::layered_fs::{LayeredFileHandle, LayeredFileSystem, LayeredFsError, ReadOnlyLayer, RomFsReadOnlyLayer};
 use crate::bktr::{BktrBucketInfo, BktrIndirectStorage};
 use crate::package::ReadAt;
+use crate::package::pfs0::Pfs0Archive;
+use crate::cnmt_catalog::VerifiedPackageCatalog;
+use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::romfs::{RomFsReader, RomFsSource};
 
 pub struct MountedTitleFileSystem {
@@ -96,6 +99,58 @@ impl MountedTitleFileSystem {
             RomFsReader::open(update_source).map_err(LayeredFsError::RomFs)?
         );
         Self::new(base_title_id, base, Some(update), mods, dlc)
+    }
+
+    /// Authenticate the base Program section and Update Program NCA using
+    /// their respective verified CNMT/catalog snapshots, create the base
+    /// indirectable storage, then map and IVFC-verify the Update's BKTR
+    /// virtual RomFS before constructing the effective LayeredFS.
+    ///
+    /// This is the package-to-runtime BKTR mount entry point. Only the
+    /// supported contiguous AES-CTR/unencrypted section path is admitted;
+    /// AES-CTR-EX, patch-meta-hash, sparse and compressed variants fail closed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_verified_nca_bktr_update(
+        base_title_id: u64,
+        base_reader: Arc<RomFsReader>,
+        base_package_source: Arc<dyn ReadAt + Send + Sync>,
+        base_archive: &Pfs0Archive<'_>,
+        base_cnmt: &VerifiedCnmt,
+        base_catalog: &VerifiedPackageCatalog,
+        update_package_source: Arc<dyn ReadAt + Send + Sync>,
+        update_archive: &Pfs0Archive<'_>,
+        update_cnmt: &VerifiedCnmt,
+        update_catalog: &VerifiedPackageCatalog,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        program_id_offset: u8,
+        mods: Vec<Arc<RomFsReader>>,
+        dlc: Vec<(u32, Arc<RomFsReader>)>,
+    ) -> Result<Self, LayeredFsError> {
+        let original = crate::nca_romfs::open_cnmt_program_raw_romfs_section_from_owned_package(
+            base_package_source,
+            base_archive,
+            base_cnmt,
+            base_catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+        ).map_err(LayeredFsError::NcaRomFs)?;
+
+        let update_source = crate::nca_romfs::open_cnmt_bktr_update_romfs_from_owned_package(
+            update_package_source,
+            update_archive,
+            update_cnmt,
+            update_catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+            original,
+        ).map_err(LayeredFsError::NcaRomFs)?;
+        let update_reader = Arc::new(
+            RomFsReader::open(update_source).map_err(LayeredFsError::RomFs)?
+        );
+        Self::new(base_title_id, base_reader, Some(update_reader), mods, dlc)
     }
 
     pub fn base_title_id(&self) -> u64 { self.base_title_id }
