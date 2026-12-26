@@ -11,6 +11,7 @@
 //! boundaries stay in their existing owners until migrated deliberately.
 
 pub mod graphics_batch;
+pub mod adreno810_profile;
 pub mod memory;
 pub mod diagnostic_input;
 pub mod runtime_policy;

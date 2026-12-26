@@ -348,6 +348,7 @@ mod android {
         NoTransferDestinationUsage,
         InvalidWindowExtent,
         NoCompositeAlphaMode,
+        CustomDriverRejected(crate::adreno810_profile::Adreno810ValidationError),
     }
 
     impl From<vk::Result> for VulkanAndroidBootstrapError {
@@ -360,6 +361,40 @@ mod android {
         properties.iter().any(|property| unsafe {
             CStr::from_ptr(property.extension_name.as_ptr()) == name
         })
+    }
+
+    fn physical_device_driver_identity(
+        instance: &Instance,
+        physical_device: vk::PhysicalDevice,
+        api_version: u32,
+    ) -> (String, String) {
+        let mut name = String::new();
+        let mut info = String::new();
+        if let Ok(extensions) = unsafe {
+            instance.enumerate_device_extension_properties(physical_device)
+        } {
+            if api_version >= vk::API_VERSION_1_2
+                || has_extension(&extensions, c"VK_KHR_driver_properties")
+            {
+                let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
+                let mut props2 =
+                    vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props);
+                unsafe {
+                    instance.get_physical_device_properties2(physical_device, &mut props2);
+                }
+                name = unsafe {
+                    CStr::from_ptr(driver_props.driver_name.as_ptr())
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                info = unsafe {
+                    CStr::from_ptr(driver_props.driver_info.as_ptr())
+                        .to_string_lossy()
+                        .into_owned()
+                };
+            }
+        }
+        (name, info)
     }
 
     struct PartialVulkan {
@@ -1071,6 +1106,26 @@ mod android {
                 .expect("surface loader was created");
 
             let choice = choose_physical_device(instance, surface_loader, surface)?;
+            let (driver_name, driver_info) = physical_device_driver_identity(
+                instance,
+                choice.physical_device,
+                choice.properties.api_version,
+            );
+            if using_custom_loader {
+                let device_name = unsafe {
+                    CStr::from_ptr(choice.properties.device_name.as_ptr())
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                crate::adreno810_profile::validate_custom_turnip(
+                    choice.properties.vendor_id,
+                    &device_name,
+                    choice.properties.api_version,
+                    &driver_name,
+                    &driver_info,
+                )
+                .map_err(VulkanAndroidBootstrapError::CustomDriverRejected)?;
+            }
             let supported_features =
                 unsafe { instance.get_physical_device_features(choice.physical_device) };
             let mut enabled_features = vk::PhysicalDeviceFeatures::default();
@@ -1134,40 +1189,6 @@ mod android {
                 CStr::from_ptr(choice.properties.device_name.as_ptr())
                     .to_string_lossy()
                     .into_owned()
-            };
-            let (driver_name, driver_info) = {
-                let mut name = String::new();
-                let mut info = String::new();
-                let dev_exts = unsafe {
-                    instance.enumerate_device_extension_properties(choice.physical_device)
-                };
-                if let Ok(exts) = dev_exts {
-                    if choice.properties.api_version >= vk::API_VERSION_1_2
-                        || has_extension(&exts, c"VK_KHR_driver_properties")
-                    {
-                        let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
-                        let mut props2 =
-                            vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props);
-                        unsafe {
-                            instance.get_physical_device_properties2(
-                                choice.physical_device,
-                                &mut props2,
-                            );
-                        }
-                        let _ = props2;
-                        name = unsafe {
-                            CStr::from_ptr(driver_props.driver_name.as_ptr())
-                                .to_string_lossy()
-                                .into_owned()
-                        };
-                        info = unsafe {
-                            CStr::from_ptr(driver_props.driver_info.as_ptr())
-                                .to_string_lossy()
-                                .into_owned()
-                        };
-                    }
-                }
-                (name, info)
             };
 
             let instance = cleanup.instance.take().expect("instance was created");
