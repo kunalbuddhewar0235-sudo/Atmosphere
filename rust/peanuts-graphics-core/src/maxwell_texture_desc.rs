@@ -63,11 +63,9 @@ fn decode_u32_words(bytes: &[u8]) -> Result<[u32; MAXWELL_TEX_DESCRIPTOR_WORDS],
         });
     }
     let mut words = [0u32; MAXWELL_TEX_DESCRIPTOR_WORDS];
-    for (i, chunk) in bytes[..MAXWELL_TEX_DESCRIPTOR_BYTES]
-        .chunks_exact(4)
-        .enumerate()
-    {
-        words[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let (chunks, _) = bytes[..MAXWELL_TEX_DESCRIPTOR_BYTES].as_chunks::<4>();
+    for (word, chunk) in words.iter_mut().zip(chunks) {
+        *word = u32::from_le_bytes(*chunk);
     }
     Ok(words)
 }
@@ -872,7 +870,7 @@ pub mod encode {
         w[1] = (TscMagFilter::Linear as u32)
             | ((TscMinFilter::Linear as u32) << 4)
             | ((TscMipFilter::Linear as u32) << 6);
-        w[2] = 0u32 | (0x0800u32 << 12); // min LOD 0.0, max LOD 8.0
+        w[2] = 0x0800u32 << 12; // min LOD 0.0, max LOD 8.0
         w[4] = border_rgba[0].to_bits();
         w[5] = border_rgba[1].to_bits();
         w[6] = border_rgba[2].to_bits();
