@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)] // Keep focused subsystem regression modules beside the state and ABI they verify.
+
 //! Pure-Rust IEEE-754 / ARMv8-A floating-point completion (`FPCR` `RMode`/`FZ`/`DN`/`AHP`,
 //! `NaN`/`Inf` propagation, and binary16 `FP16` conversions & arithmetic).
 //!
