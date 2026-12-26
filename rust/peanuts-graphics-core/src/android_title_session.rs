@@ -423,21 +423,11 @@ pub unsafe extern "C" fn peanuts_title_session_reserve_memory_pool(
     };
     session.pool_leases.insert(lease_handle, lease);
     if pool == MemoryPoolKind::Application {
-        let guest_backing_limit = session.memory_pools.application_guest_backing_limit_bytes();
-        let (_, _, committed_guest_bytes) = match session.runtime
-            .set_guest_memory_backing_budget(guest_backing_limit)
-        {
-            Ok(report) => report,
-            Err(error) => {
-                session.pool_leases.remove(&lease_handle);
-                output.status = runtime_error_status(&error);
-                return output.status;
-            }
-        };
-        if let Err(error) = session.memory_pools.set_application_usage(committed_guest_bytes) {
-            session.pool_leases.remove(&lease_handle);
-            output.status = memory_pool_error_status(error);
-            return output.status;
+        if let Err(status) = sync_application_guest_backing_limit(session) {
+            drop(session.pool_leases.remove(&lease_handle));
+            let _ = sync_application_guest_backing_limit(session);
+            output.status = status;
+            return status;
         }
     }
     output.status = TITLE_SESSION_OK;
@@ -469,15 +459,8 @@ pub unsafe extern "C" fn peanuts_title_session_release_memory_pool_lease(
     let pool = lease.pool();
     drop(lease);
     if pool == MemoryPoolKind::Application {
-        let guest_backing_limit = session.memory_pools.application_guest_backing_limit_bytes();
-        let (_, _, committed_guest_bytes) = match session.runtime
-            .set_guest_memory_backing_budget(guest_backing_limit)
-        {
-            Ok(report) => report,
-            Err(error) => return runtime_error_status(&error),
-        };
-        if let Err(error) = session.memory_pools.set_application_usage(committed_guest_bytes) {
-            return memory_pool_error_status(error);
+        if let Err(status) = sync_application_guest_backing_limit(session) {
+            return status;
         }
     }
     TITLE_SESSION_OK
@@ -538,7 +521,16 @@ pub unsafe extern "C" fn peanuts_title_session_borrow_memory_pool(
             return status;
         }
     };
+    let borrower = borrow.borrower();
     session.temporary_borrows.insert(borrow_handle, borrow);
+    if borrower == MemoryPoolKind::Application {
+        if let Err(status) = sync_application_guest_backing_limit(session) {
+            drop(session.temporary_borrows.remove(&borrow_handle));
+            let _ = sync_application_guest_backing_limit(session);
+            output.status = status;
+            return status;
+        }
+    }
     output.status = TITLE_SESSION_OK;
     output.lease_handle = borrow_handle;
     output.pool_id = source_pool_id;
@@ -563,11 +555,17 @@ pub unsafe extern "C" fn peanuts_title_session_release_memory_pool_borrow(
     let Some(session) = sessions.get_mut(&session_handle) else {
         return TITLE_SESSION_NOT_FOUND;
     };
-    if session.temporary_borrows.remove(&borrow_handle).is_some() {
-        TITLE_SESSION_OK
-    } else {
-        TITLE_SESSION_INVALID_ARGUMENT
+    let Some(borrow) = session.temporary_borrows.remove(&borrow_handle) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    let borrower = borrow.borrower();
+    drop(borrow);
+    if borrower == MemoryPoolKind::Application {
+        if let Err(status) = sync_application_guest_backing_limit(session) {
+            return status;
+        }
     }
+    TITLE_SESSION_OK
 }
 
 /// Release the title's bounded pool of currently unused guest backing pages.
