@@ -129,7 +129,6 @@ target_compile_options(peanuts_vulkan PRIVATE
 
 # Phase 0.63A: production Android runtime now owns the pinned Dynarmic A64 backend.
 # The controlled JNI fixture exercises the existing process executor; this is not a Horizon loader or scheduler.
-include(FetchContent)
 
 # Dynarmic's Boost dependency is header-only for this build. Android NDK
 # cross-compilation must use the runner's architecture-neutral Boost headers,
