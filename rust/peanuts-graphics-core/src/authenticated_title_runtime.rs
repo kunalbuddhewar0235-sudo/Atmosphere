@@ -1427,6 +1427,7 @@ pub(crate) mod tests {
             token,
             loaded,
             &config,
+            None,
         ).unwrap()
     }
 
@@ -1478,7 +1479,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejects_guest_memory_budget_above_global_four_gib_limit() {
+    fn rejects_guest_memory_budget_above_guest_mode_global_limit() {
         let config = AuthenticatedTitleRuntimeConfig {
             guest_memory_budget_bytes: MAXIMUM_GUEST_MEMORY_BUDGET_BYTES + PAGE_SIZE as u64,
             ..AuthenticatedTitleRuntimeConfig::default()
