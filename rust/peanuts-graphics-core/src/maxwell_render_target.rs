@@ -10,7 +10,11 @@ use crate::maxwell_render_state::{
     RawDepthTargetState, RawStencilFaceState,
 };
 use ash::{vk, Device};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use crate::memory_pools::{
+    reserve_active_memory_pool, resize_active_memory_pool_lease, MemoryPoolError,
+    MemoryPoolKind, MemoryPoolLease,
+};
 use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryWriteRequest};
 use crate::maxwell_vulkan_draw_description::{GuestGpuMemoryReader, GuestGpuMemoryWriter};
 use crate::maxwell_texture_upload::{ImageLevelFormatInfo, deswizzle_block_linear_2d, swizzle_block_linear_2d};
@@ -36,6 +40,7 @@ pub enum RenderTargetTranslationError {
     IncompleteStencilState,
     InvalidDepthBlockSize(u32),
     OverlappingTargetRanges,
+    MemoryPool(MemoryPoolError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,6 +124,7 @@ pub struct OwnedGuestRenderTargetImage {
     extent: vk::Extent2D,
     aspect: vk::ImageAspectFlags,
     allocation_size: u64,
+    pool_lease: Mutex<Option<MemoryPoolLease>>,
 }
 
 impl OwnedGuestRenderTargetImage {
@@ -156,6 +162,16 @@ impl OwnedGuestRenderTargetImage {
         let Some(memory_type) = memory_type else {
             unsafe { device.destroy_image(image, None); }
             return Err(RenderTargetTranslationError::AllocationFailure);
+        };
+        let pool_lease = match reserve_active_memory_pool(
+            MemoryPoolKind::Application,
+            requirements.size,
+        ) {
+            Ok(lease) => lease,
+            Err(error) => {
+                unsafe { device.destroy_image(image, None); }
+                return Err(RenderTargetTranslationError::MemoryPool(error));
+            }
         };
         let allocation = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
@@ -195,7 +211,11 @@ impl OwnedGuestRenderTargetImage {
                 return Err(RenderTargetTranslationError::AllocationFailure);
             }
         };
-        Ok(Self { device, image, memory, image_view, format, extent, aspect, allocation_size: requirements.size })
+        Ok(Self {
+            device, image, memory, image_view, format, extent, aspect,
+            allocation_size: requirements.size,
+            pool_lease: Mutex::new(pool_lease),
+        })
     }
 
     pub fn image(&self) -> vk::Image { self.image }
@@ -275,15 +295,24 @@ impl GuestRenderTargetImageCache {
         color: Option<GuestColorTargetDescription>,
         depth: Option<GuestDepthTargetDescription>,
         extent: vk::Extent2D,
-    ) -> Option<Arc<OwnedGuestRenderTargetImage>> {
-        self.entries.iter().find(|entry| {
+    ) -> Result<Option<Arc<OwnedGuestRenderTargetImage>>, RenderTargetTranslationError> {
+        let Some(entry) = self.entries.iter().find(|entry| {
             entry.session_identity == session_identity
                 && entry.identity == identity
                 && entry.content_revision == content_revision
                 && entry.color == color
                 && entry.depth == depth
                 && entry.extent == extent
-        }).map(|entry| Arc::clone(&entry.image))
+        }) else {
+            return Ok(None);
+        };
+        resize_active_memory_pool_lease(
+            &mut entry.image.pool_lease.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            MemoryPoolKind::Application,
+            entry.image.allocation_size,
+        ).map_err(RenderTargetTranslationError::MemoryPool)?;
+        Ok(Some(Arc::clone(&entry.image)))
     }
 
     // Cache insertion keys every independent guest resource identity and attachment description.
@@ -345,7 +374,7 @@ impl GuestRenderTargetImageCache {
             return Err(RenderTargetTranslationError::InvalidColorAddress);
         }
         let extent = vk::Extent2D { width: target.width, height: target.height };
-        if let Some(image) = self.find(session_identity, identity, content_revision, Some(target), None, extent) {
+        if let Some(image) = self.find(session_identity, identity, content_revision, Some(target), None, extent)? {
             return Ok(image);
         }
         // A changed revision receives a fresh image. Existing Arc pins keep the
@@ -375,7 +404,7 @@ impl GuestRenderTargetImageCache {
         {
             return Err(RenderTargetTranslationError::InvalidDepthAddress);
         }
-        if let Some(image) = self.find(session_identity, identity, content_revision, None, Some(target), extent) {
+        if let Some(image) = self.find(session_identity, identity, content_revision, None, Some(target), extent)? {
             return Ok(image);
         }
         let aspect = if target.format.has_depth && target.format.has_stencil {
