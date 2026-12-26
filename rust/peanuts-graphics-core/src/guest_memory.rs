@@ -546,7 +546,7 @@ impl GuestMemory {
             let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
             let span_end = start_offset.checked_add(*span_size).ok_or(MemoryError::AddressOverflow)?;
             if region.thread_local_page
-                || *!base.is_multiple_of(PAGE_SIZE as u64)
+                || !base.is_multiple_of(PAGE_SIZE as u64)
                 || !start_offset.is_multiple_of(PAGE_SIZE)
                 || !span_size.is_multiple_of(PAGE_SIZE)
                 || span_end > region.size
