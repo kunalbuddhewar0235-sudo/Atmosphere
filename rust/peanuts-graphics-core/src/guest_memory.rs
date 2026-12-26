@@ -1459,9 +1459,12 @@ impl GuestMemory {
         size: usize,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        // Horizon SVC 0x02 explicitly supports Permission_None as a
-        // valid protection state, in addition to R and RW.
-        if size == 0 {
+        // Horizon memory-permission SVCs accept only None, Read, and ReadWrite.
+        if size == 0 || !(
+            permissions == Permissions::default()
+                || permissions == Permissions::READ
+                || permissions == Permissions::READ_WRITE
+        ) {
             return Err(MemoryError::InvalidInput);
         }
 
@@ -1569,9 +1572,13 @@ impl GuestMemory {
         size: usize,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        // SVC 0x04 MapMemory marks the source VA NotMapped while the alias is
-        // active; the mapping must be restored only by the paired UnmapMemory.
-        if size == 0 {
+        // SVC 0x04 MapMemory and transfer-memory ownership use Permission_None;
+        // all user protection requests remain in the kernel's None/Read/RW set.
+        if size == 0 || !(
+            permissions == Permissions::default()
+                || permissions == Permissions::READ
+                || permissions == Permissions::READ_WRITE
+        ) {
             return Err(MemoryError::InvalidInput);
         }
 
@@ -3209,7 +3216,7 @@ mod tests {
             Err(MemoryError::MissingMapping)
         );
         assert_eq!(
-            memory.protect_and_lock(0x80000, PAGE_SIZE, Permissions::default()),
+            memory.protect_and_lock(0x80000, PAGE_SIZE, Permissions { read: false, write: true, execute: false }),
             Err(MemoryError::InvalidInput)
         );
         memory.write_u64(0x80000, 0x1234).unwrap();
@@ -3360,7 +3367,7 @@ mod tests {
         memory.map(0x10000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
         assert_eq!(memory.protect(0x10001, PAGE_SIZE, Permissions::READ), Err(MemoryError::UnalignedProtection));
         assert_eq!(memory.protect(0x10000, PAGE_SIZE * 3, Permissions::READ), Err(MemoryError::MissingMapping));
-        assert_eq!(memory.protect(0x10000, PAGE_SIZE, Permissions::default()), Err(MemoryError::InvalidInput));
+        assert_eq!(memory.protect(0x10000, PAGE_SIZE, Permissions { read: false, write: true, execute: false }), Err(MemoryError::InvalidInput));
         memory.write_u64(0x10000, 7).unwrap();
         assert_eq!(memory.read_u64(0x10000).unwrap(), 7);
     }
@@ -3555,26 +3562,29 @@ mod tests {
 
     #[test]
     fn query_memory_distinguishes_transfer_and_stack_alias_states() {
+        const SOURCE: u64 = USER_ADDRESS_SPACE_START + 0x1000;
         let mut memory = GuestMemory::new(16 * PAGE_SIZE as u64).unwrap();
-        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
-        let identity = memory.mapped_region_identity(0x1000, PAGE_SIZE).unwrap();
+        memory.map(SOURCE, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let identity = memory.mapped_region_identity(SOURCE, PAGE_SIZE).unwrap();
 
         // A normal RW transfer-memory owner is exposed as SharedTransfered.
+        let shared_destination = SOURCE + 0x3000;
         memory.map_transfer_memory_alias(
-            0x4000, 0x1000, PAGE_SIZE, Permissions::READ_WRITE, identity,
+            shared_destination, SOURCE, PAGE_SIZE, Permissions::READ_WRITE, identity,
         ).unwrap();
-        assert_eq!(memory.query_info(0x4000).state, MEMORY_STATE_SHARED_TRANSFERED);
-        memory.unmap_transfer_memory_alias(0x4000, PAGE_SIZE).unwrap();
+        assert_eq!(memory.query_info(shared_destination).state, MEMORY_STATE_SHARED_TRANSFERED);
+        memory.unmap_transfer_memory_alias(shared_destination, PAGE_SIZE).unwrap();
 
         // A None-permission transfer owner is exposed as Transfered.
-        memory.protect_and_lock(0x1000, PAGE_SIZE, Permissions::default()).unwrap();
+        memory.protect_and_lock(SOURCE, PAGE_SIZE, Permissions::default()).unwrap();
+        let none_destination = SOURCE + 0x5000;
         memory.map_transfer_memory_alias(
-            0x6000, 0x1000, PAGE_SIZE, Permissions::READ_WRITE, identity,
+            none_destination, SOURCE, PAGE_SIZE, Permissions::READ_WRITE, identity,
         ).unwrap();
-        assert_eq!(memory.query_info(0x6000).state, MEMORY_STATE_TRANSFERED);
-        memory.unmap_transfer_memory_alias(0x6000, PAGE_SIZE).unwrap();
+        assert_eq!(memory.query_info(none_destination).state, MEMORY_STATE_TRANSFERED);
+        memory.unmap_transfer_memory_alias(none_destination, PAGE_SIZE).unwrap();
         memory.unlock_transfer_memory_range(
-            0x1000,
+            SOURCE,
             PAGE_SIZE,
             identity,
             Permissions::default(),
@@ -3582,10 +3592,13 @@ mod tests {
         ).unwrap();
 
         // SVC 0x04 MapMemory uses the Stack state, not transfer-memory states.
-        memory.map_memory_alias(0x8000, 0x1000, PAGE_SIZE).unwrap();
-        assert_eq!(memory.query_info(0x8000).state, MEMORY_STATE_STACK);
-        let destination = memory.mapped_region_identity(0x8000, PAGE_SIZE).unwrap();
-        memory.unmap_memory_alias(0x8000, 0x1000, PAGE_SIZE, identity, destination).unwrap();
+        let stack_destination = SOURCE + 0x7000;
+        memory.map_memory_alias(stack_destination, SOURCE, PAGE_SIZE).unwrap();
+        assert_eq!(memory.query_info(stack_destination).state, MEMORY_STATE_STACK);
+        let destination = memory.mapped_region_identity(stack_destination, PAGE_SIZE).unwrap();
+        memory.unmap_memory_alias(
+            stack_destination, SOURCE, PAGE_SIZE, identity, destination,
+        ).unwrap();
     }
 
     #[test]
