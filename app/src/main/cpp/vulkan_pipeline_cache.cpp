@@ -79,97 +79,105 @@ bool buildVertexInputState(
     const peanuts::maxwell::VulkanPipelineStateDescription& description,
     VertexInputState& output, std::string& error) {
     error.clear();
-    if (physicalDevice == VK_NULL_HANDLE) { error = "invalidPhysicalDevice"; return false; }
-    if (!description.readyForVulkanPipeline) {
-        error = "drawDescriptionNotReadyForVulkanPipeline"; return false;
-    }
-    VkPhysicalDeviceProperties deviceProperties{};
-    vkGetPhysicalDeviceProperties(physicalDevice, &deviceProperties);
-    const auto& limits = deviceProperties.limits;
-    if (description.bindings.size() > limits.maxVertexInputBindings ||
-        description.attributes.size() > limits.maxVertexInputAttributes) {
-        error = "vertexInputCountExceedsDeviceLimits";
-        return false;
-    }
-
-    VertexInputState candidate;
     try {
-        // Complete all host metadata reservations before publishing output or
-        // making any Vulkan pipeline call. The following pushes are bounded
-        // by these capacities.
-        candidate.bindings.reserve(description.bindings.size());
-        candidate.attributes.reserve(description.attributes.size());
-    } catch (const std::bad_alloc&) {
+        if (physicalDevice == VK_NULL_HANDLE) { error = "invalidPhysicalDevice"; return false; }
+        if (!description.readyForVulkanPipeline) {
+            error = "drawDescriptionNotReadyForVulkanPipeline"; return false;
+        }
+        VkPhysicalDeviceProperties deviceProperties{};
+        vkGetPhysicalDeviceProperties(physicalDevice, &deviceProperties);
+        const auto& limits = deviceProperties.limits;
+        if (description.bindings.size() > limits.maxVertexInputBindings ||
+            description.attributes.size() > limits.maxVertexInputAttributes) {
+            error = "vertexInputCountExceedsDeviceLimits";
+            return false;
+        }
+
+        VertexInputState candidate;
+        try {
+            // Complete all host metadata reservations before publishing output or
+            // making any Vulkan pipeline call. The following pushes are bounded
+            // by these capacities.
+            candidate.bindings.reserve(description.bindings.size());
+            candidate.attributes.reserve(description.attributes.size());
+        } catch (const std::bad_alloc&) {
+            setAllocationFailure(error, "vertexInputMetadataAllocationFailed");
+            return false;
+        } catch (const std::length_error&) {
+            setAllocationFailure(error, "vertexInputMetadataCapacityExceeded");
+            return false;
+        }
+        std::array<bool, 256> seenBindings{};
+        std::array<bool, 256> seenLocations{};
+        for (const auto& binding : description.bindings) {
+            if (binding.instanced) { error = "instanceRateRequiresValidatedDrawBounds"; return false; }
+            if (binding.bufferId >= limits.maxVertexInputBindings ||
+                seenBindings[binding.bufferId]) {
+                error = "invalidOrDuplicateVertexInputBinding";
+                return false;
+            }
+            if (binding.strideBytes > limits.maxVertexInputBindingStride) {
+                error = "vertexInputBindingStrideExceedsDeviceLimit";
+                return false;
+            }
+            seenBindings[binding.bufferId] = true;
+            VkVertexInputBindingDescription b{};
+            b.binding = binding.bufferId;
+            b.stride = binding.strideBytes;
+            b.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+            candidate.bindings.push_back(b);
+        }
+        for (const auto& attribute : description.attributes) {
+            if (attribute.attributeIndex >= limits.maxVertexInputAttributes ||
+                seenLocations[attribute.attributeIndex]) {
+                error = "invalidOrDuplicateVertexInputAttributeLocation";
+                return false;
+            }
+            if (!seenBindings[attribute.bufferId]) {
+                error = "vertexInputAttributeReferencesMissingBinding";
+                return false;
+            }
+            if (attribute.offsetBytes > limits.maxVertexInputAttributeOffset) {
+                error = "vertexInputAttributeOffsetExceedsDeviceLimit";
+                return false;
+            }
+            seenLocations[attribute.attributeIndex] = true;
+            const VkFormat format = toVkFormat(attribute.backendFormat);
+            if (format == VK_FORMAT_UNDEFINED) { error = "unsupportedVkVertexFormat"; return false; }
+            VkFormatProperties properties{};
+            vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &properties);
+            if ((properties.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) == 0) {
+                error = "vertexFormatNotSupportedByDevice"; return false;
+            }
+            VkVertexInputAttributeDescription a{};
+            a.location = attribute.attributeIndex;
+            a.binding = attribute.bufferId;
+            a.format = format;
+            a.offset = attribute.offsetBytes;
+            candidate.attributes.push_back(a);
+        }
+        candidate.createInfo.vertexBindingDescriptionCount =
+            static_cast<uint32_t>(candidate.bindings.size());
+        candidate.createInfo.pVertexBindingDescriptions =
+            candidate.bindings.empty() ? nullptr : candidate.bindings.data();
+        candidate.createInfo.vertexAttributeDescriptionCount =
+            static_cast<uint32_t>(candidate.attributes.size());
+        candidate.createInfo.pVertexAttributeDescriptions =
+            candidate.attributes.empty() ? nullptr : candidate.attributes.data();
+        output = std::move(candidate);
+        // Rebind pointers after move so the create-info always references output vectors.
+        output.createInfo.pVertexBindingDescriptions =
+            output.bindings.empty() ? nullptr : output.bindings.data();
+        output.createInfo.pVertexAttributeDescriptions =
+            output.attributes.empty() ? nullptr : output.attributes.data();
+        return true;    } catch (const std::bad_alloc&) {
         setAllocationFailure(error, "vertexInputMetadataAllocationFailed");
         return false;
     } catch (const std::length_error&) {
         setAllocationFailure(error, "vertexInputMetadataCapacityExceeded");
         return false;
     }
-    std::array<bool, 256> seenBindings{};
-    std::array<bool, 256> seenLocations{};
-    for (const auto& binding : description.bindings) {
-        if (binding.instanced) { error = "instanceRateRequiresValidatedDrawBounds"; return false; }
-        if (binding.bufferId >= limits.maxVertexInputBindings ||
-            seenBindings[binding.bufferId]) {
-            error = "invalidOrDuplicateVertexInputBinding";
-            return false;
-        }
-        if (binding.strideBytes > limits.maxVertexInputBindingStride) {
-            error = "vertexInputBindingStrideExceedsDeviceLimit";
-            return false;
-        }
-        seenBindings[binding.bufferId] = true;
-        VkVertexInputBindingDescription b{};
-        b.binding = binding.bufferId;
-        b.stride = binding.strideBytes;
-        b.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-        candidate.bindings.push_back(b);
-    }
-    for (const auto& attribute : description.attributes) {
-        if (attribute.attributeIndex >= limits.maxVertexInputAttributes ||
-            seenLocations[attribute.attributeIndex]) {
-            error = "invalidOrDuplicateVertexInputAttributeLocation";
-            return false;
-        }
-        if (!seenBindings[attribute.bufferId]) {
-            error = "vertexInputAttributeReferencesMissingBinding";
-            return false;
-        }
-        if (attribute.offsetBytes > limits.maxVertexInputAttributeOffset) {
-            error = "vertexInputAttributeOffsetExceedsDeviceLimit";
-            return false;
-        }
-        seenLocations[attribute.attributeIndex] = true;
-        const VkFormat format = toVkFormat(attribute.backendFormat);
-        if (format == VK_FORMAT_UNDEFINED) { error = "unsupportedVkVertexFormat"; return false; }
-        VkFormatProperties properties{};
-        vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &properties);
-        if ((properties.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) == 0) {
-            error = "vertexFormatNotSupportedByDevice"; return false;
-        }
-        VkVertexInputAttributeDescription a{};
-        a.location = attribute.attributeIndex;
-        a.binding = attribute.bufferId;
-        a.format = format;
-        a.offset = attribute.offsetBytes;
-        candidate.attributes.push_back(a);
-    }
-    candidate.createInfo.vertexBindingDescriptionCount =
-        static_cast<uint32_t>(candidate.bindings.size());
-    candidate.createInfo.pVertexBindingDescriptions =
-        candidate.bindings.empty() ? nullptr : candidate.bindings.data();
-    candidate.createInfo.vertexAttributeDescriptionCount =
-        static_cast<uint32_t>(candidate.attributes.size());
-    candidate.createInfo.pVertexAttributeDescriptions =
-        candidate.attributes.empty() ? nullptr : candidate.attributes.data();
-    output = std::move(candidate);
-    // Rebind pointers after move so the create-info always references output vectors.
-    output.createInfo.pVertexBindingDescriptions =
-        output.bindings.empty() ? nullptr : output.bindings.data();
-    output.createInfo.pVertexAttributeDescriptions =
-        output.attributes.empty() ? nullptr : output.attributes.data();
-    return true;
+
 }
 
 PipelineCache::~PipelineCache() { reset(); }
@@ -190,85 +198,113 @@ bool PipelineCache::createGraphicsPipeline(
     const VkGraphicsPipelineCreateInfo& baseInfo,
     VkPipeline& pipeline, std::string& error) {
     error.clear();
-    pipeline = VK_NULL_HANDLE;
-    VertexInputState vertexInput;
-    if (!buildVertexInputState(physicalDevice_, description, vertexInput, error))
-        return false;
-    if (baseInfo.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO ||
-        baseInfo.pStages == nullptr || baseInfo.stageCount == 0 ||
-        baseInfo.pInputAssemblyState == nullptr || !description.topologySupported ||
-        static_cast<uint32_t>(description.topology) > static_cast<uint32_t>(peanuts::maxwell::BackendTopology::TriangleFan) ||
-        baseInfo.layout == VK_NULL_HANDLE || baseInfo.renderPass == VK_NULL_HANDLE) {
-        error = "incompleteGraphicsPipelineCreateInfo";
-        return false;
-    }
-    VkGraphicsPipelineCreateInfo info = baseInfo;
-    VkPipelineInputAssemblyStateCreateInfo inputAssembly = *baseInfo.pInputAssemblyState;
-    inputAssembly.topology = static_cast<VkPrimitiveTopology>(description.topology);
-    info.pInputAssemblyState = &inputAssembly;
-    info.pVertexInputState = &vertexInput.createInfo;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (cache_ == VK_NULL_HANDLE) { error = "pipelineCacheNotInitialized"; return false; }
-    const VkResult result = vkCreateGraphicsPipelines(
-        device_, cache_, 1, &info, nullptr, &pipeline);
-    if (result != VK_SUCCESS) {
-        error = "vkCreateGraphicsPipelines:" + std::to_string(result);
+    try {
         pipeline = VK_NULL_HANDLE;
+        VertexInputState vertexInput;
+        if (!buildVertexInputState(physicalDevice_, description, vertexInput, error))
+            return false;
+        if (baseInfo.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO ||
+            baseInfo.pStages == nullptr || baseInfo.stageCount == 0 ||
+            baseInfo.pInputAssemblyState == nullptr || !description.topologySupported ||
+            static_cast<uint32_t>(description.topology) > static_cast<uint32_t>(peanuts::maxwell::BackendTopology::TriangleFan) ||
+            baseInfo.layout == VK_NULL_HANDLE || baseInfo.renderPass == VK_NULL_HANDLE) {
+            error = "incompleteGraphicsPipelineCreateInfo";
+            return false;
+        }
+        VkGraphicsPipelineCreateInfo info = baseInfo;
+        VkPipelineInputAssemblyStateCreateInfo inputAssembly = *baseInfo.pInputAssemblyState;
+        inputAssembly.topology = static_cast<VkPrimitiveTopology>(description.topology);
+        info.pInputAssemblyState = &inputAssembly;
+        info.pVertexInputState = &vertexInput.createInfo;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (cache_ == VK_NULL_HANDLE) { error = "pipelineCacheNotInitialized"; return false; }
+        const VkResult result = vkCreateGraphicsPipelines(
+            device_, cache_, 1, &info, nullptr, &pipeline);
+        if (result != VK_SUCCESS) {
+            error = "vkCreateGraphicsPipelines:" + std::to_string(result);
+            pipeline = VK_NULL_HANDLE;
+            return false;
+        }
+        return true;    } catch (const std::bad_alloc&) {
+        pipeline = VK_NULL_HANDLE;
+        setAllocationFailure(error, "graphicsPipelineMetadataAllocationFailed");
+        return false;
+    } catch (const std::length_error&) {
+        pipeline = VK_NULL_HANDLE;
+        setAllocationFailure(error, "graphicsPipelineMetadataCapacityExceeded");
         return false;
     }
-    return true;
+
 }
 
 bool PipelineCache::createGraphicsPipelineRaw(
     const VkGraphicsPipelineCreateInfo& createInfo,
     VkPipeline& pipeline, std::string& error) {
     error.clear();
-    pipeline = VK_NULL_HANDLE;
-    if (createInfo.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO ||
-        createInfo.pStages == nullptr || createInfo.stageCount == 0 ||
-        createInfo.layout == VK_NULL_HANDLE || createInfo.renderPass == VK_NULL_HANDLE) {
-        error = "incompleteRawGraphicsPipelineCreateInfo";
+    try {
+        pipeline = VK_NULL_HANDLE;
+        if (createInfo.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO ||
+            createInfo.pStages == nullptr || createInfo.stageCount == 0 ||
+            createInfo.layout == VK_NULL_HANDLE || createInfo.renderPass == VK_NULL_HANDLE) {
+            error = "incompleteRawGraphicsPipelineCreateInfo";
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (cache_ == VK_NULL_HANDLE) {
+            error = "pipelineCacheNotInitialized";
+            return false;
+        }
+        const VkResult result = vkCreateGraphicsPipelines(
+            device_, cache_, 1, &createInfo, nullptr, &pipeline);
+        if (result != VK_SUCCESS) {
+            error = "vkCreateGraphicsPipelines:" + std::to_string(result);
+            pipeline = VK_NULL_HANDLE;
+            return false;
+        }
+        return true;    } catch (const std::bad_alloc&) {
+        pipeline = VK_NULL_HANDLE;
+        setAllocationFailure(error, "rawGraphicsPipelineMetadataAllocationFailed");
+        return false;
+    } catch (const std::length_error&) {
+        pipeline = VK_NULL_HANDLE;
+        setAllocationFailure(error, "rawGraphicsPipelineMetadataCapacityExceeded");
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (cache_ == VK_NULL_HANDLE) {
-        error = "pipelineCacheNotInitialized";
-        return false;
-    }
-    const VkResult result = vkCreateGraphicsPipelines(
-        device_, cache_, 1, &createInfo, nullptr, &pipeline);
-    if (result != VK_SUCCESS) {
-        error = "vkCreateGraphicsPipelines:" + std::to_string(result);
-        pipeline = VK_NULL_HANDLE;
-        return false;
-    }
-    return true;
 }
 
 std::vector<uint8_t> PipelineCache::exportCacheData(std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     error.clear();
-    if (cache_ == VK_NULL_HANDLE) { error = "pipelineCacheNotInitialized"; return {}; }
-    size_t bytes = 0;
-    VkResult result = vkGetPipelineCacheData(device_, cache_, &bytes, nullptr);
-    if (result != VK_SUCCESS || bytes == 0) {
-        error = "pipelineCacheDataSizeFailed"; return {};
-    }
-    std::vector<uint8_t> data;
     try {
+        if (cache_ == VK_NULL_HANDLE) { error = "pipelineCacheNotInitialized"; return {}; }
+        size_t bytes = 0;
+        VkResult result = vkGetPipelineCacheData(device_, cache_, &bytes, nullptr);
+        if (result != VK_SUCCESS || bytes == 0) {
+            error = "pipelineCacheDataSizeFailed"; return {};
+        }
+        std::vector<uint8_t> data;
+        try {
+            data.resize(bytes);
+        } catch (const std::bad_alloc&) {
+            setAllocationFailure(error, "pipelineCacheHostAllocationFailed");
+            return {};
+        } catch (const std::length_error&) {
+            setAllocationFailure(error, "pipelineCacheHostCapacityExceeded");
+            return {};
+        }
+        result = vkGetPipelineCacheData(device_, cache_, &bytes, data.data());
+        if (result != VK_SUCCESS) { error = "pipelineCacheDataReadFailed"; return {}; }
         data.resize(bytes);
-    } catch (const std::bad_alloc&) {
+        return data;    } catch (const std::bad_alloc&) {
         setAllocationFailure(error, "pipelineCacheHostAllocationFailed");
         return {};
     } catch (const std::length_error&) {
         setAllocationFailure(error, "pipelineCacheHostCapacityExceeded");
         return {};
     }
-    result = vkGetPipelineCacheData(device_, cache_, &bytes, data.data());
-    if (result != VK_SUCCESS) { error = "pipelineCacheDataReadFailed"; return {}; }
-    data.resize(bytes);
-    return data;
+
 }
 
 void PipelineCache::reset() {
