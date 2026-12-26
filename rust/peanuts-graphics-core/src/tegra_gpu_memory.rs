@@ -992,6 +992,16 @@ mod tests {
         space.add_va_region(0x4000_0000, 0x1000, 64).unwrap();
         TegraGpuMemoryManager::new(backend, space, 0x1000, 16 * 1024 * 1024).unwrap()
     }
+
+    #[test]
+    fn guest_gpu_budget_scales_above_one_gib_without_a_fixed_host_cap() {
+        let backend = TestBackend::default();
+        let space = TegraGpuAddressSpace::new();
+        space.add_va_region(0x4000_0000, 0x1000, 64).unwrap();
+        let budget = 1280 * 1024 * 1024;
+        let manager = TegraGpuMemoryManager::new(backend, space, 0x1000, budget).unwrap();
+        assert_eq!(manager.stats().budget_bytes, budget);
+    }
     fn submission(serial: u64, ids: Vec<u64>) -> PreparedGpuSubmission {
         PreparedGpuSubmission {
             serial, frame_sequence: serial,
