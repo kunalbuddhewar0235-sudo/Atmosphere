@@ -545,11 +545,13 @@ impl AuthenticatedTitleRuntime {
         let vm = &mut self.cheat_vm;
         let layout = self.cheat_memory_layout;
         coordinator.with_process_mut(token, |session, _, _| {
+            // Read session metadata before borrowing its address space mutably.
+            let heap_region = session.heap_region();
             let memory = session.address_space_mut().ok_or(CheatVmError::MemoryFault)?;
             // SVC 0x01 owns the live heap extent. Refresh it from the process
             // session instead of accepting a host-supplied address guess.
             let mut process_layout = layout;
-            if let Some((base, size)) = session.heap_region() {
+            if let Some((base, size)) = heap_region {
                 process_layout.heap = CheatMemoryRegion { base, size };
             } else {
                 process_layout.heap = CheatMemoryRegion::default();
