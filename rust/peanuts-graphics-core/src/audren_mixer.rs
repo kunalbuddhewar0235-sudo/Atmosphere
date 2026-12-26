@@ -469,6 +469,10 @@ impl AudrenMixer {
                         .map(Vec::len)
                         .min()
                         .unwrap_or(0);
+                    // One guest sample index is scattered to several independent mix buffers.
+                    #[allow(clippy::needless_range_loop)]
+                    // Device output gathers the same sample position from non-contiguous guest mix IDs.
+                    #[allow(clippy::needless_range_loop)]
                     for s_idx in 0..frame_samples {
                         let pos_i = vs.sample_pos as usize;
                         if pos_i >= end_smp || pos_i >= avail {
