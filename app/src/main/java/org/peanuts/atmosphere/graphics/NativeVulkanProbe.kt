@@ -70,6 +70,11 @@ object NativeVulkanProbe {
     external fun trimMemory(level: Int): String
     external fun trimAuthenticatedTitleSessionMemory(sessionHandle: Long): String
     external fun applyAuthenticatedTitleSessionMemoryPressure(sessionHandle: Long, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
+    external fun queryAuthenticatedTitleMemoryPools(sessionHandle: Long): String
+    external fun reserveAuthenticatedTitleMemoryPool(sessionHandle: Long, poolId: Int, bytes: Long): String
+    external fun releaseAuthenticatedTitleMemoryPool(sessionHandle: Long, leaseHandle: Long): String
+    external fun borrowAuthenticatedTitleMemoryPool(sessionHandle: Long, sourcePoolId: Int, borrowerPoolId: Int, bytes: Long): String
+    external fun releaseAuthenticatedTitleMemoryPoolBorrow(sessionHandle: Long, borrowHandle: Long): String
     external fun stopSurface()
     external fun surfaceStats(): String
     external fun validateResources(): String
