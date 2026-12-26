@@ -27,6 +27,12 @@ use crate::{
     nca_prod_keys::MAXIMUM_PROD_KEYS_BYTES,
     nca_title_keys::MAXIMUM_TITLE_KEYS_BYTES,
     package::FileSource,
+    memory_pools::{
+        MemoryPoolError, MemoryPoolKind, MemoryPoolLease, MemoryPoolManager,
+        MemoryPoolPlan, TemporaryMemoryBorrow, APPLET_POOL_GAMEPLAY_BYTES,
+        SYSTEM_POOL_LIMIT_BYTES, TEMPORARY_BORROW_LIMIT_BYTES,
+        SWITCH_GUEST_DRAM_LIMIT_BYTES,
+    },
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
@@ -154,6 +160,10 @@ struct ActiveTitleSession {
     runtime: AuthenticatedTitleRuntime,
     entropy: OsSecureEntropy,
     slices_completed: u64,
+    memory_pools: MemoryPoolManager,
+    pool_leases: HashMap<u64, MemoryPoolLease>,
+    temporary_borrows: HashMap<u64, TemporaryMemoryBorrow>,
+    next_pool_handle: u64,
 }
 
 static NEXT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -198,6 +208,49 @@ impl Drop for SessionCreationReservation {
 
 fn registry() -> &'static Mutex<HashMap<u64, ActiveTitleSession>> {
     SESSION_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn memory_pool_manager_for_guest_budget(
+    guest_memory_budget_bytes: u64,
+) -> Result<MemoryPoolManager, MemoryPoolError> {
+    MemoryPoolManager::new(MemoryPoolPlan {
+        status: 0,
+        application_pool_limit_bytes: guest_memory_budget_bytes.max(4096),
+        applet_pool_limit_bytes: APPLET_POOL_GAMEPLAY_BYTES,
+        system_pool_limit_bytes: SYSTEM_POOL_LIMIT_BYTES,
+        temporary_borrow_limit_bytes: TEMPORARY_BORROW_LIMIT_BYTES,
+        guest_dram_limit_bytes: SWITCH_GUEST_DRAM_LIMIT_BYTES,
+        ..MemoryPoolPlan::default()
+    })
+}
+
+fn next_pool_handle(session: &mut ActiveTitleSession) -> Result<u64, i32> {
+    let handle = session.next_pool_handle;
+    session.next_pool_handle = handle.checked_add(1)
+        .filter(|next| *next != 0)
+        .ok_or(TITLE_SESSION_HANDLE_EXHAUSTED)?;
+    Ok(handle)
+}
+
+fn memory_pool_error_status(error: MemoryPoolError) -> i32 {
+    match error {
+        MemoryPoolError::PoolLimitExceeded { .. }
+        | MemoryPoolError::TemporaryBorrowLimitExceeded { .. } => TITLE_SESSION_INSUFFICIENT_MEMORY,
+        MemoryPoolError::InvalidConfiguration
+        | MemoryPoolError::InvalidPool
+        | MemoryPoolError::ApplicationPoolCannotBeBorrowed
+        | MemoryPoolError::SamePoolBorrow => TITLE_SESSION_INVALID_ARGUMENT,
+        MemoryPoolError::CounterOverflow => TITLE_SESSION_RUNTIME_FAILED,
+    }
+}
+
+fn memory_pool_kind_from_id(pool_id: u32) -> Option<MemoryPoolKind> {
+    match pool_id {
+        0 => Some(MemoryPoolKind::Application),
+        1 => Some(MemoryPoolKind::Applet),
+        2 => Some(MemoryPoolKind::System),
+        _ => None,
+    }
 }
 
 fn hid_input_state() -> &'static Mutex<HidInputState> {
@@ -247,6 +300,10 @@ pub fn apply_title_memory_pressure_sample(
     let (previous, applied, committed) = session.runtime
         .set_guest_memory_backing_budget(requested)
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    session.memory_pools.set_application_limit(applied)
+        .map_err(memory_pool_error_status)?;
+    session.memory_pools.set_application_usage(committed)
+        .map_err(memory_pool_error_status)?;
     Ok((plan.status, released, previous, requested, applied, committed))
 }
 
@@ -1119,6 +1176,34 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         }
     };
 
+    let mut memory_pools = match memory_pool_manager_for_guest_budget(memory_budget) {
+        Ok(pools) => pools,
+        Err(error) => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            let status = memory_pool_error_status(error);
+            output_ref.status = status;
+            return status;
+        }
+    };
+    let (_, _, committed_guest_bytes) = match runtime.set_guest_memory_backing_budget(memory_budget) {
+        Ok(report) => report,
+        Err(error) => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            let status = runtime_error_status(&error);
+            output_ref.status = status;
+            return status;
+        }
+    };
+    if let Err(error) = memory_pools.set_application_usage(committed_guest_bytes) {
+        let mut runtime = runtime;
+        let _ = runtime.stop_and_release();
+        let status = memory_pool_error_status(error);
+        output_ref.status = status;
+        return status;
+    }
+
     let entropy = match OsSecureEntropy::open() {
         Ok(entropy) => entropy,
         Err(_) => {
@@ -1183,6 +1268,10 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
             runtime,
             entropy,
             slices_completed: 0,
+            memory_pools,
+            pool_leases: HashMap::new(),
+            temporary_borrows: HashMap::new(),
+            next_pool_handle: 1,
         },
     );
     HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
@@ -1265,6 +1354,22 @@ pub unsafe extern "C" fn peanuts_title_session_run_slice(
         }
     };
     session.slices_completed = session.slices_completed.saturating_add(1);
+    let application_limit = session.memory_pools.snapshot().application.limit_bytes;
+    let (_, _, committed_guest_bytes) = match session.runtime
+        .set_guest_memory_backing_budget(application_limit)
+    {
+        Ok(report) => report,
+        Err(error) => {
+            let status = runtime_error_status(&error);
+            output_ref.status = status;
+            return status;
+        }
+    };
+    if let Err(error) = session.memory_pools.set_application_usage(committed_guest_bytes) {
+        let status = memory_pool_error_status(error);
+        output_ref.status = status;
+        return status;
+    }
     let state = match session.runtime.process_state() {
         Ok(state) => state,
         Err(error) => {
