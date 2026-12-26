@@ -189,6 +189,13 @@ impl LiveTitleFrameCoordinator {
         limits: &GraphicsDeviceLimits,
         backend: &mut B,
      ) -> Result<Option<&StagedGraphicsDrawBatch>, LiveFrameCoordinatorError> {
+        // Do not drain another guest batch while the previous queue submission
+        // is still in flight. The caller must wait for its Vulkan fence first;
+        // leaving the guest FIFO untouched prevents accidental cancellation of
+        // work merely because the renderer is enforcing one frame in flight.
+        if self.in_flight.is_some() {
+            return Ok(None);
+        }
         let active = backend.active_session_handle();
         if let Some((session_handle, submission_ids)) = self.queued.as_ref()
             .filter(|queued| Some(queued.session_handle) != active)
@@ -224,6 +231,13 @@ impl LiveTitleFrameCoordinator {
         texture_caps: &TextureDeviceCapabilities,
         backend: &mut B,
     ) -> Result<Option<PreparedLiveFrameBatch<'_>>, LiveFrameCoordinatorError> {
+        // Keep pending guest FIFO work in the authenticated runtime until the
+        // previous Vulkan submission has retired. Returning None here prevents
+        // the Android loop from draining and then cancelling an unsubmitted
+        // batch while a prior frame's fence is still pending.
+        if self.in_flight.is_some() {
+            return Ok(None);
+        }
         let active = backend.active_session_handle();
         if let Some((session_handle, submission_ids)) = self.queued.as_ref()
             .filter(|queued| Some(queued.session_handle) != active)
@@ -600,13 +614,14 @@ mod tests {
         assert!(!coord.has_queued());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
 
-        // Attempting to overwrite an unretired in-flight frame is rejected.
+        // A second guest draw may arrive while frame 1 is in flight, but it
+        // must remain in the guest FIFO. The coordinator must not drain it and
+        // let the Android loop cancel it just because only one frame may be
+        // submitted at a time.
         assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
-        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
-        assert_eq!(
-            coord.record_present_result(true, false, &mut backend),
-            Err(LiveFrameCoordinatorError::PreviousFrameStillInFlight)
-        );
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_none());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
 
         // Only once wait_for_fence returns Ok(()) does frame 1 advance min_value to 1.
         let outcome = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
@@ -620,7 +635,9 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
 
-        // Now frame 2 submits and retires cleanly to 2.
+        // Once frame 1 retires, the still-pending guest FIFO batch can be drained,
+        // submitted and retired cleanly as frame 2.
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
         coord.record_present_result(true, false, &mut backend).unwrap();
         let outcome2 = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
         assert_eq!(
