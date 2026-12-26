@@ -233,7 +233,7 @@ pub struct MemoryPoolManager {
 impl MemoryPoolManager {
     pub fn new(plan: MemoryPoolPlan) -> Result<Self, MemoryPoolError> {
         if plan.status != MemoryPoolPlanStatus::Ready.code()
-            || !(MINIMUM_APPLICATION_POOL_BYTES..=SWITCH_GUEST_DRAM_LIMIT_BYTES)
+            || !(MEMORY_POOL_PAGE_SIZE..=SWITCH_GUEST_DRAM_LIMIT_BYTES)
                 .contains(&plan.application_pool_limit_bytes)
             || !(APPLET_POOL_GAMEPLAY_BYTES..=APPLET_POOL_IDLE_LIMIT_BYTES)
                 .contains(&plan.applet_pool_limit_bytes)
@@ -274,6 +274,9 @@ impl MemoryPoolManager {
     ) -> Result<MemoryPoolLease, MemoryPoolError> {
         if bytes == 0 {
             return Err(MemoryPoolError::InvalidConfiguration);
+        }
+        if pool == MemoryPoolKind::Application {
+            return Err(MemoryPoolError::InvalidPool);
         }
         let mut state = self.lock();
         let index = pool.index();
@@ -358,6 +361,31 @@ impl MemoryPoolManager {
         })
     }
 
+    /// Synchronize Application usage from GuestMemory, its sole backing allocator.
+    pub fn set_application_usage(&self, committed_guest_bytes: u64) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
+        let mut state = self.lock();
+        let index = MemoryPoolKind::Application.index();
+        if committed_guest_bytes > state.limits[index] {
+            return Err(MemoryPoolError::PoolLimitExceeded {
+                pool: MemoryPoolKind::Application,
+                requested_bytes: committed_guest_bytes,
+                available_bytes: state.limits[index],
+            });
+        }
+        state.used[index] = committed_guest_bytes;
+        Ok(state.snapshot())
+    }
+
+    /// Lower or raise the Application ceiling without invalidating live pages.
+    pub fn set_application_limit(&self, requested_bytes: u64) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
+        if requested_bytes > SWITCH_GUEST_DRAM_LIMIT_BYTES {
+            return Err(MemoryPoolError::InvalidConfiguration);
+        }
+        let mut state = self.lock();
+        let index = MemoryPoolKind::Application.index();
+        state.limits[index] = requested_bytes.max(state.used[index]).max(MEMORY_POOL_PAGE_SIZE);
+        Ok(state.snapshot())
+    }
     /// Change limits after a new Android sample. Existing leases are never
     /// invalidated; a lowered limit bottoms out at current usage until leases
     /// retire naturally.
@@ -590,6 +618,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn application_pool_usage_is_synchronized_from_guest_memory_only() {
+        let pools = manager();
+        assert_eq!(
+            pools.reserve(MemoryPoolKind::Application, MEMORY_POOL_PAGE_SIZE).err(),
+            Some(MemoryPoolError::InvalidPool),
+        );
+        let snapshot = pools.set_application_usage(8 * 1024 * 1024).unwrap();
+        assert_eq!(snapshot.application.used_bytes, 8 * 1024 * 1024);
+        assert!(matches!(
+            pools.set_application_usage(2 * 1024 * 1024 * 1024),
+            Err(MemoryPoolError::PoolLimitExceeded { pool: MemoryPoolKind::Application, .. })
+        ));
+    }
+
+    #[test]
+    fn application_limit_never_falls_below_live_guest_pages() {
+        let pools = manager();
+        pools.set_application_usage(128 * 1024 * 1024).unwrap();
+        let snapshot = pools.set_application_limit(0).unwrap();
+        assert_eq!(snapshot.application.limit_bytes, 128 * 1024 * 1024);
+        assert_eq!(snapshot.application.used_bytes, 128 * 1024 * 1024);
+    }
     #[test]
     fn reconfiguration_never_revokes_live_leases() {
         let pools = manager();
