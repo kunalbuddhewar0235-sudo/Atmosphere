@@ -100,14 +100,32 @@ impl FspServiceState {
     /// outside the base game's root namespace.
     pub fn attach_verified_dlc_reader(
         &mut self,
+        base_title_id: u64,
         dlc_index: u32,
         reader: Arc<RomFsReader>,
     ) -> Result<(), u64> {
-        let Some(MountedFileSystem::Composed(mounted)) = self.romfs.as_mut() else {
-            return Err(RESULT_FS_TARGET_NOT_FOUND);
-        };
-        mounted.attach_verified_dlc_reader(dlc_index, reader)
-            .map_err(map_layered_error)
+        match self.romfs.as_mut() {
+            Some(MountedFileSystem::Composed(mounted)) => {
+                mounted.attach_verified_dlc_reader(dlc_index, reader)
+                    .map_err(map_layered_error)?;
+            }
+            Some(MountedFileSystem::RomFs(base_reader)) => {
+                // A base-only title is promoted to the same composed mount used
+                // by update titles. Existing base reads remain equivalent; DLC
+                // stays in its separate indexed namespace.
+                let mounted = MountedTitleFileSystem::new(
+                    base_title_id,
+                    Arc::new(base_reader.clone()),
+                    None,
+                    Vec::new(),
+                    vec![(dlc_index, reader)],
+                ).map_err(map_layered_error)?;
+                self.romfs = Some(MountedFileSystem::Composed(mounted));
+                self.open_files.fill_with(|| None);
+            }
+            None => return Err(RESULT_FS_TARGET_NOT_FOUND),
+        }
+        Ok(())
     }
 
     pub fn has_romfs(&self) -> bool {
