@@ -278,6 +278,235 @@ impl BktrIndirectIndex {
     }
 }
 
+/// AES-CTR-EX table entry. The binary layout matches Atmosphère:
+/// offset:i64, encryption:u8, reserved:[u8;3], generation:i32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BktrAesCtrExEntry {
+    pub offset: u64,
+    /// 0 = encrypted, 1 = plaintext.
+    pub encrypted: bool,
+    pub generation: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BktrAesCtrExIndex {
+    entries: Vec<BktrAesCtrExEntry>,
+    end_offset: u64,
+}
+
+impl BktrAesCtrExIndex {
+    /// Parse the AES-CTR-EX BucketTree table from an authenticated metadata
+    /// view. Its entry size is 0x10 bytes and node size is 16 KiB.
+    pub fn read_from_at(
+        source: &dyn ReadAt,
+        table_source_offset: u64,
+        info: BktrBucketInfo,
+    ) -> Result<Self, BktrError> {
+        if !source.is_stable() {
+            return Err(BktrError::SourceChanged);
+        }
+        let entries_per_set = (BKTR_NODE_SIZE - BKTR_NODE_HEADER_SIZE)
+            / BKTR_AES_CTR_EX_ENTRY_SIZE;
+        let count = info.header.entry_count as usize;
+        let set_count = count.checked_add(entries_per_set - 1)
+            .ok_or(BktrError::InvalidBucketHeader)? / entries_per_set;
+        if set_count == 0 || set_count > NODE_OFFSET_CAPACITY {
+            return Err(BktrError::UnsupportedIndexDepth);
+        }
+        let required = BKTR_NODE_SIZE.checked_add(
+            set_count.checked_mul(BKTR_NODE_SIZE).ok_or(BktrError::InvalidBucketRange)?
+        ).ok_or(BktrError::InvalidBucketRange)?;
+        if required > info.size as usize {
+            return Err(BktrError::TruncatedTable);
+        }
+        if required > BKTR_MAX_TABLE_BYTES {
+            return Err(BktrError::TableTooLarge);
+        }
+
+        let mut l1 = vec![0u8; BKTR_NODE_SIZE];
+        source.read_exact_at(table_source_offset, &mut l1, source.len()).map_err(map_read_error)?;
+        let l1_index = read_i32(&l1, 0);
+        let l1_count = read_i32(&l1, 4);
+        let end = read_i64(&l1, 8);
+        if l1_index != 0 || l1_count < 1 || l1_count as usize != set_count
+            || end <= 0 || end as u64 > info.offset
+        {
+            return Err(BktrError::InvalidNode);
+        }
+        let end_offset = end as u64;
+
+        let mut starts = Vec::new();
+        starts.try_reserve_exact(set_count).map_err(|_| BktrError::AllocationFailed)?;
+        for i in 0..set_count {
+            let value = read_i64(&l1, BKTR_NODE_HEADER_SIZE + i * 8);
+            if value < 0 || value as u64 >= end_offset || value as u64 % 16 != 0
+                || starts.last().is_some_and(|prev| *prev >= value as u64)
+            {
+                return Err(BktrError::InvalidNode);
+            }
+            starts.push(value as u64);
+        }
+
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(count).map_err(|_| BktrError::AllocationFailed)?;
+        for set_index in 0..set_count {
+            let set_offset = table_source_offset
+                .checked_add(BKTR_NODE_SIZE as u64)
+                .and_then(|v| v.checked_add((set_index * BKTR_NODE_SIZE) as u64))
+                .ok_or(BktrError::InvalidBucketRange)?;
+            let mut set = vec![0u8; BKTR_NODE_SIZE];
+            source.read_exact_at(set_offset, &mut set, source.len()).map_err(map_read_error)?;
+
+            let index = read_i32(&set, 0);
+            let set_entries = read_i32(&set, 4);
+            let set_end = read_i64(&set, 8);
+            let set_start = read_i64(&set, 16);
+            let expected_count = (count - entries.len()).min(entries_per_set);
+            let expected_end = starts.get(set_index + 1).copied().unwrap_or(end_offset);
+            if index != set_index as i32 || set_entries <= 0
+                || set_entries as usize != expected_count || set_start < 0
+                || set_start as u64 != starts[set_index]
+                || set_end <= set_start || set_end as u64 != expected_end
+            {
+                return Err(BktrError::InvalidEntrySet);
+            }
+
+            for entry_index in 0..set_entries as usize {
+                let pos = BKTR_NODE_HEADER_SIZE + entry_index * BKTR_AES_CTR_EX_ENTRY_SIZE;
+                let offset = read_i64(&set, pos);
+                let encryption = set[pos + 8];
+                let reserved = &set[pos + 9..pos + 12];
+                let generation = read_i32(&set, pos + 12);
+                if offset < 0 || (offset as u64) < starts[set_index]
+                    || (offset as u64) >= expected_end || offset % 16 != 0
+                    || entries.last().is_some_and(|prev: &BktrAesCtrExEntry| prev.offset >= offset as u64)
+                    || encryption > 1 || reserved.iter().any(|v| *v != 0) || generation < 0
+                {
+                    return Err(BktrError::InvalidEntry);
+                }
+                entries.push(BktrAesCtrExEntry {
+                    offset: offset as u64,
+                    encrypted: encryption == 0,
+                    generation: generation as u32,
+                });
+            }
+        }
+        if entries.len() != count || entries.first().map(|entry| entry.offset) != Some(starts[0]) {
+            return Err(BktrError::InvalidEntry);
+        }
+        if !source.is_stable() {
+            return Err(BktrError::SourceChanged);
+        }
+        Ok(Self { entries, end_offset })
+    }
+
+    pub fn entries(&self) -> &[BktrAesCtrExEntry] { &self.entries }
+    pub fn end_offset(&self) -> u64 { self.end_offset }
+
+    fn entry_index_for(&self, offset: u64) -> Result<usize, BktrError> {
+        self.entries.partition_point(|entry| entry.offset <= offset)
+            .checked_sub(1).ok_or(BktrError::InvalidReadRange)
+    }
+}
+
+/// Read-only AES-CTR-EX storage. Metadata must already be decrypted and
+/// authenticated; the underlying data source is the raw NCA filesystem section.
+pub struct BktrAesCtrExStorage {
+    data: Arc<dyn ReadAt + Send + Sync>,
+    data_size: u64,
+    counter_base: u64,
+    secure_value: u32,
+    key: crate::nca_crypto::SecretKey16,
+    index: BktrAesCtrExIndex,
+}
+
+impl BktrAesCtrExStorage {
+    pub fn open_with_metadata(
+        data: Arc<dyn ReadAt + Send + Sync>,
+        metadata: Arc<dyn ReadAt + Send + Sync>,
+        metadata_source_offset: u64,
+        info: BktrBucketInfo,
+        counter_base: u64,
+        secure_value: u32,
+        key: crate::nca_crypto::SecretKey16,
+    ) -> Result<Self, BktrError> {
+        if !data.is_stable() || !metadata.is_stable() {
+            return Err(BktrError::SourceChanged);
+        }
+        let data_size = info.offset;
+        if data_size == 0 || data_size > data.len() || data_size % 16 != 0 {
+            return Err(BktrError::InvalidBucketRange);
+        }
+        let index = BktrAesCtrExIndex::read_from_at(
+            metadata.as_ref(), metadata_source_offset, info
+        )?;
+        if index.end_offset != data_size || index.entries.first().map(|e| e.offset) != Some(0) {
+            return Err(BktrError::InvalidEntry);
+        }
+        Ok(Self { data, data_size, counter_base, secure_value, key, index })
+    }
+
+    pub fn index(&self) -> &BktrAesCtrExIndex { &self.index }
+
+    pub fn read_plain_at(&self, offset: u64, output: &mut [u8]) -> Result<(), BktrError> {
+        if output.len() > BKTR_MAX_READ_BYTES {
+            return Err(BktrError::InvalidReadRange);
+        }
+        let size = u64::try_from(output.len()).map_err(|_| BktrError::InvalidReadRange)?;
+        let end = offset.checked_add(size).ok_or(BktrError::InvalidReadRange)?;
+        if end > self.data_size {
+            return Err(BktrError::InvalidReadRange);
+        }
+        if output.is_empty() { return Ok(()); }
+        if !self.data.is_stable() { return Err(BktrError::SourceChanged); }
+
+        let mut cursor = offset;
+        let mut written = 0usize;
+        while cursor < end {
+            let entry_index = self.index.entry_index_for(cursor)?;
+            let entry = self.index.entries[entry_index];
+            let next_offset = self.index.entries.get(entry_index + 1)
+                .map(|next| next.offset).unwrap_or(self.data_size);
+            if entry.offset > cursor || next_offset <= cursor {
+                return Err(BktrError::InvalidEntry);
+            }
+            let count = (end - cursor).min(next_offset - cursor);
+            let amount = usize::try_from(count).map_err(|_| BktrError::InvalidReadRange)?;
+            let output_end = written.checked_add(amount).ok_or(BktrError::InvalidReadRange)?;
+            self.data.read_exact_at(
+                cursor, &mut output[written..output_end], self.data.len()
+            ).map_err(map_read_error)?;
+            if entry.encrypted {
+                let counter_offset = self.counter_base.checked_add(cursor)
+                    .ok_or(BktrError::InvalidReadRange)?;
+                let upper_iv = ((self.secure_value as u64) << 32) | entry.generation as u64;
+                crate::nca_crypto::decrypt_aes_ctr_at_offset(
+                    &mut output[written..output_end],
+                    self.key.as_bytes(),
+                    upper_iv,
+                    counter_offset,
+                ).map_err(|_| BktrError::InvalidReadRange)?;
+            }
+            cursor += count;
+            written = output_end;
+        }
+        if !self.data.is_stable() { return Err(BktrError::SourceChanged); }
+        Ok(())
+    }
+}
+
+impl ReadAt for BktrAesCtrExStorage {
+    fn len(&self) -> u64 { self.data_size }
+    fn is_stable(&self) -> bool { self.data.is_stable() }
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        self.read_plain_at(offset, output).map_err(|error| match error {
+            BktrError::SourceChanged => SourceReadError::SourceChanged,
+            BktrError::InvalidReadRange => SourceReadError::OutOfBounds,
+            _ => SourceReadError::ReadFailed,
+        })
+    }
+}
+
 /// Two-source read-only IndirectStorage. The caller supplies the authenticated
 /// original section and the authenticated/decrypted patch section.
 pub struct BktrIndirectStorage {
