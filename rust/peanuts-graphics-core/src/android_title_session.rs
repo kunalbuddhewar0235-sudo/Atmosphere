@@ -1417,7 +1417,7 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
-    let runtime = match AuthenticatedTitleRuntime::load_from_pfs0_source(
+    let mut runtime = match AuthenticatedTitleRuntime::load_from_pfs0_source(
         &source,
         prod_key_bytes,
         title_key_bytes,
@@ -1431,7 +1431,7 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         }
     };
 
-    let mut memory_pools = match memory_pool_manager_for_guest_budget(memory_budget) {
+    let memory_pools = match memory_pool_manager_for_guest_budget(memory_budget) {
         Ok(pools) => pools,
         Err(error) => {
             let mut runtime = runtime;
