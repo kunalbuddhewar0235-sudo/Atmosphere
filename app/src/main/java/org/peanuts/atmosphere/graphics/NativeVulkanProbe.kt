@@ -105,6 +105,7 @@ object NativeVulkanProbe {
     external fun inspectVerifiedCnmtFromXci(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
     external fun mountAuthenticatedTitleSessionBktrUpdateFromPfs0(sessionHandle: Long, baseFileDescriptor: Int, updateFileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, programIdOffset: Int): String
+    external fun attachAuthenticatedTitleDlcFromPfs0(sessionHandle: Long, dlcFileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun queryAuthenticatedTitleSession(sessionHandle: Long): String
     external fun openAuthenticatedTitleNvDrvDevice(sessionHandle: Long, deviceKind: Int): String
     external fun ioctlAuthenticatedTitleNvDrv(sessionHandle: Long, fd: Int, command: Int, input: ByteArray): String
