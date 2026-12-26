@@ -1623,11 +1623,11 @@ mod tests {
     fn all_32_vector_registers_round_trip_and_clone_with_architectural_state() {
         let mut state = A64State::default();
         let mut expected = [0u128; 32];
-        for register in 0..32 {
+        for (register, expected_value) in expected.iter_mut().enumerate() {
             let value = (u128::from(register as u64 + 1) << 96)
                 | (u128::from(register as u64 + 0x40) << 64)
                 | (0x1122_3344_5566_7788u128 ^ register as u128);
-            expected[register] = value;
+            *expected_value = value;
             state.v.write_raw(register, value).unwrap();
         }
 
@@ -1641,9 +1641,8 @@ mod tests {
     #[test]
     fn cpu_restore_state_preserves_complete_context_and_clears_exclusive_reservation() {
         let mut expected = A64State::default();
-        for register in 0..31 {
-            expected.x[register] = 0x0102_0304_0506_0708u64
-                .wrapping_mul(register as u64 + 1);
+        for (register, value) in expected.x.iter_mut().enumerate() {
+            *value = 0x0102_0304_0506_0708u64.wrapping_mul(register as u64 + 1);
         }
         expected.sp = 0x0000_0000_7fff_f000;
         expected.pc = 0x0000_0000_0001_2340;
@@ -1659,11 +1658,13 @@ mod tests {
             expected.v.write_raw(register, value).unwrap();
         }
 
-        let mut cpu = A64Cpu::default();
-        cpu.reservation = Some(Reservation {
-            address: 0x0000_0000_0000_4000,
-            write_version: 17,
-        });
+        let mut cpu = A64Cpu {
+            reservation: Some(Reservation {
+                address: 0x0000_0000_0000_4000,
+                write_version: 17,
+            }),
+            ..A64Cpu::default()
+        };
         cpu.restore_state(expected.clone());
         assert_eq!(cpu.state, expected);
         assert!(cpu.reservation.is_none());
