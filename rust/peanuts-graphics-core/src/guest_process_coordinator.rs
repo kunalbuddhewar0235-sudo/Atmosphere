@@ -1021,6 +1021,20 @@ impl GuestProcessSessionCoordinator {
 
     /// Return physical host pages currently committed by this process's
     /// GuestMemory. Aliased transfer pages are counted once by the owner.
+    pub fn guest_memory_auxiliary_backing_bytes(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(memory.pool_auxiliary_backing_bytes())
+    }
+
     pub fn guest_memory_committed_bytes(
         &self,
         token: &GuestProcessToken,

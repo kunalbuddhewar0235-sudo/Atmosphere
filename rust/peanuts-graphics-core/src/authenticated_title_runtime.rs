@@ -703,6 +703,16 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
+    /// Return compressed and recycled guest backing still consuming host RAM.
+    pub fn guest_memory_auxiliary_backing_bytes(
+        &self,
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.guest_memory_auxiliary_backing_bytes(&self.token)?)
+    }
+
     /// Return resident guest CPU backing committed by this authenticated title.
     pub fn guest_memory_committed_bytes(
         &self,

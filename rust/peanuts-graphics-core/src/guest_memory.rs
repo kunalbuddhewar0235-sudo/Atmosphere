@@ -546,7 +546,11 @@ impl GuestMemory {
         let maximum = self.backing_budget_limit_bytes.max(PAGE_SIZE as u64);
         let aligned = requested_bytes.min(maximum);
         let aligned = aligned - (aligned % PAGE_SIZE as u64);
-        let applied = aligned.max(self.committed_bytes);
+        // Recycled pages still occupy host RAM and may be reused without a new
+        // allocation. Do not shrink the page budget below committed + cached.
+        let committed_and_cached = self.committed_bytes
+            .saturating_add(self.cached_backing_bytes());
+        let applied = aligned.max(committed_and_cached);
         self.backing_budget_bytes = applied;
         (previous, applied, self.committed_bytes)
     }
@@ -694,6 +698,12 @@ impl GuestMemory {
     }
     pub fn compressed_backing_bytes(&self) -> u64 { self.compressed_bytes }
     pub fn compressed_backing_page_count(&self) -> usize { self.compressed_pages.len() }
+
+    /// Host bytes still resident in the guest backing cache and compressed-page
+    /// store. These allocations survive after a guest page leaves committed RAM.
+    pub fn pool_auxiliary_backing_bytes(&self) -> u64 {
+        self.cached_backing_bytes().saturating_add(self.compressed_backing_bytes())
+    }
 
     /// Tier 1: compress resident guest pages with LZ4 only. Zstandard is not
     /// run on this pressure-sensitive path; long-idle LZ4 pages are handled by
@@ -3880,6 +3890,22 @@ mod tests {
         memory.unmap(0x5000).unwrap();
         assert_eq!(memory.compressed_backing_page_count(), 0);
         assert_eq!(memory.compressed_backing_bytes(), 0);
+    }
+
+    #[test]
+    fn backing_budget_retains_cached_pages_in_its_floor() {
+        let mut memory = GuestMemory::new_with_backing_budget(
+            1024 * 1024,
+            1024 * 1024,
+        ).unwrap();
+        memory.release_backing_page(GuestMemory::zero_page().unwrap());
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.cached_backing_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.pool_auxiliary_backing_bytes(), PAGE_SIZE as u64);
+        let (_, applied, committed) = memory.set_backing_budget_limit(0);
+        assert_eq!(committed, 0);
+        assert_eq!(applied, PAGE_SIZE as u64);
+        assert_eq!(memory.backing_budget_bytes(), PAGE_SIZE as u64);
     }
 
     #[test]

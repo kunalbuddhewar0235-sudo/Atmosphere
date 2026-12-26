@@ -382,6 +382,19 @@ pub fn set_guest_memory_backing_budget(
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
+/// Query compressed/recycled guest backing still resident outside committed pages.
+pub fn guest_memory_auxiliary_backing_bytes(session_handle: u64) -> Result<u64, i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.guest_memory_auxiliary_backing_bytes()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
 /// Query resident guest CPU backing for dynamic CPU/GPU budget coordination.
 pub fn guest_memory_committed_bytes(session_handle: u64) -> Result<u64, i32> {
     if session_handle == 0 {

@@ -22,6 +22,7 @@ use android_activity::{AndroidApp, MainEvent, PollEvent};
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
+    guest_memory_auxiliary_backing_bytes,
     active_title_session_handle, attach_title_audio_sink, clear_title_hid_touches,
     guest_memory_committed_bytes, set_guest_memory_backing_budget,
     trim_cached_guest_memory,
@@ -1124,10 +1125,13 @@ fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64
         clear_active_memory_pools();
     }
     let gpu_committed_bytes = gpu.guest_gpu_memory_used_bytes().unwrap_or(0);
+    let guest_auxiliary_bytes = guest_memory_auxiliary_backing_bytes(session_handle).unwrap_or(0);
     let auxiliary_application_bytes = active_application_reserved_bytes();
     let requested_cpu = application_cpu_backing_limit_bytes(
         plan,
-        gpu_committed_bytes.saturating_add(auxiliary_application_bytes),
+        gpu_committed_bytes
+            .saturating_add(guest_auxiliary_bytes)
+            .saturating_add(auxiliary_application_bytes),
         RENDERER_STAGING_RESERVE_BYTES,
     );
     let committed_cpu_bytes = match set_guest_memory_backing_budget(session_handle, requested_cpu) {
@@ -1152,7 +1156,9 @@ fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64
     };
     let requested_gpu = application_gpu_backing_limit_bytes(
         plan,
-        committed_cpu_bytes.saturating_add(active_application_reserved_bytes()),
+        committed_cpu_bytes
+            .saturating_add(guest_auxiliary_bytes)
+            .saturating_add(active_application_reserved_bytes()),
         RENDERER_STAGING_RESERVE_BYTES,
     );
     if let Some(applied) = gpu.set_guest_gpu_memory_budget(requested_gpu) {
@@ -1172,7 +1178,11 @@ fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64
     // renderer envelope is held back by both backing-budget calculations and
     // is consumed only by the per-resource Application leases in the graphics
     // staging and sampled-image paths; do not charge it twice here.
-    let application_used = committed_cpu_bytes.saturating_add(live_gpu_committed);
+    let guest_auxiliary_bytes = guest_memory_auxiliary_backing_bytes(session_handle)
+        .unwrap_or(guest_auxiliary_bytes);
+    let application_used = committed_cpu_bytes
+        .saturating_add(guest_auxiliary_bytes)
+        .saturating_add(live_gpu_committed);
     if let Err(error) = set_active_application_usage(application_used) {
         push_shell_log(
             true,
@@ -1604,9 +1614,14 @@ pub fn android_main(app: AndroidApp) {
                                 let cpu_committed_bytes = active_title_session_handle()
                                     .and_then(|handle| guest_memory_committed_bytes(handle).ok())
                                     .unwrap_or(0);
+                                let guest_auxiliary_bytes = active_title_session_handle()
+                                    .and_then(|handle| guest_memory_auxiliary_backing_bytes(handle).ok())
+                                    .unwrap_or(0);
                                 let guest_gpu_budget = application_gpu_backing_limit_bytes(
                                     memory_plan,
-                                    cpu_committed_bytes.saturating_add(active_application_reserved_bytes()),
+                                    cpu_committed_bytes
+                                        .saturating_add(guest_auxiliary_bytes)
+                                        .saturating_add(active_application_reserved_bytes()),
                                     RENDERER_STAGING_RESERVE_BYTES,
                                 );
                                 if memory_plan.status == 0 && guest_gpu_budget >= 4096 {
