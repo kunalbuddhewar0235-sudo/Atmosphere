@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -37,6 +38,7 @@ import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -59,6 +61,9 @@ data class GameLibraryItem(
     val latestUpdateLabel: String = "",
     val dlcCount: Int = 0,
     val verificationStatus: String = "VERIFIED",
+    val publisher: String = "",
+    val displayVersion: String = "",
+    val iconFileName: String = "",
 )
 
 /**
@@ -831,6 +836,7 @@ class SwitchHomeView(
                     }
                 }
             }
+            card.clipToOutline = true
             val monogram = TextView(activity).apply {
                 text = gameMonogram(cleanName)
                 textSize = 32f
@@ -838,7 +844,27 @@ class SwitchHomeView(
                 setTextColor(Color.argb(235, 255, 255, 255))
                 gravity = Gravity.CENTER
             }
-            card.addView(monogram, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            val cachedIcon = game.iconFileName.takeIf { it.isNotBlank() }
+                ?.let { GameLibraryStore.iconFile(activity, it) }
+            val iconBitmap = cachedIcon?.let { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
+            if (iconBitmap != null) {
+                val artwork = ImageView(activity).apply {
+                    setImageBitmap(iconBitmap)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    contentDescription = cleanName
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                card.addView(
+                    artwork,
+                    LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+                )
+                monogram.visibility = View.GONE
+            } else {
+                card.addView(
+                    monogram,
+                    LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+                )
+            }
             val specularHighlight = View(activity).apply {
                 isClickable = false
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
