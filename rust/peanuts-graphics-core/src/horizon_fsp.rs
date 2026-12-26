@@ -159,15 +159,16 @@ impl FspServiceState {
         if offset < 0 || out.len() > MAX_ROMFS_READ_BYTES {
             return Err(RESULT_FS_OUT_OF_RANGE);
         }
-        match handle {
-            OpenFileHandle::RomFs(handle) => romfs
+        match (romfs, handle) {
+            (MountedFileSystem::RomFs(reader), OpenFileHandle::RomFs(handle)) => reader
                 .read_file_at(*handle, offset as u64, out)
                 .map(|n| n as u64)
                 .map_err(|_| RESULT_FS_OUT_OF_RANGE),
-            OpenFileHandle::Layered(handle) => handle
+            (MountedFileSystem::Composed(_), OpenFileHandle::Layered(handle)) => handle
                 .read_at(offset as u64, out)
                 .map(|n| n as u64)
                 .map_err(|_| RESULT_FS_OUT_OF_RANGE),
+            _ => Err(RESULT_FS_UNSUPPORTED_OPERATION),
         }
     }
 
