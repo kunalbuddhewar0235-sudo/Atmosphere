@@ -233,9 +233,11 @@ pub struct MemoryPoolManager {
 impl MemoryPoolManager {
     pub fn new(plan: MemoryPoolPlan) -> Result<Self, MemoryPoolError> {
         if plan.status != MemoryPoolPlanStatus::Ready.code()
-            || plan.application_pool_limit_bytes == 0
-            || plan.applet_pool_limit_bytes == 0
-            || plan.system_pool_limit_bytes == 0
+            || !(MINIMUM_APPLICATION_POOL_BYTES..=SWITCH_GUEST_DRAM_LIMIT_BYTES)
+                .contains(&plan.application_pool_limit_bytes)
+            || !(APPLET_POOL_GAMEPLAY_BYTES..=APPLET_POOL_IDLE_LIMIT_BYTES)
+                .contains(&plan.applet_pool_limit_bytes)
+            || plan.system_pool_limit_bytes != SYSTEM_POOL_LIMIT_BYTES
             || plan.temporary_borrow_limit_bytes > TEMPORARY_BORROW_LIMIT_BYTES
         {
             return Err(MemoryPoolError::InvalidConfiguration);
@@ -332,15 +334,18 @@ impl MemoryPoolManager {
             });
         }
 
-        state.used[index] = state.used[index]
+        let new_used = state.used[index]
             .checked_add(bytes)
             .ok_or(MemoryPoolError::CounterOverflow)?;
-        state.borrowed[index] = state.borrowed[index]
+        let new_borrowed = state.borrowed[index]
             .checked_add(bytes)
             .ok_or(MemoryPoolError::CounterOverflow)?;
-        state.temporary_borrowed = state.temporary_borrowed
+        let new_total_borrowed = state.temporary_borrowed
             .checked_add(bytes)
             .ok_or(MemoryPoolError::CounterOverflow)?;
+        state.used[index] = new_used;
+        state.borrowed[index] = new_borrowed;
+        state.temporary_borrowed = new_total_borrowed;
 
         Ok(TemporaryMemoryBorrow {
             lease: Some(MemoryPoolLease {
@@ -357,7 +362,14 @@ impl MemoryPoolManager {
     /// invalidated; a lowered limit bottoms out at current usage until leases
     /// retire naturally.
     pub fn reconfigure(&self, plan: MemoryPoolPlan) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
-        if plan.status != MemoryPoolPlanStatus::Ready.code() {
+        if plan.status != MemoryPoolPlanStatus::Ready.code()
+            || !(MINIMUM_APPLICATION_POOL_BYTES..=SWITCH_GUEST_DRAM_LIMIT_BYTES)
+                .contains(&plan.application_pool_limit_bytes)
+            || !(APPLET_POOL_GAMEPLAY_BYTES..=APPLET_POOL_IDLE_LIMIT_BYTES)
+                .contains(&plan.applet_pool_limit_bytes)
+            || plan.system_pool_limit_bytes != SYSTEM_POOL_LIMIT_BYTES
+            || plan.temporary_borrow_limit_bytes > TEMPORARY_BORROW_LIMIT_BYTES
+        {
             return Err(MemoryPoolError::InvalidConfiguration);
         }
         let mut state = self.lock();
@@ -369,7 +381,8 @@ impl MemoryPoolManager {
         for (index, limit) in requested.into_iter().enumerate() {
             state.limits[index] = limit.max(state.used[index]);
         }
-        state.temporary_borrow_limit = plan.temporary_borrow_limit_bytes;
+        state.temporary_borrow_limit =
+            plan.temporary_borrow_limit_bytes.max(state.temporary_borrowed);
         Ok(state.snapshot())
     }
 }
@@ -415,9 +428,7 @@ impl TemporaryMemoryBorrow {
         self.lease.as_ref().map_or(0, MemoryPoolLease::bytes)
     }
 
-    pub fn release(mut self) {
-        self.lease.take();
-    }
+    pub fn release(self) {}
 }
 
 pub fn abi_self_check() -> bool {
