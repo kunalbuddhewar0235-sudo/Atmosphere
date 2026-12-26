@@ -52,6 +52,10 @@ use crate::maxwell_guest_shader_program::{
 use crate::nvhost_syncpoint::NvHostFence;
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
+use crate::cheat_vm::{
+    AtmosphereCheatVm, CheatMemoryRegion, CheatProcessMemoryLayout,
+    validate_cheat_program, CheatVmError, GuestProcessCheatMemory, MAX_PROGRAM_WORDS,
+};
 use crate::hid_input::HidInputSnapshot;
 use crate::guest_process_coordinator::{
     GuestProcessCoordinatorError, GuestProcessSessionCoordinator, GuestThreadResourceSnapshot,
@@ -97,6 +101,8 @@ pub enum AuthenticatedTitleRuntimeError {
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
     NvDrv(NvDrvError),
     RomFs(String),
+    LayeredFs(crate::layered_fs::LayeredFsError),
+    CheatVm(CheatVmError),
     ServiceRegistrationFailed,
     Released,
 }
@@ -117,6 +123,10 @@ pub struct PendingGpuDrawBatch {
     pub batch: StagedGraphicsDrawBatch,
     pub draw_resources: Vec<Option<StagedGuestDrawResources>>,
     pub submission_ids: Vec<u64>,
+}
+
+impl From<CheatVmError> for AuthenticatedTitleRuntimeError {
+    fn from(value: CheatVmError) -> Self { Self::CheatVm(value) }
 }
 
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
@@ -195,6 +205,10 @@ pub struct AuthenticatedTitleRuntime {
     loaded_program: LoadedAuthenticatedProgramNso,
     thread_policy: AuthenticatedGuestThreadCreatePolicy,
     dispatcher: GuestSvcDispatcher,
+    cheat_vm: AtmosphereCheatVm,
+    cheat_memory_layout: CheatProcessMemoryLayout,
+    cheat_program_words: Vec<u32>,
+    cheat_program_enabled: bool,
     released: bool,
 }
 
@@ -411,12 +425,23 @@ impl AuthenticatedTitleRuntime {
             config.main_stack_size,
         )?;
 
+        let cheat_memory_layout = CheatProcessMemoryLayout {
+            main_nso: CheatMemoryRegion {
+                base: loaded_program.module.module_base,
+                size: loaded_program.module.image_size,
+            },
+            ..CheatProcessMemoryLayout::default()
+        };
         Ok(Self {
             coordinator,
             token,
             loaded_program,
             thread_policy,
             dispatcher,
+            cheat_vm: AtmosphereCheatVm::new(),
+            cheat_memory_layout,
+            cheat_program_words: Vec::new(),
+            cheat_program_enabled: false,
             released: false,
         })
     }
@@ -444,6 +469,32 @@ impl AuthenticatedTitleRuntime {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
+        // SVC 0x01 allocates the process-owned heap at runtime. Refresh the
+        // DMNT Heap base from that authoritative process record before each
+        // cheat tick; never infer a heap VA from title metadata or host guesses.
+        let process_heap = self.coordinator.with_process_mut(
+            &self.token,
+            |session, _, _| session.heap_region(),
+        )?;
+        self.cheat_memory_layout.heap = process_heap.map_or(
+            CheatMemoryRegion::default(),
+            |(base, size)| CheatMemoryRegion { base, size },
+        );
+
+        // Atmosphère's VM runs on the title process once per guest scheduler
+        // turn. The current controller snapshot supplies the key-condition mask.
+        if self.cheat_program_enabled && !self.cheat_program_words.is_empty() {
+            let coordinator = &mut self.coordinator;
+            let token = &self.token;
+            let vm = &mut self.cheat_vm;
+            let layout = self.cheat_memory_layout;
+            let words = &self.cheat_program_words;
+            coordinator.with_process_mut(token, |session, _, _| {
+                let memory = session.address_space_mut().ok_or(CheatVmError::MemoryFault)?;
+                let mut adapter = GuestProcessCheatMemory::new(memory, layout);
+                vm.execute(words, &mut adapter, input_snapshot.buttons, 10_000)
+            }).map_err(|_| CheatVmError::MemoryFault)??;
+        }
         Ok(self.coordinator.run_next_slice_with_thread_sync_and_ipc_services(
             &self.token,
             instruction_budget,
@@ -461,6 +512,117 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.session_state(&self.token)?)
+    }
+
+    /// Replace the title-scoped cheat list. Programs are validated before
+    /// publication, and failed validation leaves the previous list intact.
+    pub fn set_cheat_program(
+        &mut self,
+        program_words: &[u32],
+        enabled: bool,
+    ) -> Result<(), CheatVmError> {
+        if self.released || program_words.len() > MAX_PROGRAM_WORDS {
+            return Err(CheatVmError::ProgramTooLarge);
+        }
+        // Decode and validate the complete instruction/control-flow stream
+        // against a rejecting adapter without performing guest memory writes.
+        validate_cheat_program(program_words)?;
+        self.cheat_program_words.clear();
+        self.cheat_program_words.extend_from_slice(program_words);
+        self.cheat_program_enabled = enabled && !program_words.is_empty();
+        self.cheat_vm.reset();
+        Ok(())
+    }
+
+    pub fn clear_cheat_program(&mut self) {
+        self.cheat_program_enabled = false;
+        self.cheat_program_words.clear();
+        self.cheat_vm.reset();
+    }
+
+    /// Execute a bounded Atmosphère DMNT program against this authenticated
+    /// title's process-owned GuestMemory. Each invocation is serialized with
+    /// guest execution and every write inherits GuestMemory permission checks.
+    pub fn execute_cheat_program(
+        &mut self,
+        program_words: &[u32],
+        held_key_mask: u64,
+        instruction_budget: usize,
+    ) -> Result<u64, CheatVmError> {
+        if self.released {
+            return Err(CheatVmError::MemoryFault);
+        }
+        let coordinator = &mut self.coordinator;
+        let token = &self.token;
+        let vm = &mut self.cheat_vm;
+        let layout = self.cheat_memory_layout;
+        coordinator.with_process_mut(token, |session, _, _| {
+            // Read session metadata before borrowing its address space mutably.
+            let heap_region = session.heap_region();
+            let memory = session.address_space_mut().ok_or(CheatVmError::MemoryFault)?;
+            // SVC 0x01 owns the live heap extent. Refresh it from the process
+            // session instead of accepting a host-supplied address guess.
+            let mut process_layout = layout;
+            if let Some((base, size)) = heap_region {
+                process_layout.heap = CheatMemoryRegion { base, size };
+            } else {
+                process_layout.heap = CheatMemoryRegion::default();
+            }
+            let mut adapter = GuestProcessCheatMemory::new(memory, process_layout);
+            vm.execute(program_words, &mut adapter, held_key_mask, instruction_budget)
+        }).map_err(|_| CheatVmError::MemoryFault)?
+    }
+
+    /// Pause or resume the title-scoped DMNT VM without stopping guest execution.
+    /// This is the host control surface corresponding to FF0/FF1 process opcodes.
+    pub fn set_cheat_process_paused(&mut self, paused: bool) -> Result<(), CheatVmError> {
+        if self.released {
+            return Err(CheatVmError::MemoryFault);
+        }
+        self.cheat_vm.set_paused(paused);
+        Ok(())
+    }
+
+    /// Reset VM registers and loop state when changing or unloading a title.
+    pub fn reset_cheat_vm(&mut self) {
+        self.cheat_vm.reset();
+    }
+
+    /// Register a mapped process heap/alias/ASLR extent. This never maps memory
+    /// or changes its permissions; it only exposes an already-readable guest
+    /// range to relative cheat instructions.
+    pub fn register_cheat_memory_region(
+        &mut self,
+        memory_type: u8,
+        base: u64,
+        size: u64,
+    ) -> Result<(), CheatVmError> {
+        if self.released || !(1..=3).contains(&memory_type)
+            || base == 0 || size == 0
+            || !base.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE as u64)
+            || base.checked_add(size).is_none()
+        {
+            return Err(CheatVmError::MemoryFault);
+        }
+        let coordinator = &mut self.coordinator;
+        let token = &self.token;
+        coordinator.with_process_mut(token, |session, _, _| {
+            let memory = session.address_space().ok_or(CheatVmError::MemoryFault)?;
+            let last = base.checked_add(size - 1).ok_or(CheatVmError::MemoryFault)?;
+            if !memory.validate_read(base, 1) || !memory.validate_read(last, 1) {
+                return Err(CheatVmError::MemoryFault);
+            }
+            Ok(())
+        }).map_err(|_| CheatVmError::MemoryFault)??;
+        let region = CheatMemoryRegion { base, size };
+        match memory_type {
+            1 => self.cheat_memory_layout.heap = region,
+            2 => self.cheat_memory_layout.alias = region,
+            3 => self.cheat_memory_layout.aslr = region,
+            _ => return Err(CheatVmError::InvalidMemoryType(u32::from(memory_type))),
+        }
+        Ok(())
     }
 
     pub fn thread_resources(
@@ -525,6 +687,16 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.guest_memory_is_uncached(
             &self.token, guest_address, length,
         )?)
+    }
+
+    /// Return resident guest CPU backing committed by this authenticated title.
+    pub fn guest_memory_committed_bytes(
+        &self,
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.guest_memory_committed_bytes(&self.token)?)
     }
 
     pub fn guest_memory_revision(
@@ -1137,6 +1309,108 @@ impl AuthenticatedTitleRuntime {
         Ok(())
     }
 
+    /// Attach the resolved mod > update > base filesystem to the running
+    /// authenticated title. The coordinator also registers its DLC indices
+    /// with the process-owned aoc:u IPC service.
+    pub fn attach_mounted_title_filesystem(
+        &mut self,
+        filesystem: crate::mounted_title_fs::MountedTitleFileSystem,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.attach_mounted_title_filesystem(&self.token, filesystem)?;
+        Ok(())
+    }
+
+    /// Build and attach the full authenticated BKTR update mount for this
+    /// process. The base/update CNMT and catalogs must be the verified
+    /// snapshots used to open the packages; sources are immutable SAF-backed
+    /// positional readers. The mount publishes the resulting title FS and its
+    /// DLC indices to FSP/AOC in one coordinator operation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_verified_bktr_update(
+        &mut self,
+        base_reader: std::sync::Arc<crate::romfs::RomFsReader>,
+        base_package_source: std::sync::Arc<dyn crate::package::ReadAt + Send + Sync>,
+        base_archive: &crate::package::pfs0::Pfs0Archive<'_>,
+        base_cnmt: &VerifiedCnmt,
+        base_catalog: &VerifiedPackageCatalog,
+        update_package_source: std::sync::Arc<dyn crate::package::ReadAt + Send + Sync>,
+        update_archive: &crate::package::pfs0::Pfs0Archive<'_>,
+        update_cnmt: &VerifiedCnmt,
+        update_catalog: &VerifiedPackageCatalog,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        program_id_offset: u8,
+        mods: Vec<std::sync::Arc<crate::romfs::RomFsReader>>,
+        dlc: Vec<(u32, std::sync::Arc<crate::romfs::RomFsReader>)>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let mounted = crate::mounted_title_fs::MountedTitleFileSystem::new_with_verified_nca_bktr_update(
+            base_cnmt.summary().title_id,
+            base_reader,
+            base_package_source,
+            base_archive,
+            base_cnmt,
+            base_catalog,
+            update_package_source,
+            update_archive,
+            update_cnmt,
+            update_catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+            mods,
+            dlc,
+        ).map_err(AuthenticatedTitleRuntimeError::LayeredFs)?;
+        self.coordinator.attach_mounted_title_filesystem(&self.token, mounted)?;
+        Ok(())
+    }
+
+    /// Authenticated identity of the running Program, used to bind
+    /// subsequently imported DLC packages to the live title.
+    pub fn base_application_id(&self) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.authenticated_program_id(&self.token)
+            .map_err(AuthenticatedTitleRuntimeError::Process)
+    }
+
+    /// Attach one already-authenticated DLC reader to the live title's
+    /// isolated AOC namespace and publish its CNMT-derived AOC index.
+    pub fn attach_verified_dlc_reader(
+        &mut self,
+        dlc_index: u32,
+        reader: std::sync::Arc<crate::romfs::RomFsReader>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let base_title_id = self.coordinator.authenticated_program_id(&self.token)?;
+        self.coordinator.attach_verified_dlc_reader(&self.token, base_title_id, dlc_index, reader)?;
+        Ok(())
+    }
+
+    /// Attach a locally staged LayeredFS mod directory to the authenticated title.
+    /// The directory layer confines every lookup to its canonicalized root.
+    pub fn attach_layeredfs_mod_from_directory(
+        &mut self,
+        root: impl AsRef<std::path::Path>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        let base_title_id = self.base_application_id()?;
+        let layer = crate::layered_fs::DirectoryReadOnlyLayer::open(root)
+            .map_err(AuthenticatedTitleRuntimeError::LayeredFs)?;
+        self.coordinator.attach_layeredfs_mod(
+            &self.token, base_title_id, std::sync::Arc::new(layer),
+        )?;
+        Ok(())
+    }
+
     pub fn attach_romfs(
         &mut self,
         source: std::sync::Arc<dyn crate::romfs::RomFsSource>,
@@ -1146,6 +1420,32 @@ impl AuthenticatedTitleRuntime {
         }
         self.coordinator.attach_romfs(&self.token, source)?;
         Ok(())
+    }
+
+    /// Register the DLC indices from an authenticated mounted-title
+    /// composition with this process's aoc:u service.
+    pub fn register_mounted_title_dlc(
+        &mut self,
+        mounted: &crate::mounted_title_fs::MountedTitleFileSystem,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.set_installed_dlc_indices(
+            &self.token,
+            mounted.dlc_indices().collect(),
+        )?;
+        Ok(())
+    }
+
+    /// Diagnostic snapshot of the indices currently exposed through aoc:u.
+    pub fn installed_dlc_indices(
+        &self,
+    ) -> Result<Vec<u32>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.installed_dlc_indices(&self.token)?)
     }
 
     pub fn signal_vi_vsync(&mut self) -> Result<(), AuthenticatedTitleRuntimeError> {

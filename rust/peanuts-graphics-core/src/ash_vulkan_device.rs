@@ -1405,6 +1405,20 @@ mod android {
             self.gpu_memory_manager.as_ref()
         }
 
+        /// Rebudget the device-owned guest GPU allocator after Android reports
+        /// memory pressure. Live allocations remain accounted and fence-pinned;
+        /// a reduced limit blocks further growth until safe releases complete.
+        pub fn set_guest_gpu_memory_budget(&self, requested_bytes: u64) -> Option<u64> {
+            self.gpu_memory_manager
+                .as_ref()
+                .map(|manager| manager.set_budget_bytes(requested_bytes))
+        }
+
+        /// Current committed Vulkan backing bytes for the active guest GPU allocator.
+        pub fn guest_gpu_memory_used_bytes(&self) -> Option<u64> {
+            self.gpu_memory_manager.as_ref().map(|manager| manager.stats().used_bytes)
+        }
+
         /// Creates or replaces the window swapchain and its image views.
         ///
         /// FIFO is selected explicitly so the presentation queue applies the

@@ -114,6 +114,18 @@ object PeanutsLogStore {
         if (file.exists()) runCatching { file.delete() }
     }
 
+    fun readLastRustCrashLog(context: Context): String {
+        val file = File(File(context.filesDir, "logs"), "last_rust_crash.log")
+        return if (file.isFile && file.length() in 1..MAX_CRASH_BUFFER_BYTES.toLong()) {
+            runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+        } else ""
+    }
+
+    fun clearLastRustCrashLog(context: Context) {
+        val file = File(File(context.filesDir, "logs"), "last_rust_crash.log")
+        if (file.exists()) runCatching { file.delete() }
+    }
+
     fun snapshotAppLogs(): String = synchronized(lock) { lines.joinToString("\n") }
 
     fun gameModeLabel(context: Context): String {
@@ -208,8 +220,14 @@ object PeanutsLogStore {
         appendLine()
         val lastCrash = readLastCrashLog(context)
         if (lastCrash.isNotBlank()) {
-            appendLine("[PREVIOUS UNCAUGHT CRASH TRACE]")
+            appendLine("[PREVIOUS ANDROID UNCAUGHT CRASH TRACE]")
             appendLine(lastCrash)
+            appendLine()
+        }
+        val lastRustCrash = readLastRustCrashLog(context)
+        if (lastRustCrash.isNotBlank()) {
+            appendLine("[PREVIOUS RUST NATIVEACTIVITY PANIC TRACE]")
+            appendLine(lastRustCrash)
             appendLine()
         }
         appendLine("[RUST NATIVEACTIVITY SHELL LOGS]")

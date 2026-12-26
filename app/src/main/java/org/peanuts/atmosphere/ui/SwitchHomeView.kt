@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -37,6 +38,7 @@ import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -58,6 +60,14 @@ data class GameLibraryItem(
     val updateCount: Int = 0,
     val latestUpdateLabel: String = "",
     val dlcCount: Int = 0,
+    val verificationStatus: String = "VERIFIED",
+    val publisher: String = "",
+    val displayVersion: String = "",
+    val iconFileName: String = "",
+    /** Locator for the highest verified, supported PFS0 update; always reauthenticated at mount. */
+    val latestUpdateUri: String = "",
+    /** Package locators for distinct verified DLC CNMT identities; reauthenticated at mount. */
+    val dlcPackageUris: List<String> = emptyList(),
 )
 
 /**
@@ -98,6 +108,12 @@ data class SwitchHomeActions(
     val onClearUpdatesFolder: () -> Unit,
     val onSelectDlcFolder: () -> Unit,
     val onClearDlcFolder: () -> Unit,
+    val onSelectModFolder: (GameLibraryItem) -> Unit,
+    val onClearModFolder: (GameLibraryItem) -> Unit,
+    val onSelectCheatFile: (GameLibraryItem) -> Unit,
+    val onClearCheatFile: (GameLibraryItem) -> Unit,
+    val onPauseCheats: (GameLibraryItem) -> Unit,
+    val onResumeCheats: (GameLibraryItem) -> Unit,
     val onSelectPackage: () -> Unit,
     val onOpenRustShellBringUp: () -> Unit,
     val onSelectTurnipDriver: () -> Unit,
@@ -142,13 +158,13 @@ private data class SwitchPalette(
     companion object {
         fun forTheme(theme: SwitchTheme): SwitchPalette = when (theme) {
             SwitchTheme.DARK -> SwitchPalette(
-                outerPillarbox = 0xFF0E1013.toInt(),
+                outerPillarbox = Color.BLACK,
                 background = 0xFF14161A.toInt(),
-                surface = 0xFF21242B.toInt(),
-                cardBorder = 0x24FFFFFF,
-                circleFill = 0xFF21242B.toInt(),
-                circleBorder = 0x28FFFFFF,
-                divider = 0x14FFFFFF,
+                surface = 0xB82A303A.toInt(),
+                cardBorder = 0x70FFFFFF,
+                circleFill = 0xA82A303A.toInt(),
+                circleBorder = 0x70FFFFFF,
+                divider = 0x28FFFFFF,
                 textPrimary = 0xFFFFFFFF.toInt(),
                 textSecondary = 0xFFB0B0B0.toInt(),
                 iconTint = 0xFFF2F2F2.toInt(),
@@ -160,15 +176,15 @@ private data class SwitchPalette(
                 badgeError = 0xFFEC5353.toInt(),
                 keycapFill = 0xFFFFFFFF.toInt(),
                 keycapText = 0xFF14161A.toInt(),
-                overlayBg = 0xFF191C21.toInt(),
+                overlayBg = 0xD2191C21.toInt(),
             )
             SwitchTheme.LIGHT -> SwitchPalette(
-                outerPillarbox = 0xFFD8D8D8.toInt(),
+                outerPillarbox = Color.BLACK,
                 background = 0xFFEBEBEB.toInt(),
-                surface = 0xFFFFFFFF.toInt(),
-                cardBorder = 0xFFD0D0D0.toInt(),
-                circleFill = 0xFFFFFFFF.toInt(),
-                circleBorder = 0xFFD0D0D0.toInt(),
+                surface = 0xDFFFFFFF.toInt(),
+                cardBorder = 0xA0FFFFFF.toInt(),
+                circleFill = 0xCFFFFFFF.toInt(),
+                circleBorder = 0xA0FFFFFF.toInt(),
                 divider = 0xFFC2C2C2.toInt(),
                 textPrimary = 0xFF2D2D2D.toInt(),
                 textSecondary = 0xFF5F5F5F.toInt(),
@@ -181,7 +197,7 @@ private data class SwitchPalette(
                 badgeError = 0xFFD13F3F.toInt(),
                 keycapFill = 0xFF2D2D2D.toInt(),
                 keycapText = 0xFFFFFFFF.toInt(),
-                overlayBg = 0xFFF2F2F2.toInt(),
+                overlayBg = 0xE6F2F2F2.toInt(),
             )
         }
     }
@@ -802,11 +818,24 @@ class SwitchHomeView(
             val cleanName = cleanDisplayTitle(game.displayName)
             val color = TILE_COLORS[abs(cleanName.hashCode()) % TILE_COLORS.size]
             val card = FrameLayout(activity).apply {
-                background = GradientDrawable().apply {
-                    cornerRadius = dpF(6f)
-                    setColor(color)
+                // Liquid-glass tile: translucent tinted gradient, fine specular
+                // edge and restrained elevation. The 16:9 stage remains the
+                // layout authority; these tiles only adapt within that viewport.
+                val glassTop = Color.argb(218, Color.red(color), Color.green(color), Color.blue(color))
+                val glassBottom = Color.argb(176, Color.red(color) / 2, Color.green(color) / 2, Color.blue(color) / 2)
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(glassTop, glassBottom),
+                ).apply {
+                    cornerRadius = dpF(10f)
+                    setStroke(maxOf(1, dp(1)), 0x66FFFFFF)
                 }
-                elevation = dpF(3f)
+                foreground = GradientDrawable().apply {
+                    cornerRadius = dpF(10f)
+                    setColor(Color.TRANSPARENT)
+                    setStroke(maxOf(1, dp(1)), 0x44FFFFFF)
+                }
+                elevation = dpF(5f)
                 setOnClickListener {
                     if (!focusInCircles && focusedTileIndex == index) {
                         actions.onLaunchGame(game)
@@ -817,6 +846,7 @@ class SwitchHomeView(
                     }
                 }
             }
+            card.clipToOutline = true
             val monogram = TextView(activity).apply {
                 text = gameMonogram(cleanName)
                 textSize = 32f
@@ -824,14 +854,67 @@ class SwitchHomeView(
                 setTextColor(Color.argb(235, 255, 255, 255))
                 gravity = Gravity.CENTER
             }
-            card.addView(monogram, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            val cachedIcon = game.iconFileName.takeIf { it.isNotBlank() }
+                ?.let { GameLibraryStore.iconFile(activity, it) }
+            val iconBitmap = cachedIcon?.let { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
+            if (iconBitmap != null) {
+                val artwork = ImageView(activity).apply {
+                    setImageBitmap(iconBitmap)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    contentDescription = cleanName
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                card.addView(
+                    artwork,
+                    LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+                )
+                monogram.visibility = View.GONE
+            } else {
+                card.addView(
+                    monogram,
+                    LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+                )
+            }
+            val specularHighlight = View(activity).apply {
+                isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(0x38FFFFFF, 0x00FFFFFF),
+                ).apply { cornerRadius = dpF(10f) }
+            }
+            card.addView(
+                specularHighlight,
+                LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (size * 0.38f).toInt(), Gravity.TOP),
+            )
+
+            if (game.verificationStatus != "VERIFIED") {
+                val diagnosticBadge = TextView(activity).apply {
+                    text = game.verificationStatus
+                    textSize = 8f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(6), dp(3), dp(6), dp(3))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dpF(4f)
+                        setColor(0xE0B3261E.toInt())
+                    }
+                }
+                card.addView(
+                    diagnosticBadge,
+                    LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                        setMargins(0, 0, dp(6), dp(34))
+                    },
+                )
+            }
 
             if (game.updateCount > 0 || game.dlcCount > 0) {
                 val extraLabel = buildString {
-                    if (game.updateCount > 0) append("UPD")
+                    if (game.latestUpdateLabel.isNotBlank()) append(game.latestUpdateLabel)
+                    else if (game.updateCount > 0) append("UPDATE")
                     if (game.dlcCount > 0) {
-                        if (isNotEmpty()) append("·")
-                        append("${game.dlcCount}D")
+                        if (isNotEmpty()) append(" · ")
+                        append("${game.dlcCount} DLC")
                     }
                 }
                 val extraBadge = TextView(activity).apply {
@@ -1104,6 +1187,52 @@ class SwitchHomeView(
                 text = "Clear DLC Folder"
                 isAllCaps = false
                 setOnClickListener { actions.onClearDlcFolder() }
+            })
+            addView(Button(activity).apply {
+                text = "Choose LayeredFS Mods Folder for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onSelectModFolder)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Clear LayeredFS Mods for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onClearModFolder)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Choose Atmosphère Cheat File for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onSelectCheatFile)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Clear Cheat File for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onClearCheatFile)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Pause Atmosphère Cheats for Active Game"
+                isAllCaps = false
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onPauseCheats)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Resume Atmosphère Cheats for Active Game"
+                isAllCaps = false
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onResumeCheats)
+                }
             })
         }
         settingsBody.addView(updateFolderActions)

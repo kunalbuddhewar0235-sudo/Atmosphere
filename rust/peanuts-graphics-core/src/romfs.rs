@@ -104,6 +104,7 @@ fn checked_region(total: u64, off: u64, size: u64) -> Result<(), RomFsError> {
 }
 
 /// Validated RomFS view over any positional `RomFsSource`.
+#[derive(Clone)]
 pub struct RomFsReader {
     source: Arc<dyn RomFsSource>,
     header: RomFsHeader,
