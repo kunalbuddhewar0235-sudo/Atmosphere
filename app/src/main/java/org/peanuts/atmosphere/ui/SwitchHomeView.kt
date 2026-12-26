@@ -48,6 +48,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.util.Date
 import java.util.WeakHashMap
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 /**
@@ -331,6 +332,12 @@ class SwitchHomeView(
     private var overlayMode: OverlayMode = OverlayMode.NONE
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val iconDecodeExecutor = Executors.newFixedThreadPool(2) { task ->
+        Thread(task, "Peanuts-Logo-Decode").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
     private var statusReceiverRegistered = false
     private val systemStatusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -866,26 +873,59 @@ class SwitchHomeView(
                 setTextColor(Color.argb(235, 255, 255, 255))
                 gravity = Gravity.CENTER
             }
+            card.addView(
+                monogram,
+                LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+            )
             val cachedIcon = game.iconFileName.takeIf { it.isNotBlank() }
                 ?.let { GameLibraryStore.iconFile(activity, it) }
-            val iconBitmap = cachedIcon?.let { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
-            if (iconBitmap != null) {
+            if (cachedIcon != null) {
+                val iconKey = cachedIcon.name
                 val artwork = ImageView(activity).apply {
-                    setImageBitmap(iconBitmap)
+                    alpha = 0f
                     scaleType = ImageView.ScaleType.CENTER_CROP
                     contentDescription = cleanName
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    tag = iconKey
                 }
                 card.addView(
                     artwork,
                     LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
                 )
-                monogram.visibility = View.GONE
-            } else {
-                card.addView(
-                    monogram,
-                    LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
-                )
+                // NACP artwork is decoded away from the UI thread and sampled
+                // to a bounded 512 px edge. Keep the monogram until decoding wins.
+                iconDecodeExecutor.execute {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    runCatching { BitmapFactory.decodeFile(cachedIcon.absolutePath, bounds) }
+                    val width = bounds.outWidth
+                    val height = bounds.outHeight
+                    val decoded = if (width in 1..8192 && height in 1..8192) {
+                        var sample = 1
+                        while (width / sample > 512 || height / sample > 512) {
+                            sample *= 2
+                        }
+                        runCatching {
+                            BitmapFactory.decodeFile(
+                                cachedIcon.absolutePath,
+                                BitmapFactory.Options().apply {
+                                    inSampleSize = sample
+                                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                                },
+                            )
+                        }.getOrNull()
+                    } else null
+                    if (decoded != null) {
+                        uiHandler.post {
+                            if (artwork.isAttachedToWindow && artwork.tag == iconKey) {
+                                artwork.setImageBitmap(decoded)
+                                artwork.animate().alpha(1f).setDuration(160L).start()
+                                monogram.visibility = View.GONE
+                            } else {
+                                decoded.recycle()
+                            }
+                        }
+                    }
+                }
             }
             val specularHighlight = View(activity).apply {
                 isClickable = false
