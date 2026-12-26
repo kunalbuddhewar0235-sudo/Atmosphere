@@ -1732,6 +1732,49 @@ mod tests {
     }
 
     #[test]
+    fn set_heap_size_svc_maps_sparse_heap_and_returns_kernel_selected_base() {
+        const MIB: u64 = 1024 * 1024;
+        let mut memory = GuestMemory::new(8 * MIB).unwrap();
+        let code = [svc(HorizonSvcId::SetHeapSize as u16), NOP]
+            .into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+        ).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut context = A64State { pc: 0x1000, sp: 0x8000, ..A64State::default() };
+        context.x[1] = 2 * MIB;
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let step = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(step.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(step.svc_result.map(|result| result.svc_number), Some(HorizonSvcId::SetHeapSize as u32));
+        let thread = process.thread(1).unwrap();
+        assert_eq!(thread.context.x[0], HorizonMemorySvcResult::Success as u64);
+        let heap_base = thread.context.x[1];
+        assert!(heap_base >= 0x8000_0000);
+        assert_eq!(heap_base % 0x20_0000, 0);
+        assert_eq!(process.heap_region(), Some((heap_base, 2 * MIB)));
+
+        process.address_space_mut().unwrap().write(heap_base, b"svcheap").unwrap();
+        assert_eq!(process.set_heap_size(4 * MIB), Ok(heap_base));
+        let mut bytes = [0u8; 7];
+        process.address_space().unwrap().read(heap_base, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"svcheap");
+    }
+
+    #[test]
     fn start_thread_svc_rejects_values_with_high_bits_set() {
         let metadata = authenticated_test_metadata();
         let mut resources = GuestThreadResourceManager::new().unwrap();
