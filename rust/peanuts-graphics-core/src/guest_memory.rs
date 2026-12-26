@@ -7,6 +7,8 @@ use crate::guest_memory_budget::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
+#[cfg(test)]
+use crate::guest_memory_budget::{SWITCH_STANDARD_APPLICATION_POOL_BYTES, SWITCH_STANDARD_DRAM_BYTES};
 
 pub const PAGE_SIZE: usize = 4096;
 type GuestBackingPage = Box<[u8; PAGE_SIZE]>;
