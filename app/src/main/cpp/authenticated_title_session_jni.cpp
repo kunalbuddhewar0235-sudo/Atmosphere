@@ -390,7 +390,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleMe
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_reserveAuthenticatedTitleMemoryPool(
     JNIEnv* env, jobject, jlong sessionHandle, jint poolId, jlong bytes) {
-    if (sessionHandle <= 0 || (poolId != 1 && poolId != 2) || bytes <= 0)
+    if (sessionHandle <= 0 || poolId < 0 || poolId > 2 || bytes <= 0)
         return makeJsonString(env, gpuMemoryOperationJson(-1, "titleMemoryPoolReserve"));
     PeanutsTitleSessionMemoryPoolLeaseReport report{};
     const auto status = peanuts_title_session_reserve_memory_pool(
