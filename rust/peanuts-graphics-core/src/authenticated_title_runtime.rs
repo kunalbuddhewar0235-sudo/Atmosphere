@@ -1147,6 +1147,20 @@ impl AuthenticatedTitleRuntime {
         Ok(())
     }
 
+    /// Attach the resolved mod > update > base filesystem to the running
+    /// authenticated title. The coordinator also registers its DLC indices
+    /// with the process-owned aoc:u IPC service.
+    pub fn attach_mounted_title_filesystem(
+        &mut self,
+        filesystem: crate::mounted_title_fs::MountedTitleFileSystem,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.attach_mounted_title_filesystem(&self.token, filesystem)?;
+        Ok(())
+    }
+
     pub fn attach_romfs(
         &mut self,
         source: std::sync::Arc<dyn crate::romfs::RomFsSource>,
