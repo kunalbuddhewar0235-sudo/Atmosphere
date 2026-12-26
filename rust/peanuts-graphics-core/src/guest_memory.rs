@@ -3005,6 +3005,91 @@ mod tests {
         assert_eq!(memory.read_u64(0x1000).unwrap(), 11);
     }
     #[test]
+    fn lz4_and_zstd_page_backing_round_trip_and_restore_on_write() {
+        let mut memory = GuestMemory::new_with_backing_budget(
+            (PAGE_SIZE * 4) as u64,
+            (PAGE_SIZE * 2) as u64,
+        ).unwrap();
+        let zeros = [0u8; PAGE_SIZE];
+        let mut repeating = [0u8; PAGE_SIZE];
+        for (index, byte) in repeating.iter_mut().enumerate() {
+            *byte = (index % 16) as u8;
+        }
+        memory.map(0x4000, PAGE_SIZE, Permissions::READ_WRITE, Some(&zeros)).unwrap();
+        memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, Some(&repeating)).unwrap();
+        assert_eq!(memory.committed_bytes(), (PAGE_SIZE * 2) as u64);
+
+        let report = memory.compress_backing_pages().unwrap();
+        assert_eq!(report.pages_examined, 2);
+        assert_eq!(report.zstd_pages, 1);
+        assert_eq!(report.lz4_pages, 1);
+        assert_eq!(report.resident_bytes_released, (PAGE_SIZE * 2) as u64);
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.compressed_backing_page_count(), 2);
+        assert!(memory.compressed_backing_bytes() < (PAGE_SIZE * 2) as u64);
+
+        let mut read_zeros = [0u8; PAGE_SIZE];
+        let mut read_repeating = [0u8; PAGE_SIZE];
+        memory.read(0x4000, &mut read_zeros).unwrap();
+        memory.read(0x5000, &mut read_repeating).unwrap();
+        assert_eq!(read_zeros, zeros);
+        assert_eq!(read_repeating, repeating);
+
+        // Cloning remaps compressed slot identities but retains their payloads.
+        let cloned = memory.clone();
+        let mut cloned_bytes = [0u8; PAGE_SIZE];
+        cloned.read(0x5000, &mut cloned_bytes).unwrap();
+        assert_eq!(cloned_bytes, repeating);
+
+        // A CPU write materializes only the touched page, decompressing its
+        // previous bytes before applying the change.
+        memory.write(0x4007, &[0xA5]).unwrap();
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.compressed_backing_page_count(), 1);
+        let mut one = [0u8; 1];
+        memory.read(0x4007, &mut one).unwrap();
+        assert_eq!(one, [0xA5]);
+        let mut preserved = [0u8; PAGE_SIZE];
+        memory.read(0x4000, &mut preserved).unwrap();
+        assert_eq!(preserved[0..7], [0; 7]);
+        assert_eq!(preserved[7], 0xA5);
+        assert_eq!(preserved[8..], [0; PAGE_SIZE - 8]);
+
+        memory.unmap(0x5000).unwrap();
+        assert_eq!(memory.compressed_backing_page_count(), 0);
+        assert_eq!(memory.compressed_backing_bytes(), 0);
+    }
+
+    #[test]
+    fn compressed_shared_transfer_alias_is_restored_once_for_both_views() {
+        let mut memory = GuestMemory::new_with_backing_budget(
+            (PAGE_SIZE * 3) as u64,
+            PAGE_SIZE as u64,
+        ).unwrap();
+        let source = [0x5Au8; PAGE_SIZE];
+        memory.map(0x8000, PAGE_SIZE, Permissions::READ_WRITE, Some(&source)).unwrap();
+        let identity = memory.region_identity(0x8000, PAGE_SIZE).unwrap();
+        memory.map_transfer_memory_alias(
+            0xA000, 0x8000, PAGE_SIZE, Permissions::READ_WRITE, identity,
+        ).unwrap();
+        let report = memory.compress_backing_pages().unwrap();
+        assert_eq!(report.zstd_pages, 1);
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.compressed_backing_page_count(), 1);
+
+        memory.write(0xA001, &[0x33]).unwrap();
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.compressed_backing_page_count(), 0);
+        let mut source_read = [0u8; PAGE_SIZE];
+        let mut alias_read = [0u8; PAGE_SIZE];
+        memory.read(0x8000, &mut source_read).unwrap();
+        memory.read(0xA000, &mut alias_read).unwrap();
+        assert_eq!(source_read[1], 0x33);
+        assert_eq!(alias_read[1], 0x33);
+        assert_eq!(source_read, alias_read);
+    }
+
+    #[test]
     fn remapping_same_guest_address_gets_a_new_region_identity() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
         memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x11; 4])).unwrap();
