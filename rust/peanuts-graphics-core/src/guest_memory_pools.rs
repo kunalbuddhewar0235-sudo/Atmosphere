@@ -298,6 +298,12 @@ impl Drop for PoolLease {
     }
 }
 
+/// Quota-only reservation for temporary workspaces whose data is allocated by
+/// an existing subsystem. Dropping it returns the reserved bytes on all paths.
+pub struct PoolReservation {
+    _lease: PoolLease,
+}
+
 /// Owned host buffer whose quota is returned automatically when dropped.
 #[derive(Debug)]
 pub struct PoolBuffer {
@@ -404,6 +410,22 @@ impl GuestMemoryPools {
         bytes: u64,
     ) -> Result<PoolBuffer, GuestMemoryPoolError> {
         PoolBuffer::try_new(&self.ledger, AllocationClass::SystemCoreTemporary, bytes)
+    }
+
+    /// Reserve System-core quota around a subsystem's own temporary allocations,
+    /// without allocating a second buffer or duplicating the workspace in memory.
+    pub fn reserve_system_temporary(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolReservation, GuestMemoryPoolError> {
+        lock_ledger(&self.ledger).reserve(AllocationClass::SystemCoreTemporary, bytes)?;
+        Ok(PoolReservation {
+            _lease: PoolLease {
+                ledger: Arc::clone(&self.ledger),
+                class: AllocationClass::SystemCoreTemporary,
+                bytes,
+            },
+        })
     }
 
     /// The only permitted emergency borrow from the protected Application pool.
@@ -526,6 +548,17 @@ mod tests {
             let mut temporary = pools.borrow_system_temporary(4 * MIB).unwrap();
             temporary[0] = 0xA5;
             assert_eq!(pools.snapshot().system_core_used_bytes, 4 * MIB);
+        }
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn quota_only_system_temporary_reservation_releases_without_duplicate_storage() {
+        let pools = GuestMemoryPools::new(plan(4 * GIB));
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+        {
+            let _reservation = pools.reserve_system_temporary(8 * MIB).unwrap();
+            assert_eq!(pools.snapshot().system_core_used_bytes, 8 * MIB);
         }
         assert_eq!(pools.snapshot().system_core_used_bytes, 0);
     }
