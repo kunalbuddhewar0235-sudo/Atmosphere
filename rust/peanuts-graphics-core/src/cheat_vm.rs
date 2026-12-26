@@ -827,6 +827,18 @@ fn write_value<M: CheatMemory>(memory: &mut M, address: u64, width: u8, value: u
         .map_err(|_| CheatVmError::MemoryFault)
 }
 
+/// Validate a complete Atmosphère DMNT program and its structured control
+/// flow without executing memory reads/writes. The same decoder is used by the
+/// live title-session execution path before a program is published.
+pub fn validate_cheat_program(program_words: &[u32]) -> Result<(), CheatVmError> {
+    if program_words.len() > MAX_PROGRAM_WORDS {
+        return Err(CheatVmError::ProgramTooLarge);
+    }
+    let program = decode_program(program_words)?;
+    let _ = build_control_flow(&program)?;
+    Ok(())
+}
+
 pub const fn abi_self_check() -> bool {
     REGISTER_COUNT == 16
         && MAX_PROGRAM_WORDS == 16 * 1024
@@ -914,6 +926,17 @@ mod tests {
         assert!(memory.resolve_address(1, 0, 0).is_err());
         assert_eq!(memory.resolve_address(4, 0x3000, 0), Ok(0x3000));
         assert!(memory.write_guest(0x3000, &[1]).is_err());
+    }
+
+    #[test]
+    fn validates_atmosphere_extended_opcode_families() {
+        // 0xC0 register conditional and 0xFF0 pause / 0xFF1 resume / 0xFFF
+        // debug-log instructions must pass the same production validator.
+        assert!(validate_cheat_program(&[
+            0xC0_00_00_00, 0x20_00_00_00, 0x2_00_00_00,
+            0xFF0_00_00_00, 0xFF1_00_00_00,
+            0xFFF_00_00_00,
+        ]).is_ok());
     }
 
     #[test]
