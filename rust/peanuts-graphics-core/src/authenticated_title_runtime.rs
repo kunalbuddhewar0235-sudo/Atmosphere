@@ -54,7 +54,7 @@ use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
 use crate::cheat_vm::{
     AtmosphereCheatVm, CheatMemoryRegion, CheatProcessMemoryLayout,
-    CheatVmError, GuestProcessCheatMemory,
+    CheatVmError, GuestProcessCheatMemory, MAX_PROGRAM_WORDS,
 };
 use crate::hid_input::HidInputSnapshot;
 use crate::guest_process_coordinator::{
@@ -102,6 +102,7 @@ pub enum AuthenticatedTitleRuntimeError {
     NvDrv(NvDrvError),
     RomFs(String),
     LayeredFs(crate::layered_fs::LayeredFsError),
+    CheatVm(CheatVmError),
     ServiceRegistrationFailed,
     Released,
 }
@@ -122,6 +123,10 @@ pub struct PendingGpuDrawBatch {
     pub batch: StagedGraphicsDrawBatch,
     pub draw_resources: Vec<Option<StagedGuestDrawResources>>,
     pub submission_ids: Vec<u64>,
+}
+
+impl From<CheatVmError> for AuthenticatedTitleRuntimeError {
+    fn from(value: CheatVmError) -> Self { Self::CheatVm(value) }
 }
 
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
@@ -202,6 +207,8 @@ pub struct AuthenticatedTitleRuntime {
     dispatcher: GuestSvcDispatcher,
     cheat_vm: AtmosphereCheatVm,
     cheat_memory_layout: CheatProcessMemoryLayout,
+    cheat_program_words: Vec<u32>,
+    cheat_program_enabled: bool,
     released: bool,
 }
 
@@ -433,6 +440,8 @@ impl AuthenticatedTitleRuntime {
             dispatcher,
             cheat_vm: AtmosphereCheatVm::new(),
             cheat_memory_layout,
+            cheat_program_words: Vec::new(),
+            cheat_program_enabled: false,
             released: false,
         })
     }
@@ -460,6 +469,20 @@ impl AuthenticatedTitleRuntime {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
+        // Atmosphère's VM runs on the title process once per guest scheduler
+        // turn. The current controller snapshot supplies the key-condition mask.
+        if self.cheat_program_enabled && !self.cheat_program_words.is_empty() {
+            let coordinator = &mut self.coordinator;
+            let token = &self.token;
+            let vm = &mut self.cheat_vm;
+            let layout = self.cheat_memory_layout;
+            let words = &self.cheat_program_words;
+            coordinator.with_process_mut(token, |session, _, _| {
+                let memory = session.address_space_mut().ok_or(CheatVmError::MemoryFault)?;
+                let mut adapter = GuestProcessCheatMemory::new(memory, layout);
+                vm.execute(words, &mut adapter, input_snapshot.buttons, 10_000)
+            }).map_err(|_| CheatVmError::MemoryFault)??;
+        }
         Ok(self.coordinator.run_next_slice_with_thread_sync_and_ipc_services(
             &self.token,
             instruction_budget,
@@ -477,6 +500,32 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.session_state(&self.token)?)
+    }
+
+    /// Replace the title-scoped cheat list. Programs are validated before
+    /// publication, and failed validation leaves the previous list intact.
+    pub fn set_cheat_program(
+        &mut self,
+        program_words: &[u32],
+        enabled: bool,
+    ) -> Result<(), CheatVmError> {
+        if self.released || program_words.len() > MAX_PROGRAM_WORDS {
+            return Err(CheatVmError::ProgramTooLarge);
+        }
+        // Decode and validate the complete instruction/control-flow stream
+        // against a rejecting adapter without performing guest memory writes.
+        validate_cheat_program(program_words)?;
+        self.cheat_program_words.clear();
+        self.cheat_program_words.extend_from_slice(program_words);
+        self.cheat_program_enabled = enabled && !program_words.is_empty();
+        self.cheat_vm.reset();
+        Ok(())
+    }
+
+    pub fn clear_cheat_program(&mut self) {
+        self.cheat_program_enabled = false;
+        self.cheat_program_words.clear();
+        self.cheat_vm.reset();
     }
 
     /// Execute a bounded Atmosphère DMNT program against this authenticated
