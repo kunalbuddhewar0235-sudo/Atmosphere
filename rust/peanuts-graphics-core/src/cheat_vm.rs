@@ -714,7 +714,7 @@ fn decode_program(words: &[u32]) -> Result<Vec<Instruction>, CheatVmError> {
             0xC4 => {
                 let auto_repeat = ((first >> 20) & 0xf) != 0;
                 let key_mask = (u64::from(next_word(words, &mut cursor)?) << 32)
-                    | u64::from(next_word(words, &mut cursor));
+                    | u64::from(next_word(words, &mut cursor)?);
                 Instruction::BeginExtendedKeypressConditional { key_mask, auto_repeat }
             }
             0xFF0 => Instruction::PauseProcess,
