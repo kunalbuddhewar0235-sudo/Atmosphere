@@ -2147,7 +2147,7 @@ impl GuestMemory {
         let mut staged_pages = Vec::<GuestBackingPage>::new();
         staged_pages.try_reserve_exact(additional_pages)
             .map_err(|_| MemoryError::AllocationFailure)?;
-        let mut staged_existing = Vec::<(GuestBackingSlot, GuestBackingPage)>::new();
+        let mut staged_existing = Vec::<(usize, GuestBackingSlot, GuestBackingPage)>::new();
         staged_existing.try_reserve_exact(missing_existing_slots.len())
             .map_err(|_| MemoryError::AllocationFailure)?;
         let mut staged_new_slots = Vec::<(u64, usize, GuestBackingSlot)>::new();
@@ -2167,9 +2167,14 @@ impl GuestMemory {
         }
 
         let mut page_iter = staged_pages.into_iter();
-        for (_, slot) in missing_existing_slots {
-            let page = page_iter.next().expect("staged page count prevalidated");
-            staged_existing.push((slot, page));
+        for (identity, slot) in missing_existing_slots {
+            let mut page = page_iter.next().expect("staged page count prevalidated");
+            // A missing resident slot can represent either an untouched sparse
+            // page or a compressed page. Restore the latter before publishing.
+            if let Some(compressed) = self.compressed_pages.get(&identity) {
+                decompress_guest_page(compressed, &mut page)?;
+            }
+            staged_existing.push((identity, slot, page));
         }
         for (base, page_index) in missing_page_indices {
             let page = page_iter.next().expect("staged page count prevalidated");
@@ -2178,10 +2183,14 @@ impl GuestMemory {
 
         // Publish the complete staged set. All capacity and budget checks have
         // already passed; the following operations cannot return allocation errors.
-        for (slot, page) in staged_existing {
+        for (identity, slot, page) in staged_existing {
             let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
             if guard.is_none() {
                 *guard = Some(page);
+                if let Some(compressed) = self.compressed_pages.remove(&identity) {
+                    self.compressed_bytes = self.compressed_bytes
+                        .saturating_sub(compressed.bytes.len() as u64);
+                }
             } else {
                 self.release_backing_page(page);
             }
