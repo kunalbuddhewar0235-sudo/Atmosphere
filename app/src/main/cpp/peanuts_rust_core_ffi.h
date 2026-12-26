@@ -289,6 +289,14 @@ std::int32_t peanuts_title_session_mount_bktr_update_from_pfs0_owned_fds(
     std::size_t title_keys_size,
     std::uint32_t program_id_offset) noexcept;
 
+std::int32_t peanuts_title_session_attach_dlc_from_pfs0_owned_fd(
+    std::uint64_t session_handle,
+    std::int32_t owned_dlc_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size) noexcept;
+
 std::int32_t peanuts_title_session_run_slice(
     std::uint64_t session_handle,
     std::uint64_t instruction_budget,
