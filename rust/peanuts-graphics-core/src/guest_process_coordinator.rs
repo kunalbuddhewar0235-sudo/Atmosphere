@@ -1472,6 +1472,23 @@ impl GuestProcessSessionCoordinator {
         Ok(record.ipc_runtime.installed_dlc_indices().to_vec())
     }
 
+    /// Attach the complete mod > update > base filesystem to the guest's
+    /// fsp-srv and publish its distinct DLC indices to the process aoc:u
+    /// service as one title-scoped operation.
+    pub fn attach_mounted_title_filesystem(
+        &mut self,
+        token: &GuestProcessToken,
+        filesystem: crate::mounted_title_fs::MountedTitleFileSystem,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let dlc_indices = filesystem.dlc_indices().collect();
+        record.ipc_runtime.set_installed_dlc_indices(dlc_indices);
+        record.ipc_runtime.attach_mounted_title_filesystem(filesystem);
+        Ok(())
+    }
+
     pub fn attach_romfs(
         &mut self,
         token: &GuestProcessToken,
