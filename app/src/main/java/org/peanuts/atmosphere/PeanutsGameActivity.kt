@@ -87,7 +87,9 @@ class PeanutsGameActivity : NativeActivity() {
             }
         }
         val gameModeLabel = PeanutsLogStore.gameModeLabel(this)
-        val targetHz = if (gameModeLabel == "BATTERY") 30f else 60f
+        // Prefer 120 Hz for Android overlay/UI animation in performance mode.
+        // Guest rendering cadence remains controlled by the title and is never unlocked here.
+        val targetHz = if (gameModeLabel == "BATTERY") 60f else 120f
         runCatching {
             val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
             val currentMode = activeDisplay?.mode
