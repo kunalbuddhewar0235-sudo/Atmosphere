@@ -16,6 +16,11 @@ use crate::cnmt_catalog::{
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
 use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
+use crate::guest_memory_pools::{
+    GuestMemoryMode, GuestMemoryPoolError, GuestMemoryPoolPlan, GuestMemoryPoolSnapshot,
+    GuestMemoryPools, PoolBuffer, APPLET_GAMEPLAY_DEFAULT_BYTES,
+    APPLET_GAMEPLAY_MAX_BYTES, APPLET_GAMEPLAY_MIN_BYTES,
+};
 use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity};
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
@@ -71,6 +76,7 @@ pub const DEFAULT_NSO_ENTRY_NAME: &str = "main";
 pub enum AuthenticatedTitleRuntimeError {
     InvalidConfiguration,
     Memory(MemoryError),
+    MemoryPool(GuestMemoryPoolError),
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
     Pfs0(Pfs0Error),
@@ -104,6 +110,9 @@ pub struct PendingGpuDrawBatch {
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
     fn from(value: MemoryError) -> Self { Self::Memory(value) }
 }
+impl From<GuestMemoryPoolError> for AuthenticatedTitleRuntimeError {
+    fn from(value: GuestMemoryPoolError) -> Self { Self::MemoryPool(value) }
+}
 impl From<CatalogValidationError> for AuthenticatedTitleRuntimeError {
     fn from(value: CatalogValidationError) -> Self { Self::Catalog(value) }
 }
@@ -122,6 +131,11 @@ impl From<NvDrvError> for AuthenticatedTitleRuntimeError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedTitleRuntimeConfig {
     pub guest_memory_budget_bytes: u64,
+    /// Switch guest memory mode; Auto uses guest boot metadata, not Android RAM.
+    pub guest_memory_mode: GuestMemoryMode,
+    pub guest_physical_memory_bytes: Option<u64>,
+    /// Gameplay applet working-set cap, constrained to 16–40 MiB.
+    pub applet_gameplay_limit_bytes: u64,
     pub program_id_offset: u8,
     pub filesystem_index: usize,
     pub npdm_entry_name: String,
@@ -135,6 +149,9 @@ impl Default for AuthenticatedTitleRuntimeConfig {
     fn default() -> Self {
         Self {
             guest_memory_budget_bytes: DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
+            guest_memory_mode: GuestMemoryMode::Auto,
+            guest_physical_memory_bytes: None,
+            applet_gameplay_limit_bytes: APPLET_GAMEPLAY_DEFAULT_BYTES,
             program_id_offset: 0,
             filesystem_index: 0,
             npdm_entry_name: DEFAULT_NPDM_ENTRY_NAME.to_owned(),
@@ -154,6 +171,8 @@ impl AuthenticatedTitleRuntimeConfig {
             .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
         if self.guest_memory_budget_bytes == 0
             || self.guest_memory_budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
+            || !(APPLET_GAMEPLAY_MIN_BYTES..=APPLET_GAMEPLAY_MAX_BYTES)
+                .contains(&self.applet_gameplay_limit_bytes)
             || self.npdm_entry_name.is_empty()
             || self.nso_entry_name.is_empty()
             || self.module_base % PAGE_SIZE as u64 != 0
@@ -198,6 +217,9 @@ pub struct AuthenticatedTitleRuntime {
         GuestGraphicsShaderCacheKey,
         std::sync::Arc<CompiledGuestGraphicsShaderPair>,
     >,
+    /// Present for production authenticated launches. Test-only synthetic
+    /// runtimes can omit it because their tiny fixtures are not memory plans.
+    memory_pools: Option<GuestMemoryPools>,
     released: bool,
 }
 
@@ -257,7 +279,14 @@ impl AuthenticatedTitleRuntime {
         let catalog: VerifiedPackageCatalog =
             reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
 
-        let memory = GuestMemory::new(config.guest_memory_budget_bytes)?;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_mode,
+            config.guest_physical_memory_bytes,
+            config.guest_memory_budget_bytes,
+            config.applet_gameplay_limit_bytes,
+        )?;
+        let memory_pools = GuestMemoryPools::new(pool_plan);
+        let memory = GuestMemory::new(pool_plan.application_gameplay_bytes)?;
         let mut coordinator = GuestProcessSessionCoordinator::new();
         let token = coordinator.create_process(memory)?;
 
@@ -279,7 +308,9 @@ impl AuthenticatedTitleRuntime {
             config.module_base,
         )?;
 
-        Self::publish_loaded_program(coordinator, token, loaded_program, &config)
+        Self::publish_loaded_program(
+            coordinator, token, loaded_program, &config, Some(memory_pools),
+        )
     }
 
     #[cfg(test)]
@@ -288,8 +319,9 @@ impl AuthenticatedTitleRuntime {
         token: GuestProcessToken,
         loaded_program: LoadedAuthenticatedProgramNso,
         config: &AuthenticatedTitleRuntimeConfig,
+        memory_pools: Option<GuestMemoryPools>,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
-        Self::publish_loaded_program(coordinator, token, loaded_program, config)
+        Self::publish_loaded_program(coordinator, token, loaded_program, config, None)
     }
 
     fn publish_loaded_program(
@@ -326,6 +358,7 @@ impl AuthenticatedTitleRuntime {
             thread_policy,
             dispatcher,
             guest_graphics_shader_cache: std::collections::BTreeMap::new(),
+            memory_pools,
             released: false,
         })
     }
@@ -379,6 +412,111 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.thread_resource_snapshot(&self.token)?)
+    }
+
+    /// Snapshot the three-pool budgets and live transient allocations.
+    pub fn memory_pool_snapshot(
+        &self,
+    ) -> Result<GuestMemoryPoolSnapshot, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .snapshot())
+    }
+
+    pub fn memory_pool_plan(
+        &self,
+    ) -> Result<GuestMemoryPoolPlan, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .plan())
+    }
+
+    /// Bounded Applet allocation for in-game UI, overlays and logos.
+    pub fn allocate_applet_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .allocate_applet_buffer(bytes)?)
+    }
+
+    /// Bounded 32 MiB System heap for future LayeredFS/mod asset redirection.
+    pub fn allocate_system_mod_asset_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .allocate_system_mod_asset_buffer(bytes)?)
+    }
+
+    /// memlet-style temporary work buffer. Dropping it releases the exact quota.
+    pub fn borrow_system_temporary(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .borrow_system_temporary(bytes)?)
+    }
+
+    pub fn borrow_application_emergency(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .borrow_application_emergency(bytes)?)
+    }
+
+    /// Fatal-style capture storage is allocated on demand and returns to zero at idle.
+    pub fn allocate_fatal_crash_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .allocate_fatal_crash_buffer(bytes)?)
+    }
+
+    pub fn apply_memory_pool_low_memory_pressure(
+        &self,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .apply_low_memory_pressure()?;
+        Ok(())
+    }
+
+    pub fn restore_memory_pool_applet_limit(&self) {
+        if let Some(pools) = &self.memory_pools {
+            pools.restore_applet_gameplay_limit();
+        }
     }
 
     /// Release cached, unmapped host backing pages. Active guest mappings,
