@@ -142,7 +142,7 @@ private data class SwitchPalette(
     companion object {
         fun forTheme(theme: SwitchTheme): SwitchPalette = when (theme) {
             SwitchTheme.DARK -> SwitchPalette(
-                outerPillarbox = 0xFF0E1013.toInt(),
+                outerPillarbox = Color.BLACK,
                 background = 0xFF14161A.toInt(),
                 surface = 0xFF21242B.toInt(),
                 cardBorder = 0x24FFFFFF,
@@ -163,7 +163,7 @@ private data class SwitchPalette(
                 overlayBg = 0xFF191C21.toInt(),
             )
             SwitchTheme.LIGHT -> SwitchPalette(
-                outerPillarbox = 0xFFD8D8D8.toInt(),
+                outerPillarbox = Color.BLACK,
                 background = 0xFFEBEBEB.toInt(),
                 surface = 0xFFFFFFFF.toInt(),
                 cardBorder = 0xFFD0D0D0.toInt(),
