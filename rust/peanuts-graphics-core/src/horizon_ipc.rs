@@ -796,7 +796,7 @@ impl GuestIpcRuntime {
             SVC_UNMAP_TRANSFER_MEMORY => self.unmap_transfer_memory(process, context),
             _ => return None,
         };
-        context.x[0] = result as u32 as u64;
+        context.x[0] = u64::from(result);
         Some(GuestSvcResult {
             disposition: GuestSvcDisposition::Handled,
             svc_number,
@@ -3106,7 +3106,7 @@ fn parse_hipc_request(
         }
     }
     let mut pointer_buffers = [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS];
-    for index in 0..pointer_count {
+    for buffer in pointer_buffers.iter_mut().take(pointer_count) {
         let word0 = u64::from(read_u32(bytes, cursor)?);
         let word1 = u64::from(read_u32(bytes, cursor.checked_add(4)?)?);
         let address = word1
@@ -3118,7 +3118,7 @@ fn parse_hipc_request(
             return None;
         }
         let size = (word0 >> 16) & 0xFFFF;
-        pointer_buffers[index] = GuestIpcPointerBuffer {
+        *buffer = GuestIpcPointerBuffer {
             address,
             size,
         };
@@ -3357,6 +3357,7 @@ mod copy_handle_descriptor_tests {
         process.address_space_mut().unwrap().write(address, bytes).unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)] // Test adapter explicitly models each HIPC descriptor category.
     fn call_cmif_raw(
         runtime: &mut GuestIpcRuntime,
         process: &mut GuestProcessSession,
