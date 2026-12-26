@@ -410,7 +410,9 @@ impl MemoryPoolManager {
 
     /// Lower or raise the Application ceiling without invalidating live pages.
     pub fn set_application_limit(&self, requested_bytes: u64) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
-        if requested_bytes > SWITCH_APPLICATION_POOL_LIMIT_BYTES {
+        if !(MINIMUM_APPLICATION_POOL_BYTES..=SWITCH_APPLICATION_POOL_LIMIT_BYTES)
+            .contains(&requested_bytes)
+        {
             return Err(MemoryPoolError::InvalidConfiguration);
         }
         let mut state = self.lock();
