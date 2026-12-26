@@ -236,6 +236,30 @@ impl GuestRenderTargetSnapshotCache {
             return Ok(Arc::clone(&entry.snapshot));
         }
 
+        // Enforce the batch ceiling before asking the reader to allocate guest
+        // source copies and normalized target snapshots.
+        let mut expected_bytes = 0usize;
+        for target in &description.colors {
+            let bytes = usize::try_from(target.required_backing_bytes()
+                .map_err(LiveDrawResourceError::RenderTargetTranslation)?)
+                .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+            expected_bytes = expected_bytes.checked_add(bytes)
+                .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+        }
+        if let Some(depth) = description.depth {
+            let color = description.colors.first().ok_or(
+                LiveDrawResourceError::RenderTargetTranslation(RenderTargetTranslationError::NoColorTarget)
+            )?;
+            let bytes = usize::try_from(depth.required_backing_bytes(color.width, color.height)
+                .map_err(LiveDrawResourceError::RenderTargetTranslation)?)
+                .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+            expected_bytes = expected_bytes.checked_add(bytes)
+                .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+        }
+        self.total_bytes.checked_add(expected_bytes)
+            .filter(|total| *total <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
+            .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+
         // The reader precharges the temporary guest-source + normalized-image
         // peak and stores the retained charge on the snapshot itself. This cache
         // only enforces its independent per-submission byte ceiling.
