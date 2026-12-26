@@ -17,6 +17,8 @@ struct GuestBuffer {
     // manager. memory is null because the Rust backend keeps it mapped.
     bool rustOwned = false;
     PeanutsRustGpuAllocation rustAllocation{};
+    uint64_t titleSessionHandle = 0;
+    uint64_t applicationPoolLeaseHandle = 0;
 };
 
 using GuestBufferAllocationPreflight = bool (*)(void* context,
