@@ -330,7 +330,7 @@ mod tests {
     fn icon_cache_round_trips_and_binds_title_and_language() {
         let root = std::env::temp_dir().join(format!("peanuts-icon-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let icon = b"\\x89PNG\\r\\n\\x1a\\nsmall-test-icon";
+        let icon = b"\x89PNG\r\n\x1a\nsmall-test-icon";
         store_cached_icon(&root, 0x0100_0000_0000_0000, NacpLanguage::AmericanEnglish, icon).unwrap();
         assert_eq!(load_cached_icon(&root, 0x0100_0000_0000_0000, NacpLanguage::AmericanEnglish).unwrap().unwrap(), icon);
         assert!(load_cached_icon(&root, 0x0100_0000_0000_0001, NacpLanguage::AmericanEnglish).unwrap().is_none());
@@ -342,7 +342,7 @@ mod tests {
     fn icon_cache_rejects_corrupt_payload() {
         let root = std::env::temp_dir().join(format!("peanuts-icon-cache-corrupt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let icon = b"\\x89PNG\\r\\n\\x1a\\nsmall-test-icon";
+        let icon = b"\x89PNG\r\n\x1a\nsmall-test-icon";
         store_cached_icon(&root, 0x0100_0000_0000_0000, NacpLanguage::AmericanEnglish, icon).unwrap();
         let path = icon_cache_path(&root, 0x0100_0000_0000_0000, NacpLanguage::AmericanEnglish);
         let mut bytes = std::fs::read(&path).unwrap();
