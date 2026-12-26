@@ -246,8 +246,6 @@ struct PoolState {
     used: [u64; 3],
     /// Additional Application allocations with independent RAII lifetimes.
     application_reserved_bytes: u64,
-    /// Baseline Android UI artwork and menu-surface allocations.
-    applet_backing_bytes: u64,
     /// Additional Applet allocations with independent RAII lifetimes.
     applet_reserved_bytes: u64,
     borrowed: [u64; 3],
@@ -440,7 +438,6 @@ impl MemoryPoolManager {
                 // bounded mod/asset heap plus the 10 MiB temporary loan ceiling.
                 used: [0, 0, SYSTEM_BASE_RESERVED_BYTES],
                 application_reserved_bytes: 0,
-                applet_backing_bytes: 0,
                 applet_reserved_bytes: 0,
                 borrowed: [0; 3],
                 temporary_borrowed: 0,
@@ -566,7 +563,9 @@ impl MemoryPoolManager {
     pub fn set_applet_usage(&self, committed_ui_bytes: u64) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
         let mut state = self.lock();
         let index = MemoryPoolKind::Applet.index();
-        let combined = committed_ui_bytes.checked_add(state.applet_reserved_bytes)
+        let combined = committed_ui_bytes
+            .checked_add(state.applet_reserved_bytes)
+            .and_then(|value| value.checked_add(state.borrowed[index]))
             .ok_or(MemoryPoolError::CounterOverflow)?;
         if combined > state.limits[index] {
             return Err(MemoryPoolError::PoolLimitExceeded {
@@ -575,7 +574,6 @@ impl MemoryPoolManager {
                 available_bytes: state.limits[index],
             });
         }
-        state.applet_backing_bytes = committed_ui_bytes;
         state.used[index] = combined;
         Ok(state.snapshot())
     }
@@ -1036,6 +1034,21 @@ mod tests {
         assert_eq!(pools.snapshot().applet.used_bytes, baseline + 1024 * 1024);
         drop(asset);
         assert_eq!(pools.snapshot().applet.used_bytes, baseline);
+    }
+
+    #[test]
+    fn applet_usage_refresh_preserves_temporary_borrow() {
+        let pools = manager();
+        let borrow = pools.borrow_temporary(
+            MemoryPoolKind::Applet,
+            MemoryPoolKind::System,
+            1024 * 1024,
+        ).unwrap();
+        let snapshot = pools.set_applet_usage(2 * 1024 * 1024).unwrap();
+        assert_eq!(snapshot.applet.used_bytes, 3 * 1024 * 1024);
+        assert_eq!(snapshot.applet.borrowed_bytes, 1024 * 1024);
+        drop(borrow);
+        assert_eq!(pools.snapshot().applet.used_bytes, 2 * 1024 * 1024);
     }
 
     #[test]
