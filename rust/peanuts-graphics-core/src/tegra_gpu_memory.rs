@@ -550,10 +550,15 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         // host writes can discard those writes. Flush every dirty host range
         // that overlaps this read before invalidating device-written cache lines.
         let read_range = GpuByteRange { offset, size: byte_len };
-        let dirty_overlaps: Vec<_> = record.dirty_cpu_ranges.iter()
-            .copied()
-            .filter(|dirty| dirty.overlaps(read_range))
-            .collect();
+        let mut dirty_overlaps = Vec::new();
+        dirty_overlaps.try_reserve_exact(record.dirty_cpu_ranges.len())
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        dirty_overlaps.extend(record.dirty_cpu_ranges.iter().copied()
+            .filter(|dirty| dirty.overlaps(read_range)));
+        let mut output = Vec::new();
+        output.try_reserve_exact(size)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        output.resize(size, 0);
         for dirty in dirty_overlaps {
             self.backend.flush_cpu_writes(
                 &record.backing, dirty.offset, dirty.size,
@@ -562,10 +567,6 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
                 .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
         }
         self.backend.invalidate_cpu_reads(&record.backing, offset, byte_len).map_err(GpuMemoryError::Backend)?;
-        let mut output = Vec::new();
-        output.try_reserve_exact(size)
-            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
-        output.resize(size, 0);
         self.backend.cpu_read(&record.backing, offset, &mut output).map_err(GpuMemoryError::Backend)?;
         Ok(output)
     }
@@ -578,55 +579,80 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         gpu_write_resource_ids: &[u64],
     ) -> Result<(), GpuMemoryError<B::Error>> {
         submission.validate().map_err(|_| GpuMemoryError::InvalidGpuWriteSet)?;
-        let mut writes = gpu_write_resource_ids.to_vec();
+        let mut writes = Vec::new();
+        writes.try_reserve_exact(gpu_write_resource_ids.len())
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        writes.extend_from_slice(gpu_write_resource_ids);
         writes.sort_unstable();
         writes.dedup();
         if writes.len() != gpu_write_resource_ids.len()
             || writes.iter().any(|id| !submission.resource_ids.contains(id)) {
             return Err(GpuMemoryError::InvalidGpuWriteSet);
         }
+        let mut resource_ids = Vec::new();
+        resource_ids.try_reserve_exact(submission.resource_ids.len())
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        resource_ids.extend_from_slice(&submission.resource_ids);
+
         let mut state = self.lock();
         if state.submissions.contains_key(&submission.serial) {
             return Err(GpuMemoryError::SubmissionTracker(crate::submission_tracker::STATUS_SERIAL_ALREADY_RESERVED));
         }
-        for id in &submission.resource_ids {
-            if !state.allocations.contains_key(id) { return Err(GpuMemoryError::StaleAllocation); }
-        }
-        for id in &writes {
-            let allocation = state.allocations.get(id).ok_or(GpuMemoryError::StaleAllocation)?;
-            if !allocation.identity.access.permits(ResourceAccess::WriteOnly) {
-                return Err(GpuMemoryError::AccessDenied);
-            }
-        }
-        for id in &submission.resource_ids {
+        state.submissions.try_reserve(1)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+
+        // Validate all identities and reserve every pending-set slot before the
+        // first flush, pin, or tracker mutation. Subsequent inserts are allocation-free.
+        for id in &resource_ids {
             let record = state.allocations.get_mut(id).ok_or(GpuMemoryError::StaleAllocation)?;
             if !record.invalid_cpu_ranges.is_empty() {
                 return Err(GpuMemoryError::IncompleteUpload);
             }
-            for range in &record.dirty_cpu_ranges {
-                self.backend.flush_cpu_writes(&record.backing, range.offset, range.size).map_err(GpuMemoryError::Backend)?;
-            }
-            record.dirty_cpu_ranges.clear();
+            record.pending_gpu_access_serials.try_reserve(1)
+                .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
         }
-        let pin_status = self.resource_registry.pin_many(&submission.resource_ids, PIN_KIND_IN_FLIGHT);
+        for id in &writes {
+            let record = state.allocations.get_mut(id).ok_or(GpuMemoryError::StaleAllocation)?;
+            if !record.identity.access.permits(ResourceAccess::WriteOnly) {
+                return Err(GpuMemoryError::AccessDenied);
+            }
+            record.pending_gpu_write_serials.try_reserve(1)
+                .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        }
+
+        // Flush first, but retain dirty-range metadata until every validation,
+        // pin and submission-tracker operation has succeeded.
+        for id in &resource_ids {
+            let record = state.allocations.get(id).ok_or(GpuMemoryError::StaleAllocation)?;
+            for range in &record.dirty_cpu_ranges {
+                self.backend.flush_cpu_writes(&record.backing, range.offset, range.size)
+                    .map_err(GpuMemoryError::Backend)?;
+            }
+        }
+
+        let pin_status = self.resource_registry.pin_many(&resource_ids, PIN_KIND_IN_FLIGHT);
         if pin_status != crate::resource_registry::STATUS_OK {
             return Err(GpuMemoryError::ResourceRegistry(pin_status));
         }
         let tracker_status = self.submission_tracker.prepare(submission.serial);
         if tracker_status != crate::submission_tracker::STATUS_OK {
-            let _ = self.resource_registry.unpin_many(&submission.resource_ids, PIN_KIND_IN_FLIGHT);
+            let _ = self.resource_registry.unpin_many(&resource_ids, PIN_KIND_IN_FLIGHT);
             return Err(GpuMemoryError::SubmissionTracker(tracker_status));
         }
-        for id in &submission.resource_ids {
+
+        for id in &resource_ids {
             let record = state.allocations.get_mut(id).ok_or(GpuMemoryError::StaleAllocation)?;
             record.pending_gpu_access_serials.insert(submission.serial);
+            record.dirty_cpu_ranges.clear();
         }
         for id in &writes {
             let record = state.allocations.get_mut(id).ok_or(GpuMemoryError::StaleAllocation)?;
             record.pending_gpu_write_serials.insert(submission.serial);
         }
         state.submissions.insert(submission.serial, SubmissionRecord {
-            resource_ids: submission.resource_ids.clone(), gpu_write_resource_ids: writes, committed: false,
+            resource_ids,
+            gpu_write_resource_ids: writes,
+            committed: false,
         });
         Ok(())
     }
