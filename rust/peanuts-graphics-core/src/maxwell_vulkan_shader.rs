@@ -5,7 +5,9 @@
 //! swapchains, or perform a dispatch. It keeps Vulkan handle ownership explicit.
 
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
-use crate::memory_pools::MemoryPoolError;
+use crate::memory_pools::{
+    reserve_active_memory_pool, MemoryPoolError, MemoryPoolKind, MemoryPoolLease,
+};
 use core::ffi::c_void;
 use core::ptr;
 
@@ -129,6 +131,9 @@ pub struct OwnedVulkanShaderModule {
     device: VkDevice,
     handle: VkShaderModule,
     destroy: PfnVkDestroyShaderModule,
+    /// Accounts the SPIR-V payload retained for this device shader object.
+    /// Vulkan driver-private compilation storage is opaque and cannot be measured.
+    _pool_lease: Option<MemoryPoolLease>,
     _not_send_or_sync: core::marker::PhantomData<*mut ()>,
 }
 
@@ -145,11 +150,16 @@ impl OwnedVulkanShaderModule {
         destroy_shader_module: PfnVkDestroyShaderModule,
         spirv: &SpirvShaderModule,
     ) -> Result<Self, VulkanShaderModuleError> {
+        spirv.validate().map_err(VulkanShaderModuleError::InvalidSpirv)?;
+        let payload_bytes = core::mem::size_of_val(spirv.words()) as u64;
+        let pool_lease = reserve_active_memory_pool(MemoryPoolKind::Application, payload_bytes)
+            .map_err(VulkanShaderModuleError::MemoryPool)?;
         let handle = unsafe { create_vulkan_shader_module(device, create_shader_module, spirv)? };
         Ok(Self {
             device,
             handle,
             destroy: destroy_shader_module,
+            _pool_lease: pool_lease,
             _not_send_or_sync: core::marker::PhantomData,
         })
     }
