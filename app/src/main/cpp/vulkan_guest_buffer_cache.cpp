@@ -327,20 +327,25 @@ bool GuestBufferCache::ensureApplicationPoolReservationLocked(
         reserveLeaseHandle = lease.lease_handle;
     }
 
+    bool bindingChanged = false;
     {
         std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
         if (!deviceLifetime_->alive ||
             deviceLifetime_->rustMemoryContext == nullptr ||
             deviceLifetime_->titleSessionHandle != 0) {
-            if (reserveLeaseHandle != 0) {
-                (void)peanuts_title_session_release_memory_pool_lease(
-                    titleSessionHandle, reserveLeaseHandle);
-            }
-            error = "guestBufferCacheTitlePoolBindingChanged";
-            return false;
+            bindingChanged = true;
+        } else {
+            deviceLifetime_->titleSessionHandle = titleSessionHandle;
+            deviceLifetime_->applicationPoolReserveLeaseHandle = reserveLeaseHandle;
         }
-        deviceLifetime_->titleSessionHandle = titleSessionHandle;
-        deviceLifetime_->applicationPoolReserveLeaseHandle = reserveLeaseHandle;
+    }
+    if (bindingChanged) {
+        if (reserveLeaseHandle != 0) {
+            (void)peanuts_title_session_release_memory_pool_lease(
+                titleSessionHandle, reserveLeaseHandle);
+        }
+        error = "guestBufferCacheTitlePoolBindingChanged";
+        return false;
     }
     return true;
 }
