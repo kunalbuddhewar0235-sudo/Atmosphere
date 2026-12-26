@@ -7,6 +7,8 @@
 //! - DLC (AddOnContent): `title_id & 0x1FFF` in `0x1000..=0x1FFF` (index = low 12 bits)
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use crate::memory_pools::{reserve_active_memory_pool, resize_active_memory_pool_lease, MemoryPoolError, MemoryPoolKind, MemoryPoolLease};
 use crate::cnmt::CnmtSummaryFfi;
 use crate::cnmt_extended_header::{CnmtExtendedMetadataSummaryFfi, OK as CNMT_EXTENDED_METADATA_OK};
 use crate::cnmt_title_loader::VerifiedCnmt;
@@ -15,6 +17,7 @@ pub const TITLE_ID_OFFSET_MASK: u64 = 0x1FFF;
 pub const TITLE_ID_UPDATE_OFFSET: u64 = 0x0800;
 pub const TITLE_ID_DLC_BASE_OFFSET: u64 = 0x1000;
 pub const MAX_REPORTED_DLC_INDICES: usize = 256;
+pub const MAX_VERIFIED_TITLE_PACKAGE_ENTRIES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TitleContentKind {
@@ -281,6 +284,8 @@ pub struct VerifiedGroupedBaseTitle {
     pub update_entries: Vec<(u32, TitlePackageEntry)>,
     /// One entry per DLC index; duplicate package copies do not inflate count.
     pub dlc_entries: Vec<(u32, u32, TitlePackageEntry)>,
+    /// Shared System-pool charge for retained package-group metadata.
+    pub _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 impl VerifiedGroupedBaseTitle {
@@ -313,6 +318,8 @@ impl VerifiedGroupedBaseTitle {
 pub struct VerifiedTitleLibraryEntry {
     pub title: VerifiedGroupedBaseTitle,
     pub control_metadata: Option<crate::nacp::ExtractedControlLibraryMetadata>,
+    /// Shared System-pool charge for the output library index.
+    pub _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 impl VerifiedTitleLibraryEntry {
@@ -365,18 +372,48 @@ pub fn build_verified_title_library(
         }
     }
 
-    groups.into_iter().map(|title| {
+    let mut output = Vec::new();
+    if output.try_reserve_exact(groups.len()).is_err() {
+        return Vec::new();
+    }
+    for title in groups {
         let control_metadata = by_title_id.remove(&title.base_title_id);
-        VerifiedTitleLibraryEntry { title, control_metadata }
-    }).collect()
+        output.push(VerifiedTitleLibraryEntry { title, control_metadata, _pool_lease: None });
+    }
+    let retained_bytes = output.capacity()
+        .checked_mul(core::mem::size_of::<VerifiedTitleLibraryEntry>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .unwrap_or(u64::MAX);
+    if retained_bytes > 0 {
+        if let Ok(Some(lease)) = reserve_active_memory_pool(MemoryPoolKind::System, retained_bytes) {
+            let shared = Arc::new(lease);
+            for entry in &mut output { entry._pool_lease = Some(shared.clone()); }
+        }
+    }
+    output
 }
 
 /// Reconcile packages using only identities already authenticated by the
 /// verified CNMT matcher. Orphaned updates/DLC remain visible as groups with
 /// no base package so callers can report them instead of silently mounting.
-pub fn group_verified_titles(
+pub fn try_group_verified_titles(
     entries: &[VerifiedTitlePackageEntry],
-) -> Vec<VerifiedGroupedBaseTitle> {
+) -> Result<Vec<VerifiedGroupedBaseTitle>, MemoryPoolError> {
+    if entries.is_empty() { return Ok(Vec::new()); }
+    if entries.len() > MAX_VERIFIED_TITLE_PACKAGE_ENTRIES {
+        return Err(MemoryPoolError::InvalidConfiguration);
+    }
+    let mut precharge_bytes = entries.iter().try_fold(0u64, |total, package| {
+        let entry = &package.entry;
+        let estimate = core::mem::size_of::<VerifiedGroupedBaseTitle>()
+            .checked_add(core::mem::size_of::<TitlePackageEntry>() + 128)
+            .and_then(|bytes| bytes.checked_add(entry.uri.capacity()))
+            .and_then(|bytes| bytes.checked_add(entry.filename.capacity()))
+            .and_then(|bytes| u64::try_from(bytes).ok())?;
+        total.checked_add(estimate)
+    }).ok_or(MemoryPoolError::CounterOverflow)?;
+    precharge_bytes = precharge_bytes.max(1);
+    let mut pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, precharge_bytes)?;
     let mut groups: BTreeMap<u64, VerifiedGroupedBaseTitle> = BTreeMap::new();
     for package in entries {
         let metadata = package.metadata;
@@ -386,6 +423,7 @@ pub fn group_verified_titles(
                 base_entry: None,
                 update_entries: Vec::new(),
                 dlc_entries: Vec::new(),
+                _pool_lease: None,
             }
         });
         match metadata.kind {
@@ -415,7 +453,40 @@ pub fn group_verified_titles(
         group.update_entries.sort_by_key(|(version, _)| *version);
         group.dlc_entries.sort_by_key(|(index, _, _)| *index);
     }
-    groups.into_values().collect()
+    let mut output: Vec<VerifiedGroupedBaseTitle> = groups.into_values().collect();
+    let retained_bytes = output.capacity()
+        .checked_mul(core::mem::size_of::<VerifiedGroupedBaseTitle>())
+        .and_then(|bytes| output.iter().try_fold(bytes, |total, group| {
+            let mut next = total
+                .checked_add(group.update_entries.capacity().checked_mul(core::mem::size_of::<(u32, TitlePackageEntry)>())?)?
+                .checked_add(group.dlc_entries.capacity().checked_mul(core::mem::size_of::<(u32, u32, TitlePackageEntry)>())?)?;
+            let mut add_entry = |entry: &TitlePackageEntry| {
+                next = next.checked_add(entry.uri.capacity())?.checked_add(entry.filename.capacity())?;
+                Some(())
+            };
+            if let Some(entry) = group.base_entry.as_ref() { add_entry(entry)?; }
+            for (_, entry) in &group.update_entries { add_entry(entry)?; }
+            for (_, _, entry) in &group.dlc_entries { add_entry(entry)?; }
+            Some(next)
+        }))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(MemoryPoolError::CounterOverflow)?;
+    if retained_bytes == 0 {
+        pool_lease.take();
+    } else if let Some(lease) = pool_lease.as_mut() {
+        lease.resize(retained_bytes)?;
+    }
+    let shared_lease = pool_lease.map(Arc::new);
+    for group in &mut output { group._pool_lease = shared_lease.clone(); }
+    Ok(output)
+}
+
+/// Compatibility wrapper: on a real pool limit failure, return no partially
+/// grouped library; callers may use try_group_verified_titles for diagnostics.
+pub fn group_verified_titles(
+    entries: &[VerifiedTitlePackageEntry],
+) -> Vec<VerifiedGroupedBaseTitle> {
+    try_group_verified_titles(entries).unwrap_or_default()
 }
 
 /// Groups base games, updates, and DLC packages by base Application ID.

@@ -5,6 +5,8 @@
 //! CNMT/NCA records, never from these strings or filenames.
 
 use crate::romfs::{RomFsError, RomFsReader};
+use crate::memory_pools::{reserve_active_memory_pool, MemoryPoolKind, MemoryPoolError, MemoryPoolLease};
+use core::ops::Deref;
 use crate::{
     cnmt_catalog::{reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog},
     cnmt_title_loader::VerifiedCnmt,
@@ -112,6 +114,8 @@ pub struct NacpLanguageMetadata {
 pub struct NacpMetadata {
     pub languages: Vec<NacpLanguageMetadata>,
     pub display_version: String,
+    /// Retains the System-pool charge while parsed language strings are alive.
+    pub _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -132,6 +136,7 @@ pub enum NacpError {
     Xci(XciError),
     MetadataNca(MetadataNcaDiscoveryError),
     Catalog(CatalogValidationError),
+    MemoryPool(MemoryPoolError),
 }
 
 fn read_c_string(bytes: &[u8]) -> Result<String, NacpError> {
@@ -144,6 +149,13 @@ fn read_c_string(bytes: &[u8]) -> Result<String, NacpError> {
 /// canonical NACP order; callers choose the display language explicitly.
 pub fn parse_nacp(bytes: &[u8]) -> Result<NacpMetadata, NacpError> {
     if bytes.len() != NACP_SIZE { return Err(NacpError::InvalidSize); }
+    let maximum_parse_bytes = NACP_LANGUAGE_COUNT
+        .checked_mul(NACP_LANGUAGE_ENTRY_SIZE + core::mem::size_of::<NacpLanguageMetadata>())
+        .and_then(|bytes| bytes.checked_add(NACP_DISPLAY_VERSION_BYTES + core::mem::size_of::<NacpMetadata>() + 64))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(NacpError::InvalidSize)?;
+    let mut pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, maximum_parse_bytes)
+        .map_err(NacpError::MemoryPool)?;
     const LANGUAGES: [NacpLanguage; NACP_LANGUAGE_COUNT] = [
         NacpLanguage::AmericanEnglish, NacpLanguage::BritishEnglish,
         NacpLanguage::Japanese, NacpLanguage::French, NacpLanguage::German,
@@ -167,7 +179,19 @@ pub fn parse_nacp(bytes: &[u8]) -> Result<NacpMetadata, NacpError> {
     let display_version = read_c_string(
         &bytes[NACP_DISPLAY_VERSION_OFFSET..NACP_DISPLAY_VERSION_OFFSET + NACP_DISPLAY_VERSION_BYTES],
     )?;
-    Ok(NacpMetadata { languages, display_version })
+    let retained_bytes = languages.capacity()
+        .checked_mul(core::mem::size_of::<NacpLanguageMetadata>())
+        .and_then(|bytes| languages.iter().try_fold(bytes, |total, entry| {
+            total.checked_add(entry.title.capacity())
+                .and_then(|value| value.checked_add(entry.publisher.capacity()))
+        }))
+        .and_then(|bytes| bytes.checked_add(display_version.capacity() + core::mem::size_of::<NacpMetadata>() + 64))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(NacpError::InvalidSize)?;
+    if let Some(lease) = pool_lease.as_mut() {
+        lease.resize(retained_bytes).map_err(NacpError::MemoryPool)?;
+    }
+    Ok(NacpMetadata { languages, display_version, _pool_lease: pool_lease.map(Arc::new) })
 }
 
 /// Select the first available language from a caller-provided preference list.
@@ -180,14 +204,27 @@ pub fn select_language<'a>(
 
 /// Read a bounded file from a verified RomFS without retaining an unbounded
 /// package-sized allocation. The caller controls the maximum accepted size.
-pub fn read_romfs_file_bounded(
+struct PoolTrackedRomFsBytes {
+    bytes: Vec<u8>,
+    pool_lease: Option<MemoryPoolLease>,
+}
+
+impl Deref for PoolTrackedRomFsBytes {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target { &self.bytes }
+}
+
+fn read_romfs_file_bounded_in_pool(
     reader: &RomFsReader,
     path: &str,
     maximum_bytes: usize,
-) -> Result<Vec<u8>, NacpError> {
+    pool: MemoryPoolKind,
+) -> Result<PoolTrackedRomFsBytes, NacpError> {
     let handle = reader.open_file(path).map_err(NacpError::RomFs)?;
     let size = usize::try_from(handle.byte_len).map_err(|_| NacpError::InvalidSize)?;
     if size > maximum_bytes { return Err(NacpError::IconTooLarge); }
+    let pool_lease = reserve_active_memory_pool(pool, size.max(1) as u64)
+        .map_err(NacpError::MemoryPool)?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size).map_err(|_| NacpError::InvalidSize)?;
     bytes.resize(size, 0);
@@ -199,17 +236,31 @@ pub fn read_romfs_file_bounded(
         if read == 0 { return Err(NacpError::RomFs(RomFsError::OutOfBounds)); }
         offset += read;
     }
-    Ok(bytes)
+    Ok(PoolTrackedRomFsBytes { bytes, pool_lease })
+}
+
+pub fn read_romfs_file_bounded(
+    reader: &RomFsReader,
+    path: &str,
+    maximum_bytes: usize,
+) -> Result<Vec<u8>, NacpError> {
+    read_romfs_file_bounded_in_pool(reader, path, maximum_bytes, MemoryPoolKind::System)
+        .map(|tracked| tracked.bytes)
 }
 
 /// Extract NACP and the first available language icon from a Control RomFS.
 /// Icon bytes are returned unchanged after basic format validation; no unsafe
 /// decoder or unbounded decompression is performed here.
-pub fn extract_control_metadata(
+fn extract_control_metadata_tracked(
     reader: &RomFsReader,
     language_preferences: &[NacpLanguage],
-) -> Result<(NacpMetadata, NacpLanguage, Vec<u8>), NacpError> {
-    let nacp_bytes = read_romfs_file_bounded(reader, "control.nacp", NACP_SIZE)?;
+) -> Result<(NacpMetadata, NacpLanguage, PoolTrackedRomFsBytes), NacpError> {
+    let nacp_bytes = read_romfs_file_bounded_in_pool(
+        reader,
+        "control.nacp",
+        NACP_SIZE,
+        MemoryPoolKind::System,
+    )?;
     let metadata = parse_nacp(&nacp_bytes)?;
     let selected = select_language(&metadata, language_preferences)
         .or_else(|| metadata.languages.iter().find(|v| v.language == NacpLanguage::AmericanEnglish))
@@ -221,7 +272,12 @@ pub fn extract_control_metadata(
         candidates.push(NacpLanguage::AmericanEnglish);
     }
     for language in candidates {
-        match read_romfs_file_bounded(reader, language.icon_filename(), MAX_CONTROL_ICON_BYTES) {
+        match read_romfs_file_bounded_in_pool(
+            reader,
+            language.icon_filename(),
+            MAX_CONTROL_ICON_BYTES,
+            MemoryPoolKind::Applet,
+        ) {
             Ok(icon) if is_supported_icon(&icon) => return Ok((metadata, language, icon)),
             Ok(_) => return Err(NacpError::InvalidIconFormat),
             Err(NacpError::RomFs(RomFsError::PathNotFound)) => continue,
@@ -229,6 +285,15 @@ pub fn extract_control_metadata(
         }
     }
     Err(NacpError::MissingIcon)
+}
+
+pub fn extract_control_metadata(
+    reader: &RomFsReader,
+    language_preferences: &[NacpLanguage],
+) -> Result<(NacpMetadata, NacpLanguage, Vec<u8>), NacpError> {
+    let (metadata, language, icon) =
+        extract_control_metadata_tracked(reader, language_preferences)?;
+    Ok((metadata, language, icon.bytes))
 }
 
 
@@ -242,7 +307,12 @@ pub struct ExtractedControlLibraryMetadata {
     pub publisher: String,
     pub display_version: String,
     pub language: NacpLanguage,
-    pub icon_bytes: Vec<u8>,
+    /// Shared so cloning library rows does not duplicate the large icon buffer.
+    pub icon_bytes: Arc<Vec<u8>>,
+    /// Keeps the Applet-pool icon charge alive with the shared bytes.
+    pub _icon_pool_lease: Option<Arc<MemoryPoolLease>>,
+    /// Bounds the small cloned display strings retained alongside the icon.
+    pub _metadata_pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 /// CNMT ContentType::Control and NCA ContentType::Control use different enums.
@@ -278,7 +348,8 @@ pub fn extract_control_library_metadata_from_verified_package(
     .map_err(NacpError::NcaRomFs)?
     .ok_or(NacpError::MissingControlRomFs)?;
     let reader = RomFsReader::open(romfs_source).map_err(NacpError::RomFs)?;
-    let (metadata, language, icon_bytes) = extract_control_metadata(&reader, language_preferences)?;
+    let (metadata, language, icon_bytes) =
+        extract_control_metadata_tracked(&reader, language_preferences)?;
     let localized = metadata.languages.iter()
         .find(|entry| entry.language == language)
         .ok_or(NacpError::NoUsableLanguage)?;
@@ -286,8 +357,18 @@ pub fn extract_control_library_metadata_from_verified_package(
     let title_id = cnmt.summary().title_id;
     let title_version = cnmt.summary().version;
     if let Some(root) = icon_cache_root {
-        store_cached_icon(root, title_id, title_version, language, &icon_bytes)?;
+        store_cached_icon(root, title_id, title_version, language, icon_bytes.bytes.as_slice())?;
     }
+    let metadata_string_bytes = localized.title.capacity()
+        .checked_add(localized.publisher.capacity())
+        .and_then(|bytes| bytes.checked_add(metadata.display_version.capacity()))
+        .and_then(|bytes| bytes.checked_add(core::mem::size_of::<ExtractedControlLibraryMetadata>() + 64))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(NacpError::InvalidSize)?;
+    let metadata_pool_lease = reserve_active_memory_pool(
+        MemoryPoolKind::System,
+        metadata_string_bytes.max(1),
+    ).map_err(NacpError::MemoryPool)?;
 
     Ok(ExtractedControlLibraryMetadata {
         title_id,
@@ -296,7 +377,9 @@ pub fn extract_control_library_metadata_from_verified_package(
         publisher: localized.publisher.clone(),
         display_version: metadata.display_version,
         language,
-        icon_bytes,
+        icon_bytes: Arc::new(icon_bytes.bytes),
+        _icon_pool_lease: icon_bytes.pool_lease.map(Arc::new),
+        _metadata_pool_lease: metadata_pool_lease.map(Arc::new),
     })
 }
 
