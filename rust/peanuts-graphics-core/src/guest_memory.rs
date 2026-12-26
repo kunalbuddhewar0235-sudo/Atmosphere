@@ -1,7 +1,9 @@
 //! Sparse, permission-checked guest virtual memory owned entirely by Rust.
 //! Logical mappings reserve guest address space; 4 KiB host backing pages are
 //! committed lazily on writes, keeping large guest heaps sparse.
+use std::alloc::{alloc, Layout};
 use std::collections::{BTreeMap, HashMap};
+use std::ptr::NonNull;
 use std::sync::{Arc, RwLock};
 
 pub const PAGE_SIZE: usize = 4096;
@@ -122,48 +124,113 @@ pub struct GuestMemory {
 
 
 impl Clone for GuestMemory {
-    /// Snapshot a GuestMemory without sharing backing with the source, while
-    /// preserving shared-page relationships among its own transfer aliases.
+    /// Clone has a compatibility infallible signature. The explicit policy is
+    /// fail-stop on allocation failure; callers that can recover must use
+    /// try_clone() and handle MemoryError::AllocationFailure.
     fn clone(&self) -> Self {
+        self.try_clone().unwrap_or_else(|_| std::process::abort())
+    }
+}
+
+fn try_clone_vec<T: Copy>(source: &[T]) -> Result<Vec<T>, MemoryError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(source.len()).map_err(|_| MemoryError::AllocationFailure)?;
+    copy.extend_from_slice(source);
+    Ok(copy)
+}
+
+fn try_clone_backing_page_with(
+    source: &GuestBackingPage,
+    allocate: impl FnOnce(Layout) -> *mut u8,
+) -> Result<GuestBackingPage, MemoryError> {
+    let layout = Layout::new::<[u8; PAGE_SIZE]>();
+    let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
+        .ok_or(MemoryError::AllocationFailure)?;
+    // SAFETY: pointer has the correct layout and source is a valid 4 KiB page.
+    unsafe {
+        std::ptr::copy_nonoverlapping(source.as_ptr(), pointer.as_ptr().cast::<u8>(), PAGE_SIZE);
+        Ok(Box::from_raw(pointer.as_ptr()))
+    }
+}
+
+fn try_clone_backing_page(source: &GuestBackingPage) -> Result<GuestBackingPage, MemoryError> {
+    try_clone_backing_page_with(source, |layout| unsafe { alloc(layout) })
+}
+
+
+impl GuestMemory {
+    /// Create an independent snapshot. All fallible Vec/HashMap/page-copy
+    /// allocations return AllocationFailure before a snapshot is published.
+    /// Arc control blocks and the ordered BTreeMap use Rust's global allocator
+    /// fail-stop policy; those failures abort rather than leave a partial snapshot.
+    pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        let total_page_slots = self.regions.values().try_fold(0usize, |total, region| {
+            total.checked_add(region.pages.len()).ok_or(MemoryError::AllocationFailure)
+        })?;
         let mut cloned_slots = HashMap::<usize, GuestBackingSlot>::new();
+        cloned_slots.try_reserve(total_page_slots).map_err(|_| MemoryError::AllocationFailure)?;
         let mut regions = BTreeMap::new();
+
         for (base, region) in &self.regions {
-            let pages = region.pages.iter().map(|slot| {
+            let mut pages = Vec::new();
+            pages.try_reserve_exact(region.pages.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            for slot in &region.pages {
                 let identity = Arc::as_ptr(slot) as usize;
-                cloned_slots.entry(identity).or_insert_with(|| {
+                let cloned_slot = if let Some(existing) = cloned_slots.get(&identity) {
+                    Arc::clone(existing)
+                } else {
                     let contents = slot.read()
-                        .unwrap_or_else(|error| error.into_inner()).clone();
-                    Arc::new(RwLock::new(contents))
-                }).clone()
-            }).collect();
+                        .unwrap_or_else(|error| error.into_inner());
+                    let contents = contents.as_ref().map(try_clone_backing_page).transpose()?;
+                    // Arc's stable allocator API is infallible; OOM is explicitly
+                    // process-fatal, so no surviving map can expose half a clone.
+                    let cloned = Arc::new(RwLock::new(contents));
+                    cloned_slots.insert(identity, Arc::clone(&cloned));
+                    cloned
+                };
+                pages.push(cloned_slot);
+            }
+
             regions.insert(*base, Region {
                 end: region.end,
                 mapping_generation: region.mapping_generation,
                 size: region.size,
                 permissions: region.permissions,
                 thread_local_page: region.thread_local_page,
-                permission_overrides: region.permission_overrides.clone(),
-                permission_locks: region.permission_locks.clone(),
-                memory_attributes: region.memory_attributes.clone(),
+                permission_overrides: try_clone_vec(&region.permission_overrides)?,
+                permission_locks: try_clone_vec(&region.permission_locks)?,
+                memory_attributes: try_clone_vec(&region.memory_attributes)?,
                 pages,
                 shared_alias: region.shared_alias,
                 write_version: region.write_version,
             });
         }
-        Self {
+
+        let mut thread_local_pages = Vec::new();
+        thread_local_pages.try_reserve_exact(self.thread_local_pages.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        thread_local_pages.extend_from_slice(&self.thread_local_pages);
+
+        let mut cached_backing_pages = Vec::new();
+        cached_backing_pages.try_reserve_exact(self.cached_backing_pages.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for page in &self.cached_backing_pages {
+            cached_backing_pages.push(try_clone_backing_page(page)?);
+        }
+
+        Ok(Self {
             budget_bytes: self.budget_bytes,
             backing_budget_bytes: self.backing_budget_bytes,
             mapped_bytes: self.mapped_bytes,
             committed_bytes: self.committed_bytes,
             regions,
             next_mapping_generation: self.next_mapping_generation,
-            thread_local_pages: self.thread_local_pages.clone(),
-            cached_backing_pages: self.cached_backing_pages.clone(),
-        }
+            thread_local_pages,
+            cached_backing_pages,
+        })
     }
-}
 
-impl GuestMemory {
     pub fn new(budget_bytes: u64) -> Result<Self, MemoryError> {
         if budget_bytes == 0 { return Err(MemoryError::InvalidInput); }
         // Small unit-test regions still need one host page for their first write.
@@ -212,8 +279,9 @@ impl GuestMemory {
     /// Returns the number of bytes released to the host allocator.
     pub fn trim_cached_backing_pages(&mut self) -> u64 {
         let released = self.cached_backing_bytes();
-        self.cached_backing_pages.clear();
-        self.cached_backing_pages.shrink_to_fit();
+        // Dropping the Vec releases its backing allocation without asking
+        // the allocator to shrink/reallocate while under memory pressure.
+        self.cached_backing_pages = Vec::new();
         released
     }
 
@@ -2344,4 +2412,37 @@ mod tests {
         assert_eq!(memory.committed_bytes(), page * 3);
     }
 
+
+    #[test]
+    fn snapshot_page_copy_reports_allocation_failure_without_losing_source() {
+        let source = Box::new([0x5au8; PAGE_SIZE]);
+        let result = try_clone_backing_page_with(&source, |_layout| core::ptr::null_mut());
+        assert_eq!(result, Err(MemoryError::AllocationFailure));
+        assert_eq!(source[0], 0x5a);
+        assert_eq!(source[PAGE_SIZE - 1], 0x5a);
+    }
+
+    #[test]
+    fn try_clone_preserves_independent_snapshot_and_alias_relationships() {
+        let mut source = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        source.map(0x1000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        source.write(0x1000, &[1, 2, 3, 4]).unwrap();
+        let source_identity = source.region_identity(0x1000, PAGE_SIZE * 2).unwrap();
+        source.map_transfer_memory_alias(
+            0x4000, 0x1000, PAGE_SIZE * 2, Permissions::READ_WRITE, source_identity,
+        ).unwrap();
+
+        let mut snapshot = source.try_clone().unwrap();
+        snapshot.write(0x1000, &[9, 8, 7, 6]).unwrap();
+        let mut source_bytes = [0; 4];
+        let mut snapshot_bytes = [0; 4];
+        source.read(0x1000, &mut source_bytes).unwrap();
+        snapshot.read(0x1000, &mut snapshot_bytes).unwrap();
+        assert_eq!(source_bytes, [1, 2, 3, 4]);
+        assert_eq!(snapshot_bytes, [9, 8, 7, 6]);
+
+        let mut alias_bytes = [0; 4];
+        snapshot.read(0x4000, &mut alias_bytes).unwrap();
+        assert_eq!(alias_bytes, [9, 8, 7, 6]);
+    }
 }
