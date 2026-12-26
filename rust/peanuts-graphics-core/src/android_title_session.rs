@@ -69,11 +69,15 @@ pub struct PeanutsTitleSessionCreateReport {
     pub session_handle: u64,
     pub program_id: u64,
     pub entry_point: u64,
+    /// Initial resident host-backing ceiling selected from Android memory data.
+    /// The logical guest title pool is separately fixed to the Switch 1 ApplicationPool.
     pub guest_memory_budget_bytes: u64,
 }
 
 /// Rust-computed guest-memory plan. Android passes only raw ActivityManager
-/// readings; the budget policy and launch decision stay in this Rust module.
+/// readings; the policy remains in Rust. guest_memory_budget_bytes is the
+/// current resident-backing allowance; effective_cap_bytes and absolute_cap_bytes
+/// identify the Switch ApplicationPool ceiling.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PeanutsGuestMemoryBudgetReport {

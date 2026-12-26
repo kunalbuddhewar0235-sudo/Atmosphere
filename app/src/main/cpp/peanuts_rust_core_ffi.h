@@ -154,6 +154,8 @@ std::int32_t peanuts_package_inspect_owned_fd(
 // Persistent Rust-owned authenticated NSP title sessions. The package
 // descriptor is transferred to Rust; key byte arrays are borrowed synchronously.
 struct PeanutsTitleSessionCreateReport {
+    // Android-approved initial resident host-backing allowance, not the logical
+    // Switch title ApplicationPool cap. See PeanutsGuestMemoryBudgetReport.
     std::uint32_t abi_version;
     std::int32_t status;
     std::uint64_t session_handle;
@@ -181,6 +183,8 @@ static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, applied_budget_b
               "Rust title memory-pressure report offset mismatch");
 
 struct PeanutsGuestMemoryBudgetReport {
+    // guest_memory_budget_bytes is the resident backing allowance from the
+    // current Android sample. effective/absolute caps are the Switch ApplicationPool.
     std::uint32_t abi_version;
     std::int32_t status;
     std::uint64_t total_memory_bytes;

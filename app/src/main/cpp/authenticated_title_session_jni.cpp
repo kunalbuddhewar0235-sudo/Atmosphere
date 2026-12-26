@@ -207,6 +207,8 @@ std::string guestMemoryPlanJson(
          << ",\"availableMemoryBytes\":" << report.available_memory_bytes
          << ",\"hostReserveBytes\":" << report.host_reserve_bytes
          << ",\"guestMemoryBudgetBytes\":" << report.guest_memory_budget_bytes
+         << ",\"guestResidentBackingBudgetBytes\":" << report.guest_memory_budget_bytes
+         << ",\"switchApplicationPoolBytes\":" << report.absolute_cap_bytes
          << ",\"effectiveCapBytes\":" << report.effective_cap_bytes
          << ",\"absoluteCapBytes\":" << report.absolute_cap_bytes
          << ",\"lowMemory\":" << (lowMemory ? "true" : "false")
@@ -313,6 +315,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
              << ",\"entryPoint\":\"0x" << std::hex << report.entry_point << "\""
              << ",\"guestMemoryBudgetBytes\":" << std::dec
              << report.guest_memory_budget_bytes
+             << ",\"guestResidentBackingBudgetBytes\":" << report.guest_memory_budget_bytes
+             << ",\"switchApplicationPoolBytes\":" << memoryPlan.absolute_cap_bytes
              << ",\"memoryBudgetPlan\":" << guestMemoryPlanJson(0, memoryPlan)
              << ",\"launchState\":\"readyForBoundedCpuSlices\""
              << ",\"graphicsSubmissionConnected\":false}";
@@ -773,6 +777,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
              << ",\"entryPoint\":\"0x" << std::hex << report.entry_point << "\""
              << ",\"guestMemoryBudgetBytes\":" << std::dec
              << report.guest_memory_budget_bytes
+             << ",\"guestResidentBackingBudgetBytes\":" << report.guest_memory_budget_bytes
+             << ",\"switchApplicationPoolBytes\":" << memoryPlan.absolute_cap_bytes
              << ",\"memoryBudgetPlan\":" << guestMemoryPlanJson(0, memoryPlan)
              << ",\"launchState\":\"readyForBoundedCpuSlices\""
              << ",\"graphicsSubmissionConnected\":false}";

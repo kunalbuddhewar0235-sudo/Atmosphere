@@ -1037,7 +1037,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val guestMemorySummary=when{
    guestMemoryPlan==null->"Rust memory planner unavailable"
    !guestMemoryPlan.optBoolean("ok")->"guest budget unavailable · "+guestMemoryPlan.optString("error","invalidMemorySample")
-   else->"Rust guest budget: "+guestMemoryPlan.optLong("guestMemoryBudgetBytes")/mib+" MiB · host reserve: "+guestMemoryPlan.optLong("hostReserveBytes")/mib+" MiB · effective cap: "+guestMemoryPlan.optLong("effectiveCapBytes")/mib+" MiB"
+   else->"Guest resident backing: "+guestMemoryPlan.optLong("guestResidentBackingBudgetBytes",guestMemoryPlan.optLong("guestMemoryBudgetBytes"))/mib+" MiB · Switch ApplicationPool cap: "+guestMemoryPlan.optLong("switchApplicationPoolBytes",guestMemoryPlan.optLong("absoluteCapBytes"))/mib+" MiB · Android host reserve: "+guestMemoryPlan.optLong("hostReserveBytes")/mib+" MiB"
   }
   root.addView(label(
    "RAM: "+host.totalMemoryBytes/mib+" MiB total · "+host.availableMemoryBytes/mib+" MiB available · "+guestMemorySummary+" · Android low-memory: "+host.lowMemory+" · low-RAM device: "+host.lowRamDevice+" · low-memory threshold: "+host.memoryThresholdBytes/mib+" MiB. Rust policy only; no memory preallocated.",
@@ -4500,11 +4500,12 @@ private fun saveActivityLifecycleReport(){
     runOnUiThread{
      if(!isFinishing&&!isDestroyed){
       val memoryPlan=created.optJSONObject("memoryBudgetPlan")
-      val memoryMiB=created.optLong("guestMemoryBudgetBytes")/(1024L*1024L)
+      val memoryMiB=created.optLong("guestResidentBackingBudgetBytes",created.optLong("guestMemoryBudgetBytes"))/(1024L*1024L)
+      val poolMiB=created.optLong("switchApplicationPoolBytes",0L)/(1024L*1024L)
       val reserveMiB=memoryPlan?.optLong("hostReserveBytes",0L)?.div(1024L*1024L)?:0L
       authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
        " · entry "+created.optString("entryPoint")+
-       " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
+       " · resident backing allowance "+memoryMiB+" MiB · Switch ApplicationPool "+poolMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
      }
     }
 
