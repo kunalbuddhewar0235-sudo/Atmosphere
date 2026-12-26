@@ -7506,6 +7506,71 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
 
  private fun modFolderPrefsKey(titleId:String)="layeredfs_mod_folder_$titleId"
 
+ private fun cheatFilePrefsKey(titleId:String)="atmosphere_cheat_file_$titleId"
+
+ private fun openCheatFilePicker(game:GameLibraryItem){
+  val titleId=normalizeModTitleId(game.titleId)
+  if(titleId==null){
+   showLaunchErrorDialog("Title Identity Missing","This library item has no authenticated 16-digit title ID. Scan and verify the game package first.")
+   return
+  }
+  pendingCheatFileTitleId=titleId
+  val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE)
+   type="text/plain"
+   addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+  }
+  runCatching{startActivityForResult(picker,9073)}.onFailure{error->
+   pendingCheatFileTitleId=""
+   showLaunchErrorDialog("Could Not Open Cheat File Picker",error.message?:error.javaClass.simpleName)
+  }
+ }
+
+ private fun clearCheatFileForGame(game:GameLibraryItem){
+  val titleId=normalizeModTitleId(game.titleId)?:return
+  getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+   .remove(cheatFilePrefsKey(titleId)).apply()
+  if(selectedCheatFileTitleId==titleId)selectedCheatFileUri=null
+  PeanutsLogStore.info("Cleared Atmosphère cheat file for title $titleId")
+  refreshSwitchHome()
+ }
+
+ /**
+  * Parse Atmosphère's text cheat format as 32-bit VM words.
+  * Section names/comments are ignored; malformed tokens fail closed.
+  */
+ private fun parseAtmosphereCheatFile(uri:Uri):IntArray{
+  val maximumTextBytes=2*1024*1024
+  val text=contentResolver.openInputStream(uri)?.use{input->
+   val output=ByteArrayOutputStream()
+   val buffer=ByteArray(8192)
+   var total=0
+   while(true){
+    val count=input.read(buffer)
+    if(count<0)break
+    total+=count
+    if(total>maximumTextBytes)throw IllegalStateException("Atmosphère cheat file exceeds 2 MiB")
+    output.write(buffer,0,count)
+   }
+   String(output.toByteArray(),Charsets.UTF_8)
+  }?:throw IllegalStateException("Could not read the selected Atmosphère cheat file")
+  val words=ArrayList<Int>()
+  text.lineSequence().forEachIndexed{lineIndex,line->
+   val clean=line.substringBefore("//").substringBefore('#').substringBefore(';').trim()
+   if(clean.isEmpty()||(clean.startsWith("[")&&clean.endsWith("]")))return@forEachIndexed
+   val tokens=clean.split(Regex("\\s+"))
+   for(token in tokens){
+    if(!token.matches(Regex("[0-9A-Fa-f]{8}"))){
+     throw IllegalStateException("Invalid cheat opcode word at line ${lineIndex+1}: '$token'")
+    }
+    if(words.size>=16*1024)throw IllegalStateException("Atmosphère cheat program exceeds 16,384 words")
+    words.add(token.toLong(16).toInt())
+   }
+  }
+  if(words.isEmpty())throw IllegalStateException("No Atmosphère cheat opcode words were found")
+  return words.toIntArray()
+ }
+
  private fun openModFolderPicker(game:GameLibraryItem){
   val titleId=normalizeModTitleId(game.titleId)
   if(titleId==null){
