@@ -279,6 +279,16 @@ std::int32_t peanuts_title_session_create_from_xci_owned_fd(
     std::size_t title_keys_size,
     std::uint64_t guest_memory_budget_bytes,
     PeanutsTitleSessionCreateReport* output) noexcept;
+std::int32_t peanuts_title_session_mount_bktr_update_from_pfs0_owned_fds(
+    std::uint64_t session_handle,
+    std::int32_t owned_base_fd,
+    std::int32_t owned_update_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint32_t program_id_offset) noexcept;
+
 std::int32_t peanuts_title_session_run_slice(
     std::uint64_t session_handle,
     std::uint64_t instruction_budget,
