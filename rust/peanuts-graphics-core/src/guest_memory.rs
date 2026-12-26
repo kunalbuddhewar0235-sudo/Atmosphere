@@ -1183,9 +1183,9 @@ impl GuestMemory {
         size: usize,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        if size == 0
-            || (!permissions.read && !permissions.write && !permissions.execute)
-        {
+        // Horizon SVC 0x02 explicitly supports Permission_None as a
+        // valid protection state, in addition to R and RW.
+        if size == 0 {
             return Err(MemoryError::InvalidInput);
         }
 
