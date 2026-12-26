@@ -7392,7 +7392,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
         }.getOrElse{JSONObject().put("ok",false).put("stage","cnmtInspection").put("error",it.javaClass.simpleName)}
         if(!report.optBoolean("ok")){
          unverifiedPackages++
-         PeanutsLogStore.warn("Package metadata not accepted: $name (${report.optString("stage")}, ${report.optInt("errorCode")})")
+         PeanutsLogStore.info("Package metadata not accepted: $name (${report.optString("stage")}, ${report.optInt("errorCode")})")
          if(role=="GAMES")raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="UNVERIFIED")
          continue
         }
@@ -7400,7 +7400,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
         val expectedKind=when(role){"UPDATES"->"UPDATE";"DLC"->"DLC";else->"BASE"}
         if(kind!=expectedKind){
          folderRoleMismatches++
-         PeanutsLogStore.warn("Rejected $name: binary CNMT type $kind does not belong in the $role folder")
+         PeanutsLogStore.info("Rejected $name: binary CNMT type $kind does not belong in the $role folder")
          continue
         }
         val titleId=report.optString("titleId").toULongOrNull(16)?.toLong()
