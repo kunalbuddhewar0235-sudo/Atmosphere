@@ -1422,7 +1422,7 @@ pub(crate) mod tests {
             module_base: 0x1000,
             ..AuthenticatedTitleRuntimeConfig::default()
         };
-        AuthenticatedTitleRuntime::publish_loaded_program(
+        AuthenticatedTitleRuntime::publish_loaded_program_for_tests(
             coordinator,
             token,
             loaded,
@@ -1611,7 +1611,7 @@ pub(crate) mod tests {
             module_base: 0x1000,
             ..AuthenticatedTitleRuntimeConfig::default()
         };
-        let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program(
+        let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program_for_tests(
             coordinator, token, loaded, &config, None,
         ).unwrap();
 
@@ -1822,7 +1822,7 @@ pub(crate) mod tests {
             module_base: 0x1000,
             ..AuthenticatedTitleRuntimeConfig::default()
         };
-        let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program(
+        let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program_for_tests(
             coordinator, token, loaded, &config,
         ).unwrap();
 
