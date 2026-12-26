@@ -97,6 +97,7 @@ pub enum AuthenticatedTitleRuntimeError {
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
     NvDrv(NvDrvError),
     RomFs(String),
+    LayeredFs(crate::layered_fs::LayeredFsError),
     ServiceRegistrationFailed,
     Released,
 }
@@ -1158,6 +1159,53 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         self.coordinator.attach_mounted_title_filesystem(&self.token, filesystem)?;
+        Ok(())
+    }
+
+    /// Build and attach the full authenticated BKTR update mount for this
+    /// process. The base/update CNMT and catalogs must be the verified
+    /// snapshots used to open the packages; sources are immutable SAF-backed
+    /// positional readers. The mount publishes the resulting title FS and its
+    /// DLC indices to FSP/AOC in one coordinator operation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_verified_bktr_update(
+        &mut self,
+        base_reader: std::sync::Arc<crate::romfs::RomFsReader>,
+        base_package_source: std::sync::Arc<dyn crate::package::ReadAt + Send + Sync>,
+        base_archive: &crate::package::pfs0::Pfs0Archive<'_>,
+        base_cnmt: &VerifiedCnmt,
+        base_catalog: &VerifiedPackageCatalog,
+        update_package_source: std::sync::Arc<dyn crate::package::ReadAt + Send + Sync>,
+        update_archive: &crate::package::pfs0::Pfs0Archive<'_>,
+        update_cnmt: &VerifiedCnmt,
+        update_catalog: &VerifiedPackageCatalog,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        program_id_offset: u8,
+        mods: Vec<std::sync::Arc<crate::romfs::RomFsReader>>,
+        dlc: Vec<(u32, std::sync::Arc<crate::romfs::RomFsReader>)>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let mounted = crate::mounted_title_fs::MountedTitleFileSystem::new_with_verified_nca_bktr_update(
+            self.coordinator.authenticated_program_id(&self.token)?,
+            base_reader,
+            base_package_source,
+            base_archive,
+            base_cnmt,
+            base_catalog,
+            update_package_source,
+            update_archive,
+            update_cnmt,
+            update_catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+            mods,
+            dlc,
+        ).map_err(AuthenticatedTitleRuntimeError::LayeredFs)?;
+        self.coordinator.attach_mounted_title_filesystem(&self.token, mounted)?;
         Ok(())
     }
 
