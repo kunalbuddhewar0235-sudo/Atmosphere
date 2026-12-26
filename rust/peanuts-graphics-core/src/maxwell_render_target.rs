@@ -306,7 +306,7 @@ impl GuestRenderTargetImageCache {
         while self.entries.len() >= MAX_CACHED_GUEST_RENDER_TARGET_IMAGES
             || self.total_allocation_bytes
                 .checked_add(image_bytes)
-                .map_or(true, |total| total > budget)
+                .is_none_or(|total| total > budget)
         {
             let Some(index) = self.entries.iter()
                 .position(|entry| Arc::strong_count(&entry.image) == 1)
@@ -805,7 +805,7 @@ pub fn map_color_format(raw: u32) -> Result<GuestColorFormatInfo, RenderTargetTr
         0xf2 => (vk::Format::R16_SFLOAT, 2),
         0xf3 => (vk::Format::R8_UNORM, 1),
         0xff => (vk::Format::R32_SFLOAT, 4),
-        other => return Err(RenderTargetTranslationError::UnsupportedColorFormat(u32::from(other))),
+        other => return Err(RenderTargetTranslationError::UnsupportedColorFormat(other)),
     };
     Ok(GuestColorFormatInfo { vk_format: format, bytes_per_pixel: bytes })
 }
@@ -817,7 +817,7 @@ pub fn map_depth_format(raw: u32) -> Result<GuestDepthFormatInfo, RenderTargetTr
         0x14 => GuestDepthFormatInfo { vk_format: vk::Format::D24_UNORM_S8_UINT, bytes_per_pixel: 4, has_depth: true, has_stencil: true },
         0x17 => GuestDepthFormatInfo { vk_format: vk::Format::S8_UINT, bytes_per_pixel: 1, has_depth: false, has_stencil: true },
         0x19 => GuestDepthFormatInfo { vk_format: vk::Format::D32_SFLOAT_S8_UINT, bytes_per_pixel: 8, has_depth: true, has_stencil: true },
-        other => return Err(RenderTargetTranslationError::UnsupportedDepthFormat(u32::from(other))),
+        other => return Err(RenderTargetTranslationError::UnsupportedDepthFormat(other)),
     };
     Ok(info)
 }
