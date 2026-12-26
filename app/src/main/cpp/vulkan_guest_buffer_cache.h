@@ -117,7 +117,13 @@ private:
         int32_t rustMemoryStatus = -1;
         uint64_t rustReleaseFailures = 0;
         uint64_t rustSubmissionFailures = 0;
-        std::vector<std::pair<PeanutsRustGpuAllocation, uint64_t>> orphanedRustAllocations;
+        struct OrphanedRustAllocation {
+            PeanutsRustGpuAllocation allocation{};
+            uint64_t accountingId = 0;
+            uint64_t titleSessionHandle = 0;
+            uint64_t applicationPoolLeaseHandle = 0;
+        };
+        std::vector<OrphanedRustAllocation> orphanedRustAllocations;
         bool alive = true;
     };
     struct Entry {
