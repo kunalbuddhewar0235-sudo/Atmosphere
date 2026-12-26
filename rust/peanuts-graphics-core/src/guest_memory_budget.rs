@@ -160,7 +160,7 @@ pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMe
         total_memory_bytes: pool.total_memory_bytes,
         available_memory_bytes: pool.available_memory_bytes,
         host_reserve_bytes: pool.host_reserve_bytes,
-        guest_memory_budget_bytes: pool.application_pool_limit_bytes,
+        guest_memory_budget_bytes: crate::memory_pools::application_cpu_backing_limit_bytes(pool),
         effective_cap_bytes: MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
         absolute_cap_bytes: MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
         flags: pool.flags,
@@ -252,7 +252,19 @@ mod tests {
         assert_eq!(plan.status, 0);
         assert_eq!(plan.host_reserve_bytes, MAXIMUM_HOST_RESERVE_BYTES);
         assert_eq!(plan.absolute_cap_bytes, SWITCH_STANDARD_APPLICATION_POOL_BYTES);
-        assert_eq!(plan.guest_memory_budget_bytes, SWITCH_STANDARD_APPLICATION_POOL_BYTES);
+        let total_backing = crate::memory_pools::application_cpu_backing_limit_bytes(
+            crate::memory_pools::calculate_memory_pool_plan(
+                crate::memory_pools::MemoryPoolSample {
+                    total_memory_bytes: 8 * 1024 * 1024 * 1024,
+                    available_memory_bytes: 5 * 1024 * 1024 * 1024,
+                    memory_threshold_bytes: 512 * 1024 * 1024,
+                    low_memory: false,
+                    low_ram_device: false,
+                },
+                true,
+            ),
+        );
+        assert_eq!(plan.guest_memory_budget_bytes, total_backing);
     }
 
     #[test]
@@ -267,7 +279,7 @@ mod tests {
         assert_eq!(plan.status, 0);
         assert_eq!(plan.host_reserve_bytes, MAXIMUM_HOST_RESERVE_BYTES);
         assert_eq!(plan.absolute_cap_bytes, 3285 * 1024 * 1024);
-        assert_eq!(plan.guest_memory_budget_bytes, 740 * 1024 * 1024);
+        assert_eq!(plan.guest_memory_budget_bytes, 370 * 1024 * 1024);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }
 
@@ -285,8 +297,9 @@ mod tests {
             - expected_reserve
             - crate::memory_pools::APPLET_POOL_GAMEPLAY_BYTES
             - crate::memory_pools::SYSTEM_POOL_LIMIT_BYTES;
-        let expected = remaining.min(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
-        let expected = expected - (expected % GUEST_MEMORY_PAGE_SIZE);
+        let combined = remaining.min(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
+        let combined = combined - (combined % GUEST_MEMORY_PAGE_SIZE);
+        let expected = combined - (combined / 2);
         assert_eq!(plan.status, 0);
         assert_eq!(plan.host_reserve_bytes, expected_reserve);
         assert_eq!(plan.guest_memory_budget_bytes, expected);
