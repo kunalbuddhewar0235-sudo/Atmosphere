@@ -1127,8 +1127,7 @@ mod tests {
 
     #[test]
     fn native_backing_is_required_and_full_gpu_range_is_validated() {
-        let mut backend = TestBackend::default();
-        backend.native_info_available = false;
+        let backend = TestBackend { native_info_available: false, ..TestBackend::default() };
         let manager = manager(backend);
         let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
         assert_eq!(
