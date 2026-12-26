@@ -103,6 +103,7 @@ impl MaxwellDrawEvent {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Draw capture combines snapshots from each independently owned Maxwell state bank.
 fn capture_draw_event(
     write: MaxwellMethodWrite,
     b_state: &MaxwellBStateCore,
