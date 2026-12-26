@@ -89,3 +89,10 @@ impl MountedTitleFileSystem {
 
     pub fn base_reader(&self) -> &Arc<RomFsReader> { &self.base }
 }
+
+/// ABI and namespace invariants used by the crate-wide startup self-check.
+pub const fn abi_self_check() -> bool {
+    core::mem::size_of::<u64>() == 8
+        && core::mem::size_of::<u32>() == 4
+        && crate::layered_fs::MAX_ROMFS_READ_BYTES == 1024 * 1024
+}
