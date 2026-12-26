@@ -69,7 +69,7 @@ private:
 class VulkanDeviceResourceManager {
 public:
     VulkanDeviceResourceManager(VkInstance instance, VkPhysicalDevice physicalDevice,
-        VkDevice device, uint64_t maxGuestBufferBytes = kDefaultVramBudgetBytes);
+        VkDevice device, uint64_t maxGuestBufferBytes);
     VulkanDeviceResourceManager(VkPhysicalDevice physicalDevice, VkDevice device,
         uint64_t maxGuestBufferBytes = kDefaultVramBudgetBytes);
     ~VulkanDeviceResourceManager();
