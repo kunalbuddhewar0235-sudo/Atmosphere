@@ -96,6 +96,22 @@ pub fn application_gpu_backing_limit_bytes(
     remaining - (remaining % MEMORY_POOL_PAGE_SIZE)
 }
 
+/// Compute the CPU guest-page ceiling from the same shared Application
+/// envelope after subtracting live Vulkan allocations and renderer staging.
+pub fn application_cpu_backing_limit_bytes(
+    plan: MemoryPoolPlan,
+    gpu_committed_bytes: u64,
+    renderer_reserved_bytes: u64,
+) -> u64 {
+    if plan.status != MemoryPoolPlanStatus::Ready.code() {
+        return 0;
+    }
+    let remaining = plan.application_pool_limit_bytes
+        .saturating_sub(gpu_committed_bytes)
+        .saturating_sub(renderer_reserved_bytes);
+    remaining - (remaining % MEMORY_POOL_PAGE_SIZE)
+}
+
 /// Calculate the three-pool limits from a fresh Android memory observation.
 ///
 /// The low-RAM signal increases host headroom; it does not impose an unrelated
@@ -784,6 +800,19 @@ mod tests {
     fn failed_memory_sample_produces_no_gpu_backing_allowance() {
         let plan = calculate_memory_pool_plan(sample(0, 0), true);
         assert_eq!(application_gpu_backing_limit_bytes(plan, 0, RENDERER_STAGING_RESERVE_BYTES), 0);
+    }
+
+    #[test]
+    fn cpu_and_gpu_limits_are_symmetric_residuals_of_one_envelope() {
+        let plan = calculate_memory_pool_plan(
+            sample(8 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024),
+            true,
+        );
+        let cpu = application_cpu_backing_limit_bytes(plan, 128 * 1024 * 1024, RENDERER_STAGING_RESERVE_BYTES);
+        let gpu = application_gpu_backing_limit_bytes(plan, 256 * 1024 * 1024, RENDERER_STAGING_RESERVE_BYTES);
+        assert_eq!(cpu, plan.application_pool_limit_bytes - 128 * 1024 * 1024 - RENDERER_STAGING_RESERVE_BYTES);
+        assert_eq!(gpu, plan.application_pool_limit_bytes - 256 * 1024 * 1024 - RENDERER_STAGING_RESERVE_BYTES);
+        assert_eq!(application_cpu_backing_limit_bytes(plan, u64::MAX, 0), 0);
     }
 
     #[test]
