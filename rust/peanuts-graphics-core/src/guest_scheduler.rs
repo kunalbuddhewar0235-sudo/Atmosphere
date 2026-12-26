@@ -1910,6 +1910,70 @@ mod tests {
     }
 
     #[test]
+    fn set_memory_permission_svc_applies_read_only_and_rejects_invalid_permission() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        let code = [
+            svc(HorizonSvcId::SetMemoryPermission as u16),
+            svc(HorizonSvcId::SetMemoryPermission as u16),
+            NOP,
+        ].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+        ).unwrap();
+        memory.map(
+            0x2000, PAGE_SIZE, Permissions::READ_WRITE, Some(b"permission"),
+        ).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut context = A64State {
+            pc: 0x1000,
+            sp: 0x8000,
+            ..A64State::default()
+        };
+        context.x[0] = 0x2000;
+        context.x[1] = PAGE_SIZE as u64;
+        context.x[2] = 1; // MemoryPermission_Read
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+        let protected = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(protected.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        let mut bytes = [0u8; 10];
+        process.address_space().unwrap().read(0x2000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"permission");
+        assert_eq!(
+            process.address_space_mut().unwrap().write(0x2000, b"x"),
+            Err(MemoryError::PermissionDenied),
+        );
+
+        let mut invalid = process.thread(1).unwrap().context.clone();
+        invalid.x[0] = 0x2000;
+        invalid.x[1] = PAGE_SIZE as u64;
+        invalid.x[2] = 2; // Execute-only is not accepted by SetMemoryPermission.
+        process.update_ready_thread_context(1, invalid).unwrap();
+        let rejected = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(rejected.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::InvalidNewMemoryPermission as u64,
+        );
+    }
+
+    #[test]
     fn map_memory_svc_aliases_source_and_unmap_memory_restores_it() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 16) as u64).unwrap();
         let code = [
