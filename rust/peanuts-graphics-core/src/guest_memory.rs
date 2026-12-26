@@ -3554,6 +3554,41 @@ mod tests {
     }
 
     #[test]
+    fn query_memory_distinguishes_transfer_and_stack_alias_states() {
+        let mut memory = GuestMemory::new(16 * PAGE_SIZE as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let identity = memory.mapped_region_identity(0x1000, PAGE_SIZE).unwrap();
+
+        // A normal RW transfer-memory owner is exposed as SharedTransfered.
+        memory.map_transfer_memory_alias(
+            0x4000, 0x1000, PAGE_SIZE, Permissions::READ_WRITE, identity,
+        ).unwrap();
+        assert_eq!(memory.query_info(0x4000).state, MEMORY_STATE_SHARED_TRANSFERED);
+        memory.unmap_transfer_memory_alias(0x4000, PAGE_SIZE).unwrap();
+
+        // A None-permission transfer owner is exposed as Transfered.
+        memory.protect_and_lock(0x1000, PAGE_SIZE, Permissions::default()).unwrap();
+        memory.map_transfer_memory_alias(
+            0x6000, 0x1000, PAGE_SIZE, Permissions::READ_WRITE, identity,
+        ).unwrap();
+        assert_eq!(memory.query_info(0x6000).state, MEMORY_STATE_TRANSFERED);
+        memory.unmap_transfer_memory_alias(0x6000, PAGE_SIZE).unwrap();
+        memory.unlock_transfer_memory_range(
+            0x1000,
+            PAGE_SIZE,
+            identity,
+            Permissions::default(),
+            Permissions::READ_WRITE,
+        ).unwrap();
+
+        // SVC 0x04 MapMemory uses the Stack state, not transfer-memory states.
+        memory.map_memory_alias(0x8000, 0x1000, PAGE_SIZE).unwrap();
+        assert_eq!(memory.query_info(0x8000).state, MEMORY_STATE_STACK);
+        let destination = memory.mapped_region_identity(0x8000, PAGE_SIZE).unwrap();
+        memory.unmap_memory_alias(0x8000, 0x1000, PAGE_SIZE, identity, destination).unwrap();
+    }
+
+    #[test]
     fn transfer_memory_alias_materializes_only_shared_slots_and_retires_once() {
         let mut memory = GuestMemory::new(16 * PAGE_SIZE as u64).unwrap();
         memory.map(0x1000, 2 * PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
