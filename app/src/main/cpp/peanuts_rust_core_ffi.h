@@ -296,6 +296,10 @@ std::int32_t peanuts_title_session_attach_dlc_from_pfs0_owned_fd(
     std::size_t prod_keys_size,
     const std::uint8_t* title_keys,
     std::size_t title_keys_size) noexcept;
+std::int32_t peanuts_title_session_attach_layeredfs_mod_directory(
+    std::uint64_t session_handle,
+    const std::uint8_t* path_bytes,
+    std::size_t path_len) noexcept;
 
 std::int32_t peanuts_title_session_run_slice(
     std::uint64_t session_handle,

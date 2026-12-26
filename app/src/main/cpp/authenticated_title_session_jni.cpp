@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -1433,6 +1434,32 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_mountAuthenticatedTitleSe
 }
 
 
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_attachAuthenticatedTitleLayeredFsModFromDirectory(
+    JNIEnv* env, jobject, jlong sessionHandle, jstring directoryPath) {
+    if (sessionHandle <= 0 || directoryPath == nullptr) {
+        return makeJsonString(env, createFailureJson(-1, "attachLayeredFsModArguments"));
+    }
+    const char* path = env->GetStringUTFChars(directoryPath, nullptr);
+    if (path == nullptr) {
+        return makeJsonString(env, createFailureJson(-1, "attachLayeredFsModPath"));
+    }
+    const std::size_t pathLength = std::strlen(path);
+    if (pathLength == 0 || pathLength > 4096) {
+        env->ReleaseStringUTFChars(directoryPath, path);
+        return makeJsonString(env, createFailureJson(-1, "attachLayeredFsModPathLength"));
+    }
+    const std::int32_t status = peanuts_title_session_attach_layeredfs_mod_directory(
+        static_cast<std::uint64_t>(sessionHandle),
+        reinterpret_cast<const std::uint8_t*>(path), pathLength);
+    env->ReleaseStringUTFChars(directoryPath, path);
+    if (status != 0) {
+        return makeJsonString(env, createFailureJson(status, "attachLayeredFsMod"));
+    }
+    return makeJsonString(env,
+        R"({"ok":true,"stage":"layeredFsModAttached","status":0})");
+}
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_attachAuthenticatedTitleDlcFromPfs0(
