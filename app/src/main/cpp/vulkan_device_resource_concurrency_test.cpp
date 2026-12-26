@@ -474,7 +474,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runConcurrentResourceLife
     vkGetDeviceQueue(device, graphicsFamily, 0, &graphicsQueue);
     vkGetDeviceQueue(device, transferFamily, transferQueueIndex, &transferQueue);
 
-    manager = std::make_unique<VulkanDeviceResourceManager>(physical, device);
+    manager = std::make_unique<VulkanDeviceResourceManager>(physical, device, 128ULL * 1024ULL * 1024ULL);
     std::string managerError;
     if (!manager->initialize(managerError))
         return fail("resourceManagerInitialize", VK_ERROR_INITIALIZATION_FAILED);
