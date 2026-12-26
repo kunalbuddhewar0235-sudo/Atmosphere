@@ -1858,7 +1858,15 @@ impl GuestMemory {
         if !region.shared_alias || region.size != size {
             return Err(MemoryError::InvalidInput);
         }
-        self.unmap(base)
+        self.unmap(base)?;
+        // Recompute source-side alias markers from live page-slot references.
+        // A marker must not remain sticky after the final alias is removed,
+        // but it must stay set while any other VMA still shares a slot.
+        for region in self.regions.values_mut() {
+            region.has_shared_page_aliases = region.pages.iter().flatten()
+                .any(|slot| Arc::strong_count(slot) > 1);
+        }
+        Ok(())
     }
 
     /// Unmap the exact alias created by SVC 0x04 and restore its source.
