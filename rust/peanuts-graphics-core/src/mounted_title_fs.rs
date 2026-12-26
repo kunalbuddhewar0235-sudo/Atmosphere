@@ -223,6 +223,17 @@ impl MountedTitleFileSystem {
         self.effective.read_directory(path)
     }
 
+    /// Resolve an authenticated DLC storage by its complete CNMT Title ID.
+    /// The parent Application ID must match this mounted base title; an AOC
+    /// index alone is never accepted as cross-title authority.
+    pub fn dlc_reader_by_title_id(&self, title_id: u64) -> Option<&Arc<RomFsReader>> {
+        if crate::title_catalog::base_application_id(title_id) != self.base_title_id {
+            return None;
+        }
+        let index = crate::title_catalog::dlc_index(title_id)?;
+        self.dlc.get(&index)
+    }
+
     /// Open content from a DLC package in its own AOC namespace.
     pub fn open_dlc_file(
         &self,
