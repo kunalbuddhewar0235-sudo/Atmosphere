@@ -292,6 +292,59 @@ bool GuestBufferCache::ensureRustMemoryContextLocked() {
     return status == 0;
 }
 
+bool GuestBufferCache::ensureApplicationPoolReservationLocked(
+    uint64_t titleSessionHandle, std::string& error) {
+    error.clear();
+    if (titleSessionHandle == 0) return true;
+
+    uint64_t reserveBytes = 0;
+    {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (!deviceLifetime_->alive ||
+            deviceLifetime_->rustMemoryContext == nullptr) {
+            error = "guestBufferCacheRustMemoryContextExpired";
+            return false;
+        }
+        if (deviceLifetime_->titleSessionHandle != 0) {
+            if (deviceLifetime_->titleSessionHandle == titleSessionHandle)
+                return true;
+            error = "guestBufferCacheAlreadyBoundToAnotherTitleSession";
+            return false;
+        }
+        reserveBytes = deviceLifetime_->rustMemoryPoolReserveBytes;
+    }
+
+    uint64_t reserveLeaseHandle = 0;
+    if (reserveBytes != 0) {
+        PeanutsTitleSessionMemoryPoolLeaseReport lease{};
+        const int32_t status = peanuts_title_session_reserve_memory_pool(
+            titleSessionHandle, 0, reserveBytes, &lease);
+        if (status != 0 || lease.lease_handle == 0) {
+            error = "guestBufferCacheApplicationPoolSlackReserveFailed:" +
+                    std::to_string(status);
+            return false;
+        }
+        reserveLeaseHandle = lease.lease_handle;
+    }
+
+    {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (!deviceLifetime_->alive ||
+            deviceLifetime_->rustMemoryContext == nullptr ||
+            deviceLifetime_->titleSessionHandle != 0) {
+            if (reserveLeaseHandle != 0) {
+                (void)peanuts_title_session_release_memory_pool_lease(
+                    titleSessionHandle, reserveLeaseHandle);
+            }
+            error = "guestBufferCacheTitlePoolBindingChanged";
+            return false;
+        }
+        deviceLifetime_->titleSessionHandle = titleSessionHandle;
+        deviceLifetime_->applicationPoolReserveLeaseHandle = reserveLeaseHandle;
+    }
+    return true;
+}
+
 bool GuestBufferCache::allocateCandidateLocked(
     const uint8_t* bytes, VkDeviceSize size, VkBufferUsageFlags usage,
     GuestBuffer& output, std::string& error, uint64_t titleSessionHandle,
@@ -330,6 +383,10 @@ bool GuestBufferCache::allocateCandidateLocked(
         return uploadGuestBuffer(
             physicalDevice_, device_, bytes, size, usage, output, error,
             &GuestBufferCache::preflightUploadAllocation, this);
+    }
+    if (directTitleSource &&
+        !ensureApplicationPoolReservationLocked(titleSessionHandle, error)) {
+        return false;
     }
 
     // The normal cache ledger includes external images and render targets;
