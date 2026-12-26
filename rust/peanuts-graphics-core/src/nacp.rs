@@ -685,8 +685,8 @@ pub const fn abi_self_check() -> bool {
         && NACP_DISPLAY_VERSION_OFFSET + NACP_DISPLAY_VERSION_BYTES <= NACP_SIZE
         && CONTROL_METADATA_ABI_VERSION == 1
         && core::mem::size_of::<PeanutsControlMetadataReportFfi>() == 40
-        && NacpLanguage::from_index(15) == Some(NacpLanguage::BrazilianPortuguese)
-        && NacpLanguage::from_index(16).is_none()
+        && matches!(NacpLanguage::from_index(15), Some(NacpLanguage::BrazilianPortuguese))
+        && matches!(NacpLanguage::from_index(16), None)
 }
 
 #[cfg(test)]
