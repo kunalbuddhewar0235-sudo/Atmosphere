@@ -105,6 +105,8 @@ object NativeVulkanProbe {
     external fun inspectVerifiedCnmtFromXci(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
     external fun setAuthenticatedTitleCheatProgram(sessionHandle: Long, programWords: IntArray, enabled: Boolean): String
+    external fun setAuthenticatedTitleCheatPaused(sessionHandle: Long, paused: Boolean): String
+    external fun registerAuthenticatedTitleCheatMemoryRegion(sessionHandle: Long, memoryType: Int, base: Long, size: Long): String
     external fun mountAuthenticatedTitleSessionBktrUpdateFromPfs0(sessionHandle: Long, baseFileDescriptor: Int, updateFileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, programIdOffset: Int): String
     external fun attachAuthenticatedTitleDlcFromPfs0(sessionHandle: Long, dlcFileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun attachAuthenticatedTitleLayeredFsModFromDirectory(sessionHandle: Long, directoryPath: String): String
