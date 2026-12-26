@@ -52,6 +52,12 @@ pub fn detect_package_format(
 /// Stable FFI wrapper. Prefix buffers are read from the open Android file
 /// descriptor by the thin JNI adapter; no whole package is copied into Rust.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
+
 pub unsafe extern "C" fn peanuts_diagnostic_detect_package_format(
     file_size: u64,
     package_prefix: *const u8,
