@@ -703,6 +703,48 @@ impl GuestRoundRobinScheduler {
                         svc_number: u32::from(svc_number),
                     }
                 } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::SetMemoryPermission as u32
+                {
+                    // Atmosphere kern_svc_memory.cpp SetMemoryPermission64:
+                    // X0=address, X1=size, W2=Permission_None/Read/ReadWrite.
+                    let address = context.x[0];
+                    let size = context.x[1];
+                    let permission = context.x[2];
+                    let code = if !address.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidAddress
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize
+                    } else if address.checked_add(size).is_none_or(|end| end <= address) {
+                        HorizonMemorySvcResult::InvalidCurrentMemory
+                    } else {
+                        let permissions = match permission {
+                            0 => Some(crate::guest_memory::Permissions::default()),
+                            1 => Some(crate::guest_memory::Permissions::READ),
+                            3 => Some(crate::guest_memory::Permissions::READ_WRITE),
+                            _ => None,
+                        };
+                        match permissions {
+                            None => HorizonMemorySvcResult::InvalidNewMemoryPermission,
+                            Some(permissions) => match usize::try_from(size) {
+                                Ok(length) => match process.address_space_mut() {
+                                    Some(memory) => match memory.protect(address, length, permissions) {
+                                        Ok(()) => HorizonMemorySvcResult::Success,
+                                        Err(MemoryError::AllocationFailure) =>
+                                            HorizonMemorySvcResult::OutOfResource,
+                                        Err(_) => HorizonMemorySvcResult::InvalidCurrentMemory,
+                                    },
+                                    None => HorizonMemorySvcResult::InvalidCurrentMemory,
+                                },
+                                Err(_) => HorizonMemorySvcResult::InvalidSize,
+                            },
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::MapMemory as u32
                 {
                     // Atmosphere kern_svc_memory.cpp MapMemory64:
