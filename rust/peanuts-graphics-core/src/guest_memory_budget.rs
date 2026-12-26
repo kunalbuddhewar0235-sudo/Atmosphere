@@ -349,7 +349,8 @@ mod tests {
     fn u64_limit_samples_do_not_overflow_reserve_or_budget_arithmetic() {
         let plan = calculate_guest_memory_budget(sample(u64::MAX, u64::MAX, 0));
         assert_eq!(plan.status, GuestMemoryBudgetStatus::Ready.code());
-        assert_eq!(plan.guest_memory_budget_bytes, SWITCH_STANDARD_APPLICATION_POOL_BYTES);
+        assert_eq!(plan.guest_memory_budget_bytes, SWITCH_STANDARD_APPLICATION_POOL_BYTES / 2);
+        assert_eq!(plan.absolute_cap_bytes, SWITCH_STANDARD_APPLICATION_POOL_BYTES);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }
 
