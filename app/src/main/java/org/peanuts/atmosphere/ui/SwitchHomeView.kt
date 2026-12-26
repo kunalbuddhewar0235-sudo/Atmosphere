@@ -145,11 +145,11 @@ private data class SwitchPalette(
             SwitchTheme.DARK -> SwitchPalette(
                 outerPillarbox = Color.BLACK,
                 background = 0xFF14161A.toInt(),
-                surface = 0xFF21242B.toInt(),
-                cardBorder = 0x24FFFFFF,
-                circleFill = 0xFF21242B.toInt(),
-                circleBorder = 0x28FFFFFF,
-                divider = 0x14FFFFFF,
+                surface = 0xB82A303A.toInt(),
+                cardBorder = 0x70FFFFFF,
+                circleFill = 0xA82A303A.toInt(),
+                circleBorder = 0x70FFFFFF,
+                divider = 0x28FFFFFF,
                 textPrimary = 0xFFFFFFFF.toInt(),
                 textSecondary = 0xFFB0B0B0.toInt(),
                 iconTint = 0xFFF2F2F2.toInt(),
@@ -161,15 +161,15 @@ private data class SwitchPalette(
                 badgeError = 0xFFEC5353.toInt(),
                 keycapFill = 0xFFFFFFFF.toInt(),
                 keycapText = 0xFF14161A.toInt(),
-                overlayBg = 0xFF191C21.toInt(),
+                overlayBg = 0xD2191C21.toInt(),
             )
             SwitchTheme.LIGHT -> SwitchPalette(
                 outerPillarbox = Color.BLACK,
                 background = 0xFFEBEBEB.toInt(),
-                surface = 0xFFFFFFFF.toInt(),
-                cardBorder = 0xFFD0D0D0.toInt(),
-                circleFill = 0xFFFFFFFF.toInt(),
-                circleBorder = 0xFFD0D0D0.toInt(),
+                surface = 0xDFFFFFFF.toInt(),
+                cardBorder = 0xA0FFFFFF.toInt(),
+                circleFill = 0xCFFFFFFF.toInt(),
+                circleBorder = 0xA0FFFFFF.toInt(),
                 divider = 0xFFC2C2C2.toInt(),
                 textPrimary = 0xFF2D2D2D.toInt(),
                 textSecondary = 0xFF5F5F5F.toInt(),
@@ -182,7 +182,7 @@ private data class SwitchPalette(
                 badgeError = 0xFFD13F3F.toInt(),
                 keycapFill = 0xFF2D2D2D.toInt(),
                 keycapText = 0xFFFFFFFF.toInt(),
-                overlayBg = 0xFFF2F2F2.toInt(),
+                overlayBg = 0xE6F2F2F2.toInt(),
             )
         }
     }
@@ -803,11 +803,24 @@ class SwitchHomeView(
             val cleanName = cleanDisplayTitle(game.displayName)
             val color = TILE_COLORS[abs(cleanName.hashCode()) % TILE_COLORS.size]
             val card = FrameLayout(activity).apply {
-                background = GradientDrawable().apply {
-                    cornerRadius = dpF(6f)
-                    setColor(color)
+                // Liquid-glass tile: translucent tinted gradient, fine specular
+                // edge and restrained elevation. The 16:9 stage remains the
+                // layout authority; these tiles only adapt within that viewport.
+                val glassTop = Color.argb(218, Color.red(color), Color.green(color), Color.blue(color))
+                val glassBottom = Color.argb(176, Color.red(color) / 2, Color.green(color) / 2, Color.blue(color) / 2)
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(glassTop, glassBottom),
+                ).apply {
+                    cornerRadius = dpF(10f)
+                    setStroke(maxOf(1, dp(1)), 0x66FFFFFF)
                 }
-                elevation = dpF(3f)
+                foreground = GradientDrawable().apply {
+                    cornerRadius = dpF(10f)
+                    setColor(Color.TRANSPARENT)
+                    setStroke(maxOf(1, dp(1)), 0x44FFFFFF)
+                }
+                elevation = dpF(5f)
                 setOnClickListener {
                     if (!focusInCircles && focusedTileIndex == index) {
                         actions.onLaunchGame(game)
@@ -826,6 +839,18 @@ class SwitchHomeView(
                 gravity = Gravity.CENTER
             }
             card.addView(monogram, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            val specularHighlight = View(activity).apply {
+                isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(0x38FFFFFF, 0x00FFFFFF),
+                ).apply { cornerRadius = dpF(10f) }
+            }
+            card.addView(
+                specularHighlight,
+                LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (size * 0.38f).toInt(), Gravity.TOP),
+            )
 
             if (game.verificationStatus != "VERIFIED") {
                 val diagnosticBadge = TextView(activity).apply {
