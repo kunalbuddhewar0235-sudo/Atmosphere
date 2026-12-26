@@ -1447,6 +1447,31 @@ impl GuestProcessSessionCoordinator {
         Ok(record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id))
     }
 
+    /// Publish the authenticated title's installed AOC/DLC indices to
+    /// the per-process aoc:u service. The IPC runtime sorts and deduplicates
+    /// this list before guest queries can observe it.
+    pub fn set_installed_dlc_indices(
+        &mut self,
+        token: &GuestProcessToken,
+        indices: Vec<u32>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.set_installed_dlc_indices(indices);
+        Ok(())
+    }
+
+    pub fn installed_dlc_indices(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<Vec<u32>, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_ref()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        Ok(record.ipc_runtime.installed_dlc_indices().to_vec())
+    }
+
     pub fn attach_romfs(
         &mut self,
         token: &GuestProcessToken,
