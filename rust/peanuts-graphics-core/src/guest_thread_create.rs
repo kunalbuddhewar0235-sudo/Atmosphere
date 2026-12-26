@@ -406,13 +406,6 @@ mod tests {
         }
     }
 
-    fn capacity() -> GuestThreadCreateCapacity {
-        GuestThreadCreateCapacity {
-            processor_slots_in_use: 1,
-            open_handles: 1,
-        }
-    }
-
     fn memory() -> TestMemory {
         TestMemory {
             executable_start: 0x1000,
