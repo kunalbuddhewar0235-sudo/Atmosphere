@@ -912,7 +912,7 @@ impl GuestThreadResourceManager {
 mod tests {
     use super::*;
     use crate::guest_memory::{Permissions, PAGE_SIZE};
-    use crate::guest_process::{GuestProcessState, GuestThreadState};
+    use crate::guest_process::GuestThreadState;
     use crate::guest_thread_create::{
         GuestThreadCreatePolicy, GuestThreadCreateRequest,
     };
