@@ -306,6 +306,14 @@ std::int32_t peanuts_title_session_set_cheat_program(
     const std::uint32_t* program_words,
     std::size_t program_word_count,
     std::uint32_t enabled) noexcept;
+std::int32_t peanuts_title_session_set_cheat_paused(
+    std::uint64_t session_handle,
+    std::uint32_t paused) noexcept;
+std::int32_t peanuts_title_session_register_cheat_memory_region(
+    std::uint64_t session_handle,
+    std::uint32_t memory_type,
+    std::uint64_t base,
+    std::uint64_t size) noexcept;
 std::int32_t peanuts_title_session_run_slice(
     std::uint64_t session_handle,
     std::uint64_t instruction_budget,
