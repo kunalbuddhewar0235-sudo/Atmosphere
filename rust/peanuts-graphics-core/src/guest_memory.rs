@@ -227,7 +227,10 @@ fn compress_guest_page(page: &[u8; PAGE_SIZE]) -> Result<Option<CompressedGuestP
     // when it produces a smaller complete frame; otherwise the lower-latency
     // LZ4 block remains the preferred representation.
     let lz4_bytes = lz4_compress_page(page)?;
-    let zstd_bytes = zstd::bulk::compress(page, 1)
+    let mut zstd_compressor = zstd_rs::Compressor::new(zstd_rs::CompressionConfig::FAST)
+        .map_err(|_| MemoryError::InvalidInput)?;
+    let mut zstd_bytes = Vec::new();
+    zstd_compressor.compress(page, None, &mut zstd_bytes)
         .map_err(|_| MemoryError::InvalidInput)?;
     let (codec, bytes) = if zstd_bytes.len() < lz4_bytes.len() {
         (GuestPageCompressionCodec::ZstdFrame, zstd_bytes)
@@ -249,9 +252,15 @@ fn decompress_guest_page(
         GuestPageCompressionCodec::Lz4Block => lz4_decompress_page(&compressed.bytes, output),
         GuestPageCompressionCodec::ZstdRleFrame => zstd_rle_decompress_page(&compressed.bytes, output),
         GuestPageCompressionCodec::ZstdFrame => {
-            let decoded = zstd::bulk::decompress(&compressed.bytes, PAGE_SIZE)
-                .map_err(|_| MemoryError::InvalidInput)?;
-            if decoded.len() != PAGE_SIZE {
+            let mut decoder = zstd_rs::Decompressor::new();
+            let mut decoded = Vec::new();
+            let written = decoder.decompress(
+                &compressed.bytes,
+                None,
+                PAGE_SIZE,
+                &mut decoded,
+            ).map_err(|_| MemoryError::InvalidInput)?;
+            if written != PAGE_SIZE || decoded.len() != PAGE_SIZE {
                 return Err(MemoryError::InvalidInput);
             }
             output.copy_from_slice(&decoded);
@@ -3736,7 +3745,9 @@ mod tests {
         for (index, byte) in page.iter_mut().enumerate() {
             *byte = ((index / 64) % 7) as u8 ^ ((index % 13) as u8);
         }
-        let frame = zstd::bulk::compress(&page, 1).unwrap();
+        let mut compressor = zstd_rs::Compressor::new(zstd_rs::CompressionConfig::FAST).unwrap();
+        let mut frame = Vec::new();
+        compressor.compress(&page, None, &mut frame).unwrap();
         assert!(frame.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]));
         assert!(frame.len() < PAGE_SIZE);
         let compressed = CompressedGuestPage {
