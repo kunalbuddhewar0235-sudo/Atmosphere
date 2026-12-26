@@ -29,6 +29,7 @@ use crate::{
 
 #[cfg(test)]
 use crate::{
+    nso_title_loader::load_nso_entry_from_verified_nca_pfs0,
     cnmt_catalog::CnmtHashMatchedNcaEntry,
     nca_filesystem::{
         with_verified_nca_filesystem, with_verified_nca_filesystem_with_title_keys,
