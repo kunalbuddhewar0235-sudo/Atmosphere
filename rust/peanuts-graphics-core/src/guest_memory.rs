@@ -214,7 +214,10 @@ fn zstd_rle_decompress_page(input: &[u8], output: &mut [u8; PAGE_SIZE]) -> Resul
     Ok(())
 }
 
-fn compress_guest_page(page: &[u8; PAGE_SIZE]) -> Result<Option<CompressedGuestPage>, MemoryError> {
+fn compress_guest_page(
+    page: &[u8; PAGE_SIZE],
+    zstd_compressor: &mut zstd_rs::Compressor,
+) -> Result<Option<CompressedGuestPage>, MemoryError> {
     // Keep the tiny, standards-compliant Zstd RLE frame for constant pages.
     if let Some(bytes) = zstd_rle_compress_page(page) {
         return Ok(Some(CompressedGuestPage {
@@ -227,8 +230,6 @@ fn compress_guest_page(page: &[u8; PAGE_SIZE]) -> Result<Option<CompressedGuestP
     // when it produces a smaller complete frame; otherwise the lower-latency
     // LZ4 block remains the preferred representation.
     let lz4_bytes = lz4_compress_page(page)?;
-    let mut zstd_compressor = zstd_rs::Compressor::new(zstd_rs::CompressionConfig::FAST)
-        .map_err(|_| MemoryError::InvalidInput)?;
     let mut zstd_bytes = Vec::new();
     zstd_compressor.compress(page, None, &mut zstd_bytes)
         .map_err(|_| MemoryError::InvalidInput)?;
@@ -713,6 +714,10 @@ impl GuestMemory {
             .sum::<usize>();
         let mut seen = HashSet::<usize>::new();
         seen.try_reserve(maximum_slots).map_err(|_| MemoryError::AllocationFailure)?;
+        // Reuse the pure-Rust Zstd search tables across every page in this trim
+        // batch instead of allocating a compressor context per 4 KiB page.
+        let mut zstd_compressor = zstd_rs::Compressor::new(zstd_rs::CompressionConfig::FAST)
+            .map_err(|_| MemoryError::InvalidInput)?;
         let mut staged = Vec::<(usize, GuestBackingSlot, CompressedGuestPage)>::new();
         staged.try_reserve(maximum_slots).map_err(|_| MemoryError::AllocationFailure)?;
 
@@ -728,7 +733,7 @@ impl GuestMemory {
                 let compressed = {
                     let guard = slot.read().unwrap_or_else(|error| error.into_inner());
                     let Some(page) = guard.as_ref() else { continue; };
-                    compress_guest_page(page)?
+                    compress_guest_page(page, &mut zstd_compressor)?
                 };
                 if let Some(compressed) = compressed {
                     staged.push((identity, Arc::clone(slot), compressed));
