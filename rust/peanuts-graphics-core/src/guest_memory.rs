@@ -1039,9 +1039,9 @@ impl GuestMemory {
         if size == 0
             || !address.is_multiple_of(PAGE_SIZE as u64)
             || !size.is_multiple_of(PAGE_SIZE)
-            || (!owner_permissions.read && !owner_permissions.write && !owner_permissions.execute)
-                && owner_permissions != Permissions::default()
-            || owner_permissions.execute
+            || !(owner_permissions == Permissions::default()
+                || owner_permissions == Permissions::READ
+                || owner_permissions == Permissions::READ_WRITE)
         {
             return Err(MemoryError::InvalidInput);
         }
@@ -1107,7 +1107,10 @@ impl GuestMemory {
             return Err(MemoryError::PermissionLocked);
         }
         let active_permissions = Self::effective_permissions(region, start_offset);
-        if active_permissions != owner_permissions {
+        if active_permissions != owner_permissions
+            || original_permissions != region.permissions
+            || original_permissions != Permissions::READ_WRITE
+        {
             return Err(MemoryError::PermissionDenied);
         }
         // Source regions eligible for transfer memory were required to have
@@ -1728,7 +1731,9 @@ impl GuestMemory {
     }
 
     pub fn unmap(&mut self, base: u64) -> Result<(), MemoryError> {
-        if self.regions.get(&base).is_some_and(|region| region.thread_local_page) {
+        if self.regions.get(&base).is_some_and(|region| {
+            region.thread_local_page || !region.permission_locks.is_empty()
+        }) {
             return Err(MemoryError::PermissionLocked);
         }
         let region = self.regions.remove(&base).ok_or(MemoryError::MissingMapping)?;
