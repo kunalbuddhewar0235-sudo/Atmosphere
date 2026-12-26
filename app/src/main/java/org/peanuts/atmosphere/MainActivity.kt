@@ -126,7 +126,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var selectedTurnipLibraryName: String = ""
  @Volatile private var headerKeysRestorePermissionLost=false
  @Volatile private var authenticatedTitleSessionHandle=0L
-     activeTitleSessionTitleId=""
  @Volatile private var activeTitleSessionTitleId:String=""
  @Volatile private var authenticatedTitleSessionStopRequested=false
  @Volatile private var authenticatedTitleSessionWorker:Thread?=null
@@ -4633,7 +4632,10 @@ private fun saveActivityLifecycleReport(){
    }catch(error:Exception){
     JSONObject().put("ok",false).put("error",error.message?:error.javaClass.simpleName)
    }
-   if(result.optBoolean("ok"))authenticatedTitleSessionHandle=0L
+   if(result.optBoolean("ok")){
+     authenticatedTitleSessionHandle=0L
+     activeTitleSessionTitleId=""
+    }
    runOnUiThread{
     if(!isFinishing&&!isDestroyed){
      val released=result.optBoolean("ok")
@@ -7319,6 +7321,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    val active=runCatching{NativeVulkanProbe.activeTitleSessionHandle()}.getOrDefault(0L)
    if(authenticatedTitleSessionHandle!=0L&&active==0L){
     authenticatedTitleSessionHandle=0L
+    activeTitleSessionTitleId=""
     authenticatedTitleSessionStartButton.isEnabled=true
     authenticatedTitleSessionStopButton.isEnabled=false
     val shellStatus=runCatching{JSONObject(NativeVulkanProbe.getRustShellStatus())}.getOrNull()
