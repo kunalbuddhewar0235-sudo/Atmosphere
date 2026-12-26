@@ -286,6 +286,8 @@ impl GuestRenderTargetImageCache {
         }).map(|entry| Arc::clone(&entry.image))
     }
 
+    // Cache insertion keys every independent guest resource identity and attachment description.
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         &mut self,
         session_identity: (u64, u64),
