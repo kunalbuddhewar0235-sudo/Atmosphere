@@ -1026,6 +1026,24 @@ impl AuthenticatedTitleRuntime {
         if let Some(cached) = self.guest_graphics_shader_cache.get(&key) {
             return Ok(Some((key, std::sync::Arc::clone(cached))));
         }
+        // Charge a bounded temporary System workspace while translating the
+        // guest programs. The multiplier is a conservative quota estimate for
+        // intermediate IR and translated output; the compiler still owns its
+        // internal Vec allocations until its allocator is made pool-aware.
+        let guest_shader_bytes = vertex.image.len()
+            .checked_add(fragment.image.len())
+            .and_then(|size| u64::try_from(size).ok())
+            .ok_or(PendingDrawStageError::AllocationFailure)?;
+        let translation_workspace_bytes = guest_shader_bytes
+            .checked_mul(4)
+            .ok_or(PendingDrawStageError::AllocationFailure)?;
+        let _translation_workspace = self.memory_pools.as_ref()
+            .map(|pools| pools.reserve_system_temporary(translation_workspace_bytes))
+            .transpose()
+            .map_err(|error| PendingDrawStageError::Runtime(
+                AuthenticatedTitleRuntimeError::MemoryPool(error),
+            ))?;
+
         let compiled = CompiledGuestGraphicsShaderPair::from_gm20b_programs(
             &vertex.image,
             &fragment.image,
