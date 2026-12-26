@@ -4826,6 +4826,10 @@ private fun saveActivityLifecycleReport(){
   val packageUri=selectedPackageUri
   val updatePackageUri=selectedUpdatePackageUri
   val dlcPackageUris=selectedDlcPackageUris.take(256)
+  // Snapshot title-bound mod state before the worker starts; changing the focused
+  // library tile cannot redirect an already-running launch to another title's mod.
+  val modFolderUriForLaunch=selectedModFolderUri
+  val modFolderTitleIdForLaunch=selectedModFolderTitleId
   val keysUri=selectedHeaderKeysUri
   if(packageUri==null){
    val msg="No game selected. Choose a game folder or .nsp package in Settings first."
@@ -4938,8 +4942,8 @@ private fun saveActivityLifecycleReport(){
     }
     if(attachedDlcCount>0)updateMountStatus+=" · $attachedDlcCount authenticated DLC package(s) mounted"
 
-    val modTree=selectedModFolderUri
-    val modTitleId=selectedModFolderTitleId
+    val modTree=modFolderUriForLaunch
+    val modTitleId=modFolderTitleIdForLaunch
     if(modTree!=null&&modTitleId.isNotBlank()){
      val staged=stageLayeredFsModDirectory(modTree,modTitleId)
      val modRoot=java.io.File(staged,"romfs").takeIf{it.isDirectory}?:staged
