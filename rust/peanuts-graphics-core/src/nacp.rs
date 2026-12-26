@@ -85,6 +85,7 @@ pub enum NacpError {
     IconTooLarge,
     InvalidIconFormat,
     MissingIcon,
+    CacheIo,
 }
 
 fn read_c_string(bytes: &[u8]) -> Result<String, NacpError> {
