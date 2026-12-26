@@ -4939,6 +4939,11 @@ private fun saveActivityLifecycleReport(){
      titleKeys=readBoundedKeyDocument(titleKeysUri,1024*1024)
     }
     val memorySample=AndroidHostProfile.collect(applicationContext)
+    // Configure the Rust three-pool accountant before title/session creation,
+    // so package, IVFC and RomFS transient allocations are charged from launch.
+    NativeVulkanProbe.setRustShellMemoryPoolSample(
+     memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+     memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
     val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
      JSONObject(createAuthenticatedSessionForFormat(
       descriptor.fd,normFmt,prodKeys!!,titleKeys,memorySample))
@@ -5036,9 +5041,6 @@ private fun saveActivityLifecycleReport(){
      PeanutsLogStore.info("Attached LayeredFS mod for title $modTitleId from staged directory ${modRoot.name}")
     }
 
-    NativeVulkanProbe.setRustShellMemoryPoolSample(
-     memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
-     memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
     NativeVulkanProbe.handOffTitleSessionToRustShell(createdHandle)
     authenticatedTitleSessionHandle=createdHandle
     activeTitleSessionTitleId=cheatFileTitleIdForLaunch

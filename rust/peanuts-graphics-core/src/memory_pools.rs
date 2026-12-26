@@ -332,6 +332,21 @@ pub fn borrow_active_memory_pool(
         .transpose()
 }
 
+/// Synchronize the active Application-pool usage with committed CPU guest pages,
+/// live Vulkan backing, and the renderer's reserved staging envelope.
+pub fn set_active_application_usage(
+    committed_bytes: u64,
+) -> Result<Option<MemoryPoolSnapshot>, MemoryPoolError> {
+    let manager = active_memory_pool_manager_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .cloned();
+    manager
+        .map(|manager| manager.set_application_usage(committed_bytes))
+        .transpose()
+}
+
 impl MemoryPoolManager {
     pub fn new(plan: MemoryPoolPlan) -> Result<Self, MemoryPoolError> {
         if plan.status != MemoryPoolPlanStatus::Ready.code()

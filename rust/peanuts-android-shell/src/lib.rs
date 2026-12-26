@@ -78,7 +78,7 @@ use std::sync::{Mutex, OnceLock};
 use peanuts_graphics_core::memory_pools::{
     application_cpu_backing_limit_bytes, application_gpu_backing_limit_bytes,
     calculate_memory_pool_plan, clear_active_memory_pools, configure_active_memory_pools,
-    MemoryPoolSample, RENDERER_STAGING_RESERVE_BYTES,
+    set_active_application_usage, MemoryPoolSample, RENDERER_STAGING_RESERVE_BYTES,
 };
 
 #[cfg(target_os = "android")]
@@ -1045,6 +1045,19 @@ fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64
                 ),
             );
         }
+    }
+    let live_gpu_committed = gpu.guest_gpu_memory_used_bytes().unwrap_or(gpu_committed_bytes);
+    let application_used = committed_cpu_bytes
+        .saturating_add(live_gpu_committed)
+        .saturating_add(RENDERER_STAGING_RESERVE_BYTES);
+    if let Err(error) = set_active_application_usage(application_used) {
+        push_shell_log(
+            true,
+            format!(
+                "Live Application-pool accounting rejected {} MiB: {error:?}",
+                application_used / (1024 * 1024),
+            ),
+        );
     }
 }
 
