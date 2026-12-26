@@ -141,6 +141,17 @@ impl BktrIndirectIndex {
     /// The common L1-indexed representation is supported; a second L2 node
     /// layer is rejected rather than interpreted as a flat array.
     pub fn read_from(source: &dyn ReadAt, info: BktrBucketInfo) -> Result<Self, BktrError> {
+        Self::read_from_at(source, info.offset, info)
+    }
+
+    /// Parse the same table from a metadata view whose byte zero is not
+    /// necessarily the NCA section's indirect_offset (for example, a
+    /// separately decrypted and hash-verified metadata view).
+    pub fn read_from_at(
+        source: &dyn ReadAt,
+        table_source_offset: u64,
+        info: BktrBucketInfo,
+    ) -> Result<Self, BktrError> {
         if !source.is_stable() {
             return Err(BktrError::SourceChanged);
         }
@@ -168,7 +179,7 @@ impl BktrIndirectIndex {
         let mut l1 = Vec::new();
         l1.try_reserve_exact(BKTR_NODE_SIZE).map_err(|_| BktrError::AllocationFailed)?;
         l1.resize(BKTR_NODE_SIZE, 0);
-        source.read_exact_at(info.offset, &mut l1, source.len()).map_err(map_read_error)?;
+        source.read_exact_at(table_source_offset, &mut l1, source.len()).map_err(map_read_error)?;
 
         let l1_index = read_i32(&l1, 0);
         let l1_count = read_i32(&l1, 4);
@@ -193,7 +204,7 @@ impl BktrIndirectIndex {
         let mut entries = Vec::new();
         entries.try_reserve_exact(count).map_err(|_| BktrError::AllocationFailed)?;
         for set_index in 0..entry_set_count {
-            let set_offset = info.offset
+            let set_offset = table_source_offset
                 .checked_add(BKTR_NODE_SIZE as u64)
                 .and_then(|base| base.checked_add((set_index * BKTR_NODE_SIZE) as u64))
                 .ok_or(BktrError::InvalidBucketRange)?;
@@ -291,8 +302,43 @@ impl BktrIndirectStorage {
         if patch_data_size == 0 || patch_data_size > patch_section.len() {
             return Err(BktrError::InvalidBucketRange);
         }
-        let index = BktrIndirectIndex::read_from(patch_section.as_ref(), info)?;
-        Ok(Self { original, patch_section, patch_data_size, index })
+        Self::open_with_metadata(
+            original,
+            patch_section.clone(),
+            patch_section,
+            info.offset,
+            info,
+        )
+    }
+
+    /// Open using separately prepared patch-data and indirect-table sources.
+    /// This is the extension point for AES-CTR-EX-decrypted data and
+    /// patch-meta-hash-verified table storage.
+    pub fn open_with_metadata(
+        original: Arc<dyn ReadAt + Send + Sync>,
+        patch_data_source: Arc<dyn ReadAt + Send + Sync>,
+        metadata_source: Arc<dyn ReadAt + Send + Sync>,
+        metadata_source_offset: u64,
+        info: BktrBucketInfo,
+    ) -> Result<Self, BktrError> {
+        if !original.is_stable() || !patch_data_source.is_stable() || !metadata_source.is_stable() {
+            return Err(BktrError::SourceChanged);
+        }
+        let patch_data_size = info.offset;
+        if patch_data_size == 0 || patch_data_size > patch_data_source.len() {
+            return Err(BktrError::InvalidBucketRange);
+        }
+        let index = BktrIndirectIndex::read_from_at(
+            metadata_source.as_ref(),
+            metadata_source_offset,
+            info,
+        )?;
+        Ok(Self {
+            original,
+            patch_section: patch_data_source,
+            patch_data_size,
+            index,
+        })
     }
 
     pub fn index(&self) -> &BktrIndirectIndex { &self.index }
@@ -514,5 +560,20 @@ mod tests {
         assert_eq!(storage.read_virtual_at(0, &mut too_long), Err(BktrError::InvalidReadRange));
         let mut outside = [0u8; 1];
         assert_eq!(storage.read_virtual_at(10, &mut outside), Err(BktrError::InvalidReadRange));
+    }
+}
+
+
+impl crate::romfs::RomFsSource for BktrIndirectStorage {
+    fn total_len(&self) -> u64 {
+        self.index.end_offset
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), crate::romfs::RomFsError> {
+        self.read_virtual_at(offset, output).map_err(|error| match error {
+            BktrError::InvalidReadRange => crate::romfs::RomFsError::OutOfBounds,
+            BktrError::SourceChanged => crate::romfs::RomFsError::SourceIo,
+            _ => crate::romfs::RomFsError::SourceIo,
+        })
     }
 }
