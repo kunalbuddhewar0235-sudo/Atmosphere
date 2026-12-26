@@ -391,7 +391,7 @@ impl MemoryPoolManager {
     /// retire naturally.
     pub fn reconfigure(&self, plan: MemoryPoolPlan) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
         if plan.status != MemoryPoolPlanStatus::Ready.code()
-            || !(MINIMUM_APPLICATION_POOL_BYTES..=SWITCH_GUEST_DRAM_LIMIT_BYTES)
+            || !(MEMORY_POOL_PAGE_SIZE..=SWITCH_GUEST_DRAM_LIMIT_BYTES)
                 .contains(&plan.application_pool_limit_bytes)
             || !(APPLET_POOL_GAMEPLAY_BYTES..=APPLET_POOL_IDLE_LIMIT_BYTES)
                 .contains(&plan.applet_pool_limit_bytes)
