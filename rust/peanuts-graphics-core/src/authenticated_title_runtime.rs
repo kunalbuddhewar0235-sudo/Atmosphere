@@ -52,6 +52,10 @@ use crate::maxwell_guest_shader_program::{
 use crate::nvhost_syncpoint::NvHostFence;
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::guest_process::GuestProcessState;
+use crate::cheat_vm::{
+    AtmosphereCheatVm, CheatMemoryRegion, CheatProcessMemoryLayout,
+    CheatVmError, GuestProcessCheatMemory,
+};
 use crate::hid_input::HidInputSnapshot;
 use crate::guest_process_coordinator::{
     GuestProcessCoordinatorError, GuestProcessSessionCoordinator, GuestThreadResourceSnapshot,
@@ -196,6 +200,8 @@ pub struct AuthenticatedTitleRuntime {
     loaded_program: LoadedAuthenticatedProgramNso,
     thread_policy: AuthenticatedGuestThreadCreatePolicy,
     dispatcher: GuestSvcDispatcher,
+    cheat_vm: AtmosphereCheatVm,
+    cheat_memory_layout: CheatProcessMemoryLayout,
     released: bool,
 }
 
@@ -412,12 +418,21 @@ impl AuthenticatedTitleRuntime {
             config.main_stack_size,
         )?;
 
+        let cheat_memory_layout = CheatProcessMemoryLayout {
+            main_nso: CheatMemoryRegion {
+                base: loaded_program.module.module_base,
+                size: loaded_program.module.image_size,
+            },
+            ..CheatProcessMemoryLayout::default()
+        };
         Ok(Self {
             coordinator,
             token,
             loaded_program,
             thread_policy,
             dispatcher,
+            cheat_vm: AtmosphereCheatVm::new(),
+            cheat_memory_layout,
             released: false,
         })
     }
@@ -462,6 +477,71 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.session_state(&self.token)?)
+    }
+
+    /// Execute a bounded Atmosphère DMNT program against this authenticated
+    /// title's process-owned GuestMemory. Each invocation is serialized with
+    /// guest execution and every write inherits GuestMemory permission checks.
+    pub fn execute_cheat_program(
+        &mut self,
+        program_words: &[u32],
+        held_key_mask: u64,
+        instruction_budget: usize,
+    ) -> Result<u64, CheatVmError> {
+        if self.released {
+            return Err(CheatVmError::MemoryFault);
+        }
+        let coordinator = &mut self.coordinator;
+        let token = &self.token;
+        let vm = &mut self.cheat_vm;
+        let layout = self.cheat_memory_layout;
+        coordinator.with_process_mut(token, |session, _, _| {
+            let memory = session.address_space_mut().ok_or(CheatVmError::MemoryFault)?;
+            let mut adapter = GuestProcessCheatMemory::new(memory, layout);
+            vm.execute(program_words, &mut adapter, held_key_mask, instruction_budget)
+        }).map_err(|_| CheatVmError::MemoryFault)?
+    }
+
+    /// Reset VM registers and loop state when changing or unloading a title.
+    pub fn reset_cheat_vm(&mut self) {
+        self.cheat_vm.reset();
+    }
+
+    /// Register a mapped process heap/alias/ASLR extent. This never maps memory
+    /// or changes its permissions; it only exposes an already-readable guest
+    /// range to relative cheat instructions.
+    pub fn register_cheat_memory_region(
+        &mut self,
+        memory_type: u8,
+        base: u64,
+        size: u64,
+    ) -> Result<(), CheatVmError> {
+        if self.released || !(1..=3).contains(&memory_type)
+            || base == 0 || size == 0
+            || !base.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE as u64)
+            || base.checked_add(size).is_none()
+        {
+            return Err(CheatVmError::MemoryFault);
+        }
+        let coordinator = &mut self.coordinator;
+        let token = &self.token;
+        coordinator.with_process_mut(token, |session, _, _| {
+            let memory = session.address_space().ok_or(CheatVmError::MemoryFault)?;
+            let last = base.checked_add(size - 1).ok_or(CheatVmError::MemoryFault)?;
+            if !memory.validate_read(base, 1) || !memory.validate_read(last, 1) {
+                return Err(CheatVmError::MemoryFault);
+            }
+            Ok(())
+        }).map_err(|_| CheatVmError::MemoryFault)??;
+        let region = CheatMemoryRegion { base, size };
+        match memory_type {
+            1 => self.cheat_memory_layout.heap = region,
+            2 => self.cheat_memory_layout.alias = region,
+            3 => self.cheat_memory_layout.aslr = region,
+            _ => return Err(CheatVmError::InvalidMemoryType(u32::from(memory_type))),
+        }
+        Ok(())
     }
 
     pub fn thread_resources(
