@@ -222,7 +222,7 @@ mod tests {
         raw[48..52].copy_from_slice(&AUDREN_REVISION_1.to_le_bytes());
         let p = AudioRendererParameter::parse(&raw).unwrap();
         let req_sz = p.work_buffer_size();
-        assert_eq!(req_sz % 0x1000, 0);
+        assert_eq!(req_sz & 0xFFF, 0);
 
         let mut st = AudrenServiceState::new();
         assert_eq!(st.open_renderer(p, req_sz - 1), Err(RESULT_AUDREN_INVALID_INPUT));
