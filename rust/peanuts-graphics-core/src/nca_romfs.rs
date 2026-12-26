@@ -863,6 +863,93 @@ mod tests {
         (fs_hdr, section)
     }
 
+
+    fn make_single_entry_bktr_table(
+        patch_data: &[u8],
+        storage_index: i32,
+    ) -> (Vec<u8>, crate::bktr::BktrBucketInfo) {
+        use crate::bktr::{
+            BktrBucketHeader, BktrBucketInfo, BKTR_MAGIC, BKTR_NODE_SIZE,
+        };
+        let table_size = BKTR_NODE_SIZE * 2;
+        let table_offset = patch_data.len();
+        let mut patch_section = vec![0u8; table_offset + table_size];
+        patch_section[..patch_data.len()].copy_from_slice(patch_data);
+
+        // L1 node: one entry set, spanning the complete virtual RomFS section.
+        patch_section[table_offset..table_offset + 4].copy_from_slice(&0i32.to_le_bytes());
+        patch_section[table_offset + 4..table_offset + 8].copy_from_slice(&1i32.to_le_bytes());
+        patch_section[table_offset + 8..table_offset + 16]
+            .copy_from_slice(&(patch_data.len() as i64).to_le_bytes());
+        patch_section[table_offset + 16..table_offset + 24].copy_from_slice(&0i64.to_le_bytes());
+
+        // Entry set: one relocation starting at virtual offset zero.
+        let set = table_offset + BKTR_NODE_SIZE;
+        patch_section[set..set + 4].copy_from_slice(&0i32.to_le_bytes());
+        patch_section[set + 4..set + 8].copy_from_slice(&1i32.to_le_bytes());
+        patch_section[set + 8..set + 16]
+            .copy_from_slice(&(patch_data.len() as i64).to_le_bytes());
+        patch_section[set + 16..set + 24].copy_from_slice(&0i64.to_le_bytes());
+        patch_section[set + 24..set + 32].copy_from_slice(&0i64.to_le_bytes());
+        patch_section[set + 32..set + 36].copy_from_slice(&storage_index.to_le_bytes());
+
+        let info = BktrBucketInfo {
+            offset: table_offset as u64,
+            size: table_size as u64,
+            header: BktrBucketHeader {
+                magic: BKTR_MAGIC,
+                version: 1,
+                entry_count: 1,
+                reserved: 0,
+            },
+        };
+        (patch_section, info)
+    }
+
+    #[test]
+    fn verifies_bktr_relocated_update_romfs_after_mapping() {
+        let romfs_raw = build_test_romfs(&[("updated.bin", b"bktr-update-romfs")]);
+        let (mut fs_header, patch_data) = build_two_level_ivfc_section(&romfs_raw);
+        // PatchInfo: an indirect table at the end of the patch section. The
+        // BucketTree header is embedded in NcaPatchInfo at 0x100.
+        let (patch_section, info) = make_single_entry_bktr_table(&patch_data, 1);
+        fs_header[0x100..0x108].copy_from_slice(&(info.offset as i64).to_le_bytes());
+        fs_header[0x108..0x110].copy_from_slice(&(info.size as i64).to_le_bytes());
+        fs_header[0x110..0x114].copy_from_slice(&info.header.magic.to_le_bytes());
+        fs_header[0x114..0x118].copy_from_slice(&info.header.version.to_le_bytes());
+        fs_header[0x118..0x11c].copy_from_slice(&(info.header.entry_count as i32).to_le_bytes());
+
+        let original: Arc<dyn ReadAt + Send + Sync> = Arc::new(VecReadAt(vec![0u8; patch_data.len()]));
+        let patch: Arc<dyn ReadAt + Send + Sync> = Arc::new(VecReadAt(patch_section));
+        let source = Arc::new(
+            NcaRomFsSource::open_bktr_update_section(original, patch, &fs_header).unwrap()
+        );
+        let reader = RomFsReader::open(source).unwrap();
+        let handle = reader.open_file("/updated.bin").unwrap();
+        let mut bytes = vec![0u8; handle.byte_len as usize];
+        assert_eq!(reader.read_file_at(handle, 0, &mut bytes).unwrap(), bytes.len());
+        assert_eq!(bytes, b"bktr-update-romfs");
+    }
+
+    #[test]
+    fn rejects_bktr_update_with_invalid_relocation_storage_index() {
+        let romfs_raw = build_test_romfs(&[("updated.bin", b"update")]);
+        let (mut fs_header, patch_data) = build_two_level_ivfc_section(&romfs_raw);
+        let (patch_section, info) = make_single_entry_bktr_table(&patch_data, 2);
+        fs_header[0x100..0x108].copy_from_slice(&(info.offset as i64).to_le_bytes());
+        fs_header[0x108..0x110].copy_from_slice(&(info.size as i64).to_le_bytes());
+        fs_header[0x110..0x114].copy_from_slice(&info.header.magic.to_le_bytes());
+        fs_header[0x114..0x118].copy_from_slice(&info.header.version.to_le_bytes());
+        fs_header[0x118..0x11c].copy_from_slice(&(info.header.entry_count as i32).to_le_bytes());
+
+        let original: Arc<dyn ReadAt + Send + Sync> = Arc::new(VecReadAt(vec![0u8; patch_data.len()]));
+        let patch: Arc<dyn ReadAt + Send + Sync> = Arc::new(VecReadAt(patch_section));
+        assert!(matches!(
+            NcaRomFsSource::open_bktr_update_section(original, patch, &fs_header),
+            Err(NcaRomFsError::Bktr(crate::bktr::BktrError::InvalidStorageIndex))
+        ));
+    }
+
     #[test]
     fn verifies_ivfc_romfs_and_detects_corruption() {
         let romfs_raw = build_test_romfs(&[("asset.bin", b"Peanuts-A059-RomFS-IVFC")]);
