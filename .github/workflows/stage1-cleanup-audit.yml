@@ -49,5 +49,5 @@ jobs:
         run: gradle :app:dependencies --configuration debugRuntimeClasspath --no-daemon
       - name: Audit test and CPU smoke dependency configurations
         run: |
-          gradle :app:dependencies --configuration testRuntimeClasspath --no-daemon
+          gradle :app:dependencies --configuration testDebugRuntimeClasspath --no-daemon
           gradle :cpu-smoke:dependencies --configuration debugRuntimeClasspath --no-daemon
