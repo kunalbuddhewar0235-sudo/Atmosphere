@@ -2253,4 +2253,95 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn backing_page_pool_is_bounded_zeroed_and_reuses_pages() {
+        let page_count = MAX_CACHED_GUEST_BACKING_PAGES + 1;
+        let mut memory = GuestMemory::new((page_count * PAGE_SIZE) as u64).unwrap();
+        let mut pages = Vec::with_capacity(page_count);
+
+        // Keep every page live until the release loop so the pool fills instead
+        // of repeatedly recycling the same page.
+        for _ in 0..page_count {
+            let mut page = memory.allocate_backing_page().unwrap();
+            page.fill(0xA5);
+            pages.push(page);
+        }
+        for page in pages {
+            memory.release_backing_page(page);
+        }
+
+        assert_eq!(memory.cached_backing_pages.len(), MAX_CACHED_GUEST_BACKING_PAGES);
+        assert_eq!(
+            memory.cached_backing_bytes(),
+            (MAX_CACHED_GUEST_BACKING_PAGES * PAGE_SIZE) as u64
+        );
+
+        // Both the release path and the acquire path preserve zero-fill
+        // semantics; a recycled page must not expose bytes from its prior owner.
+        let recycled = memory.allocate_backing_page().unwrap();
+        assert!(recycled.iter().all(|byte| *byte == 0));
+        assert_eq!(
+            memory.cached_backing_pages.len(),
+            MAX_CACHED_GUEST_BACKING_PAGES - 1
+        );
+    }
+
+    #[test]
+    fn trimming_backing_page_pool_preserves_live_guest_pages() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 3) as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.write(0x1000, &[0x11]).unwrap();
+        memory.write(0x3000, &[0x33]).unwrap();
+        assert_eq!(memory.committed_bytes(), (PAGE_SIZE * 2) as u64);
+
+        memory.unmap(0x1000).unwrap();
+        assert_eq!(memory.cached_backing_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+
+        assert_eq!(memory.trim_cached_backing_pages(), PAGE_SIZE as u64);
+        assert_eq!(memory.cached_backing_bytes(), 0);
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+
+        let mut still_live = [0u8; 1];
+        memory.read(0x3000, &mut still_live).unwrap();
+        assert_eq!(still_live, [0x33]);
+
+        memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.write(0x5000, &[0x55]).unwrap();
+        assert_eq!(memory.committed_bytes(), (PAGE_SIZE * 2) as u64);
+    }
+
+    #[test]
+    fn backing_budget_limit_rounds_clamps_and_never_drops_below_commitment() {
+        let page = PAGE_SIZE as u64;
+        let mut memory = GuestMemory::new(page * 4).unwrap();
+
+        assert_eq!(memory.set_backing_budget_limit(page * 2 + 1), (page * 4, page * 2, 0));
+        memory.map(0x1000, PAGE_SIZE * 4, Permissions::READ_WRITE, None).unwrap();
+        memory.write(0x1000, &[0x11]).unwrap();
+        memory.write(0x2000, &[0x22]).unwrap();
+        assert_eq!(memory.committed_bytes(), page * 2);
+
+        assert_eq!(
+            memory.write(0x3000, &[0x33]),
+            Err(MemoryError::BackingBudgetExceeded)
+        );
+        assert_eq!(memory.committed_bytes(), page * 2);
+
+        // A pressure sample below current commitment cannot invalidate live
+        // pages; it freezes additional commitment at the already-used amount.
+        assert_eq!(memory.set_backing_budget_limit(1), (page * 2, page * 2, page * 2));
+        assert_eq!(
+            memory.write(0x3000, &[0x44]),
+            Err(MemoryError::BackingBudgetExceeded)
+        );
+
+        // Recovery is still bounded by the title's launch budget.
+        assert_eq!(memory.set_backing_budget_limit(u64::MAX), (page * 2, page * 4, page * 2));
+        memory.write(0x3000, &[0x55]).unwrap();
+        assert_eq!(memory.committed_bytes(), page * 3);
+    }
+
 }

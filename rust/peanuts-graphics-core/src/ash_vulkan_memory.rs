@@ -1149,4 +1149,41 @@ mod tests {
         config.buffer_usage = vk::BufferUsageFlags::empty();
         assert!(!config.validate());
     }
+
+    #[test]
+    fn free_range_allocator_survives_deterministic_fragmentation_and_full_reclaim() {
+        const BLOCK_BYTES: u64 = 64 * 1024;
+        const ALIGNMENTS: [u64; 6] = [1, 3, 8, 24, 64, 256];
+        let mut allocator = VulkanFreeRangeAllocator::new(BLOCK_BYTES);
+        let mut live: Vec<(u64, u64)> = Vec::new();
+
+        for step in 0..1024u64 {
+            if step % 7 == 6 && !live.is_empty() {
+                let release_index = (step as usize / 7) % live.len();
+                let (offset, size) = live.remove(release_index);
+                assert!(allocator.release_range(offset, size));
+            }
+
+            let size = 1 + ((step * 97) % 1024);
+            let alignment = ALIGNMENTS[step as usize % ALIGNMENTS.len()];
+            if let Some(offset) = allocator.allocate_range(size, alignment) {
+                assert_eq!(offset % alignment, 0);
+                assert!(offset.checked_add(size).is_some_and(|end| end <= BLOCK_BYTES));
+                for (other_offset, other_size) in &live {
+                    let end = offset + size;
+                    let other_end = *other_offset + *other_size;
+                    assert!(end <= *other_offset || other_end <= offset);
+                }
+                live.push((offset, size));
+            }
+        }
+
+        for (offset, size) in live {
+            assert!(allocator.release_range(offset, size));
+        }
+        assert!(allocator.is_completely_free());
+        assert_eq!(allocator.allocate_range(BLOCK_BYTES, 1), Some(0));
+        assert_eq!(allocator.allocate_range(1, 1), None);
+    }
+
 }

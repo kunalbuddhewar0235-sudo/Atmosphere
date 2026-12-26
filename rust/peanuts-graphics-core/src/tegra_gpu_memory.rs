@@ -870,6 +870,7 @@ mod tests {
         allocations: BTreeMap<u64, Vec<u8>>,
         flushes: Vec<(u64, u64, u64)>,
         invalidates: Vec<(u64, u64, u64)>,
+        fail_allocation_count: usize,
     }
     #[derive(Clone)]
     struct TestBackend {
@@ -902,6 +903,12 @@ mod tests {
             let (_, storage) = state.allocations.iter_mut().next().unwrap();
             storage[..bytes.len()].copy_from_slice(bytes);
         }
+
+    fn fail_next_allocation(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.fail_allocation_count = state.fail_allocation_count.saturating_add(1);
+    }
+
         fn flush_count(&self) -> usize { self.state.lock().unwrap().flushes.len() }
         fn invalidate_count(&self) -> usize { self.state.lock().unwrap().invalidates.len() }
         fn allocation_count(&self) -> usize { self.state.lock().unwrap().allocations.len() }
@@ -926,6 +933,10 @@ mod tests {
             };
             let allocation_size_usize = usize::try_from(allocation_size).map_err(|_| TestError::OutOfMemory)?;
             let mut state = self.state.lock().unwrap();
+            if state.fail_allocation_count != 0 {
+                state.fail_allocation_count -= 1;
+                return Err(TestError::OutOfMemory);
+            }
             let id = state.next_id.checked_add(1).ok_or(TestError::OutOfMemory)?;
             state.next_id = id;
             let mut data = Vec::new();
@@ -1331,5 +1342,79 @@ mod tests {
         assert_eq!(backend.allocation_count(), 1);
     }
 
+
+
+    #[test]
+    fn backend_allocation_failure_is_propagated_without_publishing_resources() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        backend.fail_next_allocation();
+
+        let failed = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite);
+        assert!(matches!(
+            failed,
+            Err(GpuMemoryError::Backend(TestError::OutOfMemory))
+        ));
+        assert_eq!(backend.allocation_count(), 0);
+        assert_eq!(manager.stats().allocation_count, 0);
+
+        // The failed attempt does not poison the allocator; the next request
+        // receives the first VA range and is fully releasable.
+        let recovered = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        assert_eq!(recovered.gpu_virtual_address, 0x4000_0000);
+        assert_eq!(manager.stats().allocation_count, 1);
+        manager.release(recovered).unwrap();
+        assert_eq!(backend.allocation_count(), 0);
+        assert_eq!(manager.stats().allocation_count, 0);
+    }
+
+    #[test]
+    fn address_space_exhaustion_releases_unpublished_backend_allocation() {
+        let backend = TestBackend::default();
+        let address_space = TegraGpuAddressSpace::new();
+        address_space.add_va_region(0x4000_0000, 0x1000, 1).unwrap();
+        let manager = TegraGpuMemoryManager::new(
+            backend.clone(),
+            address_space,
+            0x1000,
+            16 * 1024 * 1024,
+        ).unwrap();
+
+        let first = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        let exhausted = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite);
+        assert!(matches!(exhausted, Err(GpuMemoryError::AddressSpace(_))));
+        assert_eq!(backend.allocation_count(), 1);
+        assert_eq!(manager.stats().allocation_count, 1);
+
+        manager.release(first).unwrap();
+        assert_eq!(backend.allocation_count(), 0);
+        assert_eq!(manager.stats().allocation_count, 0);
+
+        let replacement = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        assert_eq!(replacement.gpu_virtual_address, 0x4000_0000);
+        manager.release(replacement).unwrap();
+        assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
+    fn invalid_gpu_allocation_sizes_are_rejected_before_backend_allocation() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+
+        assert!(matches!(
+            manager.allocate(0, 0x1000, ResourceAccess::ReadWrite),
+            Err(GpuMemoryError::InvalidAllocation)
+        ));
+        assert!(matches!(
+            manager.allocate(0x1000, 0, ResourceAccess::ReadWrite),
+            Err(GpuMemoryError::InvalidAllocation)
+        ));
+        assert!(matches!(
+            manager.allocate(u64::MAX, 0x1000, ResourceAccess::ReadWrite),
+            Err(GpuMemoryError::InvalidAllocation)
+        ));
+        assert_eq!(backend.allocation_count(), 0);
+        assert_eq!(manager.stats().allocation_count, 0);
+    }
 
 }
