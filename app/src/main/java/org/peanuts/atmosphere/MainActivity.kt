@@ -7582,7 +7582,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     if(folderRoleMismatches>0)append(" · rejected $folderRoleMismatches package(s) in the wrong folder")
     if(folderLabels.isNotEmpty())append("\nFolders: ${folderLabels.joinToString(" · ")}")
     append("\nIdentity, content type, parent Application ID and version are read from authenticated binary CNMT, not filenames.")
-    append("\nCataloging is not mounting: update BKTR overlay and DLC aoc:u mounting remain unavailable until their runtime mount paths are integrated.")
+    append("\nMounting status: supported NSP/PFS0 base + update pairs are authenticated and attached through BKTR at launch; verified DLC packages are authenticated and attached to the title AOC namespace. XCI-base update mounting is not supported by this path.")
    }
    gameFolderLabel=gameLibraryTreeUri?.let{uri->"Games: "+(uri.lastPathSegment?.substringAfterLast(':')?: "Selected Folder")}.orEmpty()
    folderGames=found
