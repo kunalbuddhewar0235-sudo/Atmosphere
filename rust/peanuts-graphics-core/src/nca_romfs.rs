@@ -184,6 +184,14 @@ pub fn parse_ivfc_meta_info(
     fs_header: &[u8],
     section_size: u64,
 ) -> Result<(RomFsSectionHeaderFields, IvfcMetaInfo), NcaRomFsError> {
+    parse_ivfc_meta_info_internal(fs_header, section_size, false)
+}
+
+fn parse_ivfc_meta_info_internal(
+    fs_header: &[u8],
+    section_size: u64,
+    allow_bktr_patch_layer: bool,
+) -> Result<(RomFsSectionHeaderFields, IvfcMetaInfo), NcaRomFsError> {
     let fs_meta = parse_romfs_fs_header_fields(fs_header)?;
     if fs_meta.fs_type != NcaFsType::RomFs {
         return Err(NcaRomFsError::UnsupportedFsType);
@@ -200,7 +208,7 @@ pub fn parse_ivfc_meta_info(
         ));
     }
     if fs_meta.metadata_hash_type != NcaMetadataHashType::None
-        || fs_meta.has_patch_layer
+        || (fs_meta.has_patch_layer && !allow_bktr_patch_layer)
         || fs_meta.has_sparse_layer
         || fs_meta.has_compression_layer
     {
@@ -379,12 +387,29 @@ impl OwnedSectionReader {
     }
 }
 
+impl ReadAt for OwnedSectionReader {
+    fn len(&self) -> u64 {
+        if self.nca.is_stable() { self.section_size } else { 0 }
+    }
+
+    fn is_stable(&self) -> bool {
+        self.nca.is_stable()
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        if !self.is_stable() {
+            return Err(SourceReadError::SourceChanged);
+        }
+        self.read_plain(offset, output)
+    }
+}
+
 /// Positional `RomFsSource` over an IVFC-verified NCA RomFS section.
 ///
 /// Every read verifies the full IVFC SHA-256 block chain up to `master_hash`
 /// using strictly bounded scratch memory (`<= 1 MiB` per block).
 pub struct NcaRomFsSource {
-    section: OwnedSectionReader,
+    section: Arc<dyn ReadAt + Send + Sync>,
     ivfc: IvfcMetaInfo,
 }
 
@@ -415,12 +440,67 @@ impl NcaRomFsSource {
             return Err(NcaRomFsError::SectionRangeInvalid);
         }
         Ok(Self {
-            section: OwnedSectionReader {
+            section: Arc::new(OwnedSectionReader {
                 nca,
                 section_offset,
                 section_size,
                 ctr_key,
-            },
+            }),
+            ivfc,
+        })
+    }
+
+    /// Open a BKTR-relocated update RomFS and verify its IVFC tree over
+    /// the *virtual* post-relocation storage. Both supplied sources must
+    /// already be authenticated, immutable section views; the patch source
+    /// must be plaintext AES-CTR where applicable. AES-CTR-EX, sparse,
+    /// compressed, and patch-meta-hash variants fail closed until their
+    /// metadata authentication/decryption layer is connected here.
+    pub fn open_bktr_update_section(
+        original_indirectable_storage: Arc<dyn ReadAt + Send + Sync>,
+        patch_section_plaintext: Arc<dyn ReadAt + Send + Sync>,
+        fs_header: &[u8],
+    ) -> Result<Self, NcaRomFsError> {
+        let fs_meta = parse_romfs_fs_header_fields(fs_header)?;
+        if fs_meta.fs_type != NcaFsType::RomFs {
+            return Err(NcaRomFsError::UnsupportedFsType);
+        }
+        if fs_meta.hash_type != NcaHashType::HierarchicalIntegrity {
+            return Err(NcaRomFsError::UnsupportedHashType(fs_meta.hash_type as u8));
+        }
+        if !matches!(fs_meta.encryption_type, NcaEncryptionType::None | NcaEncryptionType::AesCtr)
+            || fs_meta.metadata_hash_type != NcaMetadataHashType::None
+            || !fs_meta.has_patch_layer
+            || fs_meta.has_sparse_layer
+            || fs_meta.has_compression_layer
+        {
+            return Err(NcaRomFsError::UnsupportedStorageTransform);
+        }
+        if !original_indirectable_storage.is_stable() || !patch_section_plaintext.is_stable() {
+            return Err(NcaRomFsError::SourceChanged);
+        }
+
+        let patch_info = crate::bktr::BktrPatchInfo::parse_from_fs_header(
+            fs_header,
+            patch_section_plaintext.len(),
+        ).map_err(NcaRomFsError::Bktr)?;
+        let indirect_info = patch_info.indirect.ok_or(NcaRomFsError::UnsupportedStorageTransform)?;
+        if patch_info.aes_ctr_ex.is_some() {
+            return Err(NcaRomFsError::UnsupportedStorageTransform);
+        }
+
+        let mapped = crate::bktr::BktrIndirectStorage::open(
+            original_indirectable_storage,
+            patch_section_plaintext,
+            indirect_info,
+        ).map_err(NcaRomFsError::Bktr)?;
+        if mapped.index().start_offset() != 0 || mapped.len() == 0 {
+            return Err(NcaRomFsError::UnsupportedStorageTransform);
+        }
+        let virtual_section_size = mapped.len();
+        let (_, ivfc) = parse_ivfc_meta_info_internal(fs_header, virtual_section_size, true)?;
+        Ok(Self {
+            section: Arc::new(mapped),
             ivfc,
         })
     }
@@ -456,7 +536,7 @@ impl NcaRomFsSource {
             .checked_add(block_start)
             .ok_or(RomFsError::ArithmeticOverflow)?;
         self.section
-            .read_plain(sec_off, &mut out_block[..to_read])
+            .read_exact_at(sec_off, &mut out_block[..to_read], self.section.len())
             .map_err(|_| RomFsError::SourceIo)?;
 
         // Match read-only IntegrityVerificationStorage::CalcBlockHash: SHA-256 of
