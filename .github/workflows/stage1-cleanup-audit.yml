@@ -36,6 +36,11 @@ jobs:
           cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --target aarch64-linux-android --all-targets -- -D dead_code -D unused_imports
           cargo clippy --manifest-path rust/peanuts-android-shell/Cargo.toml --target aarch64-linux-android --all-targets -- -D dead_code -D unused_imports
           cargo clippy --manifest-path rust/peanuts-shader-tool/Cargo.toml --all-targets -- -D dead_code -D unused_imports
+      - name: Set up Java 17 for Gradle dependency audit
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
       - name: Install native test headers and CMake
         run: |
           sudo apt-get update
@@ -58,11 +63,6 @@ jobs:
           cmake -S tests/dynarmic-smoke -B build/dynarmic-smoke -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build/dynarmic-smoke --parallel 2
           ctest --test-dir build/dynarmic-smoke --output-on-failure
-      - name: Set up Java 17 for Gradle dependency audit
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
       - name: Set up Gradle 8.13
         uses: gradle/actions/setup-gradle@v4
         with:
