@@ -218,6 +218,87 @@ mod tests {
         ).is_err());
     }
 
+
+    struct MemoryReadAt(Vec<u8>);
+    impl ReadAt for MemoryReadAt {
+        fn len(&self) -> u64 { self.0.len() as u64 }
+        fn read_at(
+            &self,
+            offset: u64,
+            output: &mut [u8],
+        ) -> Result<(), crate::package::SourceReadError> {
+            let start = usize::try_from(offset)
+                .map_err(|_| crate::package::SourceReadError::OutOfBounds)?;
+            let end = start.checked_add(output.len())
+                .ok_or(crate::package::SourceReadError::OutOfBounds)?;
+            let source = self.0.get(start..end)
+                .ok_or(crate::package::SourceReadError::OutOfBounds)?;
+            output.copy_from_slice(source);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bktr_update_storage_is_mounted_into_the_effective_title_namespace() {
+        use crate::bktr::{
+            BktrBucketHeader, BktrBucketInfo, BKTR_MAGIC, BKTR_NODE_SIZE,
+        };
+
+        let base_image = build_test_romfs(&[
+            ("shared.bin", b"base"),
+            ("base-only.bin", b"base-data"),
+        ]);
+        let update_image = build_test_romfs(&[
+            ("shared.bin", b"bktr-update"),
+            ("update-only.bin", b"update-data"),
+        ]);
+
+        let mut metadata = vec![0u8; BKTR_NODE_SIZE * 2];
+        let put_i32 = |bytes: &mut [u8], offset: usize, value: i32| {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let put_i64 = |bytes: &mut [u8], offset: usize, value: i64| {
+            bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        put_i32(&mut metadata, 0, 0);
+        put_i32(&mut metadata, 4, 1);
+        put_i64(&mut metadata, 8, update_image.len() as i64);
+        put_i64(&mut metadata, 16, 0);
+        let entry_set = BKTR_NODE_SIZE;
+        put_i32(&mut metadata, entry_set, 0);
+        put_i32(&mut metadata, entry_set + 4, 1);
+        put_i64(&mut metadata, entry_set + 8, update_image.len() as i64);
+        put_i64(&mut metadata, entry_set + 16, 0);
+        put_i64(&mut metadata, entry_set + 24, 0);
+        put_i32(&mut metadata, entry_set + 32, 1);
+
+        let info = BktrBucketInfo {
+            offset: update_image.len() as u64,
+            size: metadata.len() as u64,
+            header: BktrBucketHeader {
+                magic: BKTR_MAGIC,
+                version: 1,
+                entry_count: 1,
+                reserved: 0,
+            },
+        };
+        let mounted = MountedTitleFileSystem::new_with_bktr_update(
+            0x0100_0000_0000_0000,
+            Arc::new(RomFsReader::open(Arc::new(base_image.clone())).unwrap()),
+            Arc::new(MemoryReadAt(base_image)),
+            Arc::new(MemoryReadAt(update_image)),
+            Arc::new(MemoryReadAt(metadata)),
+            0,
+            info,
+            vec![],
+            vec![],
+        ).unwrap();
+
+        assert_eq!(read_all(&mounted, "shared.bin"), b"bktr-update");
+        assert_eq!(read_all(&mounted, "base-only.bin"), b"base-data");
+        assert_eq!(read_all(&mounted, "update-only.bin"), b"update-data");
+    }
+
     #[test]
     fn rejects_update_and_dlc_ids_as_base_application_ids() {
         let base = reader("base.bin", b"base");
