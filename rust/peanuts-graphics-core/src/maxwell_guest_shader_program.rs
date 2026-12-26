@@ -107,7 +107,7 @@ pub fn read_guest_maxwell_shader_program<R: GuestGpuMemoryReader>(
         ));
     }
     let code_bytes = exact_program_byte_len - GRAPHICS_SHADER_HEADER_BYTES;
-    if code_bytes % core::mem::size_of::<u64>() != 0 {
+    if !code_bytes.is_multiple_of(core::mem::size_of::<u64>()) {
         return Err(GuestMaxwellShaderImageError::InvalidProgramImage(
             ShaderProgramReadError::CodeNotWordAligned,
         ));
