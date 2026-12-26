@@ -66,6 +66,8 @@ data class GameLibraryItem(
     val iconFileName: String = "",
     /** Locator for the highest verified, supported PFS0 update; always reauthenticated at mount. */
     val latestUpdateUri: String = "",
+    /** Package locators for distinct verified DLC CNMT identities; reauthenticated at mount. */
+    val dlcPackageUris: List<String> = emptyList(),
 )
 
 /**
