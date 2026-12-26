@@ -281,7 +281,6 @@ impl IpcSession {
 #[derive(Clone, Copy, Debug, Default)]
 struct GuestIpcPointerBuffer {
     address: u64,
-    index: u32,
     size: u64,
 }
 
@@ -299,8 +298,6 @@ struct ParsedHipcMessage {
     has_pid: bool,
     copy_handles: [u32; MAXIMUM_COPY_HANDLES],
     copy_count: usize,
-    move_handles: [u32; MAXIMUM_MOVE_HANDLES],
-    move_count: usize,
     pointer_buffers: [GuestIpcPointerBuffer; MAXIMUM_POINTER_BUFFERS],
     pointer_count: usize,
     send_buffers: [GuestIpcMappedBuffer; MAXIMUM_MAPPED_BUFFERS],
@@ -3074,8 +3071,7 @@ fn parse_hipc_request(
     let mut has_pid = false;
     let mut copy_handles = [0u32; MAXIMUM_COPY_HANDLES];
     let mut copy_count = 0usize;
-    let mut move_handles = [0u32; MAXIMUM_MOVE_HANDLES];
-    let mut move_count = 0usize;
+    let move_count;
     if has_handle_desc {
         let header = read_u32(bytes, cursor)?;
         cursor = cursor.checked_add(4)?;
@@ -3088,15 +3084,15 @@ fn parse_hipc_request(
         {
             return None;
         }
+        // Move-handle ownership transfer is not implemented yet. Reject such
+        // requests instead of silently dropping the transferred handles.
+        if move_count != 0 {
+            return None;
+        }
         if has_pid {
             cursor = cursor.checked_add(8)?;
         }
         for handle in copy_handles.iter_mut().take(copy_count) {
-            *handle = read_u32(bytes, cursor)?;
-            if *handle == 0 { return None; }
-            cursor = cursor.checked_add(4)?;
-        }
-        for handle in move_handles.iter_mut().take(move_count) {
             *handle = read_u32(bytes, cursor)?;
             if *handle == 0 { return None; }
             cursor = cursor.checked_add(4)?;
@@ -3114,11 +3110,9 @@ fn parse_hipc_request(
         if (word0 as u32) & 0x0E30 != 0 {
             return None;
         }
-        let descriptor_index = (word0 as u32) & 0x0F;
         let size = (word0 >> 16) & 0xFFFF;
         pointer_buffers[index] = GuestIpcPointerBuffer {
             address,
-            index: descriptor_index,
             size,
         };
         cursor = cursor.checked_add(8)?;
@@ -3162,8 +3156,6 @@ fn parse_hipc_request(
         has_pid,
         copy_handles,
         copy_count,
-        move_handles,
-        move_count,
         pointer_buffers,
         pointer_count,
         send_buffers,
@@ -3229,8 +3221,6 @@ mod copy_handle_descriptor_tests {
             has_pid: false,
             copy_handles: [CUR_PROCESS_HANDLE, original_handle, 0, 0],
             copy_count: 2,
-            move_handles: [0; MAXIMUM_MOVE_HANDLES],
-            move_count: 0,
             pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
             pointer_count: 0,
             send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
@@ -3306,7 +3296,6 @@ mod copy_handle_descriptor_tests {
             receive_count: 0,
         };
         request.pointer_buffers[0] = GuestIpcPointerBuffer {
-            index: 0,
             address: 0x40_000,
             size: ctrl_path.len() as u64,
         };
@@ -3839,7 +3828,7 @@ mod copy_handle_descriptor_tests {
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
             move_count: 0,
             pointer_buffers: [
-                GuestIpcPointerBuffer { address: scratch_addr, index: 0, size: lm_pkt.len() as u64 },
+                GuestIpcPointerBuffer { address: scratch_addr, size: lm_pkt.len() as u64 },
                 GuestIpcPointerBuffer::default(),
                 GuestIpcPointerBuffer::default(),
                 GuestIpcPointerBuffer::default(),
