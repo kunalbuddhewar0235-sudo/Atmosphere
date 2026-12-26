@@ -157,9 +157,15 @@ impl ResourceRegistry {
             dependency_indices.push(index);
         }
 
-        // Reserve slot storage before selecting/mutating a free slot. A failed
-        // reserve leaves the free-list and all dependency counts unchanged.
+        // Reserve both the slot vector and enough free-list capacity for every
+        // slot that could eventually be retired. Release then never allocates.
         let reuse_index = state.free_slots.front().copied();
+        let future_slot_count = state.slots.len()
+            .checked_add(usize::from(reuse_index.is_none()))
+            .ok_or(STATUS_RESOURCE_LIMIT)?;
+        let additional_free_capacity = future_slot_count.saturating_sub(state.free_slots.len());
+        state.free_slots.try_reserve(additional_free_capacity)
+            .map_err(|_| STATUS_ALLOCATION_FAILURE)?;
         let index = if let Some(index) = reuse_index {
             index as usize
         } else {
@@ -233,13 +239,6 @@ impl ResourceRegistry {
             }
             dependency_indices.push(dependency_index);
         }
-        // The free-list reserve happens before removing the live record. If it
-        // fails, the original resource and all dependency references stay intact.
-        if state.slots[index].generation != u32::MAX
-            && state.free_slots.try_reserve(1).is_err()
-        {
-            return STATUS_ALLOCATION_FAILURE;
-        }
         let _record = state.slots[index].record.take().expect("record checked above");
         for dependency_index in dependency_indices {
             if let Some(dependency_record) = state.slots[dependency_index].record.as_mut() {
@@ -285,19 +284,13 @@ impl ResourceRegistry {
         }
 
         let mut state = self.lock();
-        let mut unique = Vec::new();
-        if reserve_vec(&mut unique, resource_ids.len()).is_err() {
-            return STATUS_ALLOCATION_FAILURE;
-        }
-        let mut indices = Vec::new();
-        if reserve_vec(&mut indices, resource_ids.len()).is_err() {
-            return STATUS_ALLOCATION_FAILURE;
-        }
-        for &resource_id in resource_ids {
-            if unique.contains(&resource_id) {
+        // Validate the complete batch before mutating any pin. The bounded
+        // operation size makes duplicate detection without temporary storage
+        // preferable to an allocation that could fail during GPU submission.
+        for (position, &resource_id) in resource_ids.iter().enumerate() {
+            if resource_ids[..position].contains(&resource_id) {
                 return STATUS_DUPLICATE_RESOURCE;
             }
-            unique.push(resource_id);
             let index = match Self::resolve(&state, resource_id) {
                 Ok(index) => index,
                 Err(status) => return status,
@@ -313,10 +306,13 @@ impl ResourceRegistry {
             if count == u32::MAX {
                 return STATUS_PIN_COUNT_OVERFLOW;
             }
-            indices.push(index);
         }
 
-        for index in indices {
+        for &resource_id in resource_ids {
+            let index = match Self::resolve(&state, resource_id) {
+                Ok(index) => index,
+                Err(status) => return status, // unreachable under the same lock
+            };
             if let Some(record) = state.slots[index].record.as_mut() {
                 if pin_kind == PIN_KIND_GPU_MAPPING {
                     record.gpu_mapping_pin_count += 1;
@@ -328,10 +324,6 @@ impl ResourceRegistry {
         STATUS_OK
     }
 
-    /// Release one class of lifetime pin for a batch of resources.
-    ///
-    /// Underflow or stale IDs leave every pin untouched, which makes failed
-    /// completion cleanup safe to retry without partially releasing a batch.
     pub fn unpin_many(&self, resource_ids: &[u64], pin_kind: u32) -> i32 {
         if pin_kind != PIN_KIND_GPU_MAPPING && pin_kind != PIN_KIND_IN_FLIGHT {
             return STATUS_INVALID_ARGUMENT;
@@ -341,19 +333,10 @@ impl ResourceRegistry {
         }
 
         let mut state = self.lock();
-        let mut unique = Vec::new();
-        if reserve_vec(&mut unique, resource_ids.len()).is_err() {
-            return STATUS_ALLOCATION_FAILURE;
-        }
-        let mut indices = Vec::new();
-        if reserve_vec(&mut indices, resource_ids.len()).is_err() {
-            return STATUS_ALLOCATION_FAILURE;
-        }
-        for &resource_id in resource_ids {
-            if unique.contains(&resource_id) {
+        for (position, &resource_id) in resource_ids.iter().enumerate() {
+            if resource_ids[..position].contains(&resource_id) {
                 return STATUS_DUPLICATE_RESOURCE;
             }
-            unique.push(resource_id);
             let index = match Self::resolve(&state, resource_id) {
                 Ok(index) => index,
                 Err(status) => return status,
@@ -369,10 +352,13 @@ impl ResourceRegistry {
             if count == 0 {
                 return STATUS_PIN_NOT_HELD;
             }
-            indices.push(index);
         }
 
-        for index in indices {
+        for &resource_id in resource_ids {
+            let index = match Self::resolve(&state, resource_id) {
+                Ok(index) => index,
+                Err(status) => return status, // unreachable under the same lock
+            };
             if let Some(record) = state.slots[index].record.as_mut() {
                 if pin_kind == PIN_KIND_GPU_MAPPING {
                     record.gpu_mapping_pin_count -= 1;
