@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 use crate::package::{ReadAt, SourceReadError};
+use crate::memory_pools::{reserve_active_memory_pool, MemoryPoolKind, MemoryPoolLease};
 
 pub const BKTR_MAGIC: u32 = u32::from_le_bytes(*b"BKTR");
 pub const BKTR_VERSION: u32 = 1;
@@ -133,6 +134,7 @@ pub struct BktrIndirectIndex {
     entries: Vec<BktrIndirectEntry>,
     start_offset: u64,
     end_offset: u64,
+    _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 impl BktrIndirectIndex {
@@ -175,6 +177,15 @@ impl BktrIndirectIndex {
         if required_size > BKTR_MAX_TABLE_BYTES {
             return Err(BktrError::TableTooLarge);
         }
+        let persistent_bytes = count.checked_mul(core::mem::size_of::<BktrIndirectEntry>())
+            .and_then(|bytes| bytes.checked_add(entry_set_count.checked_mul(core::mem::size_of::<u64>())?))
+            .ok_or(BktrError::AllocationFailed)?;
+        let parse_reserve = persistent_bytes.checked_add(2 * BKTR_NODE_SIZE)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .filter(|bytes| *bytes > 0)
+            .ok_or(BktrError::AllocationFailed)?;
+        let mut pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, parse_reserve)
+            .map_err(|_| BktrError::AllocationFailed)?;
 
         let mut l1 = Vec::new();
         l1.try_reserve_exact(BKTR_NODE_SIZE).map_err(|_| BktrError::AllocationFailed)?;
@@ -263,7 +274,24 @@ impl BktrIndirectIndex {
         if !source.is_stable() {
             return Err(BktrError::SourceChanged);
         }
-        Ok(Self { entries, start_offset: starts[0], end_offset })
+        let start_offset = starts[0];
+        drop(starts);
+        drop(l1);
+        let retained_bytes = entries.capacity()
+            .checked_mul(core::mem::size_of::<BktrIndirectEntry>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(BktrError::AllocationFailed)?;
+        if retained_bytes == 0 {
+            pool_lease.take();
+        } else if let Some(lease) = pool_lease.as_mut() {
+            lease.resize(retained_bytes).map_err(|_| BktrError::AllocationFailed)?;
+        }
+        Ok(Self {
+            entries,
+            start_offset,
+            end_offset,
+            _pool_lease: pool_lease.map(Arc::new),
+        })
     }
 
     pub fn start_offset(&self) -> u64 { self.start_offset }
@@ -292,6 +320,7 @@ pub struct BktrAesCtrExEntry {
 pub struct BktrAesCtrExIndex {
     entries: Vec<BktrAesCtrExEntry>,
     end_offset: u64,
+    _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 impl BktrAesCtrExIndex {
@@ -322,6 +351,15 @@ impl BktrAesCtrExIndex {
         if required > BKTR_MAX_TABLE_BYTES {
             return Err(BktrError::TableTooLarge);
         }
+        let persistent_bytes = count.checked_mul(core::mem::size_of::<BktrAesCtrExEntry>())
+            .and_then(|bytes| bytes.checked_add(set_count.checked_mul(core::mem::size_of::<u64>())?))
+            .ok_or(BktrError::AllocationFailed)?;
+        let parse_reserve = persistent_bytes.checked_add(2 * BKTR_NODE_SIZE)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .filter(|bytes| *bytes > 0)
+            .ok_or(BktrError::AllocationFailed)?;
+        let mut pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, parse_reserve)
+            .map_err(|_| BktrError::AllocationFailed)?;
 
         let mut l1 = vec![0u8; BKTR_NODE_SIZE];
         source.read_exact_at(table_source_offset, &mut l1, source.len()).map_err(map_read_error)?;
@@ -397,7 +435,18 @@ impl BktrAesCtrExIndex {
         if !source.is_stable() {
             return Err(BktrError::SourceChanged);
         }
-        Ok(Self { entries, end_offset })
+        drop(starts);
+        drop(l1);
+        let retained_bytes = entries.capacity()
+            .checked_mul(core::mem::size_of::<BktrAesCtrExEntry>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(BktrError::AllocationFailed)?;
+        if retained_bytes == 0 {
+            pool_lease.take();
+        } else if let Some(lease) = pool_lease.as_mut() {
+            lease.resize(retained_bytes).map_err(|_| BktrError::AllocationFailed)?;
+        }
+        Ok(Self { entries, end_offset, _pool_lease: pool_lease.map(Arc::new) })
     }
 
     pub fn entries(&self) -> &[BktrAesCtrExEntry] { &self.entries }

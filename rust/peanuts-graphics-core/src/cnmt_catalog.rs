@@ -7,6 +7,8 @@
 
 use core::{mem, ptr, slice};
 use std::collections::HashMap;
+use std::sync::Arc;
+use crate::memory_pools::{reserve_active_memory_pool, MemoryPoolKind, MemoryPoolLease};
 
 use crate::{
     cnmt_title_loader::VerifiedCnmt,
@@ -127,6 +129,17 @@ fn verify_catalog(
     // Build only the lookup entries requested by CNMT, not a duplicate index
     // of every package NCA. This caps the main table at 4,096 compact keys even
     // when an NSP/XCI contains the maximum 65,536 archive entries.
+    let lookup_bytes = content_records.len()
+        .checked_mul(core::mem::size_of::<ContentState>() + 64)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .unwrap_or(u64::MAX);
+    let _pool_lease = match reserve_active_memory_pool(MemoryPoolKind::System, lookup_bytes.max(1)) {
+        Ok(lease) => lease,
+        Err(_) => {
+            result.error = CATALOG_ALLOCATION_FAILURE;
+            return result;
+        }
+    };
     let mut content_by_id: HashMap<[u8; 16], ContentState> = HashMap::new();
     if content_by_id.try_reserve(content_records.len()).is_err() {
         result.error = CATALOG_ALLOCATION_FAILURE;
@@ -255,6 +268,7 @@ pub struct VerifiedPackageContentEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedPackageCatalog {
     entries: Vec<VerifiedPackageContentEntry>,
+    _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 impl VerifiedPackageCatalog {
@@ -354,6 +368,10 @@ impl VerifiedPackageCatalog {
 
         let buffer_size = usize::try_from(source_size.min(chunk_bytes as u64))
             .map_err(|_| NcaContentHashError::AllocationFailure)?;
+        let _pool_lease = reserve_active_memory_pool(
+            MemoryPoolKind::System,
+            buffer_size.max(1) as u64,
+        ).map_err(|_| NcaContentHashError::AllocationFailure)?;
         let mut buffer = Vec::new();
         buffer
             .try_reserve_exact(buffer_size)
@@ -519,6 +537,20 @@ pub fn reconcile_verified_cnmt_with_pfs0(
         return Err(CatalogValidationError::TooManyContentRecords);
     }
 
+    let record_count = cnmt.content_records().len();
+    let parse_reserve_bytes = record_count
+        .checked_mul(
+            core::mem::size_of::<SafeContentState>()
+                + core::mem::size_of::<VerifiedPackageContentEntry>()
+                + 128,
+        )
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .unwrap_or(u64::MAX);
+    let mut pool_lease = reserve_active_memory_pool(
+        MemoryPoolKind::System,
+        parse_reserve_bytes.max(1),
+    ).map_err(|_| CatalogValidationError::AllocationFailure)?;
+
     let mut content_by_id: HashMap<[u8; 16], SafeContentState> = HashMap::new();
     content_by_id
         .try_reserve(cnmt.content_records().len())
@@ -599,8 +631,19 @@ pub fn reconcile_verified_cnmt_with_pfs0(
         });
     }
 
+    drop(content_by_id);
+    let retained_bytes = verified_entries.capacity()
+        .checked_mul(core::mem::size_of::<VerifiedPackageContentEntry>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(CatalogValidationError::AllocationFailure)?;
+    if retained_bytes == 0 {
+        pool_lease.take();
+    } else if let Some(lease) = pool_lease.as_mut() {
+        lease.resize(retained_bytes).map_err(|_| CatalogValidationError::AllocationFailure)?;
+    }
     Ok(VerifiedPackageCatalog {
         entries: verified_entries,
+        _pool_lease: pool_lease.map(Arc::new),
     })
 }
 
