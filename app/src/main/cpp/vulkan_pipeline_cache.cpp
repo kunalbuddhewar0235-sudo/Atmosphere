@@ -1,10 +1,21 @@
 #include "vulkan_pipeline_cache.h"
 #include <algorithm>
 #include <array>
+#include <new>
+#include <stdexcept>
 #include <utility>
 
 namespace peanuts::vulkan {
 namespace {
+void setAllocationFailure(std::string& error, const char* message) noexcept {
+    error.clear();
+    try {
+        error.assign(message);
+    } catch (...) {
+        error.clear();
+    }
+}
+
 VkFormat toVkFormat(peanuts::maxwell::BackendVertexFormat format) {
     using F = peanuts::maxwell::BackendVertexFormat;
     switch (format) {
@@ -82,8 +93,19 @@ bool buildVertexInputState(
     }
 
     VertexInputState candidate;
-    candidate.bindings.reserve(description.bindings.size());
-    candidate.attributes.reserve(description.attributes.size());
+    try {
+        // Complete all host metadata reservations before publishing output or
+        // making any Vulkan pipeline call. The following pushes are bounded
+        // by these capacities.
+        candidate.bindings.reserve(description.bindings.size());
+        candidate.attributes.reserve(description.attributes.size());
+    } catch (const std::bad_alloc&) {
+        setAllocationFailure(error, "vertexInputMetadataAllocationFailed");
+        return false;
+    } catch (const std::length_error&) {
+        setAllocationFailure(error, "vertexInputMetadataCapacityExceeded");
+        return false;
+    }
     std::array<bool, 256> seenBindings{};
     std::array<bool, 256> seenLocations{};
     for (const auto& binding : description.bindings) {
@@ -233,7 +255,16 @@ std::vector<uint8_t> PipelineCache::exportCacheData(std::string& error) {
     if (result != VK_SUCCESS || bytes == 0) {
         error = "pipelineCacheDataSizeFailed"; return {};
     }
-    std::vector<uint8_t> data(bytes);
+    std::vector<uint8_t> data;
+    try {
+        data.resize(bytes);
+    } catch (const std::bad_alloc&) {
+        setAllocationFailure(error, "pipelineCacheHostAllocationFailed");
+        return {};
+    } catch (const std::length_error&) {
+        setAllocationFailure(error, "pipelineCacheHostCapacityExceeded");
+        return {};
+    }
     result = vkGetPipelineCacheData(device_, cache_, &bytes, data.data());
     if (result != VK_SUCCESS) { error = "pipelineCacheDataReadFailed"; return {}; }
     data.resize(bytes);
