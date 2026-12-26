@@ -4841,6 +4841,9 @@ private fun saveActivityLifecycleReport(){
   // library tile cannot redirect an already-running launch to another title's mod.
   val modFolderUriForLaunch=selectedModFolderUri
   val modFolderTitleIdForLaunch=selectedModFolderTitleId
+  // Snapshot the cheat URI and identity with the selected game before the worker starts.
+  val cheatFileUriForLaunch=selectedCheatFileUri
+  val cheatFileTitleIdForLaunch=selectedCheatFileTitleId
   val keysUri=selectedHeaderKeysUri
   if(packageUri==null){
    val msg="No game selected. Choose a game folder or .nsp package in Settings first."
@@ -4953,9 +4956,9 @@ private fun saveActivityLifecycleReport(){
     }
     if(attachedDlcCount>0)updateMountStatus+=" · $attachedDlcCount authenticated DLC package(s) mounted"
 
-    if(cheatFileUri!=null){
+    if(cheatFileUriForLaunch!=null){
       runCatching{
-       val cheatWords=parseAtmosphereCheatFile(cheatFileUri)
+       val cheatWords=parseAtmosphereCheatFile(cheatFileUriForLaunch)
        val cheatReport=JSONObject(NativeVulkanProbe.setAuthenticatedTitleCheatProgram(
         createdHandle,cheatWords,true
        ))
@@ -4963,7 +4966,7 @@ private fun saveActivityLifecycleReport(){
         throw IllegalStateException(cheatReport.optString("stage","cheatProgram")+" status "+cheatReport.optInt("status"))
        }
        updateMountStatus+=" · Atmosphère cheats enabled (${cheatWords.size} words)"
-       PeanutsLogStore.info("Installed ${cheatWords.size} Atmosphère cheat VM words for title $selectedCheatFileTitleId")
+       PeanutsLogStore.info("Installed ${cheatWords.size} Atmosphère cheat VM words for title $cheatFileTitleIdForLaunch")
       }.onFailure{error->
        updateMountStatus+=" · cheat file rejected"
        PeanutsLogStore.warn("Cheat program was not installed: ${error.message?:error.javaClass.simpleName}")
