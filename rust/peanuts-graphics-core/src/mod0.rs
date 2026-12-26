@@ -511,6 +511,8 @@ fn decode_relr_targets(
     Ok(targets)
 }
 
+// MOD0 relocation assembly explicitly consumes the authenticated module bounds and parsed tables.
+#[allow(clippy::too_many_arguments)]
 fn finish_dynamic(
     memory: &GuestMemory,
     module_base: u64,
