@@ -95,6 +95,8 @@ pub enum NacpError {
     CacheIo,
     NcaRomFs(NcaRomFsError),
     MissingControlRomFs,
+    MissingControlContent,
+    AmbiguousControlContent,
 }
 
 fn read_c_string(bytes: &[u8]) -> Result<String, NacpError> {
@@ -261,6 +263,40 @@ pub fn extract_control_library_metadata_from_verified_package(
         language,
         icon_bytes,
     })
+}
+
+/// Select the unique Control NCA named by a verified CNMT and extract
+/// its NACP/icon metadata. Call this for the authenticated base-game package
+/// when creating a library record; filenames and package display names are
+/// never used to select the Control content.
+pub fn extract_base_control_library_metadata_from_verified_package(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    archive: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    language_preferences: &[NacpLanguage],
+    icon_cache_root: Option<&Path>,
+) -> Result<ExtractedControlLibraryMetadata, NacpError> {
+    let mut control_records = cnmt.content_records()
+        .iter()
+        .filter(|record| record.content_type == CNMT_CONTENT_TYPE_CONTROL);
+    let control = control_records.next().ok_or(NacpError::MissingControlContent)?;
+    if control_records.next().is_some() {
+        return Err(NacpError::AmbiguousControlContent);
+    }
+    extract_control_library_metadata_from_verified_package(
+        source,
+        archive,
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        &control.content_id,
+        language_preferences,
+        icon_cache_root,
+    )
 }
 
 fn is_supported_icon(bytes: &[u8]) -> bool {
