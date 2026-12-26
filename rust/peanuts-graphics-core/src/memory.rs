@@ -132,18 +132,30 @@ impl VramManager {
     }
 
     fn next_touch(state: &mut State) -> u64 {
-        if state.next_touch == u64::MAX {
-            // Compress the logical clock in place. This keeps the relative
-            // recency order (ties are broken by allocation ID) without a
-            // temporary Vec or an allocation from inside the accounting lock.
-            for allocation in state.allocations.values_mut() {
-                allocation.last_touch >>= 1;
+        // Keep live timestamps below the high-bit marker so it can be used to
+        // distinguish entries already assigned a compacted rank. Exact ordering
+        // is preserved by ranking (last_touch, allocation_id) in place.
+        const COMPACTION_MARKER: u64 = 1 << 63;
+        if state.next_touch >= COMPACTION_MARKER {
+            let mut rank = 0u64;
+            let allocation_count = state.allocations.len() as u64;
+            while rank < allocation_count {
+                let next = state.allocations.iter()
+                    .filter(|(_, allocation)| allocation.last_touch & COMPACTION_MARKER == 0)
+                    .map(|(&id, allocation)| (allocation.last_touch, id))
+                    .min();
+                let Some((_, allocation_id)) = next else {
+                    break;
+                };
+                if let Some(allocation) = state.allocations.get_mut(&allocation_id) {
+                    allocation.last_touch = COMPACTION_MARKER | rank;
+                }
+                rank += 1;
             }
-            let newest = state.allocations.values()
-                .map(|allocation| allocation.last_touch)
-                .max()
-                .unwrap_or(0);
-            state.next_touch = newest.saturating_add(1);
+            for allocation in state.allocations.values_mut() {
+                allocation.last_touch &= !COMPACTION_MARKER;
+            }
+            state.next_touch = rank.saturating_add(1);
         }
         let touch = state.next_touch;
         state.next_touch += 1;
@@ -824,23 +836,46 @@ mod tests {
     }
 
     #[test]
-    fn touch_clock_compaction_is_allocation_free_and_preserves_lru_order() {
+    fn touch_clock_compaction_is_allocation_free_and_preserves_exact_lru_order() {
         let manager = VramManager::new(100, 80).unwrap();
-        assert_eq!(manager.track(10, 1, 0, false), STATUS_OK);
-        assert_eq!(manager.track(20, 1, 0, false), STATUS_OK);
-        assert_eq!(manager.track(30, 1, 0, false), STATUS_OK);
+        for id in [10, 20, 30, 40] {
+            assert_eq!(manager.track(id, 1, 0, false), STATUS_OK);
+        }
         {
             let mut state = manager.lock();
-            state.allocations.get_mut(&10).unwrap().last_touch = 9;
+            // Distinct old values that would collide under right-shift compression.
+            state.allocations.get_mut(&10).unwrap().last_touch = 5;
             state.allocations.get_mut(&20).unwrap().last_touch = 4;
-            state.allocations.get_mut(&30).unwrap().last_touch = 6;
-            state.next_touch = u64::MAX;
+            state.allocations.get_mut(&30).unwrap().last_touch = 7;
+            state.allocations.get_mut(&40).unwrap().last_touch = 6;
+            state.next_touch = 1 << 63;
+        }
+        assert_eq!(manager.track(50, 1, 0, false), STATUS_OK);
+        let state = manager.lock();
+        assert!(state.allocations[&20].last_touch < state.allocations[&10].last_touch);
+        assert!(state.allocations[&10].last_touch < state.allocations[&40].last_touch);
+        assert!(state.allocations[&40].last_touch < state.allocations[&30].last_touch);
+        assert!(state.allocations[&30].last_touch < state.allocations[&50].last_touch);
+    }
+
+    #[test]
+    fn touch_clock_compaction_breaks_equal_timestamps_by_allocation_id() {
+        let manager = VramManager::new(100, 80).unwrap();
+        for id in [30, 10, 20] {
+            assert_eq!(manager.track(id, 1, 0, false), STATUS_OK);
+        }
+        {
+            let mut state = manager.lock();
+            state.allocations.get_mut(&30).unwrap().last_touch = 7;
+            state.allocations.get_mut(&10).unwrap().last_touch = 7;
+            state.allocations.get_mut(&20).unwrap().last_touch = 7;
+            state.next_touch = 1 << 63;
         }
         assert_eq!(manager.track(40, 1, 0, false), STATUS_OK);
         let state = manager.lock();
+        assert!(state.allocations[&10].last_touch < state.allocations[&20].last_touch);
         assert!(state.allocations[&20].last_touch < state.allocations[&30].last_touch);
-        assert!(state.allocations[&30].last_touch < state.allocations[&10].last_touch);
-        assert!(state.allocations[&10].last_touch < state.allocations[&40].last_touch);
+        assert!(state.allocations[&30].last_touch < state.allocations[&40].last_touch);
     }
 
     #[test]
