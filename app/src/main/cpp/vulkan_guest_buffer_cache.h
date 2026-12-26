@@ -153,6 +153,7 @@ private:
                                           std::string& error);
     bool ensureRustMemoryContextLocked();
     void syncMemoryPinsLocked();
+    void pinEntryForSubmissionLocked(Entry& entry, uint64_t submissionSerial) noexcept;
     bool makeRoomLocked(uint64_t additionalBytes, std::string& error);
     bool acquireLeaseInternal(
         const peanuts::gpu::GuestGpuAllocationIdentity& identity,

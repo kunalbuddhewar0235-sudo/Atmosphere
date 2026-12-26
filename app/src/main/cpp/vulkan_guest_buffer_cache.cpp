@@ -88,6 +88,16 @@ GuestBufferCache::~GuestBufferCache() {
     deviceLifetime_->device = VK_NULL_HANDLE;
 }
 
+void GuestBufferCache::pinEntryForSubmissionLocked(
+    Entry& entry, uint64_t submissionSerial) noexcept {
+    if (!entry.resource) return;
+    entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
+    if (memoryManager_) {
+        (void)memoryManager_->touch(entry.memoryAllocationId, entry.lastUseSerial);
+        (void)memoryManager_->setPinned(entry.memoryAllocationId, true);
+    }
+}
+
 void GuestBufferCache::syncMemoryPinsLocked() {
     if (!memoryManager_ || !memoryManager_->valid()) return;
     const auto sync = [&](const Entry& entry) {
@@ -641,9 +651,7 @@ bool GuestBufferCache::markSubmissionUsed(
                     return lease && lease.get() == entry.resource.get();
                 });
             if (!referenced) return;
-            entry.lastUseSerial = std::max(entry.lastUseSerial, submissionSerial);
-            (void)memoryManager_->touch(entry.memoryAllocationId, entry.lastUseSerial);
-            (void)memoryManager_->setPinned(entry.memoryAllocationId, true);
+            pinEntryForSubmissionLocked(entry, submissionSerial);
             if (!entry.resource->rustOwned) return;
             const uint64_t id = entry.resource->rustAllocation.resource_id;
             if (id == 0 || std::find(resourceIds.begin(), resourceIds.end(), id) !=
@@ -1130,6 +1138,18 @@ void GuestBufferCache::markUsed(
     try {
         leases.push_back(lease);
     } catch (const std::bad_alloc&) {
+        // The GPU submission has already been accepted by the caller. Even if
+        // the optional Rust fence metadata cannot be staged, retain the exact
+        // C++ owner until its completed serial reaches this value.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto pin = [&](Entry& entry) {
+                if (entry.resource && entry.resource.get() == lease.get())
+                    pinEntryForSubmissionLocked(entry, submissionSerial);
+            };
+            for (auto& entry : live_) pin(entry);
+            for (auto& entry : retired_) pin(entry);
+        }
         std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
         ++deviceLifetime_->rustSubmissionFailures;
         return;
@@ -1153,6 +1173,18 @@ void GuestBufferCache::markUsed(
         for (const auto& entry : live_) collect(entry);
         for (const auto& entry : retired_) collect(entry);
     } catch (const std::bad_alloc&) {
+        // Do not leave GPU-referenced resources eligible for eviction just
+        // because building the optional Rust lease batch ran out of host RAM.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto pin = [&](Entry& entry) {
+                if (entry.identity.legacy && entry.identity.legacyKey == allocationKey &&
+                    entry.usage == usage && entry.resource)
+                    pinEntryForSubmissionLocked(entry, submissionSerial);
+            };
+            for (auto& entry : live_) pin(entry);
+            for (auto& entry : retired_) pin(entry);
+        }
         std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
         ++deviceLifetime_->rustSubmissionFailures;
         return;
