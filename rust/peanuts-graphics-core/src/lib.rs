@@ -134,6 +134,7 @@ pub mod guest_scheduler;
 pub mod package;
 pub mod metadata_nca_loader;
 pub mod title_catalog;
+pub mod nacp;
 #[cfg(unix)]
 pub mod android_title_session;
 #[cfg(unix)]
@@ -290,6 +291,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && package_fd_abi_self_check()
             && metadata_nca_loader::abi_self_check()
             && title_catalog::abi_self_check()
+            && nacp::abi_self_check()
             && android_title_session_abi_self_check(),
     )
 }
