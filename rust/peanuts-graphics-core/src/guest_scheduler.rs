@@ -2097,6 +2097,104 @@ mod tests {
     }
 
     #[test]
+    fn transfer_memory_svc_creates_maps_and_unmaps_shared_guest_pages() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        let code = [
+            svc(HorizonSvcId::CreateTransferMemory as u16),
+            svc(HorizonSvcId::MapTransferMemory as u16),
+            svc(HorizonSvcId::UnmapTransferMemory as u16),
+            NOP,
+        ].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+        ).unwrap();
+        memory.map(
+            0x2000, PAGE_SIZE, Permissions::READ_WRITE, Some(b"transfer"),
+        ).unwrap();
+        memory.map(
+            0x9000, PAGE_SIZE, Permissions::READ_WRITE, None,
+        ).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut context = A64State {
+            pc: 0x1000,
+            sp: 0x8000,
+            ..A64State::default()
+        };
+        context.x[0] = 0x9000; // output handle
+        context.x[1] = 0x2000; // source mapping
+        context.x[2] = PAGE_SIZE as u64;
+        context.x[3] = 3; // owner RW
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let created = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(created.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        let mut handle_bytes = [0u8; 4];
+        process.address_space().unwrap().read(0x9000, &mut handle_bytes).unwrap();
+        let handle = u32::from_le_bytes(handle_bytes);
+        assert_ne!(handle, 0);
+
+        // Map into a separate VMA with owner permission reduced to read-only.
+        let mut map_context = process.thread(1).unwrap().context.clone();
+        map_context.x[0] = u64::from(handle);
+        map_context.x[1] = 0x4000;
+        map_context.x[2] = PAGE_SIZE as u64;
+        map_context.x[3] = 1;
+        process.update_ready_thread_context(1, map_context).unwrap();
+        let mapped = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(mapped.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        let mut bytes = [0u8; 8];
+        process.address_space().unwrap().read(0x4000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"transfer");
+        assert_eq!(
+            process.address_space_mut().unwrap().write(0x4000, b"blocked!"),
+            Err(MemoryError::PermissionDenied),
+        );
+
+        let mut unmap_context = process.thread(1).unwrap().context.clone();
+        unmap_context.x[0] = u64::from(handle);
+        unmap_context.x[1] = 0x4000;
+        unmap_context.x[2] = PAGE_SIZE as u64;
+        process.update_ready_thread_context(1, unmap_context).unwrap();
+        let unmapped = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(unmapped.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        process.address_space().unwrap().read(0x2000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"transfer");
+        assert_eq!(
+            process.address_space().unwrap().read(0x4000, &mut [0u8; 1]),
+            Err(MemoryError::MissingMapping),
+        );
+        process.close_handle(handle).unwrap();
+    }
+
+    #[test]
     fn query_memory_svc_reports_mapped_and_free_ranges_and_rejects_bad_outputs() {
         const OUTPUT_BASE: u64 = 0x1_0000;
         const INFO_POINTER: u64 = OUTPUT_BASE;
