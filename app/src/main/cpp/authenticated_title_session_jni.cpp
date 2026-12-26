@@ -365,6 +365,88 @@ std::string gpuMemoryOperationJson(std::int32_t status, const char* stage,
 }
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_queryAuthenticatedTitleMemoryPools(
+    JNIEnv* env, jobject, jlong sessionHandle) {
+    if (sessionHandle <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-10, "titleMemoryPoolSnapshot"));
+    PeanutsTitleSessionMemoryPoolSnapshotReport report{};
+    const auto status = peanuts_title_session_memory_pool_snapshot(
+        static_cast<std::uint64_t>(sessionHandle), &report);
+    std::ostringstream fields;
+    fields << "\"applicationLimitBytes\":" << report.application_limit_bytes
+           << ",\"applicationUsedBytes\":" << report.application_used_bytes
+           << ",\"appletLimitBytes\":" << report.applet_limit_bytes
+           << ",\"appletUsedBytes\":" << report.applet_used_bytes
+           << ",\"appletBorrowedBytes\":" << report.applet_borrowed_bytes
+           << ",\"systemLimitBytes\":" << report.system_limit_bytes
+           << ",\"systemUsedBytes\":" << report.system_used_bytes
+           << ",\"systemBorrowedBytes\":" << report.system_borrowed_bytes
+           << ",\"temporaryBorrowedBytes\":" << report.temporary_borrowed_bytes
+           << ",\"temporaryBorrowLimitBytes\":" << report.temporary_borrow_limit_bytes;
+    return makeJsonString(env, gpuMemoryOperationJson(
+        status, "titleMemoryPoolSnapshot", status == 0 ? fields.str() : ""));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_reserveAuthenticatedTitleMemoryPool(
+    JNIEnv* env, jobject, jlong sessionHandle, jint poolId, jlong bytes) {
+    if (sessionHandle <= 0 || (poolId != 1 && poolId != 2) || bytes <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleMemoryPoolReserve"));
+    PeanutsTitleSessionMemoryPoolLeaseReport report{};
+    const auto status = peanuts_title_session_reserve_memory_pool(
+        static_cast<std::uint64_t>(sessionHandle), static_cast<std::uint32_t>(poolId),
+        static_cast<std::uint64_t>(bytes), &report);
+    std::ostringstream fields;
+    fields << "\"leaseHandle\":" << report.lease_handle
+           << ",\"poolId\":" << report.pool_id
+           << ",\"bytes\":" << report.bytes;
+    return makeJsonString(env, gpuMemoryOperationJson(
+        status, "titleMemoryPoolReserve", status == 0 ? fields.str() : ""));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_releaseAuthenticatedTitleMemoryPool(
+    JNIEnv* env, jobject, jlong sessionHandle, jlong leaseHandle) {
+    if (sessionHandle <= 0 || leaseHandle <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleMemoryPoolRelease"));
+    const auto status = peanuts_title_session_release_memory_pool_lease(
+        static_cast<std::uint64_t>(sessionHandle), static_cast<std::uint64_t>(leaseHandle));
+    return makeJsonString(env, gpuMemoryOperationJson(status, "titleMemoryPoolRelease"));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_borrowAuthenticatedTitleMemoryPool(
+    JNIEnv* env, jobject, jlong sessionHandle, jint sourcePoolId,
+    jint borrowerPoolId, jlong bytes) {
+    if (sessionHandle <= 0 || (sourcePoolId != 1 && sourcePoolId != 2)
+        || borrowerPoolId < 0 || borrowerPoolId > 2 || bytes <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleMemoryPoolBorrow"));
+    PeanutsTitleSessionMemoryPoolLeaseReport report{};
+    const auto status = peanuts_title_session_borrow_memory_pool(
+        static_cast<std::uint64_t>(sessionHandle),
+        static_cast<std::uint32_t>(sourcePoolId),
+        static_cast<std::uint32_t>(borrowerPoolId),
+        static_cast<std::uint64_t>(bytes), &report);
+    std::ostringstream fields;
+    fields << "\"borrowHandle\":" << report.lease_handle
+           << ",\"sourcePoolId\":" << report.pool_id
+           << ",\"borrowerPoolId\":" << report.borrower_pool_id
+           << ",\"bytes\":" << report.bytes;
+    return makeJsonString(env, gpuMemoryOperationJson(
+        status, "titleMemoryPoolBorrow", status == 0 ? fields.str() : ""));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_releaseAuthenticatedTitleMemoryPoolBorrow(
+    JNIEnv* env, jobject, jlong sessionHandle, jlong borrowHandle) {
+    if (sessionHandle <= 0 || borrowHandle <= 0)
+        return makeJsonString(env, gpuMemoryOperationJson(-1, "titleMemoryPoolBorrowRelease"));
+    const auto status = peanuts_title_session_release_memory_pool_borrow(
+        static_cast<std::uint64_t>(sessionHandle), static_cast<std::uint64_t>(borrowHandle));
+    return makeJsonString(env, gpuMemoryOperationJson(status, "titleMemoryPoolBorrowRelease"));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_addAuthenticatedTitleGpuVaRegion(
     JNIEnv* env, jobject, jlong sessionHandle, jlong base,
     jint pageSize, jlong pageCount) {
