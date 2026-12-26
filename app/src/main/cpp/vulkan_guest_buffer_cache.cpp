@@ -1155,7 +1155,18 @@ void GuestBufferCache::markUsed(
         return;
     }
     std::string ignored;
-    (void)markSubmissionUsed(leases, submissionSerial, ignored);
+    if (!markSubmissionUsed(leases, submissionSerial, ignored)) {
+        // markSubmissionUsed may itself fail before pinning entries (for
+        // example, when its Rust-ID metadata reserve fails). Reassert the
+        // no-allocation C++ lifetime pin for the already-submitted work.
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto pin = [&](Entry& entry) {
+            if (entry.resource && entry.resource.get() == lease.get())
+                pinEntryForSubmissionLocked(entry, submissionSerial);
+        };
+        for (auto& entry : live_) pin(entry);
+        for (auto& entry : retired_) pin(entry);
+    }
 }
 
 void GuestBufferCache::markUsed(
@@ -1190,7 +1201,16 @@ void GuestBufferCache::markUsed(
         return;
     }
     std::string ignored;
-    (void)markSubmissionUsed(leases, submissionSerial, ignored);
+    if (!markSubmissionUsed(leases, submissionSerial, ignored)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto pin = [&](Entry& entry) {
+            if (entry.identity.legacy && entry.identity.legacyKey == allocationKey &&
+                entry.usage == usage && entry.resource)
+                pinEntryForSubmissionLocked(entry, submissionSerial);
+        };
+        for (auto& entry : live_) pin(entry);
+        for (auto& entry : retired_) pin(entry);
+    }
 }
 
 bool GuestBufferCache::invalidateAllocation(
