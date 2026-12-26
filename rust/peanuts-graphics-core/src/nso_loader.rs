@@ -462,12 +462,12 @@ mod tests {
         put32(
             &mut bytes,
             MOD0_FILE + 0x20,
-            ((0x2100i32 - 0x20i32) as u32),
+            (0x2100i32 - 0x20i32) as u32,
         );
         put32(
             &mut bytes,
             MOD0_FILE + 0x24,
-            ((0x2120i32 - 0x20i32) as u32),
+            (0x2120i32 - 0x20i32) as u32,
         );
         put32(&mut bytes, MOD0_FILE + 0x28, u32::from_le_bytes(*b"LNY1"));
         put32(
