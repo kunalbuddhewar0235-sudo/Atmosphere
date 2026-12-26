@@ -93,7 +93,7 @@ public:
     int32_t rustMemoryStatus() const;
     uint64_t rustSubmissionFailures() const;
     // Runs actual VkBuffer allocation, fragmentation, readback and pool reclamation
-    // against this cache's live renderer VkDevice and Rust memory context.
+    // against the Vulkan device borrowed by this cache and its Rust memory context.
     bool runRustMemoryReclamationTest(std::string& reportJson, std::string& error);
     bool readCpuSnapshot(const GuestBuffer& buffer, uint64_t offset,
                          std::vector<uint8_t>& output, std::string& error) const;

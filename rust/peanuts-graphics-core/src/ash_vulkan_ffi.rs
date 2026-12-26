@@ -257,7 +257,7 @@ mod android {
     }
 
     /// Exercise real VkBuffer allocation, mapped writes/flush/readback, fragmented
-    /// suballocation reuse and pool reclamation on the active renderer VkDevice.
+    /// suballocation reuse and pool reclamation on the VkDevice borrowed by this context.
     /// The probe refuses to run while a prepared or submitted GPU workload exists.
     #[no_mangle]
     pub unsafe extern "C" fn peanuts_rust_gpu_memory_run_reclamation_test(
