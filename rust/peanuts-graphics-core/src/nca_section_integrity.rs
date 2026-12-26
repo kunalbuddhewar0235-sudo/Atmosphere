@@ -179,7 +179,7 @@ fn parse_layout(
         || !block_size_u32.is_power_of_two()
         || block_size_u32 < HASH_SIZE as u32
         || block_size_u32 > MAX_HASH_BLOCK_SIZE
-        || block_size_u32 % HASH_SIZE as u32 != 0
+        || !block_size_u32.is_multiple_of(HASH_SIZE as u32)
     {
         return Err(ERROR_INVALID_BLOCK_SIZE);
     }
