@@ -724,6 +724,8 @@ pub fn sort_submix_order(nodes: &[SubmixGraphNode]) -> Result<Vec<usize>, ()> {
 /// a full `mix[src][dst]` gain matrix and submix scalar `volume`.
 /// Buffers are accumulated into a temporary frame buffer so overlapping slices
 /// never corrupt reads.
+// Audio routing keeps source/destination ranges and the gain matrix independently explicit.
+#[allow(clippy::too_many_arguments)]
 pub fn route_submix_matrix(
     mix_buffers: &mut [[f32; MAX_SAMPLES_PER_FRAME]],
     src_offset: usize,
