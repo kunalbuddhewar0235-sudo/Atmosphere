@@ -137,44 +137,6 @@ struct GuestRenderTargetSnapshotCacheEntry {
 pub struct GuestRenderTargetSnapshotCache {
     entries: Vec<GuestRenderTargetSnapshotCacheEntry>,
     total_bytes: usize,
-    pool_lease: Option<MemoryPoolLease>,
-}
-
-struct SnapshotPoolLeaseGuard<'a> {
-    lease: &'a mut Option<MemoryPoolLease>,
-    pool: MemoryPoolKind,
-    previous_bytes: u64,
-    committed: bool,
-}
-
-impl<'a> SnapshotPoolLeaseGuard<'a> {
-    fn reserve(
-        lease: &'a mut Option<MemoryPoolLease>,
-        pool: MemoryPoolKind,
-        bytes: u64,
-    ) -> Result<Self, MemoryPoolError> {
-        let previous_bytes = lease.as_ref().map_or(0, MemoryPoolLease::bytes);
-        resize_active_memory_pool_lease(lease, pool, bytes)?;
-        Ok(Self { lease, pool, previous_bytes, committed: false })
-    }
-
-    fn commit(mut self, bytes: u64) -> Result<(), MemoryPoolError> {
-        resize_active_memory_pool_lease(self.lease, self.pool, bytes)?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for SnapshotPoolLeaseGuard<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = resize_active_memory_pool_lease(
-                self.lease,
-                self.pool,
-                self.previous_bytes,
-            );
-        }
-    }
 }
 
 impl GuestRenderTargetSnapshotCache {
@@ -269,13 +231,6 @@ impl GuestRenderTargetSnapshotCache {
         description: &GuestRenderTargetDescription,
         reader: &R,
     ) -> Result<Arc<GuestRenderTargetMemorySnapshot>, LiveDrawResourceError<R::Error>> {
-        // Rebind accounting after Android can disable/re-enable the process
-        // pool manager while this per-submission cache remains alive.
-        resize_active_memory_pool_lease(
-            &mut self.pool_lease,
-            MemoryPoolKind::Application,
-            self.total_bytes as u64,
-        ).map_err(LiveDrawResourceError::MemoryPool)?;
         let key = Self::key_for_description(description, reader)?;
         if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
             return Ok(Arc::clone(&entry.snapshot));
@@ -304,12 +259,13 @@ impl GuestRenderTargetSnapshotCache {
         let reserved_total = self.total_bytes.checked_add(expected_bytes)
             .filter(|total| *total <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
             .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
-        let reservation = SnapshotPoolLeaseGuard::reserve(
-            &mut self.pool_lease,
+        // Each retained snapshot carries its own charge, so staged draws can
+        // outlive this batch cache without releasing accounting prematurely.
+        let mut snapshot_pool_lease = reserve_active_memory_pool(
             MemoryPoolKind::Application,
-            reserved_total as u64,
+            expected_bytes.max(1) as u64,
         ).map_err(LiveDrawResourceError::MemoryPool)?;
-        let snapshot = read_guest_render_target_memory(description, reader)
+        let mut snapshot = read_guest_render_target_memory(description, reader)
             .map_err(LiveDrawResourceError::RenderTargetMemory)?;
         let actual_key = Self::key_for_snapshot(reader.session_identity(), &snapshot);
         if actual_key != key {
@@ -334,8 +290,12 @@ impl GuestRenderTargetSnapshotCache {
         self.entries.try_reserve(1)
             .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
         let snapshot = Arc::new(snapshot);
-        reservation.commit(next_total as u64)
-            .map_err(LiveDrawResourceError::MemoryPool)?;
+        if byte_len == 0 {
+            snapshot_pool_lease.take();
+        } else if let Some(lease) = snapshot_pool_lease.as_mut() {
+            lease.resize(byte_len as u64).map_err(LiveDrawResourceError::MemoryPool)?;
+        }
+        snapshot._pool_lease = snapshot_pool_lease.map(Arc::new);
         self.entries.push(GuestRenderTargetSnapshotCacheEntry {
             key,
             snapshot: Arc::clone(&snapshot),

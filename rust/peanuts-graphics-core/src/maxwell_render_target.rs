@@ -17,6 +17,7 @@ use crate::memory_pools::{
 };
 use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryWriteRequest};
 use crate::maxwell_vulkan_draw_description::{GuestGpuMemoryReader, GuestGpuMemoryWriter};
+use crate::memory_pools::MemoryPoolLease;
 use crate::maxwell_texture_upload::{ImageLevelFormatInfo, deswizzle_block_linear_2d, swizzle_block_linear_2d};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1126,6 +1127,9 @@ pub struct GuestDepthTargetMemorySnapshot {
 pub struct GuestRenderTargetMemorySnapshot {
     pub colors: Vec<GuestColorTargetMemorySnapshot>,
     pub depth: Option<GuestDepthTargetMemorySnapshot>,
+    /// Application-pool charge follows this snapshot through draw clones and
+    /// remains live until the final submission/fence reference is retired.
+    pub _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 fn color_surface_format(target: &GuestColorTargetDescription) -> ImageLevelFormatInfo {
