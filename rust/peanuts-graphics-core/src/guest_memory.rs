@@ -111,8 +111,8 @@ pub fn thread_local_abi_self_check() -> bool {
         && THREAD_LOCAL_REGIONS_PER_PAGE == 8
         && THREAD_LOCAL_ARENA_TOP == 0x0000_007F_FF00_0000
         && THREAD_LOCAL_ARENA_FLOOR == 0x0000_0070_0000_0000
-        && THREAD_LOCAL_ARENA_TOP % PAGE_SIZE as u64 == 0
-        && THREAD_LOCAL_ARENA_FLOOR % PAGE_SIZE as u64 == 0
+        && THREAD_LOCAL_ARENA_TOP.is_multiple_of(PAGE_SIZE as u64)
+        && THREAD_LOCAL_ARENA_FLOOR.is_multiple_of(PAGE_SIZE as u64)
 }
 
 #[derive(Debug)]
@@ -418,9 +418,9 @@ impl GuestMemory {
         expected_source: GuestMemoryRegionIdentity,
     ) -> Result<GuestMemoryRegionIdentity, MemoryError> {
         if size == 0 || destination == 0
-            || destination % PAGE_SIZE as u64 != 0
-            || source % PAGE_SIZE as u64 != 0
-            || size % PAGE_SIZE != 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
         {
             return Err(MemoryError::InvalidInput);
         }
@@ -451,7 +451,7 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AddressOverflow)?;
         let source_end = source_offset.checked_add(size).ok_or(MemoryError::AddressOverflow)?;
         if source < source_base || source_end > source_region.size
-            || source_region.thread_local_page || source_offset % PAGE_SIZE != 0
+            || source_region.thread_local_page || !source_offset.is_multiple_of(PAGE_SIZE)
         {
             return Err(MemoryError::InvalidInput);
         }
@@ -528,8 +528,8 @@ impl GuestMemory {
         attribute: u32,
     ) -> Result<(), MemoryError> {
         if size == 0
-            || address % PAGE_SIZE as u64 != 0
-            || size % PAGE_SIZE != 0
+            || !address.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
             || (mask | attribute) != mask
             || (mask | attribute | SUPPORTED_MEMORY_ATTRIBUTES) != SUPPORTED_MEMORY_ATTRIBUTES
             || (mask & MEMORY_ATTRIBUTE_PERMISSION_LOCKED)
@@ -544,9 +544,9 @@ impl GuestMemory {
             let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
             let span_end = start_offset.checked_add(*span_size).ok_or(MemoryError::AddressOverflow)?;
             if region.thread_local_page
-                || *base % PAGE_SIZE as u64 != 0
-                || start_offset % PAGE_SIZE != 0
-                || span_size % PAGE_SIZE != 0
+                || *!base.is_multiple_of(PAGE_SIZE as u64)
+                || !start_offset.is_multiple_of(PAGE_SIZE)
+                || !span_size.is_multiple_of(PAGE_SIZE)
                 || span_end > region.size
                 || span_end > region.memory_attributes.len() * PAGE_SIZE
             {
@@ -615,16 +615,16 @@ impl GuestMemory {
     /// True only when every page in the full CPU range is marked Uncached.
     /// NvMap allocation uses this gate before sharing CPU memory with Tegra.
     pub fn is_uncached_gpu_range(&self, address: u64, size: usize) -> Result<bool, MemoryError> {
-        if size == 0 || address % PAGE_SIZE as u64 != 0 || size % PAGE_SIZE != 0 {
+        if size == 0 || !address.is_multiple_of(PAGE_SIZE as u64) || !size.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::InvalidMemoryAttribute);
         }
         let spans = self.range_regions(address, size, false, false, false)?;
         for (base, start_offset, span_size) in spans {
             let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
             if region.thread_local_page
-                || base % PAGE_SIZE as u64 != 0
-                || start_offset % PAGE_SIZE != 0
-                || span_size % PAGE_SIZE != 0
+                || !base.is_multiple_of(PAGE_SIZE as u64)
+                || !start_offset.is_multiple_of(PAGE_SIZE)
+                || !span_size.is_multiple_of(PAGE_SIZE)
             {
                 return Err(MemoryError::InvalidMemoryAttribute);
             }
@@ -662,7 +662,7 @@ impl GuestMemory {
 
         let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
         let end = address.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
-        if address % PAGE_SIZE as u64 != 0 || size % PAGE_SIZE != 0 {
+        if !address.is_multiple_of(PAGE_SIZE as u64) || !size.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::UnalignedProtection);
         }
 
@@ -674,7 +674,7 @@ impl GuestMemory {
         if region.thread_local_page {
             return Err(MemoryError::PermissionLocked);
         }
-        if base % PAGE_SIZE as u64 != 0 {
+        if !base.is_multiple_of(PAGE_SIZE as u64) {
             return Err(MemoryError::UnalignedProtection);
         }
         let start_offset = usize::try_from(address - base)
@@ -682,8 +682,8 @@ impl GuestMemory {
         let end_offset = start_offset.checked_add(size)
             .ok_or(MemoryError::AddressOverflow)?;
         if end_offset > region.size
-            || start_offset % PAGE_SIZE != 0
-            || end_offset % PAGE_SIZE != 0
+            || !start_offset.is_multiple_of(PAGE_SIZE)
+            || !end_offset.is_multiple_of(PAGE_SIZE)
         {
             return Err(MemoryError::UnalignedProtection);
         }
@@ -772,7 +772,7 @@ impl GuestMemory {
 
         let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
         let end = address.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
-        if address % PAGE_SIZE as u64 != 0 || size % PAGE_SIZE != 0 {
+        if !address.is_multiple_of(PAGE_SIZE as u64) || !size.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::UnalignedProtection);
         }
 
@@ -784,7 +784,7 @@ impl GuestMemory {
         if region.thread_local_page {
             return Err(MemoryError::PermissionLocked);
         }
-        if base % PAGE_SIZE as u64 != 0 {
+        if !base.is_multiple_of(PAGE_SIZE as u64) {
             return Err(MemoryError::UnalignedProtection);
         }
 
@@ -793,8 +793,8 @@ impl GuestMemory {
         let end_offset = start_offset.checked_add(size)
             .ok_or(MemoryError::AddressOverflow)?;
         if end_offset > region.size
-            || start_offset % PAGE_SIZE != 0
-            || end_offset % PAGE_SIZE != 0
+            || !start_offset.is_multiple_of(PAGE_SIZE)
+            || !end_offset.is_multiple_of(PAGE_SIZE)
         {
             return Err(MemoryError::UnalignedProtection);
         }
@@ -895,7 +895,7 @@ impl GuestMemory {
 
         let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
         let end = address.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
-        if address % PAGE_SIZE as u64 != 0 || size % PAGE_SIZE != 0 {
+        if !address.is_multiple_of(PAGE_SIZE as u64) || !size.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::UnalignedProtection);
         }
 
@@ -907,7 +907,7 @@ impl GuestMemory {
         if region.thread_local_page {
             return Err(MemoryError::PermissionLocked);
         }
-        if base % PAGE_SIZE as u64 != 0 {
+        if !base.is_multiple_of(PAGE_SIZE as u64) {
             return Err(MemoryError::UnalignedProtection);
         }
 
@@ -916,8 +916,8 @@ impl GuestMemory {
         let end_offset = start_offset.checked_add(size)
             .ok_or(MemoryError::AddressOverflow)?;
         if end_offset > region.size
-            || start_offset % PAGE_SIZE != 0
-            || end_offset % PAGE_SIZE != 0
+            || !start_offset.is_multiple_of(PAGE_SIZE)
+            || !end_offset.is_multiple_of(PAGE_SIZE)
         {
             return Err(MemoryError::UnalignedProtection);
         }
@@ -1380,7 +1380,7 @@ impl GuestMemory {
     /// Zero and free one TLR. Its page is unmapped only when all eight slots
     /// have been released, matching the native page-granular backing model.
     pub fn release_thread_local_region(&mut self, address: u64) -> Result<(), MemoryError> {
-        if address % THREAD_LOCAL_REGION_SIZE as u64 != 0 {
+        if !address.is_multiple_of(THREAD_LOCAL_REGION_SIZE as u64) {
             return Err(MemoryError::InvalidInput);
         }
         let page_base = address & !(PAGE_SIZE as u64 - 1);
@@ -1388,7 +1388,7 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AddressOverflow)?;
         let slot = offset / THREAD_LOCAL_REGION_SIZE;
         if slot >= THREAD_LOCAL_REGIONS_PER_PAGE
-            || offset % THREAD_LOCAL_REGION_SIZE != 0
+            || !offset.is_multiple_of(THREAD_LOCAL_REGION_SIZE)
         {
             return Err(MemoryError::InvalidInput);
         }
