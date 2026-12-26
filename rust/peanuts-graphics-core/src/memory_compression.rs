@@ -610,7 +610,7 @@ mod tests {
         let mut store = ColdBlobStore::new(1024).unwrap();
         let raw = vec![0x22; 4096];
         store.compress_lz4(9, &raw, 1, &codec).unwrap();
-        assert_eq!(store.recompress_idle_zstd(10, 5, 4, 1, &codec).unwrap(), 1);
+        assert_eq!(store.recompress_idle_zstd(10, 5, 4, 0, &codec).unwrap(), 1);
         assert_eq!(store.stats().zstd_entries, 1);
         assert_eq!(store.restore(9, &codec).unwrap(), raw);
     }
