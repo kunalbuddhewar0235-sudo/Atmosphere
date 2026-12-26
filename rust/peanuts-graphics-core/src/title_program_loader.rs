@@ -754,6 +754,8 @@ pub fn inspect_title_program_readiness_xci_json(
 /// Production Program NCA loader. The default API name is deliberately
 /// fail-closed: NCA Sign1, FsHeader SHA-256, and the ExeFS integrity tree
 /// must all pass before the NSO mapper can create guest-memory mappings.
+// Authenticated loader keeps each trust input and content selector explicit at the security boundary.
+#[allow(clippy::too_many_arguments)]
 pub fn load_program_nso_from_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
