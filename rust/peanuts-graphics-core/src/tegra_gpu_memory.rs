@@ -726,23 +726,58 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
 
     /// Cancel a prepared (not submitted) workload and release its resource pins.
     pub fn cancel_submission(&self, serial: u64) -> Result<u64, GpuMemoryError<B::Error>> {
+        self.cancel_submission_with(serial, |tracker, serial| tracker.cancel(serial))
+    }
+
+    /// Keep the resource pin and serial ledgers transactional. Rust tracker
+    /// cancellation can fail while reserving an out-of-order completion gap;
+    /// therefore unpin first, then restore the allocation-free registry pins
+    /// if the tracker refuses the cancellation. This also makes retry safe.
+    fn cancel_submission_with(
+        &self,
+        serial: u64,
+        cancel_tracker: impl FnOnce(&SubmissionTracker, u64) -> Result<u64, i32>,
+    ) -> Result<u64, GpuMemoryError<B::Error>> {
         let mut state = self.lock();
-        let watermark;
         {
-            let state_ref = &mut *state;
-            let (allocations, submissions) = (&mut state_ref.allocations, &mut state_ref.submissions);
-            let record = submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?;
+            let record = state.submissions.get(&serial)
+                .ok_or(GpuMemoryError::SubmissionNotFound)?;
             if record.committed {
                 return Err(GpuMemoryError::SubmissionAlreadyCommitted);
             }
-            watermark = self.submission_tracker.cancel(serial)
-                .map_err(GpuMemoryError::SubmissionTracker)?;
+
             let unpin = self.resource_registry.unpin_many(
                 &record.resource_ids, PIN_KIND_IN_FLIGHT,
             );
             if unpin != crate::resource_registry::STATUS_OK {
                 return Err(GpuMemoryError::ResourceRegistry(unpin));
             }
+        }
+
+        let watermark = match cancel_tracker(&self.submission_tracker, serial) {
+            Ok(watermark) => watermark,
+            Err(status) => {
+                // pin_many is allocation-free and validates the full batch
+                // before changing any count, so this restores the exact state
+                // when cancellation fails (including metadata-allocation OOM).
+                let record = state.submissions.get(&serial)
+                    .ok_or(GpuMemoryError::SubmissionNotFound)?;
+                let rollback = self.resource_registry.pin_many(
+                    &record.resource_ids, PIN_KIND_IN_FLIGHT,
+                );
+                if rollback != crate::resource_registry::STATUS_OK {
+                    return Err(GpuMemoryError::ResourceRegistry(rollback));
+                }
+                return Err(GpuMemoryError::SubmissionTracker(status));
+            }
+        };
+
+        {
+            let state_ref = &mut *state;
+            let (allocations, submissions) =
+                (&mut state_ref.allocations, &mut state_ref.submissions);
+            let record = submissions.get(&serial)
+                .ok_or(GpuMemoryError::SubmissionNotFound)?;
             for id in &record.resource_ids {
                 if let Some(allocation) = allocations.get_mut(id) {
                     allocation.pending_gpu_access_serials.remove(&serial);
@@ -1161,6 +1196,32 @@ mod tests {
 
         manager.release(first).unwrap();
         assert_eq!(manager.stats().used_bytes, 0);
+        assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
+    fn cancel_submission_restores_resource_pins_when_tracker_cancel_fails() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        let identity = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        manager.prepare_submission(&submission(1, vec![identity.resource_id]), &[]).unwrap();
+
+        // Simulate the tracker's fallible out-of-order completion-ledger reserve
+        // failing after the registry has atomically released the in-flight pin.
+        assert_eq!(
+            manager.cancel_submission_with(1, |_tracker, _serial| {
+                Err(crate::submission_tracker::STATUS_ALLOCATION_FAILURE)
+            }),
+            Err(GpuMemoryError::SubmissionTracker(
+                crate::submission_tracker::STATUS_ALLOCATION_FAILURE
+            ))
+        );
+
+        // A retry must still own exactly one in-flight pin; otherwise this
+        // second cancellation fails with PIN_NOT_HELD or double-unpins.
+        manager.cancel_submission(1).unwrap();
+        manager.release(identity).unwrap();
+        assert_eq!(manager.stats().allocation_count, 0);
         assert_eq!(backend.allocation_count(), 0);
     }
 
