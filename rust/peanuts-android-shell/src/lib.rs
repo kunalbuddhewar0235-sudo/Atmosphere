@@ -23,7 +23,7 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, attach_title_audio_sink, clear_title_hid_touches,
-    guest_memory_committed_bytes,
+    guest_memory_committed_bytes, set_guest_memory_backing_budget,
     detach_title_audio_sink, last_session_error, run_title_session_slice, stop_title_session,
     write_title_guest_render_target_readbacks, AndroidTitleSessionDrawBackend,
 };
@@ -75,7 +75,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use peanuts_graphics_core::memory_pools::{
-    application_gpu_backing_limit_bytes, calculate_memory_pool_plan, MemoryPoolSample,
+    application_cpu_backing_limit_bytes, application_gpu_backing_limit_bytes,
+    calculate_memory_pool_plan, MemoryPoolSample,
     RENDERER_STAGING_RESERVE_BYTES,
 };
 
@@ -981,22 +982,47 @@ fn release_owned_title_session(reason: Option<String>) {
 }
 
 #[cfg(target_os = "android")]
-fn refresh_gpu_backing_budget(active: &mut ActiveVulkanWindow, session_handle: u64) {
+fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64) {
     let plan = calculate_memory_pool_plan(current_memory_pool_sample(), true);
-    let cpu_committed_bytes = guest_memory_committed_bytes(session_handle).unwrap_or(0);
-    let requested = application_gpu_backing_limit_bytes(
+    let gpu_committed_bytes = gpu.guest_gpu_memory_used_bytes().unwrap_or(0);
+    let requested_cpu = application_cpu_backing_limit_bytes(
         plan,
-        cpu_committed_bytes,
+        gpu_committed_bytes,
         RENDERER_STAGING_RESERVE_BYTES,
     );
-    if let Some(applied) = active._gpu.set_guest_gpu_memory_budget(requested) {
-        if applied < requested {
+    let committed_cpu_bytes = match set_guest_memory_backing_budget(session_handle, requested_cpu) {
+        Ok((_, applied, committed)) => {
+            if applied < requested_cpu {
+                push_shell_log(
+                    false,
+                    format!(
+                        "CPU guest backing held at {} MiB ({} MiB committed; Vulkan owns {} MiB)",
+                        applied / (1024 * 1024),
+                        committed / (1024 * 1024),
+                        gpu_committed_bytes / (1024 * 1024),
+                    ),
+                );
+            }
+            committed
+        }
+        Err(status) => {
+            push_shell_log(true, format!("Unable to refresh CPU guest backing limit: status {status}"));
+            guest_memory_committed_bytes(session_handle).unwrap_or(0)
+        }
+    };
+    let requested_gpu = application_gpu_backing_limit_bytes(
+        plan,
+        committed_cpu_bytes,
+        RENDERER_STAGING_RESERVE_BYTES,
+    );
+    if let Some(applied) = gpu.set_guest_gpu_memory_budget(requested_gpu) {
+        if applied < requested_gpu {
             push_shell_log(
                 false,
                 format!(
-                    "GPU backing constrained to {} MiB after {} MiB CPU commitment",
+                    "GPU guest backing held at {} MiB ({} MiB CPU committed)",
                     applied / (1024 * 1024),
-                    cpu_committed_bytes / (1024 * 1024),
+                    committed_cpu_bytes / (1024 * 1024),
                 ),
             );
         }
@@ -1009,9 +1035,10 @@ fn step_owned_title_session(active: &mut ActiveVulkanWindow) {
     if handle == 0 || SHELL_PAUSED.load(Ordering::Acquire) {
         return;
     }
+    refresh_shared_backing_budgets(&active._gpu, handle);
     match run_title_session_slice(handle, SHELL_SLICE_INSTRUCTION_BUDGET) {
         Ok(outcome) => {
-            refresh_gpu_backing_budget(active, handle);
+            refresh_shared_backing_budgets(&active._gpu, handle);
             if let Ok(mut t) = telemetry().lock() {
                 t.slices_completed = outcome.slices_completed;
             }
