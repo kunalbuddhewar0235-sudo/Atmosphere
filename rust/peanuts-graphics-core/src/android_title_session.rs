@@ -789,6 +789,8 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
         fail_title_gpu_submissions(session_handle, submission_ids)
     }
 
+    // Keep fetch_update for the crate's Rust 1.89 MSRV.
+    #[allow(deprecated)]
     fn on_frame_presented(&mut self, session_handle: u64) {
         if let Err(status) = signal_title_vi_vsync(session_handle) {
             record_session_error(format!(
