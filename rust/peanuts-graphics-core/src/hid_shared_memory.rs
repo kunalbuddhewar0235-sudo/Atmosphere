@@ -194,14 +194,6 @@ impl HidSharedMemory {
         ]
     }
 
-    fn npad_full_key_ring(&self) -> usize {
-        Self::npad_full_key_ring_for_index(self.npad_state_index)
-    }
-
-    fn npad_system_ext_ring(&self) -> usize {
-        Self::npad_system_ext_ring_for_index(self.npad_state_index)
-    }
-
     pub fn set_touch_resolution(&mut self, width: u32, height: u32) -> bool {
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return false;
