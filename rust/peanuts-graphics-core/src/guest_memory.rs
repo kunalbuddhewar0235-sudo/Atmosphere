@@ -2319,7 +2319,7 @@ mod tests {
 
     
 
-        #[test]
+    #[test]
     fn guest_memory_enforces_the_device_hard_cap_without_eager_commitment() {
         let memory = GuestMemory::new(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES).unwrap();
         assert_eq!(memory.budget_bytes(), MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
@@ -2331,9 +2331,7 @@ mod tests {
         ));
     }
 
-#[test]
-    
-
+    #[test]
     fn maps_reads_writes_and_enforces_permissions() {
         let mut memory = GuestMemory::new(8192).unwrap();
         memory.map(0x1000, 4096, Permissions::READ_WRITE, None).unwrap();
