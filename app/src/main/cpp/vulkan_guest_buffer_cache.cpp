@@ -462,8 +462,12 @@ void GuestBufferCache::destroyCandidateLocked(
                 } else {
                     ++deviceLifetime_->rustReleaseFailures;
                     try {
-                        deviceLifetime_->orphanedRustAllocations.emplace_back(
-                            buffer.rustAllocation, accountingId);
+                        deviceLifetime_->orphanedRustAllocations.push_back({
+                            buffer.rustAllocation,
+                            accountingId,
+                            buffer.titleSessionHandle,
+                            buffer.applicationPoolLeaseHandle,
+                        });
                     } catch (const std::bad_alloc&) {
                         // Keep a tracked accounting pin until the cache context
                         // is abandoned at VkDevice teardown.
@@ -480,6 +484,12 @@ void GuestBufferCache::destroyCandidateLocked(
         } else if (accountingId != 0) {
             (void)memoryManager_->setPinned(accountingId, true);
         }
+        if ((released || deviceRetired) &&
+            buffer.titleSessionHandle != 0 &&
+            buffer.applicationPoolLeaseHandle != 0) {
+            (void)peanuts_title_session_release_memory_pool_lease(
+                buffer.titleSessionHandle, buffer.applicationPoolLeaseHandle);
+        }
         buffer = {};
         return;
     }
@@ -487,23 +497,35 @@ void GuestBufferCache::destroyCandidateLocked(
 }
 
 void GuestBufferCache::retryOrphanedRustAllocationsLocked() {
-    std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
-    if (!deviceLifetime_->alive ||
-        deviceLifetime_->rustMemoryContext == nullptr ||
-        deviceLifetime_->orphanedRustAllocations.empty()) {
-        return;
+    std::vector<DeviceLifetime::OrphanedRustAllocation> released;
+    {
+        std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+        if (!deviceLifetime_->alive ||
+            deviceLifetime_->rustMemoryContext == nullptr ||
+            deviceLifetime_->orphanedRustAllocations.empty()) {
+            return;
+        }
+        auto& orphaned = deviceLifetime_->orphanedRustAllocations;
+        auto it = orphaned.begin();
+        while (it != orphaned.end()) {
+            const int32_t status = peanuts_rust_gpu_memory_release(
+                deviceLifetime_->rustMemoryContext, &it->allocation);
+            if (status == 0) {
+                released.push_back(*it);
+                it = orphaned.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
-    auto& orphaned = deviceLifetime_->orphanedRustAllocations;
-    auto it = orphaned.begin();
-    while (it != orphaned.end()) {
-        const int32_t status = peanuts_rust_gpu_memory_release(
-            deviceLifetime_->rustMemoryContext, &it->first);
-        if (status == 0) {
-            if (it->second != 0)
-                (void)memoryManager_->forget(it->second);
-            it = orphaned.erase(it);
-        } else {
-            ++it;
+    for (const auto& allocation : released) {
+        if (allocation.accountingId != 0)
+            (void)memoryManager_->forget(allocation.accountingId);
+        if (allocation.titleSessionHandle != 0 &&
+            allocation.applicationPoolLeaseHandle != 0) {
+            (void)peanuts_title_session_release_memory_pool_lease(
+                allocation.titleSessionHandle,
+                allocation.applicationPoolLeaseHandle);
         }
     }
 }
