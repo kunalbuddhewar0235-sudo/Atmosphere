@@ -2,7 +2,7 @@
 //!
 //! Command IDs and request/response layouts are verified directly against
 //! public ISC-licensed `switchbrew/libnx/nx/source/services/fs.c` and `fs.h`:
-//! - `fsp-srv`: `1` `SetCurrentProcess`, `200` `OpenDataStorageByCurrentProcess`.
+//! - `fsp-srv`: `1` `SetCurrentProcess`, `200` `OpenDataStorageByCurrentProcess`, `202` `OpenDataStorageByDataId(storage_id, data_id)`.
 //! - `IStorage`: `0` `Read(s64 offset, u64 size)`, `4` `GetSize(out s64)`.
 //! - `IFileSystem`: `7` `GetEntryType`, `8` `OpenFile`, `9` `OpenDirectory`.
 //! - `IFile`: `0` `Read`, `1` `Write`, `2` `Flush`, `4` `GetSize`.
@@ -30,6 +30,7 @@ pub const RESULT_FS_OUT_OF_RANGE: u64 = horizon_result(FS_MODULE, 6002);
 // Verified libnx `fs.c` command IDs.
 pub const FSP_CMD_SET_CURRENT_PROCESS: u32 = 1;
 pub const FSP_CMD_OPEN_DATA_STORAGE_BY_CURRENT_PROCESS: u32 = 200;
+pub const FSP_CMD_OPEN_DATA_STORAGE_BY_DATA_ID: u32 = 202;
 
 pub const ISTORAGE_CMD_READ: u32 = 0;
 pub const ISTORAGE_CMD_GET_SIZE: u32 = 4;
@@ -141,6 +142,45 @@ impl FspServiceState {
             MountedFileSystem::RomFs(reader) => reader.total_len(),
             MountedFileSystem::Composed(mounted) => mounted.base_reader().total_len(),
         })
+    }
+
+    fn dlc_storage_reader(&self, data_id: u64) -> Option<&Arc<RomFsReader>> {
+        match self.romfs.as_ref()? {
+            MountedFileSystem::Composed(mounted) => mounted.dlc_reader_by_title_id(data_id),
+            MountedFileSystem::RomFs(_) => None,
+        }
+    }
+
+    /// Whether an already-authenticated DLC RomFS can satisfy FSP command 202.
+    /// Imported packages are virtualized independent of their original storage
+    /// location, but invalid NcmStorageId values and foreign title IDs fail closed.
+    pub fn can_open_data_storage_by_data_id(&self, storage_id: u8, data_id: u64) -> bool {
+        (1..=6).contains(&storage_id) && self.dlc_storage_reader(data_id).is_some()
+    }
+
+    pub fn data_storage_size(&self, data_id: Option<u64>) -> Option<u64> {
+        match data_id {
+            None => self.romfs_storage_size(),
+            Some(id) => self.dlc_storage_reader(id).map(|reader| reader.total_len()),
+        }
+    }
+
+    pub fn read_data_storage(
+        &self,
+        data_id: Option<u64>,
+        offset: i64,
+        out: &mut [u8],
+    ) -> Result<(), u64> {
+        let Some(data_id) = data_id else {
+            return self.read_romfs_storage(offset, out);
+        };
+        if offset < 0 || out.len() > MAX_ROMFS_READ_BYTES {
+            return Err(RESULT_FS_OUT_OF_RANGE);
+        }
+        let reader = self.dlc_storage_reader(data_id)
+            .ok_or(RESULT_FS_TARGET_NOT_FOUND)?;
+        reader.read_storage_at(offset as u64, out)
+            .map_err(|_| RESULT_FS_OUT_OF_RANGE)
     }
 
     pub fn read_romfs_storage(&self, offset: i64, out: &mut [u8]) -> Result<(), u64> {
@@ -261,6 +301,7 @@ fn map_layered_error(error: LayeredFsError) -> u64 {
 
 pub const fn abi_self_check() -> bool {
     FSP_CMD_OPEN_DATA_STORAGE_BY_CURRENT_PROCESS == 200
+        && FSP_CMD_OPEN_DATA_STORAGE_BY_DATA_ID == 202
         && ISTORAGE_CMD_READ == 0
         && ISTORAGE_CMD_GET_SIZE == 4
 }
@@ -328,6 +369,34 @@ mod mounted_title_tests {
         assert_eq!(read_all(&fsp, dlc_file), b"dlc-only");
         fsp.close_file(dlc_file);
         assert_eq!(fsp.open_dlc_file(13, "aoc.bin"), Err(RESULT_FS_PATH_NOT_FOUND));
+    }
+
+    #[test]
+    fn fsp_opens_authenticated_dlc_storage_by_data_title_id() {
+        use crate::romfs::build_test_romfs;
+
+        let base_title_id = 0x0100_0000_0000_0000;
+        let dlc_index = 12;
+        let dlc_title_id = base_title_id + crate::title_catalog::TITLE_ID_DLC_BASE_OFFSET
+            + dlc_index as u64;
+        let base = reader(&[("base.bin", b"base")]);
+        let dlc_bytes = build_test_romfs(&[("dlc.bin", b"verified-dlc-storage")]);
+        let dlc = Arc::new(RomFsReader::open(Arc::new(dlc_bytes.clone())).unwrap());
+
+        let mut fsp = FspServiceState::new();
+        fsp.romfs = Some(MountedFileSystem::RomFs((*base).clone()));
+        fsp.attach_verified_dlc_reader(base_title_id, dlc_index, dlc).unwrap();
+
+        assert!(fsp.can_open_data_storage_by_data_id(4, dlc_title_id));
+        assert!(fsp.can_open_data_storage_by_data_id(6, dlc_title_id));
+        assert!(!fsp.can_open_data_storage_by_data_id(0, dlc_title_id));
+        assert!(!fsp.can_open_data_storage_by_data_id(4, dlc_title_id + 1));
+        assert!(!fsp.can_open_data_storage_by_data_id(4, dlc_title_id + 0x1000));
+        assert_eq!(fsp.data_storage_size(Some(dlc_title_id)), Some(dlc_bytes.len() as u64));
+
+        let mut actual = vec![0u8; 32];
+        fsp.read_data_storage(Some(dlc_title_id), 0, &mut actual).unwrap();
+        assert_eq!(actual, dlc_bytes[..32]);
     }
 
     #[test]
