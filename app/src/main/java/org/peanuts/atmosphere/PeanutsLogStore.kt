@@ -1,6 +1,7 @@
 package org.peanuts.atmosphere
 
 import android.content.Context
+import android.app.ActivityManager
 import android.os.Build
 import android.util.Log
 import org.peanuts.atmosphere.graphics.NativeVulkanProbe
@@ -39,13 +40,39 @@ object PeanutsLogStore {
             runCatching {
                 val dir = File(appFilesDir ?: context.filesDir, "logs")
                 dir.mkdirs()
-                File(dir, CRASH_FILE_NAME).writeText("[${now()}] $entry\n")
+                val crashText = "[${now()}] $entry\n"
+                val crashLimit = dynamicCrashBufferBytes(context)
+                File(dir, CRASH_FILE_NAME).writeText(boundedUtf8Tail(crashText, crashLimit))
             }
             previous?.uncaughtException(thread, error)
         }
     }
 
     private fun now(): String = synchronized(timeFormat) { timeFormat.format(Date()) }
+
+    private const val MIN_CRASH_BUFFER_BYTES = 64 * 1024
+    private const val MAX_CRASH_BUFFER_BYTES = 512 * 1024
+
+    private fun dynamicCrashBufferBytes(context: Context): Int {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            ?: return MIN_CRASH_BUFFER_BYTES
+        val memory = ActivityManager.MemoryInfo()
+        return runCatching {
+            manager.getMemoryInfo(memory)
+            if (memory.lowMemory) return@runCatching MIN_CRASH_BUFFER_BYTES
+            val safeAvailable = (memory.availMem - memory.threshold).coerceAtLeast(0L)
+            (safeAvailable / 2048L).toInt().coerceIn(MIN_CRASH_BUFFER_BYTES, MAX_CRASH_BUFFER_BYTES)
+        }.getOrDefault(MIN_CRASH_BUFFER_BYTES)
+    }
+
+    private fun boundedUtf8Tail(text: String, maximumBytes: Int): String {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= maximumBytes) return text
+        var start = bytes.size - maximumBytes
+        while (start < bytes.size && (bytes[start].toInt() and 0xC0) == 0x80) start++
+        return "[crash trace truncated to the last $maximumBytes UTF-8 bytes]\\n" +
+            String(bytes, start, bytes.size - start, Charsets.UTF_8)
+    }
 
     fun info(message: String) {
         append("I", message)
