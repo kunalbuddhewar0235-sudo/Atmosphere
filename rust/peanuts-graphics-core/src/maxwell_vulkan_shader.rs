@@ -5,6 +5,7 @@
 //! swapchains, or perform a dispatch. It keeps Vulkan handle ownership explicit.
 
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
+use crate::memory_pools::MemoryPoolError;
 use core::ffi::c_void;
 use core::ptr;
 
@@ -44,6 +45,8 @@ pub enum VulkanShaderModuleError {
     InvalidSpirv(SpirvEmitError),
     DriverError(VkResult),
     NullShaderModule,
+    MemoryPool(MemoryPoolError),
+    CacheAllocationFailure,
 }
 
 /// Creates a Vulkan shader module. The supplied VkDevice and PFN must belong to

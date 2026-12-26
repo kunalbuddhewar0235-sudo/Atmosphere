@@ -244,6 +244,10 @@ pub enum MemoryPoolError {
 struct PoolState {
     limits: [u64; 3],
     used: [u64; 3],
+    /// Application usage from the guest CPU and primary Tegra buffer backend.
+    application_backing_bytes: u64,
+    /// Additional Application allocations with independent RAII lifetimes.
+    application_reserved_bytes: u64,
     borrowed: [u64; 3],
     temporary_borrowed: u64,
     temporary_borrow_limit: u64,
@@ -350,6 +354,48 @@ pub fn set_active_application_usage(
         .transpose()
 }
 
+/// Reserve memory in the active process-wide pool. `Ok(None)` means Android
+/// has not supplied a valid memory sample; a configured limit is enforced.
+pub fn reserve_active_memory_pool(
+    pool: MemoryPoolKind,
+    bytes: u64,
+) -> Result<Option<MemoryPoolLease>, MemoryPoolError> {
+    if bytes == 0 { return Err(MemoryPoolError::InvalidConfiguration); }
+    let manager = active_memory_pool_manager_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .cloned();
+    manager.map(|manager| manager.reserve(pool, bytes)).transpose()
+}
+
+/// Keep a persistent allocation lease synchronized with the current active
+/// manager. A new Android sample reuses the same state; after a low-memory
+/// disable/re-enable transition the lease is rebound to the new manager.
+pub fn resize_active_memory_pool_lease(
+    lease: &mut Option<MemoryPoolLease>,
+    pool: MemoryPoolKind,
+    bytes: u64,
+) -> Result<(), MemoryPoolError> {
+    if bytes == 0 { lease.take(); return Ok(()); }
+    let manager = active_memory_pool_manager_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .cloned();
+    let Some(manager) = manager else { lease.take(); return Ok(()); };
+    match lease.as_mut() {
+        Some(current) if Arc::ptr_eq(&current.state, &manager.state) && current.pool == pool => {
+            current.resize(bytes)
+        }
+        _ => {
+            lease.take();
+            *lease = Some(manager.reserve(pool, bytes)?);
+            Ok(())
+        }
+    }
+}
+
 impl MemoryPoolManager {
     pub fn new(plan: MemoryPoolPlan) -> Result<Self, MemoryPoolError> {
         if plan.status != MemoryPoolPlanStatus::Ready.code()
@@ -373,6 +419,8 @@ impl MemoryPoolManager {
                 // mod staging and temporary loans. The remaining 32 MiB is the
                 // bounded mod/asset heap plus the 10 MiB temporary loan ceiling.
                 used: [0, 0, SYSTEM_BASE_RESERVED_BYTES],
+                application_backing_bytes: 0,
+                application_reserved_bytes: 0,
                 borrowed: [0; 3],
                 temporary_borrowed: 0,
                 temporary_borrow_limit: plan.temporary_borrow_limit_bytes,
@@ -398,9 +446,6 @@ impl MemoryPoolManager {
         if bytes == 0 {
             return Err(MemoryPoolError::InvalidConfiguration);
         }
-        if pool == MemoryPoolKind::Application {
-            return Err(MemoryPoolError::InvalidPool);
-        }
         let mut state = self.lock();
         let index = pool.index();
         let available = state.limits[index].saturating_sub(state.used[index]);
@@ -411,9 +456,17 @@ impl MemoryPoolManager {
                 available_bytes: available,
             });
         }
-        state.used[index] = state.used[index]
+        let next_used = state.used[index]
             .checked_add(bytes)
             .ok_or(MemoryPoolError::CounterOverflow)?;
+        let next_application_reserved = if pool == MemoryPoolKind::Application {
+            Some(state.application_reserved_bytes.checked_add(bytes)
+                .ok_or(MemoryPoolError::CounterOverflow)?)
+        } else { None };
+        state.used[index] = next_used;
+        if let Some(reserved) = next_application_reserved {
+            state.application_reserved_bytes = reserved;
+        }
         Ok(MemoryPoolLease {
             state: Arc::clone(&self.state),
             pool,
@@ -484,18 +537,22 @@ impl MemoryPoolManager {
         })
     }
 
-    /// Synchronize Application usage from GuestMemory, its sole backing allocator.
+    /// Synchronize the shared Application backing baseline with the guest CPU
+    /// and Tegra buffer allocators without overwriting auxiliary RAII leases.
     pub fn set_application_usage(&self, committed_guest_bytes: u64) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
         let mut state = self.lock();
         let index = MemoryPoolKind::Application.index();
-        if committed_guest_bytes > state.limits[index] {
+        let combined = committed_guest_bytes.checked_add(state.application_reserved_bytes)
+            .ok_or(MemoryPoolError::CounterOverflow)?;
+        if combined > state.limits[index] {
             return Err(MemoryPoolError::PoolLimitExceeded {
                 pool: MemoryPoolKind::Application,
-                requested_bytes: committed_guest_bytes,
+                requested_bytes: combined,
                 available_bytes: state.limits[index],
             });
         }
-        state.used[index] = committed_guest_bytes;
+        state.application_backing_bytes = committed_guest_bytes;
+        state.used[index] = combined;
         Ok(state.snapshot())
     }
 
@@ -561,6 +618,42 @@ pub struct MemoryPoolLease {
 impl MemoryPoolLease {
     pub const fn pool(&self) -> MemoryPoolKind { self.pool }
     pub const fn bytes(&self) -> u64 { self.bytes }
+
+    /// Resize a normal reservation while preserving its pool charge. Borrow
+    /// leases are fixed-size so a temporary loan cannot exceed its ceiling.
+    pub fn resize(&mut self, bytes: u64) -> Result<(), MemoryPoolError> {
+        if self.borrowed || bytes == 0 { return Err(MemoryPoolError::InvalidConfiguration); }
+        let mut state = self.state.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = self.pool.index();
+        if bytes > self.bytes {
+            let additional = bytes - self.bytes;
+            let available = state.limits[index].saturating_sub(state.used[index]);
+            if additional > available {
+                return Err(MemoryPoolError::PoolLimitExceeded {
+                    pool: self.pool,
+                    requested_bytes: additional,
+                    available_bytes: available,
+                });
+            }
+            let next_used = state.used[index].checked_add(additional)
+                .ok_or(MemoryPoolError::CounterOverflow)?;
+            let next_reserved = if self.pool == MemoryPoolKind::Application {
+                Some(state.application_reserved_bytes.checked_add(additional)
+                    .ok_or(MemoryPoolError::CounterOverflow)?)
+            } else { None };
+            state.used[index] = next_used;
+            if let Some(reserved) = next_reserved { state.application_reserved_bytes = reserved; }
+        } else {
+            let released = self.bytes - bytes;
+            state.used[index] = state.used[index].saturating_sub(released);
+            if self.pool == MemoryPoolKind::Application {
+                state.application_reserved_bytes = state.application_reserved_bytes.saturating_sub(released);
+            }
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
 }
 
 impl Drop for MemoryPoolLease {
@@ -569,6 +662,9 @@ impl Drop for MemoryPoolLease {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let index = self.pool.index();
         state.used[index] = state.used[index].saturating_sub(self.bytes);
+        if self.pool == MemoryPoolKind::Application && !self.borrowed {
+            state.application_reserved_bytes = state.application_reserved_bytes.saturating_sub(self.bytes);
+        }
         if self.borrowed {
             state.borrowed[index] = state.borrowed[index].saturating_sub(self.bytes);
             state.temporary_borrowed =
@@ -576,6 +672,13 @@ impl Drop for MemoryPoolLease {
         }
     }
 }
+
+impl PartialEq for MemoryPoolLease {
+    fn eq(&self, other: &Self) -> bool {
+        self.pool == other.pool && self.bytes == other.bytes && self.borrowed == other.borrowed
+    }
+}
+impl Eq for MemoryPoolLease {}
 
 /// A scoped temporary loan. Dropping it returns the source pool's allowance.
 #[derive(Debug)]
@@ -867,18 +970,47 @@ mod tests {
     }
 
     #[test]
-    fn application_pool_usage_is_synchronized_from_guest_memory_only() {
+    fn application_backing_and_raii_allocations_share_one_limit() {
         let pools = manager();
-        assert_eq!(
-            pools.reserve(MemoryPoolKind::Application, MEMORY_POOL_PAGE_SIZE).err(),
-            Some(MemoryPoolError::InvalidPool),
-        );
-        let snapshot = pools.set_application_usage(8 * 1024 * 1024).unwrap();
-        assert_eq!(snapshot.application.used_bytes, 8 * 1024 * 1024);
+        let limit = pools.snapshot().application.limit_bytes;
+        pools.set_application_usage(limit - 8 * 1024 * 1024).unwrap();
+        let mut lease = pools.reserve(MemoryPoolKind::Application, 4 * 1024 * 1024).unwrap();
+        assert_eq!(pools.snapshot().application.used_bytes, limit - 4 * 1024 * 1024);
         assert!(matches!(
-            pools.set_application_usage(2 * 1024 * 1024 * 1024),
+            pools.reserve(MemoryPoolKind::Application, 8 * 1024 * 1024),
             Err(MemoryPoolError::PoolLimitExceeded { pool: MemoryPoolKind::Application, .. })
         ));
+        lease.resize(2 * 1024 * 1024).unwrap();
+        assert_eq!(pools.snapshot().application.used_bytes, limit - 6 * 1024 * 1024);
+        drop(lease);
+        assert_eq!(pools.snapshot().application.used_bytes, limit - 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn application_backing_refresh_preserves_outstanding_raii_leases() {
+        let pools = manager();
+        let lease = pools.reserve(MemoryPoolKind::Application, 8 * 1024 * 1024).unwrap();
+        let first = pools.set_application_usage(32 * 1024 * 1024).unwrap();
+        assert_eq!(first.application.used_bytes, 40 * 1024 * 1024);
+        let next = pools.set_application_usage(48 * 1024 * 1024).unwrap();
+        assert_eq!(next.application.used_bytes, 56 * 1024 * 1024);
+        drop(lease);
+        assert_eq!(pools.snapshot().application.used_bytes, 48 * 1024 * 1024);
+    }
+
+    #[test]
+    fn application_backing_refresh_rejects_overcommit_without_mutating_baseline() {
+        let pools = manager();
+        let limit = pools.snapshot().application.limit_bytes;
+        pools.set_application_usage(limit - 4 * 1024 * 1024).unwrap();
+        let lease = pools.reserve(MemoryPoolKind::Application, 4 * 1024 * 1024).unwrap();
+        assert!(matches!(
+            pools.set_application_usage(limit),
+            Err(MemoryPoolError::PoolLimitExceeded { pool: MemoryPoolKind::Application, .. })
+        ));
+        assert_eq!(pools.snapshot().application.used_bytes, limit);
+        drop(lease);
+        assert_eq!(pools.snapshot().application.used_bytes, limit - 4 * 1024 * 1024);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::maxwell_vulkan_shader::{
     VkDevice, VkShaderModule, VulkanShaderModuleError,
 };
 use crate::sha256::Sha256;
+use crate::memory_pools::{reserve_active_memory_pool, MemoryPoolKind, MemoryPoolLease};
 use core::marker::PhantomData;
 
 const CACHE_KEY_SCHEMA: u32 = 1;
@@ -18,6 +19,7 @@ struct Entry {
     digest: [u8; 32],
     words: Vec<u32>,
     module: OwnedVulkanShaderModule,
+    _pool_lease: Option<MemoryPoolLease>,
 }
 
 /// Owns shader modules created for exactly one Vulkan device.
@@ -72,11 +74,30 @@ impl DeviceShaderModuleCache {
             return Ok(entry.module.raw_handle());
         }
 
+        let cache_bytes = words.len().checked_mul(core::mem::size_of::<u32>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(VulkanShaderModuleError::CacheAllocationFailure)?;
+        let pool_lease = reserve_active_memory_pool(
+            MemoryPoolKind::System,
+            cache_bytes,
+        ).map_err(VulkanShaderModuleError::MemoryPool)?;
+        let mut stored_words = Vec::new();
+        stored_words.try_reserve_exact(words.len())
+            .map_err(|_| VulkanShaderModuleError::CacheAllocationFailure)?;
+        stored_words.extend_from_slice(words);
+        self.entries.try_reserve(1)
+            .map_err(|_| VulkanShaderModuleError::CacheAllocationFailure)?;
+
         let module = unsafe {
             OwnedVulkanShaderModule::create(self.device, self.create, self.destroy, spirv)?
         };
         let handle = module.raw_handle();
-        self.entries.push(Entry { digest, words: words.to_vec(), module });
+        self.entries.push(Entry {
+            digest,
+            words: stored_words,
+            module,
+            _pool_lease: pool_lease,
+        });
         Ok(handle)
     }
 

@@ -1149,9 +1149,11 @@ fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64
         }
     }
     let live_gpu_committed = gpu.guest_gpu_memory_used_bytes().unwrap_or(gpu_committed_bytes);
-    let application_used = committed_cpu_bytes
-        .saturating_add(live_gpu_committed)
-        .saturating_add(RENDERER_STAGING_RESERVE_BYTES);
+    // CPU guest pages and Tegra buffer backing are the baseline. The fixed
+    // renderer envelope is held back by both backing-budget calculations and
+    // is consumed only by the per-resource Application leases in the graphics
+    // staging and sampled-image paths; do not charge it twice here.
+    let application_used = committed_cpu_bytes.saturating_add(live_gpu_committed);
     if let Err(error) = set_active_application_usage(application_used) {
         push_shell_log(
             true,
