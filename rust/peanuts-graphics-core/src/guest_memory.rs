@@ -216,7 +216,6 @@ fn zstd_rle_decompress_page(input: &[u8], output: &mut [u8; PAGE_SIZE]) -> Resul
 
 fn compress_guest_page(
     page: &[u8; PAGE_SIZE],
-    zstd_compressor: &mut zstd_rs::Compressor,
 ) -> Result<Option<CompressedGuestPage>, MemoryError> {
     // Keep the tiny, standards-compliant Zstd RLE frame for constant pages.
     if let Some(bytes) = zstd_rle_compress_page(page) {
@@ -230,8 +229,7 @@ fn compress_guest_page(
     // when it produces a smaller complete frame; otherwise the lower-latency
     // LZ4 block remains the preferred representation.
     let lz4_bytes = lz4_compress_page(page)?;
-    let mut zstd_bytes = Vec::new();
-    zstd_compressor.compress(page, None, &mut zstd_bytes)
+    let zstd_bytes = rusty_zstd::compress(page, 1)
         .map_err(|_| MemoryError::InvalidInput)?;
     let (codec, bytes) = if zstd_bytes.len() < lz4_bytes.len() {
         (GuestPageCompressionCodec::ZstdFrame, zstd_bytes)
@@ -253,15 +251,12 @@ fn decompress_guest_page(
         GuestPageCompressionCodec::Lz4Block => lz4_decompress_page(&compressed.bytes, output),
         GuestPageCompressionCodec::ZstdRleFrame => zstd_rle_decompress_page(&compressed.bytes, output),
         GuestPageCompressionCodec::ZstdFrame => {
-            let mut decoder = zstd_rs::Decompressor::new();
-            let mut decoded = Vec::new();
-            let written = decoder.decompress(
+            let decoded = rusty_zstd::decompress_with_limit(
                 &compressed.bytes,
-                None,
+                rusty_zstd::DecompressOptions::default(),
                 PAGE_SIZE,
-                &mut decoded,
             ).map_err(|_| MemoryError::InvalidInput)?;
-            if written != PAGE_SIZE || decoded.len() != PAGE_SIZE {
+            if decoded.len() != PAGE_SIZE {
                 return Err(MemoryError::InvalidInput);
             }
             output.copy_from_slice(&decoded);
@@ -714,10 +709,7 @@ impl GuestMemory {
             .sum::<usize>();
         let mut seen = HashSet::<usize>::new();
         seen.try_reserve(maximum_slots).map_err(|_| MemoryError::AllocationFailure)?;
-        // Reuse the pure-Rust Zstd search tables across every page in this trim
-        // batch instead of allocating a compressor context per 4 KiB page.
-        let mut zstd_compressor = zstd_rs::Compressor::new(zstd_rs::CompressionConfig::FAST)
-            .map_err(|_| MemoryError::InvalidInput)?;
+        // rusty_zstd reuses its per-thread one-shot tables in std builds.
         let mut staged = Vec::<(usize, GuestBackingSlot, CompressedGuestPage)>::new();
         staged.try_reserve(maximum_slots).map_err(|_| MemoryError::AllocationFailure)?;
 
@@ -733,7 +725,7 @@ impl GuestMemory {
                 let compressed = {
                     let guard = slot.read().unwrap_or_else(|error| error.into_inner());
                     let Some(page) = guard.as_ref() else { continue; };
-                    compress_guest_page(page, &mut zstd_compressor)?
+                    compress_guest_page(page)?
                 };
                 if let Some(compressed) = compressed {
                     staged.push((identity, Arc::clone(slot), compressed));
@@ -3750,9 +3742,7 @@ mod tests {
         for (index, byte) in page.iter_mut().enumerate() {
             *byte = ((index / 64) % 7) as u8 ^ ((index % 13) as u8);
         }
-        let mut compressor = zstd_rs::Compressor::new(zstd_rs::CompressionConfig::FAST).unwrap();
-        let mut frame = Vec::new();
-        compressor.compress(&page, None, &mut frame).unwrap();
+        let frame = rusty_zstd::compress(&page, 1).unwrap();
         assert!(frame.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]));
         assert!(frame.len() < PAGE_SIZE);
         let compressed = CompressedGuestPage {

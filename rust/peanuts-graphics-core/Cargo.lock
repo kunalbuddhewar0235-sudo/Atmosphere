@@ -204,8 +204,8 @@ dependencies = [
  "aes",
  "ash",
  "rsa",
+ "rusty_zstd",
  "zeroize",
- "zstd-rs",
 ]
 
 [[package]]
@@ -255,6 +255,12 @@ dependencies = [
  "signature",
  "zeroize",
 ]
+
+[[package]]
+name = "rusty_zstd"
+version = "0.5.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36dab56cb89c1483150a1aee9db1c351da7012bb2dfc73798af577d1ff766ba7"
 
 [[package]]
 name = "serde"
@@ -344,9 +350,3 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
-
-[[package]]
-name = "zstd-rs"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41514ccc30389f95bb9e6ab6d5634f17121c7b4fead6722a5fceec1c7891d78f"

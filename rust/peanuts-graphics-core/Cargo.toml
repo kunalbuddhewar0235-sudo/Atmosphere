@@ -25,7 +25,7 @@ aes = { version = "0.9.4", features = ["zeroize"] }
 ash = { version = "0.38.0", default-features = false, features = ["debug", "std"] }
 rsa = { version = "0.10.0", default-features = false, features = ["getrandom"] }
 zeroize = "1.9.2"
-zstd-rs = { version = "0.1.0", default-features = false }
+rusty_zstd = "=0.5.8"
 
 [target.'cfg(target_os = "android")'.dependencies]
 ash = { version = "0.38.0", default-features = false, features = ["linked"] }
