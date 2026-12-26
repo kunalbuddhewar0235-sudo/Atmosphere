@@ -1612,7 +1612,7 @@ pub(crate) mod tests {
             ..AuthenticatedTitleRuntimeConfig::default()
         };
         let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program(
-            coordinator, token, loaded, &config,
+            coordinator, token, loaded, &config, None,
         ).unwrap();
 
         let nvmap_fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
