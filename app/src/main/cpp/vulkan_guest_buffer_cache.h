@@ -23,7 +23,7 @@ class GuestBufferCache {
 public:
     GuestBufferCache(VkInstance instance, VkPhysicalDevice physicalDevice,
                      VkDevice device,
-                     uint64_t maxBytes = kDefaultVramBudgetBytes,
+                     uint64_t maxBytes,
                      SharedVramMemoryManager memoryManager = {});
     GuestBufferCache(VkPhysicalDevice physicalDevice, VkDevice device,
                      uint64_t maxBytes = kDefaultVramBudgetBytes,
