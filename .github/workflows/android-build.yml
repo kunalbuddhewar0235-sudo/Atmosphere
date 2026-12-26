@@ -196,6 +196,11 @@ jobs:
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_updateAuthenticatedTitleHidTouch" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_removeAuthenticatedTitleHidInputDevice" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
           grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_clearAuthenticatedTitleHidTouches" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          # Keep the on-device Vulkan memory-pool reclamation diagnostic reachable
+          # from the Android launcher and ensure the Rust test implementation is linked.
+          grep -Fq "Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDeviceTest" "$TMP_DIR/libpeanuts_vulkan.symbols.txt"
+          "$LLVM_NM" --defined-only "$TMP_DIR/libpeanuts_vulkan.so" > "$TMP_DIR/libpeanuts_vulkan.all-symbols.txt"
+          grep -Fq "peanuts_rust_gpu_memory_run_reclamation_test" "$TMP_DIR/libpeanuts_vulkan.all-symbols.txt"
           # Verify Android will resolve the linked shell by basename, not by
           # the CMake build-tree path embedded by an unversioned imported DSO.
           "$LLVM_READelf" -d "$TMP_DIR/libpeanuts_vulkan.so" > "$TMP_DIR/libpeanuts_vulkan.dynamic.txt"
