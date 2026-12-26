@@ -99,6 +99,8 @@ pub trait LiveTitleDrawBackend {
 }
 
 #[derive(Default)]
+pub type PreparedLiveFrameBatch<'a> = (&'a StagedGraphicsDrawBatch, &'a [Option<StagedGuestDrawResources>], u64);
+
 pub struct LiveTitleFrameCoordinator {
     queued: Option<PendingTitleDrawSubmission>,
     in_flight: Option<InFlightTitleSubmissions>,
@@ -221,7 +223,7 @@ impl LiveTitleFrameCoordinator {
         limits: &GraphicsDeviceLimits,
         texture_caps: &TextureDeviceCapabilities,
         backend: &mut B,
-    ) -> Result<Option<(&StagedGraphicsDrawBatch, &[Option<StagedGuestDrawResources>], u64)>, LiveFrameCoordinatorError> {
+    ) -> Result<Option<PreparedLiveFrameBatch<'_>>, LiveFrameCoordinatorError> {
         let active = backend.active_session_handle();
         if let Some((session_handle, submission_ids)) = self.queued.as_ref()
             .filter(|queued| Some(queued.session_handle) != active)
