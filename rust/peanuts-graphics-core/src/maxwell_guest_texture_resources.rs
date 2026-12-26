@@ -59,7 +59,7 @@ pub enum GuestTextureResourceError<E> {
 
 fn descriptor_words(bytes: &[u8; 32]) -> [u32; 8] {
     let mut words = [0u32; 8];
-    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
+    for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<4>().0.iter()) {
         *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     words
