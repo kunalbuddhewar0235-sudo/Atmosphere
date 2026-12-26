@@ -2644,11 +2644,23 @@ mod tests {
 
     #[test]
     fn title_budget_matches_the_switch_standard_application_pool() {
-        assert_eq!(crate::guest_memory_budget::SWITCH_STANDARD_DRAM_BYTES, 4 * 1024 * 1024 * 1024);
-        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 3285 * 1024 * 1024);
-        assert_eq!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES, 3285 * 1024 * 1024);
+        assert_eq!(
+            crate::guest_memory_budget::SWITCH_STANDARD_DRAM_BYTES,
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
+            3285 * 1024 * 1024
+        );
+        assert_eq!(
+            DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
+            1024 * 1024 * 1024
+        );
+        assert_eq!(
+            crate::guest_memory_budget::DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES,
+            DEFAULT_GUEST_MEMORY_BUDGET_BYTES
+        );
         assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES % 4096, 0);
-        
     }
 
     #[test]
