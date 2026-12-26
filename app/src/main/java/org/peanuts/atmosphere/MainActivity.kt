@@ -126,6 +126,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var selectedTurnipLibraryName: String = ""
  @Volatile private var headerKeysRestorePermissionLost=false
  @Volatile private var authenticatedTitleSessionHandle=0L
+     activeTitleSessionTitleId=""
+ @Volatile private var activeTitleSessionTitleId:String=""
  @Volatile private var authenticatedTitleSessionStopRequested=false
  @Volatile private var authenticatedTitleSessionWorker:Thread?=null
  private var titleInputManager:InputManager?=null
@@ -2558,6 +2560,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    onClearModFolder={game->clearModFolderForGame(game)},
    onSelectCheatFile={game->openCheatFilePicker(game)},
    onClearCheatFile={game->clearCheatFileForGame(game)},
+   onPauseCheats={game->setActiveTitleCheatsPaused(game,true)},
+   onResumeCheats={game->setActiveTitleCheatsPaused(game,false)},
    onSelectPackage={
     val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
      addCategory(Intent.CATEGORY_OPENABLE)
@@ -4996,6 +5000,7 @@ private fun saveActivityLifecycleReport(){
      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
     NativeVulkanProbe.handOffTitleSessionToRustShell(createdHandle)
     authenticatedTitleSessionHandle=createdHandle
+    activeTitleSessionTitleId=cheatFileTitleIdForLaunch
     ""
    }catch(error:Exception){
     if(createdHandle>0L){
@@ -7526,6 +7531,39 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   runCatching{startActivityForResult(picker,9073)}.onFailure{error->
    pendingCheatFileTitleId=""
    showLaunchErrorDialog("Could Not Open Cheat File Picker",error.message?:error.javaClass.simpleName)
+  }
+ }
+
+ private fun setActiveTitleCheatsPaused(game:GameLibraryItem,paused:Boolean){
+  val requestedTitleId=normalizeModTitleId(game.titleId)
+  val activeTitleId=activeTitleSessionTitleId
+  val handle=authenticatedTitleSessionHandle
+  if(requestedTitleId==null||requestedTitleId!=activeTitleId||handle<=0L){
+   showLaunchErrorDialog(
+    "No Matching Active Game",
+    "Cheat pause controls only affect the currently running title. Launch this game first, then retry."
+   )
+   return
+  }
+  if(!NativeVulkanProbe.isLoaded){
+   showLaunchErrorDialog("Native Runtime Unavailable","The Rust runtime is not loaded, so cheat controls cannot reach the active title.")
+   return
+  }
+  runCatching{
+   JSONObject(NativeVulkanProbe.setAuthenticatedTitleCheatPaused(handle,paused))
+  }.onSuccess{report->
+   if(report.optBoolean("ok")){
+    val state=if(paused)"paused" else "resumed"
+    authenticatedTitleSessionStatus.text="Atmosphère cheats $state for active title $activeTitleId."
+    PeanutsLogStore.info("Atmosphère cheats $state for active title $activeTitleId")
+   }else{
+    showLaunchErrorDialog(
+     "Cheat Control Failed",
+     report.optString("stage","setCheatPaused")+" · "+report.optString("error",report.optString("status","unknown"))
+    )
+   }
+  }.onFailure{error->
+   showLaunchErrorDialog("Cheat Control Failed",error.message?:error.javaClass.simpleName)
   }
  }
 
