@@ -58,6 +58,7 @@ pub const TITLE_SESSION_NOT_FOUND: i32 = -10;
 pub const TITLE_SESSION_RUNTIME_FAILED: i32 = -11;
 pub const TITLE_SESSION_INVALID_BUDGET: i32 = -12;
 pub const TITLE_SESSION_INSUFFICIENT_MEMORY: i32 = -13;
+pub const TITLE_SESSION_BUSY: i32 = -14;
 
 pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
@@ -2231,6 +2232,9 @@ pub unsafe extern "C" fn peanuts_title_session_stop_and_release(
     let Some(session) = sessions.get_mut(&session_handle) else {
         return TITLE_SESSION_NOT_FOUND;
     };
+    if !session.pool_leases.is_empty() || !session.temporary_borrows.is_empty() {
+        return TITLE_SESSION_BUSY;
+    }
     match session.runtime.stop_and_release() {
         Ok(()) => {
             sessions.remove(&session_handle);
