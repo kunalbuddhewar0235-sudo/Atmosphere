@@ -246,6 +246,10 @@ struct PoolState {
     used: [u64; 3],
     /// Additional Application allocations with independent RAII lifetimes.
     application_reserved_bytes: u64,
+    /// Baseline Android UI artwork and menu-surface allocations.
+    applet_backing_bytes: u64,
+    /// Additional Applet allocations with independent RAII lifetimes.
+    applet_reserved_bytes: u64,
     borrowed: [u64; 3],
     temporary_borrowed: u64,
     temporary_borrow_limit: u64,
@@ -352,6 +356,21 @@ pub fn set_active_application_usage(
         .transpose()
 }
 
+/// Synchronize Android-owned Applet UI usage (menu allowance plus live bitmap
+/// allocations) while preserving independent Applet RAII leases.
+pub fn set_active_applet_usage(
+    committed_bytes: u64,
+) -> Result<Option<MemoryPoolSnapshot>, MemoryPoolError> {
+    let manager = active_memory_pool_manager_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .cloned();
+    manager
+        .map(|manager| manager.set_applet_usage(committed_bytes))
+        .transpose()
+}
+
 /// Reserve memory in the active process-wide pool. `Ok(None)` means Android
 /// has not supplied a valid memory sample; a configured limit is enforced.
 pub fn reserve_active_memory_pool(
@@ -421,6 +440,8 @@ impl MemoryPoolManager {
                 // bounded mod/asset heap plus the 10 MiB temporary loan ceiling.
                 used: [0, 0, SYSTEM_BASE_RESERVED_BYTES],
                 application_reserved_bytes: 0,
+                applet_backing_bytes: 0,
+                applet_reserved_bytes: 0,
                 borrowed: [0; 3],
                 temporary_borrowed: 0,
                 temporary_borrow_limit: plan.temporary_borrow_limit_bytes,
@@ -459,14 +480,17 @@ impl MemoryPoolManager {
         let next_used = state.used[index]
             .checked_add(bytes)
             .ok_or(MemoryPoolError::CounterOverflow)?;
-        let next_application_reserved = if pool == MemoryPoolKind::Application {
+        let next_app_reserved = if pool == MemoryPoolKind::Application {
             Some(state.application_reserved_bytes.checked_add(bytes)
                 .ok_or(MemoryPoolError::CounterOverflow)?)
         } else { None };
+        let next_applet_reserved = if pool == MemoryPoolKind::Applet {
+            Some(state.applet_reserved_bytes.checked_add(bytes)
+                .ok_or(MemoryPoolError::CounterOverflow)?)
+        } else { None };
         state.used[index] = next_used;
-        if let Some(reserved) = next_application_reserved {
-            state.application_reserved_bytes = reserved;
-        }
+        if let Some(reserved) = next_app_reserved { state.application_reserved_bytes = reserved; }
+        if let Some(reserved) = next_applet_reserved { state.applet_reserved_bytes = reserved; }
         Ok(MemoryPoolLease {
             state: Arc::clone(&self.state),
             pool,
@@ -539,6 +563,23 @@ impl MemoryPoolManager {
 
     /// Synchronize the shared Application backing baseline with the guest CPU
     /// and Tegra buffer allocators without overwriting auxiliary RAII leases.
+    pub fn set_applet_usage(&self, committed_ui_bytes: u64) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
+        let mut state = self.lock();
+        let index = MemoryPoolKind::Applet.index();
+        let combined = committed_ui_bytes.checked_add(state.applet_reserved_bytes)
+            .ok_or(MemoryPoolError::CounterOverflow)?;
+        if combined > state.limits[index] {
+            return Err(MemoryPoolError::PoolLimitExceeded {
+                pool: MemoryPoolKind::Applet,
+                requested_bytes: combined,
+                available_bytes: state.limits[index],
+            });
+        }
+        state.applet_backing_bytes = committed_ui_bytes;
+        state.used[index] = combined;
+        Ok(state.snapshot())
+    }
+
     pub fn set_application_usage(&self, committed_guest_bytes: u64) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
         let mut state = self.lock();
         let index = MemoryPoolKind::Application.index();
@@ -637,17 +678,25 @@ impl MemoryPoolLease {
             }
             let next_used = state.used[index].checked_add(additional)
                 .ok_or(MemoryPoolError::CounterOverflow)?;
-            let next_reserved = if self.pool == MemoryPoolKind::Application {
+            let next_app_reserved = if self.pool == MemoryPoolKind::Application {
                 Some(state.application_reserved_bytes.checked_add(additional)
                     .ok_or(MemoryPoolError::CounterOverflow)?)
             } else { None };
+            let next_applet_reserved = if self.pool == MemoryPoolKind::Applet {
+                Some(state.applet_reserved_bytes.checked_add(additional)
+                    .ok_or(MemoryPoolError::CounterOverflow)?)
+            } else { None };
             state.used[index] = next_used;
-            if let Some(reserved) = next_reserved { state.application_reserved_bytes = reserved; }
+            if let Some(reserved) = next_app_reserved { state.application_reserved_bytes = reserved; }
+            if let Some(reserved) = next_applet_reserved { state.applet_reserved_bytes = reserved; }
         } else {
             let released = self.bytes - bytes;
             state.used[index] = state.used[index].saturating_sub(released);
             if self.pool == MemoryPoolKind::Application {
                 state.application_reserved_bytes = state.application_reserved_bytes.saturating_sub(released);
+            }
+            if self.pool == MemoryPoolKind::Applet {
+                state.applet_reserved_bytes = state.applet_reserved_bytes.saturating_sub(released);
             }
         }
         self.bytes = bytes;
@@ -663,6 +712,9 @@ impl Drop for MemoryPoolLease {
         state.used[index] = state.used[index].saturating_sub(self.bytes);
         if self.pool == MemoryPoolKind::Application && !self.borrowed {
             state.application_reserved_bytes = state.application_reserved_bytes.saturating_sub(self.bytes);
+        }
+        if self.pool == MemoryPoolKind::Applet && !self.borrowed {
+            state.applet_reserved_bytes = state.applet_reserved_bytes.saturating_sub(self.bytes);
         }
         if self.borrowed {
             state.borrowed[index] = state.borrowed[index].saturating_sub(self.bytes);
@@ -966,6 +1018,36 @@ mod tests {
             ).err(),
             Some(MemoryPoolError::ApplicationPoolCannotBeBorrowed),
         );
+    }
+
+    #[test]
+    fn applet_ui_baseline_and_raii_assets_share_one_limit() {
+        let pools = manager();
+        let baseline = 3 * 1024 * 1024;
+        let first = pools.set_applet_usage(baseline).unwrap();
+        assert_eq!(first.applet.used_bytes, baseline);
+        let mut asset = pools.reserve(MemoryPoolKind::Applet, 2 * 1024 * 1024).unwrap();
+        assert_eq!(pools.snapshot().applet.used_bytes, baseline + 2 * 1024 * 1024);
+        assert!(matches!(
+            pools.set_applet_usage(15 * 1024 * 1024),
+            Err(MemoryPoolError::PoolLimitExceeded { pool: MemoryPoolKind::Applet, .. })
+        ));
+        asset.resize(1024 * 1024).unwrap();
+        assert_eq!(pools.snapshot().applet.used_bytes, baseline + 1024 * 1024);
+        drop(asset);
+        assert_eq!(pools.snapshot().applet.used_bytes, baseline);
+    }
+
+    #[test]
+    fn applet_usage_refresh_preserves_live_asset_leases() {
+        let pools = manager();
+        let lease = pools.reserve(MemoryPoolKind::Applet, 2 * 1024 * 1024).unwrap();
+        let first = pools.set_applet_usage(1 * 1024 * 1024).unwrap();
+        assert_eq!(first.applet.used_bytes, 3 * 1024 * 1024);
+        let next = pools.set_applet_usage(4 * 1024 * 1024).unwrap();
+        assert_eq!(next.applet.used_bytes, 6 * 1024 * 1024);
+        drop(lease);
+        assert_eq!(pools.snapshot().applet.used_bytes, 4 * 1024 * 1024);
     }
 
     #[test]

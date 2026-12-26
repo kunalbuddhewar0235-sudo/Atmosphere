@@ -1,6 +1,7 @@
 package org.peanuts.atmosphere.ui
 
 import org.peanuts.atmosphere.runtime.AndroidCpuAffinity
+import org.peanuts.atmosphere.graphics.NativeVulkanProbe
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.app.Activity
@@ -49,6 +50,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.util.Date
 import java.util.WeakHashMap
+import java.util.IdentityHashMap
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -342,6 +344,8 @@ class SwitchHomeView(
     private var overlayMode: OverlayMode = OverlayMode.NONE
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val decodedIconBitmaps = IdentityHashMap<ImageView, Bitmap>()
+    private val appletUiSurfaceReserveBytes = 1024L * 1024L
     private val iconDecodeExecutor = Executors.newFixedThreadPool(2) { task ->
         Thread({
             AndroidCpuAffinity.bindEfficiencyThread()
@@ -821,12 +825,14 @@ class SwitchHomeView(
     }
 
     private fun rebuildGameTiles() {
+        clearDecodedGameArtwork()
         tileRow.removeAllViews()
         tileWrappers.clear()
         tileGlows.clear()
         tileCards.clear()
         tileMonograms.clear()
         tileBadges.clear()
+        publishAppletPoolUsage()
 
         val games = state.games
         if (games.isEmpty()) {
@@ -931,8 +937,15 @@ class SwitchHomeView(
                         uiHandler.post {
                             if (artwork.isAttachedToWindow && artwork.tag == iconKey) {
                                 artwork.setImageBitmap(decoded)
-                                artwork.animate().alpha(1f).setDuration(160L).start()
-                                monogram.visibility = View.GONE
+                                decodedIconBitmaps[artwork] = decoded
+                                if (publishAppletPoolUsage()) {
+                                    artwork.animate().alpha(1f).setDuration(160L).start()
+                                    monogram.visibility = View.GONE
+                                } else {
+                                    decodedIconBitmaps.remove(artwork)
+                                    artwork.setImageDrawable(null)
+                                    decoded.recycle()
+                                }
                             } else {
                                 decoded.recycle()
                             }
@@ -1448,6 +1461,7 @@ class SwitchHomeView(
             RenderEffect.createBlurEffect(6f, 6f, Shader.TileMode.CLAMP),
         )
         settingsBackdrop.visibility = View.VISIBLE
+        if (!publishAppletPoolUsage()) releaseSettingsBackdrop()
     }
 
     private fun releaseSettingsBackdrop() {
@@ -1458,6 +1472,41 @@ class SwitchHomeView(
         settingsBackdrop.setImageDrawable(null)
         settingsBackdropBitmap?.recycle()
         settingsBackdropBitmap = null
+        publishAppletPoolUsage()
+    }
+
+    private fun clearDecodedGameArtwork() {
+        decodedIconBitmaps.forEach { (view, bitmap) ->
+            view.setImageDrawable(null)
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+        decodedIconBitmaps.clear()
+        publishAppletPoolUsage()
+    }
+
+    private fun publishAppletPoolUsage(): Boolean {
+        if (!NativeVulkanProbe.isLoaded) return true
+        val iconBytes = decodedIconBitmaps.values.fold(0L) { total, bitmap ->
+            val bytes = bitmap.allocationByteCount.toLong()
+            if (bytes > 0 && total > Long.MAX_VALUE - bytes) Long.MAX_VALUE else total + bytes
+        }
+        val tileAllowance = tileWrappers.size.toLong() * (32L * 1024L)
+        val backdropBytes = settingsBackdropBitmap?.allocationByteCount?.toLong() ?: 0L
+        val requested = appletUiSurfaceReserveBytes + tileAllowance + iconBytes + backdropBytes
+        return runCatching { NativeVulkanProbe.setRustShellAppletPoolUsage(requested) == 0 }
+            .getOrDefault(false)
+    }
+
+    fun refreshAppletPoolUsage() {
+        publishAppletPoolUsage()
+    }
+
+    fun dispose() {
+        iconDecodeExecutor.shutdownNow()
+        releaseTransientUiResources()
+        clearDecodedGameArtwork()
+        stopAnimations()
+        NativeVulkanProbe.setRustShellAppletPoolUsage(appletUiSurfaceReserveBytes)
     }
 
     fun releaseTransientUiResources() {

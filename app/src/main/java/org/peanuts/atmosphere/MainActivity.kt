@@ -7434,6 +7434,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    }
   }
   switchHomeView?.startAnimations()
+  switchHomeView?.refreshAppletPoolUsage()
   refreshSwitchHome()
   val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
   if(phase093gPrefs.getBoolean(PHASE093G_PENDING_KEY,false)){
@@ -7501,7 +7502,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   durationStopper?.let{monitor.removeCallbacks(it)}
   titleInputManager?.unregisterInputDeviceListener(titleInputDeviceListener)
   titleInputManager=null
-  switchHomeView?.stopAnimations()
+  switchHomeView?.dispose()
   switchHomeView=null
   super.onDestroy()
  }

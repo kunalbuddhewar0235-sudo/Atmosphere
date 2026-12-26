@@ -78,7 +78,8 @@ use std::sync::{Mutex, OnceLock};
 use peanuts_graphics_core::memory_pools::{
     application_cpu_backing_limit_bytes, application_gpu_backing_limit_bytes,
     calculate_memory_pool_plan, clear_active_memory_pools, configure_active_memory_pools,
-    set_active_application_usage, MemoryPoolSample, RENDERER_STAGING_RESERVE_BYTES,
+    set_active_application_usage, set_active_applet_usage,
+    MemoryPoolSample, RENDERER_STAGING_RESERVE_BYTES,
 };
 
 #[cfg(target_os = "android")]
@@ -93,6 +94,7 @@ static SHELL_MEMORY_AVAILABLE_BYTES: AtomicU64 = AtomicU64::new(0);
 static SHELL_MEMORY_THRESHOLD_BYTES: AtomicU64 = AtomicU64::new(0);
 static SHELL_MEMORY_LOW: AtomicBool = AtomicBool::new(false);
 static SHELL_MEMORY_LOW_RAM_DEVICE: AtomicBool = AtomicBool::new(false);
+static SHELL_APPLET_USAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "android")]
 fn parse_cpu_list_mask(cpu_list: &str) -> u64 {
@@ -432,9 +434,23 @@ pub extern "C" fn peanuts_android_shell_set_memory_pool_sample(
         if let Err(error) = configure_active_memory_pools(plan) {
             push_shell_log(true, format!("Unable to configure strict memory pools: {error:?}"));
             clear_active_memory_pools();
+        } else if let Err(error) = set_active_applet_usage(SHELL_APPLET_USAGE_BYTES.load(Ordering::Acquire)) {
+            push_shell_log(true, format!("Unable to restore Applet UI accounting: {error:?}"));
         }
     } else {
         clear_active_memory_pools();
+    }
+}
+
+/// Set the measured Applet UI footprint reported by the Kotlin home surface.
+/// The value is retained across a pressure-triggered memory manager reset.
+#[unsafe(no_mangle)]
+pub extern "C" fn peanuts_android_shell_set_applet_pool_usage(bytes: u64) -> i32 {
+    if bytes == 0 { return -1; }
+    SHELL_APPLET_USAGE_BYTES.store(bytes, Ordering::Release);
+    match set_active_applet_usage(bytes) {
+        Ok(_) => 0,
+        Err(_) => -12,
     }
 }
 
@@ -1101,6 +1117,8 @@ fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64
         if let Err(error) = configure_active_memory_pools(plan) {
             push_shell_log(true, format!("Unable to refresh strict memory pools: {error:?}"));
             clear_active_memory_pools();
+        } else if let Err(error) = set_active_applet_usage(SHELL_APPLET_USAGE_BYTES.load(Ordering::Acquire)) {
+            push_shell_log(true, format!("Unable to refresh Applet UI accounting: {error:?}"));
         }
     } else {
         clear_active_memory_pools();

@@ -171,6 +171,7 @@ void peanuts_android_shell_set_vulkan_loader(const void* get_instance_proc_addr,
 void peanuts_android_shell_set_session_ownership(uint64_t session_handle);
 void peanuts_android_shell_set_audio_muted(uint32_t muted);
 void peanuts_android_shell_set_memory_pool_sample(uint64_t total_memory_bytes, uint64_t available_memory_bytes, uint64_t memory_threshold_bytes, uint32_t low_memory, uint32_t low_ram_device);
+int32_t peanuts_android_shell_set_applet_pool_usage(uint64_t bytes);
 void peanuts_android_shell_set_paused(uint32_t paused);
 void peanuts_android_shell_request_exit();
 size_t peanuts_android_shell_copy_logs(uint8_t* out_ptr, size_t out_cap);
@@ -423,6 +424,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setRustShellMemoryPoolSam
         lowRamDevice == JNI_TRUE ? 1u : 0u);
 }
 
+
+extern "C" JNIEXPORT jint JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setRustShellAppletPoolUsage(
+    JNIEnv*, jobject, jlong bytes) {
+    if (bytes <= 0) return -1;
+    return static_cast<jint>(peanuts_android_shell_set_applet_pool_usage(static_cast<uint64_t>(bytes)));
+}
 
 extern "C" JNIEXPORT void JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setRustShellPaused(
