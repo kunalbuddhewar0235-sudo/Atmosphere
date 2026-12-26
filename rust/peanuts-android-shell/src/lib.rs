@@ -211,23 +211,20 @@ const PIPELINE_CACHE_FILE_NAME: &str = "adreno_pipeline_cache.bin";
 
 #[cfg(target_os = "android")]
 fn load_pipeline_cache(path: &std::path::Path) -> Vec<u8> {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Vec::new();
-    };
-    if meta.len() == 0 || meta.len() > MAX_PIPELINE_CACHE_BYTES as u64 {
-        return Vec::new();
-    }
-    std::fs::read(path).unwrap_or_default()
+    peanuts_graphics_core::persistent_cache::load_bounded(path, MAX_PIPELINE_CACHE_BYTES)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 #[cfg(target_os = "android")]
 fn save_pipeline_cache(path: &std::path::Path, bytes: &[u8]) {
-    if bytes.is_empty() || bytes.len() > MAX_PIPELINE_CACHE_BYTES {
-        return;
-    }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    if let Err(error) = peanuts_graphics_core::persistent_cache::save_atomic(
+        path,
+        bytes,
+        MAX_PIPELINE_CACHE_BYTES,
+    ) {
+        push_shell_log(true, format!("Vulkan pipeline cache checkpoint failed: {error}"));
     }
 }
 
