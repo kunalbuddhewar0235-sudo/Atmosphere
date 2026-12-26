@@ -3,7 +3,9 @@
 //! This registry owns only resource identities and dependency metadata. Vulkan
 //! handles, shared_ptr leases, queue submissions and destruction stay in C++.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::alloc::{alloc, Layout};
+use std::collections::VecDeque;
+use std::ptr::NonNull;
 use std::sync::{Mutex, MutexGuard};
 
 pub const MAX_RESOURCES: usize = 65_536;
@@ -28,6 +30,28 @@ pub const STATUS_RESOURCE_PINNED: i32 = -9;
 pub const STATUS_PIN_COUNT_OVERFLOW: i32 = -10;
 pub const STATUS_PIN_NOT_HELD: i32 = -11;
 pub const STATUS_DUPLICATE_RESOURCE: i32 = -12;
+pub const STATUS_ALLOCATION_FAILURE: i32 = -13;
+
+fn reserve_vec<T>(values: &mut Vec<T>, additional: usize) -> Result<(), i32> {
+    values.try_reserve(additional).map_err(|_| STATUS_ALLOCATION_FAILURE)
+}
+
+fn try_heap_value_with<T>(
+    value: T,
+    allocate: impl FnOnce(Layout) -> *mut u8,
+) -> Result<NonNull<T>, T> {
+    let layout = Layout::new::<T>();
+    let Some(pointer) = NonNull::new(allocate(layout).cast::<T>()) else {
+        return Err(value);
+    };
+    // SAFETY: pointer is a fresh, correctly aligned allocation of Layout::new::<T>().
+    unsafe { pointer.as_ptr().write(value) };
+    Ok(pointer)
+}
+
+fn try_heap_value<T>(value: T) -> Result<NonNull<T>, T> {
+    try_heap_value_with(value, |layout| unsafe { alloc(layout) })
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ResourceRegistryStats {
@@ -112,12 +136,19 @@ impl ResourceRegistry {
         }
 
         let mut state = self.lock();
-        let mut unique = BTreeSet::new();
-        let mut dependency_indices = Vec::with_capacity(dependencies.len());
+        // Stage all dependency metadata before changing slot or reference counts.
+        let mut unique = Vec::new();
+        reserve_vec(&mut unique, dependencies.len())?;
+        let mut dependency_indices = Vec::new();
+        reserve_vec(&mut dependency_indices, dependencies.len())?;
+        let mut staged_dependencies = Vec::new();
+        reserve_vec(&mut staged_dependencies, dependencies.len())?;
+        staged_dependencies.extend_from_slice(dependencies);
         for &dependency in dependencies {
-            if !unique.insert(dependency) {
+            if unique.contains(&dependency) {
                 return Err(STATUS_DUPLICATE_DEPENDENCY);
             }
+            unique.push(dependency);
             let index = Self::resolve(&state, dependency)?;
             let record = state.slots[index].record.as_ref().ok_or(STATUS_STALE_ID)?;
             if record.dependent_count == u32::MAX {
@@ -126,21 +157,30 @@ impl ResourceRegistry {
             dependency_indices.push(index);
         }
 
-        let index = if let Some(index) = state.free_slots.pop_front() {
+        // Reserve slot storage before selecting/mutating a free slot. A failed
+        // reserve leaves the free-list and all dependency counts unchanged.
+        let reuse_index = state.free_slots.front().copied();
+        let index = if let Some(index) = reuse_index {
             index as usize
         } else {
             if state.slots.len() >= MAX_RESOURCES {
                 return Err(STATUS_RESOURCE_LIMIT);
             }
-            let index = state.slots.len();
-            state.slots.push(Slot { generation: 1, record: None });
-            index
+            reserve_vec(&mut state.slots, 1)?;
+            state.slots.len()
         };
         let generation = state.slots[index].generation;
         if generation == 0 || state.slots[index].record.is_some() {
             return Err(STATUS_STALE_ID);
         }
 
+        // From here onward every operation is allocation-free.
+        if let Some(free_index) = reuse_index {
+            let popped = state.free_slots.pop_front();
+            debug_assert_eq!(popped, Some(free_index));
+        } else {
+            state.slots.push(Slot { generation: 1, record: None });
+        }
         for dependency_index in dependency_indices {
             if let Some(record) = state.slots[dependency_index].record.as_mut() {
                 record.dependent_count += 1;
@@ -151,7 +191,7 @@ impl ResourceRegistry {
             dependent_count: 0,
             gpu_mapping_pin_count: 0,
             in_flight_pin_count: 0,
-            dependencies: dependencies.to_vec(),
+            dependencies: staged_dependencies,
         });
         state.active_resources += 1;
         Ok(Self::encode(index, generation))
@@ -176,7 +216,10 @@ impl ResourceRegistry {
         }
         // Validate every outgoing edge before mutating the graph, so a corrupted
         // edge cannot leave a partially released record or mismatched refcounts.
-        let mut dependency_indices = Vec::with_capacity(record.dependencies.len());
+        let mut dependency_indices = Vec::new();
+        if reserve_vec(&mut dependency_indices, record.dependencies.len()).is_err() {
+            return STATUS_ALLOCATION_FAILURE;
+        }
         for &dependency in &record.dependencies {
             let dependency_index = match Self::resolve(&state, dependency) {
                 Ok(index) => index,
@@ -189,6 +232,13 @@ impl ResourceRegistry {
                 return STATUS_STALE_ID;
             }
             dependency_indices.push(dependency_index);
+        }
+        // The free-list reserve happens before removing the live record. If it
+        // fails, the original resource and all dependency references stay intact.
+        if state.slots[index].generation != u32::MAX
+            && state.free_slots.try_reserve(1).is_err()
+        {
+            return STATUS_ALLOCATION_FAILURE;
         }
         let _record = state.slots[index].record.take().expect("record checked above");
         for dependency_index in dependency_indices {
@@ -235,12 +285,19 @@ impl ResourceRegistry {
         }
 
         let mut state = self.lock();
-        let mut unique = BTreeSet::new();
-        let mut indices = Vec::with_capacity(resource_ids.len());
+        let mut unique = Vec::new();
+        if reserve_vec(&mut unique, resource_ids.len()).is_err() {
+            return STATUS_ALLOCATION_FAILURE;
+        }
+        let mut indices = Vec::new();
+        if reserve_vec(&mut indices, resource_ids.len()).is_err() {
+            return STATUS_ALLOCATION_FAILURE;
+        }
         for &resource_id in resource_ids {
-            if !unique.insert(resource_id) {
+            if unique.contains(&resource_id) {
                 return STATUS_DUPLICATE_RESOURCE;
             }
+            unique.push(resource_id);
             let index = match Self::resolve(&state, resource_id) {
                 Ok(index) => index,
                 Err(status) => return status,
@@ -284,12 +341,19 @@ impl ResourceRegistry {
         }
 
         let mut state = self.lock();
-        let mut unique = BTreeSet::new();
-        let mut indices = Vec::with_capacity(resource_ids.len());
+        let mut unique = Vec::new();
+        if reserve_vec(&mut unique, resource_ids.len()).is_err() {
+            return STATUS_ALLOCATION_FAILURE;
+        }
+        let mut indices = Vec::new();
+        if reserve_vec(&mut indices, resource_ids.len()).is_err() {
+            return STATUS_ALLOCATION_FAILURE;
+        }
         for &resource_id in resource_ids {
-            if !unique.insert(resource_id) {
+            if unique.contains(&resource_id) {
                 return STATUS_DUPLICATE_RESOURCE;
             }
+            unique.push(resource_id);
             let index = match Self::resolve(&state, resource_id) {
                 Ok(index) => index,
                 Err(status) => return status,
@@ -345,7 +409,11 @@ pub struct ResourceRegistryOpaque {
 
 #[no_mangle]
 pub extern "C" fn peanuts_vulkan_resource_registry_create() -> *mut ResourceRegistryOpaque {
-    Box::into_raw(Box::new(ResourceRegistryOpaque { registry: ResourceRegistry::new() }))
+    let value = ResourceRegistryOpaque { registry: ResourceRegistry::new() };
+    match try_heap_value(value) {
+        Ok(pointer) => pointer.as_ptr(),
+        Err(_value) => core::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -727,4 +795,29 @@ pub fn abi_self_check() -> bool {
     let released = registry.release(child) == STATUS_OK
         && registry.release(root) == STATUS_OK;
     valid && released && registry.stats().active_resources == 0
+
+    #[test]
+    fn fallible_heap_owner_returns_value_on_allocation_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct DropProbe<'a>(&'a AtomicBool);
+        impl Drop for DropProbe<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+        }
+        let dropped = AtomicBool::new(false);
+        let result = try_heap_value_with(DropProbe(&dropped), |_layout| core::ptr::null_mut());
+        let value = match result {
+            Ok(_) => panic!("injected allocation failure unexpectedly succeeded"),
+            Err(value) => value,
+        };
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(value);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fallible_vector_reservation_reports_capacity_failure() {
+        let mut values = Vec::<u8>::new();
+        assert_eq!(reserve_vec(&mut values, usize::MAX), Err(STATUS_ALLOCATION_FAILURE));
+        assert!(values.is_empty());
+    }
 }
