@@ -1163,7 +1163,7 @@ impl GuestIpcRuntime {
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
                 }
-                self.dispatch_control(session_index, &request)
+                self.dispatch_control(process, handle, session_index, &request)
             }
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
                 self.dispatch_cmif(
@@ -1186,6 +1186,12 @@ impl GuestIpcRuntime {
             }
         };
         if write_hipc_response(process, command_buffer_address, &reply).is_err() {
+            // Move handles are new ownership transfers. If the response could
+            // not be written, retire the untransferred alias instead of leaking it.
+            if let Some((output_handle, false)) = reply.output_handle {
+                let _ = process.close_handle(output_handle);
+                self.reconcile_closed_handles(process, sync_runtime);
+            }
             return GuestSyncSvcResult::InvalidPointer as u32;
         }
         GuestSyncSvcResult::Success as u32
@@ -1193,6 +1199,8 @@ impl GuestIpcRuntime {
 
     fn dispatch_control(
         &mut self,
+        process: &mut GuestProcessSession,
+        session_handle: u32,
         session_index: usize,
         request: &ParsedHipcMessage,
     ) -> Result<CmifReply, HorizonIpcError> {
@@ -1203,15 +1211,37 @@ impl GuestIpcRuntime {
         }
         let command_id = read_u32(&request.raw, 8).ok_or(HorizonIpcError::InvalidMessage)?;
         let mut body = [0u8; 8];
+        let mut reply = CmifReply::empty();
         let body_len = match command_id {
             // ConvertSessionToDomain; the root service is domain object 1.
             0 => {
                 let session = self.sessions.get_mut(session_index)
                     .and_then(Option::as_mut)
                     .ok_or(HorizonIpcError::InvalidHandle)?;
+                let object = process.handle_object(session_handle)
+                    .map_err(|_| HorizonIpcError::InvalidHandle)?;
+                if !matches!(object, GuestHandleObject::Session { object_id } if object_id == session.object_id) {
+                    return Err(HorizonIpcError::InvalidHandle);
+                }
                 session.domain = true;
                 write_u32(&mut body, 0, 1);
                 4
+            }
+            // DuplicateSession returns a new move-handle alias to the exact same
+            // session object. It must not create a second IPC service object.
+            1 => {
+                let session = self.sessions.get(session_index)
+                    .and_then(Option::as_ref)
+                    .ok_or(HorizonIpcError::InvalidHandle)?;
+                let object = process.handle_object(session_handle)
+                    .map_err(|_| HorizonIpcError::InvalidHandle)?;
+                if !matches!(object, GuestHandleObject::Session { object_id } if object_id == session.object_id) {
+                    return Err(HorizonIpcError::InvalidHandle);
+                }
+                let duplicate = process.duplicate_handle(session_handle)
+                    .map_err(|_| HorizonIpcError::InvalidHandle)?;
+                reply.output_handle = Some((duplicate, false));
+                0
             }
             // QueryPointerBufferSize
             3 => {
@@ -1220,7 +1250,6 @@ impl GuestIpcRuntime {
             }
             _ => return Err(HorizonIpcError::UnsupportedMessage),
         };
-        let mut reply = CmifReply::empty();
         reply.raw_len = build_cmif_response(false, RESULT_SUCCESS, &body[..body_len], &[], &mut reply.raw)?;
         Ok(reply)
     }
@@ -4411,4 +4440,63 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 /// Module-level core-initialization ABI guard.
 pub fn abi_self_check() -> bool {
     GuestIpcRuntime::abi_self_check()
+}
+
+
+#[cfg(test)]
+mod duplicate_session_control_tests {
+    use super::*;
+    use crate::guest_memory::{GuestMemory, Permissions};
+
+    #[test]
+    fn duplicate_session_control_returns_a_move_alias_to_the_same_object() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let (session_index, original_handle) = runtime.insert_session(
+            &mut process,
+            IpcServiceKind::Sm,
+        ).unwrap();
+        let original_object = process.handle_object(original_handle).unwrap();
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_CONTROL,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE,
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        write_u32(&mut request.raw, 0, CMIF_SFCI);
+        write_u32(&mut request.raw, 8, 1); // DuplicateSession
+
+        let reply = runtime.dispatch_control(
+            &mut process,
+            original_handle,
+            session_index,
+            &request,
+        ).unwrap();
+        let (duplicate_handle, is_copy) = reply.output_handle.unwrap();
+        assert!(!is_copy, "DuplicateSession transfers one newly owned alias");
+        assert_eq!(process.handle_object(duplicate_handle).unwrap(), original_object);
+        assert_eq!(process.handle_object_reference_count(original_object), 2);
+
+        // Closing one alias leaves the original session and its peer alive.
+        process.close_handle(duplicate_handle).unwrap();
+        assert_eq!(process.handle_object(original_handle).unwrap(), original_object);
+        assert_eq!(process.handle_object_reference_count(original_object), 1);
+    }
 }
