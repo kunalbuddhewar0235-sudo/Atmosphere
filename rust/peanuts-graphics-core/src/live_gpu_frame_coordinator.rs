@@ -98,9 +98,9 @@ pub trait LiveTitleDrawBackend {
     fn on_frame_presented(&mut self, _session_handle: u64) {}
 }
 
-#[derive(Default)]
 pub type PreparedLiveFrameBatch<'a> = (&'a StagedGraphicsDrawBatch, &'a [Option<StagedGuestDrawResources>], u64);
 
+#[derive(Default)]
 pub struct LiveTitleFrameCoordinator {
     queued: Option<PendingTitleDrawSubmission>,
     in_flight: Option<InFlightTitleSubmissions>,
