@@ -20,6 +20,7 @@ pub trait GuestThreadCreateMemory {
 pub trait GuestThreadEntropySource {
     /// Fill the entire buffer from a cryptographically secure source.
     /// Implementations must return an error rather than fall back to a PRNG.
+    #[allow(clippy::result_unit_err)] // Entropy providers expose failure only; no recovery class is safe here.
     fn fill_secure_random(&mut self, output: &mut [u8]) -> Result<(), ()>;
 }
 
