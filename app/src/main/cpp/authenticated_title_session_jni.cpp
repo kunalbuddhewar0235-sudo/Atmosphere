@@ -1432,3 +1432,43 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_mountAuthenticatedTitleSe
     }
 }
 
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_attachAuthenticatedTitleDlcFromPfs0(
+    JNIEnv* env, jobject, jlong sessionHandle, jint dlcFileDescriptor,
+    jbyteArray prodKeysArray, jbyteArray titleKeysArray) {
+    try {
+        if (sessionHandle <= 0 || dlcFileDescriptor < 0) {
+            return makeJsonString(env, createFailureJson(-1, "attachDlcArguments"));
+        }
+        ZeroizingByteVector prodKeys;
+        ZeroizingByteVector titleKeys;
+        const char* keyFailure = "invalidKeys";
+        if (!copyJavaBytes(env, prodKeysArray, prodKeys, true, &keyFailure) ||
+            !copyJavaBytes(env, titleKeysArray, titleKeys, false, &keyFailure)) {
+            return makeJsonString(env,
+                std::string("{\"ok\":false,\"stage\":\"attachDlcKeys\",\"error\":\"")
+                + keyFailure + "\"}");
+        }
+        ScopedFd ownedDlcFd(::dup(dlcFileDescriptor));
+        if (ownedDlcFd.get() < 0) {
+            return makeJsonString(env, createFailureJson(-2, "attachDlcDescriptor"));
+        }
+        const std::int32_t status = peanuts_title_session_attach_dlc_from_pfs0_owned_fd(
+            static_cast<std::uint64_t>(sessionHandle),
+            ownedDlcFd.release(),
+            prodKeys.bytes.data(), prodKeys.bytes.size(),
+            titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+            titleKeys.bytes.size());
+        if (status != 0) {
+            return makeJsonString(env, createFailureJson(status, "attachAuthenticatedDlc"));
+        }
+        return makeJsonString(env,
+            R"({"ok":true,"stage":"authenticatedDlcAttached","status":0})");
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"attachAuthenticatedDlc","error":"nativeException"})");
+    }
+}
+
