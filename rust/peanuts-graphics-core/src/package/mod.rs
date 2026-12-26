@@ -185,18 +185,32 @@ impl ReadAt for FileSource {
     }
 }
 
-pub(crate) fn safe_entry_name(bytes: &[u8]) -> Option<String> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EntryNameError {
+    Invalid,
+    AllocationFailure,
+}
+
+pub(crate) fn safe_entry_name(bytes: &[u8]) -> Result<String, EntryNameError> {
     if bytes.is_empty() {
-        return None;
+        return Err(EntryNameError::Invalid);
     }
-    let name = core::str::from_utf8(bytes).ok()?;
+    let name = core::str::from_utf8(bytes).map_err(|_| EntryNameError::Invalid)?;
     if name == "." || name == ".." {
-        return None;
+        return Err(EntryNameError::Invalid);
     }
-    if name.bytes().any(|byte| byte < 0x20 || byte == 0x7f || byte == b'/' || byte == b'\\') {
-        return None;
+    if name.bytes().any(|byte| byte < 0x20 || byte == 0x7f || byte == b'/' || byte == 92) {
+        return Err(EntryNameError::Invalid);
     }
-    Some(name.to_owned())
+    try_clone_string(name).map_err(|_| EntryNameError::AllocationFailure)
+}
+
+/// Duplicate a string without invoking an infallible allocator path.
+pub(crate) fn try_clone_string(value: &str) -> Result<String, ()> {
+    let mut owned = String::new();
+    owned.try_reserve_exact(value.len()).map_err(|_| ())?;
+    owned.push_str(value);
+    Ok(owned)
 }
 
 pub(crate) fn read_u32_le(bytes: &[u8]) -> u32 {
@@ -243,5 +257,34 @@ mod file_source_tests {
 
         drop(source);
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_metadata_buffer_rejects_capacity_overflow() {
+        assert!(bounded_vec(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn safe_entry_name_rejects_paths_controls_and_invalid_utf8() {
+        assert_eq!(safe_entry_name(b""), Err(EntryNameError::Invalid));
+        assert_eq!(safe_entry_name(b"."), Err(EntryNameError::Invalid));
+        assert_eq!(safe_entry_name(b".."), Err(EntryNameError::Invalid));
+        assert_eq!(safe_entry_name(b"../outside"), Err(EntryNameError::Invalid));
+        assert_eq!(safe_entry_name(b"folder\\file"), Err(EntryNameError::Invalid));
+        assert_eq!(safe_entry_name(b"bad\x7fname"), Err(EntryNameError::Invalid));
+        assert_eq!(safe_entry_name(&[0xff, 0xfe]), Err(EntryNameError::Invalid));
+        assert_eq!(safe_entry_name("programme-é.nca".as_bytes()).unwrap(), "programme-é.nca");
+    }
+
+    #[test]
+    fn fallible_string_copy_preserves_empty_and_utf8_values() {
+        assert_eq!(try_clone_string("").unwrap(), "");
+        assert_eq!(try_clone_string("content-é.nca").unwrap(), "content-é.nca");
     }
 }

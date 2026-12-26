@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::{bounded_vec, read_u32_le, read_u64_le, safe_entry_name, ReadAt, SourceReadError};
+use super::{bounded_vec, read_u32_le, read_u64_le, safe_entry_name, try_clone_string, EntryNameError, ReadAt, SourceReadError};
 
 pub const HEADER_SIZE: u64 = 0x10;
 pub const ENTRY_SIZE: u64 = 0x18;
@@ -141,9 +141,15 @@ impl<'a> Pfs0Archive<'a> {
             if name_end == name_offset {
                 return Err(Pfs0Error::EmptyName);
             }
-            let name = safe_entry_name(&strings[name_offset..name_end])
-                .ok_or(Pfs0Error::InvalidName)?;
-            if !names.insert(name.clone()) {
+            let name = safe_entry_name(&strings[name_offset..name_end]).map_err(|error| {
+                match error {
+                    EntryNameError::Invalid => Pfs0Error::InvalidName,
+                    EntryNameError::AllocationFailure => Pfs0Error::AllocationFailure,
+                }
+            })?;
+            let duplicate_key = try_clone_string(&name)
+                .map_err(|_| Pfs0Error::AllocationFailure)?;
+            if !names.insert(duplicate_key) {
                 return Err(Pfs0Error::DuplicateName);
             }
 
@@ -440,5 +446,29 @@ mod tests {
         assert_eq!(archive.read_entry("large.nca", 5), Err(Pfs0Error::FileTooLarge));
         assert_eq!(archive.for_each_entry_chunk("large.nca", 0, |_, _| true), Err(Pfs0Error::InvalidChunkSize));
         assert_eq!(archive.for_each_entry_chunk("missing", 1024, |_, _| true), Err(Pfs0Error::EntryNotFound));
+    }
+}
+
+
+#[cfg(test)]
+mod metadata_allocation_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_excessive_entry_count_and_string_table_before_allocating() {
+        let mut header = [0u8; HEADER_SIZE as usize];
+        header[..4].copy_from_slice(b"PFS0");
+        header[4..8].copy_from_slice(&(MAXIMUM_ENTRY_COUNT + 1).to_le_bytes());
+        assert_eq!(
+            Pfs0Archive::parse(&super::super::SliceSource::new(&header)).err(),
+            Some(Pfs0Error::EntryCountOutOfRange)
+        );
+
+        header[4..8].copy_from_slice(&0u32.to_le_bytes());
+        header[8..12].copy_from_slice(&(MAXIMUM_STRING_TABLE_SIZE + 1).to_le_bytes());
+        assert_eq!(
+            Pfs0Archive::parse(&super::super::SliceSource::new(&header)).err(),
+            Some(Pfs0Error::StringTableTooLarge)
+        );
     }
 }

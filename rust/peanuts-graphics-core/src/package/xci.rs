@@ -3,8 +3,8 @@
 //! This validates structural metadata and declared SHA-256 prefixes only. It
 //! does not verify the retail RSA card-header signature or decrypt NCAs.
 
-use super::hfs0::{Hfs0Archive, Hfs0Entry, Hfs0Error};
-use super::{ReadAt, SourceReadError};
+use super::hfs0::{Hfs0Archive, Hfs0Error};
+use super::{try_clone_string, ReadAt, SourceReadError};
 use crate::sha256::Sha256;
 
 pub const CARD_HEADER_OFFSET: u64 = 0x1000;
@@ -45,34 +45,6 @@ pub struct XciPartitionInfo {
     pub size: u64,
     pub hashed_size: u32,
     pub hash: [u8; 32],
-}
-
-impl From<&Hfs0Entry> for XciPartitionInfo {
-    fn from(entry: &Hfs0Entry) -> Self {
-        Self {
-            name: entry.name.clone(),
-            offset: entry.offset,
-            size: entry.size,
-            hashed_size: entry.hashed_size,
-            hash: entry.hash,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct XciContentEntry {
-    pub name: String,
-    /// Absolute byte offset from the beginning of the XCI source.
-    pub absolute_offset: u64,
-    pub size: u64,
-    pub hashed_size: u32,
-    pub hash: [u8; 32],
-}
-
-impl XciContentEntry {
-    pub fn is_nca(&self) -> bool {
-        self.name.ends_with(".nca")
-    }
 }
 
 /// Parsed XCI metadata. The source must outlive this value and remain stable.
@@ -342,8 +314,23 @@ impl XciReader {
                 return Err(XciError::PartitionHeaderOutOfBounds);
             }
             secure_entries.push(XciContentEntry {
-                name: entry.name.clone(),
+                name: try_clone_string(&entry.name)
+                    .map_err(|_| XciError::AllocationFailure)?,
                 absolute_offset,
+                size: entry.size,
+                hashed_size: entry.hashed_size,
+                hash: entry.hash,
+            });
+        }
+
+        let mut root_partitions = Vec::new();
+        root_partitions.try_reserve_exact(root_archive.entries().len())
+            .map_err(|_| XciError::AllocationFailure)?;
+        for entry in root_archive.entries() {
+            root_partitions.push(XciPartitionInfo {
+                name: try_clone_string(&entry.name)
+                    .map_err(|_| XciError::AllocationFailure)?,
+                offset: entry.offset,
                 size: entry.size,
                 hashed_size: entry.hashed_size,
                 hash: entry.hash,
@@ -368,7 +355,7 @@ impl XciReader {
             root_partition_hash_bytes_verified: root_hash_bytes,
             secure_entry_hashes_verified: secure_hash_count,
             secure_hash_bytes_verified: secure_hash_bytes,
-            root_partitions: root_archive.entries().iter().map(XciPartitionInfo::from).collect(),
+            root_partitions,
             secure_entries,
         })
     }

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::{
-    bounded_vec, read_u32_le, read_u64_le, safe_entry_name, ReadAt, SourceReadError,
+    bounded_vec, read_u32_le, read_u64_le, safe_entry_name, try_clone_string, EntryNameError, ReadAt, SourceReadError,
     PREFERRED_STORAGE_IO_CHUNK_BYTES,
 };
 use crate::sha256::Sha256;
@@ -147,9 +147,15 @@ impl<'a> Hfs0Archive<'a> {
             if name_end == name_offset {
                 return Err(Hfs0Error::EmptyName);
             }
-            let name = safe_entry_name(&strings[name_offset..name_end])
-                .ok_or(Hfs0Error::InvalidName)?;
-            if !names.insert(name.clone()) {
+            let name = safe_entry_name(&strings[name_offset..name_end]).map_err(|error| {
+                match error {
+                    EntryNameError::Invalid => Hfs0Error::InvalidName,
+                    EntryNameError::AllocationFailure => Hfs0Error::AllocationFailure,
+                }
+            })?;
+            let duplicate_key = try_clone_string(&name)
+                .map_err(|_| Hfs0Error::AllocationFailure)?;
+            if !names.insert(duplicate_key) {
                 return Err(Hfs0Error::DuplicateName);
             }
 
@@ -475,5 +481,29 @@ mod tests {
         let source = SliceSource::new(&bytes);
         let archive = Hfs0Archive::parse(&source).unwrap();
         assert_eq!(archive.verify_entry_hash("empty-hash", 256), Ok(0));
+    }
+}
+
+
+#[cfg(test)]
+mod metadata_allocation_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_excessive_entry_count_and_string_table_before_allocating() {
+        let mut header = [0u8; HEADER_SIZE as usize];
+        header[..4].copy_from_slice(b"HFS0");
+        header[4..8].copy_from_slice(&(MAXIMUM_ENTRY_COUNT + 1).to_le_bytes());
+        assert_eq!(
+            Hfs0Archive::parse(&super::super::SliceSource::new(&header)).err(),
+            Some(Hfs0Error::EntryCountOutOfRange)
+        );
+
+        header[4..8].copy_from_slice(&0u32.to_le_bytes());
+        header[8..12].copy_from_slice(&(MAXIMUM_STRING_TABLE_SIZE + 1).to_le_bytes());
+        assert_eq!(
+            Hfs0Archive::parse(&super::super::SliceSource::new(&header)).err(),
+            Some(Hfs0Error::StringTableTooLarge)
+        );
     }
 }
