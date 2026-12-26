@@ -3,8 +3,7 @@
 //! committed lazily on writes, keeping large guest heaps sparse.
 use crate::guest_memory_budget::{
     DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES,
-    MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, SWITCH_STANDARD_APPLICATION_POOL_BYTES,
-    SWITCH_STANDARD_DRAM_BYTES,
+    MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
