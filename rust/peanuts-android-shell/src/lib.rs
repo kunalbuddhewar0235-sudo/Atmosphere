@@ -1295,6 +1295,52 @@ fn record_frame_timing(
     }
 }
 
+/// Install a process-wide panic hook that persists the last Rust NativeActivity
+/// panic to app-private storage before delegating to Rust's normal hook. This
+/// also runs with panic=abort, where unwinding is disabled but the panic hook
+/// still executes before process termination.
+#[cfg(target_os = "android")]
+fn install_persistent_native_panic_hook(app_data_path: Option<std::path::PathBuf>) {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let Some(app_data_path) = app_data_path else {
+        return;
+    };
+    let log_path = app_data_path.join("logs").join("last_rust_crash.log");
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        let message = format!(
+            "[unix_ms={timestamp}] RUST NATIVEACTIVITY PANIC\n{panic_info}\n"
+        );
+        let bytes = message.as_bytes();
+        const MAX_PERSISTED_PANIC_BYTES: usize = 512 * 1024;
+        let start = bytes.len().saturating_sub(MAX_PERSISTED_PANIC_BYTES);
+        let mut start = start;
+        while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+        // Every filesystem operation in a panic hook is best-effort and must
+        // never panic again or obscure the original failure.
+        let _ = fs::create_dir_all(log_path.parent().unwrap_or(&app_data_path));
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+        {
+            let _ = file.write_all(&bytes[start..]);
+            let _ = file.sync_all();
+        }
+        previous_hook(panic_info);
+    }));
+}
+
 /// Android NativeActivity calls this exported Rust-ABI entry point on its
 /// dedicated app thread. Rendering is initialized only while a native window
 /// is available; Vulkan objects are destroyed on TerminateWindow before the
@@ -1302,6 +1348,7 @@ fn record_frame_timing(
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
+    install_persistent_native_panic_hook(app.internal_data_path());
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
