@@ -62,6 +62,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private var switchDisplaySize: String = ""
  @Volatile private var gameLibraryTreeUri: Uri? = null
  @Volatile private var updateLibraryTreeUri: Uri? = null
+ @Volatile private var selectedUpdatePackageUri: Uri? = null
  @Volatile private var dlcLibraryTreeUri: Uri? = null
  @Volatile private var gameFolderLabel: String = ""
  @Volatile private var folderGames: List<GameLibraryItem> = emptyList()
@@ -537,6 +538,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(hostMemoryInfo)
   val hostProfile=AndroidHostProfile.collect(this)
   val packageUri=selectedPackageUri
+  val updatePackageUri=selectedUpdatePackageUri
   val keysUri=selectedHeaderKeysUri
   val titleKeysUri=selectedTitleKeysUri
   val turnipActive=selectedTurnipLibraryName.isNotBlank()
@@ -4801,6 +4803,7 @@ private fun saveActivityLifecycleReport(){
  private fun launchGameFromLibrary(game:GameLibraryItem){
   val uri=Uri.parse(game.uri)
   selectedPackageUri=uri
+  selectedUpdatePackageUri=game.latestUpdateUri.takeIf{it.isNotBlank()}?.let(Uri::parse)
   selectedPackageDisplayName=game.displayName
   selectedPackageSizeBytes=game.sizeBytes
   selectedPackageFormat=normalizePackageFormat(game.format)
@@ -4880,6 +4883,30 @@ private fun saveActivityLifecycleReport(){
     createdHandle=created.optString("sessionHandle","0").toLongOrNull()
      ?:created.optLong("sessionHandle",0L)
     if(createdHandle<=0L)throw IllegalStateException("Rust returned an invalid session handle ($createdHandle).")
+
+    var updateMountStatus=""
+    if(updatePackageUri!=null){
+     if(normFmt=="PFS0"){
+      val mountReport=contentResolver.openFileDescriptor(packageUri,"r")?.use{baseDescriptor->
+       contentResolver.openFileDescriptor(updatePackageUri,"r")?.use{updateDescriptor->
+        JSONObject(NativeVulkanProbe.mountAuthenticatedTitleSessionBktrUpdateFromPfs0(
+         createdHandle,baseDescriptor.fd,updateDescriptor.fd,prodKeys!!,titleKeys,0
+        ))
+       }?:throw IllegalStateException("The selected update document is no longer readable. Regrant the Updates folder permission and rescan.")
+      }?:throw IllegalStateException("The selected base NSP is no longer readable. Regrant the Games folder permission and rescan.")
+      if(!mountReport.optBoolean("ok")){
+       throw IllegalStateException(
+        "Update mount failed · "+mountReport.optString("stage","BKTR")+
+         " · status "+mountReport.optInt("status")
+       )
+      }
+      updateMountStatus=" · authenticated BKTR update mounted"
+     }else{
+      updateMountStatus=" · update detected but XCI-base update mounting is not supported by this mount path"
+      PeanutsLogStore.warn("Skipped update mount: current verified BKTR package entry point requires a PFS0/NSP base")
+     }
+    }
+
     NativeVulkanProbe.setRustShellMemoryPoolSample(
      memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
@@ -4902,7 +4929,7 @@ private fun saveActivityLifecycleReport(){
     if(errorMsg.isEmpty()&&createdHandle>0L){
      authenticatedTitleSessionStopButton.isEnabled=true
      authenticatedTitleSessionStatus.text="Running session $createdHandle in Rust shell (16:9 Vulkan + AAudio)."
-     PeanutsLogStore.info("Handed session $createdHandle to PeanutsGameActivity")
+     PeanutsLogStore.info("Handed session $createdHandle to PeanutsGameActivity$updateMountStatus")
      startActivity(Intent(this@MainActivity,PeanutsGameActivity::class.java))
     }else{
      authenticatedTitleSessionStartButton.isEnabled=true
@@ -5137,6 +5164,7 @@ private fun saveActivityLifecycleReport(){
     packageSelectionStatus.text="Package selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
    }
    selectedPackageUri=uri
+   selectedUpdatePackageUri=null
    selectedPackageFormat=normalizePackageFormat(validation.optString("format","unknown"))
    val meta=queryDocumentMeta(uri)
    selectedPackageDisplayName=meta.first
@@ -7497,6 +7525,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     totalUpdates+=upds.size
     totalDlc+=dlcs.size
     val latestVer=upds.lastOrNull()?.version?.let{formatCnmtVersion(it)}.orEmpty()
+    val latestMountableUpdate=upds.filter{it.format=="NSP"||it.format=="PFS0"}
+     .maxByOrNull{it.version?:Long.MIN_VALUE}
     val control=controlByBase[bid]
     grouped+=GameLibraryItem(
      uri=base.uri,
@@ -7508,6 +7538,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
      publisher=control?.publisher.orEmpty(),
      displayVersion=control?.displayVersion.orEmpty(),
      iconFileName=control?.iconFileName.orEmpty(),
+     latestUpdateUri=latestMountableUpdate?.uri.orEmpty(),
     )
    }
    updatesByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedUpdates+=updatesByBase[it]?.size?:0}
