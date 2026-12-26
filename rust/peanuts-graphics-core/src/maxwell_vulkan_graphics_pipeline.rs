@@ -1673,8 +1673,8 @@ impl StagingUploadBuffer {
         ];
         let count = properties.memory_type_count as usize;
         for (wanted, coherent) in tiers {
-            for index in 0..count {
-                let flags = properties.memory_types[index].property_flags;
+            for (index, memory_type) in properties.memory_types.iter().take(count).enumerate() {
+                let flags = memory_type.property_flags;
                 if (type_bits & (1u32 << index)) != 0 && flags.contains(wanted) {
                     return Some((index as u32, coherent));
                 }
