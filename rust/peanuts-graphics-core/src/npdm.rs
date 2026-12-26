@@ -222,7 +222,7 @@ impl FsAccessControlPolicy {
     }
 
     pub fn has_content_owner_id(&self, owner_id: u64) -> bool {
-        self.content_owner_ids.iter().any(|id| *id == owner_id)
+        self.content_owner_ids.contains(&owner_id)
     }
 
     pub fn save_data_owner_permissions(&self) -> &[FsSaveDataOwnerPermission] {
@@ -740,13 +740,13 @@ struct DataRegion {
     end: usize,
 }
 
-fn checked_npdm_subregion<'a>(
-    section: &'a [u8],
+fn checked_npdm_subregion(
+    section: &[u8],
     offset_field: usize,
     size_field: usize,
     minimum_offset: usize,
     error: NpdmError,
-) -> Result<Option<&'a [u8]>, NpdmError> {
+) -> Result<Option<&[u8]>, NpdmError> {
     let offset = usize::try_from(read_u32(section, offset_field).ok_or(error)?)
         .map_err(|_| error)?;
     let size = usize::try_from(read_u32(section, size_field).ok_or(error)?)
@@ -762,8 +762,8 @@ fn checked_npdm_subregion<'a>(
     Ok(Some(bytes))
 }
 
-fn checked_signed_acid_subregion<'a>(
-    acid: &'a [u8],
+fn checked_signed_acid_subregion(
+    acid: &[u8],
     offset_field: usize,
     size_field: usize,
     signed_end: usize,
@@ -825,7 +825,7 @@ fn descriptor_allows_owner(
     maximum: u64,
 ) -> bool {
     if !allowed_ids.is_empty() {
-        return allowed_ids.iter().any(|allowed| *allowed == owner_id);
+        return allowed_ids.contains(&owner_id);
     }
     if minimum == 0 && maximum == 0 {
         return true;
