@@ -5,6 +5,10 @@
 //! CNMT/NCA records, never from these strings or filenames.
 
 use crate::romfs::{RomFsError, RomFsReader};
+use crate::sha256::Sha256;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const NACP_SIZE: usize = 0x4000;
 pub const NACP_LANGUAGE_COUNT: usize = 16;
@@ -185,6 +189,99 @@ fn is_supported_icon(bytes: &[u8]) -> bool {
         || bytes.starts_with(&[0xff, 0xd8, 0xff])
 }
 
+
+const ICON_CACHE_MAGIC: &[u8; 8] = b"PNICON01";
+const ICON_CACHE_VERSION: u32 = 1;
+const ICON_CACHE_HEADER_BYTES: usize = 8 + 4 + 8 + 1 + 4 + 32;
+static ICON_CACHE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn icon_cache_path(root: &Path, title_id: u64, language: NacpLanguage) -> PathBuf {
+    root.join(format!("{title_id:016x}-{}.picon", language as usize))
+}
+
+fn icon_digest(bytes: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    hash.finalize()
+}
+
+/// Load a cached icon only when its title/language identity, schema, length,
+/// image signature and SHA-256 digest all validate.
+pub fn load_cached_icon(
+    root: &Path,
+    title_id: u64,
+    language: NacpLanguage,
+) -> Result<Option<Vec<u8>>, NacpError> {
+    let path = icon_cache_path(root, title_id, language);
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(NacpError::CacheIo),
+    };
+    let metadata = file.metadata().map_err(|_| NacpError::CacheIo)?;
+    if metadata.len() < ICON_CACHE_HEADER_BYTES as u64
+        || metadata.len() > (ICON_CACHE_HEADER_BYTES + MAX_CONTROL_ICON_BYTES) as u64 {
+        return Ok(None);
+    }
+    let mut header = [0u8; ICON_CACHE_HEADER_BYTES];
+    file.read_exact(&mut header).map_err(|_| NacpError::CacheIo)?;
+    if &header[..8] != ICON_CACHE_MAGIC
+        || u32::from_le_bytes(header[8..12].try_into().unwrap()) != ICON_CACHE_VERSION
+        || u64::from_le_bytes(header[12..20].try_into().unwrap()) != title_id
+        || header[20] != language as u8 {
+        return Ok(None);
+    }
+    let payload_len = u32::from_le_bytes(header[21..25].try_into().unwrap()) as usize;
+    if payload_len == 0 || payload_len > MAX_CONTROL_ICON_BYTES
+        || metadata.len() != (ICON_CACHE_HEADER_BYTES + payload_len) as u64 {
+        return Ok(None);
+    }
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(payload_len).map_err(|_| NacpError::InvalidSize)?;
+    payload.resize(payload_len, 0);
+    file.read_exact(&mut payload).map_err(|_| NacpError::CacheIo)?;
+    if !is_supported_icon(&payload) { return Ok(None); }
+    if icon_digest(&payload).as_slice() != &header[25..57] { return Ok(None); }
+    Ok(Some(payload))
+}
+
+/// Persist an extracted icon using a versioned, identity-bound, checksummed
+/// record and same-directory atomic rename. Temporary files are unique.
+pub fn store_cached_icon(
+    root: &Path,
+    title_id: u64,
+    language: NacpLanguage,
+    icon: &[u8],
+) -> Result<(), NacpError> {
+    if title_id == 0 || icon.is_empty() || icon.len() > MAX_CONTROL_ICON_BYTES
+        || !is_supported_icon(icon) {
+        return Err(NacpError::InvalidIconFormat);
+    }
+    std::fs::create_dir_all(root).map_err(|_| NacpError::CacheIo)?;
+    let mut header = [0u8; ICON_CACHE_HEADER_BYTES];
+    header[..8].copy_from_slice(ICON_CACHE_MAGIC);
+    header[8..12].copy_from_slice(&ICON_CACHE_VERSION.to_le_bytes());
+    header[12..20].copy_from_slice(&title_id.to_le_bytes());
+    header[20] = language as u8;
+    let payload_len = u32::try_from(icon.len()).map_err(|_| NacpError::IconTooLarge)?;
+    header[21..25].copy_from_slice(&payload_len.to_le_bytes());
+    header[25..57].copy_from_slice(&icon_digest(icon));
+    let final_path = icon_cache_path(root, title_id, language);
+    let sequence = ICON_CACHE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp_path = root.join(format!(".icon-{}-{sequence}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(&temp_path).map_err(|_| NacpError::CacheIo)?;
+        file.write_all(&header).and_then(|_| file.write_all(icon))
+            .and_then(|_| file.sync_all()).map_err(|_| NacpError::CacheIo)?;
+        std::fs::rename(&temp_path, &final_path).map_err(|_| NacpError::CacheIo)?;
+        if let Ok(directory) = std::fs::File::open(root) { let _ = directory.sync_all(); }
+        Ok(())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temp_path); }
+    result
+}
+
 pub const fn abi_self_check() -> bool {
     NACP_SIZE == 0x4000
         && NACP_LANGUAGE_COUNT * NACP_LANGUAGE_ENTRY_SIZE == 0x3000
@@ -226,6 +323,33 @@ mod tests {
     fn rejects_wrong_size_and_empty_title_catalog() {
         assert_eq!(parse_nacp(&[0; 10]), Err(NacpError::InvalidSize));
         assert_eq!(parse_nacp(&vec![0; NACP_SIZE]), Err(NacpError::NoUsableLanguage));
+    }
+
+
+    #[test]
+    fn icon_cache_round_trips_and_binds_title_and_language() {
+        let root = std::env::temp_dir().join(format!("peanuts-icon-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let icon = b"\\x89PNG\\r\\n\\x1a\\nsmall-test-icon";
+        store_cached_icon(&root, 0x0100_0000_0000_0000, NacpLanguage::AmericanEnglish, icon).unwrap();
+        assert_eq!(load_cached_icon(&root, 0x0100_0000_0000_0000, NacpLanguage::AmericanEnglish).unwrap().unwrap(), icon);
+        assert!(load_cached_icon(&root, 0x0100_0000_0000_0001, NacpLanguage::AmericanEnglish).unwrap().is_none());
+        assert!(load_cached_icon(&root, 0x0100_0000_0000_0000, NacpLanguage::Japanese).unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn icon_cache_rejects_corrupt_payload() {
+        let root = std::env::temp_dir().join(format!("peanuts-icon-cache-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let icon = b"\\x89PNG\\r\\n\\x1a\\nsmall-test-icon";
+        store_cached_icon(&root, 0x0100_0000_0000_0000, NacpLanguage::AmericanEnglish, icon).unwrap();
+        let path = icon_cache_path(&root, 0x0100_0000_0000_0000, NacpLanguage::AmericanEnglish);
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 0x80;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(load_cached_icon(&root, 0x0100_0000_0000_0000, NacpLanguage::AmericanEnglish).unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
