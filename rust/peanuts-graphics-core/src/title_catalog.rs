@@ -297,7 +297,7 @@ pub fn group_verified_titles(
             TitleContentKind::Dlc => {
                 let Some(index) = dlc_index(metadata.cnmt_title_id) else { continue };
                 if let Some(existing) = group.dlc_entries.iter_mut().find(|(old_index, _, _)| *old_index == index) {
-                    if metadata.version > existing.0 {
+                    if metadata.version > existing.1 {
                         *existing = (index, metadata.version, package.entry.clone());
                     }
                 } else {
