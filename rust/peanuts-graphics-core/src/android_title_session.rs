@@ -1940,11 +1940,11 @@ pub unsafe extern "C" fn peanuts_title_session_mount_bktr_update_from_pfs0_owned
     };
     match session.runtime.mount_verified_bktr_update(
         base_reader,
-        base_source,
+        base_source.clone(),
         &base_archive,
         &base_cnmt,
         &base_catalog,
-        update_source,
+        update_source.clone(),
         &update_archive,
         &update_cnmt,
         &update_catalog,
