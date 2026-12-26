@@ -9,6 +9,7 @@ use crate::mod0::{apply_mod0_relative_relocations, Mod0Error, Mod0RelocationRepo
 use crate::nso::{NsoArchive, NsoError, NsoSegmentKind};
 use crate::package::{ReadAt, SourceReadError};
 use crate::sha256::Sha256;
+use crate::memory_pools::{reserve_active_memory_pool, MemoryPoolKind};
 
 pub const NSO_LOAD_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -191,6 +192,14 @@ fn map_and_populate_segment(
     )?;
 
     if segment.compressed {
+        // Decompression returns an owned staging Vec before copying into sparse
+        // guest pages. Charge that full transient copy to the Application pool
+        // until the guest pages own the bytes, so the peak cannot bypass the
+        // shared CPU/GPU memory envelope.
+        let _decompressed_staging_lease = reserve_active_memory_pool(
+            MemoryPoolKind::Application,
+            segment.memory_size,
+        ).map_err(|_| NsoLoadError::AllocationFailure)?;
         let output = archive.decompress_lz4_segment(kind, segment.memory_size)?;
         memory.initialize(address, &output)?;
     } else {
