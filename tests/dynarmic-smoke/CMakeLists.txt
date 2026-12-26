@@ -26,7 +26,7 @@ target_compile_features(dynarmic_a64_execution_smoke PRIVATE cxx_std_20)
 target_compile_definitions(dynarmic_a64_execution_smoke PRIVATE PEANUTS_NPDM_TESTING=1)
 # The smoke test uses assert() as its check mechanism; keep checks active in Release CI.
 target_compile_options(dynarmic_a64_execution_smoke PRIVATE
-    -Wall -Wextra -Werror=return-type -UNDEBUG
+    -Wall -Wextra -Werror=return-type -Werror=unused-function -Werror=unused-variable -UNDEBUG
 )
 target_link_libraries(dynarmic_a64_execution_smoke PRIVATE dynarmic Threads::Threads)
 
@@ -50,7 +50,7 @@ target_compile_definitions(guest_executor_resource_teardown_stress PRIVATE
     PEANUTS_NPDM_TESTING=1
 )
 target_compile_options(guest_executor_resource_teardown_stress PRIVATE
-    -Wall -Wextra -Werror=return-type -UNDEBUG
+    -Wall -Wextra -Werror=return-type -Werror=unused-function -Werror=unused-variable -UNDEBUG
 )
 target_link_libraries(guest_executor_resource_teardown_stress PRIVATE
     dynarmic Threads::Threads
