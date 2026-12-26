@@ -12,6 +12,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use crate::memory_pools::{
+    reserve_active_memory_pool, resize_active_memory_pool_lease,
+    MemoryPoolKind, MemoryPoolLease,
+};
 
 use crate::layered_fs::{LayeredFileHandle, LayeredFileSystem, LayeredFsError, ReadOnlyLayer, RomFsReadOnlyLayer};
 use crate::bktr::{BktrBucketInfo, BktrIndirectStorage};
@@ -21,6 +25,9 @@ use crate::cnmt_catalog::VerifiedPackageCatalog;
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::romfs::{RomFsReader, RomFsSource};
 
+pub const MAX_MOUNTED_TITLE_MOD_LAYERS: usize = 64;
+pub const MAX_MOUNTED_TITLE_DLC_READERS: usize = 256;
+
 pub struct MountedTitleFileSystem {
     base_title_id: u64,
     base: Arc<RomFsReader>,
@@ -28,6 +35,7 @@ pub struct MountedTitleFileSystem {
     mods: Vec<Arc<dyn ReadOnlyLayer>>,
     dlc: BTreeMap<u32, Arc<RomFsReader>>,
     effective: LayeredFileSystem,
+    _pool_lease: Option<MemoryPoolLease>,
 }
 
 impl MountedTitleFileSystem {
@@ -74,6 +82,28 @@ impl MountedTitleFileSystem {
         if base_title_id == 0 || base_title_id & 0x1fff != 0 {
             return Err(LayeredFsError::InvalidPath);
         }
+        if mods.len() > MAX_MOUNTED_TITLE_MOD_LAYERS
+            || dlc.len() > MAX_MOUNTED_TITLE_DLC_READERS
+        {
+            return Err(LayeredFsError::ReadTooLarge);
+        }
+        let retained_bytes = mods.len()
+            .checked_mul(
+                core::mem::size_of::<Arc<dyn ReadOnlyLayer>>()
+                    + core::mem::size_of::<Arc<RomFsReader>>()
+                    + 96,
+            )
+            .and_then(|bytes| bytes.checked_add(
+                dlc.len().checked_mul(core::mem::size_of::<(u32, Arc<RomFsReader>)>() + 64)?
+            ))
+            .and_then(|bytes| bytes.checked_add(core::mem::size_of::<Self>() + 128))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(LayeredFsError::Io)?;
+        let pool_lease = reserve_active_memory_pool(
+            MemoryPoolKind::System,
+            retained_bytes.max(1),
+        ).map_err(|_| LayeredFsError::Io)?;
+
         let mut dlc_map = BTreeMap::new();
         for (index, reader) in dlc {
             if dlc_map.insert(index, reader).is_some() {
@@ -81,12 +111,21 @@ impl MountedTitleFileSystem {
             }
         }
 
-        let mod_layers: Vec<Arc<dyn ReadOnlyLayer>> = mods.into_iter()
-            .map(|reader| Arc::new(RomFsReadOnlyLayer::new(reader)) as Arc<dyn ReadOnlyLayer>)
-            .collect();
+        let mut mod_layers: Vec<Arc<dyn ReadOnlyLayer>> = Vec::new();
+        mod_layers.try_reserve_exact(mods.len()).map_err(|_| LayeredFsError::Io)?;
+        mod_layers.extend(mods.into_iter()
+            .map(|reader| Arc::new(RomFsReadOnlyLayer::new(reader)) as Arc<dyn ReadOnlyLayer>));
         let effective = Self::compose_effective(&base, &update, &mod_layers)?;
 
-        Ok(Self { base_title_id, base, update, mods: mod_layers, dlc: dlc_map, effective })
+        Ok(Self {
+            base_title_id,
+            base,
+            update,
+            mods: mod_layers,
+            dlc: dlc_map,
+            effective,
+            _pool_lease: pool_lease,
+        })
     }
 
     /// Compose a verified base filesystem with a BKTR-relocated update.
@@ -189,6 +228,18 @@ impl MountedTitleFileSystem {
         if self.dlc.contains_key(&dlc_index) {
             return Err(LayeredFsError::Io);
         }
+        if self.dlc.len() >= MAX_MOUNTED_TITLE_DLC_READERS {
+            return Err(LayeredFsError::ReadTooLarge);
+        }
+        let previous_bytes = self._pool_lease.as_ref().map_or(0, MemoryPoolLease::bytes);
+        let next_bytes = previous_bytes.checked_add(
+            (core::mem::size_of::<(u32, Arc<RomFsReader>)>() + 64) as u64
+        ).ok_or(LayeredFsError::Io)?;
+        resize_active_memory_pool_lease(
+            &mut self._pool_lease,
+            MemoryPoolKind::System,
+            next_bytes,
+        ).map_err(|_| LayeredFsError::Io)?;
         self.dlc.insert(dlc_index, reader);
         Ok(())
     }
@@ -203,7 +254,12 @@ impl MountedTitleFileSystem {
         update: &Option<Arc<RomFsReader>>,
         mods: &[Arc<dyn ReadOnlyLayer>],
     ) -> Result<LayeredFileSystem, LayeredFsError> {
-        let mut layers = Vec::with_capacity(mods.len() + usize::from(update.is_some()) + 1);
+        let layer_count = mods.len() + usize::from(update.is_some()) + 1;
+        if layer_count > crate::layered_fs::MAX_READ_ONLY_LAYERS {
+            return Err(LayeredFsError::ReadTooLarge);
+        }
+        let mut layers = Vec::new();
+        layers.try_reserve_exact(layer_count).map_err(|_| LayeredFsError::Io)?;
         layers.extend(mods.iter().cloned());
         if let Some(reader) = update {
             layers.push(Arc::new(RomFsReadOnlyLayer::new(reader.clone())));
@@ -217,9 +273,42 @@ impl MountedTitleFileSystem {
         &mut self,
         layer: Arc<dyn ReadOnlyLayer>,
     ) -> Result<(), LayeredFsError> {
+        if self.mods.len() >= MAX_MOUNTED_TITLE_MOD_LAYERS
+            || self.mods.len() + usize::from(self.update.is_some()) + 1
+                >= crate::layered_fs::MAX_READ_ONLY_LAYERS
+        {
+            return Err(LayeredFsError::ReadTooLarge);
+        }
+        let previous_bytes = self._pool_lease.as_ref().map_or(0, MemoryPoolLease::bytes);
+        let growth = (2 * core::mem::size_of::<Arc<dyn ReadOnlyLayer>>() + 128) as u64;
+        let next_bytes = previous_bytes.checked_add(growth).ok_or(LayeredFsError::Io)?;
+        resize_active_memory_pool_lease(
+            &mut self._pool_lease,
+            MemoryPoolKind::System,
+            next_bytes,
+        ).map_err(|_| LayeredFsError::Io)?;
+
         let mut next_mods = self.mods.clone();
+        if next_mods.try_reserve(1).is_err() {
+            let _ = resize_active_memory_pool_lease(
+                &mut self._pool_lease,
+                MemoryPoolKind::System,
+                previous_bytes,
+            );
+            return Err(LayeredFsError::Io);
+        }
         next_mods.insert(0, layer);
-        let next_effective = Self::compose_effective(&self.base, &self.update, &next_mods)?;
+        let next_effective = match Self::compose_effective(&self.base, &self.update, &next_mods) {
+            Ok(effective) => effective,
+            Err(error) => {
+                let _ = resize_active_memory_pool_lease(
+                    &mut self._pool_lease,
+                    MemoryPoolKind::System,
+                    previous_bytes,
+                );
+                return Err(error);
+            }
+        };
         self.mods = next_mods;
         self.effective = next_effective;
         Ok(())

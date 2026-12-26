@@ -87,15 +87,29 @@ impl LayeredFileHandle {
     }
 }
 
+/// Maximum simultaneous LayeredFS components retained by one title namespace.
+pub const MAX_READ_ONLY_LAYERS: usize = 64;
+
 /// A read-only filesystem composed from layers in descending priority order.
 pub struct LayeredFileSystem {
     layers: Vec<Arc<dyn ReadOnlyLayer>>,
+    _pool_lease: Option<MemoryPoolLease>,
 }
 
 impl LayeredFileSystem {
     pub fn new(layers: Vec<Arc<dyn ReadOnlyLayer>>) -> Result<Self, LayeredFsError> {
         if layers.is_empty() { return Err(LayeredFsError::NotFound); }
-        Ok(Self { layers })
+        if layers.len() > MAX_READ_ONLY_LAYERS { return Err(LayeredFsError::ReadTooLarge); }
+        let retained_bytes = layers.capacity()
+            .checked_mul(core::mem::size_of::<Arc<dyn ReadOnlyLayer>>())
+            .and_then(|bytes| bytes.checked_add(core::mem::size_of::<Self>()))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(LayeredFsError::Io)?;
+        let pool_lease = reserve_active_memory_pool(
+            MemoryPoolKind::System,
+            retained_bytes.max(1),
+        ).map_err(|_| LayeredFsError::Io)?;
+        Ok(Self { layers, _pool_lease: pool_lease })
     }
 
     pub fn layer_count(&self) -> usize { self.layers.len() }
@@ -264,13 +278,25 @@ impl ReadOnlyLayer for RomFsReadOnlyLayer {
 /// Read-only directory-backed LayeredFS layer. The root is canonicalized once;
 /// every resolved path must remain beneath it. File reads are bounded and
 /// positional, so large mod assets are never loaded into guest RAM wholesale.
-pub struct DirectoryReadOnlyLayer { root: PathBuf }
+pub struct DirectoryReadOnlyLayer {
+    root: PathBuf,
+    _pool_lease: Option<MemoryPoolLease>,
+}
 
 impl DirectoryReadOnlyLayer {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, LayeredFsError> {
-        let root = fs::canonicalize(root).map_err(|_| LayeredFsError::Io)?;
+        let input_path = root.as_ref();
+        let requested_bytes = input_path.to_string_lossy().len()
+            .checked_add(core::mem::size_of::<PathBuf>() + 64)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(LayeredFsError::Io)?;
+        let pool_lease = reserve_active_memory_pool(
+            MemoryPoolKind::System,
+            requested_bytes.max(1),
+        ).map_err(|_| LayeredFsError::Io)?;
+        let root = fs::canonicalize(input_path).map_err(|_| LayeredFsError::Io)?;
         if !root.is_dir() { return Err(LayeredFsError::NotDirectory); }
-        Ok(Self { root })
+        Ok(Self { root, _pool_lease: pool_lease })
     }
 
     pub fn root(&self) -> &Path { &self.root }
