@@ -1,9 +1,23 @@
 #include "vulkan_guest_draw_bridge.h"
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <utility>
 
 namespace peanuts::vulkan {
+namespace {
 
+void setAllocationFailureError(std::string& error, const char* message) noexcept {
+    error.clear();
+    try {
+        error.assign(message);
+    } catch (...) {
+        // Error reporting itself must not let an out-of-memory exception escape.
+        error.clear();
+    }
+}
+
+} // namespace
 
 bool acquireGuestDrawResources(
     peanuts::runtime::GuestDrawRuntime& guestRuntime,
@@ -14,6 +28,7 @@ bool acquireGuestDrawResources(
     std::vector<peanuts::gpu::GuestGpuBufferSnapshot>& snapshots,
     std::string& error) {
     error.clear();
+    try {
     if (!guestRuntime.initialized()) {
         error = "guestDrawRuntimeNotInitialized";
         return false;
@@ -25,8 +40,17 @@ bool acquireGuestDrawResources(
     DrawRecordingResources candidateResources{};
     candidateResources.indexUint8Supported = indexUint8Supported;
     std::vector<peanuts::gpu::GuestGpuBufferSnapshot> candidateSnapshots;
+    if (description.indexed &&
+        description.bindings.size() == std::numeric_limits<size_t>::max()) {
+        error = "guestDrawResourceCountOverflow";
+        return false;
+    }
     candidateSnapshots.reserve(description.bindings.size() +
                                (description.indexed ? 1u : 0u));
+    // Reserve all cache-lease metadata before acquiring the first GPU owner.
+    // The pushes below are then allocation-free and a failure leaves no
+    // partially published output vectors.
+    candidateResources.vertexBuffers.reserve(description.bindings.size());
 
     for (const auto& binding : description.bindings) {
         if (binding.requiredBytes == 0 ||
@@ -110,6 +134,13 @@ bool acquireGuestDrawResources(
     resources = std::move(candidateResources);
     snapshots = std::move(candidateSnapshots);
     return true;
+    } catch (const std::bad_alloc&) {
+        setAllocationFailureError(error, "guestDrawResourceMetadataAllocationFailed");
+        return false;
+    } catch (const std::length_error&) {
+        setAllocationFailureError(error, "guestDrawResourceMetadataCapacityExceeded");
+        return false;
+    }
 }
 
 
@@ -121,6 +152,7 @@ bool acquireGuestDrawBatchResources(
     std::vector<AcquiredGuestDraw>& output,
     std::string& error) {
     error.clear();
+    try {
     if (!guestRuntime.initialized()) {
         error = "guestDrawRuntimeNotInitialized";
         return false;
@@ -135,6 +167,7 @@ bool acquireGuestDrawBatchResources(
     }
 
     std::vector<AcquiredGuestDraw> candidate;
+    // Batch output capacity is secured before any draw resources are acquired.
     candidate.reserve(draws.size());
     for (size_t index = 0; index < draws.size(); ++index) {
         AcquiredGuestDraw acquired{};
@@ -152,6 +185,13 @@ bool acquireGuestDrawBatchResources(
 
     output.swap(candidate);
     return true;
+    } catch (const std::bad_alloc&) {
+        setAllocationFailureError(error, "guestDrawBatchMetadataAllocationFailed");
+        return false;
+    } catch (const std::length_error&) {
+        setAllocationFailureError(error, "guestDrawBatchMetadataCapacityExceeded");
+        return false;
+    }
 }
 
 } // namespace peanuts::vulkan
