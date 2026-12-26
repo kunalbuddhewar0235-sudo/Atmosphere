@@ -204,6 +204,8 @@ impl GuestProcessSession {
         }
     }
 
+    // Keep fetch_update for the crate's Rust 1.89 MSRV.
+    #[allow(deprecated)]
     pub fn create(&mut self, address_space: GuestMemory) -> Result<(), GuestProcessError> {
         if self.state != GuestProcessState::Empty || self.address_space.is_some() {
             return Err(GuestProcessError::InvalidState);
@@ -563,6 +565,8 @@ impl GuestProcessSession {
     /// Create a typed transfer-memory object over an existing page-aligned
     /// readable range. The object captures the backing-region generation so a
     /// later unmap/remap cannot retarget the handle to unrelated memory.
+    // Keep fetch_update for the crate's Rust 1.89 MSRV.
+    #[allow(deprecated)]
     pub fn create_transfer_memory(
         &mut self,
         address: u64,
