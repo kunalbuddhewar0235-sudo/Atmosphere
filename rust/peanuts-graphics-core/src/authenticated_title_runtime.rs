@@ -469,6 +469,18 @@ impl AuthenticatedTitleRuntime {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
+        // SVC 0x01 allocates the process-owned heap at runtime. Refresh the
+        // DMNT Heap base from that authoritative process record before each
+        // cheat tick; never infer a heap VA from title metadata or host guesses.
+        let process_heap = self.coordinator.with_process_mut(
+            &self.token,
+            |session, _, _| session.heap_region(),
+        )?;
+        self.cheat_memory_layout.heap = process_heap.map_or(
+            CheatMemoryRegion::default(),
+            |(base, size)| CheatMemoryRegion { base, size },
+        );
+
         // Atmosphère's VM runs on the title process once per guest scheduler
         // turn. The current controller snapshot supplies the key-condition mask.
         if self.cheat_program_enabled && !self.cheat_program_words.is_empty() {
