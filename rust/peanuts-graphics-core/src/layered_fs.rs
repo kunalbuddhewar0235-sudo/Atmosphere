@@ -31,7 +31,10 @@ pub enum LayeredFsError {
 
 /// One immutable filesystem participating in an overlay.
 pub trait ReadOnlyLayer: Send + Sync {
-    /// Return file bytes, or None when this layer does not contain the path.
+    /// Return the entry type, or None when this layer does not contain the path.
+    fn entry_type(&self, normalized_path: &str) -> Result<Option<EntryType>, LayeredFsError>;
+
+    /// Return file bytes. This is called only after entry_type reports File.
     fn read_file(&self, normalized_path: &str) -> Result<Option<Vec<u8>>, LayeredFsError>;
 
     /// Return this layer's immediate children. An empty vector means the
@@ -64,8 +67,14 @@ impl LayeredFileSystem {
     pub fn open_file(&self, path: &str) -> Result<Vec<u8>, LayeredFsError> {
         let path = normalize_path(path)?;
         for layer in &self.layers {
-            if let Some(bytes) = layer.read_file(&path)? {
-                return Ok(bytes);
+            match layer.entry_type(&path)? {
+                Some(EntryType::Directory) => return Err(LayeredFsError::NotDirectory),
+                Some(EntryType::File) => {
+                    return layer.read_file(&path)?.ok_or_else(|| {
+                        LayeredFsError::Io("layer reported a file but could not read it".into())
+                    });
+                }
+                None => {}
             }
         }
         Err(LayeredFsError::NotFound)
@@ -79,8 +88,13 @@ impl LayeredFileSystem {
         let mut found = false;
 
         for layer in &self.layers {
+            match layer.entry_type(&path)? {
+                Some(EntryType::File) => return Err(LayeredFsError::NotDirectory),
+                Some(EntryType::Directory) => {}
+                None => continue,
+            }
             let Some(entries) = layer.read_directory(&path)? else {
-                continue;
+                return Err(LayeredFsError::Io("layer reported a directory but could not list it".into()));
             };
             found = true;
             for entry in entries {
@@ -148,6 +162,16 @@ mod tests {
     }
 
     impl ReadOnlyLayer for MemoryLayer {
+        fn entry_type(&self, path: &str) -> Result<Option<EntryType>, LayeredFsError> {
+            Ok(if self.files.contains_key(path) {
+                Some(EntryType::File)
+            } else if self.directories.contains_key(path) {
+                Some(EntryType::Directory)
+            } else {
+                None
+            })
+        }
+
         fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>, LayeredFsError> {
             Ok(self.files.get(path).cloned())
         }
@@ -229,6 +253,26 @@ mod tests {
         assert_eq!(normalize_path("../outside"), Err(LayeredFsError::InvalidPath));
         assert_eq!(normalize_path("romfs\\..\\outside"), Err(LayeredFsError::InvalidPath));
         assert_eq!(normalize_path("romfs/./file"), Ok("romfs/file".into()));
+    }
+
+    #[test]
+    fn higher_priority_directory_shadows_lower_priority_file() {
+        let fs = LayeredFileSystem::new(vec![
+            layer(&[], &[("romfs/config.bin", &[])]),
+            layer(&[("romfs/config.bin", b"lower file")], &[]),
+        ])
+        .unwrap();
+        assert_eq!(fs.open_file("romfs/config.bin"), Err(LayeredFsError::NotDirectory));
+    }
+
+    #[test]
+    fn higher_priority_file_shadows_lower_priority_directory() {
+        let fs = LayeredFileSystem::new(vec![
+            layer(&[("romfs/config.bin", b"upper file")], &[]),
+            layer(&[], &[("romfs/config.bin", &[])]),
+        ])
+        .unwrap();
+        assert_eq!(fs.read_directory("romfs/config.bin"), Err(LayeredFsError::NotDirectory));
     }
 
     #[test]
