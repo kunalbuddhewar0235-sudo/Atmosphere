@@ -30,6 +30,14 @@ jobs:
           cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --all-targets -- -D dead_code -D unused_imports
           cargo clippy --manifest-path rust/peanuts-android-shell/Cargo.toml --all-targets -- -D dead_code -D unused_imports
           cargo clippy --manifest-path rust/peanuts-shader-tool/Cargo.toml --all-targets -- -D dead_code -D unused_imports
+      - name: Set up Java 17 for Gradle dependency audit
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
       - name: Verify Android Gradle dependency report is available
-        run: |
-          ./gradlew :app:dependencies --configuration debugRuntimeClasspath
+        run: gradle :app:dependencies --configuration debugRuntimeClasspath --no-daemon
