@@ -108,6 +108,8 @@ data class SwitchHomeActions(
     val onClearUpdatesFolder: () -> Unit,
     val onSelectDlcFolder: () -> Unit,
     val onClearDlcFolder: () -> Unit,
+    val onSelectModFolder: (GameLibraryItem) -> Unit,
+    val onClearModFolder: (GameLibraryItem) -> Unit,
     val onSelectPackage: () -> Unit,
     val onOpenRustShellBringUp: () -> Unit,
     val onSelectTurnipDriver: () -> Unit,
@@ -1181,6 +1183,22 @@ class SwitchHomeView(
                 text = "Clear DLC Folder"
                 isAllCaps = false
                 setOnClickListener { actions.onClearDlcFolder() }
+            })
+            addView(Button(activity).apply {
+                text = "Choose LayeredFS Mods Folder for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onSelectModFolder)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Clear LayeredFS Mods for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onClearModFolder)
+                }
             })
         }
         settingsBody.addView(updateFolderActions)
