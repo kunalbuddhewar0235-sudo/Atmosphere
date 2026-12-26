@@ -35,6 +35,7 @@ pub enum LayeredFsError {
     NotFile,
     ReadTooLarge,
     Bktr(crate::bktr::BktrError),
+    NcaRomFs(crate::nca_romfs::NcaRomFsError),
     RomFs(RomFsError),
     Io,
 }
