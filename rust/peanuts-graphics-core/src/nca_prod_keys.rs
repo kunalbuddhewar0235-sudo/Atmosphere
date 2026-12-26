@@ -210,11 +210,7 @@ fn parse_header_key(contents: &[u8]) -> Result<[u8; HEADER_KEY_BYTES], i32> {
 
 fn ascii_equal_ignore_case(lhs: &[u8], rhs: &[u8]) -> bool {
     lhs.len() == rhs.len()
-        && lhs.iter().zip(rhs).all(|(a, b)| {
-            let left = if (b'A'..=b'Z').contains(a) { *a + 32 } else { *a };
-            let right = if (b'A'..=b'Z').contains(b) { *b + 32 } else { *b };
-            left == right
-        })
+        && lhs.iter().zip(rhs).all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 fn expected_key_area_name(key_index: u8, generation: u8) -> ([u8; 40], usize) {
