@@ -654,3 +654,40 @@ The current diagnostics prove two connected-but-separate halves, not one end-to-
 - Guest memory is page-sparse: uncommitted 4 KiB pages keep a compact optional slot instead of a separate `Arc<RwLock>` allocation for every logical page. The existing 4 MiB recycled backing cache remains bounded and is trimmed on memory pressure. Page commitment is transactional; live GPU-pinned or committed pages are not evicted to satisfy a reduced sample.
 - Scope: these values model Switch guest DRAM and the title ApplicationPool. They are not a whole-process Android RSS cap. Vulkan images/buffers, driver bookkeeping, runtime metadata, ROM mappings and Android shell allocations remain distinct host budgets.
 - Priority 1 remains the only active development priority. No change is made to GPU pipeline scope or the physical A059 verification gate.
+
+
+## Priority 1 RAM profile implementation and current handoff — 2026-12-26
+
+### Active integration state
+- Active priority remains **Priority 1: actual guest GPU execution pipeline end-to-end**. No shader-coverage expansion, extra CPU/Horizon services, input/audio, launcher or device-optimization priority has been started.
+- PR #454 remains open/draft on `rust/priority1-gpu-fence-retention-new-pr`, targeting `android/accelerated-integration-staging`; staging base remains `74084f4de4cea668878e3e15f9dff33841e7541a`. PR #453 is still an inherited, open dependency. No staging merge or post-merge CI has occurred.
+- Current code head before this handoff append: `7b113464a91daf3a650bb8a7e49f3c14f565b23b`.
+
+### Switch 1 pool model and Android backing policy
+- Official reference: Atmosphere-NX/Atmosphere commit `5a18bc2f00f87a53d229c65d8060e29eeff40b17`. The standard Switch 1 configuration models **4 GiB DRAM**; the standard 4 GiB memory arrangement defines an exact **3,285 MiB ApplicationPool** and a separate **507 MiB base AppletPool**.
+- Atmosphère 23.0.0+ reduces the AppletPool by 40 MiB extra-system memory and an optional 16 MiB KTrace buffer, yielding **467 MiB without tracing** or **451 MiB with tracing**. AppletPool is a separate pool, not additional title ApplicationPool. Early DRAM reserve is 384 KiB; carveout alignment is 128 KiB; the >=16.0.0 non-secure SystemPool assertion is a lower bound of `0x2C04000` (44 MiB + 16 KiB), not its exact final size.
+- Peanut now models **4,294,967,296 bytes guest DRAM** and caps a title's logical ApplicationPool at **3,444,572,160 bytes (3,285 MiB)**. The old **3.2 GiB** hard cap and **800 MiB** default logical title budget are removed.
+- Android ActivityManager data independently limits resident guest backing. The recorded Nothing Phone 3a A059 sample is total RAM `7,789,649,920` bytes, available RAM `1,916,796,928` bytes, threshold `226,492,416` bytes. With the existing **1 GiB Android host reserve**, the initial resident guest-backing allowance is **804 MiB**. This is not a title cap: the logical title pool remains 3,285 MiB, and resident backing can increase only from fresh valid Android samples, bounded by that ApplicationPool. Android low-memory refusal remains enabled.
+- Guest page backing stays sparse. Uncommitted 4 KiB pages are represented by compact optional page slots instead of one heap-allocated `Arc<RwLock>` wrapper per logical page. The recycled backing-page cache stays bounded at **4 MiB** and is trimmed on pressure. Failed backing writes and failed transfer-memory alias creation do not publish partially initialized slot metadata or mutate the source mapping.
+- Atmosphère's KPageHeap block-size reference is 4 KiB, 64 KiB, 2 MiB, 4 MiB, 32 MiB, 512 MiB and 1 GiB. These sizes are recorded as upstream allocator data; Peanut has not copied the Mesosphere buddy allocator implementation.
+- **Budget scope limitation:** the Vulkan native-buffer manager still has its own **1 GiB** sub-budget, and Vulkan images/driver bookkeeping/shell/runtime allocations are separate host domains. The 3,285 MiB ApplicationPool currently governs the guest title memory model; it is **not yet a unified process-wide Android RSS ledger** shared by CPU guest pages and all Vulkan allocations. Do not claim the Android process is globally capped at 3,285 MiB.
+
+### RAM changes and exact source commits
+- `7300c20d402e87b47e4b8eb71969a5af7ca573e5`: replace 3.2 GiB / 800 MiB model with 4 GiB Switch DRAM, 3,285 MiB ApplicationPool and Android-sampled resident backing; record upstream data.
+- `3fe57d793b8aa782c4faff076c8d2c323ef25f56`: lazily allocate sparse page-slot metadata.
+- `9d3359e5bbf718c5d96af7d763b897a8bc5c9513`: preserve write revisions across source/transfer aliases.
+- `48224ff6bc64ad6e754d4c4480e6304683fd89d6`: make failed transfer-memory alias creation leave source metadata untouched.
+- `2264bf923d347d3df4fca7024897b092fc728159`: make backing writes transactional under resident-budget pressure.
+- `7b113464a91daf3a650bb8a7e49f3c14f565b23b`: fix optional sparse page-slot vector typing and remove an obsolete unused import. Exact-head Rust host regressions and Android ARM64 compilation passed after this correction.
+
+### Exact-head CI evidence
+- Push workflow **#5514**: [run 51894321772](https://github.com/kunalbuddhewar0235-sudo/Atmosphere/actions/runs/51894321772) completed successfully on `7b113464a91daf3a650bb8a7e49f3c14f565b23b`. All jobs passed: deterministic Rust host regressions; production Rust core, host static library and shader compiler; Android ARM64 core cross-build and NativeActivity/entry-point checks; complete ARM64 debug APK assembly; JNI/manifest/package verification; migration-readiness report.
+- Push artifact: `peanuts-atmosphere-debug-apk-arm64`, artifact ID `17890887740`, size 4,670,651 bytes, SHA-256 `b2f6876d565024878e6c1b85856d08eab56c2f2656f087b1b35c01edb1a3236d`, expires 2027-01-02T04:12:40Z.
+- PR workflow **#5515**: [run 51894326187](https://github.com/kunalbuddhewar0235-sudo/Atmosphere/actions/runs/51894326187) has passed the exact-head Rust host/Android ARM64 validation job; its duplicate APK assembly and package-verification job was still running at this handoff update. Do not state that both triggers have passed until that second job finishes.
+- These are CI/packaging results, not physical-device rendering or process-RSS measurements.
+
+### Remaining Priority 1 gates and next action
+- The unified synthetic guest fixture must still traverse production NvDrv GPFIFO ingress, Maxwell state/shader/resource staging, Vulkan draw recording, accepted graphics queue submission, Android swapchain presentation, successful real fence wait, render-target/readback evidence and guest syncpoint completion in one trace.
+- Broader Maxwell/NVN support, full Tegra GPU MMU/PTE/residency semantics and additional shader stages remain incomplete. The separate Vulkan 1 GiB sub-budget is not integrated with guest CPU page backing into a shared Android RSS/resource-limit ledger.
+- Physical A059 verification remains a separate gate. No claims of commercial-game compatibility, actual guest-frame presentation, native-resolution performance, native cadence or thermal results are made without device logs.
+- **Next action:** finish the PR-triggered exact-head APK/package verification; then continue the same Priority 1 guest-draw-to-presentation fixture and reconcile CPU/GPU allocation accounting without starting another priority. Keep PR #454 draft and do not merge staging until the end-to-end GPU completion gate, exact-head CI and post-merge CI all pass.
