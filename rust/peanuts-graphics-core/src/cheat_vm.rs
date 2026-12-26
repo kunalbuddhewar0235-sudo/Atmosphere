@@ -464,12 +464,16 @@ impl AtmosphereCheatVm {
                         continue;
                     }
                 }
+                // These DMNT commands pause/resume the guest process through
+                // the memory adapter. They do not pause the cheat interpreter:
+                // the paired ResumeProcess instruction must still execute.
                 Instruction::PauseProcess => {
-                    self.paused = true;
-                    break;
+                    memory.pause_guest_process()
+                        .map_err(|_| CheatVmError::MemoryFault)?;
                 }
                 Instruction::ResumeProcess => {
-                    self.paused = false;
+                    memory.resume_guest_process()
+                        .map_err(|_| CheatVmError::MemoryFault)?;
                 },
                 Instruction::DebugLog { width, log_id, operand_type, memory_type, address_register, value_register, offset_register, relative_address } => {
                     let value = match operand_type {
