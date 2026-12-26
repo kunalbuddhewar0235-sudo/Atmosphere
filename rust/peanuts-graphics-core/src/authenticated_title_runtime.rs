@@ -528,30 +528,6 @@ impl AuthenticatedTitleRuntime {
         self.cheat_vm.reset();
     }
 
-    /// Replace the title-scoped cheat program after validating its full
-    /// instruction stream. A malformed replacement never partially publishes.
-    pub fn set_cheat_program(
-        &mut self,
-        program_words: &[u32],
-        enabled: bool,
-    ) -> Result<(), CheatVmError> {
-        if self.released || program_words.len() > MAX_PROGRAM_WORDS {
-            return Err(CheatVmError::ProgramTooLarge);
-        }
-        validate_cheat_program(program_words)?;
-        self.cheat_program_words.clear();
-        self.cheat_program_words.extend_from_slice(program_words);
-        self.cheat_program_enabled = enabled && !program_words.is_empty();
-        self.cheat_vm.reset();
-        Ok(())
-    }
-
-    pub fn clear_cheat_program(&mut self) {
-        self.cheat_program_enabled = false;
-        self.cheat_program_words.clear();
-        self.cheat_vm.reset();
-    }
-
     /// Execute a bounded Atmosphère DMNT program against this authenticated
     /// title's process-owned GuestMemory. Each invocation is serialized with
     /// guest execution and every write inherits GuestMemory permission checks.
