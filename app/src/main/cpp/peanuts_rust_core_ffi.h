@@ -921,3 +921,22 @@ extern "C" std::int32_t peanuts_verify_title_readiness_xci_owned_fd(
     std::uint8_t* output,
     std::size_t output_capacity,
     std::size_t* out_len) noexcept;
+
+extern "C" std::int32_t peanuts_inspect_verified_cnmt_pfs0_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* out_len) noexcept;
+extern "C" std::int32_t peanuts_inspect_verified_cnmt_xci_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* out_len) noexcept;
