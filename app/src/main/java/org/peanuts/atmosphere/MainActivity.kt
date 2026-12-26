@@ -4953,7 +4953,24 @@ private fun saveActivityLifecycleReport(){
     }
     if(attachedDlcCount>0)updateMountStatus+=" · $attachedDlcCount authenticated DLC package(s) mounted"
 
-    val modTree=modFolderUriForLaunch
+    if(cheatFileUri!=null){
+      runCatching{
+       val cheatWords=parseAtmosphereCheatFile(cheatFileUri)
+       val cheatReport=JSONObject(NativeVulkanProbe.setAuthenticatedTitleCheatProgram(
+        createdHandle,cheatWords,true
+       ))
+       if(!cheatReport.optBoolean("ok")){
+        throw IllegalStateException(cheatReport.optString("stage","cheatProgram")+" status "+cheatReport.optInt("status"))
+       }
+       updateMountStatus+=" · Atmosphère cheats enabled (${cheatWords.size} words)"
+       PeanutsLogStore.info("Installed ${cheatWords.size} Atmosphère cheat VM words for title $selectedCheatFileTitleId")
+      }.onFailure{error->
+       updateMountStatus+=" · cheat file rejected"
+       PeanutsLogStore.warn("Cheat program was not installed: ${error.message?:error.javaClass.simpleName}")
+      }
+     }
+
+     val modTree=modFolderUriForLaunch
     val modTitleId=modFolderTitleIdForLaunch
     if(modTree!=null&&modTitleId.isNotBlank()){
      val staged=stageLayeredFsModDirectory(modTree,modTitleId)
