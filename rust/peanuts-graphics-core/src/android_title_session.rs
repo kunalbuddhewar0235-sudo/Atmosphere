@@ -2069,7 +2069,7 @@ pub unsafe extern "C" fn peanuts_title_session_attach_dlc_from_pfs0_owned_fd(
     }
 
     let (dlc_index, reader) = match crate::mounted_title_fs::MountedTitleFileSystem::open_verified_dlc_reader(
-        source,
+        source.clone(),
         &archive,
         &cnmt,
         &catalog,
