@@ -317,15 +317,18 @@ impl GuestThreadCreatePlan {
             .map_err(|_| GuestThreadCreateError::EntropyUnavailable)?;
         let cfi_value = u64::from_le_bytes(random) | 1;
 
-        let mut state = A64State::default();
-        state.pc = self.entry_pc;
-        state.sp = self.aligned_stack_pointer;
-        state.x[0] = self.argument;
-        state.x[18] = cfi_value;
-        state.fpcr = creator.fpcr;
-        state.fpsr = creator.fpsr;
-        state.tpidrro_el0 = thread_local_region_base;
-        Ok(state)
+        let mut x = [0u64; 31];
+        x[0] = self.argument;
+        x[18] = cfi_value;
+        Ok(A64State {
+            x,
+            pc: self.entry_pc,
+            sp: self.aligned_stack_pointer,
+            fpcr: creator.fpcr,
+            fpsr: creator.fpsr,
+            tpidrro_el0: thread_local_region_base,
+            ..A64State::default()
+        })
     }
 
     pub fn abi_self_check() -> bool {
