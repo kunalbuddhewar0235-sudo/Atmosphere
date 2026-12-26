@@ -67,6 +67,12 @@ pub struct PeanutsTitleSessionCreateReport {
     pub program_id: u64,
     pub entry_point: u64,
     pub guest_memory_budget_bytes: u64,
+    pub application_pool_bytes: u64,
+    pub application_gameplay_bytes: u64,
+    pub application_emergency_borrow_bytes: u64,
+    pub applet_gameplay_bytes: u64,
+    pub system_core_bytes: u64,
+    pub system_mod_asset_heap_bytes: u64,
 }
 
 /// Rust-computed guest-memory plan. Android passes only raw ActivityManager
@@ -1135,6 +1141,16 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         }
     };
 
+    let memory_pool_plan = match runtime.memory_pool_plan() {
+        Ok(plan) => plan,
+        Err(_) => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_RUNTIME_FAILED;
+            return TITLE_SESSION_RUNTIME_FAILED;
+        }
+    };
+
     let entropy = match OsSecureEntropy::open() {
         Ok(entropy) => entropy,
         Err(_) => {
@@ -1211,6 +1227,12 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         program_id,
         entry_point,
         guest_memory_budget_bytes: memory_budget,
+        application_pool_bytes: memory_pool_plan.application_pool_bytes,
+        application_gameplay_bytes: memory_pool_plan.application_gameplay_bytes,
+        application_emergency_borrow_bytes: memory_pool_plan.application_emergency_borrow_bytes,
+        applet_gameplay_bytes: memory_pool_plan.applet_gameplay_bytes,
+        system_core_bytes: memory_pool_plan.system_core_bytes,
+        system_mod_asset_heap_bytes: memory_pool_plan.system_mod_asset_heap_bytes,
     };
     TITLE_SESSION_OK
 }
@@ -1883,11 +1905,11 @@ pub unsafe extern "C" fn peanuts_title_session_stop_and_release(
 
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<usize>() == 8
-        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 40
+        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 88
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
-        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
+        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 8 * 1024 * 1024 * 1024
         && core::mem::size_of::<PeanutsGuestMemoryBudgetReport>() == 64
         && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 56
         && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40
@@ -1956,7 +1978,7 @@ mod tests {
 
     #[test]
     fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
-        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 4 * 1024 * 1024 * 1024);
+        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 8 * 1024 * 1024 * 1024);
         assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
     }
 
