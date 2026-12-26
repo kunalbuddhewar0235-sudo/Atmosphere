@@ -90,7 +90,7 @@ This is not an app-level API for compressing arbitrary live emulator buffers. An
 Peanut's intended integration is:
 
 1. Continue using the ActivityManager memory sample for the title resident-backing planner. Use read-only `/proc/meminfo` observations only as supplemental diagnostics/fallback, not as a substitute for per-process limits.
-2. Connect Android trim/low-memory lifecycle notifications to Rust cache-trim entry points.
+2. Keep the NativeActivity MainEvent::LowMemory path fence-safe: it now retires the tracked frame before clearing pipeline caches, and retains those objects when fence completion cannot be proven. Add ComponentCallbacks2/onTrimMemory forwarding only where the separate Android UI Activity can reliably deliver it to Rust.
 3. Trim unpinned recycled guest pages, invisible logo/cover caches, unused decoded metadata and safe stale shader artifacts first.
 4. Evict Vulkan resources only after their cache lease and GPU fence prove they are no longer referenced.
 5. Refuse new page commitments or allocations when the current sample cannot preserve the configured OS headroom.
@@ -159,7 +159,7 @@ Menus, modals, touch mapping and overlays must use the same logical 16:9 canvas 
 - Pause/release UI blur and transient offscreen surfaces during gameplay. Prefer a small downsampled blur pass only when the UI is visible.
 - Query Vulkan format, colour-space and extension support before enabling HDR/10-bit swapchain paths.
 - Keep pipeline creation asynchronous and bounded. Do not compile every shader or prewarm every pipeline at title startup.
-- Let Android's scheduler manage CPU affinity. Do not hard-pin logical A720/A520 CPU numbers or force optional ARM features globally without runtime feature detection and measurements.
+- The shell already discovers CPU clusters dynamically by reading each available cpuinfo_max_freq, then attempts to constrain the NativeActivity emulation/render thread to CPUs at least 80% of the highest frequency. This should select the four A720-class cores on the target when sysfs exposes that topology, but it has not been verified on a physical A059. Worker jobs are not yet explicitly dispatched to efficiency cores. Do not hard-code CPU indices or force optional ARM features globally; use runtime feature detection and thermal measurements.
 - Run cold I/O, logo decoding and non-urgent preparation at low priority; avoid main/render-thread decompression and UFS random-read storms.
 - Turnip/custom-driver loading remains optional. Select a driver only after checking device/driver identity and validating the actual render path; do not assume Turnip is faster than the vendor driver.
 
@@ -182,6 +182,7 @@ Release profiles now explicitly request `opt-level = 3`, `lto = "fat"`, `codegen
 ## 7. Work actually changed in this pass
 
 - Explicitly set the graphics-core and Android-shell release profile to opt-level 3 / fat LTO / one codegen unit / panic abort.
+- Fence-gated Vulkan pipeline-cache trimming on Android NativeActivity LowMemory events; an unproven or failed fence keeps potentially referenced pipelines alive.
 - Corrected an obsolete renderer comment that still described the removed 3.2 GiB guest ceiling. The 16 MiB draw-batch staging limit is a separate transient upload bound.
 - Added this audit/architecture record.
 - No userspace LZ4/Zstandard swap layer, shared three-pool allocator, memlet lease manager, full Liquid Glass UI, 16:9 surface lock, LayeredFS, cheat engine, or erpt implementation is claimed as delivered.
