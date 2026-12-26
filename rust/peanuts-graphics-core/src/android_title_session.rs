@@ -1031,6 +1031,13 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
         _ => {
             unsafe { drop(File::from_raw_fd(owned_fd)); }
             unsafe { write_create_report(&mut *output, TITLE_SESSION_INVALID_ARGUMENT); }
+            if let Some(plan) = unsafe { plan_output.as_mut() } {
+                *plan = PeanutsGuestMemoryBudgetReport {
+                    abi_version: TITLE_SESSION_ABI_VERSION,
+                    status: TITLE_SESSION_INVALID_ARGUMENT,
+                    ..PeanutsGuestMemoryBudgetReport::default()
+                };
+            }
             return TITLE_SESSION_INVALID_ARGUMENT;
         }
     };
@@ -2080,6 +2087,68 @@ mod tests {
         assert_eq!(plan.status, TITLE_SESSION_INSUFFICIENT_MEMORY);
         assert_eq!(plan.guest_memory_budget_bytes, 0);
         assert_ne!(plan.flags & crate::guest_memory_budget::MEMORY_PLAN_FLAG_LOW_MEMORY, 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn explicit_eight_gib_mode_reaches_the_real_title_loader_budget() {
+        let (path, fd) = create_temporary_file(b"not a package");
+        let keys = [b'k'];
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        let mut plan = PeanutsGuestMemoryBudgetReport::default();
+        let status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample_and_mode(
+                fd,
+                keys.as_ptr(),
+                keys.len(),
+                core::ptr::null(),
+                0,
+                16 * 1024 * 1024 * 1024,
+                15 * 1024 * 1024 * 1024,
+                512 * 1024 * 1024,
+                0,
+                0,
+                3,
+                8 * 1024 * 1024 * 1024,
+                &mut report,
+                &mut plan,
+            )
+        };
+        // The deliberately invalid fixture fails package authentication only
+        // after the mode-aware RAM planner has accepted the 8 GiB guest mode.
+        assert_eq!(status, TITLE_SESSION_LOAD_FAILED);
+        assert_eq!(plan.status, TITLE_SESSION_OK);
+        assert_eq!(plan.effective_cap_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(plan.guest_memory_budget_bytes, 8 * 1024 * 1024 * 1024);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn invalid_guest_memory_mode_is_rejected_before_package_parsing() {
+        let (path, fd) = create_temporary_file(b"not a package");
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        let mut plan = PeanutsGuestMemoryBudgetReport::default();
+        let status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample_and_mode(
+                fd,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                8 * 1024 * 1024 * 1024,
+                6 * 1024 * 1024 * 1024,
+                512 * 1024 * 1024,
+                0,
+                0,
+                99,
+                0,
+                &mut report,
+                &mut plan,
+            )
+        };
+        assert_eq!(status, TITLE_SESSION_INVALID_ARGUMENT);
+        assert_eq!(report.status, TITLE_SESSION_INVALID_ARGUMENT);
+        assert_eq!(plan.status, TITLE_SESSION_INVALID_ARGUMENT);
         std::fs::remove_file(path).unwrap();
     }
 
