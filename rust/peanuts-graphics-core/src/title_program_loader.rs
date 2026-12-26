@@ -343,6 +343,8 @@ pub fn load_program_nso_from_authenticated_title(
 /// Production-oriented Program NCA -> authenticated NPDM -> NSO loader.
 /// Skips hashing the entire multi-GB NCA payload on launch while keeping NCA
 /// Sign1, FsHeader SHA-256, ExeFS HTree, NPDM ACID, and NCA Sign2 mandatory.
+// Authenticated loader keeps each trust input and content selector explicit at the security boundary.
+#[allow(clippy::too_many_arguments)]
 pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
