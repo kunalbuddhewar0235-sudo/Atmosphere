@@ -13,6 +13,235 @@ use crate::guest_memory_budget::{SWITCH_STANDARD_APPLICATION_POOL_BYTES, SWITCH_
 pub const PAGE_SIZE: usize = 4096;
 type GuestBackingPage = Box<[u8; PAGE_SIZE]>;
 type GuestBackingSlot = Arc<RwLock<Option<GuestBackingPage>>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestPageCompressionCodec {
+    Lz4Block,
+    ZstdRleFrame,
+}
+
+#[derive(Clone, Debug)]
+struct CompressedGuestPage {
+    codec: GuestPageCompressionCodec,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestMemoryCompressionReport {
+    pub pages_examined: usize,
+    pub lz4_pages: usize,
+    pub zstd_pages: usize,
+    pub resident_bytes_released: u64,
+    pub compressed_bytes_stored: u64,
+}
+
+fn push_lz4_length(output: &mut Vec<u8>, mut length: usize) {
+    while length >= 255 {
+        output.push(255);
+        length -= 255;
+    }
+    output.push(length as u8);
+}
+
+fn lz4_compress_page(input: &[u8; PAGE_SIZE]) -> Result<Vec<u8>, MemoryError> {
+    let mut output = Vec::new();
+    output.try_reserve_exact(PAGE_SIZE)
+        .map_err(|_| MemoryError::AllocationFailure)?;
+    let mut table = Vec::<u16>::new();
+    table.try_reserve_exact(PAGE_SIZE)
+        .map_err(|_| MemoryError::AllocationFailure)?;
+    table.resize(PAGE_SIZE, u16::MAX);
+
+    let hash4 = |at: usize| -> usize {
+        let word = u32::from_le_bytes([
+            input[at], input[at + 1], input[at + 2], input[at + 3],
+        ]);
+        (word.wrapping_mul(2_654_435_761) >> 20) as usize
+    };
+    let mut anchor = 0usize;
+    let mut cursor = 0usize;
+    // LZ4's block format requires a final literal run and leaves five bytes
+    // untouched at the end of a block.
+    let match_limit = PAGE_SIZE.saturating_sub(5);
+    let search_limit = PAGE_SIZE.saturating_sub(12);
+
+    while cursor <= search_limit {
+        let hash = hash4(cursor);
+        let previous = table[hash];
+        table[hash] = cursor as u16;
+        let candidate = usize::from(previous);
+        if previous == u16::MAX
+            || candidate >= cursor
+            || cursor - candidate > u16::MAX as usize
+            || input[candidate..candidate + 4] != input[cursor..cursor + 4]
+        {
+            cursor += 1;
+            continue;
+        }
+
+        let mut match_end = cursor + 4;
+        let mut candidate_end = candidate + 4;
+        while match_end < match_limit && input[match_end] == input[candidate_end] {
+            match_end += 1;
+            candidate_end += 1;
+        }
+        let literal_len = cursor - anchor;
+        let match_len = match_end - cursor - 4;
+        let token_index = output.len();
+        output.push(0);
+        let literal_nibble = literal_len.min(15);
+        let match_nibble = match_len.min(15);
+        output[token_index] = ((literal_nibble as u8) << 4) | match_nibble as u8;
+        if literal_len >= 15 {
+            push_lz4_length(&mut output, literal_len - 15);
+        }
+        output.extend_from_slice(&input[anchor..cursor]);
+        let offset = (cursor - candidate) as u16;
+        output.extend_from_slice(&offset.to_le_bytes());
+        if match_len >= 15 {
+            push_lz4_length(&mut output, match_len - 15);
+        }
+
+        cursor = match_end;
+        anchor = cursor;
+        // Refresh the small hash table around the match end so repetitive
+        // data later in the block can reuse a recent candidate.
+        if cursor >= 2 && cursor <= search_limit {
+            let refresh = cursor - 2;
+            if refresh + 4 <= PAGE_SIZE {
+                let h = hash4(refresh);
+                table[h] = refresh as u16;
+            }
+        }
+    }
+
+    let literal_len = PAGE_SIZE - anchor;
+    let token_index = output.len();
+    output.push((literal_len.min(15) as u8) << 4);
+    if literal_len >= 15 {
+        push_lz4_length(&mut output, literal_len - 15);
+    }
+    output.extend_from_slice(&input[anchor..]);
+    // The caller only publishes genuinely smaller blocks.
+    Ok(output)
+}
+
+fn read_lz4_length(input: &[u8], cursor: &mut usize, initial: usize) -> Result<usize, MemoryError> {
+    if initial != 15 {
+        return Ok(initial);
+    }
+    let mut length = 15usize;
+    loop {
+        let value = *input.get(*cursor).ok_or(MemoryError::InvalidInput)? as usize;
+        *cursor += 1;
+        length = length.checked_add(value).ok_or(MemoryError::InvalidInput)?;
+        if value != 255 {
+            return Ok(length);
+        }
+    }
+}
+
+fn lz4_decompress_page(input: &[u8], output: &mut [u8; PAGE_SIZE]) -> Result<(), MemoryError> {
+    let mut source = 0usize;
+    let mut destination = 0usize;
+    while source < input.len() {
+        let token = input[source];
+        source += 1;
+        let literal_len = read_lz4_length(input, &mut source, usize::from(token >> 4))?;
+        let literal_end = source.checked_add(literal_len).ok_or(MemoryError::InvalidInput)?;
+        let output_end = destination.checked_add(literal_len).ok_or(MemoryError::InvalidInput)?;
+        if literal_end > input.len() || output_end > PAGE_SIZE {
+            return Err(MemoryError::InvalidInput);
+        }
+        output[destination..output_end].copy_from_slice(&input[source..literal_end]);
+        source = literal_end;
+        destination = output_end;
+        if source == input.len() {
+            break;
+        }
+        if source + 2 > input.len() {
+            return Err(MemoryError::InvalidInput);
+        }
+        let offset = usize::from(u16::from_le_bytes([input[source], input[source + 1]]));
+        source += 2;
+        if offset == 0 || offset > destination {
+            return Err(MemoryError::InvalidInput);
+        }
+        let encoded_match_len = read_lz4_length(input, &mut source, usize::from(token & 0x0F))?;
+        let match_len = encoded_match_len.checked_add(4).ok_or(MemoryError::InvalidInput)?;
+        let match_end = destination.checked_add(match_len).ok_or(MemoryError::InvalidInput)?;
+        if match_end > PAGE_SIZE {
+            return Err(MemoryError::InvalidInput);
+        }
+        for index in destination..match_end {
+            output[index] = output[index - offset];
+        }
+        destination = match_end;
+    }
+    if destination != PAGE_SIZE {
+        return Err(MemoryError::InvalidInput);
+    }
+    Ok(())
+}
+
+/// A standards-conformant Zstandard frame containing one RLE block. This
+/// small encoder intentionally targets zero/repeated-byte guest pages; general
+/// data uses LZ4 blocks instead. The decoder validates the complete frame and
+/// expands only the single 4 KiB page size used by this backing store.
+fn zstd_rle_compress_page(input: &[u8; PAGE_SIZE]) -> Option<Vec<u8>> {
+    if input.iter().any(|byte| *byte != input[0]) {
+        return None;
+    }
+    // Magic, single-segment frame descriptor with a two-byte content size
+    // (the stored value is content_size - 256), then one final RLE block.
+    let mut frame = Vec::with_capacity(11);
+    frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x60]);
+    frame.extend_from_slice(&((PAGE_SIZE - 256) as u16).to_le_bytes());
+    let block_header = ((PAGE_SIZE as u32) << 3) | (1 << 1) | 1;
+    frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+    frame.push(input[0]);
+    Some(frame)
+}
+
+fn zstd_rle_decompress_page(input: &[u8], output: &mut [u8; PAGE_SIZE]) -> Result<(), MemoryError> {
+    if input.len() != 11
+        || input[..5] != [0x28, 0xB5, 0x2F, 0xFD, 0x60]
+        || u16::from_le_bytes([input[5], input[6]]) as usize != PAGE_SIZE - 256
+        || input[7..10] != [0x03, 0x80, 0x00]
+    {
+        return Err(MemoryError::InvalidInput);
+    }
+    output.fill(input[10]);
+    Ok(())
+}
+
+fn compress_guest_page(page: &[u8; PAGE_SIZE]) -> Result<Option<CompressedGuestPage>, MemoryError> {
+    if let Some(bytes) = zstd_rle_compress_page(page) {
+        return Ok(Some(CompressedGuestPage {
+            codec: GuestPageCompressionCodec::ZstdRleFrame,
+            bytes,
+        }));
+    }
+    let bytes = lz4_compress_page(page)?;
+    if bytes.len() < PAGE_SIZE {
+        Ok(Some(CompressedGuestPage {
+            codec: GuestPageCompressionCodec::Lz4Block,
+            bytes,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn decompress_guest_page(
+    compressed: &CompressedGuestPage,
+    output: &mut [u8; PAGE_SIZE],
+) -> Result<(), MemoryError> {
+    match compressed.codec {
+        GuestPageCompressionCodec::Lz4Block => lz4_decompress_page(&compressed.bytes, output),
+        GuestPageCompressionCodec::ZstdRleFrame => zstd_rle_decompress_page(&compressed.bytes, output),
+    }
+}
+
 /// Maximum number of empty 4 KiB pages retained for reuse (4 MiB).
 /// The cache stays small relative to the title budget and is dropped on
 /// Android memory-pressure notifications.
