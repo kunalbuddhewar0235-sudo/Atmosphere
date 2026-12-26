@@ -1229,7 +1229,8 @@ impl AuthenticatedTitleRuntime {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
-        self.coordinator.attach_verified_dlc_reader(&self.token, dlc_index, reader)?;
+        let base_title_id = self.coordinator.authenticated_program_id(&self.token)?;
+        self.coordinator.attach_verified_dlc_reader(&self.token, base_title_id, dlc_index, reader)?;
         Ok(())
     }
 
