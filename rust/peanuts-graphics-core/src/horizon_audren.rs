@@ -97,6 +97,7 @@ impl AudioRendererParameter {
 /// Optional host audio output sink (Android AAudio binds here in follow-up).
 pub trait AudrenAudioSink: Send {
     fn sample_rate(&self) -> u32;
+    #[allow(clippy::result_unit_err)] // The output sink ABI intentionally reports only submitted/failed.
     fn submit_pcm_i16_stereo(&mut self, samples: &[i16]) -> Result<(), ()>;
 }
 
