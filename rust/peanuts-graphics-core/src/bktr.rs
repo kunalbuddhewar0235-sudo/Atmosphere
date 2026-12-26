@@ -655,6 +655,7 @@ pub fn abi_self_check() -> bool {
         && BKTR_NODE_SIZE == 16 * 1024
         && BKTR_INDIRECT_ENTRY_SIZE == 0x14
         && BKTR_AES_CTR_EX_ENTRY_SIZE == 0x10
+        && core::mem::size_of::<BktrAesCtrExEntry>() == 16
         && BKTR_MAX_READ_BYTES == 1024 * 1024
 }
 
@@ -804,5 +805,103 @@ impl crate::romfs::RomFsSource for BktrIndirectStorage {
             BktrError::SourceChanged => crate::romfs::RomFsError::SourceIo,
             _ => crate::romfs::RomFsError::SourceIo,
         })
+    }
+}
+
+
+#[cfg(test)]
+mod aes_ctr_ex_tests {
+    use super::*;
+
+    struct Bytes(Vec<u8>);
+    impl ReadAt for Bytes {
+        fn len(&self) -> u64 { self.0.len() as u64 }
+        fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+            let start = usize::try_from(offset).map_err(|_| SourceReadError::OutOfBounds)?;
+            let end = start.checked_add(output.len()).ok_or(SourceReadError::OutOfBounds)?;
+            let source = self.0.get(start..end).ok_or(SourceReadError::OutOfBounds)?;
+            output.copy_from_slice(source);
+            Ok(())
+        }
+    }
+
+    fn put_i32(bytes: &mut [u8], offset: usize, value: i32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_i64(bytes: &mut [u8], offset: usize, value: i64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn aes_ctr_ex_reader_decrypts_only_segments_marked_encrypted() {
+        use crate::nca_crypto::{decrypt_aes_ctr_at_offset, SecretKey16};
+
+        let data_size = 32usize;
+        let secure_value = 0x1234_5678u32;
+        let generation = 5u32;
+        let counter_base = 0x2000u64;
+        let key_bytes = [0x37u8; 16];
+        let upper_iv = ((secure_value as u64) << 32) | generation as u64;
+
+        let mut expected = *b"PLAIN-TEXT-000000123456789ABCDE";
+        assert_eq!(expected.len(), 31); // add one byte for a complete 16-byte second block
+        let mut plain = [0u8; data_size];
+        plain[..16].copy_from_slice(b"PLAIN-TEXT-00000");
+        plain[16..].copy_from_slice(b"ENCRYPTED-SEG-01");
+        let mut encrypted = plain;
+        decrypt_aes_ctr_at_offset(
+            &mut encrypted[16..],
+            &key_bytes,
+            upper_iv,
+            counter_base + 16,
+        ).unwrap();
+
+        // One 16-KiB entry-set stores two AES-CTR-EX records:
+        // [0,16) is plaintext; [16,32) is encrypted with generation 5.
+        let mut metadata = vec![0u8; BKTR_NODE_SIZE * 2];
+        put_i32(&mut metadata, 0, 0);
+        put_i32(&mut metadata, 4, 1);
+        put_i64(&mut metadata, 8, data_size as i64);
+        put_i64(&mut metadata, 16, 0);
+
+        let set = BKTR_NODE_SIZE;
+        put_i32(&mut metadata, set, 0);
+        put_i32(&mut metadata, set + 4, 2);
+        put_i64(&mut metadata, set + 8, data_size as i64);
+        put_i64(&mut metadata, set + 16, 0);
+
+        put_i64(&mut metadata, set + 16, 0);
+        metadata[set + 24] = 1; // NotEncrypted
+        put_i32(&mut metadata, set + 28, 0);
+
+        put_i64(&mut metadata, set + 32, 16);
+        metadata[set + 40] = 0; // Encrypted
+        put_i32(&mut metadata, set + 44, generation as i32);
+
+        let info = BktrBucketInfo {
+            offset: data_size as u64,
+            size: metadata.len() as u64,
+            header: BktrBucketHeader {
+                magic: BKTR_MAGIC,
+                version: BKTR_VERSION,
+                entry_count: 2,
+                reserved: 0,
+            },
+        };
+        let storage = BktrAesCtrExStorage::open_with_metadata(
+            Arc::new(Bytes(encrypted.to_vec())),
+            Arc::new(Bytes(metadata)),
+            0,
+            info,
+            counter_base,
+            secure_value,
+            SecretKey16::from_bytes(&key_bytes).unwrap(),
+        ).unwrap();
+
+        let mut actual = [0u8; data_size];
+        storage.read_plain_at(0, &mut actual).unwrap();
+        assert_eq!(actual, plain);
+        assert_eq!(storage.index().entries().len(), 2);
     }
 }
