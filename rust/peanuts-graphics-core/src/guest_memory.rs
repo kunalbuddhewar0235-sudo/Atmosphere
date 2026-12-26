@@ -249,8 +249,10 @@ fn try_clone_backing_page(source: &GuestBackingPage) -> Result<GuestBackingPage,
 impl GuestMemory {
     /// Create an independent snapshot. All fallible Vec/HashMap/page-copy
     /// allocations return AllocationFailure before a snapshot is published.
-    /// Arc control blocks and the ordered BTreeMap use Rust's global allocator
-    /// fail-stop policy; those failures abort rather than leave a partial snapshot.
+    /// FallibleShared page owners and Vec/HashMap capacity are checked before
+    /// publication. The ordered BTreeMap node allocator has no stable fallible
+    /// insertion API; its explicit policy is process-fatal OOM (no Result is
+    /// returned and no partially usable snapshot is published).
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         let total_page_slots = self.regions.values().try_fold(0usize, |total, region| {
             total.checked_add(region.pages.len()).ok_or(MemoryError::AllocationFailure)
@@ -271,8 +273,6 @@ impl GuestMemory {
                     let contents = slot.read()
                         .unwrap_or_else(|error| error.into_inner());
                     let contents = contents.as_ref().map(try_clone_backing_page).transpose()?;
-                    // Arc's stable allocator API is infallible; OOM is explicitly
-                    // process-fatal, so no surviving map can expose half a clone.
                     let cloned = FallibleShared::try_new(RwLock::new(contents))
                         .map_err(|_| MemoryError::AllocationFailure)?;
                     cloned_slots.insert(identity, cloned.clone());
@@ -502,6 +502,9 @@ impl GuestMemory {
                 *pages[page_index].write().unwrap_or_else(|error| error.into_inner()) = Some(page);
             }
         }
+        // BTreeMap insertion uses the global allocator's fail-stop OOM policy.
+        // All pages and metadata are staged before this final publication; counters
+        // and mapping generation advance only after it succeeds.
         self.regions.insert(base, Region {
             end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
@@ -588,6 +591,8 @@ impl GuestMemory {
             return Err(MemoryError::MappingGenerationExhausted);
         }
 
+        // As in map_with_data, BTreeMap node OOM is process-fatal; the alias
+        // vectors are staged and no source mapping state is modified here.
         self.regions.insert(destination, Region {
             end,
             mapping_generation,

@@ -4,7 +4,9 @@
 //! Vulkan layer continues to own Vk handles and the leases retained by each
 //! accepted submission; it asks this tracker when those leases may be released.
 
-use std::collections::BTreeSet;
+use std::alloc::{alloc, Layout};
+use std::collections::HashSet;
+use std::ptr::NonNull;
 use std::sync::{Mutex, MutexGuard};
 
 pub const STATUS_OK: i32 = 0;
@@ -17,6 +19,28 @@ pub const STATUS_COMPLETION_OUT_OF_RANGE: i32 = -6;
 pub const STATUS_COMPLETION_FOR_UNSUBMITTED: i32 = -7;
 pub const STATUS_PREPARED_SUBMISSIONS_REMAIN: i32 = -8;
 pub const STATUS_NOT_IDLE: i32 = -9;
+pub const STATUS_ALLOCATION_FAILURE: i32 = -10;
+
+fn reserve_set(set: &mut HashSet<u64>, additional: usize) -> Result<(), i32> {
+    set.try_reserve(additional).map_err(|_| STATUS_ALLOCATION_FAILURE)
+}
+
+fn try_heap_value_with<T>(
+    value: T,
+    allocate: impl FnOnce(Layout) -> *mut u8,
+) -> Result<NonNull<T>, T> {
+    let layout = Layout::new::<T>();
+    let Some(pointer) = NonNull::new(allocate(layout).cast::<T>()) else {
+        return Err(value);
+    };
+    // SAFETY: pointer is a fresh allocation with the exact requested layout.
+    unsafe { pointer.as_ptr().write(value) };
+    Ok(pointer)
+}
+
+fn try_heap_value<T>(value: T) -> Result<NonNull<T>, T> {
+    try_heap_value_with(value, |layout| unsafe { alloc(layout) })
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SubmissionTrackerStats {
@@ -31,9 +55,9 @@ pub struct SubmissionTrackerStats {
 struct State {
     last_submitted_serial: u64,
     completed_serial: u64,
-    outstanding: BTreeSet<u64>,
-    prepared: BTreeSet<u64>,
-    completed_out_of_order: BTreeSet<u64>,
+    outstanding: HashSet<u64>,
+    prepared: HashSet<u64>,
+    completed_out_of_order: HashSet<u64>,
 }
 
 pub struct SubmissionTracker {
@@ -79,6 +103,12 @@ impl SubmissionTracker {
         if state.outstanding.contains(&serial) {
             return STATUS_SERIAL_ALREADY_RESERVED;
         }
+        // Reserve both ledgers before publishing the serial in either one.
+        if reserve_set(&mut state.outstanding, 1).is_err()
+            || reserve_set(&mut state.prepared, 1).is_err()
+        {
+            return STATUS_ALLOCATION_FAILURE;
+        }
         state.outstanding.insert(serial);
         state.prepared.insert(serial);
         STATUS_OK
@@ -103,6 +133,9 @@ impl SubmissionTracker {
             return Err(STATUS_RESERVATION_NOT_FOUND);
         }
         if serial <= state.last_submitted_serial {
+            if reserve_set(&mut state.completed_out_of_order, 1).is_err() {
+                return Err(STATUS_ALLOCATION_FAILURE);
+            }
             state.completed_out_of_order.insert(serial);
         }
         state.prepared.remove(&serial);
@@ -125,6 +158,9 @@ impl SubmissionTracker {
             return STATUS_SERIAL_OUT_OF_RANGE;
         }
         if !already_committed {
+            if reserve_set(&mut state.outstanding, 1).is_err() {
+                return STATUS_ALLOCATION_FAILURE;
+            }
             state.outstanding.insert(serial);
         }
         state.last_submitted_serial = state.last_submitted_serial.max(serial);
@@ -146,6 +182,9 @@ impl SubmissionTracker {
         }
         if !state.outstanding.contains(&serial) {
             return Err(STATUS_COMPLETION_FOR_UNSUBMITTED);
+        }
+        if reserve_set(&mut state.completed_out_of_order, 1).is_err() {
+            return Err(STATUS_ALLOCATION_FAILURE);
         }
         state.completed_out_of_order.insert(serial);
         state.outstanding.remove(&serial);
@@ -212,9 +251,11 @@ pub struct SubmissionTrackerOpaque {
 
 #[no_mangle]
 pub extern "C" fn peanuts_vulkan_submission_tracker_create() -> *mut SubmissionTrackerOpaque {
-    Box::into_raw(Box::new(SubmissionTrackerOpaque {
-        tracker: SubmissionTracker::new(),
-    }))
+    let value = SubmissionTrackerOpaque { tracker: SubmissionTracker::new() };
+    match try_heap_value(value) {
+        Ok(pointer) => pointer.as_ptr(),
+        Err(_value) => core::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -498,5 +539,31 @@ mod tests {
         }
         assert_eq!(tracker.stats().completed_serial, 8);
         assert_eq!(tracker.stats().outstanding_count, 0);
+    }
+
+    #[test]
+    fn injected_metadata_reservation_failure_does_not_publish_a_serial() {
+        let mut state = State::default();
+        assert_eq!(reserve_set(&mut state.outstanding, usize::MAX), Err(STATUS_ALLOCATION_FAILURE));
+        assert!(state.outstanding.is_empty());
+        assert!(state.prepared.is_empty());
+        assert!(state.completed_out_of_order.is_empty());
+    }
+
+    #[test]
+    fn fallible_ffi_owner_returns_value_on_allocation_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct DropProbe<'a>(&'a AtomicBool);
+        impl Drop for DropProbe<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+        }
+        let dropped = AtomicBool::new(false);
+        let value = match try_heap_value_with(DropProbe(&dropped), |_layout| core::ptr::null_mut()) {
+            Ok(_) => panic!("injected allocation failure unexpectedly succeeded"),
+            Err(value) => value,
+        };
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(value);
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

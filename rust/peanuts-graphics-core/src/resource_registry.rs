@@ -137,24 +137,20 @@ impl ResourceRegistry {
 
         let mut state = self.lock();
         // Stage all dependency metadata before changing slot or reference counts.
-        let mut unique = Vec::new();
-        reserve_vec(&mut unique, dependencies.len())?;
-        let mut dependency_indices = Vec::new();
-        reserve_vec(&mut dependency_indices, dependencies.len())?;
+        // Dependency count is capped at 64, so duplicate validation is
+        // allocation-free. Only the immutable edge vector needs staging.
         let mut staged_dependencies = Vec::new();
         reserve_vec(&mut staged_dependencies, dependencies.len())?;
         staged_dependencies.extend_from_slice(dependencies);
-        for &dependency in dependencies {
-            if unique.contains(&dependency) {
+        for (position, &dependency) in dependencies.iter().enumerate() {
+            if dependencies[..position].contains(&dependency) {
                 return Err(STATUS_DUPLICATE_DEPENDENCY);
             }
-            unique.push(dependency);
             let index = Self::resolve(&state, dependency)?;
             let record = state.slots[index].record.as_ref().ok_or(STATUS_STALE_ID)?;
             if record.dependent_count == u32::MAX {
                 return Err(STATUS_DEPENDENCY_COUNT_OVERFLOW);
             }
-            dependency_indices.push(index);
         }
 
         // Reserve both the slot vector and enough free-list capacity for every
@@ -187,10 +183,12 @@ impl ResourceRegistry {
         } else {
             state.slots.push(Slot { generation: 1, record: None });
         }
-        for dependency_index in dependency_indices {
-            if let Some(record) = state.slots[dependency_index].record.as_mut() {
-                record.dependent_count += 1;
-            }
+        for &dependency in &staged_dependencies {
+            let dependency_index = Self::resolve(&state, dependency)
+                .expect("dependency validated under the registry lock");
+            state.slots[dependency_index].record.as_mut()
+                .expect("dependency remains registered under the registry lock")
+                .dependent_count += 1;
         }
         state.slots[index].record = Some(ResourceRecord {
             kind,
@@ -220,12 +218,9 @@ impl ResourceRegistry {
         if record.gpu_mapping_pin_count != 0 || record.in_flight_pin_count != 0 {
             return STATUS_RESOURCE_PINNED;
         }
-        // Validate every outgoing edge before mutating the graph, so a corrupted
-        // edge cannot leave a partially released record or mismatched refcounts.
-        let mut dependency_indices = Vec::new();
-        if reserve_vec(&mut dependency_indices, record.dependencies.len()).is_err() {
-            return STATUS_ALLOCATION_FAILURE;
-        }
+        // Validate every outgoing edge before mutating the graph. No temporary
+        // allocation is needed: the immutable dependency list remains in the
+        // record until the validation pass completes.
         for &dependency in &record.dependencies {
             let dependency_index = match Self::resolve(&state, dependency) {
                 Ok(index) => index,
@@ -237,13 +232,14 @@ impl ResourceRegistry {
             if dependency_record.dependent_count == 0 {
                 return STATUS_STALE_ID;
             }
-            dependency_indices.push(dependency_index);
         }
-        let _record = state.slots[index].record.take().expect("record checked above");
-        for dependency_index in dependency_indices {
-            if let Some(dependency_record) = state.slots[dependency_index].record.as_mut() {
-                dependency_record.dependent_count -= 1;
-            }
+        let record = state.slots[index].record.take().expect("record checked above");
+        for dependency in &record.dependencies {
+            let dependency_index = Self::resolve(&state, *dependency)
+                .expect("dependency validated under the registry lock");
+            state.slots[dependency_index].record.as_mut()
+                .expect("dependency remains registered under the registry lock")
+                .dependent_count -= 1;
         }
         state.active_resources = state.active_resources.saturating_sub(1);
 
