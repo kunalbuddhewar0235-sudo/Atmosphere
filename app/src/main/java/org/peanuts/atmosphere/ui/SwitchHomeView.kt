@@ -58,6 +58,7 @@ data class GameLibraryItem(
     val updateCount: Int = 0,
     val latestUpdateLabel: String = "",
     val dlcCount: Int = 0,
+    val verificationStatus: String = "VERIFIED",
 )
 
 /**
@@ -825,6 +826,26 @@ class SwitchHomeView(
                 gravity = Gravity.CENTER
             }
             card.addView(monogram, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+            if (game.verificationStatus != "VERIFIED") {
+                val diagnosticBadge = TextView(activity).apply {
+                    text = game.verificationStatus
+                    textSize = 8f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(6), dp(3), dp(6), dp(3))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dpF(4f)
+                        setColor(0xE0B3261E.toInt())
+                    }
+                }
+                card.addView(
+                    diagnosticBadge,
+                    LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                        setMargins(0, 0, dp(6), dp(34))
+                    },
+                )
+            }
 
             if (game.updateCount > 0 || game.dlcCount > 0) {
                 val extraLabel = buildString {
