@@ -538,7 +538,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(hostMemoryInfo)
   val hostProfile=AndroidHostProfile.collect(this)
   val packageUri=selectedPackageUri
-  val updatePackageUri=selectedUpdatePackageUri
   val keysUri=selectedHeaderKeysUri
   val titleKeysUri=selectedTitleKeysUri
   val turnipActive=selectedTurnipLibraryName.isNotBlank()
@@ -4812,6 +4811,7 @@ private fun saveActivityLifecycleReport(){
 
  private fun launchAuthenticatedTitleInRustShell(){
   val packageUri=selectedPackageUri
+  val updatePackageUri=selectedUpdatePackageUri
   val keysUri=selectedHeaderKeysUri
   if(packageUri==null){
    val msg="No game selected. Choose a game folder or .nsp package in Settings first."
