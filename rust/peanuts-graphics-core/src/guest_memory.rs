@@ -95,6 +95,10 @@ struct Region {
     /// Direct-indexed slots keep sparse backing metadata compact and cache-friendly.
     pages: Vec<Option<GuestBackingSlot>>,
     shared_alias: bool,
+    /// Set on a source region after another VMA aliases one of its pages.
+    /// This lets writes update all shared region revisions without scanning
+    /// page metadata for ordinary, unaliased regions.
+    has_shared_page_aliases: bool,
     write_version: u64,
 }
 
@@ -152,6 +156,7 @@ impl Clone for GuestMemory {
                 memory_attributes: region.memory_attributes.clone(),
                 pages,
                 shared_alias: region.shared_alias,
+                has_shared_page_aliases: region.has_shared_page_aliases,
                 write_version: region.write_version,
             });
         }
@@ -359,7 +364,7 @@ impl GuestMemory {
             end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(), memory_attributes, pages,
-            shared_alias: false, write_version: 1,
+            shared_alias: false, has_shared_page_aliases: false, write_version: 1,
         });
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
@@ -437,6 +442,7 @@ impl GuestMemory {
             pages.push(Arc::clone(slot));
         }
 
+        source_region.has_shared_page_aliases = true;
         let attributes = source_region.memory_attributes.get(first_page..last_page)
             .ok_or(MemoryError::InvalidInput)?;
         let mut memory_attributes = Vec::new();
@@ -460,6 +466,7 @@ impl GuestMemory {
             memory_attributes,
             pages,
             shared_alias: true,
+            has_shared_page_aliases: false,
             write_version: initial_revision.max(1),
         });
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
@@ -1717,7 +1724,8 @@ impl GuestMemory {
         // The span owner is always affected. Other regions only need revision
         // updates when they are explicit transfer aliases of the same pages.
         // Avoid walking every page in every ordinary VMA on a small CPU write.
-        let alias_count = self.regions.values().filter(|region| region.shared_alias).count();
+        let alias_count = self.regions.values()
+            .filter(|region| region.shared_alias || region.has_shared_page_aliases).count();
         let mut touched_regions = Vec::<u64>::new();
         touched_regions.try_reserve_exact(spans.len().saturating_add(alias_count))
             .map_err(|_| MemoryError::AllocationFailure)?;
@@ -1732,7 +1740,8 @@ impl GuestMemory {
         }
         if !touched_page_ids.is_empty() {
             for (base, region) in &self.regions {
-                if region.shared_alias && region.pages.iter().flatten().any(|slot| {
+                if (region.shared_alias || region.has_shared_page_aliases)
+                    && region.pages.iter().flatten().any(|slot| {
                     touched_page_ids.binary_search(&(Arc::as_ptr(slot) as usize)).is_ok()
                 }) && !touched_regions.contains(base) {
                     if region.write_version == u64::MAX {
@@ -2413,15 +2422,53 @@ mod tests {
     }
 
     #[test]
-    fn large_guest_regions_remain_uncommitted_until_written() {
+    fn large_guest_regions_remain_metadata_sparse_until_written() {
         let mut memory = GuestMemory::new(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES).unwrap();
         memory.map(0x1000, 2 * 1024 * 1024 * 1024usize, Permissions::READ_WRITE, None).unwrap();
         assert_eq!(memory.mapped_bytes(), 2 * 1024 * 1024 * 1024);
         assert_eq!(memory.committed_bytes(), 0);
+        let region = memory.regions.get(&0x1000).unwrap();
+        assert_eq!(region.pages.len(), (2 * 1024 * 1024 * 1024usize) / PAGE_SIZE);
+        assert!(region.pages.iter().all(Option::is_none));
+
         let address = 0x1000 + 1024 * 1024 * 1024;
         memory.write_u64(address, 7).unwrap();
         assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
         assert_eq!(memory.read_u64(address).unwrap(), 7);
+        let region = memory.regions.get(&0x1000).unwrap();
+        assert_eq!(region.pages.iter().filter(|slot| slot.is_some()).count(), 1);
+    }
+
+    #[test]
+    fn transfer_memory_alias_materializes_only_shared_slots_and_retires_once() {
+        let mut memory = GuestMemory::new(16 * PAGE_SIZE as u64).unwrap();
+        memory.map(0x1000, 2 * PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let source = memory.mapped_region_identity(0x1000, 2 * PAGE_SIZE).unwrap();
+        let alias = memory.map_transfer_memory_alias(
+            0x4000, 0x1000, 2 * PAGE_SIZE, Permissions::READ_WRITE, source,
+        ).unwrap();
+
+        assert_eq!(memory.committed_bytes(), 0);
+        assert!(memory.regions.get(&0x1000).unwrap().pages.iter().all(Option::is_some));
+        assert!(memory.regions.get(&0x4000).unwrap().pages.iter().all(Option::is_some));
+
+        memory.write_u64(0x4008, 0x1122_3344_5566_7788).unwrap();
+        assert_eq!(memory.read_u64(0x1008).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(memory.read_u64(0x4008).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.read_revision(0x1008, 8).unwrap(), memory.read_revision(0x4008, 8).unwrap());
+
+        // Cloning deep-copies the address space but preserves relationships
+        // among the clone's own aliases, never sharing pages with the source.
+        let mut cloned = memory.clone();
+        cloned.write_u64(0x4008, 0xAABB_CCDD_EEFF_0011).unwrap();
+        assert_eq!(cloned.read_u64(0x1008).unwrap(), 0xAABB_CCDD_EEFF_0011);
+        assert_eq!(memory.read_u64(0x1008).unwrap(), 0x1122_3344_5566_7788);
+
+        memory.unmap_transfer_memory_alias(alias.base, 2 * PAGE_SIZE).unwrap();
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        memory.unmap(source.base).unwrap();
+        assert_eq!(memory.committed_bytes(), 0);
     }
 
     #[test]
