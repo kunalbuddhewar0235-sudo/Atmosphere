@@ -2027,13 +2027,10 @@ mod tests {
         session.begin_loading().unwrap();
         session.finish_loading().unwrap();
 
-        let handle = session.create_transfer_memory(0x20_000, PAGE_SIZE as u64, 3).unwrap();
+        let handle = session.create_transfer_memory(0x20_000, PAGE_SIZE as u64, 1).unwrap();
         let destination = 0x40_000;
         // Owner permission 1 keeps the source read-only while the mapped
         // transfer destination itself is always user read/write.
-        let handle = session.close_handle(handle).unwrap_err();
-        assert_eq!(handle, GuestProcessError::InvalidTransferMemory);
-        let handle = session.create_transfer_memory(0x20_000, PAGE_SIZE as u64, 1).unwrap();
         session.map_transfer_memory(handle, destination, PAGE_SIZE as u64, 1).unwrap();
         let mut bytes = [0u8; 8];
         session.address_space().unwrap().read(destination, &mut bytes).unwrap();
@@ -2080,13 +2077,16 @@ mod tests {
         assert_eq!(session.transfer_memory_info(alias), Ok(info));
         assert_eq!(session.transfer_memory_reference_count(info.object_id), 1);
 
-        session.address_space_mut().unwrap().unmap(0x20_000).unwrap();
-        assert_eq!(session.transfer_memory_info(alias), Err(GuestProcessError::InvalidTransferMemory));
         assert_eq!(
-            session.close_handle(alias),
-            Err(GuestProcessError::InvalidTransferMemory),
+            session.address_space_mut().unwrap().unmap(0x20_000),
+            Err(MemoryError::PermissionLocked),
         );
-        assert_eq!(session.transfer_memory_reference_count(info.object_id), 1);
+        session.close_handle(alias).unwrap();
+        assert_eq!(session.transfer_memory_reference_count(info.object_id), 0);
+        assert_eq!(
+            session.address_space_mut().unwrap().unmap(0x20_000),
+            Ok(()),
+        );
     }
 
     #[test]
