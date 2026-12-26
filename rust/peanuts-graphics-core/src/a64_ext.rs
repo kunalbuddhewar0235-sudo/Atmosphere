@@ -174,7 +174,7 @@ pub(crate) fn try_execute_ext(
     // 1. Barriers (DSB/DMB/ISB), hints (YIELD/WFE/WFI/SEV/SEVL), DC ZVA, counters.
     if (instruction & 0xFFFF_F01F) == 0xD503_301F {
         let op2 = (instruction >> 5) & 7;
-        if matches!(op2, 4 | 5 | 6) {
+        if matches!(op2, 4..=6) {
             cpu.state.pc = next_pc;
             return Ok(true);
         }
@@ -395,11 +395,7 @@ pub(crate) fn try_execute_ext(
         let shift_mask = if is_64 { 63 } else { 31 };
         let res = match opc {
             2 => {
-                if b == 0 {
-                    0
-                } else {
-                    a / b
-                }
+                a.checked_div(b).unwrap_or(0)
             }
             3 => {
                 if is_64 {
@@ -461,7 +457,7 @@ pub(crate) fn try_execute_ext(
             }
             1 => {
                 let mut b = src.to_le_bytes();
-                for pair in b.chunks_exact_mut(2) {
+                for pair in b.as_chunks_mut::<2>().0 {
                     pair.swap(0, 1);
                 }
                 u64::from_le_bytes(b) & width_mask(is_64)
