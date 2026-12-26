@@ -943,7 +943,7 @@ mod tests {
         words.extend(pkt_inc(0x2144, &[0x2000]));
         // UBO bank 0 bound for VS (group 0) -> 0x1_0001_0000, size 0x100
         words.extend(pkt_inc(METHOD_SET_CONSTANT_BUFFER_SELECTOR_A, &[0x100, 0x01, 0x0001_0000]));
-        words.push(pkt_imm(METHOD_BIND_GROUP_CONSTANT_BUFFER_BASE, 1 | (0 << 4)));
+        words.push(pkt_imm(METHOD_BIND_GROUP_CONSTANT_BUFFER_BASE, 1));
         // Bindless handle table bank 2 bound for FS (group 4) -> 0x1_0002_0000, size 0x100
         words.extend(pkt_inc(METHOD_SET_CONSTANT_BUFFER_SELECTOR_A, &[0x100, 0x01, 0x0002_0000]));
         words.push(pkt_imm(
