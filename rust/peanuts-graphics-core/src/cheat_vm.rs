@@ -146,6 +146,9 @@ pub trait CheatMemory {
 
     fn read_guest(&self, address: u64, output: &mut [u8]) -> Result<(), ()>;
     fn write_guest(&mut self, address: u64, input: &[u8]) -> Result<(), ()>;
+    fn pause_guest_process(&mut self) -> Result<(), ()> { Ok(()) }
+    fn resume_guest_process(&mut self) -> Result<(), ()> { Ok(()) }
+    fn debug_log(&mut self, _log_id: u8, _value: u64) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -158,13 +161,26 @@ enum Instruction {
     LoadRegisterMemory { width: u8, memory_type: u8, register: u8, load_from_register: u8, offset_register: u8, address: u64 },
     StoreStaticToAddress { width: u8, register: u8, increment_register: bool, add_offset_register: bool, offset_register: u8, value: u64 },
     ArithmeticStatic { width: u8, register: u8, operation: u8, value: u32 },
-    BeginKeypressConditional { key_mask: u32 },
+    BeginKeypressConditional { key_mask: u64 },
+    ArithmeticRegister { width: u8, operation: u8, destination: u8, source_a: u8, source_b: u8, immediate: Option<u64> },
+    StoreRegisterToAddress { width: u8, source: u8, address_register: u8, increment_register: bool, offset_type: u8, offset_register: u8, memory_type: u8, relative_address: u64 },
+    BeginRegisterConditional { width: u8, comparison: u8, value_register: u8, operand_type: u8, memory_type: u8, address_register: u8, other_register: u8, offset_register: u8, relative_address: u64, static_value: u64 },
+    SaveRestoreRegister { destination: u8, source: u8, operation: u8 },
+    SaveRestoreRegisterMask { mask: u16, operation: u8 },
+    ReadWriteStaticRegister { static_index: u8, register: u8 },
+    BeginExtendedKeypressConditional { key_mask: u64, auto_repeat: bool },
+    PauseProcess,
+    ResumeProcess,
+    DebugLog { width: u8, log_id: u8, operand_type: u8, memory_type: u8, address_register: u8, value_register: u8, offset_register: u8, relative_address: u64 },
 }
 
 #[derive(Default)]
 pub struct AtmosphereCheatVm {
     registers: [u64; REGISTER_COUNT],
     loop_tops: [usize; REGISTER_COUNT],
+    saved_registers: [u64; REGISTER_COUNT],
+    static_registers: [u64; 256],
+    previous_held_key_mask: u64,
     executed_instructions: u64,
 }
 
@@ -174,17 +190,24 @@ impl AtmosphereCheatVm {
     pub fn reset(&mut self) {
         self.registers = [0; REGISTER_COUNT];
         self.loop_tops = [0; REGISTER_COUNT];
+        self.saved_registers = [0; REGISTER_COUNT];
+        self.static_registers = [0; 256];
+        self.previous_held_key_mask = 0;
         self.executed_instructions = 0;
     }
 
     pub fn registers(&self) -> &[u64; REGISTER_COUNT] { &self.registers }
+    pub fn static_registers(&self) -> &[u64; 256] { &self.static_registers }
+    pub fn set_static_register(&mut self, index: u8, value: u64) {
+        self.static_registers[index as usize] = value;
+    }
     pub fn executed_instructions(&self) -> u64 { self.executed_instructions }
 
     pub fn execute<M: CheatMemory>(
         &mut self,
         program_words: &[u32],
         memory: &mut M,
-        held_key_mask: u32,
+        held_key_mask: u64,
         instruction_budget: usize,
     ) -> Result<u64, CheatVmError> {
         if program_words.len() > MAX_PROGRAM_WORDS {
@@ -193,21 +216,23 @@ impl AtmosphereCheatVm {
         let program = decode_program(program_words)?;
         let (conditional_else, conditional_end, else_end, loop_start) =
             build_control_flow(&program)?;
-
         let budget = instruction_budget.min(DEFAULT_INSTRUCTION_BUDGET).max(1);
         let mut pc = 0usize;
         let mut executed = 0usize;
 
         while pc < program.len() {
-            if executed >= budget { return Err(CheatVmError::InstructionBudgetExceeded); }
+            if executed >= budget {
+                return Err(CheatVmError::InstructionBudgetExceeded);
+            }
             executed += 1;
             self.executed_instructions = self.executed_instructions.saturating_add(1);
 
             match program[pc] {
                 Instruction::StoreStatic { width, memory_type, offset_register, address, value } => {
-                    let resolved = memory.resolve_address(
-                        memory_type, address, self.registers[offset_register as usize],
-                    ).map_err(|_| CheatVmError::MemoryFault)?;
+                    let relative = address.checked_add(self.registers[offset_register as usize])
+                        .ok_or(CheatVmError::AddressOverflow)?;
+                    let resolved = memory.resolve_address(memory_type, relative, 0)
+                        .map_err(|_| CheatVmError::MemoryFault)?;
                     write_value(memory, resolved, width, value)?;
                 }
                 Instruction::BeginConditional { width, memory_type, comparison, include_offset, offset_register, address, value } => {
@@ -216,8 +241,7 @@ impl AtmosphereCheatVm {
                     let resolved = memory.resolve_address(memory_type, relative, 0)
                         .map_err(|_| CheatVmError::MemoryFault)?;
                     let actual = read_value(memory, resolved, width)?;
-                    let expected = value & width_mask(width);
-                    if !compare(actual, expected, comparison)? {
+                    if !compare(actual, value & width_mask(width), comparison)? {
                         pc = conditional_else[pc].map(|else_pc| else_pc + 1)
                             .unwrap_or_else(|| conditional_end[pc].unwrap_or(pc) + 1);
                         continue;
@@ -235,9 +259,9 @@ impl AtmosphereCheatVm {
                         self.registers[index] = u64::from(iterations);
                         self.loop_tops[index] = pc + 1;
                     } else {
-                        if self.registers[index] > 0 { self.registers[index] -= 1; }
+                        self.registers[index] = self.registers[index].saturating_sub(1);
                         if self.registers[index] != 0 {
-                            pc = self.loop_tops[index];
+                            pc = loop_start[pc].ok_or(CheatVmError::UnbalancedLoop)?;
                             continue;
                         }
                     }
@@ -246,21 +270,21 @@ impl AtmosphereCheatVm {
                     self.registers[register as usize] = value;
                 }
                 Instruction::LoadRegisterMemory { width, memory_type, register, load_from_register, offset_register, address } => {
-                    let absolute = match load_from_register {
+                    let resolved = match load_from_register {
                         1 => self.registers[register as usize].checked_add(address)
                             .ok_or(CheatVmError::AddressOverflow)?,
                         2 => self.registers[offset_register as usize].checked_add(address)
                             .ok_or(CheatVmError::AddressOverflow)?,
                         3 => {
-                            let rel = self.registers[offset_register as usize].checked_add(address)
+                            let relative = self.registers[offset_register as usize].checked_add(address)
                                 .ok_or(CheatVmError::AddressOverflow)?;
-                            memory.resolve_address(memory_type, rel, 0)
+                            memory.resolve_address(memory_type, relative, 0)
                                 .map_err(|_| CheatVmError::MemoryFault)?
                         }
                         _ => memory.resolve_address(memory_type, address, 0)
                             .map_err(|_| CheatVmError::MemoryFault)?,
                     };
-                    self.registers[register as usize] = read_value(memory, absolute, width)?;
+                    self.registers[register as usize] = read_value(memory, resolved, width)?;
                 }
                 Instruction::StoreStaticToAddress { width, register, increment_register, add_offset_register, offset_register, value } => {
                     let address = if add_offset_register {
@@ -295,12 +319,171 @@ impl AtmosphereCheatVm {
                         continue;
                     }
                 }
+                Instruction::ArithmeticRegister { width, operation, destination, source_a, source_b, immediate } => {
+                    let left = self.registers[source_a as usize];
+                    let right = immediate.unwrap_or(self.registers[source_b as usize]);
+                    let result = match operation {
+                        0 => left.wrapping_add(right),
+                        1 => left.wrapping_sub(right),
+                        2 => left.wrapping_mul(right),
+                        3 => left.wrapping_shl((right & 63) as u32),
+                        4 => left.wrapping_shr((right & 63) as u32),
+                        5 => left & right,
+                        6 => left | right,
+                        7 => !left,
+                        8 => left ^ right,
+                        9 => left,
+                        10..=13 if width == 4 => {
+                            let a = f32::from_bits(left as u32);
+                            let b = f32::from_bits(right as u32);
+                            let value = match operation { 10 => a + b, 11 => a - b, 12 => a * b, _ => a / b };
+                            u64::from(value.to_bits())
+                        }
+                        10..=13 if width == 8 => {
+                            let a = f64::from_bits(left);
+                            let b = f64::from_bits(right);
+                            let value = match operation { 10 => a + b, 11 => a - b, 12 => a * b, _ => a / b };
+                            value.to_bits()
+                        }
+                        _ => return Err(CheatVmError::UnsupportedOpcode(u32::from(operation))),
+                    };
+                    self.registers[destination as usize] = result & width_mask(width);
+                }
+                Instruction::StoreRegisterToAddress { width, source, address_register, increment_register, offset_type, offset_register, memory_type, relative_address } => {
+                    let base = self.registers[address_register as usize];
+                    let address = match offset_type {
+                        0 => base,
+                        1 => base.checked_add(self.registers[offset_register as usize])
+                            .ok_or(CheatVmError::AddressOverflow)?,
+                        2 => base.checked_add(relative_address).ok_or(CheatVmError::AddressOverflow)?,
+                        3 => memory.resolve_address(memory_type, base, 0)
+                            .map_err(|_| CheatVmError::MemoryFault)?,
+                        4 => memory.resolve_address(memory_type, relative_address, 0)
+                            .map_err(|_| CheatVmError::MemoryFault)?,
+                        5 => {
+                            let relative = base.checked_add(relative_address).ok_or(CheatVmError::AddressOverflow)?;
+                            memory.resolve_address(memory_type, relative, 0)
+                                .map_err(|_| CheatVmError::MemoryFault)?
+                        }
+                        _ => return Err(CheatVmError::UnsupportedOpcode(10)),
+                    };
+                    write_value(memory, address, width, self.registers[source as usize])?;
+                    if increment_register {
+                        self.registers[address_register as usize] = base
+                            .checked_add(u64::from(width)).ok_or(CheatVmError::AddressOverflow)?;
+                    }
+                }
+                Instruction::BeginRegisterConditional { width, comparison, value_register, operand_type, memory_type, address_register, other_register, offset_register, relative_address, static_value } => {
+                    let actual = self.registers[value_register as usize] & width_mask(width);
+                    let expected = match operand_type {
+                        0 => {
+                            let address = memory.resolve_address(memory_type, relative_address, 0)
+                                .map_err(|_| CheatVmError::MemoryFault)?;
+                            read_value(memory, address, width)?
+                        }
+                        1 => {
+                            let address = memory.resolve_address(memory_type, self.registers[offset_register as usize], 0)
+                                .map_err(|_| CheatVmError::MemoryFault)?;
+                            read_value(memory, address, width)?
+                        }
+                        2 => {
+                            let address = self.registers[address_register as usize]
+                                .checked_add(relative_address).ok_or(CheatVmError::AddressOverflow)?;
+                            read_value(memory, address, width)?
+                        }
+                        3 => {
+                            let address = self.registers[address_register as usize]
+                                .checked_add(self.registers[offset_register as usize])
+                                .ok_or(CheatVmError::AddressOverflow)?;
+                            read_value(memory, address, width)?
+                        }
+                        4 => static_value & width_mask(width),
+                        5 => self.registers[other_register as usize] & width_mask(width),
+                        _ => return Err(CheatVmError::UnsupportedOpcode(0xC0)),
+                    };
+                    if !compare(actual, expected, comparison)? {
+                        pc = conditional_else[pc].map(|else_pc| else_pc + 1)
+                            .unwrap_or_else(|| conditional_end[pc].unwrap_or(pc) + 1);
+                        continue;
+                    }
+                }
+                Instruction::SaveRestoreRegister { destination, source, operation } => {
+                    match operation {
+                        0 => self.registers[destination as usize] = self.saved_registers[source as usize],
+                        1 => self.saved_registers[destination as usize] = self.registers[source as usize],
+                        2 => self.saved_registers[destination as usize] = 0,
+                        3 => self.registers[destination as usize] = 0,
+                        _ => return Err(CheatVmError::UnsupportedOpcode(0xC1)),
+                    }
+                }
+                Instruction::SaveRestoreRegisterMask { mask, operation } => {
+                    for index in 0..REGISTER_COUNT {
+                        if mask & (1u16 << index) == 0 { continue; }
+                        match operation {
+                            0 => self.registers[index] = self.saved_registers[index],
+                            1 => self.saved_registers[index] = self.registers[index],
+                            2 => self.saved_registers[index] = 0,
+                            3 => self.registers[index] = 0,
+                            _ => return Err(CheatVmError::UnsupportedOpcode(0xC2)),
+                        }
+                    }
+                }
+                Instruction::ReadWriteStaticRegister { static_index, register } => {
+                    let index = static_index as usize;
+                    if index < 128 {
+                        self.registers[register as usize] = self.static_registers[index];
+                    } else {
+                        self.static_registers[index] = self.registers[register as usize];
+                    }
+                }
+                Instruction::BeginExtendedKeypressConditional { key_mask, auto_repeat } => {
+                    let all_held = held_key_mask & key_mask == key_mask;
+                    let was_held = self.previous_held_key_mask & key_mask == key_mask;
+                    if !all_held || (!auto_repeat && was_held) {
+                        pc = conditional_else[pc].map(|else_pc| else_pc + 1)
+                            .unwrap_or_else(|| conditional_end[pc].unwrap_or(pc) + 1);
+                        continue;
+                    }
+                }
+                Instruction::PauseProcess => memory.pause_guest_process()
+                    .map_err(|_| CheatVmError::MemoryFault)?,
+                Instruction::ResumeProcess => memory.resume_guest_process()
+                    .map_err(|_| CheatVmError::MemoryFault)?,
+                Instruction::DebugLog { width, log_id, operand_type, memory_type, address_register, value_register, offset_register, relative_address } => {
+                    let value = match operand_type {
+                        0 => {
+                            let address = memory.resolve_address(memory_type, relative_address, 0)
+                                .map_err(|_| CheatVmError::MemoryFault)?;
+                            read_value(memory, address, width)?
+                        }
+                        1 => {
+                            let address = memory.resolve_address(memory_type, self.registers[offset_register as usize], 0)
+                                .map_err(|_| CheatVmError::MemoryFault)?;
+                            read_value(memory, address, width)?
+                        }
+                        2 => {
+                            let address = self.registers[address_register as usize]
+                                .checked_add(relative_address).ok_or(CheatVmError::AddressOverflow)?;
+                            read_value(memory, address, width)?
+                        }
+                        3 => {
+                            let address = self.registers[address_register as usize]
+                                .checked_add(self.registers[offset_register as usize])
+                                .ok_or(CheatVmError::AddressOverflow)?;
+                            read_value(memory, address, width)?
+                        }
+                        4 => self.registers[value_register as usize] & width_mask(width),
+                        _ => return Err(CheatVmError::UnsupportedOpcode(0xFFF)),
+                    };
+                    memory.debug_log(log_id, value);
+                }
             }
             pc += 1;
         }
-
+        self.previous_held_key_mask = held_key_mask;
         Ok(executed as u64)
     }
+
 }
 
 fn valid_width(width: u32) -> Result<u8, CheatVmError> {
@@ -337,7 +520,17 @@ fn decode_program(words: &[u32]) -> Result<Vec<Instruction>, CheatVmError> {
     while cursor < words.len() {
         if program.len() >= MAX_PROGRAM_WORDS { return Err(CheatVmError::ProgramTooLarge); }
         let first = next_word(words, &mut cursor)?;
-        let opcode = first >> 28;
+        let primary = first >> 28;
+        let opcode = if primary >= 0xC {
+            let extended = (primary << 4) | ((first >> 24) & 0xF);
+            if extended >= 0xF0 {
+                (extended << 4) | ((first >> 20) & 0xF)
+            } else {
+                extended
+            }
+        } else {
+            primary
+        };
         let instruction = match opcode {
             0 => {
                 let width = valid_width((first >> 24) & 0xf)?;
@@ -401,7 +594,143 @@ fn decode_program(words: &[u32]) -> Result<Vec<Instruction>, CheatVmError> {
                 let value = next_word(words, &mut cursor)?;
                 Instruction::ArithmeticStatic { width, register, operation, value }
             }
-            8 => Instruction::BeginKeypressConditional { key_mask: first & 0x0fff_ffff },
+            8 => Instruction::BeginKeypressConditional { key_mask: u64::from(first & 0x0fff_ffff) },
+            9 => {
+                let width = valid_width((first >> 24) & 0xf)?;
+                let operation = ((first >> 20) & 0xf) as u8;
+                let destination = valid_register((first >> 16) & 0xf)?;
+                let source_a = valid_register((first >> 12) & 0xf)?;
+                let has_immediate = ((first >> 8) & 0xf) != 0;
+                let source_b = if has_immediate { 0 } else { valid_register((first >> 4) & 0xf)? };
+                let immediate = if has_immediate { Some(next_value(words, &mut cursor, width)?) } else { None };
+                Instruction::ArithmeticRegister { width, operation, destination, source_a, source_b, immediate }
+            }
+            10 => {
+                let width = valid_width((first >> 24) & 0xf)?;
+                let source = valid_register((first >> 20) & 0xf)?;
+                let address_register = valid_register((first >> 16) & 0xf)?;
+                let increment_register = ((first >> 12) & 0xf) != 0;
+                let offset_type = ((first >> 8) & 0xf) as u8;
+                let low = (first & 0xff) as u8;
+                let mut offset_register = 0;
+                let mut memory_type = 0;
+                let mut relative_address = 0u64;
+                match offset_type {
+                    0 => {}
+                    1 => offset_register = valid_register(u32::from(low >> 4))?,
+                    2 => {
+                        relative_address = (u64::from(low & 0xf) << 32)
+                            | u64::from(next_word(words, &mut cursor)?);
+                    }
+                    3 => memory_type = valid_memory_type(u32::from(low >> 4))?,
+                    4 | 5 => {
+                        memory_type = valid_memory_type(u32::from(low >> 4))?;
+                        relative_address = (u64::from(low & 0xf) << 32)
+                            | u64::from(next_word(words, &mut cursor)?);
+                    }
+                    _ => return Err(CheatVmError::UnsupportedOpcode(opcode)),
+                }
+                Instruction::StoreRegisterToAddress {
+                    width, source, address_register, increment_register, offset_type,
+                    offset_register, memory_type, relative_address,
+                }
+            }
+            0xC0 => {
+                let width = valid_width((first >> 20) & 0xf)?;
+                let comparison = ((first >> 16) & 0xf) as u8;
+                let value_register = valid_register((first >> 12) & 0xf)?;
+                let operand_type = ((first >> 8) & 0xf) as u8;
+                let low = (first & 0xff) as u8;
+                let mut memory_type = 0;
+                let mut address_register = 0;
+                let mut other_register = 0;
+                let mut offset_register = 0;
+                let mut relative_address = 0u64;
+                let mut static_value = 0u64;
+                match operand_type {
+                    0 => {
+                        memory_type = valid_memory_type(u32::from(low >> 4))?;
+                        relative_address = (u64::from(low & 0xf) << 32)
+                            | u64::from(next_word(words, &mut cursor)?);
+                    }
+                    1 => {
+                        memory_type = valid_memory_type(u32::from(low >> 4))?;
+                        offset_register = valid_register(u32::from(low & 0xf))?;
+                    }
+                    2 => {
+                        address_register = valid_register(u32::from(low >> 4))?;
+                        relative_address = (u64::from(low & 0xf) << 32)
+                            | u64::from(next_word(words, &mut cursor)?);
+                    }
+                    3 => {
+                        address_register = valid_register(u32::from(low >> 4))?;
+                        offset_register = valid_register(u32::from(low & 0xf))?;
+                    }
+                    4 => static_value = next_value(words, &mut cursor, width)?,
+                    5 => other_register = valid_register(u32::from(low >> 4))?,
+                    _ => return Err(CheatVmError::UnsupportedOpcode(opcode)),
+                }
+                Instruction::BeginRegisterConditional {
+                    width, comparison, value_register, operand_type, memory_type,
+                    address_register, other_register, offset_register,
+                    relative_address, static_value,
+                }
+            }
+            0xC1 => Instruction::SaveRestoreRegister {
+                destination: valid_register((first >> 16) & 0xf)?,
+                source: valid_register((first >> 8) & 0xf)?,
+                operation: ((first >> 4) & 0xf) as u8,
+            },
+            0xC2 => Instruction::SaveRestoreRegisterMask {
+                mask: (first & 0xffff) as u16,
+                operation: ((first >> 20) & 0xf) as u8,
+            },
+            0xC3 => Instruction::ReadWriteStaticRegister {
+                static_index: ((first >> 4) & 0xff) as u8,
+                register: valid_register(first & 0xf)?,
+            },
+            0xC4 => {
+                let auto_repeat = ((first >> 20) & 0xf) != 0;
+                let key_mask = (u64::from(next_word(words, &mut cursor)) << 32)
+                    | u64::from(next_word(words, &mut cursor));
+                Instruction::BeginExtendedKeypressConditional { key_mask, auto_repeat }
+            }
+            0xFF0 => Instruction::PauseProcess,
+            0xFF1 => Instruction::ResumeProcess,
+            0xFFF => {
+                let width = valid_width((first >> 16) & 0xf)?;
+                let log_id = ((first >> 12) & 0xf) as u8;
+                let operand_type = ((first >> 8) & 0xf) as u8;
+                let low = (first & 0xff) as u8;
+                let mut memory_type = 0;
+                let mut address_register = 0;
+                let mut value_register = 0;
+                let mut offset_register = 0;
+                let mut relative_address = 0u64;
+                match operand_type {
+                    0 => {
+                        memory_type = valid_memory_type(u32::from(low >> 4))?;
+                        relative_address = (u64::from(low & 0xf) << 32)
+                            | u64::from(next_word(words, &mut cursor)?);
+                    }
+                    1 => {
+                        memory_type = valid_memory_type(u32::from(low >> 4))?;
+                        offset_register = valid_register(u32::from(low & 0xf))?;
+                    }
+                    2 => {
+                        address_register = valid_register(u32::from(low >> 4))?;
+                        relative_address = (u64::from(low & 0xf) << 32)
+                            | u64::from(next_word(words, &mut cursor)?);
+                    }
+                    3 => {
+                        address_register = valid_register(u32::from(low >> 4))?;
+                        offset_register = valid_register(u32::from(low & 0xf))?;
+                    }
+                    4 => value_register = valid_register(u32::from(low >> 4))?,
+                    _ => return Err(CheatVmError::UnsupportedOpcode(opcode)),
+                }
+                Instruction::DebugLog { width, log_id, operand_type, memory_type, address_register, value_register, offset_register, relative_address }
+            }
             other => return Err(CheatVmError::UnsupportedOpcode(other)),
         };
         program.push(instruction);
