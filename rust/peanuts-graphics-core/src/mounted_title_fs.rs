@@ -96,3 +96,99 @@ pub const fn abi_self_check() -> bool {
         && core::mem::size_of::<u32>() == 4
         && crate::romfs::MAX_ROMFS_READ_BYTES == 1024 * 1024
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::romfs::build_test_romfs;
+
+    fn reader(path: &str, bytes: &[u8]) -> Arc<RomFsReader> {
+        let image = build_test_romfs(&[(path, bytes)]);
+        Arc::new(RomFsReader::open(Arc::new(image)).unwrap())
+    }
+
+    fn read_all(fs: &MountedTitleFileSystem, path: &str) -> Vec<u8> {
+        let handle = fs.open_file(path).unwrap();
+        let mut output = vec![0; handle.len() as usize];
+        let count = handle.read_at(0, &mut output).unwrap();
+        output.truncate(count);
+        output
+    }
+
+    #[test]
+    fn mod_and_update_layers_shadow_lower_priority_files() {
+        let base = reader("romfs/shared.bin", b"base");
+        let update = reader("romfs/shared.bin", b"update");
+        let mod_layer = reader("romfs/shared.bin", b"mod");
+        let fs = MountedTitleFileSystem::new(
+            0x0100_0000_0000_0000,
+            base,
+            Some(update),
+            vec![mod_layer],
+            vec![],
+        ).unwrap();
+
+        assert_eq!(fs.base_title_id(), 0x0100_0000_0000_0000);
+        assert!(fs.has_update_layer());
+        assert_eq!(fs.mod_layer_count(), 1);
+        assert_eq!(read_all(&fs, "romfs/shared.bin"), b"mod");
+    }
+
+    #[test]
+    fn update_falls_back_to_base_when_mod_does_not_override() {
+        let base = reader("romfs/base-only.bin", b"base-data");
+        let update = reader("romfs/update-only.bin", b"update-data");
+        let fs = MountedTitleFileSystem::new(
+            0x0100_0000_0000_0000,
+            base,
+            Some(update),
+            vec![],
+            vec![],
+        ).unwrap();
+
+        assert_eq!(read_all(&fs, "romfs/base-only.bin"), b"base-data");
+        assert_eq!(read_all(&fs, "romfs/update-only.bin"), b"update-data");
+    }
+
+    #[test]
+    fn dlc_files_are_separate_from_base_and_indices_are_unique() {
+        let base = reader("romfs/base.bin", b"base");
+        let dlc = reader("romfs/aoc.bin", b"dlc");
+        let fs = MountedTitleFileSystem::new(
+            0x0100_0000_0000_0000,
+            base.clone(),
+            None,
+            vec![],
+            vec![(3, dlc.clone())],
+        ).unwrap();
+
+        assert_eq!(fs.dlc_indices().collect::<Vec<_>>(), vec![3]);
+        let handle = fs.open_dlc_file(3, "romfs/aoc.bin").unwrap();
+        let mut bytes = vec![0; handle.len() as usize];
+        handle.read_at(0, &mut bytes).unwrap();
+        assert_eq!(bytes, b"dlc");
+        assert!(fs.open_file("romfs/aoc.bin").is_err());
+
+        assert!(MountedTitleFileSystem::new(
+            0x0100_0000_0000_0000,
+            base,
+            None,
+            vec![],
+            vec![(3, dlc.clone()), (3, dlc)],
+        ).is_err());
+    }
+
+    #[test]
+    fn rejects_update_and_dlc_ids_as_base_application_ids() {
+        let base = reader("romfs/base.bin", b"base");
+        for invalid in [
+            0x0100_0000_0000_0800,
+            0x0100_0000_0000_1000,
+        ] {
+            assert!(MountedTitleFileSystem::new(
+                invalid, base.clone(), None, vec![], vec![]
+            ).is_err());
+        }
+    }
+}
