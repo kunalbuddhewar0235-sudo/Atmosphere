@@ -458,6 +458,8 @@ pub(crate) fn with_authenticated_nca_filesystem_from_source_with_decrypted_heade
     )
 }
 
+// This internal API threads independently authenticated source and key inputs through a scoped callback.
+#[allow(clippy::too_many_arguments)]
 fn with_verified_nca_filesystem_inner<R>(
     entry: &dyn ReadAt,
     prod_keys_contents: &[u8],
