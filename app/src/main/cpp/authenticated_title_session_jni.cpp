@@ -392,6 +392,42 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
 }
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setAuthenticatedTitleCheatProgram(
+    JNIEnv* env, jobject, jlong sessionHandle, jintArray programWordsArray, jboolean enabled) {
+    constexpr jsize kMaximumCheatWords = 16 * 1024;
+    if (sessionHandle <= 0 || programWordsArray == nullptr) {
+        return makeJsonString(env, createFailureJson(-1, "setAuthenticatedTitleCheatProgramArguments"));
+    }
+    const jsize count = env->GetArrayLength(programWordsArray);
+    if (count < 0 || count > kMaximumCheatWords) {
+        return makeJsonString(env, createFailureJson(-1, "setAuthenticatedTitleCheatProgramLength"));
+    }
+    std::vector<jint> raw(static_cast<std::size_t>(count));
+    if (count > 0) {
+        env->GetIntArrayRegion(programWordsArray, 0, count, raw.data());
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return makeJsonString(env, createFailureJson(-1, "setAuthenticatedTitleCheatProgramCopy"));
+        }
+    }
+    std::vector<std::uint32_t> words;
+    words.reserve(raw.size());
+    for (jint word : raw) {
+        words.push_back(static_cast<std::uint32_t>(word));
+    }
+    const std::int32_t status = peanuts_title_session_set_cheat_program(
+        static_cast<std::uint64_t>(sessionHandle),
+        words.empty() ? nullptr : words.data(),
+        words.size(),
+        enabled == JNI_TRUE ? 1u : 0u);
+    if (status != 0) {
+        return makeJsonString(env, createFailureJson(status, "setAuthenticatedTitleCheatProgram"));
+    }
+    return makeJsonString(env,
+        R"({"ok":true,"stage":"atmosphereCheatProgramInstalled","enabled":true})");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runAuthenticatedTitleSessionSlice(
     JNIEnv* env, jobject, jlong sessionHandle, jlong instructionBudget) {
     try {
