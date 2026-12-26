@@ -160,7 +160,7 @@ pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMe
         total_memory_bytes: pool.total_memory_bytes,
         available_memory_bytes: pool.available_memory_bytes,
         host_reserve_bytes: pool.host_reserve_bytes,
-        guest_memory_budget_bytes: crate::memory_pools::application_cpu_backing_limit_bytes(pool),
+        guest_memory_budget_bytes: crate::memory_pools::application_cpu_backing_limit_bytes(pool, 0, crate::memory_pools::RENDERER_STAGING_RESERVE_BYTES),
         effective_cap_bytes: MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
         absolute_cap_bytes: MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
         flags: pool.flags,
@@ -263,6 +263,8 @@ mod tests {
                 },
                 true,
             ),
+            0,
+            crate::memory_pools::RENDERER_STAGING_RESERVE_BYTES,
         );
         assert_eq!(plan.guest_memory_budget_bytes, total_backing);
     }
