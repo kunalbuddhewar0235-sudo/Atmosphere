@@ -319,7 +319,17 @@ impl ReadOnlyLayer for DirectoryReadOnlyLayer {
         if !fs::metadata(&path).map_err(|_| LayeredFsError::Io)?.is_dir() {
             return Err(LayeredFsError::NotDirectory);
         }
+        // The directory has no cheap count query, so reserve the parser's
+        // bounded child/name envelope before the first Rust-owned allocation.
+        let maximum_bytes = crate::romfs::MAX_ROMFS_TRAVERSAL_STEPS
+            .checked_mul(core::mem::size_of::<DirectoryEntry>() + crate::romfs::MAX_ROMFS_PATH_BYTES)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(LayeredFsError::Io)?;
+        let mut pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, maximum_bytes)
+            .map_err(|_| LayeredFsError::Io)?;
         let mut output = Vec::new();
+        output.try_reserve_exact(crate::romfs::MAX_ROMFS_TRAVERSAL_STEPS)
+            .map_err(|_| LayeredFsError::Io)?;
         for item in fs::read_dir(path).map_err(|_| LayeredFsError::Io)? {
             let item = item.map_err(|_| LayeredFsError::Io)?;
             let kind = item.file_type().map_err(|_| LayeredFsError::Io)?;
@@ -344,12 +354,12 @@ impl ReadOnlyLayer for DirectoryReadOnlyLayer {
             }))
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or(LayeredFsError::Io)?;
-        let lease = if retained_bytes == 0 {
-            None
-        } else {
-            reserve_active_memory_pool(MemoryPoolKind::System, retained_bytes)
-                .map_err(|_| LayeredFsError::Io)?
-        }.map(Arc::new);
+        if retained_bytes == 0 {
+            pool_lease.take();
+        } else if let Some(lease) = pool_lease.as_mut() {
+            lease.resize(retained_bytes).map_err(|_| LayeredFsError::Io)?;
+        }
+        let lease = pool_lease.map(Arc::new);
         for entry in &mut output { entry._pool_lease = lease.clone(); }
         Ok(Some(output))
     }

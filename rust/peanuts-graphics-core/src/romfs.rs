@@ -293,7 +293,17 @@ impl RomFsReader {
         Ok(None)
     }
 
+    fn reserve_path_metadata_scratch() -> Result<Option<MemoryPoolLease>, RomFsError> {
+        let bytes = (2 * MAX_ROMFS_PATH_BYTES)
+            .checked_add(MAX_ROMFS_DEPTH * core::mem::size_of::<&str>())
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(RomFsError::LimitExceeded)?;
+        reserve_active_memory_pool(MemoryPoolKind::System, bytes)
+            .map_err(|_| RomFsError::SourceIo)
+    }
+
     pub fn entry_type(&self, path: &str) -> Result<RomFsEntryType, RomFsError> {
+        let _path_scratch_lease = Self::reserve_path_metadata_scratch()?;
         let parts = Self::split_path(path)?;
         if parts.is_empty() {
             return Ok(RomFsEntryType::Dir);
@@ -315,6 +325,7 @@ impl RomFsReader {
     }
 
     pub fn open_file(&self, path: &str) -> Result<RomFsFileHandle, RomFsError> {
+        let _path_scratch_lease = Self::reserve_path_metadata_scratch()?;
         let parts = Self::split_path(path)?;
         let Some((&leaf, parents)) = parts.split_last() else {
             return Err(RomFsError::NotAFile);
