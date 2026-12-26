@@ -244,8 +244,6 @@ pub enum MemoryPoolError {
 struct PoolState {
     limits: [u64; 3],
     used: [u64; 3],
-    /// Application usage from the guest CPU and primary Tegra buffer backend.
-    application_backing_bytes: u64,
     /// Additional Application allocations with independent RAII lifetimes.
     application_reserved_bytes: u64,
     borrowed: [u64; 3],
@@ -339,8 +337,8 @@ pub fn borrow_active_memory_pool(
         .transpose()
 }
 
-/// Synchronize the active Application-pool usage with committed CPU guest pages,
-/// live Vulkan backing, and the renderer's reserved staging envelope.
+/// Synchronize the shared Application backing baseline from committed CPU
+/// guest pages and live Tegra Vulkan backing. Independent RAII allocations are additive.
 pub fn set_active_application_usage(
     committed_bytes: u64,
 ) -> Result<Option<MemoryPoolSnapshot>, MemoryPoolError> {
@@ -389,8 +387,11 @@ pub fn resize_active_memory_pool_lease(
             current.resize(bytes)
         }
         _ => {
-            lease.take();
-            *lease = Some(manager.reserve(pool, bytes)?);
+            // Reserve against the new manager before releasing an old-manager
+            // lease. If the new reservation fails, the previous lease remains
+            // intact and the caller can fail closed without an accounting gap.
+            let replacement = manager.reserve(pool, bytes)?;
+            *lease = Some(replacement);
             Ok(())
         }
     }
@@ -419,7 +420,6 @@ impl MemoryPoolManager {
                 // mod staging and temporary loans. The remaining 32 MiB is the
                 // bounded mod/asset heap plus the 10 MiB temporary loan ceiling.
                 used: [0, 0, SYSTEM_BASE_RESERVED_BYTES],
-                application_backing_bytes: 0,
                 application_reserved_bytes: 0,
                 borrowed: [0; 3],
                 temporary_borrowed: 0,
@@ -551,7 +551,6 @@ impl MemoryPoolManager {
                 available_bytes: state.limits[index],
             });
         }
-        state.application_backing_bytes = committed_guest_bytes;
         state.used[index] = combined;
         Ok(state.snapshot())
     }

@@ -140,6 +140,43 @@ pub struct GuestRenderTargetSnapshotCache {
     pool_lease: Option<MemoryPoolLease>,
 }
 
+struct SnapshotPoolLeaseGuard<'a> {
+    lease: &'a mut Option<MemoryPoolLease>,
+    pool: MemoryPoolKind,
+    previous_bytes: u64,
+    committed: bool,
+}
+
+impl<'a> SnapshotPoolLeaseGuard<'a> {
+    fn reserve(
+        lease: &'a mut Option<MemoryPoolLease>,
+        pool: MemoryPoolKind,
+        bytes: u64,
+    ) -> Result<Self, MemoryPoolError> {
+        let previous_bytes = lease.as_ref().map_or(0, MemoryPoolLease::bytes);
+        resize_active_memory_pool_lease(lease, pool, bytes)?;
+        Ok(Self { lease, pool, previous_bytes, committed: false })
+    }
+
+    fn commit(mut self, bytes: u64) -> Result<(), MemoryPoolError> {
+        resize_active_memory_pool_lease(self.lease, self.pool, bytes)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for SnapshotPoolLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = resize_active_memory_pool_lease(
+                self.lease,
+                self.pool,
+                self.previous_bytes,
+            );
+        }
+    }
+}
+
 impl GuestRenderTargetSnapshotCache {
     fn key_for_description<R: GuestGpuMemoryReader>(
         description: &GuestRenderTargetDescription,
@@ -267,7 +304,7 @@ impl GuestRenderTargetSnapshotCache {
         let reserved_total = self.total_bytes.checked_add(expected_bytes)
             .filter(|total| *total <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
             .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
-        resize_active_memory_pool_lease(
+        let reservation = SnapshotPoolLeaseGuard::reserve(
             &mut self.pool_lease,
             MemoryPoolKind::Application,
             reserved_total as u64,
@@ -291,14 +328,14 @@ impl GuestRenderTargetSnapshotCache {
         let next_total = self.total_bytes.checked_add(byte_len)
             .filter(|total| *total <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
             .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
-        resize_active_memory_pool_lease(
-            &mut self.pool_lease,
-            MemoryPoolKind::Application,
-            next_total as u64,
-        ).map_err(LiveDrawResourceError::MemoryPool)?;
+        if byte_len > expected_bytes {
+            return Err(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded);
+        }
         self.entries.try_reserve(1)
             .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
         let snapshot = Arc::new(snapshot);
+        reservation.commit(next_total as u64)
+            .map_err(LiveDrawResourceError::MemoryPool)?;
         self.entries.push(GuestRenderTargetSnapshotCacheEntry {
             key,
             snapshot: Arc::clone(&snapshot),
@@ -619,6 +656,26 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
     let fs_bytes = read_gm20b_shader_program(reader, fs_id, fs_addr)?;
     let shaders = CompiledGuestGraphicsShaderPair::from_gm20b_programs(&vs_bytes, &fs_bytes)
         .map_err(LiveDrawResourceError::ShaderCompile)?;
+    drop(vs_bytes);
+    drop(fs_bytes);
+
+    let vertex_spirv_bytes = shaders.vertex_spirv.words().len()
+        .checked_mul(core::mem::size_of::<u32>())
+        .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
+    let fragment_spirv_bytes = shaders.fragment_spirv.words().len()
+        .checked_mul(core::mem::size_of::<u32>())
+        .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
+    let mut staged_reserved_bytes = vertex_spirv_bytes.checked_add(fragment_spirv_bytes)
+        .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
+    if staged_reserved_bytes > MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES {
+        return Err(LiveDrawResourceError::DrawStagingBudgetExceeded);
+    }
+    let mut staged_pool_lease = if staged_reserved_bytes == 0 {
+        None
+    } else {
+        reserve_active_memory_pool(MemoryPoolKind::Application, staged_reserved_bytes as u64)
+            .map_err(LiveDrawResourceError::MemoryPool)?
+    };
 
     let mut constant_buffers = Vec::with_capacity(shaders.constant_buffers.len());
     for (&bank, &min_bytes) in &shaders.constant_buffers {
@@ -649,6 +706,14 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
             });
         }
         let len = usize::try_from(min_bytes).map_err(|_| LiveDrawResourceError::ArithmeticOverflow)?;
+        staged_reserved_bytes = staged_reserved_bytes.checked_add(len)
+            .filter(|bytes| *bytes <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
+            .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
+        resize_active_memory_pool_lease(
+            &mut staged_pool_lease,
+            MemoryPoolKind::Application,
+            staged_reserved_bytes as u64,
+        ).map_err(LiveDrawResourceError::MemoryPool)?;
         let (_rev, bytes) = read_checked_exact(reader, bound.address, len)?;
         constant_buffers.push(StagedGuestConstantBuffer {
             binding: bank,
@@ -746,6 +811,14 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
                 .map_err(LiveDrawResourceError::TextureDescriptor)?;
             let src_len = required_tic_2d_mipchain_source_bytes(&tic, texture_caps)
                 .map_err(LiveDrawResourceError::TextureUpload)?;
+            staged_reserved_bytes = staged_reserved_bytes.checked_add(src_len)
+                .filter(|bytes| *bytes <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
+                .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
+            resize_active_memory_pool_lease(
+                &mut staged_pool_lease,
+                MemoryPoolKind::Application,
+                staged_reserved_bytes as u64,
+            ).map_err(LiveDrawResourceError::MemoryPool)?;
             let (source_identity, content_revision, guest_bytes) =
                 read_checked_exact_with_identity(reader, tic.gpu_address, src_len)?;
             textures.push(StagedGuestTextureResource {
@@ -808,13 +881,12 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
     if staged_bytes > MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES {
         return Err(LiveDrawResourceError::DrawStagingBudgetExceeded);
     }
-    let staged_pool_lease = if staged_bytes == 0 {
-        None
-    } else {
-        reserve_active_memory_pool(MemoryPoolKind::Application, staged_bytes as u64)
-            .map_err(LiveDrawResourceError::MemoryPool)?
-            .map(Arc::new)
-    };
+    resize_active_memory_pool_lease(
+        &mut staged_pool_lease,
+        MemoryPoolKind::Application,
+        staged_bytes as u64,
+    ).map_err(LiveDrawResourceError::MemoryPool)?;
+    let staged_pool_lease = staged_pool_lease.map(Arc::new);
 
     Ok(Some(StagedGuestDrawResources {
         session_identity: reader.session_identity(),
