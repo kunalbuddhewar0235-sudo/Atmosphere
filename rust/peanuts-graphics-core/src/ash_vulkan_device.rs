@@ -302,7 +302,7 @@ mod android {
     use super::{
         choose_composite_alpha, choose_swapchain_image_count,
         queue_supports_graphics_compute_present, select_surface_extent,
-        select_surface_format, aspect_fit_blit_region, native_resolution_blit_region, SwapchainInfo,
+        select_surface_format, aspect_fit_blit_region, SwapchainInfo,
     };
     use crate::ash_vulkan_memory::{
         create_ash_vulkan_tegra_gpu_memory_manager,
@@ -316,7 +316,7 @@ mod android {
         plan_guest_render_target_passes, StagedGuestDrawResources,
     };
     use crate::maxwell_render_target::{
-        GuestColorTargetMemorySnapshot, GuestDepthTargetMemorySnapshot,
+        GuestDepthTargetMemorySnapshot,
         GuestRenderTargetImageCache, GuestRenderTargetMemorySnapshot,
         GuestRenderTargetReadbackBatch, GuestColorTargetReadback, GuestDepthTargetReadback,
         MAX_GUEST_RENDER_TARGET_FRAME_TRANSFER_BYTES,
@@ -328,7 +328,7 @@ mod android {
         VulkanGraphicsDrawExecutor, VulkanGraphicsExecutorError,
     };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
-    use ash::{vk, vk::Handle, Device, Entry, Instance};
+    use ash::{vk, Device, Entry, Instance};
     use core::ffi::c_void;
     use std::ffi::CStr;
     use std::marker::PhantomData;
@@ -516,7 +516,6 @@ mod android {
         buffer: vk::Buffer,
         memory: vk::DeviceMemory,
         mapped: *mut u8,
-        allocation_size: vk::DeviceSize,
         byte_len: usize,
         coherent: bool,
     }
@@ -588,8 +587,7 @@ mod android {
                 }
             };
             Ok(Self {
-                device, buffer, memory, mapped, allocation_size: requirements.size,
-                byte_len, coherent,
+                device, buffer, memory, mapped, byte_len, coherent,
             })
         }
 
@@ -782,10 +780,10 @@ mod android {
     }
 
     struct GuestRenderTargetFrameLease {
-        framebuffers: Vec<OwnedGuestRenderTargetFramebuffer>,
+        // Retain these RAII owners until the submitted frame fence retires.
+        _framebuffers: Vec<OwnedGuestRenderTargetFramebuffer>,
         colors: Vec<GuestColorTargetFrameLease>,
         depths: Vec<GuestDepthTargetFrameLease>,
-        final_color_index: usize,
     }
 
     impl Drop for AndroidVulkanSwapchain {
@@ -2941,10 +2939,9 @@ mod android {
             }
 
             self.guest_render_target_in_flight = Some(GuestRenderTargetFrameLease {
-                framebuffers,
+                _framebuffers: framebuffers,
                 colors,
                 depths,
-                final_color_index,
             });
             let swapchains = [swapchain.handle];
             let image_indices = [image_index];
