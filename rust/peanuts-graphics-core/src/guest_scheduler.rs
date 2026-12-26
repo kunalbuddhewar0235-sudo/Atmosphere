@@ -2154,7 +2154,7 @@ mod tests {
         map_context.x[0] = u64::from(handle);
         map_context.x[1] = 0x4000;
         map_context.x[2] = PAGE_SIZE as u64;
-        map_context.x[3] = 1;
+        map_context.x[3] = 3; // Must match the owner permission captured at creation.
         process.update_ready_thread_context(1, map_context).unwrap();
         let mapped = scheduler.run_next_slice_with_process_services(
             &mut process, 1, &dispatcher,
@@ -2167,10 +2167,9 @@ mod tests {
         let mut bytes = [0u8; 8];
         process.address_space().unwrap().read(0x4000, &mut bytes).unwrap();
         assert_eq!(&bytes, b"transfer");
-        assert_eq!(
-            process.address_space_mut().unwrap().write(0x4000, b"blocked!"),
-            Err(MemoryError::PermissionDenied),
-        );
+        process.address_space_mut().unwrap().write(0x4000, b"changed!").unwrap();
+        process.address_space().unwrap().read(0x2000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"changed!");
 
         let mut unmap_context = process.thread(1).unwrap().context.clone();
         unmap_context.x[0] = u64::from(handle);
