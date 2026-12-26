@@ -4282,7 +4282,7 @@ private fun saveActivityLifecycleReport(){
      JSONObject(NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
       descriptor.fd,keyBytes!!,null,
       memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
-      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice))
+      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice,0,0L))
     }?:throw IllegalStateException("Could not open the selected NSP package")
     if(!created.optBoolean("ok")){
      throw IllegalStateException("Rust title load failed · "+created.optString("error","unknown")+
