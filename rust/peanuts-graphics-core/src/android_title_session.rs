@@ -151,6 +151,20 @@ pub struct PeanutsTitleSessionStepReport {
     pub reserved: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsTitleSessionZstdRecompressionReport {
+    pub abi_version: u32,
+    pub status: i32,
+    pub pages_examined: u32,
+    pub pages_recompressed: u32,
+    pub bytes_reclaimed: u64,
+    pub reserved: u64,
+}
+
+pub const MAXIMUM_TITLE_SESSION_ZSTD_RECOMPRESSION_PAGES: u32 =
+    crate::guest_memory::MAXIMUM_ZSTD_RECOMPRESSION_PAGES_PER_SWEEP as u32;
+
 struct OsSecureEntropy {
     source: File,
 }
@@ -330,6 +344,25 @@ pub fn trim_cached_guest_memory(session_handle: u64) -> Result<u64, i32> {
     let session = sessions.get_mut(&session_handle)
         .ok_or(TITLE_SESSION_NOT_FOUND)?;
     session.runtime.trim_cached_guest_memory()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Run the bounded second-tier Zstandard sweep on already-compressed guest
+/// pages. Immediate memory-pressure reclamation remains LZ4-only.
+pub fn recompress_idle_title_memory_zstd(
+    session_handle: u64,
+    maximum_pages: u32,
+) -> Result<crate::guest_memory::GuestMemoryZstdRecompressionReport, i32> {
+    if session_handle == 0 || maximum_pages == 0
+        || maximum_pages > MAXIMUM_TITLE_SESSION_ZSTD_RECOMPRESSION_PAGES
+    {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.recompress_idle_guest_memory_zstd(maximum_pages as usize)
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
@@ -1260,6 +1293,42 @@ pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
             TITLE_SESSION_OK
         }
         Err(status) => status,
+    }
+}
+
+#[no_mangle]
+/// # Safety
+/// The output pointer must be aligned and writable for one report. The session
+/// handle must be a live handle returned by the matching create API.
+pub unsafe extern "C" fn peanuts_title_session_recompress_idle_guest_memory_zstd(
+    session_handle: u64,
+    maximum_pages: u32,
+    output: *mut PeanutsTitleSessionZstdRecompressionReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsTitleSessionZstdRecompressionReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsTitleSessionZstdRecompressionReport::default()
+    };
+    match recompress_idle_title_memory_zstd(session_handle, maximum_pages) {
+        Ok(report) => {
+            *output = PeanutsTitleSessionZstdRecompressionReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_OK,
+                pages_examined: u32::try_from(report.pages_examined).unwrap_or(u32::MAX),
+                pages_recompressed: u32::try_from(report.pages_recompressed).unwrap_or(u32::MAX),
+                bytes_reclaimed: report.bytes_reclaimed,
+                reserved: 0,
+            };
+            TITLE_SESSION_OK
+        }
+        Err(status) => {
+            output.status = status;
+            status
+        }
     }
 }
 

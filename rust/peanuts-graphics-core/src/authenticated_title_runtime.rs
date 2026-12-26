@@ -645,6 +645,20 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.trim_cached_guest_memory(&self.token)?)
     }
 
+    /// Recompress a bounded set of already-idle LZ4 pages with Zstandard.
+    /// This must run off the render/CPU thread after the fast pressure pass.
+    pub fn recompress_idle_guest_memory_zstd(
+        &mut self,
+        maximum_pages: usize,
+    ) -> Result<crate::guest_memory::GuestMemoryZstdRecompressionReport, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.recompress_idle_guest_memory_zstd(
+            &self.token, maximum_pages,
+        )?)
+    }
+
     /// Update the live backing ceiling from a fresh host memory observation.
     /// Returns (previous ceiling, applied ceiling, committed bytes).
     pub fn set_guest_memory_backing_budget(
