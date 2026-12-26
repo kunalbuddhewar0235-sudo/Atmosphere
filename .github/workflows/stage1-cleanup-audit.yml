@@ -24,6 +24,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+      - name: Audit unused Cargo dependencies
+        run: |
+          cargo install cargo-machete --locked
+          cargo machete
       - name: Run strict Clippy across every Rust crate
         shell: bash
         run: |
