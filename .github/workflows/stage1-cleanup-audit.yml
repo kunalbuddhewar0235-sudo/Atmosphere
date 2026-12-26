@@ -33,6 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --all-targets -- -D dead_code -D unused_imports
+          cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --target aarch64-linux-android --all-targets -- -D dead_code -D unused_imports
           cargo clippy --manifest-path rust/peanuts-android-shell/Cargo.toml --target aarch64-linux-android --all-targets -- -D dead_code -D unused_imports
           cargo clippy --manifest-path rust/peanuts-shader-tool/Cargo.toml --all-targets -- -D dead_code -D unused_imports
       - name: Set up Java 17 for Gradle dependency audit
