@@ -886,7 +886,7 @@ fn integer_sqrt_u128(value: u128) -> u128 {
         return value;
     }
     let bit_length = 128 - value.leading_zeros();
-    let mut estimate = 1u128 << ((bit_length + 1) / 2);
+    let mut estimate = 1u128 << bit_length.div_ceil(2);
     loop {
         let next = (estimate + value / estimate) / 2;
         if next >= estimate {
