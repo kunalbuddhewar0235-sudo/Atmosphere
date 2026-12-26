@@ -298,6 +298,7 @@ struct ParsedHipcMessage {
     has_pid: bool,
     copy_handles: [u32; MAXIMUM_COPY_HANDLES],
     copy_count: usize,
+    move_count: usize,
     pointer_buffers: [GuestIpcPointerBuffer; MAXIMUM_POINTER_BUFFERS],
     pointer_count: usize,
     send_buffers: [GuestIpcMappedBuffer; MAXIMUM_MAPPED_BUFFERS],
@@ -3075,7 +3076,7 @@ fn parse_hipc_request(
     let mut has_pid = false;
     let mut copy_handles = [0u32; MAXIMUM_COPY_HANDLES];
     let mut copy_count = 0usize;
-    let move_count;
+    let mut move_count = 0usize;
     if has_handle_desc {
         let header = read_u32(bytes, cursor)?;
         cursor = cursor.checked_add(4)?;
@@ -3160,6 +3161,7 @@ fn parse_hipc_request(
         has_pid,
         copy_handles,
         copy_count,
+        move_count,
         pointer_buffers,
         pointer_count,
         send_buffers,
@@ -3225,6 +3227,7 @@ mod copy_handle_descriptor_tests {
             has_pid: false,
             copy_handles: [CUR_PROCESS_HANDLE, original_handle, 0, 0],
             copy_count: 2,
+            move_count: 0,
             pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
             pointer_count: 0,
             send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
@@ -3290,6 +3293,7 @@ mod copy_handle_descriptor_tests {
             has_pid: false,
             copy_handles: [0; 4],
             copy_count: 0,
+            move_count: 0,
             pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
             pointer_count: 1,
             send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
@@ -3375,6 +3379,7 @@ mod copy_handle_descriptor_tests {
             has_pid,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: copy_handles.len(),
+            move_count: 0,
             pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
             pointer_count: 0,
             send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
@@ -3689,6 +3694,7 @@ mod copy_handle_descriptor_tests {
             has_pid: false,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
+            move_count: 0,
             pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
             pointer_count: 0,
             send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
@@ -3822,6 +3828,7 @@ mod copy_handle_descriptor_tests {
             has_pid: false,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
+            move_count: 0,
             pointer_buffers: [
                 GuestIpcPointerBuffer { address: scratch_addr, size: lm_pkt.len() as u64 },
                 GuestIpcPointerBuffer::default(),
@@ -3910,6 +3917,7 @@ mod copy_handle_descriptor_tests {
             has_pid: false,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
+            move_count: 0,
             pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
             pointer_count: 0,
             send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
