@@ -235,6 +235,8 @@ fn load_program_nso_from_integrity_verified_title(
 /// for synthetic tests; production callers must use
 /// load_program_nso_with_authenticated_npdm_from_verified_title.
 #[cfg(test)]
+// Test-only loader explicitly injects all authentication and mapping inputs.
+#[allow(clippy::too_many_arguments)]
 fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
