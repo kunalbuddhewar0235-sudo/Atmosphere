@@ -71,7 +71,7 @@ public:
     VulkanDeviceResourceManager(VkInstance instance, VkPhysicalDevice physicalDevice,
         VkDevice device, uint64_t maxGuestBufferBytes);
     VulkanDeviceResourceManager(VkPhysicalDevice physicalDevice, VkDevice device,
-        uint64_t maxGuestBufferBytes = kDefaultVramBudgetBytes);
+        uint64_t maxGuestBufferBytes);
     ~VulkanDeviceResourceManager();
     VulkanDeviceResourceManager(const VulkanDeviceResourceManager&) = delete;
     VulkanDeviceResourceManager& operator=(const VulkanDeviceResourceManager&) = delete;
