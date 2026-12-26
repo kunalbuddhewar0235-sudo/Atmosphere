@@ -12,6 +12,8 @@
 //! fakes success for unmounted save/SD storage.
 
 use crate::romfs::{RomFsEntryType, RomFsError, RomFsFileHandle, RomFsReader, RomFsSource, MAX_ROMFS_READ_BYTES};
+use crate::layered_fs::{LayeredFileHandle, LayeredFsError};
+use crate::mounted_title_fs::MountedTitleFileSystem;
 use std::sync::Arc;
 
 /// Official Switch Horizon `MAKERESULT(mod, desc) = (mod & 0x1ff) | ((desc & 0x1fff) << 9)`.
@@ -44,10 +46,20 @@ pub const IFILE_CMD_GET_SIZE: u32 = 4;
 pub const IDIR_CMD_READ: u32 = 0;
 pub const IDIR_CMD_GET_ENTRY_COUNT: u32 = 1;
 
+enum MountedFileSystem {
+    RomFs(RomFsReader),
+    Composed(MountedTitleFileSystem),
+}
+
+enum OpenFileHandle {
+    RomFs(RomFsFileHandle),
+    Layered(LayeredFileHandle),
+}
+
 pub struct FspServiceState {
     pub process_initialized: bool,
-    romfs: Option<RomFsReader>,
-    open_files: Vec<Option<RomFsFileHandle>>,
+    romfs: Option<MountedFileSystem>,
+    open_files: Vec<Option<OpenFileHandle>>,
 }
 
 impl Default for FspServiceState {
@@ -66,8 +78,20 @@ impl FspServiceState {
     }
 
     pub fn attach_romfs(&mut self, source: Arc<dyn RomFsSource>) -> Result<(), RomFsError> {
-        self.romfs = Some(RomFsReader::open(source)?);
+        self.romfs = Some(MountedFileSystem::RomFs(RomFsReader::open(source)?));
         Ok(())
+    }
+
+    /// Attach a composed read-only title filesystem. Guest IFile opens then
+    /// resolve through mod > BKTR update > base precedence. The legacy raw
+    /// IStorage view remains the base RomFS image because an overlay has no
+    /// single contiguous serialized representation.
+    pub fn attach_mounted_title_filesystem(
+        &mut self,
+        filesystem: MountedTitleFileSystem,
+    ) {
+        self.romfs = Some(MountedFileSystem::Composed(filesystem));
+        self.open_files.fill_with(|| None);
     }
 
     pub fn has_romfs(&self) -> bool {
@@ -75,7 +99,10 @@ impl FspServiceState {
     }
 
     pub fn romfs_storage_size(&self) -> Option<u64> {
-        self.romfs.as_ref().map(RomFsReader::total_len)
+        self.romfs.as_ref().map(|filesystem| match filesystem {
+            MountedFileSystem::RomFs(reader) => reader.total_len(),
+            MountedFileSystem::Composed(mounted) => mounted.base_reader().total_len(),
+        })
     }
 
     pub fn read_romfs_storage(&self, offset: i64, out: &mut [u8]) -> Result<(), u64> {
@@ -85,8 +112,11 @@ impl FspServiceState {
         if offset < 0 || out.len() > MAX_ROMFS_READ_BYTES {
             return Err(RESULT_FS_OUT_OF_RANGE);
         }
-        romfs
-            .read_storage_at(offset as u64, out)
+        let reader = match romfs {
+            MountedFileSystem::RomFs(reader) => reader,
+            MountedFileSystem::Composed(mounted) => mounted.base_reader().as_ref(),
+        };
+        reader.read_storage_at(offset as u64, out)
             .map_err(|_| RESULT_FS_OUT_OF_RANGE)
     }
 
@@ -94,20 +124,24 @@ impl FspServiceState {
         let Some(romfs) = self.romfs.as_ref() else {
             return Err(RESULT_FS_TARGET_NOT_FOUND);
         };
-        romfs.entry_type(path).map_err(|err| match err {
-            RomFsError::PathNotFound => RESULT_FS_PATH_NOT_FOUND,
-            _ => RESULT_FS_OUT_OF_RANGE,
-        })
+        match romfs {
+            MountedFileSystem::RomFs(reader) => reader.entry_type(path).map_err(map_romfs_error),
+            MountedFileSystem::Composed(mounted) => mounted.entry_type(path).map_err(map_layered_error),
+        }
     }
 
     pub fn open_file(&mut self, path: &str) -> Result<usize, u64> {
         let Some(romfs) = self.romfs.as_ref() else {
             return Err(RESULT_FS_TARGET_NOT_FOUND);
         };
-        let handle = romfs.open_file(path).map_err(|err| match err {
-            RomFsError::PathNotFound => RESULT_FS_PATH_NOT_FOUND,
-            _ => RESULT_FS_OUT_OF_RANGE,
-        })?;
+        let handle = match romfs {
+            MountedFileSystem::RomFs(reader) => {
+                OpenFileHandle::RomFs(reader.open_file(path).map_err(map_romfs_error)?)
+            }
+            MountedFileSystem::Composed(mounted) => {
+                OpenFileHandle::Layered(mounted.open_file(path).map_err(map_layered_error)?)
+            }
+        };
         let Some((idx, slot)) = self.open_files.iter_mut().enumerate().find(|(_, s)| s.is_none()) else {
             return Err(RESULT_FS_UNSUPPORTED_OPERATION);
         };
@@ -125,23 +159,47 @@ impl FspServiceState {
         if offset < 0 || out.len() > MAX_ROMFS_READ_BYTES {
             return Err(RESULT_FS_OUT_OF_RANGE);
         }
-        romfs
-            .read_file_at(*handle, offset as u64, out)
-            .map(|n| n as u64)
-            .map_err(|_| RESULT_FS_OUT_OF_RANGE)
+        match handle {
+            OpenFileHandle::RomFs(handle) => romfs
+                .read_file_at(*handle, offset as u64, out)
+                .map(|n| n as u64)
+                .map_err(|_| RESULT_FS_OUT_OF_RANGE),
+            OpenFileHandle::Layered(handle) => handle
+                .read_at(offset as u64, out)
+                .map(|n| n as u64)
+                .map_err(|_| RESULT_FS_OUT_OF_RANGE),
+        }
     }
 
     pub fn file_size(&self, file_slot: usize) -> Result<u64, u64> {
         let Some(Some(handle)) = self.open_files.get(file_slot) else {
             return Err(RESULT_FS_TARGET_NOT_FOUND);
         };
-        Ok(handle.byte_len)
+        Ok(match handle {
+            OpenFileHandle::RomFs(handle) => handle.byte_len,
+            OpenFileHandle::Layered(handle) => handle.len(),
+        })
     }
 
     pub fn close_file(&mut self, file_slot: usize) {
         if let Some(slot) = self.open_files.get_mut(file_slot) {
             *slot = None;
         }
+    }
+}
+
+
+fn map_romfs_error(error: RomFsError) -> u64 {
+    match error {
+        RomFsError::PathNotFound => RESULT_FS_PATH_NOT_FOUND,
+        _ => RESULT_FS_OUT_OF_RANGE,
+    }
+}
+
+fn map_layered_error(error: LayeredFsError) -> u64 {
+    match error {
+        LayeredFsError::NotFound => RESULT_FS_PATH_NOT_FOUND,
+        _ => RESULT_FS_OUT_OF_RANGE,
     }
 }
 
