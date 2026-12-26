@@ -783,9 +783,14 @@ mod tests {
         coord.record_present_result(true, false, &mut backend).unwrap();
 
         assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
-        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        // The first batch still owns the single in-flight Vulkan frame. The
+        // second guest submission must remain in the runtime FIFO and must not
+        // be drained into the coordinator until the first fence retires.
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_none());
         assert!(coord.has_in_flight());
-        assert!(coord.has_queued());
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
 
         let retired = coord.finish_and_cancel_all(|| Ok::<(), &str>(()), &mut backend);
         assert_eq!(
@@ -797,9 +802,21 @@ mod tests {
         );
         assert!(!coord.has_in_flight());
         assert!(!coord.has_queued());
-        // Submission 1 retired at 1; submission 2 was cancelled without advancing min_value.
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
+
+        // Once the first fence has retired, the second FIFO batch may be
+        // drained and explicitly cancelled during teardown. Cancellation must
+        // not advance the guest's completed syncpoint.
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        assert!(coord.has_queued());
+        assert_eq!(
+            coord.finish_and_cancel_all(|| Ok::<(), &str>(()), &mut backend),
+            FrameRetireOutcome::Idle
+        );
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
 
         backend.runtime.stop_and_release().unwrap();
     }
