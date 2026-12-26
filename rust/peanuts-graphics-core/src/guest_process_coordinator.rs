@@ -320,6 +320,21 @@ impl GuestProcessSessionCoordinator {
         Ok(())
     }
 
+    /// Return the program identity already bound from authenticated NPDM metadata.
+    /// This never accepts caller-supplied title IDs and fails closed before the
+    /// guest process has completed authenticated program binding.
+    pub fn authenticated_program_id(
+        &self,
+        token: &GuestProcessToken,
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes.get(slot)
+            .and_then(Option::as_ref)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.session.authenticated_program_id()
+            .ok_or(GuestProcessCoordinatorError::MissingAuthenticatedMainThreadPolicy)
+    }
+
     /// Run the production CNMT/catalog -> Program NCA -> authenticated
     /// NPDM -> NSO pipeline directly against this coordinator-owned process
     /// address space. This prevents callers from loading into a temporary
@@ -2672,6 +2687,10 @@ mod tests {
         assert_eq!(
             coordinator.session_state(&process),
             Ok(GuestProcessState::Ready)
+        );
+        assert_eq!(
+            coordinator.authenticated_program_id(&process),
+            Ok(expected_program_id)
         );
         assert_eq!(
             coordinator.thread_resource_snapshot(&process),
