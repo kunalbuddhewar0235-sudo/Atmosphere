@@ -4459,10 +4459,11 @@ mod duplicate_session_control_tests {
         process.finish_loading().unwrap();
 
         let mut runtime = GuestIpcRuntime::new();
-        let (session_index, original_handle) = runtime.insert_session(
+        let (_object_id, original_handle) = runtime.insert_session(
             &mut process,
             IpcServiceKind::Sm,
         ).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, original_handle).unwrap();
         let original_object = process.handle_object(original_handle).unwrap();
 
         let mut request = ParsedHipcMessage {
