@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)] // Keep focused subsystem regression modules beside the state and ABI they verify.
+
 //! Bounded Horizon SM/HID/NvDrv IPC for an authenticated guest process.
 //!
 //! Synchronous HIPC/CMIF supports SM service lookup, the controller/touch HID
