@@ -653,6 +653,55 @@ impl GuestRoundRobinScheduler {
                 } else if let Some(result) = sync_result {
                     result
                 } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::SetHeapSize as u32
+                {
+                    // Switch SVC 0x01 ABI: X1 is the requested heap size; on
+                    // success X1 is replaced with the fixed process heap base.
+                    const HEAP_ALIGNMENT: u64 = 0x20_0000;
+                    const MAXIMUM_HEAP_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+                    let requested_size = context.x[1];
+                    let code = if requested_size > MAXIMUM_HEAP_SIZE
+                        || !requested_size.is_multiple_of(HEAP_ALIGNMENT)
+                    {
+                        context.x[1] = 0;
+                        HorizonMemorySvcResult::InvalidSize
+                    } else {
+                        match process.set_heap_size(requested_size) {
+                            Ok(base) => {
+                                context.x[1] = base;
+                                HorizonMemorySvcResult::Success
+                            }
+                            Err(MemoryError::BudgetExceeded) => {
+                                context.x[1] = 0;
+                                HorizonMemorySvcResult::LimitReached
+                            }
+                            Err(MemoryError::AllocationFailure
+                                | MemoryError::BackingBudgetExceeded) => {
+                                context.x[1] = 0;
+                                HorizonMemorySvcResult::OutOfResource
+                            }
+                            Err(MemoryError::OverlappingMapping
+                                | MemoryError::MissingMapping
+                                | MemoryError::PermissionLocked
+                                | MemoryError::InvalidInput
+                                | MemoryError::AddressOverflow
+                                | MemoryError::VersionExhausted
+                                | MemoryError::MappingGenerationExhausted
+                                | MemoryError::StaleMappingIdentity
+                                | MemoryError::UnalignedProtection
+                                | MemoryError::InvalidMemoryAttribute
+                                | MemoryError::EmptyMapping) => {
+                                context.x[1] = 0;
+                                HorizonMemorySvcResult::InvalidCurrentMemory
+                            }
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::SetMemoryAttribute as u32
                 {
                     // Atmosphere kern_svc_memory.cpp: SetMemoryAttribute64
