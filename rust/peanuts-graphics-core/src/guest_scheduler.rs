@@ -657,9 +657,9 @@ impl GuestRoundRobinScheduler {
                     let size = context.x[1];
                     let mask = context.x[2] as u32;
                     let attribute = context.x[3] as u32;
-                    let code = if address % PAGE_SIZE as u64 != 0 {
+                    let code = if !address.is_multiple_of(PAGE_SIZE as u64) {
                         HorizonMemorySvcResult::InvalidAddress
-                    } else if size == 0 || size % PAGE_SIZE as u64 != 0 {
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
                         HorizonMemorySvcResult::InvalidSize
                     } else if address.checked_add(size).is_none_or(|end| end <= address) {
                         HorizonMemorySvcResult::InvalidCurrentMemory
