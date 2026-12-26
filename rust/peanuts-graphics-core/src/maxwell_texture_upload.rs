@@ -1354,7 +1354,7 @@ impl VulkanTextureCache {
             unsafe { self.device.destroy_buffer(staging_buf, None); }
             return Err(TextureUploadError::NoCompatibleMemoryType);
         };
-        let staging_pool_lease = match reserve_active_memory_pool(
+        let _staging_pool_lease = match reserve_active_memory_pool(
             MemoryPoolKind::Application,
             buf_reqs.size,
         ) {
@@ -1374,6 +1374,7 @@ impl VulkanTextureCache {
                 return Err(e.into());
             }
         };
+        let mut image_pool_lease: Option<MemoryPoolLease> = None;
         let upload_res: Result<(vk::Image, vk::DeviceMemory, vk::ImageView, u64), TextureUploadError> = (|| {
             unsafe {
                 self.device.bind_buffer_memory(staging_buf, staging_mem, 0)?;
@@ -1415,7 +1416,7 @@ impl VulkanTextureCache {
             let img_alloc = vk::MemoryAllocateInfo::default()
                 .allocation_size(img_reqs.size)
                 .memory_type_index(img_mem_type);
-            let image_pool_lease = reserve_active_memory_pool(
+            image_pool_lease = reserve_active_memory_pool(
                 MemoryPoolKind::Application,
                 img_reqs.size,
             ).map_err(TextureUploadError::MemoryPool)?;

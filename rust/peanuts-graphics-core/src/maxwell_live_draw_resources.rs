@@ -244,13 +244,33 @@ impl GuestRenderTargetSnapshotCache {
             return Ok(Arc::clone(&entry.snapshot));
         }
 
-        // Reserve the maximum supported snapshot envelope before allocating
-        // color/depth copies. The RAII reservation is shrunk to actual bytes below.
-        let snapshot_reservation = MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES as u64;
+        // Calculate a safe upper bound from guest surface descriptions before
+        // materializing any host-side snapshot bytes.
+        let mut expected_bytes = 0usize;
+        for target in &description.colors {
+            let bytes = usize::try_from(target.required_backing_bytes()
+                .map_err(LiveDrawResourceError::RenderTargetTranslation)?)
+                .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+            expected_bytes = expected_bytes.checked_add(bytes)
+                .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+        }
+        if let Some(depth) = description.depth {
+            let color = description.colors.first().ok_or(
+                LiveDrawResourceError::RenderTargetTranslation(RenderTargetTranslationError::NoColorTarget)
+            )?;
+            let bytes = usize::try_from(depth.required_backing_bytes(color.width, color.height)
+                .map_err(LiveDrawResourceError::RenderTargetTranslation)?)
+                .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+            expected_bytes = expected_bytes.checked_add(bytes)
+                .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+        }
+        let reserved_total = self.total_bytes.checked_add(expected_bytes)
+            .filter(|total| *total <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
+            .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
         resize_active_memory_pool_lease(
             &mut self.pool_lease,
             MemoryPoolKind::Application,
-            self.total_bytes as u64 + snapshot_reservation,
+            reserved_total as u64,
         ).map_err(LiveDrawResourceError::MemoryPool)?;
         let snapshot = read_guest_render_target_memory(description, reader)
             .map_err(LiveDrawResourceError::RenderTargetMemory)?;
@@ -593,7 +613,7 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
 
     let _shader_compile_scratch_lease = reserve_active_memory_pool(
         MemoryPoolKind::System,
-        (2 * MAX_GUEST_SHADER_CODE_BYTES) as u64,
+        (2 * MAX_GUEST_SHADER_CODE_BYTES + 1024 * 1024) as u64,
     ).map_err(LiveDrawResourceError::MemoryPool)?;
     let vs_bytes = read_gm20b_shader_program(reader, vs_id, vs_addr)?;
     let fs_bytes = read_gm20b_shader_program(reader, fs_id, fs_addr)?;
@@ -769,11 +789,13 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
     // Charge persistent CPU staging to the same Application envelope as guest
     // pages, Vulkan buffers and sampled-image allocations. Cloned draw records
     // share the single lease until the final batch reference is retired.
-    let mut staged_bytes = shaders.vertex_spirv.words().len()
+    let vertex_spirv_bytes = shaders.vertex_spirv.words().len()
         .checked_mul(core::mem::size_of::<u32>())
-        .and_then(|bytes| bytes.checked_add(
-            shaders.fragment_spirv.words().len() * core::mem::size_of::<u32>()
-        ))
+        .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
+    let fragment_spirv_bytes = shaders.fragment_spirv.words().len()
+        .checked_mul(core::mem::size_of::<u32>())
+        .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
+    let mut staged_bytes = vertex_spirv_bytes.checked_add(fragment_spirv_bytes)
         .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
     for buffer in &constant_buffers {
         staged_bytes = staged_bytes.checked_add(buffer.bytes.len())
