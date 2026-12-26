@@ -97,6 +97,18 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheCapaci
     cache->reset();
     if (cache->allocatedBytes() != 0 || cache->liveCount() != 0 || cache->retiredCount() != 0)
         return finish(capacityReport(false, "finalCleanup"));
+
+    // The old Rust GPU context clamp rejected budgets above 1 GiB even when
+    // the owning Application pool had more headroom. Explicit budgets now
+    // scale up to the Switch guest's 4 GiB DRAM ceiling.
+    delete cache;
+    constexpr uint64_t largeBudget = 1280ULL * 1024ULL * 1024ULL;
+    cache = new peanuts::vulkan::GuestBufferCache(physical, device, largeBudget);
+    if (!cache->rustMemoryEnabled() || cache->maxBytes() != largeBudget)
+        return finish(capacityReport(false, "greaterThanOneGiBBudgetRejected"));
+    if (!cache->reset())
+        return finish(capacityReport(false, "largeBudgetResetFailed"));
+
     const std::string json =
         std::string("{\"ok\":true,\"stage\":\"complete\",\"deviceName\":\"") +
         properties.deviceName + "\",\"capacityBytes\":4096,\"capacityFillAllocations\":4,"
