@@ -96,7 +96,7 @@ impl Sha256 {
         self.compress(&block);
 
         let mut digest = [0u8; 32];
-        for (chunk, word) in digest.chunks_exact_mut(4).zip(self.state) {
+        for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
         digest
@@ -104,15 +104,15 @@ impl Sha256 {
 
     fn compress(&mut self, block: &[u8; 64]) {
         let mut schedule = [0u32; 64];
-        for (index, chunk) in block.chunks_exact(4).enumerate() {
-            schedule[index] = u32::from_be_bytes(chunk.try_into().expect("four-byte word"));
+        for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            schedule[index] = u32::from_be_bytes(*chunk);
         }
-        for index in 16..64 {
+        for (index, word) in schedule.iter_mut().enumerate().skip(16) {
             let x = schedule[index - 15];
             let y = schedule[index - 2];
             let sigma0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
             let sigma1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
-            schedule[index] = schedule[index - 16]
+            *word = schedule[index - 16]
                 .wrapping_add(sigma0)
                 .wrapping_add(schedule[index - 7])
                 .wrapping_add(sigma1);
