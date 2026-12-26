@@ -276,7 +276,7 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Persistently mapped Vulkan memory block shared by multiple buffers.
 struct VulkanMemoryBlock {
     device: Arc<Device>,
-    device_gate: Arc<Mutex<()>>,
+    device_gate: FallibleArc<Mutex<()>>,
     memory: vk::DeviceMemory,
     mapped: NonNull<u8>,
     initialized: bool,
@@ -526,7 +526,7 @@ impl Drop for VulkanMemoryBlock {
 /// Buffer suballocation in a shared block. Cache maintenance uses absolute
 /// VkDeviceMemory offsets; host accesses use the same offset from the base map.
 pub struct AshVulkanBufferBacking {
-    device_gate: Arc<Mutex<()>>,
+    device_gate: FallibleArc<Mutex<()>>,
     buffer: vk::Buffer,
     block: FallibleArc<VulkanMemoryBlock>,
     memory_offset: u64,
@@ -633,7 +633,7 @@ fn checked_lcm(left: u64, right: u64) -> Option<u64> {
 /// nonCoherentAtomSize queried from the same device as the supplied VkDevice.
 pub struct AshVulkanBufferMemoryBackend {
     device: Arc<Device>,
-    device_gate: Arc<Mutex<()>>,
+    device_gate: FallibleArc<Mutex<()>>,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     non_coherent_atom_size: u64,
     config: VulkanBufferMemoryConfig,
@@ -674,7 +674,7 @@ impl AshVulkanBufferMemoryBackend {
         let free_ranges = VulkanFreeRangeAllocator::try_new(allocation_size)?;
         let mut block = FallibleArc::try_new(VulkanMemoryBlock {
             device: Arc::clone(&self.device),
-            device_gate: Arc::clone(&self.device_gate),
+            device_gate: FallibleArc::clone(&self.device_gate),
             memory: vk::DeviceMemory::null(),
             mapped: NonNull::dangling(),
             initialized: false,
@@ -823,7 +823,8 @@ impl AshVulkanBufferMemoryBackend {
         }
         Ok(Self {
             device,
-            device_gate: Arc::new(Mutex::new(())),
+            device_gate: FallibleArc::try_new(Mutex::new(()))
+                .map_err(|_| AshVulkanMemoryError::MetadataAllocationFailure)?,
             memory_properties,
             non_coherent_atom_size,
             config,
@@ -1038,7 +1039,7 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         }
 
         Ok(AshVulkanBufferBacking {
-            device_gate: Arc::clone(&self.device_gate),
+            device_gate: FallibleArc::clone(&self.device_gate),
             buffer,
             block,
             memory_offset,
