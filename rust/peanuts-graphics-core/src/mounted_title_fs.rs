@@ -94,5 +94,5 @@ impl MountedTitleFileSystem {
 pub const fn abi_self_check() -> bool {
     core::mem::size_of::<u64>() == 8
         && core::mem::size_of::<u32>() == 4
-        && crate::layered_fs::MAX_ROMFS_READ_BYTES == 1024 * 1024
+        && crate::romfs::MAX_ROMFS_READ_BYTES == 1024 * 1024
 }
