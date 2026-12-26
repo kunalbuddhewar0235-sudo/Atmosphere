@@ -111,6 +111,7 @@ pub struct GuestTransferMemoryInfo {
     /// Horizon MemoryPermission bits: read=1, write=2. Execute is never valid.
     pub(crate) permission: u32,
     pub(crate) region: GuestMemoryRegionIdentity,
+    pub(crate) original_permissions: Permissions,
 }
 
 /// Exact source/destination identity retained by SVC 0x04 until SVC 0x05
@@ -748,22 +749,23 @@ impl GuestProcessSession {
             || size == 0
             || !address.is_multiple_of(PAGE_SIZE as u64)
             || !size.is_multiple_of(PAGE_SIZE as u64)
-            || permission & !0x3 != 0
-            || permission == 0x2
+            || !matches!(permission, 0 | 1 | 3)
         {
-            return Err(if permission & !0x3 != 0 || permission == 0x2 {
+            return Err(if !matches!(permission, 0 | 1 | 3) {
                 GuestProcessError::InvalidTransferMemoryPermission
             } else {
                 GuestProcessError::InvalidTransferMemory
             });
         }
         let length = usize::try_from(size).map_err(|_| GuestProcessError::InvalidTransferMemory)?;
-        let memory = self.address_space.as_ref().ok_or(GuestProcessError::InvalidState)?;
-        // Transfer-memory permission is a kernel/service ownership policy,
-        // not a requirement that the local process can currently read/write
-        // the range. In particular libnx initializes nvdrv with Perm_None.
-        let region = memory.mapped_region_identity(address, length)
-            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        let owner_permissions = match permission {
+            0 => Permissions::default(),
+            1 => Permissions::READ,
+            3 => Permissions::READ_WRITE,
+            _ => return Err(GuestProcessError::InvalidTransferMemoryPermission),
+        };
+        // Consume an object generation before changing source permissions. An
+        // exhausted identity counter cannot leave a half-locked source VMA.
         let object_id = NEXT_GUEST_TRANSFER_MEMORY_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
@@ -772,12 +774,32 @@ impl GuestProcessSession {
         if object_id == 0 {
             return Err(GuestProcessError::InvalidTransferMemory);
         }
-        let info = GuestTransferMemoryInfo { object_id, address, size, permission, region };
+        let (region, original_permissions) = self.address_space.as_mut()
+            .ok_or(GuestProcessError::InvalidState)?
+            .lock_transfer_memory_range(address, length, owner_permissions)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        let info = GuestTransferMemoryInfo {
+            object_id,
+            address,
+            size,
+            permission,
+            region,
+            original_permissions,
+        };
         self.transfer_memories.insert(object_id, info);
         match self.handles.insert(GuestHandleObject::TransferMemory { object_id }) {
             Ok(handle) => Ok(handle),
             Err(error) => {
                 self.transfer_memories.remove(&object_id);
+                if let Some(memory) = self.address_space.as_mut() {
+                    let _ = memory.unlock_transfer_memory_range(
+                        address,
+                        length,
+                        region,
+                        owner_permissions,
+                        original_permissions,
+                    );
+                }
                 Err(GuestProcessError::Handle(error))
             }
         }
@@ -817,28 +839,20 @@ impl GuestProcessSession {
         permission: u32,
     ) -> Result<GuestMemoryRegionIdentity, GuestProcessError> {
         let info = self.transfer_memory_info(handle)?;
-        if permission & !0x3 != 0 || permission == 0x2
-            || permission & !info.permission != 0
-            || size != info.size
-        {
-            return Err(if permission & !0x3 != 0 || permission == 0x2
-                || permission & !info.permission != 0
-            {
-                GuestProcessError::InvalidTransferMemoryPermission
-            } else {
-                GuestProcessError::InvalidTransferMemory
-            });
+        if !matches!(permission, 0 | 1 | 3) || permission != info.permission {
+            return Err(GuestProcessError::InvalidTransferMemoryPermission);
+        }
+        if size != info.size || destination == 0 {
+            return Err(GuestProcessError::InvalidTransferMemory);
+        }
+        if self.transfer_memory_mappings.iter().any(|mapping| {
+            mapping.object_id == info.object_id
+        }) {
+            // Atmosphère KTransferMemory owns one active destination mapping.
+            return Err(GuestProcessError::InvalidTransferMemory);
         }
         let length = usize::try_from(size)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
-        let permissions = match permission {
-            0 => Permissions::default(),
-            1 => Permissions::READ,
-            3 => Permissions::READ_WRITE,
-            _ => return Err(GuestProcessError::InvalidTransferMemoryPermission),
-        };
-        // Reserve ownership metadata before publishing the guest VMA. A failed
-        // host allocation therefore cannot leave an untracked alias behind.
         self.transfer_memory_mappings.try_reserve(1)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let destination_region = self.address_space.as_mut()
@@ -847,7 +861,7 @@ impl GuestProcessSession {
                 destination,
                 info.address,
                 length,
-                permissions,
+                Permissions::READ_WRITE,
                 info.region,
             )
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
@@ -934,15 +948,37 @@ impl GuestProcessSession {
     ) -> Result<GuestHandleObject, GuestProcessError> {
         let pending = self.handles.get(handle).map_err(GuestProcessError::Handle)?;
         if let GuestHandleObject::TransferMemory { object_id } = pending {
-            if self.handles.object_reference_count(pending) == 1
-                && self.transfer_memory_mappings.iter()
+            if self.handles.object_reference_count(pending) == 1 {
+                if self.transfer_memory_mappings.iter()
                     .any(|mapping| mapping.object_id == object_id)
-            {
-                // Require SVC 0x52 before the final handle is closed so every
-                // transfer alias retains a valid owner and can be retired.
-                return Err(GuestProcessError::InvalidTransferMemory);
+                {
+                    // KTransferMemory must be unmapped before its final handle
+                    // reference can retire and restore the owner mapping.
+                    return Err(GuestProcessError::InvalidTransferMemory);
+                }
+                let info = self.transfer_memories.get(&object_id).copied()
+                    .ok_or(GuestProcessError::InvalidTransferMemory)?;
+                let length = usize::try_from(info.size)
+                    .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+                let owner_permissions = match info.permission {
+                    0 => Permissions::default(),
+                    1 => Permissions::READ,
+                    3 => Permissions::READ_WRITE,
+                    _ => return Err(GuestProcessError::InvalidTransferMemoryPermission),
+                };
+                self.address_space.as_mut()
+                    .ok_or(GuestProcessError::InvalidState)?
+                    .unlock_transfer_memory_range(
+                        info.address,
+                        length,
+                        info.region,
+                        owner_permissions,
+                        info.original_permissions,
+                    )
+                    .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
             }
         }
+
         let object = self.handles.remove(handle).map_err(GuestProcessError::Handle)?;
         if let GuestHandleObject::TransferMemory { object_id } = object {
             if self.handles.object_reference_count(object) == 0 {
