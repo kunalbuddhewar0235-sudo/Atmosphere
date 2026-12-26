@@ -451,7 +451,7 @@ class SwitchHomeView(
             val (w, h) = if (maxW * 9L > maxH * 16L) {
                 ((maxH * 16L) / 9L).toInt() to maxH
             } else {
-                maxW to ((maxW * 9L) / 16L).toInt()
+                maxW to ((maxW * 9L + 8L) / 16L).toInt()
             }
             super.onMeasure(
                 MeasureSpec.makeMeasureSpec(w.coerceAtLeast(1), MeasureSpec.EXACTLY),
@@ -1159,7 +1159,7 @@ class SwitchHomeView(
         })
         addonCard.addView(TextView(activity).apply {
             text = state.updatesDlcSummary.ifBlank {
-                "Place update/DLC .nsp files in the same game folder using [TitleID][vN] naming. They group onto their base game tile automatically."
+                "Choose separate Games, Updates and DLC folders. Put base NSP/XCI titles in Games, Patch packages in Updates, and AddOnContent in DLC. Binary CNMT authentication validates type, title identity and version; misplaced, corrupted or orphaned packages are shown with diagnostic badges."
             }
             textSize = 12f
             setTextColor(palette.textSecondary)
@@ -1395,7 +1395,7 @@ class SwitchHomeView(
     }
 
     private fun applyTheme() {
-        setBackgroundColor(palette.outerPillarbox)
+        setBackgroundColor(Color.BLACK)
         stageContainer.setBackgroundColor(palette.background)
         homeContainer.setBackgroundColor(palette.background)
         activeTitleText.setTextColor(palette.titleCyan)
