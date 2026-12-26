@@ -47,7 +47,7 @@ jobs:
           gradle-version: '8.13'
       - name: Verify Android Gradle dependency report is available
         run: gradle :app:dependencies --configuration debugRuntimeClasspath --no-daemon
-      - name: Audit test and CPU smoke dependency configurations
+      - name: Audit all Android module dependency configurations
         run: |
-          gradle :app:dependencies --configuration testDebugRuntimeClasspath --no-daemon
-          gradle :cpu-smoke:dependencies --configuration debugRuntimeClasspath --no-daemon
+          gradle :app:dependencies --no-daemon
+          gradle :cpu-smoke:dependencies --no-daemon
