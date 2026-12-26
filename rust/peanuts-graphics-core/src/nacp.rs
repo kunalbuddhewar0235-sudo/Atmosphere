@@ -6,10 +6,11 @@
 
 use crate::romfs::{RomFsError, RomFsReader};
 use crate::{
-    cnmt_catalog::VerifiedPackageCatalog,
+    cnmt_catalog::{reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog},
     cnmt_title_loader::VerifiedCnmt,
+    metadata_nca_loader::{discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError},
     nca_romfs::NcaRomFsError,
-    package::{pfs0::Pfs0Archive, ReadAt},
+    package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt},
 };
 use std::sync::Arc;
 use crate::sha256::Sha256;
@@ -97,6 +98,9 @@ pub enum NacpError {
     MissingControlRomFs,
     MissingControlContent,
     AmbiguousControlContent,
+    Package(Pfs0Error),
+    MetadataNca(MetadataNcaDiscoveryError),
+    Catalog(CatalogValidationError),
 }
 
 fn read_c_string(bytes: &[u8]) -> Result<String, NacpError> {
@@ -294,6 +298,46 @@ pub fn extract_base_control_library_metadata_from_verified_package(
         prod_keys_contents,
         title_keys_contents,
         &control.content_id,
+        language_preferences,
+        icon_cache_root,
+    )
+}
+
+/// End-to-end NSP/PFS0 library metadata path. A single immutable source is
+/// parsed once for package content lookup, then its Meta NCA is independently
+/// authenticated and its CNMT reconciled against the exact outer package
+/// entries. Only the unique CNMT Control record is mounted for NACP/icon
+/// extraction. The filesystem index is explicit because NCA sections are not
+/// assumed to use the same index on every title.
+pub fn extract_base_control_library_metadata_from_owned_pfs0(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    metadata_filesystem_index: usize,
+    language_preferences: &[NacpLanguage],
+    icon_cache_root: Option<&Path>,
+) -> Result<ExtractedControlLibraryMetadata, NacpError> {
+    if !source.is_stable() {
+        return Err(NacpError::Package(Pfs0Error::SourceChanged));
+    }
+    let archive = Pfs0Archive::parse(source.as_ref()).map_err(NacpError::Package)?;
+    let cnmt = discover_verified_cnmt_from_pfs0_package(
+        source.as_ref(),
+        prod_keys_contents,
+        title_keys_contents,
+        metadata_filesystem_index,
+    )
+    .map_err(NacpError::MetadataNca)?;
+    let catalog = reconcile_verified_cnmt_with_pfs0(&archive, &cnmt)
+        .map_err(NacpError::Catalog)?;
+
+    extract_base_control_library_metadata_from_verified_package(
+        source.clone(),
+        &archive,
+        &cnmt,
+        &catalog,
+        prod_keys_contents,
+        title_keys_contents,
         language_preferences,
         icon_cache_root,
     )
