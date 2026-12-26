@@ -169,7 +169,6 @@ pub fn validate_graphics_batch(bytes: &[u8]) -> Result<GraphicsBatchValidation, 
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_graphics_validate_command_batch(
     data: *const u8,
     data_bytes: usize,
