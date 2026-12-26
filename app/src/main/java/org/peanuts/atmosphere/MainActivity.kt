@@ -4924,24 +4924,30 @@ private fun saveActivityLifecycleReport(){
     if(createdHandle<=0L)throw IllegalStateException("Rust returned an invalid session handle ($createdHandle).")
 
     if(updatePackageUri!=null){
-     if(normFmt=="PFS0"){
-      val mountReport=contentResolver.openFileDescriptor(packageUri,"r")?.use{baseDescriptor->
-       contentResolver.openFileDescriptor(updatePackageUri,"r")?.use{updateDescriptor->
-        JSONObject(NativeVulkanProbe.mountAuthenticatedTitleSessionBktrUpdateFromPfs0(
+     val mountReport=contentResolver.openFileDescriptor(packageUri,"r")?.use{baseDescriptor->
+      contentResolver.openFileDescriptor(updatePackageUri,"r")?.use{updateDescriptor->
+       val json=if(normFmt=="PFS0"){
+        NativeVulkanProbe.mountAuthenticatedTitleSessionBktrUpdateFromPfs0(
          createdHandle,baseDescriptor.fd,updateDescriptor.fd,prodKeys!!,titleKeys,0
-        ))
-       }?:throw IllegalStateException("The selected update document is no longer readable. Regrant the Updates folder permission and rescan.")
-      }?:throw IllegalStateException("The selected base NSP is no longer readable. Regrant the Games folder permission and rescan.")
-      if(!mountReport.optBoolean("ok")){
-       throw IllegalStateException(
-        "Update mount failed · "+mountReport.optString("stage","BKTR")+
-         " · status "+mountReport.optInt("status")
-       )
-      }
-      updateMountStatus=" · authenticated BKTR update mounted"
+        )
+       }else{
+        NativeVulkanProbe.mountAuthenticatedTitleSessionBktrUpdateFromXci(
+         createdHandle,baseDescriptor.fd,updateDescriptor.fd,prodKeys!!,titleKeys,0
+        )
+       }
+       JSONObject(json)
+      }?:throw IllegalStateException("The selected update document is no longer readable. Regrant the Updates folder permission and rescan.")
+     }?:throw IllegalStateException("The selected base game document is no longer readable. Regrant the Games folder permission and rescan.")
+     if(!mountReport.optBoolean("ok")){
+      throw IllegalStateException(
+       "Update mount failed · "+mountReport.optString("stage","BKTR")+
+        " · status "+mountReport.optInt("status")
+      )
+     }
+     updateMountStatus=if(normFmt=="XCI"){
+      " · authenticated XCI secure-partition + BKTR update mounted"
      }else{
-      updateMountStatus=" · update detected but XCI-base update mounting is not supported by this mount path"
-      PeanutsLogStore.warn("Skipped update mount: current verified BKTR package entry point requires a PFS0/NSP base")
+      " · authenticated NSP/PFS0 BKTR update mounted"
      }
     }
 
@@ -7928,7 +7934,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     if(folderRoleMismatches>0)append(" · rejected $folderRoleMismatches package(s) in the wrong folder")
     if(folderLabels.isNotEmpty())append("\nFolders: ${folderLabels.joinToString(" · ")}")
     append("\nIdentity, content type, parent Application ID and version are read from authenticated binary CNMT, not filenames.")
-    append("\nMounting status: supported NSP/PFS0 base + update pairs are authenticated and attached through BKTR at launch; verified DLC packages are authenticated and attached to the title AOC namespace. XCI-base update mounting is not supported by this path.")
+    append("\nMounting status: authenticated NSP/PFS0 and XCI secure-partition bases can mount verified NSP/PFS0 updates through BKTR; verified DLC packages are authenticated and attached to the title AOC namespace.")
    }
    gameFolderLabel=gameLibraryTreeUri?.let{uri->"Games: "+(uri.lastPathSegment?.substringAfterLast(':')?: "Selected Folder")}.orEmpty()
    folderGames=found
