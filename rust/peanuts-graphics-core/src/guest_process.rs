@@ -124,6 +124,16 @@ struct GuestMemoryAliasInfo {
     destination_region: GuestMemoryRegionIdentity,
 }
 
+/// Exact destination VMA created by SVC 0x51 for a retained transfer-memory object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuestTransferMemoryMappingInfo {
+    object_id: u64,
+    destination: u64,
+    size: u64,
+    source_region: GuestMemoryRegionIdentity,
+    destination_region: GuestMemoryRegionIdentity,
+}
+
 /// Single-owner process lifecycle and saved-thread-context table.
 ///
 /// This mirrors the narrow responsibilities of the prior session layer:
@@ -144,6 +154,8 @@ pub struct GuestProcessSession {
     threads: BTreeMap<u64, GuestThreadRecord>,
     handles: GuestHandleTable,
     transfer_memories: BTreeMap<u64, GuestTransferMemoryInfo>,
+    /// SVC 0x51 aliases retained until the exact SVC 0x52 unmap.
+    transfer_memory_mappings: Vec<GuestTransferMemoryMappingInfo>,
     /// Paired SVC 0x04/0x05 aliases. These remain process-owned, not handle-owned.
     memory_aliases: Vec<GuestMemoryAliasInfo>,
     /// Kernel-owned virtual heap mapping established by SVC 0x01.
@@ -217,6 +229,7 @@ impl GuestProcessSession {
             threads: BTreeMap::new(),
             handles: GuestHandleTable::new(),
             transfer_memories: BTreeMap::new(),
+            transfer_memory_mappings: Vec::new(),
             memory_aliases: Vec::new(),
             heap_base: 0,
             heap_size: 0,
@@ -824,7 +837,11 @@ impl GuestProcessSession {
             3 => Permissions::READ_WRITE,
             _ => return Err(GuestProcessError::InvalidTransferMemoryPermission),
         };
-        self.address_space.as_mut()
+        // Reserve ownership metadata before publishing the guest VMA. A failed
+        // host allocation therefore cannot leave an untracked alias behind.
+        self.transfer_memory_mappings.try_reserve(1)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        let destination_region = self.address_space.as_mut()
             .ok_or(GuestProcessError::InvalidState)?
             .map_transfer_memory_alias(
                 destination,
@@ -833,7 +850,52 @@ impl GuestProcessSession {
                 permissions,
                 info.region,
             )
-            .map_err(|_| GuestProcessError::InvalidTransferMemory)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        self.transfer_memory_mappings.push(GuestTransferMemoryMappingInfo {
+            object_id: info.object_id,
+            destination,
+            size,
+            source_region: info.region,
+            destination_region,
+        });
+        Ok(destination_region)
+    }
+
+    /// SVC 0x52 must name the same live handle, destination and full extent that
+    /// were used for SVC 0x51. Page backing identities are rechecked on unmap.
+    pub fn unmap_transfer_memory(
+        &mut self,
+        handle: GuestHandle,
+        destination: u64,
+        size: u64,
+    ) -> Result<(), GuestProcessError> {
+        let info = self.transfer_memory_info(handle)?;
+        if size != info.size || destination == 0 {
+            return Err(GuestProcessError::InvalidTransferMemory);
+        }
+        let index = self.transfer_memory_mappings.iter().position(|mapping| {
+            mapping.object_id == info.object_id
+                && mapping.destination == destination
+                && mapping.size == size
+        }).ok_or(GuestProcessError::InvalidTransferMemory)?;
+        let mapping = self.transfer_memory_mappings[index];
+        if mapping.source_region != info.region {
+            return Err(GuestProcessError::InvalidTransferMemory);
+        }
+        let length = usize::try_from(size)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        self.address_space.as_mut()
+            .ok_or(GuestProcessError::InvalidState)?
+            .unmap_transfer_memory_alias_exact(
+                destination,
+                info.address,
+                length,
+                mapping.source_region,
+                mapping.destination_region,
+            )
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        self.transfer_memory_mappings.swap_remove(index);
+        Ok(())
     }
 
     pub fn transfer_memory_reference_count(&self, object_id: u64) -> usize {
@@ -870,6 +932,17 @@ impl GuestProcessSession {
         &mut self,
         handle: GuestHandle,
     ) -> Result<GuestHandleObject, GuestProcessError> {
+        let pending = self.handles.get(handle).map_err(GuestProcessError::Handle)?;
+        if let GuestHandleObject::TransferMemory { object_id } = pending {
+            if self.handles.object_reference_count(pending) == 1
+                && self.transfer_memory_mappings.iter()
+                    .any(|mapping| mapping.object_id == object_id)
+            {
+                // Require SVC 0x52 before the final handle is closed so every
+                // transfer alias retains a valid owner and can be retired.
+                return Err(GuestProcessError::InvalidTransferMemory);
+            }
+        }
         let object = self.handles.remove(handle).map_err(GuestProcessError::Handle)?;
         if let GuestHandleObject::TransferMemory { object_id } = object {
             if self.handles.object_reference_count(object) == 0 {
@@ -1306,6 +1379,7 @@ impl GuestProcessSession {
         // counter is retained so these aliases cannot be reused accidentally.
         self.handles.remove_all_of_type(GuestHandleType::TransferMemory);
         self.transfer_memories.clear();
+        self.transfer_memory_mappings.clear();
         self.memory_aliases.clear();
         self.destroyed_address_space_identity = self.address_space_identity;
         self.destroyed_address_space_generation = self.lifecycle_generation;
