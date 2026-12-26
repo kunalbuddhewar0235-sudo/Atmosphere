@@ -90,10 +90,11 @@ object GameLibraryStore {
                 put("publisher", game.publisher)
                 put("displayVersion", game.displayVersion)
                 put("iconFile", game.iconFileName)
+                put("latestUpdateUri", game.latestUpdateUri)
             })
         }
         val bytes = JSONObject()
-            .put("schema", 2)
+            .put("schema", 3)
             .put("entries", array)
             .toString()
             .toByteArray(Charsets.UTF_8)
@@ -122,7 +123,7 @@ object GameLibraryStore {
         if (!file.isFile || file.length() !in 1..MAX_INDEX_BYTES.toLong()) return emptyList()
         return runCatching {
             val root = JSONObject(file.readText(Charsets.UTF_8))
-            require(root.optInt("schema", -1) in 1..2)
+            require(root.optInt("schema", -1) in 1..3)
             val entries = root.optJSONArray("entries") ?: return@runCatching emptyList()
             buildList {
                 val count = minOf(entries.length(), MAX_ENTRIES)
@@ -149,6 +150,7 @@ object GameLibraryStore {
                         publisher = row.optString("publisher"),
                         displayVersion = row.optString("displayVersion"),
                         iconFileName = row.optString("iconFile").takeIf { iconFile(context, it) != null }.orEmpty(),
+                        latestUpdateUri = row.optString("latestUpdateUri"),
                     ))
                 }
             }
