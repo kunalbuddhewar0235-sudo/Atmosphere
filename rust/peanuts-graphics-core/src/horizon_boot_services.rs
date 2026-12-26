@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn fatal_log_records_are_retained_in_a_separate_bounded_crash_ring() {
         let mut state = BootServicesState::new();
-        for index in 0..(MAX_FATAL_RECORDS + 2) {
+        for index in 0..(MAX_LM_RECORDS + MAX_FATAL_RECORDS + 2) {
             let message = format!("fatal-{index}");
             let mut chunks = vec![LM_CHUNK_TEXT_LOG as u8, message.len() as u8];
             chunks.extend_from_slice(message.as_bytes());
@@ -352,8 +352,8 @@ mod tests {
         }
         assert_eq!(state.lm_records.len(), MAX_LM_RECORDS);
         assert_eq!(state.fatal_records.len(), MAX_FATAL_RECORDS);
-        assert_eq!(state.fatal_records.first().unwrap().text, "fatal-2");
-        assert_eq!(state.fatal_records.last().unwrap().text, "fatal-9");
+        assert_eq!(state.fatal_records.first().unwrap().text, "fatal-18");
+        assert_eq!(state.fatal_records.last().unwrap().text, "fatal-25");
         state.clear_lm_and_events();
         assert!(state.fatal_records.is_empty());
     }
