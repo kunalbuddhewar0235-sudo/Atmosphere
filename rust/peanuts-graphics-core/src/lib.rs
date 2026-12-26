@@ -13,6 +13,7 @@
 pub mod graphics_batch;
 pub mod memory;
 pub mod memory_pools;
+pub mod memory_compression;
 pub mod diagnostic_input;
 pub mod runtime_policy;
 pub mod submission_tracker;
@@ -156,6 +157,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && diagnostic_input::abi_self_check()
             && guest_memory::thread_local_abi_self_check()
             && memory_pools::abi_self_check()
+            && memory_compression::abi_self_check()
             && guest_memory_budget::abi_self_check()
             && guest_gpu_memory_map::abi_self_check()
             && nvdrv::abi_self_check()
