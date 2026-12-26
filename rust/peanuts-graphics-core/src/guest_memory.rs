@@ -116,7 +116,6 @@ fn lz4_compress_page(input: &[u8; PAGE_SIZE]) -> Result<Vec<u8>, MemoryError> {
     }
 
     let literal_len = PAGE_SIZE - anchor;
-    let token_index = output.len();
     output.push((literal_len.min(15) as u8) << 4);
     if literal_len >= 15 {
         push_lz4_length(&mut output, literal_len - 15);
@@ -229,7 +228,7 @@ fn compress_guest_page(page: &[u8; PAGE_SIZE]) -> Result<Option<CompressedGuestP
     // LZ4 block remains the preferred representation.
     let lz4_bytes = lz4_compress_page(page)?;
     let zstd_bytes = zstd::bulk::compress(page, 1)
-        .map_err(|_| MemoryError::CompressionCodecFailure)?;
+        .map_err(|_| MemoryError::InvalidInput)?;
     let (codec, bytes) = if zstd_bytes.len() < lz4_bytes.len() {
         (GuestPageCompressionCodec::ZstdFrame, zstd_bytes)
     } else {
@@ -251,9 +250,9 @@ fn decompress_guest_page(
         GuestPageCompressionCodec::ZstdRleFrame => zstd_rle_decompress_page(&compressed.bytes, output),
         GuestPageCompressionCodec::ZstdFrame => {
             let decoded = zstd::bulk::decompress(&compressed.bytes, PAGE_SIZE)
-                .map_err(|_| MemoryError::CompressionCodecFailure)?;
+                .map_err(|_| MemoryError::InvalidInput)?;
             if decoded.len() != PAGE_SIZE {
-                return Err(MemoryError::CompressionCodecFailure);
+                return Err(MemoryError::InvalidInput);
             }
             output.copy_from_slice(&decoded);
             Ok(())
