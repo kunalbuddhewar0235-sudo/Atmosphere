@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 use crate::cnmt::CnmtSummaryFfi;
-use crate::cnmt_extended_header::CnmtExtendedMetadataSummaryFfi;
+use crate::cnmt_extended_header::{CnmtExtendedMetadataSummaryFfi, OK as CNMT_EXTENDED_METADATA_OK};
+use crate::cnmt_title_loader::VerifiedCnmt;
 
 pub const TITLE_ID_OFFSET_MASK: u64 = 0x1FFF;
 pub const TITLE_ID_UPDATE_OFFSET: u64 = 0x0800;
@@ -246,8 +247,32 @@ pub struct GroupedBaseTitle {
 /// from filename tags or folder names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedTitlePackageEntry {
-    pub entry: TitlePackageEntry,
-    pub metadata: CnmtTitleIdMatch,
+    entry: TitlePackageEntry,
+    metadata: CnmtTitleIdMatch,
+}
+
+impl VerifiedTitlePackageEntry {
+    /// Create a catalog entry only from a CNMT object produced by the
+    /// authenticated metadata-NCA loader. Callers cannot forge the verified
+    /// identity by filling public Title ID fields from filenames or JSON.
+    pub fn from_verified_cnmt(
+        entry: TitlePackageEntry,
+        cnmt: &VerifiedCnmt,
+        expected_base_title_id: Option<u64>,
+    ) -> Result<Self, CnmtTitleIdMatchError> {
+        if cnmt.extended_metadata_status() != CNMT_EXTENDED_METADATA_OK {
+            return Err(CnmtTitleIdMatchError::ExtendedHeaderNotVerified);
+        }
+        let metadata = match_verified_cnmt_metadata(
+            cnmt.summary(),
+            cnmt.extended_metadata(),
+            expected_base_title_id,
+        )?;
+        Ok(Self { entry, metadata })
+    }
+
+    pub fn entry(&self) -> &TitlePackageEntry { &self.entry }
+    pub fn metadata(&self) -> CnmtTitleIdMatch { self.metadata }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
