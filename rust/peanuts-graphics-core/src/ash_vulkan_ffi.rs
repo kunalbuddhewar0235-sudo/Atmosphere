@@ -376,16 +376,18 @@ mod android {
                     peak_pool.allocated_bytes = peak_pool.allocated_bytes.max(stats.allocated_bytes);
                 }
             }
-            let final_peak = manager.backing_pool_stats()
+            // A fully released block is reclaimed immediately. Check the recorded
+            // high-water mark, not the current count after fragmentation/reuse.
+            let observed_peak = manager.backing_pool_stats()
                 .ok_or(STATUS_BACKEND_FAILURE)?;
-            if final_peak.block_count < pool_before.block_count.saturating_add(2)
-                || final_peak.allocated_bytes
+            peak_pool.block_count = peak_pool.block_count.max(observed_peak.block_count);
+            peak_pool.allocated_bytes = peak_pool.allocated_bytes.max(observed_peak.allocated_bytes);
+            if peak_pool.block_count < pool_before.block_count.saturating_add(2)
+                || peak_pool.allocated_bytes
                     < pool_before.allocated_bytes.saturating_add(2 * 4 * 1024 * 1024)
             {
                 return Err(STATUS_BACKEND_FAILURE);
             }
-            peak_pool.block_count = peak_pool.block_count.max(final_peak.block_count);
-            peak_pool.allocated_bytes = peak_pool.allocated_bytes.max(final_peak.allocated_bytes);
             Ok(())
         })();
 
