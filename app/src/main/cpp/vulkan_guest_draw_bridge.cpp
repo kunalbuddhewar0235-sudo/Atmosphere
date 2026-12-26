@@ -10,25 +10,25 @@ namespace {
 void setAllocationFailureError(std::string& error, const char* message) noexcept {
     error.clear();
     try {
-            error.assign(message);
-        } catch (...) {
-            // Error reporting itself must not let an out-of-memory exception escape.
-            error.clear();
-        }
-    }
-
-    } // namespace
-
-    bool acquireGuestDrawResources(
-        peanuts::runtime::GuestDrawRuntime& guestRuntime,
-        const peanuts::maxwell::VulkanPipelineStateDescription& description,
-        GuestBufferCache& cache,
-        bool indexUint8Supported,
-        DrawRecordingResources& resources,
-        std::vector<peanuts::gpu::GuestGpuBufferSnapshot>& snapshots,
-        std::string& error) {
+        error.assign(message);
+    } catch (...) {
+        // Error reporting itself must not let an out-of-memory exception escape.
         error.clear();
-        try {
+    }
+}
+
+} // namespace
+
+bool acquireGuestDrawResources(
+    peanuts::runtime::GuestDrawRuntime& guestRuntime,
+    const peanuts::maxwell::VulkanPipelineStateDescription& description,
+    GuestBufferCache& cache,
+    bool indexUint8Supported,
+    DrawRecordingResources& resources,
+    std::vector<peanuts::gpu::GuestGpuBufferSnapshot>& snapshots,
+    std::string& error) {
+    error.clear();
+    try {
         if (!guestRuntime.initialized()) {
             error = "guestDrawRuntimeNotInitialized";
             return false;
