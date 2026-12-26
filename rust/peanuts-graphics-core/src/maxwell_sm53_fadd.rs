@@ -578,6 +578,7 @@ fn flush_subnormal(bits: u32) -> u32 {
 /// Execute one decoded FADD using the source-level SM53 reference behavior.
 /// This CPU helper is a differential oracle for the generated SPIR-V subset,
 /// not a replacement for device measurements or full IEEE exception modeling.
+#[allow(clippy::result_unit_err)] // Unsupported decoder/reference cases are a single fail-closed oracle result.
 pub fn execute_sm53_fadd(
     decoded: &MaxwellSm53FAdd,
     options: MaxwellSm53FAddOptions,
