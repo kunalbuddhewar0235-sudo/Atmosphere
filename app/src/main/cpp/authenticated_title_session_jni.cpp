@@ -1161,3 +1161,167 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_extractControlMetadataFro
         return nullptr;
     }
 }
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_extractControlMetadataFromXci(
+    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+    jbyteArray titleKeysArray, jintArray languagePreferencesArray) {
+    constexpr std::size_t kMaximumControlIconBytes = 8u * 1024u * 1024u;
+    try {
+        auto makeBundle = [&]() -> jobject {
+            jclass bundleClass = env->FindClass("android/os/Bundle");
+            if (bundleClass == nullptr) return nullptr;
+            jmethodID constructor = env->GetMethodID(bundleClass, "<init>", "()V");
+            if (constructor == nullptr) return nullptr;
+            return env->NewObject(bundleClass, constructor);
+        };
+        auto putInt = [&](jobject bundle, const char* key, jint value) {
+            jclass type = env->GetObjectClass(bundle);
+            jmethodID method = env->GetMethodID(type, "putInt", "(Ljava/lang/String;I)V");
+            jstring name = env->NewStringUTF(key);
+            if (method != nullptr && name != nullptr) env->CallVoidMethod(bundle, method, name, value);
+            if (name != nullptr) env->DeleteLocalRef(name);
+            env->DeleteLocalRef(type);
+        };
+        auto putBoolean = [&](jobject bundle, const char* key, jboolean value) {
+            jclass type = env->GetObjectClass(bundle);
+            jmethodID method = env->GetMethodID(type, "putBoolean", "(Ljava/lang/String;Z)V");
+            jstring name = env->NewStringUTF(key);
+            if (method != nullptr && name != nullptr) env->CallVoidMethod(bundle, method, name, value);
+            if (name != nullptr) env->DeleteLocalRef(name);
+            env->DeleteLocalRef(type);
+        };
+        auto putString = [&](jobject bundle, const char* key, jstring value) {
+            jclass type = env->GetObjectClass(bundle);
+            jmethodID method = env->GetMethodID(
+                type, "putString", "(Ljava/lang/String;Ljava/lang/String;)V");
+            jstring name = env->NewStringUTF(key);
+            if (method != nullptr && name != nullptr) env->CallVoidMethod(bundle, method, name, value);
+            if (name != nullptr) env->DeleteLocalRef(name);
+            env->DeleteLocalRef(type);
+        };
+        auto fail = [&](jint status) -> jobject {
+            jobject bundle = makeBundle();
+            if (bundle == nullptr) return nullptr;
+            putBoolean(bundle, "ok", JNI_FALSE);
+            putInt(bundle, "errorCode", status);
+            return bundle;
+        };
+
+        if (fileDescriptor < 0) return fail(-1);
+        ZeroizingByteVector prodKeys;
+        ZeroizingByteVector titleKeys;
+        const char* keyFailure = "invalidKeys";
+        if (!copyJavaBytes(env, prodKeysArray, prodKeys, true, &keyFailure) ||
+            !copyJavaBytes(env, titleKeysArray, titleKeys, false, &keyFailure)) {
+            return fail(-2);
+        }
+
+        std::vector<std::uint32_t> preferences;
+        if (languagePreferencesArray != nullptr) {
+            const jsize count = env->GetArrayLength(languagePreferencesArray);
+            if (count < 0 || count > 16) return fail(-3);
+            std::vector<jint> raw(static_cast<std::size_t>(count));
+            if (count > 0) {
+                env->GetIntArrayRegion(languagePreferencesArray, 0, count, raw.data());
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    return fail(-3);
+                }
+            }
+            preferences.reserve(raw.size());
+            for (jint value : raw) {
+                if (value < 0 || value >= 16) return fail(-3);
+                preferences.push_back(static_cast<std::uint32_t>(value));
+            }
+        }
+
+        ScopedFd ownedFd(::dup(fileDescriptor));
+        if (ownedFd.get() < 0) return fail(-1);
+
+        std::vector<std::uint8_t> title(4096, 0);
+        std::vector<std::uint8_t> publisher(2048, 0);
+        std::vector<std::uint8_t> displayVersion(256, 0);
+        std::vector<std::uint8_t> icon(kMaximumControlIconBytes, 0);
+        PeanutsControlMetadataReportFfi report{};
+        const std::int32_t status = peanuts_control_metadata_extract_from_xci_owned_fd(
+            ownedFd.release(),
+            prodKeys.bytes.data(), prodKeys.bytes.size(),
+            titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+            titleKeys.bytes.size(),
+            0,
+            preferences.empty() ? nullptr : preferences.data(),
+            preferences.size(),
+            title.data(), title.size(),
+            publisher.data(), publisher.size(),
+            displayVersion.data(), displayVersion.size(),
+            icon.data(), icon.size(),
+            &report);
+        if (status != 0 || report.abi_version != 1 ||
+            report.status != 0 || report.title_len > title.size() ||
+            report.publisher_len > publisher.size() ||
+            report.display_version_len > displayVersion.size() ||
+            report.icon_len > icon.size()) {
+            return fail(status != 0 ? status : -4);
+        }
+
+        jobject bundle = makeBundle();
+        if (bundle == nullptr) return nullptr;
+        putBoolean(bundle, "ok", JNI_TRUE);
+        putInt(bundle, "titleVersion", static_cast<jint>(report.title_version));
+        putInt(bundle, "language", static_cast<jint>(report.language));
+        jclass bundleClass = env->GetObjectClass(bundle);
+        jmethodID putLongMethod = env->GetMethodID(
+            bundleClass, "putLong", "(Ljava/lang/String;J)V");
+        jmethodID putBytesMethod = env->GetMethodID(
+            bundleClass, "putByteArray", "(Ljava/lang/String;[B)V");
+        auto putLong = [&](const char* key, jlong value) {
+            jstring name = env->NewStringUTF(key);
+            if (putLongMethod != nullptr && name != nullptr)
+                env->CallVoidMethod(bundle, putLongMethod, name, value);
+            if (name != nullptr) env->DeleteLocalRef(name);
+        };
+        auto putText = [&](const char* key, const std::vector<std::uint8_t>& bytes, std::size_t length) {
+            std::string value(reinterpret_cast<const char*>(bytes.data()), length);
+            jstring textValue = env->NewStringUTF(value.c_str());
+            if (textValue != nullptr) {
+                putString(bundle, key, textValue);
+                env->DeleteLocalRef(textValue);
+            }
+        };
+        putLong("titleId", static_cast<jlong>(report.title_id));
+        putText("title", title, report.title_len);
+        putText("publisher", publisher, report.publisher_len);
+        putText("displayVersion", displayVersion, report.display_version_len);
+
+        jbyteArray iconArray = env->NewByteArray(static_cast<jsize>(report.icon_len));
+        if (iconArray == nullptr) {
+            env->DeleteLocalRef(bundleClass);
+            return nullptr;
+        }
+        if (report.icon_len > 0) {
+            env->SetByteArrayRegion(
+                iconArray, 0, static_cast<jsize>(report.icon_len),
+                reinterpret_cast<const jbyte*>(icon.data()));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                env->DeleteLocalRef(iconArray);
+                env->DeleteLocalRef(bundleClass);
+                return fail(-5);
+            }
+        }
+        jstring iconKey = env->NewStringUTF("iconBytes");
+        if (putBytesMethod != nullptr && iconKey != nullptr)
+            env->CallVoidMethod(bundle, putBytesMethod, iconKey, iconArray);
+        if (iconKey != nullptr) env->DeleteLocalRef(iconKey);
+        env->DeleteLocalRef(iconArray);
+        env->DeleteLocalRef(bundleClass);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return fail(-5);
+        }
+        return bundle;
+    } catch (...) {
+        return nullptr;
+    }
+}
