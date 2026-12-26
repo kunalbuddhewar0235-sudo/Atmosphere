@@ -97,7 +97,7 @@ impl Default for JitTlbEntry {
 
 /// Fixed C-ABI register & trampoline context exchanged between Rust and JIT code.
 #[repr(C)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JitContext {
     pub x: [u64; 31],
     pub sp: u64,
@@ -118,27 +118,6 @@ pub struct JitContext {
     pub tlb_dirty_mask: u64,
 }
 
-impl Default for JitContext {
-    fn default() -> Self {
-        Self {
-            x: [0; 31],
-            sp: 0,
-            pc: 0,
-            pstate: 0,
-            executed: 0,
-            exit_reason: 0,
-            mem_ptr: 0,
-            mem_read_fn: 0,
-            mem_write_fn: 0,
-            mem_atomic_fn: 0,
-            v: [[0; 2]; 32],
-            fpcr: 0,
-            fpsr: 0,
-            tlb_ptr: 0,
-            tlb_dirty_mask: 0,
-        }
-    }
-}
 
 /// Metadata + emitted ARM64 machine code for one hot guest basic block.
 #[derive(Clone, Debug)]
