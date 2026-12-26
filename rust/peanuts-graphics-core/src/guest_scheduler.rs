@@ -703,6 +703,58 @@ impl GuestRoundRobinScheduler {
                         svc_number: u32::from(svc_number),
                     }
                 } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::QueryMemory as u32
+                {
+                    // Atmosphère kern_svc_query_memory.cpp QueryMemory64:
+                    // X0=MemoryInfo*, X1=PageInfo*, X2=address. The output
+                    // layouts are 40 bytes and 4 bytes respectively.
+                    const MEMORY_INFO_SIZE: usize = 40;
+                    const PAGE_INFO_SIZE: usize = 4;
+                    let info_pointer = context.x[0];
+                    let page_pointer = context.x[1];
+                    let address = context.x[2];
+                    let code = if info_pointer == 0 || page_pointer == 0 {
+                        HorizonMemorySvcResult::InvalidPointer
+                    } else {
+                        match process.address_space_mut() {
+                            Some(memory) => {
+                                if !memory.validate_write(info_pointer, MEMORY_INFO_SIZE)
+                                    || !memory.validate_write(page_pointer, PAGE_INFO_SIZE)
+                                {
+                                    HorizonMemorySvcResult::InvalidPointer
+                                } else {
+                                    let info = memory.query_info(address);
+                                    let mut encoded = [0u8; MEMORY_INFO_SIZE];
+                                    encoded[0..8].copy_from_slice(&info.base_address.to_le_bytes());
+                                    encoded[8..16].copy_from_slice(&info.size.to_le_bytes());
+                                    encoded[16..20].copy_from_slice(&info.state.to_le_bytes());
+                                    encoded[20..24].copy_from_slice(&info.attribute.to_le_bytes());
+                                    encoded[24..28].copy_from_slice(&info.permission.to_le_bytes());
+                                    encoded[28..32].copy_from_slice(&info.ipc_count.to_le_bytes());
+                                    encoded[32..36].copy_from_slice(&info.device_count.to_le_bytes());
+                                    encoded[36..40].copy_from_slice(&info.padding.to_le_bytes());
+                                    let page_info_flags = 0u32.to_le_bytes();
+                                    match memory.write(info_pointer, &encoded)
+                                        .and_then(|()| memory.write(page_pointer, &page_info_flags))
+                                    {
+                                        Ok(()) => HorizonMemorySvcResult::Success,
+                                        Err(MemoryError::AllocationFailure
+                                            | MemoryError::BackingBudgetExceeded
+                                            | MemoryError::BudgetExceeded) =>
+                                            HorizonMemorySvcResult::OutOfResource,
+                                        Err(_) => HorizonMemorySvcResult::InvalidPointer,
+                                    }
+                                }
+                            }
+                            None => HorizonMemorySvcResult::InvalidPointer,
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::SetMemoryPermission as u32
                 {
                     // Atmosphere kern_svc_memory.cpp SetMemoryPermission64:
