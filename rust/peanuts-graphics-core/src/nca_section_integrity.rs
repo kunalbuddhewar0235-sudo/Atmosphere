@@ -611,7 +611,7 @@ mod tests {
 
     #[test]
     fn verifies_master_and_data_hashes_using_rust_sha256() {
-        let (header, info, mut storage, layout) = valid_section_fixture();
+        let (header, info, storage, layout) = valid_section_fixture();
         let result = verify_inner_with_reader(
             &header,
             info,
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn rejects_master_and_data_hash_mismatches() {
-        let (mut header, info, mut storage, _) = valid_section_fixture();
+        let (mut header, info, storage, _) = valid_section_fixture();
         header[0x08] ^= 1;
         let master_failure = verify_inner_with_reader(
             &header,
