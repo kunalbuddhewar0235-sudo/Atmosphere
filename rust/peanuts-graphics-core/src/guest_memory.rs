@@ -1661,6 +1661,66 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Unmap one exact SVC 0x51 transfer-memory alias. The source and
+    /// destination mapping generations plus shared page-slot identity are
+    /// verified before the destination VMA is removed.
+    pub fn unmap_transfer_memory_alias_exact(
+        &mut self,
+        destination: u64,
+        source: u64,
+        size: usize,
+        expected_source: GuestMemoryRegionIdentity,
+        expected_destination: GuestMemoryRegionIdentity,
+    ) -> Result<(), MemoryError> {
+        if size == 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.mapped_region_identity(source, size)? != expected_source
+            || self.mapped_region_identity(destination, size)? != expected_destination
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+
+        let (&source_base, source_region) = self.regions.range(..=source).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let (&destination_base, destination_region) = self.regions.range(..=destination).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let source_offset = usize::try_from(source - source_base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let source_end = source_offset.checked_add(size)
+            .ok_or(MemoryError::AddressOverflow)?;
+        let first_page = source_offset / PAGE_SIZE;
+        let page_count = size / PAGE_SIZE;
+        let last_page = first_page.checked_add(page_count)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if source < source_base || source_end > source_region.size
+            || source_region.thread_local_page
+            || destination_base != destination
+            || destination_region.size != size
+            || destination_region.mapping_generation != expected_destination.generation
+            || !destination_region.shared_alias
+            || destination_region.pages.len() != page_count
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        let source_pages = source_region.pages.get(first_page..last_page)
+            .ok_or(MemoryError::MissingMapping)?;
+        for (source_slot, destination_slot) in source_pages.iter()
+            .zip(destination_region.pages.iter())
+        {
+            let source_slot = source_slot.as_ref().ok_or(MemoryError::MissingMapping)?;
+            let destination_slot = destination_slot.as_ref().ok_or(MemoryError::MissingMapping)?;
+            if !Arc::ptr_eq(source_slot, destination_slot) {
+                return Err(MemoryError::StaleMappingIdentity);
+            }
+        }
+        self.unmap_transfer_memory_alias(destination, size)
+    }
+
     /// SVC 0x52 is restricted to a destination created by SVC 0x51.
     pub fn unmap_transfer_memory_alias(
         &mut self,
