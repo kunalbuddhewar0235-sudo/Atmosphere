@@ -63,25 +63,32 @@ GuestBufferCache::~GuestBufferCache() {
     if (!reset()) {
         const VkResult idle = device_ != VK_NULL_HANDLE
             ? vkDeviceWaitIdle(device_) : VK_ERROR_DEVICE_LOST;
-        std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
-        if (deviceLifetime_->rustMemoryContext != nullptr) {
-            if (idle == VK_SUCCESS) {
-                (void)peanuts_rust_gpu_memory_context_abandon_after_device_idle(
-                    deviceLifetime_->rustMemoryContext);
-            } else {
-                (void)peanuts_rust_gpu_memory_context_abandon_after_device_loss(
-                    deviceLifetime_->rustMemoryContext);
+        std::vector<DeviceLifetime::OrphanedRustAllocation> orphaned;
+        {
+            std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
+            if (deviceLifetime_->rustMemoryContext != nullptr) {
+                if (idle == VK_SUCCESS) {
+                    (void)peanuts_rust_gpu_memory_context_abandon_after_device_idle(
+                        deviceLifetime_->rustMemoryContext);
+                } else {
+                    (void)peanuts_rust_gpu_memory_context_abandon_after_device_loss(
+                        deviceLifetime_->rustMemoryContext);
+                }
+                deviceLifetime_->rustMemoryContext = nullptr;
+                deviceLifetime_->rustMemoryPoolReserveBytes = 0;
             }
-            deviceLifetime_->rustMemoryContext = nullptr;
-            deviceLifetime_->rustMemoryPoolReserveBytes = 0;
+            orphaned.swap(deviceLifetime_->orphanedRustAllocations);
         }
-        if (memoryManager_) {
-            for (const auto& orphan : deviceLifetime_->orphanedRustAllocations) {
-                if (orphan.second != 0)
-                    (void)memoryManager_->forget(orphan.second);
+        for (const auto& allocation : orphaned) {
+            if (memoryManager_ && allocation.accountingId != 0)
+                (void)memoryManager_->forget(allocation.accountingId);
+            if (allocation.titleSessionHandle != 0 &&
+                allocation.applicationPoolLeaseHandle != 0) {
+                (void)peanuts_title_session_release_memory_pool_lease(
+                    allocation.titleSessionHandle,
+                    allocation.applicationPoolLeaseHandle);
             }
         }
-        deviceLifetime_->orphanedRustAllocations.clear();
     }
     std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
     deviceLifetime_->alive = false;
@@ -380,8 +387,9 @@ bool GuestBufferCache::allocateCandidateLocked(
             if (releaseStatus != 0) {
                 ++deviceLifetime_->rustReleaseFailures;
                 try {
-                    deviceLifetime_->orphanedRustAllocations.emplace_back(
-                        allocation, 0);
+                    deviceLifetime_->orphanedRustAllocations.push_back({
+                        allocation, 0, titleSessionHandle, 0,
+                    });
                 } catch (const std::bad_alloc&) {
                     // The manager remains busy until the context is abandoned.
                 }
@@ -506,6 +514,11 @@ void GuestBufferCache::retryOrphanedRustAllocationsLocked() {
             return;
         }
         auto& orphaned = deviceLifetime_->orphanedRustAllocations;
+        try {
+            released.reserve(orphaned.size());
+        } catch (const std::bad_alloc&) {
+            return;
+        }
         auto it = orphaned.begin();
         while (it != orphaned.end()) {
             const int32_t status = peanuts_rust_gpu_memory_release(
