@@ -219,7 +219,8 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleSessionFromPfs0(
     JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
     jbyteArray titleKeysArray, jlong totalMemoryBytes, jlong availableMemoryBytes,
-    jlong memoryThresholdBytes, jboolean lowMemory, jboolean lowRamDevice) {
+    jlong memoryThresholdBytes, jboolean lowMemory, jboolean lowRamDevice,
+    jint guestMemoryMode, jlong guestPhysicalMemoryBytes) {
     std::uint64_t createdHandle = 0;
     try {
         if (fileDescriptor < 0) {
@@ -242,7 +243,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
         }
 
         if (totalMemoryBytes <= 0 || availableMemoryBytes < 0 ||
-            memoryThresholdBytes < 0 ||
+            memoryThresholdBytes < 0 || guestMemoryMode < 0 || guestMemoryMode > 3 ||
+            guestPhysicalMemoryBytes < 0 ||
             (lowMemory != JNI_FALSE && lowMemory != JNI_TRUE) ||
             (lowRamDevice != JNI_FALSE && lowRamDevice != JNI_TRUE)) {
             return makeJsonString(env, createFailureJson(-1, "guestMemoryBudgetSample"));
@@ -250,7 +252,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
 
         PeanutsTitleSessionCreateReport report{};
         PeanutsGuestMemoryBudgetReport memoryPlan{};
-        const std::int32_t status = peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+        const std::int32_t status = peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample_and_mode(
             ownedFd.release(),
             prodKeys.bytes.data(), prodKeys.bytes.size(),
             titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
@@ -260,6 +262,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
             static_cast<std::uint64_t>(memoryThresholdBytes),
             lowMemory == JNI_TRUE ? 1U : 0U,
             lowRamDevice == JNI_TRUE ? 1U : 0U,
+            static_cast<std::uint32_t>(guestMemoryMode),
+            static_cast<std::uint64_t>(guestPhysicalMemoryBytes),
             &report,
             &memoryPlan);
 
