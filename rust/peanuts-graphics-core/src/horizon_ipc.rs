@@ -3286,8 +3286,6 @@ mod copy_handle_descriptor_tests {
             has_pid: false,
             copy_handles: [0; 4],
             copy_count: 0,
-            move_handles: [0; MAXIMUM_MOVE_HANDLES],
-            move_count: 0,
             pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
             pointer_count: 1,
             send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
@@ -3325,7 +3323,6 @@ mod copy_handle_descriptor_tests {
         let bad_path = b"/dev/nvhost-nope\0";
         memory_write_bad_path(&mut process, 0x40_100, bad_path);
         request.pointer_buffers[0] = GuestIpcPointerBuffer {
-            index: 0,
             address: 0x40_100,
             size: bad_path.len() as u64,
         };
@@ -3374,8 +3371,6 @@ mod copy_handle_descriptor_tests {
             has_pid,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: copy_handles.len(),
-            move_handles: [0; MAXIMUM_MOVE_HANDLES],
-            move_count: 0,
             pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
             pointer_count: 0,
             send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
@@ -3690,8 +3685,6 @@ mod copy_handle_descriptor_tests {
             has_pid: false,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
-            move_handles: [0; MAXIMUM_MOVE_HANDLES],
-            move_count: 0,
             pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
             pointer_count: 0,
             send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
@@ -3825,8 +3818,6 @@ mod copy_handle_descriptor_tests {
             has_pid: false,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
-            move_handles: [0; MAXIMUM_MOVE_HANDLES],
-            move_count: 0,
             pointer_buffers: [
                 GuestIpcPointerBuffer { address: scratch_addr, size: lm_pkt.len() as u64 },
                 GuestIpcPointerBuffer::default(),
@@ -3915,8 +3906,6 @@ mod copy_handle_descriptor_tests {
             has_pid: false,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
-            move_handles: [0; MAXIMUM_MOVE_HANDLES],
-            move_count: 0,
             pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
             pointer_count: 0,
             send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
