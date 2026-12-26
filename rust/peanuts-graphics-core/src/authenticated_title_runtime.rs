@@ -77,9 +77,9 @@ use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
-/// Default Switch title resident-backing ceiling: the exact 3,285 MiB
-/// standard application pool. An Android memory sample can start it lower;
-/// the guest's logical map still uses the full ApplicationPool.
+/// Default logical title budget is 1 GiB. The runtime may be explicitly
+/// configured up to the 3,285 MiB Switch ApplicationPool ceiling; Android
+/// resident backing remains independently constrained by fresh memory samples.
 pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 =
     DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES;
 pub const DEFAULT_PROGRAM_MODULE_BASE: u64 = 0x0800_0000;
@@ -1597,8 +1597,7 @@ impl AuthenticatedTitleRuntime {
     }
 
     pub fn abi_self_check() -> bool {
-        DEFAULT_GUEST_MEMORY_BUDGET_BYTES == 3285 * 1024 * 1024
-            && DEFAULT_GUEST_MEMORY_BUDGET_BYTES == SWITCH_STANDARD_APPLICATION_POOL_BYTES
+        DEFAULT_GUEST_MEMORY_BUDGET_BYTES == 1024 * 1024 * 1024
             && DEFAULT_GUEST_MEMORY_BUDGET_BYTES >= DEFAULT_MAIN_STACK_SIZE as u64
             && DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES
             && DEFAULT_PROGRAM_MODULE_BASE.is_multiple_of(PAGE_SIZE as u64)

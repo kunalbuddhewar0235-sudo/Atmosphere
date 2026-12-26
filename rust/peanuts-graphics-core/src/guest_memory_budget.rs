@@ -54,9 +54,10 @@ pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = SWITCH_STANDARD_DRAM_BYTES;
 /// A Switch title's normal physical allocation pool in the standard 4 GiB arrangement.
 pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 =
     SWITCH_STANDARD_APPLICATION_POOL_BYTES;
-/// Default title ceiling: the exact 3,285 MiB standard Switch application pool.
-pub const DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 =
-    SWITCH_STANDARD_APPLICATION_POOL_BYTES;
+/// Default logical title budget. This is a Peanut policy default, not a Switch
+/// hardware pool size; titles may explicitly grow up to the 3,285 MiB standard
+/// ApplicationPool ceiling when Android backing is available.
+pub const DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Atmosphere's early DRAM reservation and carveout layout parameters.
 pub const SWITCH_EARLY_DRAM_RESERVED_BYTES: u64 = 0x60000;
@@ -173,7 +174,8 @@ pub fn abi_self_check() -> bool {
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == SWITCH_STANDARD_DRAM_BYTES
         && SWITCH_STANDARD_APPLICATION_POOL_BYTES == 3285 * 1024 * 1024
         && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == SWITCH_STANDARD_APPLICATION_POOL_BYTES
-        && DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES == SWITCH_STANDARD_APPLICATION_POOL_BYTES
+        && DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES == 1024 * 1024 * 1024
+        && DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES
         && SWITCH_STANDARD_APPLET_POOL_BASE_BYTES == 507 * 1024 * 1024
         && ATMOSPHERE_23_EXTRA_SYSTEM_MEMORY_BYTES == 40 * 1024 * 1024
         && SWITCH_KTRACE_BUFFER_BYTES == 16 * 1024 * 1024
@@ -236,7 +238,9 @@ mod tests {
     }
 
     #[test]
-    fn application_pool_is_the_exact_title_cap_and_not_total_dram() {
+    fn application_pool_is_the_exact_title_cap_and_default_title_budget_is_one_gib() {
+        assert_eq!(DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES, 1024 * 1024 * 1024);
+        assert!(DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES < MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
         assert_eq!(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES, 4 * 1024 * 1024 * 1024);
         assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 3285 * 1024 * 1024);
         assert!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES < MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
