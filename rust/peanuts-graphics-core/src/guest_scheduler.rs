@@ -404,6 +404,8 @@ impl GuestRoundRobinScheduler {
         )
     }
 
+    // Internal scheduler fan-in preserves explicit optional service ownership and dispatch order.
+    #[allow(clippy::too_many_arguments)]
     fn run_next_slice_internal(
         &mut self,
         process: &mut GuestProcessSession,
