@@ -9,6 +9,24 @@ use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 
 pub const RUST_GPU_MEMORY_ABI_VERSION: u32 = 1;
 
+pub const RUST_GPU_MEMORY_RECLAMATION_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeanutsRustGpuMemoryReclamationReport {
+    pub abi_version: u32,
+    pub status: i32,
+    pub allocations_tested: u32,
+    pub pool_blocks_before: u32,
+    pub peak_pool_blocks: u32,
+    pub pool_blocks_after: u32,
+    pub pool_bytes_before: u64,
+    pub peak_pool_bytes: u64,
+    pub pool_bytes_after: u64,
+    pub live_bytes_before: u64,
+    pub live_bytes_after: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PeanutsRustGpuAllocation {
@@ -68,7 +86,10 @@ pub extern "C" fn peanuts_rust_gpu_memory_pool_reserve_for_budget(
 
 #[cfg(target_os = "android")]
 mod android {
-    use super::{PeanutsRustGpuAllocation, RUST_GPU_MEMORY_ABI_VERSION};
+    use super::{
+        PeanutsRustGpuAllocation, PeanutsRustGpuMemoryReclamationReport,
+        RUST_GPU_MEMORY_ABI_VERSION, RUST_GPU_MEMORY_RECLAMATION_ABI_VERSION,
+    };
     use crate::ash_vulkan_memory::{
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
         create_ash_vulkan_tegra_gpu_memory_manager,
@@ -82,6 +103,8 @@ mod android {
     };
     use crate::tegra_gpu_memory::{GpuMemoryError, TegraGpuMemoryManager};
     use ash::{Device, Entry, Instance, vk};
+    use std::alloc::{alloc, Layout};
+    use std::ptr::NonNull;
     use ash::vk::Handle;
     use core::ffi::c_void;
     use core::ptr;
@@ -98,6 +121,23 @@ mod android {
     const STATUS_CONTEXT_BUSY: i32 = -6;
 
     const DEFAULT_GPU_PAGE_SIZE: u32 = 0x1000;
+
+    fn try_box_raw_with<T>(
+        value: T,
+        allocate: impl FnOnce(Layout) -> *mut u8,
+    ) -> Result<*mut T, T> {
+        let layout = Layout::new::<T>();
+        let Some(pointer) = NonNull::new(allocate(layout).cast::<T>()) else {
+            return Err(value);
+        };
+        // SAFETY: pointer is fresh and correctly aligned for T.
+        unsafe { pointer.as_ptr().write(value) };
+        Ok(pointer.as_ptr())
+    }
+
+    fn try_box_raw<T>(value: T) -> Result<*mut T, T> {
+        try_box_raw_with(value, |layout| unsafe { alloc(layout) })
+    }
     const MAX_SINGLE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
 
     /// The manager is dropped before the borrowed Ash dispatch tables.
@@ -184,6 +224,9 @@ mod android {
 
         // The wrapper loads device dispatch functions from the supplied
         // instance. It does not own or destroy the raw VkDevice.
+        // std::sync::Arc has no stable fallible constructor. Its control-block
+        // allocation therefore follows Rust's process-fatal global-OOM policy;
+        // the exported context object itself is allocated fallibly below.
         let device = Arc::new(unsafe { Device::load(instance.fp_v1_0(), device_handle) });
         let manager = match create_ash_vulkan_tegra_gpu_memory_manager(
             Arc::clone(&device),
@@ -204,8 +247,175 @@ mod android {
             _instance: instance,
             _entry: entry,
         };
-        unsafe { output_context.write(Box::into_raw(Box::new(context)).cast()) };
-        STATUS_OK
+        match try_box_raw(context) {
+            Ok(pointer) => {
+                unsafe { output_context.write(pointer.cast()) };
+                STATUS_OK
+            }
+            Err(_context) => STATUS_BACKEND_FAILURE,
+        }
+    }
+
+    /// Exercise real VkBuffer allocation, mapped writes/flush/readback, fragmented
+    /// suballocation reuse and pool reclamation on the active renderer VkDevice.
+    /// The probe refuses to run while a prepared or submitted GPU workload exists.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_run_reclamation_test(
+        raw_context: *mut c_void,
+        output: *mut PeanutsRustGpuMemoryReclamationReport,
+    ) -> i32 {
+        if output.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        unsafe { output.write(PeanutsRustGpuMemoryReclamationReport::default()) };
+        if raw_context.is_null() {
+            unsafe {
+                (*output).abi_version = RUST_GPU_MEMORY_RECLAMATION_ABI_VERSION;
+                (*output).status = STATUS_INVALID_ARGUMENT;
+            }
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        let manager = &context.manager;
+        let baseline = manager.stats();
+        if baseline.prepared_submission_count != 0
+            || baseline.submitted_resource_references != 0
+        {
+            unsafe {
+                (*output).abi_version = RUST_GPU_MEMORY_RECLAMATION_ABI_VERSION;
+                (*output).status = STATUS_CONTEXT_BUSY;
+            }
+            return STATUS_CONTEXT_BUSY;
+        }
+        let Some(pool_before) = manager.backing_pool_stats() else {
+            unsafe {
+                (*output).abi_version = RUST_GPU_MEMORY_RECLAMATION_ABI_VERSION;
+                (*output).status = STATUS_BACKEND_FAILURE;
+            }
+            return STATUS_BACKEND_FAILURE;
+        };
+
+        const INITIAL_COUNT: usize = 8;
+        const REPLACEMENT_COUNT: usize = 4;
+        const INITIAL_SIZE: u64 = 16 * 1024;
+        const REPLACEMENT_SIZE: u64 = 8 * 1024;
+        const ALIGNMENT: u64 = 256;
+        let mut allocations: Vec<Option<(crate::parallel_runtime_contracts::GpuAllocationIdentity, u64)>> =
+            Vec::new();
+        if allocations.try_reserve_exact(INITIAL_COUNT).is_err() {
+            unsafe {
+                (*output).abi_version = RUST_GPU_MEMORY_RECLAMATION_ABI_VERSION;
+                (*output).status = STATUS_BACKEND_FAILURE;
+            }
+            return STATUS_BACKEND_FAILURE;
+        }
+
+        let mut peak_pool = pool_before;
+        let mut operation_status = STATUS_OK;
+        let operation = (|| -> Result<(), i32> {
+            for index in 0..INITIAL_COUNT {
+                let identity = manager.allocate(
+                    INITIAL_SIZE, ALIGNMENT, ResourceAccess::ReadWrite,
+                ).map_err(|_| STATUS_BACKEND_FAILURE)?;
+                allocations.push(Some((identity, INITIAL_SIZE)));
+                let payload = [0x30u8.wrapping_add(index as u8); 64];
+                manager.write_cpu(identity, 0, &payload)
+                    .map_err(|_| STATUS_BACKEND_FAILURE)?;
+                manager.flush_cpu_writes(identity, 0, payload.len() as u64)
+                    .map_err(|_| STATUS_BACKEND_FAILURE)?;
+                let readback = manager.read_cpu(identity, 0, payload.len())
+                    .map_err(|_| STATUS_BACKEND_FAILURE)?;
+                if readback.as_slice() != payload.as_slice() {
+                    return Err(STATUS_BACKEND_FAILURE);
+                }
+                let (handle, native_size) = manager.require_native_resource_info(identity)
+                    .map_err(|_| STATUS_BACKEND_FAILURE)?;
+                if handle == 0 || native_size < INITIAL_SIZE {
+                    return Err(STATUS_BACKEND_FAILURE);
+                }
+                if let Some(stats) = manager.backing_pool_stats() {
+                    peak_pool.block_count = peak_pool.block_count.max(stats.block_count);
+                    peak_pool.allocated_bytes = peak_pool.allocated_bytes.max(stats.allocated_bytes);
+                }
+            }
+
+            // Free alternating extents to create holes, then allocate smaller
+            // extents that must reuse the fragmented pool partition.
+            for index in (1..INITIAL_COUNT).step_by(2) {
+                if let Some((identity, _)) = allocations[index].take() {
+                    manager.release(identity).map_err(|_| STATUS_BACKEND_FAILURE)?;
+                }
+            }
+
+            for index in 0..REPLACEMENT_COUNT {
+                let identity = manager.allocate(
+                    REPLACEMENT_SIZE, ALIGNMENT, ResourceAccess::ReadWrite,
+                ).map_err(|_| STATUS_BACKEND_FAILURE)?;
+                allocations[1 + index * 2] = Some((identity, REPLACEMENT_SIZE));
+                let payload = [0xA0u8.wrapping_add(index as u8); 32];
+                manager.write_cpu(identity, 0, &payload)
+                    .map_err(|_| STATUS_BACKEND_FAILURE)?;
+                manager.flush_cpu_writes(identity, 0, payload.len() as u64)
+                    .map_err(|_| STATUS_BACKEND_FAILURE)?;
+                let readback = manager.read_cpu(identity, 0, payload.len())
+                    .map_err(|_| STATUS_BACKEND_FAILURE)?;
+                if readback.as_slice() != payload.as_slice() {
+                    return Err(STATUS_BACKEND_FAILURE);
+                }
+                let (handle, native_size) = manager.require_native_resource_info(identity)
+                    .map_err(|_| STATUS_BACKEND_FAILURE)?;
+                if handle == 0 || native_size < REPLACEMENT_SIZE {
+                    return Err(STATUS_BACKEND_FAILURE);
+                }
+                if let Some(stats) = manager.backing_pool_stats() {
+                    peak_pool.block_count = peak_pool.block_count.max(stats.block_count);
+                    peak_pool.allocated_bytes = peak_pool.allocated_bytes.max(stats.allocated_bytes);
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(status) = operation {
+            operation_status = status;
+        }
+
+        let mut cleanup_ok = true;
+        for allocation in allocations.iter_mut() {
+            if let Some((identity, _)) = allocation.take() {
+                if manager.release(identity).is_err() {
+                    cleanup_ok = false;
+                }
+            }
+        }
+        let after = manager.stats();
+        let pool_after = manager.backing_pool_stats().unwrap_or_default();
+        if !cleanup_ok
+            || after.allocation_count != baseline.allocation_count
+            || after.used_bytes != baseline.used_bytes
+            || after.prepared_submission_count != baseline.prepared_submission_count
+            || after.submitted_resource_references != baseline.submitted_resource_references
+            || pool_after.block_count != pool_before.block_count
+            || pool_after.allocated_bytes != pool_before.allocated_bytes
+            || pool_after.idle_block_count != pool_before.idle_block_count
+        {
+            operation_status = STATUS_BACKEND_FAILURE;
+        }
+
+        let report = PeanutsRustGpuMemoryReclamationReport {
+            abi_version: RUST_GPU_MEMORY_RECLAMATION_ABI_VERSION,
+            status: operation_status,
+            allocations_tested: (INITIAL_COUNT + REPLACEMENT_COUNT) as u32,
+            pool_blocks_before: u32::try_from(pool_before.block_count).unwrap_or(u32::MAX),
+            peak_pool_blocks: u32::try_from(peak_pool.block_count).unwrap_or(u32::MAX),
+            pool_blocks_after: u32::try_from(pool_after.block_count).unwrap_or(u32::MAX),
+            pool_bytes_before: pool_before.allocated_bytes,
+            peak_pool_bytes: peak_pool.allocated_bytes,
+            pool_bytes_after: pool_after.allocated_bytes,
+            live_bytes_before: baseline.used_bytes,
+            live_bytes_after: after.used_bytes,
+        };
+        unsafe { output.write(report) };
+        operation_status
     }
 
     /// Upload immutable snapshot bytes into a Rust-owned VkBuffer allocated

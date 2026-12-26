@@ -74,6 +74,12 @@ pub trait GpuMemoryBackend: Send + Sync {
     fn native_resource_info(&self, _backing: &Self::Backing) -> Option<(u64, u64)> {
         None
     }
+
+    /// Physical backend pool metrics, when the backend supports shared blocks.
+    /// These do not replace logical live-byte accounting.
+    fn backing_pool_stats(&self) -> Option<GpuBackingPoolStats> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,6 +107,13 @@ pub enum GpuMemoryError<E: Copy + Debug + Eq + PartialEq> {
     VramAccounting(i32),
     MetadataAllocationFailure,
     Backend(E),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GpuBackingPoolStats {
+    pub block_count: usize,
+    pub allocated_bytes: u64,
+    pub idle_block_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -855,6 +868,10 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         let _ = self.vram.forget(accounting_id);
         self.backend.release(removed.backing);
         Ok(())
+    }
+
+    pub fn backing_pool_stats(&self) -> Option<GpuBackingPoolStats> {
+        self.backend.backing_pool_stats()
     }
 
     pub fn stats(&self) -> GpuMemoryStats {

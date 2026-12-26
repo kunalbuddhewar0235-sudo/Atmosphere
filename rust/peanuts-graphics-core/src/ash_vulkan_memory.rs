@@ -21,7 +21,9 @@ use std::sync::atomic::{fence, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::tegra_gpu_address_space::{GpuAddressSpaceError, TegraGpuAddressSpace};
-use crate::tegra_gpu_memory::{GpuMemoryBackend, TegraGpuMemoryManager};
+use crate::tegra_gpu_memory::{
+    GpuBackingPoolStats, GpuMemoryBackend, TegraGpuMemoryManager,
+};
 
 /// Fallibly allocated shared ownership for Vulkan memory blocks.
 struct FallibleArcInner<T> {
@@ -1068,6 +1070,22 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         // expose the atom/alignment-padded reserved range, not just Vulkan's
         // raw buffer requirement size.
         Some((backing.buffer.as_raw(), backing.reserved_size))
+    }
+
+    fn backing_pool_stats(&self) -> Option<GpuBackingPoolStats> {
+        let pool = lock_recover(&self.pool_blocks);
+        let mut stats = GpuBackingPoolStats {
+            block_count: pool.len(),
+            allocated_bytes: 0,
+            idle_block_count: 0,
+        };
+        for block in pool.iter() {
+            stats.allocated_bytes = stats.allocated_bytes.saturating_add(block.allocation_size);
+            if block.is_completely_free() {
+                stats.idle_block_count += 1;
+            }
+        }
+        Some(stats)
     }
 
     fn cpu_write(
