@@ -1407,7 +1407,7 @@ mod tests {
         metadata: &crate::npdm::AuthenticatedNpdmMetadata,
         resources: &mut GuestThreadResourceManager,
     ) -> (GuestProcessSession, u32, u64) {
-        let mut code = vec![NOP; 0x40 / 4];
+        let mut code = [NOP; 0x40 / 4];
         code[0] = svc(HorizonSvcId::StartThread as u16);
         code[0x20 / 4] = svc(HorizonSvcId::ExitThread as u16);
         let code_bytes = code.iter()
