@@ -1383,3 +1383,52 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_extractControlMetadataFro
         return nullptr;
     }
 }
+
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_mountAuthenticatedTitleSessionBktrUpdateFromPfs0(
+    JNIEnv* env, jobject, jlong sessionHandle, jint baseFileDescriptor,
+    jint updateFileDescriptor, jbyteArray prodKeysArray, jbyteArray titleKeysArray,
+    jint programIdOffset) {
+    try {
+        if (sessionHandle <= 0 || baseFileDescriptor < 0 || updateFileDescriptor < 0 ||
+            programIdOffset < 0 || programIdOffset > 255) {
+            return makeJsonString(env, createFailureJson(-1, "mountBktrUpdateArguments"));
+        }
+
+        ZeroizingByteVector prodKeys;
+        ZeroizingByteVector titleKeys;
+        const char* keyFailure = "invalidKeys";
+        if (!copyJavaBytes(env, prodKeysArray, prodKeys, true, &keyFailure) ||
+            !copyJavaBytes(env, titleKeysArray, titleKeys, false, &keyFailure)) {
+            return makeJsonString(env,
+                std::string("{\"ok\":false,\"stage\":\"mountBktrUpdateKeys\",\"error\":\"")
+                + keyFailure + "\"}");
+        }
+
+        ScopedFd ownedBaseFd(::dup(baseFileDescriptor));
+        ScopedFd ownedUpdateFd(::dup(updateFileDescriptor));
+        if (ownedBaseFd.get() < 0 || ownedUpdateFd.get() < 0) {
+            return makeJsonString(env, createFailureJson(-2, "mountBktrUpdateDescriptor"));
+        }
+
+        const std::int32_t status = peanuts_title_session_mount_bktr_update_from_pfs0_owned_fds(
+            static_cast<std::uint64_t>(sessionHandle),
+            ownedBaseFd.release(),
+            ownedUpdateFd.release(),
+            prodKeys.bytes.data(), prodKeys.bytes.size(),
+            titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+            titleKeys.bytes.size(),
+            static_cast<std::uint32_t>(programIdOffset));
+        if (status != 0) {
+            return makeJsonString(env, createFailureJson(status, "mountAuthenticatedBktrUpdate"));
+        }
+        return makeJsonString(env,
+            R"({"ok":true,"stage":"authenticatedBktrUpdateMount","status":0})");
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"mountAuthenticatedBktrUpdate","error":"nativeException"})");
+    }
+}
+
