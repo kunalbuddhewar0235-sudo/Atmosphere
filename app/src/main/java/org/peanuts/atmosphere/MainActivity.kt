@@ -40,6 +40,7 @@ import org.peanuts.atmosphere.runtime.OperationGeneration
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
 import org.peanuts.atmosphere.ui.GameLibraryItem
+import org.peanuts.atmosphere.ui.GameLibraryStore
 import org.peanuts.atmosphere.ui.SwitchHomeActions
 import org.peanuts.atmosphere.ui.SwitchHomeState
 import org.peanuts.atmosphere.ui.SwitchHomeView
@@ -1008,6 +1009,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   updateLibraryTreeUri=restoreLibraryTreeUri(packagePrefs,UPDATE_FOLDER_URI_KEY)
   dlcLibraryTreeUri=restoreLibraryTreeUri(packagePrefs,DLC_FOLDER_URI_KEY)
+  // The private cache is only a fast, non-launchable presentation snapshot.
+  // Tree permissions remain authoritative and the scanner re-verifies CNMT.
+  if(gameLibraryTreeUri!=null||updateLibraryTreeUri!=null||dlcLibraryTreeUri!=null){
+   folderGames=GameLibraryStore.load(applicationContext)
+  }else{
+   folderGames=emptyList()
+   GameLibraryStore.clear(applicationContext)
+  }
   selectedPackageUri?.let{uri->
    val meta=queryDocumentMeta(uri)
    selectedPackageDisplayName=meta.first
@@ -7458,6 +7467,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     if(!deduped.containsKey(sig))deduped[sig]=item
    }
    val found=deduped.values.toList()
+   runCatching{GameLibraryStore.save(applicationContext,found)}
+    .onFailure{PeanutsLogStore.warn("Could not persist game library index: ${it.javaClass.simpleName}")}
    updatesDlcSummary=buildString{
     append("Indexed: $totalUpdates verified update version(s), $totalDlc distinct verified DLC title(s)")
     if(orphanedUpdates>0||orphanedDlc>0)append(" · unpaired: $orphanedUpdates update(s), $orphanedDlc DLC package(s)")
