@@ -68,6 +68,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var selectedModFolderUri: Uri? = null
  @Volatile private var selectedModFolderTitleId: String = ""
  @Volatile private var pendingModFolderTitleId: String = ""
+ @Volatile private var selectedCheatFileUri: Uri? = null
+ @Volatile private var selectedCheatFileTitleId: String = ""
+ @Volatile private var pendingCheatFileTitleId: String = ""
  @Volatile private var gameFolderLabel: String = ""
  @Volatile private var folderGames: List<GameLibraryItem> = emptyList()
  @Volatile private var selectedPackageDisplayName: String = ""
@@ -2553,6 +2556,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    },
    onSelectModFolder={game->openModFolderPicker(game)},
    onClearModFolder={game->clearModFolderForGame(game)},
+   onSelectCheatFile={game->openCheatFilePicker(game)},
+   onClearCheatFile={game->clearCheatFileForGame(game)},
    onSelectPackage={
     val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
      addCategory(Intent.CATEGORY_OPENABLE)
@@ -4473,6 +4478,7 @@ private fun saveActivityLifecycleReport(){
  private fun startAuthenticatedTitleSession(){
   val packageUri=selectedPackageUri
   val keysUri=selectedHeaderKeysUri
+  val cheatFileUri=selectedCheatFileUri
   if(packageUri==null){
    authenticatedTitleSessionStatus.text="Select an NSP or XCI game package first."
    return
@@ -4811,6 +4817,11 @@ private fun saveActivityLifecycleReport(){
   selectedModFolderUri=if(titleId.isNotBlank()){
    val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
    restoreLibraryTreeUri(prefs,modFolderPrefsKey(titleId))
+  }else null
+  selectedCheatFileTitleId=titleId
+  selectedCheatFileUri=if(titleId.isNotBlank()){
+   val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
+   restoreLibraryTreeUri(prefs,cheatFilePrefsKey(titleId))
   }else null
   val uri=Uri.parse(game.uri)
   selectedPackageUri=uri
