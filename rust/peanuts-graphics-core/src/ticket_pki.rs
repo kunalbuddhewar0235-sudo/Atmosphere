@@ -577,7 +577,7 @@ mod tests {
                 _ => panic!("invalid test hex"),
             }
         }
-        value.as_bytes().chunks_exact(2)
+        value.as_bytes().as_chunks::<2>().0.iter()
             .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
             .collect()
     }
