@@ -776,8 +776,12 @@ bool GuestBufferCache::acquire(
                     } else {
                         ++lifetime->rustReleaseFailures;
                         try {
-                            lifetime->orphanedRustAllocations.emplace_back(
-                                resource->rustAllocation, allocationId);
+                            lifetime->orphanedRustAllocations.push_back({
+                                resource->rustAllocation,
+                                allocationId,
+                                resource->titleSessionHandle,
+                                resource->applicationPoolLeaseHandle,
+                            });
                         } catch (const std::bad_alloc&) {
                             // Preserve the accounting pin; the context will be
                             // abandoned at VkDevice teardown if retry metadata
@@ -810,6 +814,13 @@ bool GuestBufferCache::acquire(
             (void)manager->forget(allocationId);
         } else {
             (void)manager->setPinned(allocationId, true);
+        }
+        if ((safelyReleased || deviceAlreadyRetired) &&
+            resource->titleSessionHandle != 0 &&
+            resource->applicationPoolLeaseHandle != 0) {
+            (void)peanuts_title_session_release_memory_pool_lease(
+                resource->titleSessionHandle,
+                resource->applicationPoolLeaseHandle);
         }
         delete resource;
     };
@@ -949,8 +960,12 @@ bool GuestBufferCache::acquireLeaseInternal(
                     } else {
                         ++lifetime->rustReleaseFailures;
                         try {
-                            lifetime->orphanedRustAllocations.emplace_back(
-                                resource->rustAllocation, allocationId);
+                            lifetime->orphanedRustAllocations.push_back({
+                                resource->rustAllocation,
+                                allocationId,
+                                resource->titleSessionHandle,
+                                resource->applicationPoolLeaseHandle,
+                            });
                         } catch (const std::bad_alloc&) {
                             // Preserve the accounting pin; the context will be
                             // abandoned at VkDevice teardown if retry metadata
@@ -983,6 +998,13 @@ bool GuestBufferCache::acquireLeaseInternal(
             (void)manager->forget(allocationId);
         } else {
             (void)manager->setPinned(allocationId, true);
+        }
+        if ((safelyReleased || deviceAlreadyRetired) &&
+            resource->titleSessionHandle != 0 &&
+            resource->applicationPoolLeaseHandle != 0) {
+            (void)peanuts_title_session_release_memory_pool_lease(
+                resource->titleSessionHandle,
+                resource->applicationPoolLeaseHandle);
         }
         delete resource;
     };
