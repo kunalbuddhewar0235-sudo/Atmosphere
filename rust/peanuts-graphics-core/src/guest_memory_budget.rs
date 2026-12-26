@@ -85,7 +85,7 @@ pub const fn switch_standard_applet_pool_bytes(ktrace_enabled: bool) -> u64 {
 }
 
 /// Minimum accepted resident backing budget for starting a title.
-pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 /// Minimum Android host headroom; this is an Android safety policy, not a Switch constant.
 pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = 768 * 1024 * 1024;
 /// Maximum normal-device proportional host reserve; Android policy, not a Switch constant.
@@ -187,7 +187,7 @@ pub fn abi_self_check() -> bool {
         && SWITCH_PAGE_HEAP_BLOCK_SIZES_BYTES
             == [4096, 64 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024,
                 32 * 1024 * 1024, 512 * 1024 * 1024, 1024 * 1024 * 1024]
-        && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 64 * 1024 * 1024
+        && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 128 * 1024 * 1024
         && MINIMUM_HOST_HEADROOM_BYTES == 768 * 1024 * 1024
         && MAXIMUM_HOST_RESERVE_BYTES == 1024 * 1024 * 1024
         && crate::memory_pools::abi_self_check()
