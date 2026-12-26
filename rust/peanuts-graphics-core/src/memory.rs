@@ -5,7 +5,9 @@
 //! submission has completed, then destroy the object and call `forget`. This keeps
 //! Vulkan lifetime rules on the side that owns VkDevice and submission fences.
 
-use std::collections::BTreeMap;
+use std::alloc::{alloc, Layout};
+use std::collections::HashMap;
+use std::ptr::NonNull;
 use std::sync::{Mutex, MutexGuard};
 
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 1_395_864_371; // 1.3 GiB
@@ -20,6 +22,28 @@ pub const STATUS_DUPLICATE_ID: i32 = -2;
 pub const STATUS_NOT_FOUND: i32 = -3;
 pub const STATUS_HARD_CAP_EXCEEDED: i32 = -4;
 pub const STATUS_UNSAFE_EVICTION: i32 = -5;
+pub const STATUS_ALLOCATION_FAILURE: i32 = -6;
+
+fn try_heap_value_with<T>(
+    value: T,
+    allocate: impl FnOnce(Layout) -> *mut u8,
+) -> Result<NonNull<T>, T> {
+    let layout = Layout::new::<T>();
+    let Some(pointer) = NonNull::new(allocate(layout).cast::<T>()) else {
+        return Err(value);
+    };
+    // SAFETY: pointer is a fresh, correctly aligned allocation of Layout::new::<T>().
+    unsafe { pointer.as_ptr().write(value) };
+    Ok(pointer)
+}
+
+fn try_heap_value<T>(value: T) -> Result<NonNull<T>, T> {
+    try_heap_value_with(value, |layout| unsafe { alloc(layout) })
+}
+
+fn reserve_vec<T>(values: &mut Vec<T>, additional: usize) -> Result<(), ()> {
+    values.try_reserve(additional).map_err(|_| ())
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MemoryStats {
@@ -36,6 +60,9 @@ pub struct EvictionPlan {
     pub soft_pressure: bool,
     pub reaches_soft_limit: bool,
     pub hard_limit_blocked: bool,
+    /// True when the planner could not allocate its output metadata. No
+    /// allocations are removed or accounting values changed in this case.
+    pub allocation_failure: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,7 +80,7 @@ struct State {
     next_touch: u64,
     // Zero is the exhausted sentinel. IDs are never wrapped or reused.
     next_allocation_id: u64,
-    allocations: BTreeMap<u64, Allocation>,
+    allocations: HashMap<u64, Allocation>,
 }
 
 pub struct VramManager {
@@ -75,7 +102,7 @@ impl VramManager {
                 used_bytes: 0,
                 next_touch: 1,
                 next_allocation_id: 1,
-                allocations: BTreeMap::new(),
+                allocations: HashMap::new(),
             }),
         })
     }
@@ -106,18 +133,17 @@ impl VramManager {
 
     fn next_touch(state: &mut State) -> u64 {
         if state.next_touch == u64::MAX {
-            let mut order: Vec<(u64, u64)> = state
-                .allocations
-                .iter()
-                .map(|(&id, allocation)| (allocation.last_touch, id))
-                .collect();
-            order.sort_unstable();
-            for (index, (_, id)) in order.into_iter().enumerate() {
-                if let Some(allocation) = state.allocations.get_mut(&id) {
-                    allocation.last_touch = index as u64 + 1;
-                }
+            // Compress the logical clock in place. This keeps the relative
+            // recency order (ties are broken by allocation ID) without a
+            // temporary Vec or an allocation from inside the accounting lock.
+            for allocation in state.allocations.values_mut() {
+                allocation.last_touch >>= 1;
             }
-            state.next_touch = state.allocations.len() as u64 + 1;
+            let newest = state.allocations.values()
+                .map(|allocation| allocation.last_touch)
+                .max()
+                .unwrap_or(0);
+            state.next_touch = newest.saturating_add(1);
         }
         let touch = state.next_touch;
         state.next_touch += 1;
@@ -145,6 +171,11 @@ impl VramManager {
         };
         if new_used > state.budget_bytes {
             return STATUS_HARD_CAP_EXCEEDED;
+        }
+        // Reserve HashMap capacity before changing the ID/touch cursors.
+        // Once reserved, inserting this one new key cannot allocate.
+        if state.allocations.try_reserve(1).is_err() {
+            return STATUS_ALLOCATION_FAILURE;
         }
         // Explicitly tracked IDs may come from callers that do not use
         // allocate_id(). Advance the cursor past them so a later forget()
@@ -233,15 +264,23 @@ impl VramManager {
         // Evict back to the soft watermark even when admission crosses the
         // hard cap. Stopping at the hard cap would leave avoidable pressure.
         let target = state.soft_limit_bytes;
-        let mut candidates: Vec<(u64, u64, u64)> = state
-            .allocations
-            .iter()
-            .filter_map(|(&id, allocation)| {
-                (!allocation.pinned
-                    && allocation.last_use_serial <= completed_submission_serial)
-                    .then_some((allocation.last_touch, id, allocation.bytes))
-            })
-            .collect();
+        let eligible_count = state.allocations.values().filter(|allocation| {
+            !allocation.pinned && allocation.last_use_serial <= completed_submission_serial
+        }).count();
+        let mut candidates: Vec<(u64, u64, u64)> = Vec::new();
+        if candidates.try_reserve_exact(eligible_count).is_err() {
+            return EvictionPlan {
+                projected_after_bytes: projected,
+                soft_pressure: true,
+                allocation_failure: true,
+                ..EvictionPlan::default()
+            };
+        }
+        for (&id, allocation) in &state.allocations {
+            if !allocation.pinned && allocation.last_use_serial <= completed_submission_serial {
+                candidates.push((allocation.last_touch, id, allocation.bytes));
+            }
+        }
         candidates.sort_unstable_by_key(|&(touch, id, _)| (touch, id));
 
         let mut plan = EvictionPlan {
@@ -249,6 +288,10 @@ impl VramManager {
             soft_pressure: true,
             ..EvictionPlan::default()
         };
+        if plan.allocation_ids.try_reserve_exact(eligible_count).is_err() {
+            plan.allocation_failure = true;
+            return plan;
+        }
         for (_, id, bytes) in candidates {
             if plan.projected_after_bytes <= target {
                 break;
@@ -281,16 +324,24 @@ impl VramManager {
         if state.used_bytes <= target {
             return plan;
         }
-        let mut candidates: Vec<(u64, u64, u64)> = state
-            .allocations
-            .iter()
-            .filter_map(|(&id, allocation)| {
-                (!allocation.pinned
-                    && allocation.last_use_serial <= completed_submission_serial)
-                    .then_some((allocation.last_touch, id, allocation.bytes))
-            })
-            .collect();
+        let eligible_count = state.allocations.values().filter(|allocation| {
+            !allocation.pinned && allocation.last_use_serial <= completed_submission_serial
+        }).count();
+        let mut candidates: Vec<(u64, u64, u64)> = Vec::new();
+        if candidates.try_reserve_exact(eligible_count).is_err() {
+            plan.allocation_failure = true;
+            return plan;
+        }
+        for (&id, allocation) in &state.allocations {
+            if !allocation.pinned && allocation.last_use_serial <= completed_submission_serial {
+                candidates.push((allocation.last_touch, id, allocation.bytes));
+            }
+        }
         candidates.sort_unstable_by_key(|&(touch, id, _)| (touch, id));
+        if plan.allocation_ids.try_reserve_exact(eligible_count).is_err() {
+            plan.allocation_failure = true;
+            return plan;
+        }
         for (_, id, bytes) in candidates {
             if plan.projected_after_bytes <= target {
                 break;
@@ -388,7 +439,10 @@ pub extern "C" fn peanuts_vram_manager_create(
     let Some(manager) = VramManager::new(budget, percentage) else {
         return core::ptr::null_mut();
     };
-    Box::into_raw(Box::new(VramManagerOpaque { manager }))
+    match try_heap_value(VramManagerOpaque { manager }) {
+        Ok(pointer) => pointer.as_ptr(),
+        Err(_value) => core::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -745,5 +799,43 @@ mod tests {
             assert_eq!(flags & 1, 1);
             peanuts_vram_manager_destroy(manager);
         }
+    }
+
+    #[test]
+    fn fallible_ffi_owner_returns_value_when_allocation_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct DropProbe<'a>(&'a AtomicBool);
+        impl Drop for DropProbe<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+        }
+        let dropped = AtomicBool::new(false);
+        let result = try_heap_value_with(DropProbe(&dropped), |_layout| core::ptr::null_mut());
+        let value = match result {
+            Ok(_) => panic!("injected allocation failure unexpectedly succeeded"),
+            Err(value) => value,
+        };
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(value);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn touch_clock_compaction_is_allocation_free_and_preserves_lru_order() {
+        let manager = VramManager::new(100, 80).unwrap();
+        assert_eq!(manager.track(10, 1, 0, false), STATUS_OK);
+        assert_eq!(manager.track(20, 1, 0, false), STATUS_OK);
+        assert_eq!(manager.track(30, 1, 0, false), STATUS_OK);
+        {
+            let mut state = manager.lock();
+            state.allocations.get_mut(&10).unwrap().last_touch = 9;
+            state.allocations.get_mut(&20).unwrap().last_touch = 4;
+            state.allocations.get_mut(&30).unwrap().last_touch = 6;
+            state.next_touch = u64::MAX;
+        }
+        assert_eq!(manager.track(40, 1, 0, false), STATUS_OK);
+        let state = manager.lock();
+        assert!(state.allocations[&20].last_touch < state.allocations[&30].last_touch);
+        assert!(state.allocations[&30].last_touch < state.allocations[&10].last_touch);
+        assert!(state.allocations[&10].last_touch < state.allocations[&40].last_touch);
     }
 }
