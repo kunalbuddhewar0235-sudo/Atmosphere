@@ -383,7 +383,7 @@ impl MemoryPoolManager {
         }
         let mut state = self.lock();
         let index = MemoryPoolKind::Application.index();
-        state.limits[index] = requested_bytes.max(state.used[index]).max(MEMORY_POOL_PAGE_SIZE);
+        state.limits[index] = requested_bytes.max(state.used[index]);
         Ok(state.snapshot())
     }
     /// Change limits after a new Android sample. Existing leases are never
