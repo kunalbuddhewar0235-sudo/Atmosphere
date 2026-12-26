@@ -54,7 +54,6 @@ pub enum VulkanShaderModuleError {
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe fn create_vulkan_shader_module(
     device: VkDevice,
     create_shader_module: PfnVkCreateShaderModule,
@@ -105,7 +104,6 @@ pub unsafe fn create_vulkan_shader_module(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe fn destroy_vulkan_shader_module(
     device: VkDevice,
     destroy_shader_module: PfnVkDestroyShaderModule,
