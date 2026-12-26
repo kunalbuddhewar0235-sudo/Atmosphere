@@ -172,6 +172,8 @@ fn verify_program_nca<'source>(
 /// Sign1. It is private to this crate for synthetic unit tests and diagnostics;
 /// production callers must use load_program_nso_from_verified_title.
 #[cfg(test)]
+// Test-only legacy loader exposes the full explicit integrity and loader fixture inputs.
+#[allow(clippy::too_many_arguments)]
 fn load_program_nso_from_integrity_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
