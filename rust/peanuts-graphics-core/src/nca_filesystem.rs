@@ -10,6 +10,8 @@
 //! title-key material. It does not derive platform keys from PRODINFO.
 
 use zeroize::Zeroize;
+use core::ops::Deref;
+use crate::memory_pools::{reserve_active_memory_pool, MemoryPoolKind, MemoryPoolLease};
 
 use crate::{
     cnmt_catalog::CnmtHashMatchedNcaEntry,
@@ -211,21 +213,32 @@ fn format_rights_id_hex(rights_id: &[u8; 16]) -> String {
     out
 }
 
+struct PoolTrackedNcaMetadataBytes {
+    bytes: Vec<u8>,
+    _pool_lease: Option<MemoryPoolLease>,
+}
+
+impl Deref for PoolTrackedNcaMetadataBytes {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target { &self.bytes }
+}
+
 fn read_bounded_pfs0_entry(
     package: &Pfs0Archive<'_>,
     name: &str,
     max_bytes: usize,
-) -> Option<Vec<u8>> {
+) -> Option<PoolTrackedNcaMetadataBytes> {
     let src = package.entry_source(name).ok()?;
     let len = usize::try_from(src.len()).ok()?;
     if len == 0 || len > max_bytes {
         return None;
     }
+    let pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, len as u64).ok()?;
     let mut buf = Vec::new();
     buf.try_reserve_exact(len).ok()?;
     buf.resize(len, 0);
     src.read_exact_at(0, &mut buf, src.len()).ok()?;
-    Some(buf)
+    Some(PoolTrackedNcaMetadataBytes { bytes: buf, _pool_lease: pool_lease })
 }
 
 /// Resolve a Rights-ID AES-CTR content key from user-supplied `title.keys`

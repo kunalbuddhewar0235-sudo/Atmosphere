@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use crate::memory_pools::{reserve_active_memory_pool, resize_active_memory_pool_lease, MemoryPoolKind, MemoryPoolLease};
 
 use crate::romfs::{
     RomFsDirEntry, RomFsEntryType, RomFsError, RomFsFileHandle, RomFsReader,
@@ -28,6 +29,8 @@ pub struct DirectoryEntry {
     pub name: String,
     pub entry_type: EntryType,
     pub file_size: u64,
+    /// Retains the System-pool charge for names and their owning listing maps.
+    pub _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -129,20 +132,53 @@ impl LayeredFileSystem {
         if effective == EntryType::File { return Err(LayeredFsError::NotDirectory); }
 
         let mut merged: BTreeMap<String, DirectoryEntry> = BTreeMap::new();
+        let mut merge_lease: Option<MemoryPoolLease> = None;
+        let mut merged_charge_bytes = 0u64;
         for layer in &self.layers {
             if layer.entry_type(&path)? != Some(EntryType::Directory) { continue; }
             let entries = layer.read_directory(&path)?.ok_or(LayeredFsError::Io)?;
             for entry in entries {
                 validate_entry_name(&entry.name)?;
                 match merged.get(&entry.name) {
-                    None => { merged.insert(entry.name.clone(), entry); }
+                    None => {
+                        let entry_charge = u64::try_from(
+                            entry.name.capacity()
+                                .saturating_add(core::mem::size_of::<DirectoryEntry>() + 64)
+                        ).map_err(|_| LayeredFsError::Io)?;
+                        merged_charge_bytes = merged_charge_bytes
+                            .checked_add(entry_charge)
+                            .ok_or(LayeredFsError::Io)?;
+                        resize_active_memory_pool_lease(
+                            &mut merge_lease,
+                            MemoryPoolKind::System,
+                            merged_charge_bytes,
+                        ).map_err(|_| LayeredFsError::Io)?;
+                        merged.insert(entry.name.clone(), entry);
+                    }
                     Some(existing) if existing.entry_type == EntryType::Directory
                         && entry.entry_type == EntryType::Directory => {}
                     Some(_) => {}
                 }
             }
         }
-        Ok(merged.into_values().collect())
+        let mut output: Vec<DirectoryEntry> = merged.into_values().collect();
+        let retained_bytes = output.capacity()
+            .checked_mul(core::mem::size_of::<DirectoryEntry>())
+            .and_then(|bytes| output.iter().try_fold(bytes, |total, entry| {
+                total.checked_add(entry.name.capacity())
+            }))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(LayeredFsError::Io)?;
+        resize_active_memory_pool_lease(
+            &mut merge_lease,
+            MemoryPoolKind::System,
+            retained_bytes,
+        ).map_err(|_| LayeredFsError::Io)?;
+        let shared_lease = merge_lease.map(Arc::new);
+        for entry in &mut output {
+            entry._pool_lease = shared_lease.clone();
+        }
+        Ok(output)
     }
 }
 
@@ -297,9 +333,24 @@ impl ReadOnlyLayer for DirectoryReadOnlyLayer {
                 name,
                 entry_type: if kind.is_file() { EntryType::File } else { EntryType::Directory },
                 file_size,
+                _pool_lease: None,
             });
         }
         output.sort_by(|a, b| a.name.cmp(&b.name));
+        let retained_bytes = output.capacity()
+            .checked_mul(core::mem::size_of::<DirectoryEntry>())
+            .and_then(|bytes| output.iter().try_fold(bytes, |total, entry| {
+                total.checked_add(entry.name.capacity())
+            }))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(LayeredFsError::Io)?;
+        let lease = if retained_bytes == 0 {
+            None
+        } else {
+            reserve_active_memory_pool(MemoryPoolKind::System, retained_bytes)
+                .map_err(|_| LayeredFsError::Io)?
+        }.map(Arc::new);
+        for entry in &mut output { entry._pool_lease = lease.clone(); }
         Ok(Some(output))
     }
 }
@@ -312,6 +363,7 @@ fn convert_romfs_entry(entry: RomFsDirEntry) -> DirectoryEntry {
             RomFsEntryType::Dir => EntryType::Directory,
         },
         file_size: entry.file_size,
+        _pool_lease: entry._pool_lease,
     }
 }
 
@@ -372,7 +424,7 @@ mod tests {
         for (path, bytes) in files { result.files.insert((*path).into(), Arc::new(bytes.to_vec())); }
         for (path, entries) in dirs {
             result.dirs.insert((*path).into(), entries.iter().map(|(name, kind)| DirectoryEntry {
-                name: (*name).into(), entry_type: *kind, file_size: 0,
+                name: (*name).into(), entry_type: *kind, file_size: 0, _pool_lease: None,
             }).collect());
         }
         Arc::new(result)

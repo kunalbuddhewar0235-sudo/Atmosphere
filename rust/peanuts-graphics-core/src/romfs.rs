@@ -7,6 +7,7 @@
 //! Layout follows public Switchbrew RomFS specification (no proprietary data).
 
 use std::sync::Arc;
+use crate::memory_pools::{reserve_active_memory_pool, MemoryPoolKind, MemoryPoolLease};
 
 pub const ROMFS_HEADER_SIZE: usize = 0x50;
 pub const ROMFS_ENTRY_EMPTY: u32 = u32::MAX;
@@ -46,6 +47,8 @@ pub struct RomFsDirEntry {
     pub name: String,
     pub entry_type: RomFsEntryType,
     pub file_size: u64,
+    /// Shared System-pool charge for the complete directory listing allocation.
+    pub _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -349,6 +352,16 @@ impl RomFsReader {
     }
 
     pub fn list_directory(&self, path: &str) -> Result<Vec<RomFsDirEntry>, RomFsError> {
+        // At most 4,096 children are traversed and each on-disk name is at
+        // most MAX_ROMFS_PATH_BYTES. Reserve before constructing path parts,
+        // names and the result vector, then shrink to the retained footprint.
+        let maximum_bytes = MAX_ROMFS_TRAVERSAL_STEPS
+            .checked_mul(core::mem::size_of::<RomFsDirEntry>() + MAX_ROMFS_PATH_BYTES)
+            .and_then(|bytes| bytes.checked_add(MAX_ROMFS_DEPTH * core::mem::size_of::<&str>()))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(RomFsError::LimitExceeded)?;
+        let mut pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, maximum_bytes)
+            .map_err(|_| RomFsError::SourceIo)?;
         let parts = Self::split_path(path)?;
         let mut dir_off = 0u32;
         for &seg in &parts {
@@ -358,6 +371,8 @@ impl RomFsReader {
         }
         let (_, mut child_dir, mut child_file, _, _) = self.read_dir_meta(dir_off)?;
         let mut entries = Vec::new();
+        entries.try_reserve_exact(MAX_ROMFS_TRAVERSAL_STEPS)
+            .map_err(|_| RomFsError::SourceIo)?;
         let mut steps = 0usize;
         while child_dir != ROMFS_ENTRY_EMPTY {
             steps += 1;
@@ -369,6 +384,7 @@ impl RomFsReader {
                 name,
                 entry_type: RomFsEntryType::Dir,
                 file_size: 0,
+                _pool_lease: None,
             });
             child_dir = sibling;
         }
@@ -382,8 +398,25 @@ impl RomFsReader {
                 name,
                 entry_type: RomFsEntryType::File,
                 file_size: data_size,
+                _pool_lease: None,
             });
             child_file = sibling;
+        }
+        let retained_bytes = entries.capacity()
+            .checked_mul(core::mem::size_of::<RomFsDirEntry>())
+            .and_then(|bytes| entries.iter().try_fold(bytes, |total, entry| {
+                total.checked_add(entry.name.capacity())
+            }))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(RomFsError::LimitExceeded)?;
+        if retained_bytes == 0 {
+            pool_lease.take();
+        } else if let Some(lease) = pool_lease.as_mut() {
+            lease.resize(retained_bytes).map_err(|_| RomFsError::SourceIo)?;
+        }
+        let shared_lease = pool_lease.map(Arc::new);
+        for entry in &mut entries {
+            entry._pool_lease = shared_lease.clone();
         }
         Ok(entries)
     }
