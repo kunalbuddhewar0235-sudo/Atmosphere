@@ -8,6 +8,7 @@
 
 namespace peanuts::vulkan {
 
+inline constexpr uint64_t kSwitchGuestDramLimitBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 inline constexpr uint32_t kDefaultVramSoftLimitPercent = 80;
 
 class VramMemoryManager {
