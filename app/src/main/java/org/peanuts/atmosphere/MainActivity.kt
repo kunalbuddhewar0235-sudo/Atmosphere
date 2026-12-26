@@ -4849,6 +4849,7 @@ private fun saveActivityLifecycleReport(){
    var prodKeys:ByteArray?=null
    var titleKeys:ByteArray?=null
    var createdHandle=0L
+   var updateMountStatus=""
    val errorMsg=try{
     val existing=NativeVulkanProbe.activeTitleSessionHandle()
     if(existing>0L)throw IllegalStateException("Another title session ($existing) is already active. Stop it before launching a new game.")
@@ -4887,7 +4888,6 @@ private fun saveActivityLifecycleReport(){
      ?:created.optLong("sessionHandle",0L)
     if(createdHandle<=0L)throw IllegalStateException("Rust returned an invalid session handle ($createdHandle).")
 
-    var updateMountStatus=""
     if(updatePackageUri!=null){
      if(normFmt=="PFS0"){
       val mountReport=contentResolver.openFileDescriptor(packageUri,"r")?.use{baseDescriptor->
@@ -7494,7 +7494,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
           val controlTitleId=control.getLong("titleId")
           if(controlTitleId==baseId){
            val iconBytes=control.getByteArray("iconBytes")
-           val iconFile=if(!iconBytes.isNullOrEmpty()){
+           val iconFile=if(iconBytes!=null&&iconBytes.isNotEmpty()){
             runCatching{
              GameLibraryStore.saveIcon(
               applicationContext,controlTitleId,control.getInt("titleVersion"),iconBytes
