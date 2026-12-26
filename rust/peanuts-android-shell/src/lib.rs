@@ -77,8 +77,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use peanuts_graphics_core::memory_pools::{
     application_cpu_backing_limit_bytes, application_gpu_backing_limit_bytes,
-    calculate_memory_pool_plan, MemoryPoolSample,
-    RENDERER_STAGING_RESERVE_BYTES,
+    calculate_memory_pool_plan, clear_active_memory_pools, configure_active_memory_pools,
+    MemoryPoolSample, RENDERER_STAGING_RESERVE_BYTES,
 };
 
 #[cfg(target_os = "android")]
@@ -317,6 +317,7 @@ pub extern "C" fn peanuts_android_shell_set_memory_pool_sample(
         SHELL_MEMORY_THRESHOLD_BYTES.store(0, Ordering::Release);
         SHELL_MEMORY_LOW.store(true, Ordering::Release);
         SHELL_MEMORY_LOW_RAM_DEVICE.store(false, Ordering::Release);
+        clear_active_memory_pools();
         return;
     }
     SHELL_MEMORY_TOTAL_BYTES.store(total_memory_bytes, Ordering::Release);
@@ -324,6 +325,15 @@ pub extern "C" fn peanuts_android_shell_set_memory_pool_sample(
     SHELL_MEMORY_THRESHOLD_BYTES.store(memory_threshold_bytes, Ordering::Release);
     SHELL_MEMORY_LOW.store(low_memory != 0, Ordering::Release);
     SHELL_MEMORY_LOW_RAM_DEVICE.store(low_ram_device != 0, Ordering::Release);
+    let plan = calculate_memory_pool_plan(current_memory_pool_sample(), true);
+    if plan.status == 0 {
+        if let Err(error) = configure_active_memory_pools(plan) {
+            push_shell_log(true, format!("Unable to configure strict memory pools: {error:?}"));
+            clear_active_memory_pools();
+        }
+    } else {
+        clear_active_memory_pools();
+    }
 }
 
 /// Configures the optional `libadrenotools` custom Vulkan loader entrypoint
@@ -985,6 +995,14 @@ fn release_owned_title_session(reason: Option<String>) {
 #[cfg(target_os = "android")]
 fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64) {
     let plan = calculate_memory_pool_plan(current_memory_pool_sample(), true);
+    if plan.status == 0 {
+        if let Err(error) = configure_active_memory_pools(plan) {
+            push_shell_log(true, format!("Unable to refresh strict memory pools: {error:?}"));
+            clear_active_memory_pools();
+        }
+    } else {
+        clear_active_memory_pools();
+    }
     let gpu_committed_bytes = gpu.guest_gpu_memory_used_bytes().unwrap_or(0);
     let requested_cpu = application_cpu_backing_limit_bytes(
         plan,

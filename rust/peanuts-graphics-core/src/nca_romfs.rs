@@ -600,6 +600,23 @@ impl RomFsSource for NcaRomFsSource {
         let data_idx = self.data_level_index();
         let block_size = self.ivfc.levels[data_idx].block_size;
         let block_order = self.ivfc.levels[data_idx].block_order;
+        // read_verified_block retains each parent IVFC block while verifying
+        // the child. Charge the full peak scratch footprint to a temporary
+        // System -> Application loan; RAII returns it on every exit.
+        let scratch_loan_bytes = self.ivfc.levels[..=data_idx]
+            .iter()
+            .try_fold(0u64, |total, level| total.checked_add(level.block_size))
+            .ok_or(RomFsError::ArithmeticOverflow)?;
+        if scratch_loan_bytes == 0
+            || scratch_loan_bytes > crate::memory_pools::TEMPORARY_BORROW_LIMIT_BYTES
+        {
+            return Err(RomFsError::ReadTooLarge);
+        }
+        let _temporary_scratch_loan = crate::memory_pools::borrow_active_memory_pool(
+            crate::memory_pools::MemoryPoolKind::System,
+            crate::memory_pools::MemoryPoolKind::Application,
+            scratch_loan_bytes,
+        ).map_err(|_| RomFsError::SourceIo)?;
         let mut scratch = Vec::new();
         let mut done = 0usize;
         while done < out.len() {

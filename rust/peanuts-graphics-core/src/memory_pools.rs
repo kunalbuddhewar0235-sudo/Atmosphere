@@ -10,7 +10,7 @@
 //! borrowing is RAII-scoped, is limited to Applet/System sources, and can never
 //! take bytes from the active Application pool.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub const MEMORY_POOL_PAGE_SIZE: u64 = 4096;
 pub const SWITCH_GUEST_DRAM_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -274,6 +274,62 @@ impl PoolState {
 #[derive(Clone, Debug)]
 pub struct MemoryPoolManager {
     state: Arc<Mutex<PoolState>>,
+}
+
+static ACTIVE_MEMORY_POOL_MANAGER: OnceLock<Mutex<Option<MemoryPoolManager>>> = OnceLock::new();
+
+fn active_memory_pool_manager_slot() -> &'static Mutex<Option<MemoryPoolManager>> {
+    ACTIVE_MEMORY_POOL_MANAGER.get_or_init(|| Mutex::new(None))
+}
+
+/// Configure the process-wide pool accountant from a fresh Android memory plan.
+/// Existing leases survive reconfiguration and continue to release against the
+/// old shared state; new operations use the newly configured pool limits.
+pub fn configure_active_memory_pools(
+    plan: MemoryPoolPlan,
+) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
+    if plan.status != MemoryPoolPlanStatus::Ready.code() {
+        clear_active_memory_pools();
+        return Err(MemoryPoolError::InvalidConfiguration);
+    }
+    let mut slot = active_memory_pool_manager_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(manager) = slot.as_ref() {
+        manager.reconfigure(plan)
+    } else {
+        let manager = MemoryPoolManager::new(plan)?;
+        let snapshot = manager.snapshot();
+        *slot = Some(manager);
+        Ok(snapshot)
+    }
+}
+
+/// Disable new temporary pool loans during invalid or low-memory samples.
+/// Outstanding leases retain their Arc and still release safely when dropped.
+pub fn clear_active_memory_pools() {
+    let mut slot = active_memory_pool_manager_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = None;
+}
+
+/// Temporarily borrow from the active process-wide pool manager. Ok(None)
+/// means the Android shell has not supplied a valid sample yet; an actual
+/// configured pool-limit violation is returned as an error.
+pub fn borrow_active_memory_pool(
+    source: MemoryPoolKind,
+    borrower: MemoryPoolKind,
+    bytes: u64,
+) -> Result<Option<TemporaryMemoryBorrow>, MemoryPoolError> {
+    let manager = active_memory_pool_manager_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .cloned();
+    manager
+        .map(|manager| manager.borrow_temporary(source, borrower, bytes))
+        .transpose()
 }
 
 impl MemoryPoolManager {
