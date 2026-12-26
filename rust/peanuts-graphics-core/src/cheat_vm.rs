@@ -954,10 +954,12 @@ mod tests {
     fn validates_atmosphere_extended_opcode_families() {
         // 0xC0 register conditional and 0xFF0 pause / 0xFF1 resume / 0xFFF
         // debug-log instructions must pass the same production validator.
+        // C0: one-byte comparison against a static value, followed by its
+        // matching conditional terminator. The extended debug-log uses R1.
         assert!(validate_cheat_program(&[
-            0xC0_00_00_00, 0x20_00_00_00, 0x02_00_00_00,
-            0xFF00_0000, 0xFF10_0000,
-            0xFFF0_0000,
+            0xC015_1400, 0x0000_0001, 0x2000_0000,
+            0x4001_0000, 0x0000_0000, 0x0000_0001,
+            0xFFF4_2411, 0xFF00_0000, 0xFF10_0000,
         ]).is_ok());
     }
 
@@ -1065,7 +1067,7 @@ mod tests {
         };
         let words = [
             0x4001_0000, 0, 0x1234_5678,
-            0xFFF4_2401,                // R1 -> log id 2
+            0xFFF4_2411,                // R1 -> log id 2
             0xFF00_0000,
             0xFF10_0000,
         ];
