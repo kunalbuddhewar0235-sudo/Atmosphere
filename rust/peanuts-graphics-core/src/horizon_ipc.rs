@@ -2699,6 +2699,8 @@ impl GuestIpcRuntime {
         Ok(reply)
     }
 
+    // NvDrv CMIF routing receives the request, mapping state and Maxwell executor separately.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_nvdrv_cmif(
         &mut self,
         process: &mut GuestProcessSession,
