@@ -408,7 +408,6 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
                 _ => NvDrvError::InvalidArgument,
             })?;
         let report = batch.report();
-        drop(batch);
         Ok(report)
     }
 }
@@ -942,9 +941,7 @@ impl NvHostAsGpuDevice {
             nvmap.map_count_delta(mapping.memory_handle, false)?;
         }
         if mapping.owns_reservation {
-            if let Err(error) = memory.free_gpu_va(gpu_va, mapping.pages, mapping.page_size) {
-                return Err(error);
-            }
+            memory.free_gpu_va(gpu_va, mapping.pages, mapping.page_size)?;
         }
         self.mappings.remove(index);
         Ok(input.to_vec())
@@ -1155,8 +1152,8 @@ impl NvHostGpuDevice {
             let window = &mut byte_scratch[..byte_count];
             memory.read_guest_gpu_memory(gpu_va, window)?;
             let start = words.len();
-            for chunk in window.chunks_exact(4) {
-                words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            for chunk in window.as_chunks::<4>().0 {
+                words.push(u32::from_le_bytes(*chunk));
             }
             ranges.push((start, word_count));
         }
@@ -1210,6 +1207,7 @@ impl NvHostGpuDevice {
     }
 }
 
+#[allow(clippy::enum_variant_names)] // Variant prefixes mirror Linux nvdrv device-node names.
 enum NvDrvOpenFile {
     NvMap { fd: u32 },
     NvHostAsGpu { fd: u32, device: NvHostAsGpuDevice },
@@ -1682,7 +1680,7 @@ impl NvDrvManager {
     }
 
     pub fn restore_pending_gpu_submission_ids(&mut self, mut ids: Vec<u64>) {
-        ids.extend(self.pending_submissions.drain(..));
+        ids.append(&mut self.pending_submissions);
         self.pending_submissions = ids;
     }
 
