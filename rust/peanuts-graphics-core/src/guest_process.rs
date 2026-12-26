@@ -2112,13 +2112,18 @@ mod tests {
         let handle = session.create_transfer_memory(0x50_000, PAGE_SIZE as u64, 0).unwrap();
         let info = session.transfer_memory_info(handle).unwrap();
         assert_eq!(info.permission, 0);
-        // Transfer-memory handle validity follows mapping identity, not the
-        // current local CPU read/write permissions.
+        // The owner mapping remains locked while the transfer object exists.
         assert_eq!(session.transfer_memory_info(handle), Ok(info));
+        assert_eq!(
+            session.address_space_mut().unwrap().unmap(0x50_000),
+            Err(MemoryError::PermissionLocked),
+        );
+        session.close_handle(handle).unwrap();
+        // Closing the final handle restores the original owner permissions.
         session.address_space_mut().unwrap().unmap(0x50_000).unwrap();
         assert_eq!(
             session.transfer_memory_info(handle),
-            Err(GuestProcessError::InvalidTransferMemory)
+            Err(GuestProcessError::Handle(GuestHandleError::InvalidHandle))
         );
     }
 
