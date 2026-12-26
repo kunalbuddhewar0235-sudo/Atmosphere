@@ -938,6 +938,7 @@ struct PeanutsControlMetadataReportFfi {
 static_assert(sizeof(PeanutsControlMetadataReportFfi) == 40,
               "Rust Control metadata report ABI layout mismatch");
 
+extern "C" {
 std::int32_t peanuts_control_metadata_extract_from_pfs0_owned_fd(
     std::int32_t owned_fd,
     const std::uint8_t* prod_keys,
@@ -975,6 +976,8 @@ std::int32_t peanuts_control_metadata_extract_from_xci_owned_fd(
     std::uint8_t* icon_out,
     std::size_t icon_capacity,
     PeanutsControlMetadataReportFfi* report) noexcept;
+
+}
 
 extern "C" std::uint64_t peanuts_title_session_active_handle() noexcept;
 extern "C" std::int32_t peanuts_verify_title_readiness_pfs0_owned_fd(
