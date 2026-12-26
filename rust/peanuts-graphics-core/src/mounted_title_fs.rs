@@ -104,6 +104,13 @@ impl MountedTitleFileSystem {
     pub fn dlc_indices(&self) -> impl Iterator<Item = u32> + '_ { self.dlc.keys().copied() }
 
     /// Open a path from the effective mod > update > base namespace.
+    pub fn entry_type(&self, path: &str) -> Result<crate::romfs::RomFsEntryType, LayeredFsError> {
+        self.effective.entry_type(path).map(|kind| match kind {
+            crate::layered_fs::EntryType::File => crate::romfs::RomFsEntryType::File,
+            crate::layered_fs::EntryType::Directory => crate::romfs::RomFsEntryType::Dir,
+        })
+    }
+
     pub fn open_file(&self, path: &str) -> Result<LayeredFileHandle, LayeredFsError> {
         self.effective.open_file(path)
     }
