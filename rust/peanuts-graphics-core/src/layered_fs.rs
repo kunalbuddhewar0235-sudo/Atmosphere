@@ -7,7 +7,10 @@
 //! materialization, so large game assets do not become unbounded RAM copies.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::romfs::{
     RomFsDirEntry, RomFsEntryType, RomFsError, RomFsFileHandle, RomFsReader,
@@ -216,6 +219,91 @@ impl ReadOnlyLayer for RomFsReadOnlyLayer {
     }
 }
 
+
+/// Read-only directory-backed LayeredFS layer. The root is canonicalized once;
+/// every resolved path must remain beneath it. File reads are bounded and
+/// positional, so large mod assets are never loaded into guest RAM wholesale.
+pub struct DirectoryReadOnlyLayer { root: PathBuf }
+
+impl DirectoryReadOnlyLayer {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, LayeredFsError> {
+        let root = fs::canonicalize(root).map_err(|_| LayeredFsError::Io)?;
+        if !root.is_dir() { return Err(LayeredFsError::NotDirectory); }
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path { &self.root }
+
+    fn resolve_existing(&self, path: &str) -> Result<Option<PathBuf>, LayeredFsError> {
+        let normalized = normalize_path(path)?;
+        let joined = if normalized.is_empty() { self.root.clone() } else { self.root.join(normalized) };
+        match fs::canonicalize(&joined) {
+            Ok(path) if path.starts_with(&self.root) => Ok(Some(path)),
+            Ok(_) => Err(LayeredFsError::InvalidPath),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(LayeredFsError::Io),
+        }
+    }
+}
+
+struct DirectoryLayerFile { file: Mutex<File>, len: u64 }
+
+impl LayeredFileSource for DirectoryLayerFile {
+    fn len(&self) -> u64 { self.len }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, LayeredFsError> {
+        if output.len() > MAX_ROMFS_READ_BYTES { return Err(LayeredFsError::ReadTooLarge); }
+        if offset > self.len { return Err(LayeredFsError::Io); }
+        if output.is_empty() || offset == self.len { return Ok(0); }
+        let count = output.len().min(usize::try_from(self.len - offset).unwrap_or(usize::MAX));
+        let mut file = self.file.lock().map_err(|_| LayeredFsError::Io)?;
+        file.seek(SeekFrom::Start(offset)).map_err(|_| LayeredFsError::Io)?;
+        file.read(&mut output[..count]).map_err(|_| LayeredFsError::Io)
+    }
+}
+
+impl ReadOnlyLayer for DirectoryReadOnlyLayer {
+    fn entry_type(&self, path: &str) -> Result<Option<EntryType>, LayeredFsError> {
+        let Some(path) = self.resolve_existing(path)? else { return Ok(None); };
+        let metadata = fs::metadata(path).map_err(|_| LayeredFsError::Io)?;
+        Ok(if metadata.is_file() { Some(EntryType::File) }
+           else if metadata.is_dir() { Some(EntryType::Directory) } else { None })
+    }
+
+    fn open_file(&self, path: &str) -> Result<Option<Arc<dyn LayeredFileSource>>, LayeredFsError> {
+        let Some(path) = self.resolve_existing(path)? else { return Ok(None); };
+        let metadata = fs::metadata(&path).map_err(|_| LayeredFsError::Io)?;
+        if !metadata.is_file() { return Err(LayeredFsError::NotFile); }
+        let file = File::open(path).map_err(|_| LayeredFsError::Io)?;
+        Ok(Some(Arc::new(DirectoryLayerFile { file: Mutex::new(file), len: metadata.len() })))
+    }
+
+    fn read_directory(&self, path: &str) -> Result<Option<Vec<DirectoryEntry>>, LayeredFsError> {
+        let Some(path) = self.resolve_existing(path)? else { return Ok(None); };
+        if !fs::metadata(&path).map_err(|_| LayeredFsError::Io)?.is_dir() {
+            return Err(LayeredFsError::NotDirectory);
+        }
+        let mut output = Vec::new();
+        for item in fs::read_dir(path).map_err(|_| LayeredFsError::Io)? {
+            let item = item.map_err(|_| LayeredFsError::Io)?;
+            let kind = item.file_type().map_err(|_| LayeredFsError::Io)?;
+            if kind.is_symlink() || (!kind.is_file() && !kind.is_dir()) { continue; }
+            let Some(name) = item.file_name().to_str().map(str::to_owned) else { continue; };
+            validate_entry_name(&name)?;
+            let file_size = if kind.is_file() {
+                item.metadata().map_err(|_| LayeredFsError::Io)?.len()
+            } else { 0 };
+            output.push(DirectoryEntry {
+                name,
+                entry_type: if kind.is_file() { EntryType::File } else { EntryType::Directory },
+                file_size,
+            });
+        }
+        output.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Some(output))
+    }
+}
+
 fn convert_romfs_entry(entry: RomFsDirEntry) -> DirectoryEntry {
     DirectoryEntry {
         name: entry.name,
@@ -288,6 +376,28 @@ mod tests {
             }).collect());
         }
         Arc::new(result)
+    }
+
+
+    #[test]
+    fn directory_layer_reads_files_and_rejects_parent_traversal() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let root = std::env::temp_dir().join(format!(
+            "peanuts-layeredfs-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("romfs/sub")).unwrap();
+        fs::write(root.join("romfs/sub/data.bin"), b"mod-data").unwrap();
+        let directory_layer = Arc::new(DirectoryReadOnlyLayer::open(&root).unwrap());
+        let base = layer(&[("romfs/sub/data.bin", b"base-data")], &[]);
+        let filesystem = LayeredFileSystem::new(vec![directory_layer.clone(), base]).unwrap();
+        let file = filesystem.open_file("romfs/sub/data.bin").unwrap();
+        let mut bytes = [0u8; 8];
+        assert_eq!(file.read_at(0, &mut bytes).unwrap(), 8);
+        assert_eq!(&bytes, b"mod-data");
+        assert_eq!(directory_layer.entry_type("../escape"), Err(LayeredFsError::InvalidPath));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

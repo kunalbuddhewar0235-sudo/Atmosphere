@@ -1234,6 +1234,22 @@ impl AuthenticatedTitleRuntime {
         Ok(())
     }
 
+    /// Attach a locally staged LayeredFS mod directory to the authenticated title.
+    /// The directory layer confines every lookup to its canonicalized root.
+    pub fn attach_layeredfs_mod_from_directory(
+        &mut self,
+        root: impl AsRef<std::path::Path>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        let base_title_id = self.base_application_id()?;
+        let layer = crate::layered_fs::DirectoryReadOnlyLayer::open(root)
+            .map_err(AuthenticatedTitleRuntimeError::LayeredFs)?;
+        self.coordinator.attach_layeredfs_mod(
+            &self.token, base_title_id, std::sync::Arc::new(layer),
+        )?;
+        Ok(())
+    }
+
     pub fn attach_romfs(
         &mut self,
         source: std::sync::Arc<dyn crate::romfs::RomFsSource>,

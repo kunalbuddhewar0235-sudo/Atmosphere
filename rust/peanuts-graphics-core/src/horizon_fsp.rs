@@ -133,6 +133,36 @@ impl FspServiceState {
             .map_err(map_layered_error)
     }
 
+    /// Attach a staged LayeredFS directory to the exact title. A base-only
+    /// mount is promoted to a composed mount before the mod becomes visible.
+    pub fn attach_layeredfs_mod(
+        &mut self,
+        base_title_id: u64,
+        layer: Arc<dyn crate::layered_fs::ReadOnlyLayer>,
+    ) -> Result<(), u64> {
+        let base_only_reader = match self.romfs.as_ref() {
+            Some(MountedFileSystem::RomFs(reader)) => Some(reader.clone()),
+            Some(MountedFileSystem::Composed(_)) => None,
+            None => return Err(RESULT_FS_TARGET_NOT_FOUND),
+        };
+        if let Some(base_reader) = base_only_reader {
+            let mut mounted = MountedTitleFileSystem::new(
+                base_title_id, Arc::new(base_reader), None, Vec::new(), Vec::new(),
+            ).map_err(map_layered_error)?;
+            mounted.attach_mod_layer(layer).map_err(map_layered_error)?;
+            self.romfs = Some(MountedFileSystem::Composed(mounted));
+            self.open_files.fill_with(|| None);
+            return Ok(());
+        }
+        let Some(MountedFileSystem::Composed(mounted)) = self.romfs.as_mut() else {
+            return Err(RESULT_FS_TARGET_NOT_FOUND);
+        };
+        if mounted.base_title_id() != base_title_id { return Err(RESULT_FS_TARGET_NOT_FOUND); }
+        mounted.attach_mod_layer(layer).map_err(map_layered_error)?;
+        self.open_files.fill_with(|| None);
+        Ok(())
+    }
+
     pub fn has_romfs(&self) -> bool {
         self.romfs.is_some()
     }

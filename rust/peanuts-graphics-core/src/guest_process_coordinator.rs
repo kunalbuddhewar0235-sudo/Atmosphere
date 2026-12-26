@@ -1521,6 +1521,20 @@ impl GuestProcessSessionCoordinator {
             .map_err(|_| GuestProcessCoordinatorError::Ipc(HorizonIpcError::InvalidState))
     }
 
+    /// Attach a filesystem-backed LayeredFS mod to one live guest title.
+    pub fn attach_layeredfs_mod(
+        &mut self,
+        token: &GuestProcessToken,
+        base_title_id: u64,
+        layer: std::sync::Arc<dyn crate::layered_fs::ReadOnlyLayer>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.attach_layeredfs_mod(base_title_id, layer)
+            .map_err(|_| GuestProcessCoordinatorError::Ipc(HorizonIpcError::InvalidState))
+    }
+
     pub fn attach_romfs(
         &mut self,
         token: &GuestProcessToken,

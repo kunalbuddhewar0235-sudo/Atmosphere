@@ -2099,6 +2099,40 @@ pub unsafe extern "C" fn peanuts_title_session_attach_dlc_from_pfs0_owned_fd(
     }
 }
 
+/// Attach a staged LayeredFS mod directory to the live authenticated title.
+/// Path bytes are bounded UTF-8. The directory layer canonicalizes its root
+/// and rejects traversal or symlink escapes for every file operation.
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_attach_layeredfs_mod_directory(
+    session_handle: u64,
+    path_bytes: *const u8,
+    path_len: usize,
+) -> i32 {
+    const MAXIMUM_MOD_PATH_BYTES: usize = 4096;
+    if session_handle == 0 || path_bytes.is_null() || path_len == 0 || path_len > MAXIMUM_MOD_PATH_BYTES {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(path_bytes, path_len) };
+    if bytes.contains(&0) { return TITLE_SESSION_INVALID_ARGUMENT; }
+    let path = match core::str::from_utf8(bytes) {
+        Ok(path) => std::path::Path::new(path),
+        Err(_) => return TITLE_SESSION_INVALID_ARGUMENT,
+    };
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else { return TITLE_SESSION_NOT_FOUND; };
+    match session.runtime.attach_layeredfs_mod_from_directory(path) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => {
+            record_session_error(format!("LayeredFS mod attach failed: {error:?}"));
+            runtime_error_status(&error)
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_run_slice(
     session_handle: u64,

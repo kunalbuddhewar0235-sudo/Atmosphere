@@ -25,7 +25,7 @@ pub struct MountedTitleFileSystem {
     base_title_id: u64,
     base: Arc<RomFsReader>,
     update: Option<Arc<RomFsReader>>,
-    mods: Vec<Arc<RomFsReader>>,
+    mods: Vec<Arc<dyn ReadOnlyLayer>>,
     dlc: BTreeMap<u32, Arc<RomFsReader>>,
     effective: LayeredFileSystem,
 }
@@ -81,18 +81,12 @@ impl MountedTitleFileSystem {
             }
         }
 
-        let mut layers: Vec<Arc<dyn ReadOnlyLayer>> =
-            Vec::with_capacity(mods.len() + usize::from(update.is_some()) + 1);
-        for reader in &mods {
-            layers.push(Arc::new(RomFsReadOnlyLayer::new(reader.clone())));
-        }
-        if let Some(reader) = &update {
-            layers.push(Arc::new(RomFsReadOnlyLayer::new(reader.clone())));
-        }
-        layers.push(Arc::new(RomFsReadOnlyLayer::new(base.clone())));
-        let effective = LayeredFileSystem::new(layers)?;
+        let mod_layers: Vec<Arc<dyn ReadOnlyLayer>> = mods.into_iter()
+            .map(|reader| Arc::new(RomFsReadOnlyLayer::new(reader)) as Arc<dyn ReadOnlyLayer>)
+            .collect();
+        let effective = Self::compose_effective(&base, &update, &mod_layers)?;
 
-        Ok(Self { base_title_id, base, update, mods, dlc: dlc_map, effective })
+        Ok(Self { base_title_id, base, update, mods: mod_layers, dlc: dlc_map, effective })
     }
 
     /// Compose a verified base filesystem with a BKTR-relocated update.
@@ -203,6 +197,33 @@ impl MountedTitleFileSystem {
     pub fn has_update_layer(&self) -> bool { self.update.is_some() }
     pub fn mod_layer_count(&self) -> usize { self.mods.len() }
     pub fn dlc_indices(&self) -> impl Iterator<Item = u32> + '_ { self.dlc.keys().copied() }
+
+    fn compose_effective(
+        base: &Arc<RomFsReader>,
+        update: &Option<Arc<RomFsReader>>,
+        mods: &[Arc<dyn ReadOnlyLayer>],
+    ) -> Result<LayeredFileSystem, LayeredFsError> {
+        let mut layers = Vec::with_capacity(mods.len() + usize::from(update.is_some()) + 1);
+        layers.extend(mods.iter().cloned());
+        if let Some(reader) = update {
+            layers.push(Arc::new(RomFsReadOnlyLayer::new(reader.clone())));
+        }
+        layers.push(Arc::new(RomFsReadOnlyLayer::new(base.clone())));
+        LayeredFileSystem::new(layers)
+    }
+
+    /// Publish a directory-backed mod as the new highest-priority layer.
+    pub fn attach_mod_layer(
+        &mut self,
+        layer: Arc<dyn ReadOnlyLayer>,
+    ) -> Result<(), LayeredFsError> {
+        let mut next_mods = self.mods.clone();
+        next_mods.insert(0, layer);
+        let next_effective = Self::compose_effective(&self.base, &self.update, &next_mods)?;
+        self.mods = next_mods;
+        self.effective = next_effective;
+        Ok(())
+    }
 
     /// Open a path from the effective mod > update > base namespace.
     pub fn entry_type(&self, path: &str) -> Result<crate::romfs::RomFsEntryType, LayeredFsError> {

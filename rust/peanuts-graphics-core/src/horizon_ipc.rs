@@ -694,6 +694,14 @@ impl GuestIpcRuntime {
         Ok(())
     }
 
+    pub fn attach_layeredfs_mod(
+        &mut self,
+        base_title_id: u64,
+        layer: Arc<dyn crate::layered_fs::ReadOnlyLayer>,
+    ) -> Result<(), u64> {
+        self.fsp.attach_layeredfs_mod(base_title_id, layer)
+    }
+
     pub fn fsp_state(&self) -> &FspServiceState {
         &self.fsp
     }
