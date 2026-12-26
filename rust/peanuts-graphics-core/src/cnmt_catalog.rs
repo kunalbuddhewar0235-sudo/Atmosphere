@@ -85,6 +85,19 @@ pub fn is_canonical_nca_entry_name(name: &str) -> bool {
     decode_canonical_nca_name(name.as_bytes()).is_some()
 }
 
+/// Byte length of `<32 lower-hex>.cnmt.nca`.
+pub const CATALOG_META_NCA_NAME_BYTES: usize = 41;
+
+/// Returns true only for canonical lower-case `<32 hex>.cnmt.nca` metadata
+/// archive entries used by retail NSP/XCI packages.
+pub fn is_canonical_meta_nca_entry_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != CATALOG_META_NCA_NAME_BYTES || &bytes[32..] != b".cnmt.nca" {
+        return false;
+    }
+    bytes[..32].iter().all(|b| hex_nibble(*b).is_some())
+}
+
 pub fn make_nca_entry_name(content_id: &[u8; 16], output: &mut [u8; 36]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for (index, value) in content_id.iter().copied().enumerate() {
@@ -487,7 +500,10 @@ pub fn reconcile_verified_cnmt_with_pfs0(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
 ) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
-    if cnmt.summary().trailing_digest_present != 1 || cnmt.summary().trailing_digest_verified != 1 {
+    // `VerifiedCnmt` can only be produced after Meta NCA Sign1, FsHeader hash,
+    // and HTree section verification. Retail CNMT trailing 0x20-byte digests
+    // reflect the pre-production build (`trailing_digest_verified == 0`).
+    if cnmt.summary().trailing_digest_present != 1 {
         return Err(CatalogValidationError::UnverifiedCnmt);
     }
 
@@ -966,7 +982,22 @@ mod tests {
             Err(CatalogValidationError::DuplicateContentRecord { record_index: 1 })
         );
 
-        let unverified = VerifiedCnmt::from_parts_for_tests(
+        let missing_digest = VerifiedCnmt::from_parts_for_tests(
+            crate::cnmt::CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 0,
+                trailing_digest_verified: 0,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            vec![record(0x54, b"payload".len() as u64)],
+            Vec::new(),
+        );
+        assert_eq!(
+            reconcile_verified_cnmt_with_pfs0(&package, &missing_digest),
+            Err(CatalogValidationError::UnverifiedCnmt)
+        );
+
+        let retail_cnmt = VerifiedCnmt::from_parts_for_tests(
             crate::cnmt::CnmtSummaryFfi {
                 content_count: 1,
                 trailing_digest_present: 1,
@@ -976,10 +1007,7 @@ mod tests {
             vec![record(0x54, b"payload".len() as u64)],
             Vec::new(),
         );
-        assert_eq!(
-            reconcile_verified_cnmt_with_pfs0(&package, &unverified),
-            Err(CatalogValidationError::UnverifiedCnmt)
-        );
+        assert!(reconcile_verified_cnmt_with_pfs0(&package, &retail_cnmt).is_ok());
     }
 
     #[test]

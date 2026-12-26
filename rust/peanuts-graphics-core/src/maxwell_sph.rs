@@ -281,17 +281,17 @@ pub fn parse_maxwell_sph_v3(bytes: &[u8]) -> Result<MaxwellSphHeader, SphError> 
         }
         SphType::Pixel => {
             let mut imap_generic = [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT];
-            for slot in 0..MAXWELL_GENERIC_ATTR_COUNT {
-                for comp in 0..4 {
+            for (slot, components) in imap_generic.iter_mut().enumerate() {
+                for (comp, interpolation) in components.iter_mut().enumerate() {
                     let lo = 192 + (slot as u32) * 8 + (comp as u32) * 2;
-                    imap_generic[slot][comp] = SphInterpMode::from_raw(read_mw(&words, lo, lo + 1));
+                    *interpolation = SphInterpMode::from_raw(read_mw(&words, lo, lo + 1));
                 }
             }
             let mut omap_color = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
-            for rt in 0..MAXWELL_COLOR_TARGET_COUNT {
-                for comp in 0..4 {
+            for (rt, components) in omap_color.iter_mut().enumerate() {
+                for (comp, enabled) in components.iter_mut().enumerate() {
                     let bit = 576 + (rt as u32) * 4 + (comp as u32);
-                    omap_color[rt][comp] = read_bit(&words, bit);
+                    *enabled = read_bit(&words, bit);
                 }
             }
             SphStageIo::Pixel {
@@ -403,18 +403,18 @@ impl MaxwellSphHeader {
                 for (comp, &enabled) in imap_position.iter().enumerate() {
                     write_bit(&mut words, 188 + comp as u32, enabled);
                 }
-                for slot in 0..MAXWELL_GENERIC_ATTR_COUNT {
-                    for comp in 0..4 {
+                for (slot, components) in imap_generic.iter().enumerate() {
+                    for (comp, interpolation) in components.iter().enumerate() {
                         let lo = 192 + (slot as u32) * 8 + (comp as u32) * 2;
-                        write_mw(&mut words, lo, lo + 1, imap_generic[slot][comp] as u32);
+                        write_mw(&mut words, lo, lo + 1, *interpolation as u32);
                     }
                 }
-                for rt in 0..MAXWELL_COLOR_TARGET_COUNT {
-                    for comp in 0..4 {
+                for (rt, components) in omap_color.iter().enumerate() {
+                    for (comp, enabled) in components.iter().enumerate() {
                         write_bit(
                             &mut words,
                             576 + (rt as u32) * 4 + comp as u32,
-                            omap_color[rt][comp],
+                            *enabled,
                         );
                     }
                 }

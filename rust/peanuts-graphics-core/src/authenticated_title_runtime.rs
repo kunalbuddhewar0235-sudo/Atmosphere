@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)] // Keep focused subsystem regression modules beside the state and ABI they verify.
+
 //! Authenticated, process-owned title execution orchestration.
 //!
 //! One Rust launch-session boundary for a program whose CNMT has already been
@@ -15,11 +17,22 @@ use crate::cnmt_catalog::{
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
+#[cfg(test)]
 use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
+use crate::guest_memory_budget::{
+    DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES,
+    MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, SWITCH_STANDARD_APPLICATION_POOL_BYTES,
+};
 use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity};
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
 };
+
+use crate::maxwell_live_draw_resources::{
+    stage_guest_draw_resources_with_cache,
+    GuestRenderTargetSnapshotCache, LiveDrawResourceError, StagedGuestDrawResources,
+};
+use crate::maxwell_texture_upload::TextureDeviceCapabilities;
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
 };
@@ -30,12 +43,11 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::maxwell_vulkan_graphics_pipeline::{
     align_up_u64, build_vulkan_draw_command_plan, stage_draw_buffers, GraphicsDeviceLimits,
     StagedGraphicsDraw, StagedGraphicsDrawBatch, VulkanGraphicsPlanError,
-    CompiledGuestGraphicsShaderPair, Gm20bShaderCompileError,
     DRAW_STAGING_ALIGNMENT_BYTES, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
 use crate::maxwell_guest_shader_program::{
-    read_guest_maxwell_shader_program, read_guest_maxwell_shader_program_to_exit,
-    GuestMaxwellShaderImageError, GuestMaxwellShaderProgramImage,
+    read_guest_maxwell_shader_program, GuestMaxwellShaderImageError,
+    GuestMaxwellShaderProgramImage,
 };
 use crate::nvhost_syncpoint::NvHostFence;
 use crate::parallel_runtime_contracts::ResourceAccess;
@@ -52,15 +64,20 @@ use crate::guest_thread_create::{
 };
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::metadata_nca_loader::{
-    discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
+    discover_verified_cnmt_from_pfs0_package, discover_verified_cnmt_from_xci_inspection,
+    MetadataNcaDiscoveryError,
 };
+use crate::package::xci::{XciError, XciReader};
+use crate::nca_romfs::open_program_nca_romfs_from_owned_package;
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
-/// Default logical guest-memory budget. Backing pages are committed lazily;
-/// callers should tune this value from the device memory budget before launch.
-pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default logical title budget is 1 GiB. The runtime may be explicitly
+/// configured up to the 3,285 MiB Switch ApplicationPool ceiling; Android
+/// resident backing remains independently constrained by fresh memory samples.
+pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 =
+    DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES;
 pub const DEFAULT_PROGRAM_MODULE_BASE: u64 = 0x0800_0000;
 pub const DEFAULT_MAIN_STACK_BASE: u64 = 0x6000_0000;
 pub const DEFAULT_MAIN_STACK_SIZE: usize = 1024 * 1024;
@@ -74,9 +91,12 @@ pub enum AuthenticatedTitleRuntimeError {
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
     Pfs0(Pfs0Error),
+    XciPackage(Pfs0Error),
+    Xci(XciError),
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
     NvDrv(NvDrvError),
+    RomFs(String),
     ServiceRegistrationFailed,
     Released,
 }
@@ -86,10 +106,7 @@ pub enum PendingDrawStageError {
     Runtime(AuthenticatedTitleRuntimeError),
     DrawDescription(MaxwellVulkanDrawDescriptionError<AuthenticatedTitleRuntimeError>),
     Plan(VulkanGraphicsPlanError),
-    GuestShaderImage(GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>),
-    GuestShaderTranslation(Gm20bShaderCompileError),
-    GuestShaderStageConfiguration,
-    UnsupportedGuestShaderResources,
+    LiveDrawResources(LiveDrawResourceError<AuthenticatedTitleRuntimeError>),
     AllocationFailure,
 }
 
@@ -98,6 +115,7 @@ pub enum PendingDrawStageError {
 #[derive(Clone, Debug)]
 pub struct PendingGpuDrawBatch {
     pub batch: StagedGraphicsDrawBatch,
+    pub draw_resources: Vec<Option<StagedGuestDrawResources>>,
     pub submission_ids: Vec<u64>,
 }
 
@@ -117,8 +135,9 @@ impl From<NvDrvError> for AuthenticatedTitleRuntimeError {
     fn from(value: NvDrvError) -> Self { Self::NvDrv(value) }
 }
 
-/// Explicit guest address-space and title-selection parameters. The loader
-/// validates every mapping against GuestMemory's budget and overlap rules.
+/// Explicit title parameters. guest_memory_budget_bytes is the initial
+/// resident host-backing allowance; the logical guest mapping budget remains
+/// the Switch 1 standard application pool and is charged separately.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedTitleRuntimeConfig {
     pub guest_memory_budget_bytes: u64,
@@ -153,13 +172,13 @@ impl AuthenticatedTitleRuntimeConfig {
         let stack_top = self.main_stack_base.checked_add(stack_size)
             .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
         if self.guest_memory_budget_bytes == 0
-            || self.guest_memory_budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
+            || self.guest_memory_budget_bytes > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES
             || self.npdm_entry_name.is_empty()
             || self.nso_entry_name.is_empty()
-            || self.module_base % PAGE_SIZE as u64 != 0
-            || self.main_stack_base % PAGE_SIZE as u64 != 0
+            || !self.module_base.is_multiple_of(PAGE_SIZE as u64)
+            || !self.main_stack_base.is_multiple_of(PAGE_SIZE as u64)
             || self.main_stack_size < PAGE_SIZE
-            || self.main_stack_size % PAGE_SIZE != 0
+            || !self.main_stack_size.is_multiple_of(PAGE_SIZE)
             || stack_top & 0xF != 0
         {
             return Err(AuthenticatedTitleRuntimeError::InvalidConfiguration);
@@ -167,22 +186,6 @@ impl AuthenticatedTitleRuntimeConfig {
         Ok(())
     }
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct GuestGraphicsShaderCacheKey {
-    vertex_slot: u8,
-    vertex_memory_handle: u32,
-    vertex_generation: u64,
-    vertex_offset: u64,
-    vertex_revision: u64,
-    fragment_slot: u8,
-    fragment_memory_handle: u32,
-    fragment_generation: u64,
-    fragment_offset: u64,
-    fragment_revision: u64,
-}
-
-const MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES: usize = 64;
 
 /// One authenticated title instance. The coordinator owns the process,
 /// address space, scheduler, synchronization runtime and thread resources.
@@ -192,25 +195,18 @@ pub struct AuthenticatedTitleRuntime {
     loaded_program: LoadedAuthenticatedProgramNso,
     thread_policy: AuthenticatedGuestThreadCreatePolicy,
     dispatcher: GuestSvcDispatcher,
-    /// Bounded per-title cache keyed by exact guest shader allocation identity
-    /// and region revision. A mapping reuse or content write cannot hit stale SPIR-V.
-    guest_graphics_shader_cache: std::collections::BTreeMap<
-        GuestGraphicsShaderCacheKey,
-        std::sync::Arc<CompiledGuestGraphicsShaderPair>,
-    >,
     released: bool,
 }
 
 impl AuthenticatedTitleRuntime {
     /// Discover and authenticate the metadata NCA directly from an NSP/PFS0
-    /// source, then feed the resulting typed VerifiedCnmt into the same
-    /// process-owned title-loading path used by explicit verified callers.
+    /// source, then feed the resulting typed VerifiedCnmt into the process-
+    /// owned title-loading path. The XCI entry point projects secure HFS0
+    /// entries through the same bounded ReadAt package interface.
     ///
-    /// The package is streamed through ReadAt; it is not copied into memory.
-    /// Meta NCA Sign1, section integrity, CNMT trailing digest, full package
-    /// catalog reconciliation, Program NCA hash, NPDM ACID, NCA Sign2, and NSO
-    /// loading remain mandatory. The XCI metadata discovery API is separate
-    /// until the runtime's PFS0 catalog loader is generalized to HFS0.
+    /// Package bytes are not copied into memory. Metadata CNMT digest checks,
+    /// Program NCA Sign1/section integrity, NPDM ACID, NCA Sign2 and NSO
+    /// loading remain mandatory.
     pub fn load_from_pfs0_source(
         source: &dyn ReadAt,
         prod_keys_contents: &[u8],
@@ -235,6 +231,99 @@ impl AuthenticatedTitleRuntime {
         )
     }
 
+    /// Owned-source variant of `load_from_pfs0_source` that also mounts the
+    /// Program NCA's IVFC-verified RomFS section (if present) directly into
+    /// `fsp-srv` for zero-copy positional streaming (`<= 1 MiB` chunks).
+    pub fn load_from_owned_pfs0_source(
+        source: std::sync::Arc<dyn ReadAt + Send + Sync>,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        let cnmt = discover_verified_cnmt_from_pfs0_package(
+            source.as_ref(),
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+        let package =
+            Pfs0Archive::parse(source.as_ref()).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)?;
+        let program_id_offset = config.program_id_offset;
+        let mut runtime = Self::load_from_verified_package(
+            &package,
+            &cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )?;
+        // Fail closed if a RomFS section exists and fails IVFC/header validation.
+        if let Some(romfs) = crate::nca_romfs::open_program_nca_romfs_from_owned_pfs0(
+            source,
+            &cnmt,
+            &catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+        )
+        .map_err(|error| AuthenticatedTitleRuntimeError::RomFs(format!("{error:?}")))?
+        {
+            runtime.attach_romfs(romfs)?;
+        }
+        Ok(runtime)
+    }
+
+    /// Load an XCI title through the same authenticated Program NCA loader
+    /// used for NSP. The secure HFS0 index is projected into a zero-copy
+    /// package catalog so Program NCA, .tik, ExeFS and RomFS all address the
+    /// original XCI file. Only bounded headers/metadata are parsed; launch does
+    /// not SHA-256 the entire multi-GB Program NCA.
+    pub fn load_from_owned_xci_source(
+        source: std::sync::Arc<dyn ReadAt + Send + Sync>,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        let inspection = XciReader::parse(source.as_ref())
+            .map_err(AuthenticatedTitleRuntimeError::Xci)?;
+        let cnmt = discover_verified_cnmt_from_xci_inspection(
+            &inspection,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+        let package = inspection.secure_package_archive()
+            .map_err(AuthenticatedTitleRuntimeError::XciPackage)?;
+        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)?;
+
+        let program_id_offset = config.program_id_offset;
+        let mut runtime = Self::load_from_verified_package(
+            &package,
+            &cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )?;
+        if let Some(romfs) = open_program_nca_romfs_from_owned_package(
+            source.clone(),
+            &package,
+            &cnmt,
+            &catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+        )
+        .map_err(|error| AuthenticatedTitleRuntimeError::RomFs(format!("{error:?}")))?
+        {
+            runtime.attach_romfs(romfs)?;
+        }
+        Ok(runtime)
+    }
+
     /// Reconcile and load a selected program from PFS0, then publish its
     /// authenticated main thread in a process-owned address space.
     ///
@@ -257,7 +346,10 @@ impl AuthenticatedTitleRuntime {
         let catalog: VerifiedPackageCatalog =
             reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
 
-        let memory = GuestMemory::new(config.guest_memory_budget_bytes)?;
+        let memory = GuestMemory::new_with_backing_budget(
+            SWITCH_STANDARD_APPLICATION_POOL_BYTES,
+            config.guest_memory_budget_bytes,
+        )?;
         let mut coordinator = GuestProcessSessionCoordinator::new();
         let token = coordinator.create_process(memory)?;
 
@@ -325,7 +417,6 @@ impl AuthenticatedTitleRuntime {
             loaded_program,
             thread_policy,
             dispatcher,
-            guest_graphics_shader_cache: std::collections::BTreeMap::new(),
             released: false,
         })
     }
@@ -621,21 +712,6 @@ impl AuthenticatedTitleRuntime {
         )?)
     }
 
-    /// Return one exact title GPU mapping's maximum contiguous readable range.
-    /// This length is never accepted as shader length; the GM20B reader stops
-    /// at a verified unconditional EXIT within the returned bound.
-    pub fn guest_gpu_memory_readable_contiguous_extent(
-        &self,
-        guest_gpu_va: u64,
-    ) -> Result<(GuestGpuBufferIdentity, u64), AuthenticatedTitleRuntimeError> {
-        if self.released {
-            return Err(AuthenticatedTitleRuntimeError::Released);
-        }
-        Ok(self.coordinator.guest_gpu_memory_readable_contiguous_extent(
-            &self.token, guest_gpu_va,
-        )?)
-    }
-
     pub fn guest_gpu_memory_revision(
         &self,
         guest_gpu_va: u64,
@@ -674,6 +750,39 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.read_guest_gpu_memory_with_expected_identity(
             &self.token, guest_gpu_va, expected, output,
         )?)
+    }
+
+    /// Write exact bytes back to the authenticated title's writable GPU
+    /// allocation. This is used by Vulkan render-target readback only after
+    /// the associated submission fence has signaled.
+    pub fn write_guest_gpu_memory_with_expected_identity(
+        &mut self,
+        guest_gpu_va: u64,
+        expected: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+        expected_revision: u64,
+        input: &[u8],
+    ) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.write_guest_gpu_memory_with_expected_identity(
+            &self.token, guest_gpu_va, expected, expected_revision, input,
+        )?)
+    }
+
+    /// Prevalidate and commit the complete guest render-target readback
+    /// batch while holding the authenticated process memory lock.
+    pub fn write_guest_gpu_memory_batch_with_expected_identity(
+        &mut self,
+        writes: &[crate::guest_gpu_memory_map::GuestGpuMemoryWriteRequest<'_>],
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.write_guest_gpu_memory_batch_with_expected_identity(
+            &self.token, writes,
+        )?;
+        Ok(())
     }
 
     /// Open one NvDrv device in this authenticated title's process-owned
@@ -839,65 +948,6 @@ impl AuthenticatedTitleRuntime {
         Ok(candidate)
     }
 
-    fn guest_graphics_shader_pair_for_draw(
-        &self,
-        event: &MaxwellDrawEvent,
-    ) -> Result<
-        Option<(GuestGraphicsShaderCacheKey, std::sync::Arc<CompiledGuestGraphicsShaderPair>)>,
-        PendingDrawStageError,
-    > {
-        let mut vertex_slot = None;
-        let mut fragment_slot = None;
-        let mut any_graphics_stage = false;
-        for (slot, binding) in event.shader_state.stages.iter().enumerate() {
-            if !binding.enabled() {
-                continue;
-            }
-            any_graphics_stage = true;
-            match binding.stage_id() {
-                0 | 1 if vertex_slot.is_none() => vertex_slot = Some(slot as u8),
-                5 if fragment_slot.is_none() => fragment_slot = Some(slot as u8),
-                _ => return Err(PendingDrawStageError::GuestShaderStageConfiguration),
-            }
-        }
-        if !any_graphics_stage {
-            return Ok(None);
-        }
-        let (Some(vertex_slot), Some(fragment_slot)) = (vertex_slot, fragment_slot) else {
-            return Err(PendingDrawStageError::GuestShaderStageConfiguration);
-        };
-
-        let vertex = read_guest_maxwell_shader_program_to_exit(
-            &event.shader_state, vertex_slot, self,
-        ).map_err(PendingDrawStageError::GuestShaderImage)?;
-        let fragment = read_guest_maxwell_shader_program_to_exit(
-            &event.shader_state, fragment_slot, self,
-        ).map_err(PendingDrawStageError::GuestShaderImage)?;
-        let key = GuestGraphicsShaderCacheKey {
-            vertex_slot,
-            vertex_memory_handle: vertex.identity.memory_handle,
-            vertex_generation: vertex.identity.allocation_generation,
-            vertex_offset: vertex.identity.allocation_offset,
-            vertex_revision: vertex.content_revision,
-            fragment_slot,
-            fragment_memory_handle: fragment.identity.memory_handle,
-            fragment_generation: fragment.identity.allocation_generation,
-            fragment_offset: fragment.identity.allocation_offset,
-            fragment_revision: fragment.content_revision,
-        };
-        if let Some(cached) = self.guest_graphics_shader_cache.get(&key) {
-            return Ok(Some((key, std::sync::Arc::clone(cached))));
-        }
-        let compiled = CompiledGuestGraphicsShaderPair::from_gm20b_programs(
-            &vertex.image,
-            &fragment.image,
-        ).map_err(PendingDrawStageError::GuestShaderTranslation)?;
-        if !compiled.constant_buffers.is_empty() {
-            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
-        }
-        Ok(Some((key, std::sync::Arc::new(compiled))))
-    }
-
     /// Atomically validate, plan, and stage every pending Maxwell draw event
     /// directly from this title's process-owned `GuestMemory`, capturing the
     /// queued `nvdrv` submission IDs so the Vulkan backend advances syncpoints
@@ -906,130 +956,126 @@ impl AuthenticatedTitleRuntime {
     /// On any validation, limit, memory-identity, revision, or budget error,
     /// pending draw events and submission IDs remain untouched and no syncpoint
     /// is advanced.
-    pub fn drain_and_stage_pending_maxwell_draws(
+    /// Atomically stage guest draw geometry and its exact B197 shader/UBO/
+    /// texture/depth resources. The queues are consumed only after every
+    /// guest read, mapping-identity/revision check, shader translation and
+    /// upload-plan validation succeeds.
+    pub fn drain_and_stage_pending_maxwell_draws_with_caps(
         &mut self,
         limits: &GraphicsDeviceLimits,
+        texture_caps: &TextureDeviceCapabilities,
     ) -> Result<Option<PendingGpuDrawBatch>, PendingDrawStageError> {
         if self.released {
             return Err(PendingDrawStageError::Runtime(
                 AuthenticatedTitleRuntimeError::Released,
             ));
         }
-        let events = self
-            .maxwell_command_processor_state()
+        let events = self.maxwell_command_processor_state()
             .map_err(PendingDrawStageError::Runtime)?
             .draw_events();
-        let pending_count = self
-            .coordinator
-            .pending_gpu_submission_count(&self.token)
+        let pending_count = self.coordinator.pending_gpu_submission_count(&self.token)
             .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
         if events.is_empty() && pending_count == 0 {
             return Ok(None);
         }
 
         let mut plans = Vec::new();
-        plans
-            .try_reserve_exact(events.len())
-            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-        let mut total_bytes = 0u64;
+        let mut draw_states = Vec::new();
+        let mut draw_resources = Vec::new();
         let mut offsets = Vec::new();
-        offsets
-            .try_reserve_exact(events.len())
+        plans.try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        draw_states.try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        draw_resources.try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        offsets.try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
+        let mut total_bytes = 0u64;
+        let mut render_target_snapshot_cache = GuestRenderTargetSnapshotCache::default();
         for event in events {
             let description = build_maxwell_vulkan_draw_description(event, self)
                 .map_err(PendingDrawStageError::DrawDescription)?;
             let plan = build_vulkan_draw_command_plan(&description, limits)
                 .map_err(PendingDrawStageError::Plan)?;
+            let resources = stage_guest_draw_resources_with_cache(
+                event, self, texture_caps, &mut render_target_snapshot_cache,
+            ).map_err(PendingDrawStageError::LiveDrawResources)?;
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
-                .ok_or(PendingDrawStageError::Plan(
-                    VulkanGraphicsPlanError::ArithmeticOverflow,
-                ))?;
-            let next_total = aligned_offset
-                .checked_add(plan.total_staging_bytes)
-                .ok_or(PendingDrawStageError::Plan(
-                    VulkanGraphicsPlanError::ArithmeticOverflow,
-                ))?;
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let next_total = aligned_offset.checked_add(plan.total_staging_bytes)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
             if next_total > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
-                return Err(PendingDrawStageError::Plan(
-                    VulkanGraphicsPlanError::UploadBudgetExceeded,
-                ));
+                return Err(PendingDrawStageError::Plan(VulkanGraphicsPlanError::UploadBudgetExceeded));
             }
             offsets.push(aligned_offset);
+            draw_states.push((
+                description.render_state,
+                description.render_target_state,
+                description.shader_state,
+                description.texture_state,
+            ));
             plans.push(plan);
+            draw_resources.push(resources);
             total_bytes = next_total;
         }
 
         let total_usize = usize::try_from(total_bytes)
             .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
         let mut staging_bytes = Vec::new();
-        staging_bytes
-            .try_reserve_exact(total_usize)
+        staging_bytes.try_reserve_exact(total_usize)
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         staging_bytes.resize(total_usize, 0);
 
         let mut staged_draws = Vec::new();
-        staged_draws
-            .try_reserve_exact(plans.len())
+        staged_draws.try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-        let mut shader_cache_updates = Vec::new();
-        shader_cache_updates
-            .try_reserve_exact(plans.len())
-            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-
-        for ((plan, upload_offset), event) in plans
-            .into_iter()
-            .zip(offsets.into_iter())
-            .zip(events.iter())
+        for ((plan, upload_offset), (render_state, render_target_state, shader_state, texture_state)) in
+            plans.into_iter().zip(offsets.into_iter()).zip(draw_states.into_iter())
         {
-            let start = upload_offset as usize;
-            let len = plan.total_staging_bytes as usize;
-            let end = start + len;
-            stage_draw_buffers(&plan, self, &mut staging_bytes[start..end])
+            let start = usize::try_from(upload_offset)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let len = usize::try_from(plan.total_staging_bytes)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let end = start.checked_add(len)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let destination = staging_bytes.get_mut(start..end)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::StagingBufferTooSmall))?;
+            stage_draw_buffers(&plan, self, destination)
                 .map_err(PendingDrawStageError::Plan)?;
-            let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
-            if let Some((key, pair)) = guest_shaders.as_ref() {
-                shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
-            }
             staged_draws.push(StagedGraphicsDraw {
                 plan,
                 upload_offset,
-                guest_shaders: guest_shaders.map(|(_, pair)| pair),
+                render_state,
+                render_target_state,
+                shader_state,
+                texture_state,
             });
         }
 
-        // Cache publication happens only after every draw image and staging
-        // range in this batch has been validated. Entries are capped per title.
-        for (key, pair) in shader_cache_updates {
-            if self.guest_graphics_shader_cache.len() >= MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES
-                && !self.guest_graphics_shader_cache.contains_key(&key)
-            {
-                if let Some(oldest) = self.guest_graphics_shader_cache.keys().next().copied() {
-                    self.guest_graphics_shader_cache.remove(&oldest);
-                }
-            }
-            self.guest_graphics_shader_cache.insert(key, pair);
-        }
-
-        // All descriptions, plans, and generation/revision-checked copies
-        // succeeded — now drain both queues atomically.
-        let _ = self
-            .coordinator
-            .take_maxwell_draw_events(&self.token)
+        // Transaction commit: only after geometry, shaders and every resource
+        // are staged do the event and submission queues get consumed.
+        let _ = self.coordinator.take_maxwell_draw_events(&self.token)
             .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
-        let submission_ids = self
-            .coordinator
-            .take_pending_gpu_submission_ids(&self.token)
+        let submission_ids = self.coordinator.take_pending_gpu_submission_ids(&self.token)
             .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
 
         Ok(Some(PendingGpuDrawBatch {
-            batch: StagedGraphicsDrawBatch {
-                draws: staged_draws,
-                staging_bytes,
-            },
+            batch: StagedGraphicsDrawBatch { draws: staged_draws, staging_bytes },
+            draw_resources,
             submission_ids,
         }))
+    }
+
+    pub fn drain_and_stage_pending_maxwell_draws(
+        &mut self,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<Option<PendingGpuDrawBatch>, PendingDrawStageError> {
+        self.drain_and_stage_pending_maxwell_draws_with_caps(
+            limits,
+            &TextureDeviceCapabilities::vulkan_1_1_adreno_baseline(),
+        )
     }
 
     pub fn nvdrv_syncpoint_read(
@@ -1088,6 +1134,44 @@ impl AuthenticatedTitleRuntime {
         for &id in submission_ids {
             let _ = self.coordinator.fail_gpu_submission(&self.token, id)?;
         }
+        Ok(())
+    }
+
+    pub fn attach_romfs(
+        &mut self,
+        source: std::sync::Arc<dyn crate::romfs::RomFsSource>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.attach_romfs(&self.token, source)?;
+        Ok(())
+    }
+
+    pub fn signal_vi_vsync(&mut self) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.signal_vi_vsync(&self.token)?;
+        Ok(())
+    }
+
+    pub fn attach_audio_sink(
+        &mut self,
+        sink: Box<dyn crate::horizon_audren::AudrenAudioSink>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.attach_audio_sink(&self.token, sink)?;
+        Ok(())
+    }
+
+    pub fn detach_audio_sink(&mut self) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.detach_audio_sink(&self.token)?;
         Ok(())
     }
 
@@ -1180,7 +1264,6 @@ impl AuthenticatedTitleRuntime {
             ));
         }
         self.coordinator.release_process(&mut self.token)?;
-        self.guest_graphics_shader_cache.clear();
         self.released = true;
         Ok(())
     }
@@ -1214,10 +1297,12 @@ impl AuthenticatedTitleRuntime {
     }
 
     pub fn abi_self_check() -> bool {
-        DEFAULT_GUEST_MEMORY_BUDGET_BYTES >= DEFAULT_MAIN_STACK_SIZE as u64
-            && DEFAULT_PROGRAM_MODULE_BASE % PAGE_SIZE as u64 == 0
-            && DEFAULT_MAIN_STACK_BASE % PAGE_SIZE as u64 == 0
-            && DEFAULT_MAIN_STACK_SIZE % PAGE_SIZE == 0
+        DEFAULT_GUEST_MEMORY_BUDGET_BYTES == 1024 * 1024 * 1024
+            && DEFAULT_GUEST_MEMORY_BUDGET_BYTES >= DEFAULT_MAIN_STACK_SIZE as u64
+            && DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES
+            && DEFAULT_PROGRAM_MODULE_BASE.is_multiple_of(PAGE_SIZE as u64)
+            && DEFAULT_MAIN_STACK_BASE.is_multiple_of(PAGE_SIZE as u64)
+            && DEFAULT_MAIN_STACK_SIZE.is_multiple_of(PAGE_SIZE)
             && DEFAULT_NPDM_ENTRY_NAME == "main.npdm"
             && DEFAULT_NSO_ENTRY_NAME == "main"
     }
@@ -1408,14 +1493,14 @@ pub(crate) mod tests {
         use crate::nvdrv::{
             NvResultCode, NVGPU_AS_FLAG_FIXED_OFFSET, NVGPU_AS_IOCTL_ALLOC_AS_EX,
             NVGPU_AS_IOCTL_BIND_CHANNEL, NVGPU_AS_IOCTL_MAP_BUFFER_EX,
-            NVGPU_GPFIFO_ENTRY_PUSHBUFFER, NVGPU_GPFIFO_ENTRY_SIZE_SHIFT,
             NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
             NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, NVMAP_ALLOC_FLAG_READ_WRITE,
             NVMAP_ALLOC_FLAG_WAS_UNCACHED, NVMAP_IOC_ALLOC, NVMAP_IOC_CREATE,
         };
         use crate::nvhost_syncpoint::{
             NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT,
-            NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT, NVHOST_IOCTL_CTRL_SYNCPT_READ,
+            NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT, NVGPU_SUBMIT_GPFIFO_FLAGS_SYNC_FENCE,
+            NVHOST_IOCTL_CTRL_SYNCPT_READ,
             NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX, NVHOST_IOCTL_CTRL_SYNCPT_WAIT,
         };
 
@@ -1531,18 +1616,19 @@ pub(crate) mod tests {
             NvResultCode::Success
         );
 
-        let entry0 = push_gpu_va as u32;
+        // Hardware GPFIFO entries encode GET as a dword address and use
+        // LENGTH[30:10]. Only USER/MAIN/PROCEED semantics are accepted here.
+        let entry0 = (push_gpu_va as u32) & 0xFFFF_FFFC;
         let entry1 = ((push_gpu_va >> 32) as u32 & 0xff)
-            | NVGPU_GPFIFO_ENTRY_PUSHBUFFER
-            | ((fixture.pushbuffer_words.len() as u32) << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
+            | ((fixture.pushbuffer_words.len() as u32) << 10);
         let mut inline_entry = [0u8; 8];
         inline_entry[0..4].copy_from_slice(&entry0.to_le_bytes());
         inline_entry[4..8].copy_from_slice(&entry1.to_le_bytes());
 
-        // Unsupported HW_FORMAT flag must still fail closed.
+        // SYNC_FENCE uses sync-fd handles which this backend does not expose.
         let mut bad_hdr = [0u8; 24];
         bad_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-        bad_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT.to_le_bytes());
+        bad_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_SYNC_FENCE.to_le_bytes());
         assert_eq!(
             runtime.nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &bad_hdr, &inline_entry).unwrap().result,
             NvResultCode::NotSupported
@@ -1551,7 +1637,9 @@ pub(crate) mod tests {
         // Waiting on an unsignaled fence must return Busy.
         let mut wait_hdr = [0u8; 24];
         wait_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-        wait_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT.to_le_bytes());
+        wait_hdr[12..16].copy_from_slice(
+            &(NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT | NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT).to_le_bytes()
+        );
         wait_hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
         wait_hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(
@@ -1562,7 +1650,9 @@ pub(crate) mod tests {
         // Valid GPFIFO2 submission with FENCE_GET succeeds and returns fence (0, 1).
         let mut submit_hdr = [0u8; 24];
         submit_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-        submit_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET.to_le_bytes());
+        submit_hdr[12..16].copy_from_slice(
+            &(NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET | NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT).to_le_bytes()
+        );
         let submit_reply = runtime
             .nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &submit_hdr, &inline_entry)
             .unwrap();
@@ -1784,6 +1874,10 @@ pub(crate) mod tests {
 impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for AuthenticatedTitleRuntime {
     type Error = AuthenticatedTitleRuntimeError;
 
+    fn session_identity(&self) -> (u64, u64) {
+        (self.token.manager_identity(), self.token.process_id())
+    }
+
     fn identity_and_revision(
         &self,
         guest_gpu_va: u64,
@@ -1802,12 +1896,21 @@ impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader for Authentica
     }
 }
 
-impl crate::maxwell_guest_shader_program::GuestGpuShaderProgramReader for AuthenticatedTitleRuntime {
-    fn readable_contiguous_extent(
-        &self,
+impl crate::maxwell_vulkan_draw_description::GuestGpuMemoryWriter for AuthenticatedTitleRuntime {
+    fn write_with_expected_identity_and_revision(
+        &mut self,
         guest_gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        expected_revision: u64,
+        input: &[u8],
     ) -> Result<u64, Self::Error> {
-        self.guest_gpu_memory_readable_contiguous_extent(guest_gpu_va)
-            .map(|(_, byte_len)| byte_len)
+        self.write_guest_gpu_memory_with_expected_identity(guest_gpu_va, expected, expected_revision, input)
+    }
+
+    fn write_batch_with_expected_identity_and_revision(
+        &mut self,
+        writes: &[crate::guest_gpu_memory_map::GuestGpuMemoryWriteRequest<'_>],
+    ) -> Result<(), Self::Error> {
+        self.write_guest_gpu_memory_batch_with_expected_identity(writes)
     }
 }

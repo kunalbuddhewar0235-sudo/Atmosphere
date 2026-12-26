@@ -55,6 +55,57 @@ pub struct Pfs0Archive<'a> {
 }
 
 impl<'a> Pfs0Archive<'a> {
+    /// Build a virtual PFS0-compatible catalog over entries that live inside
+    /// another validated container (currently the XCI secure HFS0 partition).
+    /// Offsets are absolute in the backing ReadAt source; no package bytes are
+    /// copied and all reads remain bounded positional reads.
+    pub fn from_external_entries(
+        source: &'a dyn ReadAt,
+        entries: Vec<Pfs0Entry>,
+    ) -> Result<Self, Pfs0Error> {
+        if !source.is_stable() {
+            return Err(Pfs0Error::SourceChanged);
+        }
+        let source_len = source.len();
+        if entries.len() > MAXIMUM_ENTRY_COUNT as usize {
+            return Err(Pfs0Error::EntryCountOutOfRange);
+        }
+        let mut names = HashSet::new();
+        names.try_reserve(entries.len()).map_err(|_| Pfs0Error::AllocationFailure)?;
+        let mut ranges = Vec::new();
+        ranges.try_reserve_exact(entries.len()).map_err(|_| Pfs0Error::AllocationFailure)?;
+        for entry in &entries {
+            if entry.name.is_empty() || !names.insert(entry.name.as_str()) {
+                return Err(Pfs0Error::DuplicateName);
+            }
+            if entry.offset > source_len || entry.size > source_len - entry.offset {
+                return Err(Pfs0Error::FileRangeOutOfBounds);
+            }
+            if entry.size != 0 {
+                let end = entry.offset.checked_add(entry.size)
+                    .ok_or(Pfs0Error::FileRangeOutOfBounds)?;
+                ranges.push((entry.offset, end));
+            }
+        }
+        ranges.sort_unstable_by_key(|range| (range.0, range.1));
+        for pair in ranges.windows(2) {
+            if pair[1].0 < pair[0].1 {
+                return Err(Pfs0Error::OverlappingFileRanges);
+            }
+        }
+        if !source.is_stable() || source.len() != source_len {
+            return Err(Pfs0Error::SourceChanged);
+        }
+        drop(names);
+        Ok(Self {
+            source,
+            source_len,
+            entries,
+            data_region_offset: 0,
+            data_region_size: source_len,
+        })
+    }
+
     pub fn parse(source: &'a dyn ReadAt) -> Result<Self, Pfs0Error> {
         if !source.is_stable() {
             return Err(Pfs0Error::SourceChanged);
@@ -203,16 +254,19 @@ impl<'a> Pfs0Archive<'a> {
         core::ptr::eq(self.source, source)
     }
 
-    pub fn entry_source(&self, name: &str) -> Result<Pfs0EntrySource<'a>, Pfs0Error> {
+    pub fn entry_absolute_range(&self, name: &str) -> Result<(u64, u64), Pfs0Error> {
         let entry = self.find_entry(name).ok_or(Pfs0Error::EntryNotFound)?;
         let absolute_offset = self.data_region_offset
             .checked_add(entry.offset)
             .ok_or(Pfs0Error::FileRangeOutOfBounds)?;
-        if absolute_offset > self.source_len
-            || entry.size > self.source_len - absolute_offset
-        {
+        if absolute_offset > self.source_len || entry.size > self.source_len - absolute_offset {
             return Err(Pfs0Error::FileRangeOutOfBounds);
         }
+        Ok((absolute_offset, entry.size))
+    }
+
+    pub fn entry_source(&self, name: &str) -> Result<Pfs0EntrySource<'a>, Pfs0Error> {
+        let (absolute_offset, entry_size) = self.entry_absolute_range(name)?;
         if !self.source.is_stable() || self.source.len() != self.source_len {
             return Err(Pfs0Error::SourceChanged);
         }
@@ -220,7 +274,7 @@ impl<'a> Pfs0Archive<'a> {
             source: self.source,
             source_len: self.source_len,
             absolute_offset,
-            entry_size: entry.size,
+            entry_size,
         })
     }
 

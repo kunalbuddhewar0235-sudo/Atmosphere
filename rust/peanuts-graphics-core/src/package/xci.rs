@@ -4,6 +4,7 @@
 //! does not verify the retail RSA card-header signature or decrypt NCAs.
 
 use super::hfs0::{Hfs0Archive, Hfs0Entry, Hfs0Error};
+use super::pfs0::{Pfs0Archive, Pfs0Entry, Pfs0Error};
 use super::{ReadAt, SourceReadError};
 use crate::sha256::Sha256;
 
@@ -96,6 +97,24 @@ pub struct XciInspection<'a> {
 impl<'a> XciInspection<'a> {
     pub fn secure_nca_count(&self) -> usize {
         self.secure_entries.iter().filter(|entry| entry.is_nca()).count()
+    }
+
+    /// Expose the authenticated secure-partition HFS0 files through the common
+    /// bounded package-catalog interface. The returned archive borrows the
+    /// original XCI source and uses absolute offsets; it never materializes an
+    /// NCA and includes secure-partition ticket entries for rights-ID lookup.
+    pub fn secure_package_archive(&self) -> Result<Pfs0Archive<'a>, Pfs0Error> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(self.secure_entries.len())
+            .map_err(|_| Pfs0Error::AllocationFailure)?;
+        for entry in &self.secure_entries {
+            entries.push(Pfs0Entry {
+                name: entry.name.clone(),
+                offset: entry.absolute_offset,
+                size: entry.size,
+            });
+        }
+        Pfs0Archive::from_external_entries(self.source, entries)
     }
 
     pub fn content_source<'b>(
@@ -230,33 +249,57 @@ impl XciReader {
             return Err(XciError::SourceChanged);
         }
         let source_len = source.len();
-        let card_header_end = CARD_HEADER_OFFSET
+        const TRIMMED_CARD_HEADER_OFFSET: u64 = 0x0000;
+        const TRIMMED_ROOT_HFS0_OFFSET: u64 = 0xF000;
+        let standard_end = CARD_HEADER_OFFSET
             .checked_add(CARD_HEADER_SIZE as u64)
             .ok_or(XciError::HeaderTooSmall)?;
-        if source_len < card_header_end {
+        let trimmed_end = CARD_HEADER_SIZE as u64;
+        if source_len < trimmed_end {
             return Err(XciError::HeaderTooSmall);
         }
 
         let mut card_header = [0u8; CARD_HEADER_SIZE];
-        source.read_exact_at(CARD_HEADER_OFFSET, &mut card_header, source_len)
-            .map_err(|error| match error {
-                SourceReadError::SourceChanged => XciError::SourceChanged,
-                SourceReadError::OutOfBounds | SourceReadError::ReadFailed =>
-                    XciError::CardHeaderReadFailed,
-            })?;
-
-        if &card_header[0x100..0x104] != b"HEAD" {
-            return Err(XciError::InvalidCardHeaderMagic);
+        let mut is_trimmed = false;
+        if source_len >= standard_end {
+            source.read_exact_at(CARD_HEADER_OFFSET, &mut card_header, source_len)
+                .map_err(|error| match error {
+                    SourceReadError::SourceChanged => XciError::SourceChanged,
+                    SourceReadError::OutOfBounds | SourceReadError::ReadFailed =>
+                        XciError::CardHeaderReadFailed,
+                })?;
+        }
+        if source_len < standard_end || &card_header[0x100..0x104] != b"HEAD" {
+            source.read_exact_at(TRIMMED_CARD_HEADER_OFFSET, &mut card_header, source_len)
+                .map_err(|error| match error {
+                    SourceReadError::SourceChanged => XciError::SourceChanged,
+                    SourceReadError::OutOfBounds | SourceReadError::ReadFailed =>
+                        XciError::CardHeaderReadFailed,
+                })?;
+            if &card_header[0x100..0x104] != b"HEAD" {
+                return Err(XciError::InvalidCardHeaderMagic);
+            }
+            is_trimmed = true;
         }
 
         let root_address_pages = read_u64_le(&card_header[0x130..0x138]);
         let header_size = read_u64_le(&card_header[0x138..0x140]);
-        if root_address_pages != EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE {
-            return Err(XciError::UnsupportedPartitionOffset);
-        }
-        let root_offset = root_address_pages
-            .checked_mul(GAMECARD_PAGE_SIZE)
-            .ok_or(XciError::PartitionHeaderOutOfBounds)?;
+        let root_offset = if is_trimmed {
+            if root_address_pages == TRIMMED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE
+                || root_address_pages == EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE
+            {
+                TRIMMED_ROOT_HFS0_OFFSET
+            } else {
+                return Err(XciError::UnsupportedPartitionOffset);
+            }
+        } else {
+            if root_address_pages != EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE {
+                return Err(XciError::UnsupportedPartitionOffset);
+            }
+            root_address_pages
+                .checked_mul(GAMECARD_PAGE_SIZE)
+                .ok_or(XciError::PartitionHeaderOutOfBounds)?
+        };
         if header_size == 0 || header_size > MAXIMUM_ROOT_HEADER_SIZE {
             return Err(XciError::InvalidPartitionHeaderSize);
         }
@@ -486,7 +529,11 @@ mod tests {
     #[test]
     fn inspects_xci_root_secure_partition_and_nca_entry() {
         let nca_payload = b"rust-nca-fixture";
-        let secure = make_hfs0(&[("program.nca", nca_payload, nca_payload.len())]);
+        let ticket_payload = b"fixture-ticket";
+        let secure = make_hfs0(&[
+            ("program.nca", nca_payload, nca_payload.len()),
+            ("rights.tik", ticket_payload, ticket_payload.len()),
+        ]);
         let image = make_xci(&secure);
         let source = SliceSource::new(&image);
         let inspection = XciReader::parse(&source).unwrap();
@@ -497,7 +544,7 @@ mod tests {
         assert_eq!(inspection.root_partitions[0].name, "secure");
         assert_eq!(inspection.secure_nca_count(), 1);
         assert_eq!(inspection.root_partition_hashes_verified, 1);
-        assert_eq!(inspection.secure_entry_hashes_verified, 1);
+        assert_eq!(inspection.secure_entry_hashes_verified, 2);
 
         let entry = inspection.secure_entries.iter().find(|entry| entry.name == "program.nca").unwrap();
         let content_source = inspection.content_source("program.nca").unwrap();
@@ -505,7 +552,17 @@ mod tests {
         let mut read_back = vec![0u8; nca_payload.len()];
         content_source.read_at(0, &mut read_back).unwrap();
         assert_eq!(&read_back, nca_payload);
-        assert_eq!(entry.absolute_offset + entry.size, EXPECTED_ROOT_HFS0_OFFSET + image.len() as u64 - EXPECTED_ROOT_HFS0_OFFSET);
+        assert!(entry.absolute_offset + entry.size <= image.len() as u64);
+
+        // The secure package projection must preserve absolute offsets and
+        // expose both content NCAs and .tik records without copying bytes.
+        let package = inspection.secure_package_archive().unwrap();
+        assert_eq!(package.read_entry("program.nca", 64).unwrap(), nca_payload);
+        assert_eq!(package.read_entry("rights.tik", 64).unwrap(), ticket_payload);
+        assert_eq!(
+            package.entry_absolute_range("program.nca").unwrap().0,
+            entry.absolute_offset
+        );
     }
 
     #[test]
@@ -549,5 +606,26 @@ mod tests {
         let mut image = make_xci(&secure);
         image[CARD_HEADER_OFFSET as usize + 0x130] = 0;
         assert_eq!(XciReader::parse(&SliceSource::new(&image)).err(), Some(XciError::UnsupportedPartitionOffset));
+    }
+
+    #[test]
+    fn inspects_trimmed_xci_without_key_area_prefix() {
+        let secure = make_hfs0(&[("trimmed.nca", b"trimmed-nca", 11)]);
+        let root = make_hfs0(&[("secure", &secure, secure.len())]);
+        let root_header_size = (16 + 64 + "secure".len() + 1) as u64;
+        let root_hash = digest(&root[..root_header_size as usize]);
+        let trimmed_root_offset = 0xF000usize;
+        let mut image = vec![0u8; trimmed_root_offset + root.len()];
+        image[0x100..0x104].copy_from_slice(b"HEAD");
+        image[0x110..0x118].copy_from_slice(b"TRIMXCI1");
+        image[0x130..0x138].copy_from_slice(&0x80u64.to_le_bytes());
+        image[0x138..0x140].copy_from_slice(&root_header_size.to_le_bytes());
+        image[0x140..0x160].copy_from_slice(&root_hash);
+        image[trimmed_root_offset..].copy_from_slice(&root);
+        let source = SliceSource::new(&image);
+        let inspection = XciReader::parse(&source).unwrap();
+        assert_eq!(&inspection.package_id, b"TRIMXCI1");
+        assert_eq!(inspection.root_hfs0_offset, trimmed_root_offset as u64);
+        assert_eq!(inspection.secure_nca_count(), 1);
     }
 }

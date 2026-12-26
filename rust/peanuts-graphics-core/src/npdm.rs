@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)] // Keep focused subsystem regression modules beside the state and ABI they verify.
+
 //! Bounded Rust NPDM parsing and ACID authentication.
 //!
 //! The structural parser extracts process core/priority policy and supported
@@ -222,7 +224,7 @@ impl FsAccessControlPolicy {
     }
 
     pub fn has_content_owner_id(&self, owner_id: u64) -> bool {
-        self.content_owner_ids.iter().any(|id| *id == owner_id)
+        self.content_owner_ids.contains(&owner_id)
     }
 
     pub fn save_data_owner_permissions(&self) -> &[FsSaveDataOwnerPermission] {
@@ -740,13 +742,13 @@ struct DataRegion {
     end: usize,
 }
 
-fn checked_npdm_subregion<'a>(
-    section: &'a [u8],
+fn checked_npdm_subregion(
+    section: &[u8],
     offset_field: usize,
     size_field: usize,
     minimum_offset: usize,
     error: NpdmError,
-) -> Result<Option<&'a [u8]>, NpdmError> {
+) -> Result<Option<&[u8]>, NpdmError> {
     let offset = usize::try_from(read_u32(section, offset_field).ok_or(error)?)
         .map_err(|_| error)?;
     let size = usize::try_from(read_u32(section, size_field).ok_or(error)?)
@@ -762,13 +764,13 @@ fn checked_npdm_subregion<'a>(
     Ok(Some(bytes))
 }
 
-fn checked_signed_acid_subregion<'a>(
-    acid: &'a [u8],
+fn checked_signed_acid_subregion(
+    acid: &[u8],
     offset_field: usize,
     size_field: usize,
     signed_end: usize,
     error: NpdmError,
-) -> Result<Option<&'a [u8]>, NpdmError> {
+) -> Result<Option<&[u8]>, NpdmError> {
     let offset = usize::try_from(read_u32(acid, offset_field).ok_or(error)?)
         .map_err(|_| error)?;
     let size = usize::try_from(read_u32(acid, size_field).ok_or(error)?)
@@ -825,7 +827,7 @@ fn descriptor_allows_owner(
     maximum: u64,
 ) -> bool {
     if !allowed_ids.is_empty() {
-        return allowed_ids.iter().any(|allowed| *allowed == owner_id);
+        return allowed_ids.contains(&owner_id);
     }
     if minimum == 0 && maximum == 0 {
         return true;
@@ -1514,10 +1516,10 @@ fn parse_hex_256(input: &str) -> Result<[u8; RSA2048_BYTES], NpdmError> {
         return Err(NpdmError::InvalidTrustAnchor);
     }
     let mut result = [0u8; RSA2048_BYTES];
-    for index in 0..RSA2048_BYTES {
+    for (index, byte) in result.iter_mut().enumerate() {
         let high = hex_nibble(input.as_bytes()[index * 2]).ok_or(NpdmError::InvalidTrustAnchor)?;
         let low = hex_nibble(input.as_bytes()[index * 2 + 1]).ok_or(NpdmError::InvalidTrustAnchor)?;
-        result[index] = (high << 4) | low;
+        *byte = (high << 4) | low;
     }
     Ok(result)
 }
@@ -1918,7 +1920,7 @@ mod tests {
 
     fn encode_sac_entry(name: &[u8], is_host: bool) -> Vec<u8> {
         assert!(!name.is_empty() && name.len() <= 8);
-        assert!(!name.iter().any(|value| *value == 0));
+        assert!(!name.contains(&0));
         let header = ((name.len() - 1) as u8) | if is_host { 0x80 } else { 0 };
         let mut entry = Vec::with_capacity(name.len() + 1);
         entry.push(header);
@@ -2289,7 +2291,7 @@ mod tests {
         );
 
         assert_eq!(
-            checked_data_region(&vec![0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE + 8],
+            checked_data_region(&[0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE + 8],
                 FS_ACCESS_CONTROL_DATA_HEADER_SIZE as u32, 0)
                 .err(),
             Some(NpdmError::InvalidFsAccessControlLayout)

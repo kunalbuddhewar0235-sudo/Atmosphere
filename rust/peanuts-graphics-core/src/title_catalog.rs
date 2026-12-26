@@ -1,0 +1,354 @@
+//! Switch title ID classification, filename metadata parsing, and
+//! base-game/update/DLC grouping for the Peanuts library and `aoc:u`.
+//!
+//! Nintendo Switch application Title ID layout (verified via Switchbrew):
+//! - Base application:   `title_id & 0x1FFF == 0x0000` (e.g. `0x0100DCA0064A6000`)
+//! - Update (Patch):     `title_id & 0x1FFF == 0x0800` (e.g. `0x0100DCA0064A6800`)
+//! - DLC (AddOnContent): `title_id & 0x1FFF` in `0x1000..=0x1FFF` (index = low 12 bits)
+
+use std::collections::BTreeMap;
+use crate::cnmt::CnmtSummaryFfi;
+
+pub const TITLE_ID_OFFSET_MASK: u64 = 0x1FFF;
+pub const TITLE_ID_UPDATE_OFFSET: u64 = 0x0800;
+pub const TITLE_ID_DLC_BASE_OFFSET: u64 = 0x1000;
+pub const MAX_REPORTED_DLC_INDICES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleContentKind {
+    BaseGame,
+    Update,
+    Dlc,
+}
+
+/// Classifies a Switch Title ID into base game, update patch, or DLC.
+pub const fn classify_title_id(title_id: u64) -> TitleContentKind {
+    let offset = title_id & TITLE_ID_OFFSET_MASK;
+    if offset == TITLE_ID_UPDATE_OFFSET {
+        TitleContentKind::Update
+    } else if offset >= TITLE_ID_DLC_BASE_OFFSET {
+        TitleContentKind::Dlc
+    } else {
+        TitleContentKind::BaseGame
+    }
+}
+
+/// Result of matching a binary CNMT header Title ID to a base application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CnmtTitleIdMatch {
+    /// Title ID read from the parsed CNMT header, not from a filename.
+    pub cnmt_title_id: u64,
+    /// Normalized parent application Title ID.
+    pub base_application_id: u64,
+    pub kind: TitleContentKind,
+    /// Version stored in the CNMT header.
+    pub version: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CnmtTitleIdMatchError {
+    InvalidCnmtTitleId,
+    InvalidExpectedBaseTitleId,
+    BaseTitleMismatch,
+}
+
+/// Match a structurally parsed CNMT header against an optional expected base
+/// Title ID. This deliberately uses the binary CNMT header fields; filename
+/// tags remain display hints only and cannot override the CNMT identity.
+pub fn match_cnmt_title_id(
+    cnmt: &CnmtSummaryFfi,
+    expected_base_title_id: Option<u64>,
+) -> Result<CnmtTitleIdMatch, CnmtTitleIdMatchError> {
+    let offset = cnmt.title_id & TITLE_ID_OFFSET_MASK;
+    let kind = match offset {
+        0 => TitleContentKind::BaseGame,
+        TITLE_ID_UPDATE_OFFSET => TitleContentKind::Update,
+        TITLE_ID_DLC_BASE_OFFSET..=TITLE_ID_OFFSET_MASK => TitleContentKind::Dlc,
+        _ => return Err(CnmtTitleIdMatchError::InvalidCnmtTitleId),
+    };
+    let base_id = base_application_id(cnmt.title_id);
+    if let Some(expected) = expected_base_title_id {
+        if expected == 0 || expected & TITLE_ID_OFFSET_MASK != 0 {
+            return Err(CnmtTitleIdMatchError::InvalidExpectedBaseTitleId);
+        }
+        if expected != base_id {
+            return Err(CnmtTitleIdMatchError::BaseTitleMismatch);
+        }
+    }
+    Ok(CnmtTitleIdMatch {
+        cnmt_title_id: cnmt.title_id,
+        base_application_id: base_id,
+        kind,
+        version: cnmt.version,
+    })
+}
+
+/// Returns the parent base Application ID for a base, update, or DLC Title ID.
+pub const fn base_application_id(title_id: u64) -> u64 {
+    title_id & !TITLE_ID_OFFSET_MASK
+}
+
+/// Returns the 1-based/0-based AddOnContent index for a DLC Title ID.
+pub const fn dlc_index(title_id: u64) -> Option<u32> {
+    let offset = title_id & TITLE_ID_OFFSET_MASK;
+    if offset >= TITLE_ID_DLC_BASE_OFFSET {
+        Some((offset - TITLE_ID_DLC_BASE_OFFSET) as u32)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedTitleFilename {
+    pub clean_name: String,
+    pub title_id: Option<u64>,
+    pub version: Option<u32>,
+    pub kind: TitleContentKind,
+}
+
+/// Parses optional `[0100XXXXXXXXXXXX]` Title ID and `[vN]` version tags from
+/// a package filename without trusting them as cryptographic identity.
+pub fn parse_filename_metadata(filename: &str) -> ParsedTitleFilename {
+    let stem = filename
+        .rsplit_once('.')
+        .map(|(head, ext)| {
+            if ext.eq_ignore_ascii_case("nsp") || ext.eq_ignore_ascii_case("xci") {
+                head
+            } else {
+                filename
+            }
+        })
+        .unwrap_or(filename);
+
+    let mut title_id = None;
+    let mut version = None;
+    let mut clean_parts = String::with_capacity(stem.len());
+    let mut rest = stem;
+
+    while let Some(open) = rest.find('[') {
+        let before = &rest[..open];
+        clean_parts.push_str(before);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            clean_parts.push('[');
+            clean_parts.push_str(after_open);
+            rest = "";
+            break;
+        };
+        let tag = after_open[..close].trim();
+        if tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit()) && title_id.is_none() {
+            title_id = u64::from_str_radix(tag, 16).ok();
+        } else if (tag.starts_with('v') || tag.starts_with('V'))
+            && tag.len() > 1
+            && tag[1..].bytes().all(|b| b.is_ascii_digit())
+            && version.is_none()
+        {
+            version = tag[1..].parse::<u32>().ok();
+        } else {
+            // Preserve unrecognized bracket tags so distinct titles do not collapse.
+            clean_parts.push('[');
+            clean_parts.push_str(tag);
+            clean_parts.push(']');
+        }
+        rest = &after_open[close + 1..];
+    }
+    clean_parts.push_str(rest);
+
+    let clean_name = clean_parts
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let final_name = if clean_name.is_empty() {
+        stem.trim().to_string()
+    } else {
+        clean_name
+    };
+    let kind = title_id
+        .map(classify_title_id)
+        .unwrap_or(TitleContentKind::BaseGame);
+
+    ParsedTitleFilename {
+        clean_name: final_name,
+        title_id,
+        version,
+        kind,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TitlePackageEntry {
+    pub uri: String,
+    pub filename: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupedBaseTitle {
+    pub base_title_id: Option<u64>,
+    pub base_entry: Option<TitlePackageEntry>,
+    pub display_name: String,
+    pub update_entries: Vec<(Option<u32>, TitlePackageEntry)>,
+    pub dlc_indices: Vec<u32>,
+    pub dlc_entries: Vec<TitlePackageEntry>,
+}
+
+/// Groups base games, updates, and DLC packages by base Application ID.
+/// Packages without a recognizable Title ID remain standalone base entries.
+pub fn group_titles(entries: &[TitlePackageEntry]) -> Vec<GroupedBaseTitle> {
+    let mut keyed: BTreeMap<u64, GroupedBaseTitle> = BTreeMap::new();
+    let mut unkeyed: Vec<GroupedBaseTitle> = Vec::new();
+
+    for entry in entries {
+        let parsed = parse_filename_metadata(&entry.filename);
+        let Some(tid) = parsed.title_id else {
+            unkeyed.push(GroupedBaseTitle {
+                base_title_id: None,
+                base_entry: Some(entry.clone()),
+                display_name: parsed.clean_name,
+                update_entries: Vec::new(),
+                dlc_indices: Vec::new(),
+                dlc_entries: Vec::new(),
+            });
+            continue;
+        };
+        let base_id = base_application_id(tid);
+        let group = keyed.entry(base_id).or_insert_with(|| GroupedBaseTitle {
+            base_title_id: Some(base_id),
+            base_entry: None,
+            display_name: parsed.clean_name.clone(),
+            update_entries: Vec::new(),
+            dlc_indices: Vec::new(),
+            dlc_entries: Vec::new(),
+        });
+
+        match parsed.kind {
+            TitleContentKind::BaseGame => {
+                if group.base_entry.is_none() {
+                    group.base_entry = Some(entry.clone());
+                    group.display_name = parsed.clean_name;
+                }
+            }
+            TitleContentKind::Update => {
+                group.update_entries.push((parsed.version, entry.clone()));
+            }
+            TitleContentKind::Dlc => {
+                if let Some(idx) = dlc_index(tid) {
+                    if !group.dlc_indices.contains(&idx)
+                        && group.dlc_indices.len() < MAX_REPORTED_DLC_INDICES
+                    {
+                        group.dlc_indices.push(idx);
+                    }
+                }
+                group.dlc_entries.push(entry.clone());
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(keyed.len() + unkeyed.len());
+    for (_, mut group) in keyed {
+        group.update_entries.sort_by_key(|(v, _)| v.unwrap_or(0));
+        group.dlc_indices.sort_unstable();
+        group.dlc_indices.dedup();
+        out.push(group);
+    }
+    out.extend(unkeyed);
+    out
+}
+
+pub const fn abi_self_check() -> bool {
+    matches!(classify_title_id(0x0100_DCA0_064A_6000), TitleContentKind::BaseGame)
+        && matches!(classify_title_id(0x0100_DCA0_064A_6800), TitleContentKind::Update)
+        && matches!(classify_title_id(0x0100_DCA0_064A_7001), TitleContentKind::Dlc)
+        && base_application_id(0x0100_DCA0_064A_6800) == 0x0100_DCA0_064A_6000
+        && base_application_id(0x0100_DCA0_064A_7001) == 0x0100_DCA0_064A_6000
+        && matches!(dlc_index(0x0100_DCA0_064A_7001), Some(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_base_update_and_dlc_title_ids() {
+        // Luigi's Mansion 3 family
+        assert_eq!(classify_title_id(0x0100_DCA0_064A_6000), TitleContentKind::BaseGame);
+        assert_eq!(classify_title_id(0x0100_DCA0_064A_6800), TitleContentKind::Update);
+        assert_eq!(classify_title_id(0x0100_DCA0_064A_7001), TitleContentKind::Dlc);
+        assert_eq!(base_application_id(0x0100_DCA0_064A_6800), 0x0100_DCA0_064A_6000);
+        assert_eq!(base_application_id(0x0100_DCA0_064A_7001), 0x0100_DCA0_064A_6000);
+        assert_eq!(dlc_index(0x0100_DCA0_064A_7001), Some(1));
+        assert_eq!(dlc_index(0x0100_DCA0_064A_6000), None);
+
+        // Breath of the Wild family
+        assert_eq!(classify_title_id(0x0100_7EF0_0011_E000), TitleContentKind::BaseGame);
+        assert_eq!(classify_title_id(0x0100_7EF0_0011_E800), TitleContentKind::Update);
+        assert_eq!(classify_title_id(0x0100_7EF0_0011_F002), TitleContentKind::Dlc);
+        assert_eq!(base_application_id(0x0100_7EF0_0011_F002), 0x0100_7EF0_0011_E000);
+        assert_eq!(dlc_index(0x0100_7EF0_0011_F002), Some(2));
+    }
+
+    #[test]
+    fn matches_binary_cnmt_title_ids_for_base_update_and_dlc() {
+        let base = 0x0100_DCA0_064A_6000;
+        let cases = [
+            (base, TitleContentKind::BaseGame),
+            (base | TITLE_ID_UPDATE_OFFSET, TitleContentKind::Update),
+            (base | 0x1001, TitleContentKind::Dlc),
+        ];
+        for (title_id, expected_kind) in cases {
+            let summary = CnmtSummaryFfi { title_id, version: 196608, ..Default::default() };
+            let matched = match_cnmt_title_id(&summary, Some(base)).unwrap();
+            assert_eq!(matched.cnmt_title_id, title_id);
+            assert_eq!(matched.base_application_id, base);
+            assert_eq!(matched.kind, expected_kind);
+            assert_eq!(matched.version, 196608);
+        }
+    }
+
+    #[test]
+    fn rejects_binary_cnmt_title_id_mismatch_and_invalid_offsets() {
+        let base = 0x0100_DCA0_064A_6000;
+        let wrong_base = CnmtSummaryFfi { title_id: 0x0100_7EF0_0011_E000, ..Default::default() };
+        assert_eq!(match_cnmt_title_id(&wrong_base, Some(base)), Err(CnmtTitleIdMatchError::BaseTitleMismatch));
+        let invalid_offset = CnmtSummaryFfi { title_id: base | 0x0900, ..Default::default() };
+        assert_eq!(match_cnmt_title_id(&invalid_offset, None), Err(CnmtTitleIdMatchError::InvalidCnmtTitleId));
+        let update = CnmtSummaryFfi { title_id: base | TITLE_ID_UPDATE_OFFSET, ..Default::default() };
+        assert_eq!(match_cnmt_title_id(&update, Some(base | TITLE_ID_UPDATE_OFFSET)), Err(CnmtTitleIdMatchError::InvalidExpectedBaseTitleId));
+    }
+
+    #[test]
+    fn parses_filename_tags_and_groups_updates_and_dlc() {
+        let entries = vec![
+            TitlePackageEntry {
+                uri: "u:upd".into(),
+                filename: "Luigi's Mansion 3 [0100DCA0064A6800][v196608].nsp".into(),
+                size_bytes: 500,
+            },
+            TitlePackageEntry {
+                uri: "u:base".into(),
+                filename: "Luigi's Mansion 3 [0100DCA0064A6000][v0].nsp".into(),
+                size_bytes: 6000,
+            },
+            TitlePackageEntry {
+                uri: "u:dlc2".into(),
+                filename: "Luigi's Mansion 3 DLC 2 [0100DCA0064A7002][v0].nsp".into(),
+                size_bytes: 200,
+            },
+            TitlePackageEntry {
+                uri: "u:dlc1".into(),
+                filename: "Luigi's Mansion 3 DLC 1 [0100DCA0064A7001][v0].nsp".into(),
+                size_bytes: 100,
+            },
+        ];
+        let grouped = group_titles(&entries);
+        assert_eq!(grouped.len(), 1);
+        let g = &grouped[0];
+        assert_eq!(g.base_title_id, Some(0x0100_DCA0_064A_6000));
+        assert_eq!(g.display_name, "Luigi's Mansion 3");
+        assert_eq!(g.base_entry.as_ref().unwrap().uri, "u:base");
+        assert_eq!(g.update_entries.len(), 1);
+        assert_eq!(g.update_entries[0].0, Some(196608));
+        assert_eq!(g.dlc_indices, vec![1, 2]);
+        assert_eq!(g.dlc_entries.len(), 2);
+    }
+}

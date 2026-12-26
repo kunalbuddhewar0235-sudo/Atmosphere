@@ -70,6 +70,32 @@ pub struct RawScissorState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawDepthTargetState {
+    pub address_upper: RawMethodValue,
+    pub address_lower: RawMethodValue,
+    pub format: RawMethodValue,
+    pub block_size: RawMethodValue,
+    pub array_pitch: RawMethodValue,
+    pub read_only: RawMethodValue,
+    pub depth_test_enable: RawMethodValue,
+    pub depth_write_enable: RawMethodValue,
+    pub depth_func: RawMethodValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawStencilFaceState {
+    pub fail_op: RawMethodValue,
+    pub depth_fail_op: RawMethodValue,
+    pub pass_op: RawMethodValue,
+    pub compare_func: RawMethodValue,
+    pub reference: RawMethodValue,
+    pub compare_mask: RawMethodValue,
+    pub write_mask: RawMethodValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellRenderStateSnapshot {
     pub object_class: u16,
     pub reserved: u16,
@@ -82,6 +108,23 @@ pub struct MaxwellRenderStateSnapshot {
     pub viewport_pixel: RawMethodValue,
     pub viewport_scale_offset: RawMethodValue,
     pub viewport_clip_control: RawMethodValue,
+}
+
+/// Rust-only Zeta/stencil sidecar. Kept outside MaxwellRenderStateSnapshot so
+/// the existing C ABI storage size and offsets remain unchanged.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaxwellRenderTargetState {
+    pub depth_target: RawDepthTargetState,
+    pub stencil_test_enable: RawMethodValue,
+    pub two_sided_stencil_enable: RawMethodValue,
+    pub front_stencil: RawStencilFaceState,
+    pub back_stencil: RawStencilFaceState,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaxwellRenderTargetCaptureState {
+    pub subchannels: [MaxwellRenderTargetState; 8],
+    pub write_count: u64,
 }
 
 #[repr(C)]
@@ -260,6 +303,54 @@ pub(crate) fn apply_one(
     Ok(report)
 }
 
+/// Captures B197 Zeta and stencil methods in a Rust-only sidecar while keeping
+/// the stable C render-state ABI unchanged.
+pub(crate) fn apply_target_one(
+    state: &mut MaxwellRenderTargetCaptureState,
+    write: MaxwellMethodWrite,
+    object_class: u16,
+) -> Result<bool, CaptureError> {
+    if usize::from(write.subchannel) >= state.subchannels.len()
+        || write.method > 0x7ffc
+        || write.method & 3 != 0 {
+        return Err(CaptureError::InvalidMethodWrite);
+    }
+    if state.write_count == u64::MAX { return Err(CaptureError::WriteCountOverflow); }
+    state.write_count += 1;
+    if object_class != MAXWELL_B197_CLASS_ID { return Ok(false); }
+    let target = &mut state.subchannels[usize::from(write.subchannel)];
+    let field = match write.method {
+        0x07f8 => Some(&mut target.depth_target.read_only),
+        0x0fe0 => Some(&mut target.depth_target.address_upper),
+        0x0fe4 => Some(&mut target.depth_target.address_lower),
+        0x0fe8 => Some(&mut target.depth_target.format),
+        0x0fec => Some(&mut target.depth_target.block_size),
+        0x0ff0 => Some(&mut target.depth_target.array_pitch),
+        0x12cc => Some(&mut target.depth_target.depth_test_enable),
+        0x12e8 => Some(&mut target.depth_target.depth_write_enable),
+        0x130c => Some(&mut target.depth_target.depth_func),
+        0x0f54 => Some(&mut target.back_stencil.reference),
+        0x0f58 => Some(&mut target.back_stencil.write_mask),
+        0x0f5c => Some(&mut target.back_stencil.compare_mask),
+        0x1380 => Some(&mut target.stencil_test_enable),
+        0x1384 => Some(&mut target.front_stencil.fail_op),
+        0x1388 => Some(&mut target.front_stencil.depth_fail_op),
+        0x138c => Some(&mut target.front_stencil.pass_op),
+        0x1390 => Some(&mut target.front_stencil.compare_func),
+        0x1394 => Some(&mut target.front_stencil.reference),
+        0x1398 => Some(&mut target.front_stencil.compare_mask),
+        0x139c => Some(&mut target.front_stencil.write_mask),
+        0x1594 => Some(&mut target.two_sided_stencil_enable),
+        0x1598 => Some(&mut target.back_stencil.fail_op),
+        0x159c => Some(&mut target.back_stencil.depth_fail_op),
+        0x15a0 => Some(&mut target.back_stencil.pass_op),
+        0x15a4 => Some(&mut target.back_stencil.compare_func),
+        _ => None,
+    };
+    if let Some(field) = field { assign(field, write.value); return Ok(true); }
+    Ok(false)
+}
+
 fn add_report(
     target: &mut MaxwellRenderStateCaptureReport,
     next: MaxwellRenderStateCaptureReport,
@@ -402,6 +493,60 @@ pub fn abi_self_check() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn captures_front_and_back_stencil_state_with_independent_masks() {
+        let mut state = MaxwellRenderTargetCaptureState::default();
+        let class = MAXWELL_B197_CLASS_ID;
+        for (method, value) in [
+            (0x1380, 1), (0x1384, 0x1e00), (0x1388, 0x1e02),
+            (0x138c, 0x1e01), (0x1390, 0x0202), (0x1394, 7),
+            (0x1398, 0xff), (0x139c, 0x7f), (0x0f54, 9),
+            (0x0f58, 0x3f), (0x0f5c, 0x1f), (0x1594, 1),
+            (0x1598, 0), (0x159c, 4), (0x15a0, 1), (0x15a4, 0x0203),
+        ] {
+            assert!(apply_target_one(&mut state, MaxwellMethodWrite {
+                subchannel: 0, method, value,
+            }, class).unwrap());
+        }
+        let target = state.subchannels[0];
+        assert_eq!(target.stencil_test_enable.raw, 1);
+        assert_eq!(target.two_sided_stencil_enable.raw, 1);
+        assert_eq!(target.front_stencil.fail_op.raw, 0x1e00);
+        assert_eq!(target.front_stencil.reference.raw, 7);
+        assert_eq!(target.front_stencil.write_mask.raw, 0x7f);
+        assert_eq!(target.back_stencil.fail_op.raw, 0);
+        assert_eq!(target.back_stencil.compare_func.raw, 0x0203);
+        assert_eq!(target.back_stencil.reference.raw, 9);
+        assert_eq!(target.back_stencil.write_mask.raw, 0x3f);
+    }
+
+    #[test]
+    fn captures_zeta_address_format_layout_and_depth_controls() {
+        let mut state = MaxwellRenderTargetCaptureState::default();
+        let class = MAXWELL_B197_CLASS_ID;
+        for (method, value) in [
+            (0x0fe0, 0x12), (0x0fe4, 0x3456_7000), (0x0fe8, 0x14),
+            (0x0fec, 0x20), (0x0ff0, 0x4000), (0x07f8, 0x11),
+            (0x12cc, 1), (0x12e8, 1), (0x130c, 0x0203),
+        ] {
+            assert!(apply_target_one(&mut state, MaxwellMethodWrite {
+                subchannel: 0, method, value,
+            }, class).unwrap());
+        }
+        let z = state.subchannels[0].depth_target;
+        assert_eq!(z.address_upper.raw, 0x12);
+        assert_eq!(z.address_lower.raw, 0x3456_7000);
+        assert_eq!(z.format.raw, 0x14);
+        assert_eq!(z.block_size.raw, 0x20);
+        assert_eq!(z.array_pitch.raw, 0x4000);
+        assert_eq!(z.read_only.raw, 0x11);
+        assert_eq!(z.depth_test_enable.raw, 1);
+        assert_eq!(z.depth_write_enable.raw, 1);
+        assert_eq!(z.depth_func.raw, 0x0203);
+        assert_eq!(z.format.valid, 1);
+    }
+
+
     use super::*;
 
     fn write(subchannel: u8, method: u16, value: u32) -> MaxwellMethodWrite {

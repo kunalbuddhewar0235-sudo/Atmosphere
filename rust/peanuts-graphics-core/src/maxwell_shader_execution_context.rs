@@ -100,6 +100,8 @@ pub struct MaxwellShaderExecutionContext {
 }
 
 impl MaxwellShaderExecutionContext {
+    // Shader context binds authenticated owner, address-space generation, guest bytes and GPU identity.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         context_id: u64,
         owner_process_id: u64,

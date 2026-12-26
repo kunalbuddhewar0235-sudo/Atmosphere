@@ -14,9 +14,8 @@ pub const APPLY_INVALID_INDEX_ELEMENT_SIZE: i32 = -3;
 pub const APPLY_INVALID_VERTEX_BEGIN_PRIMITIVE: i32 = -4;
 
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IndexElementSize { UInt8 = 0, UInt16 = 1, UInt32 = 2 }
-impl Default for IndexElementSize { fn default() -> Self { Self::UInt8 } }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IndexElementSize { #[default] UInt8 = 0, UInt16 = 1, UInt32 = 2 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

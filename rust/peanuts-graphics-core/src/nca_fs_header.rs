@@ -77,6 +77,11 @@ pub enum NcaFsHeaderError {
     UnsupportedStorageTransform,
     UnsupportedPfs0Layout,
     IntegrityNotVerified,
+    IntegrityVerificationFailed {
+        error_code: i32,
+        blocks_verified: u64,
+        mismatch_block_index: u64,
+    },
     SourceChanged,
     SectionRangeInvalid,
     DataRegionOutOfBounds,
@@ -234,7 +239,7 @@ impl NcaFsHeaderMetadata {
             || self.hash_block_size < 32
             || self.hash_block_size > 1024 * 1024
             || !self.hash_block_size.is_power_of_two()
-            || self.hash_block_size % 32 != 0
+            || !self.hash_block_size.is_multiple_of(32)
             || !matches!(
                 self.encryption_type,
                 NcaEncryptionType::None | NcaEncryptionType::AesCtr
@@ -290,7 +295,11 @@ pub fn verify_nca_section_and_open_pfs0<'a>(
         aes_ctr_plaintext_reads,
     );
     if integrity.error != 0 || integrity.blocks_verified == 0 {
-        return Err(NcaFsHeaderError::IntegrityNotVerified);
+        return Err(NcaFsHeaderError::IntegrityVerificationFailed {
+            error_code: integrity.error,
+            blocks_verified: integrity.blocks_verified,
+            mismatch_block_index: integrity.mismatch_block_index,
+        });
     }
 
     NcaVerifiedDataSource::from_integrity_result(
@@ -374,8 +383,7 @@ impl<'a> NcaVerifiedDataSource<'a> {
             return Err(NcaFsHeaderError::DataRegionOutOfBounds);
         }
 
-        let expected_blocks = metadata.data_region.size / u64::from(metadata.hash_block_size)
-            + u64::from(metadata.data_region.size % u64::from(metadata.hash_block_size) != 0);
+        let expected_blocks = metadata.data_region.size.div_ceil(u64::from(metadata.hash_block_size));
         if expected_blocks != integrity.blocks_verified {
             return Err(NcaFsHeaderError::IntegrityNotVerified);
         }
@@ -606,7 +614,11 @@ mod tests {
                 &section,
                 false,
             ).err(),
-            Some(NcaFsHeaderError::IntegrityNotVerified)
+            Some(NcaFsHeaderError::IntegrityVerificationFailed {
+                error_code: 20,
+                blocks_verified: 0,
+                mismatch_block_index: 0,
+            })
         );
     }
 

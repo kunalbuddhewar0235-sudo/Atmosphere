@@ -392,7 +392,14 @@ mod tests {
             &section,
             false,
         );
-        assert_eq!(result.err(), Some(NcaFsHeaderError::IntegrityNotVerified));
+        assert_eq!(
+            result.err(),
+            Some(NcaFsHeaderError::IntegrityVerificationFailed {
+                error_code: 20,
+                blocks_verified: 0,
+                mismatch_block_index: 0,
+            })
+        );
     }
 
     #[test]

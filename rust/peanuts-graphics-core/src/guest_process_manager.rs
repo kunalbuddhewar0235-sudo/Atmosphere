@@ -41,6 +41,12 @@ impl GuestProcessToken {
         self.manager_identity != 0 && self.process_id != 0
     }
 
+    /// Stable identity of the manager instance that created this token.
+    /// Paired with process_id to scope device-side guest resource caches.
+    pub fn manager_identity(&self) -> u64 {
+        self.manager_identity
+    }
+
     pub fn process_id(&self) -> u64 {
         self.process_id
     }
@@ -69,6 +75,8 @@ impl Default for GuestProcessManager {
 }
 
 impl GuestProcessManager {
+    // Keep fetch_update for the crate's Rust 1.89 MSRV.
+    #[allow(deprecated)]
     pub fn new() -> Self {
         Self {
             identity: Self::allocate_identity(),
@@ -81,6 +89,7 @@ impl GuestProcessManager {
 
     /// Allocate one never-reused manager identity. Zero is reserved for an
     /// exhausted allocator and causes the new manager to fail closed.
+    #[allow(deprecated)] // fetch_update remains available on the crate's Rust 1.89 MSRV.
     fn allocate_identity() -> u64 {
         NEXT_MANAGER_IDENTITY
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {

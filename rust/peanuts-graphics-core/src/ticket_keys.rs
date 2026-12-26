@@ -1,4 +1,9 @@
-//! Rust title-key recovery for authenticated common ES tickets.
+//! Switch ticket title-key recovery with explicit authentication boundaries.
+//!
+//! AuthenticatedTicket helpers verify/require ticket PKI before returning a
+//! content key. ParsedTicket compatibility helpers do not authenticate the
+//! ticket; callers must keep that path distinct and enforce the NCA's own
+//! header signature, CNMT hash and section-integrity gates.
 //!
 //! The common-ticket path uses the user-supplied ticket_commonkey/titlekek
 //! revision key, or derives it from ticket_commonkey_source and master_key_##.
@@ -15,7 +20,7 @@ use zeroize::Zeroize;
 
 use crate::{
     nca_crypto::{aes128_decrypt_block, SecretKey16},
-    ticket::TicketTitleKeyType,
+    ticket::{ParsedTicket, TicketTitleKeyType},
     ticket_pki::AuthenticatedTicket,
 };
 
@@ -59,11 +64,7 @@ fn trim_ascii(mut value: &[u8]) -> &[u8] {
 
 fn ascii_equal_ignore_case(lhs: &[u8], rhs: &[u8]) -> bool {
     lhs.len() == rhs.len()
-        && lhs.iter().zip(rhs).all(|(a, b)| {
-            let left = if (b'A'..=b'Z').contains(a) { *a + 32 } else { *a };
-            let right = if (b'A'..=b'Z').contains(b) { *b + 32 } else { *b };
-            left == right
-        })
+        && lhs.iter().zip(rhs).all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 fn hex_nibble(value: u8) -> Option<u8> {
@@ -190,13 +191,63 @@ fn resolve_ticket_common_key(
     result
 }
 
-/// Decrypt the 16-byte encrypted common title key from an authenticated ES
-/// ticket. The ticket must have passed certificate-chain and signature checks.
-/// The returned AES-128 content key is zeroized on drop.
+/// Compatibility rule used by Switch ticket importers for fake-signed
+/// > tickets: if common_key_id is zero and the signature begins with eight
+/// > 0xff bytes, Rights-ID byte 15 carries the key generation for generations
+/// > >= 3. This is deliberately restricted to unverified package-ticket
+/// > fallback. Authenticated tickets continue to use their signed common_key_id.
+pub(crate) fn common_key_generation_from_parsed_ticket(ticket: &ParsedTicket<'_>) -> u8 {
+    let common_key_id = ticket.common_key_id();
+    if common_key_id == 0
+        && ticket.signature().get(..8)
+            .is_some_and(|prefix| prefix.iter().all(|byte| *byte == 0xff))
+    {
+        let rights_id_generation = ticket.rights_id()[15];
+        if rights_id_generation >= 0x03 {
+            return rights_id_generation;
+        }
+    }
+    common_key_id
+}
+
+/// Decrypt the 16-byte encrypted common title key from a structurally
+/// parsed but **not necessarily authenticated** ticket.
 ///
-/// Only the common AES128_CBC ticket mode is currently supported; in the
-/// ticket's existing v2 field encoding this mode's title-key block is
-/// decrypted with the revision's ticket_commonkey/titlekek AES-ECB key.
+/// This is the compatibility path used for package-embedded fake-signed
+/// common tickets. It does not verify the ticket signature or certificate
+/// chain and must never be treated as an AuthenticatedTicket capability.
+/// Callers must retain the separate NCA header Sign1, CNMT content-hash and
+/// filesystem-section integrity gates before trusting content decrypted with
+/// this candidate key. The returned AES-128 key is zeroized on drop.
+///
+/// Only the common AES128_CBC ticket mode is supported here; the ticket's
+/// encrypted title-key block is decrypted with the resolved
+/// ticket_commonkey/titlekek AES-ECB key.
+pub(crate) fn decrypt_common_ticket_title_key_from_parsed(
+    ticket: &crate::ticket::ParsedTicket<'_>,
+    key_file_contents: &[u8],
+) -> Result<SecretKey16, TicketKeyError> {
+    validate_key_file_size(key_file_contents)?;
+    if ticket.title_key_type() != TicketTitleKeyType::Aes128Cbc {
+        return Err(TicketKeyError::PersonalizedTitleKeyUnsupported);
+    }
+
+    let encrypted_title_key = ticket
+        .encrypted_common_title_key()
+        .ok_or(TicketKeyError::MissingCommonTitleKey)?;
+    let common_key_generation = common_key_generation_from_parsed_ticket(ticket);
+    let revision = master_key_revision_from_common_key_id(common_key_generation);
+    let titlekek = resolve_ticket_common_key(key_file_contents, revision)?;
+
+    // The ticket carries one AES block. Do not decrypt or materialize any
+    // trailing ticket section metadata as key material.
+    let mut decrypted = aes128_decrypt_block(titlekek.as_bytes(), encrypted_title_key);
+    let result = SecretKey16::from_bytes(&decrypted)
+        .map_err(|_| TicketKeyError::InvalidKeyMaterial);
+    decrypted.zeroize();
+    result
+}
+
 pub fn decrypt_common_ticket_title_key(
     ticket: &AuthenticatedTicket<'_>,
     key_file_contents: &[u8],
@@ -212,8 +263,6 @@ pub fn decrypt_common_ticket_title_key(
     let revision = master_key_revision_from_common_key_id(ticket.common_key_id());
     let titlekek = resolve_ticket_common_key(key_file_contents, revision)?;
 
-    // The ticket carries one AES block. Do not decrypt or materialize any
-    // trailing ticket section metadata as key material.
     let mut decrypted = aes128_decrypt_block(titlekek.as_bytes(), encrypted_title_key);
     let result = SecretKey16::from_bytes(&decrypted)
         .map_err(|_| TicketKeyError::InvalidKeyMaterial);
@@ -382,7 +431,6 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsa::traits::PublicKeyParts;
 
     const TEST_ETICKET_RSA_KEYPAIR_HEX: &str = "45296efc57a4d42651261ab8b48b91deaae3489b4decf2947091133d05efbe60436e4cd4adc98229c3bbe25b8440742987ec51ee831788103b229b7e7c06fe4160709842d2f2a915cd870552b524c4c04c619c4e665dd5ac01c554c736f1a1a38c28e39cd832bc004ecf253ea36008c5c2b531f8416a03cce3670e8c12114fb7c04dd8754c0cba8f6a94d9978a6d7525716b37616a7c33e2284cdab96f334918abb7fea2b76242505dbd8cad9602f31154350e67a94bc996d6ac421672401858f352611fa0d4ed1d07575f7edcc951c864493b5a5779f889f21ed286f3093fedda7f19f7e86fdddf89186988b7b0c8bb430bffd6f732e9609725d6a3c649acb1c3d77f17e1cb617cbb662f620aa79c6e987f26a8b242cd78ece5ddca229896d3bcccc902a2414acd7a5e6da3f7f82c6601453655c44df866046c2ed817a47c21476cfc56828beeaf062a1e50a6871bb6c4577fea15abc576b76a929e6c3d9dab91d0d293463ce487d65c4ddddc99f2a5ad1630b1fc62d4f761575a6e1e5555345636131d1d41a4bc675ff5a6918dc33db42bd75f566c6edbbf4cc0ee2f178f59481750652ad823dfb5400c16d234fca31bca8079f7333b8c1ecf3c7b976ca6eb19c5c58b34163116878360ca415ab4d59c1321d565ab33e256d0c80b5dfa8683b0c12fd2840ea28228b883293d9d8e7030ca52982505a823cc6d5e092d86d34f00010001000000000000000000000000";
     const TEST_PERSONALIZED_TITLE_KEY_CIPHERTEXT_HEX: &str = "9ae78e9d8a9edde7a21c2d665313fa025b23942c27db5fa4da85fa0695d404a826581dd46ca8996206e9d6b29ddb421ed042c8e99322fad55972da433fd392d579d18a863acf4bf6930ca4f6980f3b3929669bb367052d4f2ebb887e8085e32b395794fc9e97143a8179659f2d3e884f7507b30bda99c5ba62fce521095e890cb2ab2326600a79c6f6dadd0b0c55957963410bce56cc91804ecccc888a4f77a7fbda8e82b5340e783d6c4ac2953fddda9d840a29a96540c6d1f26838fe3b526ce7949a70a4f7399040ed305248a08937a68f4878a40759e64d9e240b82e7a42ec0e626bd0aed84c99bae9de56c93c70b16a4b7169282e39a5039b4859086a3f2";
@@ -397,7 +445,7 @@ mod tests {
         }
         value
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
             .collect()
     }
@@ -501,6 +549,96 @@ mod tests {
             decrypt_personalized_title_key_block(&short_ciphertext, &key_file).err(),
             Some(TicketKeyError::PersonalizedTitleKeyDecryptionFailed)
         );
+    }
+
+    fn make_parsed_common_ticket(
+        common_key_id: u8,
+        signature_prefix: [u8; 8],
+        rights_id_generation: u8,
+    ) -> Vec<u8> {
+        use crate::ticket::{TicketSignatureType, TICKET_BODY_SIZE};
+
+        let signature_type = TicketSignatureType::Rsa2048Sha256;
+        let body_offset = signature_type.envelope_size();
+        let mut bytes = vec![0u8; body_offset + TICKET_BODY_SIZE];
+        bytes[..4].copy_from_slice(&signature_type.raw_value().to_le_bytes());
+        bytes[4..12].copy_from_slice(&signature_prefix);
+        let body = &mut bytes[body_offset..];
+        body[0x140] = crate::ticket::TICKET_FORMAT_VERSION;
+        body[0x141] = TicketTitleKeyType::Aes128Cbc.raw_value();
+        body[0x145] = common_key_id;
+        body[0x160..0x170].fill(0x11);
+        body[0x16f] = rights_id_generation;
+        bytes
+    }
+
+    #[test]
+    fn fake_signed_zero_common_key_id_uses_rights_id_generation() {
+        let bytes = make_parsed_common_ticket(0, [0xff; 8], 0x0e);
+        let ticket = crate::ticket::parse_ticket(&bytes).unwrap();
+        assert_eq!(common_key_generation_from_parsed_ticket(&ticket), 0x0e);
+        assert_eq!(
+            master_key_revision_from_common_key_id(
+                common_key_generation_from_parsed_ticket(&ticket)
+            ),
+            0x0d
+        );
+    }
+
+    #[test]
+    fn genuine_signature_or_low_rights_id_generation_keeps_ticket_common_key_id() {
+        let signed = make_parsed_common_ticket(0, [0x5a; 8], 0x0e);
+        let ticket = crate::ticket::parse_ticket(&signed).unwrap();
+        assert_eq!(common_key_generation_from_parsed_ticket(&ticket), 0);
+
+        let legacy_fake = make_parsed_common_ticket(0, [0xff; 8], 0x02);
+        let ticket = crate::ticket::parse_ticket(&legacy_fake).unwrap();
+        assert_eq!(common_key_generation_from_parsed_ticket(&ticket), 0);
+
+        let explicit_generation = make_parsed_common_ticket(0x0f, [0xff; 8], 0x0e);
+        let ticket = crate::ticket::parse_ticket(&explicit_generation).unwrap();
+        assert_eq!(common_key_generation_from_parsed_ticket(&ticket), 0x0f);
+    }
+
+    #[test]
+    fn fake_signed_ticket_decrypts_with_rights_id_generation_minus_one_titlekek() {
+        use aes::{
+            cipher::{Array, BlockCipherEncrypt, KeyInit},
+            Aes128,
+        };
+
+        let title_key_revision_0d = [0x0du8; 16];
+        let wrong_adjacent_revision_0e = [0x0eu8; 16];
+        let expected_title_key = [0x42u8; 16];
+
+        // Build an encrypted common title key using titlekek_0d. Supplying a
+        // deliberately different titlekek_0e ensures this exercises the
+        // generation-to-revision conversion, not just the parser helper.
+        let mut key_array = Array::from(title_key_revision_0d);
+        let cipher = Aes128::new(&key_array);
+        key_array.as_mut_slice().zeroize();
+        let mut encrypted_title_key = Array::from(expected_title_key);
+        cipher.encrypt_block(&mut encrypted_title_key);
+
+        let mut bytes = make_parsed_common_ticket(0, [0xff; 8], 0x0e);
+        let body_offset = crate::ticket::TicketSignatureType::Rsa2048Sha256.envelope_size();
+        bytes[body_offset + 0x40..body_offset + 0x50]
+            .copy_from_slice(encrypted_title_key.as_slice());
+        encrypted_title_key.as_mut_slice().zeroize();
+
+        let ticket = crate::ticket::parse_ticket(&bytes).unwrap();
+        let encode = |key: &[u8; 16]| {
+            key.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+        };
+        let key_file = format!(
+            "ticket_commonkey_0d={}\nticket_commonkey_0e={}\n",
+            encode(&title_key_revision_0d),
+            encode(&wrong_adjacent_revision_0e),
+        );
+
+        let decrypted = decrypt_common_ticket_title_key_from_parsed(&ticket, key_file.as_bytes())
+            .unwrap();
+        assert_eq!(decrypted.as_bytes(), &expected_title_key);
     }
 
     #[test]

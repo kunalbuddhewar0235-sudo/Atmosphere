@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::a64_block_cache::{A64BlockCache, BasicBlockCacheStats};
 use crate::a64_cpu::{A64Cpu, CpuExit};
 use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadStartError,
@@ -114,6 +115,7 @@ pub struct GuestRoundRobinScheduler {
     ready: VecDeque<QueueEntry>,
     active: BTreeMap<u64, ActiveEntry>,
     cpus: BTreeMap<u64, (u64, A64Cpu)>,
+    block_cache: A64BlockCache,
     next_ticket: u64,
     observed_lifecycle_generation: u64,
     last_running_thread: Option<(u64, u64)>,
@@ -131,10 +133,16 @@ impl GuestRoundRobinScheduler {
             ready: VecDeque::new(),
             active: BTreeMap::new(),
             cpus: BTreeMap::new(),
+            block_cache: A64BlockCache::new(),
             next_ticket: 1,
             observed_lifecycle_generation: 0,
             last_running_thread: None,
         }
+    }
+
+    /// Return live basic-block cache and ARM64 JIT telemetry counters.
+    pub fn block_cache_stats(&self) -> BasicBlockCacheStats {
+        self.block_cache.stats()
     }
 
     /// Admit exactly one Ready thread at the FIFO tail.
@@ -370,6 +378,8 @@ impl GuestRoundRobinScheduler {
 
     /// Guest execution with authenticated thread creation, synchronization,
     /// named-port/CMIF IPC, shared-memory SVCs and guest HID publication.
+    // This integration entry point binds all independent guest execution services to one turn.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_next_slice_with_thread_sync_and_ipc_services(
         &mut self,
         process: &mut GuestProcessSession,
@@ -394,6 +404,8 @@ impl GuestRoundRobinScheduler {
         )
     }
 
+    // Internal scheduler fan-in preserves explicit optional service ownership and dispatch order.
+    #[allow(clippy::too_many_arguments)]
     fn run_next_slice_internal(
         &mut self,
         process: &mut GuestProcessSession,
@@ -560,7 +572,9 @@ impl GuestRoundRobinScheduler {
                         false,
                     );
                 };
-                let exit = cpu_entry.1.run_slice(memory, instruction_budget);
+                let exit = self
+                    .block_cache
+                    .run_slice(&mut cpu_entry.1, memory, instruction_budget);
                 (cpu_entry.1.state.clone(), exit)
             };
 
@@ -647,11 +661,11 @@ impl GuestRoundRobinScheduler {
                     let size = context.x[1];
                     let mask = context.x[2] as u32;
                     let attribute = context.x[3] as u32;
-                    let code = if address % PAGE_SIZE as u64 != 0 {
+                    let code = if !address.is_multiple_of(PAGE_SIZE as u64) {
                         HorizonMemorySvcResult::InvalidAddress
-                    } else if size == 0 || size % PAGE_SIZE as u64 != 0 {
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
                         HorizonMemorySvcResult::InvalidSize
-                    } else if address.checked_add(size).map_or(true, |end| end <= address) {
+                    } else if address.checked_add(size).is_none_or(|end| end <= address) {
                         HorizonMemorySvcResult::InvalidCurrentMemory
                     } else if (mask | attribute) != mask
                         || (mask | attribute | (MEMORY_ATTRIBUTE_UNCACHED | MEMORY_ATTRIBUTE_PERMISSION_LOCKED))
@@ -1301,6 +1315,7 @@ impl GuestRoundRobinScheduler {
         self.ready.clear();
         self.active.clear();
         self.cpus.clear();
+        self.block_cache.clear();
         self.last_running_thread = None;
     }
 
@@ -1396,7 +1411,7 @@ mod tests {
         metadata: &crate::npdm::AuthenticatedNpdmMetadata,
         resources: &mut GuestThreadResourceManager,
     ) -> (GuestProcessSession, u32, u64) {
-        let mut code = vec![NOP; 0x40 / 4];
+        let mut code = [NOP; 0x40 / 4];
         code[0] = svc(HorizonSvcId::StartThread as u16);
         code[0x20 / 4] = svc(HorizonSvcId::ExitThread as u16);
         let code_bytes = code.iter()
@@ -1702,7 +1717,6 @@ mod tests {
         );
         // The calling main thread is re-queued; the rejected child is not.
         assert_eq!(scheduler.pending_thread_count(), 1);
-        drop(runtime);
         assert_eq!(resources.processor_slots_in_use(), 1);
         assert_eq!(resources.thread_local_region_count(), 1);
     }
@@ -1738,7 +1752,6 @@ mod tests {
         );
         assert_eq!(exit.disposition, GuestSchedulerDisposition::ThreadExited);
         assert_eq!(exit.thread_id, child_id);
-        drop(runtime);
         let record = process.thread(child_id).unwrap();
         assert_eq!(record.state, GuestThreadState::Exited);
         assert_eq!(record.processor_slot, None);
@@ -1778,7 +1791,6 @@ mod tests {
         );
         assert_eq!(step.disposition, GuestSchedulerDisposition::QueueAdmissionFailed);
         assert_eq!(process.state(), GuestProcessState::Stopped);
-        drop(runtime);
         let record = process.thread(child_id).unwrap();
         assert_eq!(record.state, GuestThreadState::Exited);
         assert_eq!(record.processor_slot, None);
@@ -1814,7 +1826,6 @@ mod tests {
         let step = scheduler.run_next_slice_with_thread_services(
             &mut process, 1, &dispatcher, &mut thread_services,
         );
-        drop(thread_services);
 
         assert_eq!(step.disposition, GuestSchedulerDisposition::ServiceHandled);
         assert_eq!(step.thread_id, 1);
@@ -1881,7 +1892,6 @@ mod tests {
         let invalid_priority = runtime.dispatch_create_thread(&mut process, &mut context);
         assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidPriority as u64);
         assert_eq!(invalid_priority.disposition, GuestSvcDisposition::Handled);
-        drop(runtime);
         assert_eq!(resources.processor_slots_in_use(), 0);
     }
 
@@ -1916,7 +1926,6 @@ mod tests {
         assert_eq!(invalid_priority.disposition, GuestSvcDisposition::Handled);
         assert_eq!(process.thread_count(), 1);
 
-        drop(runtime);
         assert_eq!(resources.processor_slots_in_use(), 0);
         assert_eq!(resources.thread_local_region_count(), 0);
     }
@@ -1939,7 +1948,6 @@ mod tests {
         };
 
         let result = runtime.dispatch_create_thread(&mut process, &mut context);
-        drop(runtime);
         assert_eq!(result.disposition, GuestSvcDisposition::Handled);
         assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidPointer as u64);
         assert_eq!(process.thread(2), None);

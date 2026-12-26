@@ -734,15 +734,15 @@ impl GuestSyncRuntime {
 
         let count = call.handle_count as usize;
         let mut targets = [GuestWaitTarget::Empty; GUEST_SYNC_MAX_WAIT_HANDLES];
-        for index in 0..count {
-            targets[index] = self.resolve_wait_target(process, call.handles[index])?;
+        for (index, target) in targets.iter_mut().enumerate().take(count) {
+            *target = self.resolve_wait_target(process, call.handles[index])?;
         }
 
         // Resolve every handle before testing signal state, matching the native
         // ABI path: an invalid later handle cannot be hidden by an earlier
         // already-signaled object.
-        for index in 0..count {
-            if self.wait_target_is_signaled(process, targets[index]) {
+        for (index, target) in targets.iter().enumerate().take(count) {
+            if self.wait_target_is_signaled(process, *target) {
 
                 if !Self::write_wait_index(process, call.output_index_address, index as i32) {
                     return Err(GuestSyncSvcResult::InvalidPointer);

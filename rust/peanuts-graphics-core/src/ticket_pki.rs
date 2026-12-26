@@ -281,14 +281,21 @@ pub fn parse_certificate_chain(bytes: &[u8]) -> Result<ParsedCertificateChain<'_
         let signature_type_end = offset.checked_add(4).ok_or(TicketPkiError::TruncatedSignatureBlock)?;
         let signature_type_bytes = bytes.get(offset..signature_type_end)
             .ok_or(TicketPkiError::TruncatedSignatureBlock)?;
-        let raw_signature_type = u32::from_be_bytes([
+        let le_signature_type = u32::from_le_bytes([
             signature_type_bytes[0],
             signature_type_bytes[1],
             signature_type_bytes[2],
             signature_type_bytes[3],
         ]);
-        let signature_type = TicketSignatureType::from_raw(raw_signature_type)
-            .ok_or(TicketPkiError::UnsupportedSignatureType(raw_signature_type))?;
+        let be_signature_type = u32::from_be_bytes([
+            signature_type_bytes[0],
+            signature_type_bytes[1],
+            signature_type_bytes[2],
+            signature_type_bytes[3],
+        ]);
+        let signature_type = TicketSignatureType::from_raw(le_signature_type)
+            .or_else(|| TicketSignatureType::from_raw(be_signature_type))
+            .ok_or(TicketPkiError::UnsupportedSignatureType(be_signature_type))?;
         let envelope_end = offset.checked_add(signature_type.envelope_size())
             .ok_or(TicketPkiError::TruncatedSignatureBlock)?;
         if envelope_end > bytes.len() {
@@ -467,6 +474,13 @@ pub struct AuthenticatedTicket<'a> {
     ticket: ParsedTicket<'a>,
 }
 
+#[cfg(test)]
+pub(crate) fn authenticated_ticket_for_tests<'a>(
+    ticket: ParsedTicket<'a>,
+) -> AuthenticatedTicket<'a> {
+    AuthenticatedTicket { ticket }
+}
+
 impl AuthenticatedTicket<'_> {
     pub fn rights_id(&self) -> &[u8; 16] {
         self.ticket.rights_id()
@@ -563,7 +577,7 @@ mod tests {
                 _ => panic!("invalid test hex"),
             }
         }
-        value.as_bytes().chunks_exact(2)
+        value.as_bytes().as_chunks::<2>().0.iter()
             .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
             .collect()
     }

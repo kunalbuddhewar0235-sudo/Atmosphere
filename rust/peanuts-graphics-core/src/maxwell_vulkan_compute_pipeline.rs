@@ -164,14 +164,13 @@ fn validate_sm53_fadd_compute_abi(
                 if operands.len() < 3 {
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
-                if operands[2] == SPIRV_DECORATION_OFFSET {
-                    if operands.len() != 4
+                if operands[2] == SPIRV_DECORATION_OFFSET
+                    && (operands.len() != 4
                         || member_offsets
                             .insert((operands[0], operands[1]), operands[3])
-                            .is_some()
-                    {
-                        return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
-                    }
+                            .is_some())
+                {
+                    return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
             }
             SPIRV_OP_TYPE_INT => {
@@ -234,7 +233,7 @@ fn validate_sm53_fadd_compute_abi(
     let batch_lane_count = spirv.batch_lane_count;
     if batched != batch_lane_count.is_some()
         || batch_lane_count.is_some_and(|count| {
-            count == 0 || local_size_x.map_or(true, |size| size == 0 || count % size != 0)
+            count == 0 || local_size_x.is_none_or(|size| size == 0 || count % size != 0)
         })
         || entry_count != 1
         || local_size_count != 1
@@ -304,7 +303,7 @@ fn validate_sm53_fadd_compute_abi(
         bindings.push(*binding);
     }
     bindings.sort_unstable();
-    if bindings.as_slice() != &[0, 1, 2] {
+    if bindings.as_slice() != [0, 1, 2] {
         return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
     }
 
@@ -376,7 +375,7 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
     ) -> Result<Self, VulkanComputePipelineError> {
         let (local_size_x, batch_lane_count) = validate_sm53_fadd_compute_abi(spirv)?;
 
-        let mut partial = PartialComputePipeline::new(Arc::clone(&device));
+        let mut partial = PartialComputePipeline::new(Arc::clone(device));
         let shader_info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
         partial.shader_module = unsafe {
             device.create_shader_module(&shader_info, None)

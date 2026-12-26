@@ -912,7 +912,7 @@ impl GuestThreadResourceManager {
 mod tests {
     use super::*;
     use crate::guest_memory::{Permissions, PAGE_SIZE};
-    use crate::guest_process::{GuestProcessState, GuestThreadState};
+    use crate::guest_process::GuestThreadState;
     use crate::guest_thread_create::{
         GuestThreadCreatePolicy, GuestThreadCreateRequest,
     };
@@ -938,11 +938,13 @@ mod tests {
         process.bind_address_space_owner(0x44).unwrap();
         process.begin_loading().unwrap();
         process.finish_loading().unwrap();
-        let mut creator = A64State::default();
-        creator.pc = 0x1000;
-        creator.sp = 0x9000;
-        creator.fpcr = 0x20;
-        creator.fpsr = 0x04;
+        let creator = A64State {
+            pc: 0x1000,
+            sp: 0x9000,
+            fpcr: 0x20,
+            fpsr: 0x04,
+            ..A64State::default()
+        };
         process.add_thread(1, creator, GuestThreadState::Ready, 20, 0).unwrap();
 
         let policy = GuestThreadCreatePolicy {

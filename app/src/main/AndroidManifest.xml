@@ -1,29 +1,45 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <queries>
         <package android:name="org.peanuts.atmosphere.cpusmoke" />
     </queries>
     <application
         android:allowBackup="false"
+        android:appCategory="game"
         android:label="Peanuts Atmosphere"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <meta-data
+            android:name="android.game_mode_config"
+            android:resource="@xml/game_mode_config" />
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden"
-            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:screenOrientation="sensorLandscape"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <!-- Parallel Rust-only preview. MainActivity remains the installed
-             launcher until the NativeActivity UI and SAF path are complete. -->
+        <!-- Minimal Android overlay wrapping NativeActivity for immersive
+             16:9 gameplay, cutout safe-areas, touch controls, and pause/mute/exit. -->
+        <activity
+            android:name=".PeanutsGameActivity"
+            android:label="Peanuts Atmosphere Game"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:screenOrientation="sensorLandscape"
+            android:exported="false">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="peanuts_android_shell" />
+        </activity>
+        <!-- Preserved base NativeActivity entry for bring-up and CI verification. -->
         <activity
             android:name="android.app.NativeActivity"
-            android:label="Peanuts Atmosphere Rust Shell (Preview)"
+            android:label="Peanuts Atmosphere Rust Shell"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
-            android:screenOrientation="landscape"
+            android:screenOrientation="sensorLandscape"
             android:exported="false">
             <meta-data
                 android:name="android.app.lib_name"

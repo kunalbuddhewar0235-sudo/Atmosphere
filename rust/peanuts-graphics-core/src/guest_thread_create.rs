@@ -20,6 +20,7 @@ pub trait GuestThreadCreateMemory {
 pub trait GuestThreadEntropySource {
     /// Fill the entire buffer from a cryptographically secure source.
     /// Implementations must return an error rather than fall back to a PRNG.
+    #[allow(clippy::result_unit_err)] // Entropy providers expose failure only; no recovery class is safe here.
     fn fill_secure_random(&mut self, output: &mut [u8]) -> Result<(), ()>;
 }
 
@@ -306,7 +307,7 @@ impl GuestThreadCreatePlan {
         entropy: &mut E,
     ) -> Result<A64State, GuestThreadCreateError> {
         if thread_local_region_base == 0
-            || (thread_local_region_base % GUEST_THREAD_LOCAL_REGION_SIZE) != 0
+            || !thread_local_region_base.is_multiple_of(GUEST_THREAD_LOCAL_REGION_SIZE)
         {
             return Err(GuestThreadCreateError::OutOfResource);
         }
@@ -317,15 +318,18 @@ impl GuestThreadCreatePlan {
             .map_err(|_| GuestThreadCreateError::EntropyUnavailable)?;
         let cfi_value = u64::from_le_bytes(random) | 1;
 
-        let mut state = A64State::default();
-        state.pc = self.entry_pc;
-        state.sp = self.aligned_stack_pointer;
-        state.x[0] = self.argument;
-        state.x[18] = cfi_value;
-        state.fpcr = creator.fpcr;
-        state.fpsr = creator.fpsr;
-        state.tpidrro_el0 = thread_local_region_base;
-        Ok(state)
+        let mut x = [0u64; 31];
+        x[0] = self.argument;
+        x[18] = cfi_value;
+        Ok(A64State {
+            x,
+            pc: self.entry_pc,
+            sp: self.aligned_stack_pointer,
+            fpcr: creator.fpcr,
+            fpsr: creator.fpsr,
+            tpidrro_el0: thread_local_region_base,
+            ..A64State::default()
+        })
     }
 
     pub fn abi_self_check() -> bool {
@@ -403,13 +407,6 @@ mod tests {
             stack_top: 0x900F,
             priority: 20,
             requested_core: 0xFFFF_FFFE,
-        }
-    }
-
-    fn capacity() -> GuestThreadCreateCapacity {
-        GuestThreadCreateCapacity {
-            processor_slots_in_use: 1,
-            open_handles: 1,
         }
     }
 

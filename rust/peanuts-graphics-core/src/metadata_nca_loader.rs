@@ -7,7 +7,7 @@
 //! entry is accepted after its own trailing digest and structural checks.
 
 use crate::{
-    cnmt_catalog::is_canonical_nca_entry_name,
+    cnmt_catalog::{is_canonical_meta_nca_entry_name, is_canonical_nca_entry_name},
     cnmt_title_loader::{
         load_verified_cnmt_from_nca_pfs0_auto, VerifiedCnmt, VerifiedCnmtLoadError,
     },
@@ -17,7 +17,7 @@ use crate::{
     },
     package::{
         pfs0::{Pfs0Archive, Pfs0Error},
-        xci::{XciError, XciReader},
+        xci::{XciError, XciInspection, XciReader},
         ReadAt,
     },
 };
@@ -64,7 +64,9 @@ pub fn discover_verified_cnmt_from_pfs0_package(
     let mut selected: Option<VerifiedCnmt> = None;
 
     for entry in package.entries() {
-        if !is_canonical_nca_entry_name(&entry.name) {
+        if !is_canonical_nca_entry_name(&entry.name)
+            && !is_canonical_meta_nca_entry_name(&entry.name)
+        {
             continue;
         }
         if candidates_scanned == MAXIMUM_METADATA_NCA_CANDIDATES {
@@ -126,12 +128,28 @@ pub fn discover_verified_cnmt_from_xci_package(
     filesystem_index: usize,
 ) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
     let inspection = XciReader::parse(source).map_err(MetadataNcaDiscoveryError::Xci)?;
+    discover_verified_cnmt_from_xci_inspection(
+        &inspection, prod_keys_contents, title_keys_contents, filesystem_index,
+    )
+}
+
+/// Authenticate CNMT metadata using an already validated XCI inspection so the
+/// title-launch path can reuse the same secure-partition index for Program,
+/// ticket and RomFS lookup rather than parsing/hash-walking the card twice.
+pub fn discover_verified_cnmt_from_xci_inspection(
+    inspection: &XciInspection<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
     let mut selected: Option<VerifiedCnmt> = None;
 
     for entry in &inspection.secure_entries {
-        if !is_canonical_nca_entry_name(&entry.name) {
+        if !is_canonical_nca_entry_name(&entry.name)
+            && !is_canonical_meta_nca_entry_name(&entry.name)
+        {
             continue;
         }
         if candidates_scanned == MAXIMUM_METADATA_NCA_CANDIDATES {
@@ -258,6 +276,32 @@ mod tests {
         let source = SliceSource::new(&bytes);
         assert_eq!(
             discover_verified_cnmt_from_pfs0_package(&source, b"", None, 0),
+            Err(MetadataNcaDiscoveryError::NoNcaCandidates)
+        );
+    }
+
+    #[test]
+    fn accepts_canonical_meta_nca_names_as_candidates() {
+        let bytes = make_pfs0(&[(
+            "30f7fa9f2fed522547be75045bb6de10.cnmt.nca",
+            b"not an NCA image",
+        )]);
+        let source = SliceSource::new(&bytes);
+        match discover_verified_cnmt_from_pfs0_package(&source, b"", None, 0) {
+            Err(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
+                candidates_scanned,
+                first_header_error: Some(_),
+            }) => assert_eq!(candidates_scanned, 1),
+            other => panic!("expected .cnmt.nca candidate to be scanned, got: {other:?}"),
+        }
+
+        let upper = make_pfs0(&[(
+            "30F7FA9F2FED522547BE75045BB6DE10.cnmt.nca",
+            b"not an NCA image",
+        )]);
+        let upper_source = SliceSource::new(&upper);
+        assert_eq!(
+            discover_verified_cnmt_from_pfs0_package(&upper_source, b"", None, 0),
             Err(MetadataNcaDiscoveryError::NoNcaCandidates)
         );
     }

@@ -1052,12 +1052,14 @@ mod tests {
 
     #[test]
     fn make_context_snapshots_only_real_svc_exit_and_all_dispatch_registers() {
-        let mut state = A64State::default();
-        state.pc = 0x2004;
-        state.sp = 0x8000;
-        state.pstate = 0x3C5;
-        for index in 0..31 {
-            state.x[index] = 0x100 + index as u64;
+        let mut state = A64State {
+            pc: 0x2004,
+            sp: 0x8000,
+            pstate: 0x3C5,
+            ..A64State::default()
+        };
+        for (index, register) in state.x.iter_mut().enumerate() {
+            *register = 0x100 + index as u64;
         }
 
         let (svc_number, context) = make_guest_svc_context(

@@ -11,16 +11,11 @@ pub enum VectorRegisterError {
     LaneOutOfRange,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct A64VectorRegisterFile {
     registers: [u128; 32],
 }
 
-impl Default for A64VectorRegisterFile {
-    fn default() -> Self {
-        Self { registers: [0; 32] }
-    }
-}
 
 impl A64VectorRegisterFile {
     pub fn read_raw(&self, register: usize) -> Result<u128, VectorRegisterError> {
@@ -94,7 +89,7 @@ fn lane_width(element_bits: u32) -> Result<u128, VectorRegisterError> {
 
 /// Errors for the deliberately bounded scalar floating-point arithmetic path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarAddError {
+pub enum ScalarAddError {
     UnsupportedElementWidth,
     UnsupportedFpcr,
     NonFiniteOperand,
@@ -107,7 +102,7 @@ pub(crate) enum ScalarAddError {
 /// The return value is (result_bits, FPSR cumulative exception bits). Inexact
 /// and overflow are modeled; NaN/Infinity and non-default FPCR modes fail
 /// closed until their complete exception semantics are integrated.
-pub(crate) fn scalar_add(
+pub fn scalar_add(
     lhs: u64,
     rhs: u64,
     element_bits: u32,
@@ -234,7 +229,7 @@ pub(crate) fn scalar_add(
         // subnormal quantum. No rounding or underflow flag is needed.
         let subnormal_exponent = minimum_exponent - fraction_bits as i32;
         let shift = base_exponent - subnormal_exponent;
-        if shift < 0 || shift >= 128 {
+        if !(0..128).contains(&shift) {
             return Err(ScalarAddError::UnsupportedElementWidth);
         }
         let fraction = magnitude << shift as u32;
@@ -289,7 +284,7 @@ pub(crate) fn scalar_add(
 /// significand path keeps rounding and cumulative FPSR behavior identical.
 /// The sign inversion is width-bounded, so unrelated upper bits are ignored
 /// by the same operand mask used by `scalar_add`.
-pub(crate) fn scalar_sub(
+pub fn scalar_sub(
     lhs: u64,
     rhs: u64,
     element_bits: u32,
@@ -309,7 +304,7 @@ pub(crate) fn scalar_sub(
 
 /// Errors for the bounded scalar multiplication path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarMulError {
+pub enum ScalarMulError {
     UnsupportedElementWidth,
     UnsupportedFpcr,
     NonFiniteOperand,
@@ -321,7 +316,7 @@ pub(crate) enum ScalarMulError {
 /// Only FPCR == 0 is supported. NaN/Infinity and all non-default control
 /// modes fail closed. The helper accumulates IXC, UFC and OFC status bits;
 /// it performs no host floating-point arithmetic.
-pub(crate) fn scalar_mul(
+pub fn scalar_mul(
     lhs: u64,
     rhs: u64,
     element_bits: u32,
@@ -468,7 +463,7 @@ pub(crate) fn scalar_mul(
 
 /// Errors for the bounded scalar division path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarDivError {
+pub enum ScalarDivError {
     UnsupportedElementWidth,
     UnsupportedFpcr,
     NonFiniteOperand,
@@ -524,7 +519,7 @@ fn round_normalized_ratio(
 /// produces signed infinity and FPSR.DZC. 0/0, NaN/Infinity and other
 /// unsupported cases fail closed. Tiny inexact results set UFC and IXC;
 /// exact subnormal results do not set UFC.
-pub(crate) fn scalar_div(
+pub fn scalar_div(
     lhs: u64,
     rhs: u64,
     element_bits: u32,
@@ -676,7 +671,7 @@ pub(crate) fn scalar_div(
 
 /// Errors for the bounded scalar fused multiply-add path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarFmaError {
+pub enum ScalarFmaError {
     UnsupportedElementWidth,
     UnsupportedFpcr,
     NonFiniteOperand,
@@ -718,10 +713,6 @@ impl FmaWide {
             }
         }
         result
-    }
-
-    fn is_zero(&self) -> bool {
-        self.0.iter().all(|word| *word == 0)
     }
 
     fn compare(&self, other: &Self) -> core::cmp::Ordering {
@@ -825,7 +816,7 @@ impl FmaWide {
 /// Only FPCR == 0 (round-to-nearest, ties-to-even; FZ/DN/traps disabled) is
 /// supported. NaN/Infinity and non-default FPCR modes fail closed. The
 /// runtime path uses integer arithmetic only; it does not call host FMA.
-pub(crate) fn scalar_fma(
+pub fn scalar_fma(
     lhs: u64,
     rhs: u64,
     addend: u64,
@@ -838,7 +829,7 @@ pub(crate) fn scalar_fma(
 /// Compute `addend - (lhs * rhs)` as one fused operation for finite
 /// binary32/binary64 operands. A64 FMSUB negates one multiplicand before
 /// adding the third operand; it does not negate the addend.
-pub(crate) fn scalar_fmsub(
+pub fn scalar_fmsub(
     lhs: u64,
     rhs: u64,
     addend: u64,
@@ -850,7 +841,7 @@ pub(crate) fn scalar_fmsub(
 
 /// Compute `-(lhs * rhs) - addend` as one fused operation. A64 FNMADD
 /// negates both one multiplicand and the addend before the fused addition.
-pub(crate) fn scalar_fnmadd(
+pub fn scalar_fnmadd(
     lhs: u64,
     rhs: u64,
     addend: u64,
@@ -862,7 +853,7 @@ pub(crate) fn scalar_fnmadd(
 
 /// Compute the fused scalar product minus addend by negating only the addend.
 /// This matches the A64 FNMSUB operation and rounds the exact result once.
-pub(crate) fn scalar_fnmsub(
+pub fn scalar_fnmsub(
     lhs: u64,
     rhs: u64,
     addend: u64,
@@ -880,7 +871,7 @@ pub(crate) fn scalar_fnmsub(
 
 /// Errors for the bounded scalar square-root implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarSqrtError {
+pub enum ScalarSqrtError {
     UnsupportedElementWidth,
     UnsupportedFpcr,
     NonFiniteOperand,
@@ -895,7 +886,7 @@ fn integer_sqrt_u128(value: u128) -> u128 {
         return value;
     }
     let bit_length = 128 - value.leading_zeros();
-    let mut estimate = 1u128 << ((bit_length + 1) / 2);
+    let mut estimate = 1u128 << bit_length.div_ceil(2);
     loop {
         let next = (estimate + value / estimate) / 2;
         if next >= estimate {
@@ -912,7 +903,7 @@ fn integer_sqrt_u128(value: u128) -> u128 {
 /// subnormal is still a normal result, the result path needs only normal
 /// exponent encoding. A scaled integer radicand yields the target significand;
 /// its exact remainder determines nearest-even rounding and FPSR.IXC.
-pub(crate) fn scalar_sqrt(
+pub fn scalar_sqrt(
     operand: u64,
     element_bits: u32,
     fpcr: u32,
@@ -1160,7 +1151,7 @@ fn scalar_fma_with_signs(
 
 /// Expand the architectural 8-bit A64 floating-point immediate into an exact
 /// binary32 or binary64 scalar bit pattern. The implementation is integer-only.
-pub(crate) fn scalar_fmov_immediate(
+pub fn scalar_fmov_immediate(
     immediate: u8,
     element_bits: u32,
 ) -> Option<u64> {
@@ -1188,7 +1179,7 @@ pub(crate) fn scalar_fmov_immediate(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarMinMaxError {
+pub enum ScalarMinMaxError {
     UnsupportedElementWidth,
     UnsupportedFpcr,
     NonFiniteOperand,
@@ -1197,7 +1188,7 @@ pub(crate) enum ScalarMinMaxError {
 /// Scalar FMAX/FMIN over finite values and signed infinities, using encoded
 /// ordering only. NaNs and non-default FPCR modes fail closed until their
 /// full propagation and exception semantics are implemented.
-pub(crate) fn scalar_min_max(
+pub fn scalar_min_max(
     lhs: u64,
     rhs: u64,
     element_bits: u32,
@@ -1270,7 +1261,7 @@ pub(crate) fn scalar_min_max(
 /// Scalar FMAXNM/FMINNM: if exactly one operand is NaN, select the numeric
 /// operand and raise IOC only when the NaN is signaling. Both-NaN propagation
 /// remains fail-closed until its payload/default-NaN rules are modeled.
-pub(crate) fn scalar_min_max_number(
+pub fn scalar_min_max_number(
     lhs: u64,
     rhs: u64,
     element_bits: u32,
@@ -1320,7 +1311,8 @@ pub(crate) fn scalar_min_max_number(
 
 /// Errors for bounded scalar signed/unsigned integer-to-floating conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarIntToFpError {
+#[allow(clippy::enum_variant_names)] // Each unsupported field names the architectural constraint that rejected conversion.
+pub enum ScalarIntToFpError {
     UnsupportedIntegerWidth,
     UnsupportedElementWidth,
     UnsupportedFpcr,
@@ -1331,7 +1323,7 @@ pub(crate) enum ScalarIntToFpError {
 /// Runtime conversion is integer-only and supports all four FPCR.RMode values.
 /// Flush, default-NaN and exception-trap control bits remain fail-closed. The returned status contains FPSR.IXC
 /// when discarded integer precision makes the result inexact.
-pub(crate) fn scalar_int_to_fp(
+pub fn scalar_int_to_fp(
     value: u64,
     integer_bits: u32,
     signed: bool,
@@ -1413,7 +1405,7 @@ pub(crate) fn scalar_int_to_fp(
 
 /// Errors for the bounded scalar floating-point-to-integer conversion path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarFpToIntError {
+pub enum ScalarFpToIntError {
     UnsupportedElementWidth,
     UnsupportedIntegerWidth,
     UnsupportedFpcr,
@@ -1423,7 +1415,7 @@ pub(crate) enum ScalarFpToIntError {
 
 /// Fixed rounding modes used by scalar floating-point-to-integer instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarFpToIntRounding {
+pub enum ScalarFpToIntRounding {
     TowardZero,
     TowardPositiveInfinity,
     TowardNegativeInfinity,
@@ -1433,7 +1425,7 @@ pub(crate) enum ScalarFpToIntRounding {
 
 /// Convert a finite binary32/binary64 scalar to a 32-bit or 64-bit integer
 /// using the instruction's fixed round-toward-zero behavior.
-pub(crate) fn scalar_fp_to_int(
+pub fn scalar_fp_to_int(
     value: u64,
     element_bits: u32,
     integer_bits: u32,
@@ -1458,7 +1450,7 @@ pub(crate) fn scalar_fp_to_int(
 /// In-range fractional values accumulate FPSR.IXC. Non-finite and out-of-range
 /// operands fail closed transactionally; architectural saturation/IOC for
 /// those cases is intentionally not approximated here.
-pub(crate) fn scalar_fp_to_int_with_rounding(
+pub fn scalar_fp_to_int_with_rounding(
     value: u64,
     element_bits: u32,
     integer_bits: u32,
@@ -1590,7 +1582,7 @@ pub(crate) fn scalar_fp_to_int_with_rounding(
 /// FRINTX requests FPSR.IXC reporting; the other FRINT variants suppress IXC.
 /// Infinities pass through unchanged. NaNs and non-default FPCR controls
 /// outside RMode fail closed until their full propagation/trap behavior exists.
-pub(crate) fn scalar_round_to_integral(
+pub fn scalar_round_to_integral(
     value: u64,
     element_bits: u32,
     rounding: ScalarFpToIntRounding,
@@ -1659,7 +1651,7 @@ pub(crate) fn scalar_round_to_integral(
 
 /// Errors for scalar binary32/binary64 precision conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarPrecisionConvertError {
+pub enum ScalarPrecisionConvertError {
     UnsupportedElementWidth,
     UnsupportedFpcr,
     NonFiniteOperand,
@@ -1671,7 +1663,7 @@ pub(crate) enum ScalarPrecisionConvertError {
 ///
 /// NaNs and FPCR controls other than RMode fail closed until NaN payload,
 /// default-NaN, flush-to-zero and synchronous trap semantics are modeled.
-pub(crate) fn scalar_convert_precision(
+pub fn scalar_convert_precision(
     value: u64,
     source_bits: u32,
     destination_bits: u32,
@@ -1875,7 +1867,7 @@ pub(crate) fn scalar_convert_precision(
 
 /// Errors for the bounded scalar floating-point comparison path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScalarCompareError {
+pub enum ScalarCompareError {
     UnsupportedElementWidth,
     UnsupportedFpcr,
 }
@@ -1886,7 +1878,7 @@ pub(crate) enum ScalarCompareError {
 /// without setting IOC. Infinities remain ordered values. Runtime
 /// classification is performed entirely from encoded fields.
 #[cfg(test)]
-pub(crate) fn scalar_compare(
+pub fn scalar_compare(
     lhs: u64,
     rhs: u64,
     element_bits: u32,
@@ -1901,7 +1893,7 @@ pub(crate) fn scalar_compare(
 /// signal_all_nans is true for FCMPE, which signals Invalid Operation for any
 /// NaN. Quiet FCMP signals only for signaling NaNs. The second tuple item
 /// contains cumulative-status bits to OR into FPSR (currently only IOC).
-pub(crate) fn scalar_compare_with_signaling(
+pub fn scalar_compare_with_signaling(
     lhs: u64,
     rhs: u64,
     element_bits: u32,

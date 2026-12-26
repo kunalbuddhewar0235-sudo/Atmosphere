@@ -14,10 +14,12 @@ use crate::{
         DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
     },
     guest_process::GuestProcessState,
-    guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
+    guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan},
     guest_scheduler::GuestSchedulerDisposition,
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
+    maxwell_texture_upload::TextureDeviceCapabilities,
+    maxwell_render_target::{write_back_guest_render_target_readbacks, GuestRenderTargetReadbackBatch},
     nvdrv::{
         NvDrvDevice, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES,
     },
@@ -55,7 +57,8 @@ pub const TITLE_SESSION_INSUFFICIENT_MEMORY: i32 = -13;
 
 pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
-pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
+pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 =
+    crate::guest_memory_budget::MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES;
 pub const MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(C)]
@@ -66,11 +69,15 @@ pub struct PeanutsTitleSessionCreateReport {
     pub session_handle: u64,
     pub program_id: u64,
     pub entry_point: u64,
+    /// Initial resident host-backing ceiling selected from Android memory data.
+    /// The logical guest title pool is separately fixed to the Switch 1 ApplicationPool.
     pub guest_memory_budget_bytes: u64,
 }
 
 /// Rust-computed guest-memory plan. Android passes only raw ActivityManager
-/// readings; the budget policy and launch decision stay in this Rust module.
+/// readings; the policy remains in Rust. guest_memory_budget_bytes is the
+/// current resident-backing allowance; effective_cap_bytes and absolute_cap_bytes
+/// identify the Switch ApplicationPool ceiling.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PeanutsGuestMemoryBudgetReport {
@@ -165,6 +172,58 @@ static SESSION_REGISTRY: OnceLock<Mutex<HashMap<u64, ActiveTitleSession>>> = Onc
 // keeps Android dispatch responsive and is keyed by the one active title handle.
 static HID_INPUT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(0);
 static HID_INPUT_STATE: OnceLock<Mutex<HidInputState>> = OnceLock::new();
+static LAST_SESSION_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn last_error_slot() -> &'static Mutex<String> {
+    LAST_SESSION_ERROR.get_or_init(|| Mutex::new(String::new()))
+}
+
+pub fn record_session_error(detail: impl Into<String>) {
+    if let Ok(mut slot) = last_error_slot().lock() {
+        let mut msg = detail.into();
+        if msg.len() > 2048 {
+            msg.truncate(2048);
+        }
+        *slot = msg;
+    }
+}
+
+pub fn clear_session_error() {
+    if let Ok(mut slot) = last_error_slot().lock() {
+        slot.clear();
+    }
+}
+
+pub fn last_session_error() -> String {
+    last_error_slot()
+        .lock()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
+}
+
+/// Copy the most recent UTF-8 session error detail into `out_ptr` (up to `out_cap`
+/// bytes) and return the number of bytes written.
+#[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
+pub unsafe extern "C" fn peanuts_title_session_last_error(
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if out_ptr.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let msg = last_session_error();
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(out_cap);
+    if n > 0 {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n);
+    }
+    n
+}
 
 struct SessionCreationReservation;
 
@@ -435,6 +494,7 @@ pub fn update_title_hid_key(
         .map_err(hid_input_error_status)
 }
 
+#[allow(clippy::too_many_arguments)] // Mirrors the Android joystick/trigger event tuple without lossy repacking.
 pub fn update_title_hid_axes(
     session_handle: u64, device_id: i32,
     left_x: f32, left_y: f32, right_x: f32, right_y: f32,
@@ -473,6 +533,11 @@ pub fn title_hid_input_snapshot(session_handle: u64) -> Result<HidInputSnapshot,
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_hid_update_key(
     session_handle: u64, device_id: i32, android_key_code: i32,
     pressed: u32, output_mapped: *mut u32,
@@ -618,9 +683,10 @@ pub fn active_title_session_handle() -> Option<u64> {
 
 /// Atomically drain and stage pending Maxwell draws from `session_handle`
 /// without advancing any `nvhost` syncpoint `min_value`.
-pub fn drain_title_pending_maxwell_draws(
+pub fn drain_title_pending_maxwell_draws_with_caps(
     session_handle: u64,
     limits: &GraphicsDeviceLimits,
+    texture_caps: &TextureDeviceCapabilities,
 ) -> Result<Option<PendingGpuDrawBatch>, TitleDrawSessionError> {
     if session_handle == 0 {
         return Err(TitleDrawSessionError::InvalidArgument);
@@ -631,10 +697,20 @@ pub fn drain_title_pending_maxwell_draws(
     let session = sessions
         .get_mut(&session_handle)
         .ok_or(TitleDrawSessionError::SessionNotFound)?;
-    session
-        .runtime
-        .drain_and_stage_pending_maxwell_draws(limits)
+    session.runtime
+        .drain_and_stage_pending_maxwell_draws_with_caps(limits, texture_caps)
         .map_err(TitleDrawSessionError::Stage)
+}
+
+pub fn drain_title_pending_maxwell_draws(
+    session_handle: u64,
+    limits: &GraphicsDeviceLimits,
+) -> Result<Option<PendingGpuDrawBatch>, TitleDrawSessionError> {
+    drain_title_pending_maxwell_draws_with_caps(
+        session_handle,
+        limits,
+        &TextureDeviceCapabilities::vulkan_1_1_adreno_baseline(),
+    )
 }
 
 /// Retire `submission_ids` on `session_handle` after the real Vulkan fence
@@ -699,6 +775,15 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
         drain_title_pending_maxwell_draws(session_handle, limits)
     }
 
+    fn drain_pending_draws_with_caps(
+        &mut self,
+        session_handle: u64,
+        limits: &GraphicsDeviceLimits,
+        texture_caps: &TextureDeviceCapabilities,
+    ) -> Result<Option<PendingGpuDrawBatch>, Self::Error> {
+        drain_title_pending_maxwell_draws_with_caps(session_handle, limits, texture_caps)
+    }
+
     fn complete_submissions(
         &mut self,
         session_handle: u64,
@@ -714,6 +799,175 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
     ) -> Result<(), Self::Error> {
         fail_title_gpu_submissions(session_handle, submission_ids)
     }
+
+    // Keep fetch_update for the crate's Rust 1.89 MSRV.
+    #[allow(deprecated)]
+    fn on_frame_presented(&mut self, session_handle: u64) {
+        if let Err(status) = signal_title_vi_vsync(session_handle) {
+            record_session_error(format!(
+                "vi:u vsync / nvnflinger signal failed for session {session_handle}: status {status}"
+            ));
+        }
+    }
+}
+
+/// Signal the guest `vi:u` vsync event and release the oldest queued
+/// `nvnflinger` slot after a real Vulkan swapchain present completes.
+pub fn signal_title_vi_vsync(session_handle: u64) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .signal_vi_vsync()
+        .map_err(|error| {
+            record_session_error(format!("vi:u signal_vi_vsync failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        })
+}
+
+/// Attach a host `AudrenAudioSink` (Android AAudio) to `session_handle`'s
+/// `audren:u` service state. Serialized by the session registry mutex.
+pub fn attach_title_audio_sink(
+    session_handle: u64,
+    sink: Box<dyn crate::horizon_audren::AudrenAudioSink>,
+) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .attach_audio_sink(sink)
+        .map_err(|error| {
+            record_session_error(format!("audren attach_audio_sink failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        })
+}
+
+/// Detach and drop any host `AudrenAudioSink` bound to `session_handle` so
+/// window termination cleanly stops and closes AAudio.
+pub fn detach_title_audio_sink(session_handle: u64) -> Result<(), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session
+        .runtime
+        .detach_audio_sink()
+        .map_err(|error| {
+            record_session_error(format!("audren detach_audio_sink failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        })
+}
+
+/// Outcome of one pure-Rust guest CPU slice run by `peanuts-android-shell`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TitleSessionSliceOutcome {
+    pub process_state: u32,
+    pub disposition: u32,
+    pub thread_id: u64,
+    pub slices_completed: u64,
+    pub requeued: bool,
+}
+
+/// Export the active single-title session handle (0 if none) so Kotlin UI can
+/// reconcile state on `onResume` after `NativeActivity` exits.
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_active_handle() -> u64 {
+    active_title_session_handle().unwrap_or(0)
+}
+
+/// Advance the active authenticated title session by one bounded CPU slice
+/// using the latest HID snapshot. Intended for the Rust `NativeActivity` loop.
+pub fn run_title_session_slice(
+    session_handle: u64,
+    instruction_budget: u64,
+) -> Result<TitleSessionSliceOutcome, i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_NOT_FOUND);
+    }
+    if !is_valid_instruction_budget(instruction_budget) {
+        return Err(TITLE_SESSION_INVALID_BUDGET);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    let input_snapshot = {
+        let mut input_state = lock_hid_input_for_session(session_handle)?;
+        let snapshot = input_state.snapshot();
+        input_state.retire_touch_end_states();
+        snapshot
+    };
+    let step = session
+        .runtime
+        .run_next_slice_with_hid_input(
+            instruction_budget,
+            &mut session.entropy,
+            &input_snapshot,
+        )
+        .map_err(|error| runtime_error_status(&error))?;
+    session.slices_completed = session.slices_completed.saturating_add(1);
+    let state = session
+        .runtime
+        .process_state()
+        .map_err(|error| runtime_error_status(&error))?;
+    Ok(TitleSessionSliceOutcome {
+        process_state: process_state_code(state),
+        disposition: disposition_code(step.disposition),
+        thread_id: step.thread_id,
+        slices_completed: session.slices_completed,
+        requeued: step.requeued,
+    })
+}
+
+/// Pure-Rust wrapper around `peanuts_title_session_stop_and_release`.
+pub fn stop_title_session(session_handle: u64) -> Result<(), i32> {
+    let status = unsafe { peanuts_title_session_stop_and_release(session_handle) };
+    if status == TITLE_SESSION_OK {
+        Ok(())
+    } else {
+        Err(status)
+    }
+}
+
+/// Write GPU-produced guest color/depth surface data back into the owning
+/// title's GuestMemory. Call only after the submission's Vulkan fence signals,
+/// and before completing the corresponding NvDrv syncpoint submissions.
+pub fn write_title_guest_render_target_readbacks(
+    session_handle: u64,
+    readbacks: &GuestRenderTargetReadbackBatch,
+) -> Result<(), TitleDrawSessionError> {
+    if session_handle == 0 {
+        return Err(TitleDrawSessionError::InvalidArgument);
+    }
+    let mut sessions = registry()
+        .lock()
+        .map_err(|_| TitleDrawSessionError::RegistryPoisoned)?;
+    let session = sessions
+        .get_mut(&session_handle)
+        .ok_or(TitleDrawSessionError::SessionNotFound)?;
+    write_back_guest_render_target_readbacks(readbacks, &mut session.runtime)
+        .map_err(|_| TitleDrawSessionError::RuntimeStatus(TITLE_SESSION_RUNTIME_FAILED))
 }
 
 pub fn copy_guest_gpu_memory_with_revision(
@@ -782,6 +1036,7 @@ pub fn title_guest_gpu_memory_revision(
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
+#[allow(deprecated)] // fetch_update remains available on the crate's Rust 1.89 MSRV.
 fn next_session_handle() -> Option<u64> {
     NEXT_SESSION_HANDLE
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -791,14 +1046,18 @@ fn next_session_handle() -> Option<u64> {
 }
 
 fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
+    record_session_error(format!("{error:?}"));
     match error {
         AuthenticatedTitleRuntimeError::InvalidConfiguration => TITLE_SESSION_INVALID_ARGUMENT,
         AuthenticatedTitleRuntimeError::Memory(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Catalog(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::XciPackage(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::Xci(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Process(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ThreadPolicy(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::RomFs(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ServiceRegistrationFailed => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::NvDrv(_) => TITLE_SESSION_RUNTIME_FAILED,
         AuthenticatedTitleRuntimeError::Released => TITLE_SESSION_NOT_FOUND,
@@ -830,6 +1089,11 @@ fn write_create_report(output: &mut PeanutsTitleSessionCreateReport, status: i32
 /// low_memory and low_ram_device are strict 0/1 flags. The output is initialized
 /// on every non-null path, including low-memory and invalid-sample cases.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_guest_memory_budget_plan(
     total_memory_bytes: u64,
     available_memory_bytes: u64,
@@ -880,6 +1144,11 @@ pub struct PeanutsTitleSessionMemoryPressureReport {
 
 /// Rebudget a live title from the latest Android ActivityManager sample.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
     session_handle: u64,
     total_memory_bytes: u64,
@@ -931,6 +1200,11 @@ pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
     session_handle: u64,
     output_released_bytes: *mut u64,
@@ -952,6 +1226,11 @@ pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
 /// process-owned GuestMemory creation. A rejected plan closes the transferred
 /// descriptor and returns before NSP parsing or guest-memory construction.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -1014,6 +1293,86 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
 
     unsafe {
         peanuts_title_session_create_from_pfs0_owned_fd(
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            plan.guest_memory_budget_bytes,
+            output,
+        )
+    }
+}
+
+/// Device-aware XCI creation; it applies the same Rust memory-budget policy as NSP.
+#[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
+pub unsafe extern "C" fn peanuts_title_session_create_from_xci_owned_fd_with_memory_sample(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionCreateReport,
+    plan_output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
+    if owned_fd < 0 {
+        if let Some(output) = unsafe { output.as_mut() } {
+            write_create_report(output, TITLE_SESSION_INVALID_FD);
+        }
+        if let Some(plan) = unsafe { plan_output.as_mut() } {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_FD,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
+        }
+        return TITLE_SESSION_INVALID_FD;
+    }
+
+    if output.is_null() {
+        unsafe { drop(File::from_raw_fd(owned_fd)); }
+        if let Some(plan) = unsafe { plan_output.as_mut() } {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_ARGUMENT,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
+        }
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let mut plan = PeanutsGuestMemoryBudgetReport::default();
+    let plan_status = unsafe {
+        peanuts_guest_memory_budget_plan(
+            total_memory_bytes,
+            available_memory_bytes,
+            memory_threshold_bytes,
+            low_memory,
+            low_ram_device,
+            &mut plan,
+        )
+    };
+    if let Some(plan_output) = unsafe { plan_output.as_mut() } {
+        *plan_output = plan;
+    }
+    if plan_status != TITLE_SESSION_OK {
+        unsafe { drop(File::from_raw_fd(owned_fd)); }
+        unsafe { write_create_report(&mut *output, plan_status); }
+        return plan_status;
+    }
+
+    unsafe {
+        peanuts_title_session_create_from_xci_owned_fd(
             owned_fd,
             prod_keys,
             prod_keys_size,
@@ -1105,8 +1464,180 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
-    let runtime = match AuthenticatedTitleRuntime::load_from_pfs0_source(
-        &source,
+    let runtime = match AuthenticatedTitleRuntime::load_from_owned_pfs0_source(
+        std::sync::Arc::new(source),
+        prod_key_bytes,
+        title_key_bytes,
+        config,
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let status = runtime_error_status(&error);
+            output_ref.status = status;
+            return status;
+        }
+    };
+
+    let entropy = match OsSecureEntropy::open() {
+        Ok(entropy) => entropy,
+        Err(_) => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_ENTROPY_UNAVAILABLE;
+            return TITLE_SESSION_ENTROPY_UNAVAILABLE;
+        }
+    };
+
+    let handle = match next_session_handle() {
+        Some(handle) => handle,
+        None => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
+            return TITLE_SESSION_HANDLE_EXHAUSTED;
+        }
+    };
+
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    if sessions.len() >= MAXIMUM_ACTIVE_TITLE_SESSIONS {
+        drop(sessions);
+        let mut runtime = runtime;
+        let _ = runtime.stop_and_release();
+        output_ref.status = TITLE_SESSION_ALREADY_ACTIVE;
+        return TITLE_SESSION_ALREADY_ACTIVE;
+    }
+    if sessions.contains_key(&handle) {
+        drop(sessions);
+        let mut runtime = runtime;
+        let _ = runtime.stop_and_release();
+        output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
+        return TITLE_SESSION_HANDLE_EXHAUSTED;
+    }
+
+    let mut input_state = match hid_input_state().lock() {
+        Ok(state) => state,
+        Err(_) => {
+            drop(sessions);
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    *input_state = HidInputState::default();
+
+    let program_id = runtime.program_id();
+    let entry_point = runtime.entry_point();
+    sessions.insert(
+        handle,
+        ActiveTitleSession {
+            runtime,
+            entropy,
+            slices_completed: 0,
+        },
+    );
+    HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
+    drop(input_state);
+
+    *output_ref = PeanutsTitleSessionCreateReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_OK,
+        session_handle: handle,
+        program_id,
+        entry_point,
+        guest_memory_budget_bytes: memory_budget,
+    };
+    TITLE_SESSION_OK
+}
+
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
+pub unsafe extern "C" fn peanuts_title_session_create_from_xci_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    guest_memory_budget_bytes: u64,
+    output: *mut PeanutsTitleSessionCreateReport,
+) -> i32 {
+    if owned_fd < 0 {
+        if let Some(output) = unsafe { output.as_mut() } {
+            write_create_report(output, TITLE_SESSION_INVALID_FD);
+        }
+        return TITLE_SESSION_INVALID_FD;
+    }
+
+    let file = unsafe { File::from_raw_fd(owned_fd) };
+    let Some(output_ref) = (unsafe { output.as_mut() }) else {
+        drop(file);
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    write_create_report(output_ref, TITLE_SESSION_INVALID_ARGUMENT);
+
+    if prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+    {
+        output_ref.status = TITLE_SESSION_INVALID_KEYS;
+        return TITLE_SESSION_INVALID_KEYS;
+    }
+
+    // Reserve the single title slot before doing expensive authentication or
+    // mapping. Concurrent starts cannot temporarily build multiple large
+    // address spaces and then reject one only after allocation.
+    let _creation_reservation = match SessionCreationReservation::try_acquire() {
+        Ok(reservation) => reservation,
+        Err(status) => {
+            output_ref.status = status;
+            return status;
+        }
+    };
+
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+
+    let source = match FileSource::from_file(file) {
+        Ok(source) => source,
+        Err(_) => {
+            output_ref.status = TITLE_SESSION_SOURCE_OPEN_FAILED;
+            return TITLE_SESSION_SOURCE_OPEN_FAILED;
+        }
+    };
+
+    let memory_budget = if guest_memory_budget_bytes == 0 {
+        DEFAULT_GUEST_MEMORY_BUDGET_BYTES
+    } else {
+        guest_memory_budget_bytes
+    };
+    if memory_budget == 0 || memory_budget > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES {
+        output_ref.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let config = AuthenticatedTitleRuntimeConfig {
+        guest_memory_budget_bytes: memory_budget,
+        ..AuthenticatedTitleRuntimeConfig::default()
+    };
+
+    let runtime = match AuthenticatedTitleRuntime::load_from_owned_xci_source(
+        std::sync::Arc::new(source),
         prod_key_bytes,
         title_key_bytes,
         config,
@@ -1408,8 +1939,141 @@ pub unsafe extern "C" fn peanuts_title_session_guest_memory_revision(
     }
 }
 
+/// Fast header-only title readiness probe (no multi-GB SHA-256 hashing).
+/// Takes ownership of `owned_fd` and writes UTF-8 JSON into `output`.
+#[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
+pub unsafe extern "C" fn peanuts_verify_title_readiness_pfs0_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_len.is_null() {
+        unsafe { out_len.write(0) };
+    }
+    if owned_fd < 0 {
+        return TITLE_SESSION_INVALID_FD;
+    }
+    let file = unsafe { File::from_raw_fd(owned_fd) };
+    if output.is_null()
+        || output_capacity == 0
+        || out_len.is_null()
+        || prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+    {
+        drop(file);
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+    let source = match FileSource::from_file(file) {
+        Ok(s) => s,
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let json = crate::title_program_loader::inspect_title_program_readiness_pfs0_json(
+        &source,
+        prod_key_bytes,
+        title_key_bytes,
+    );
+    let bytes = json.as_bytes();
+    let copy_len = bytes.len().min(output_capacity);
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), output, copy_len);
+        out_len.write(copy_len);
+    }
+    if copy_len < bytes.len() {
+        TITLE_SESSION_INVALID_ARGUMENT
+    } else {
+        TITLE_SESSION_OK
+    }
+}
+
+#[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
+pub unsafe extern "C" fn peanuts_verify_title_readiness_xci_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if !out_len.is_null() {
+        unsafe { out_len.write(0) };
+    }
+    if owned_fd < 0 {
+        return TITLE_SESSION_INVALID_FD;
+    }
+    let file = unsafe { File::from_raw_fd(owned_fd) };
+    if output.is_null()
+        || output_capacity == 0
+        || out_len.is_null()
+        || prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+    {
+        drop(file);
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+    let source = match FileSource::from_file(file) {
+        Ok(s) => s,
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let json = crate::title_program_loader::inspect_title_program_readiness_xci_json(
+        &source,
+        prod_key_bytes,
+        title_key_bytes,
+    );
+    let bytes = json.as_bytes();
+    let copy_len = bytes.len().min(output_capacity);
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), output, copy_len);
+        out_len.write(copy_len);
+    }
+    if copy_len < bytes.len() {
+        TITLE_SESSION_INVALID_ARGUMENT
+    } else {
+        TITLE_SESSION_OK
+    }
+}
+
 /// Add a per-title GPU virtual-address region.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_add_gpu_va_region(
     session_handle: u64,
     base: u64,
@@ -1425,6 +2089,11 @@ pub unsafe extern "C" fn peanuts_title_session_add_gpu_va_region(
 /// Reserve GPU VA in one title's own address space. output_gpu_va is cleared
 /// before validation and is populated only when the reservation succeeds.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_reserve_gpu_va(
     session_handle: u64,
     pages: u64,
@@ -1446,6 +2115,11 @@ pub unsafe extern "C" fn peanuts_title_session_reserve_gpu_va(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_free_gpu_va(
     session_handle: u64,
     gpu_va: u64,
@@ -1462,6 +2136,11 @@ pub unsafe extern "C" fn peanuts_title_session_free_gpu_va(
 /// memory object. Write-only guest GPU sources are intentionally rejected by
 /// this first readback/vertex-index mapping implementation.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_register_gpu_memory(
     session_handle: u64,
     memory_handle: u32,
@@ -1492,6 +2171,11 @@ pub unsafe extern "C" fn peanuts_title_session_register_gpu_memory(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_map_gpu_buffer(
     session_handle: u64,
     memory_handle: u32,
@@ -1510,6 +2194,11 @@ pub unsafe extern "C" fn peanuts_title_session_map_gpu_buffer(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_unmap_gpu_buffer(
     session_handle: u64,
     gpu_va: u64,
@@ -1685,6 +2374,11 @@ pub unsafe extern "C" fn peanuts_title_session_guest_gpu_memory_revision(
 /// 2=/dev/nvhost-gpu, 3=/dev/nvhost-ctrl. One active AS fd is supported until
 /// GPU VA state is partitioned by AS identity.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_nvdrv_open(
     session_handle: u64,
     device_kind: u32,
@@ -1821,6 +2515,11 @@ pub unsafe extern "C" fn peanuts_title_session_nvdrv_ioctl2(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_nvdrv_close(
     session_handle: u64,
     fd: u32,
@@ -1834,6 +2533,11 @@ pub unsafe extern "C" fn peanuts_title_session_nvdrv_close(
 /// Stop and release the session, including guest process memory and all
 /// thread/TLS/scheduler resources. The handle is invalidated only on success.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_title_session_stop_and_release(
     session_handle: u64,
 ) -> i32 {
@@ -1871,7 +2575,7 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
-        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
+        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 3285 * 1024 * 1024
         && core::mem::size_of::<PeanutsGuestMemoryBudgetReport>() == 64
         && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 56
         && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40
@@ -1939,15 +2643,30 @@ mod tests {
     }
 
     #[test]
-    fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
-        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 4 * 1024 * 1024 * 1024);
-        assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
+    fn title_budget_matches_the_switch_standard_application_pool() {
+        assert_eq!(
+            crate::guest_memory_budget::SWITCH_STANDARD_DRAM_BYTES,
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
+            3285 * 1024 * 1024
+        );
+        assert_eq!(
+            DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
+            1024 * 1024 * 1024
+        );
+        assert_eq!(
+            crate::guest_memory_budget::DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES,
+            DEFAULT_GUEST_MEMORY_BUDGET_BYTES
+        );
+        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES % 4096, 0);
     }
 
     #[test]
     fn adaptive_title_create_rejects_android_low_memory_before_package_parsing() {
         let (path, fd) = create_temporary_file(b"not a package");
-        let keys = [b'k'];
+        let keys = *b"k";
         let mut report = PeanutsTitleSessionCreateReport::default();
         let mut plan = PeanutsGuestMemoryBudgetReport::default();
         let status = unsafe {
@@ -2088,7 +2807,7 @@ mod tests {
     #[test]
     fn rejects_guest_memory_budget_above_device_limit() {
         let (path, fd) = create_temporary_file(b"not a package");
-        let keys = [b'k'];
+        let keys = *b"k";
         let mut report = PeanutsTitleSessionCreateReport::default();
         let status = unsafe {
             peanuts_title_session_create_from_pfs0_owned_fd(

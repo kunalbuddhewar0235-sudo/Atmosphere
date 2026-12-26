@@ -165,6 +165,11 @@ pub extern "C" fn peanuts_runtime_policy_evaluate_governor(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_runtime_policy_guest_memory_budget(
     total_bytes: u64,
     available_bytes: u64,

@@ -50,6 +50,14 @@ jobs:
         run: cargo install cargo-ndk --version 3.3.0 --locked
       - name: Run deterministic Rust host regression suite
         run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
+      - name: Run Rust Clippy diagnostics (strict gate deferred to Stage 2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep lint output visible during Stage 1 without blocking runtime integration.
+          # Stage 2 enables -D warnings after the ordered workspace cleanup.
+          cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --all-targets
+          cargo clippy --manifest-path rust/peanuts-android-shell/Cargo.toml --target aarch64-linux-android --locked --all-targets
       - name: Compile Rust core production library
         run: cargo check --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
       - name: Build host Rust static library
@@ -228,5 +236,23 @@ jobs:
         with:
           name: peanuts-atmosphere-debug-apk-arm64
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+      - name: Assemble full ARM64 release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle :app:assembleRelease --no-daemon --stacktrace
+          APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -s "$APK"
+          unzip -Z1 "$APK" | grep -F -x "lib/arm64-v8a/libpeanuts_vulkan.so" >/dev/null
+          unzip -Z1 "$APK" | grep -F -x "lib/arm64-v8a/libpeanuts_android_shell.so" >/dev/null
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" | grep -F "package: name='org.peanuts.atmosphere'" >/dev/null
+          sha256sum "$APK"
+      - name: Upload verified release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-atmosphere-release-apk-arm64
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
           retention-days: 7

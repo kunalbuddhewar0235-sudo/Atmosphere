@@ -1,16 +1,13 @@
 //! Exact, generation-qualified acquisition of guest Maxwell shader images.
 //!
-//! SetProgram does not declare byte length. The live supported-subset reader
-//! uses a mapped-allocation upper bound and accepts only a bounded program
-//! ending in a verified unconditional GM20B EXIT; it never guesses from
-//! NumRegisters or scans NOP/padding heuristics.
+//! A SetProgram register supplies a guest GPU address and GPR footprint, but
+//! does not declare the shader's byte extent. This API therefore requires an
+//! independently validated exact image length from a future NVN/program
+//! container source; it never derives a length from NumRegisters or scans for
+//! an EXIT instruction/padding pattern.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_shader_ir::ShaderStage;
-use crate::maxwell_gm20b_graphics::{
-    classify_gm20b_exit_instruction, Gm20bExitInstructionClass,
-    MAX_GM20B_GRAPHICS_INSTRUCTIONS,
-};
 use crate::maxwell_shader_program::{
     MaxwellShaderProgramView, ShaderProgramReadError,
     GRAPHICS_SHADER_HEADER_BYTES, MAX_SHADER_PROGRAM_CODE_BYTES,
@@ -35,9 +32,6 @@ pub enum GuestMaxwellShaderImageError<E> {
     AllocationFailure,
     GuestMemoryChanged,
     InvalidProgramImage(ShaderProgramReadError),
-    MissingProgramTerminator,
-    UnsupportedProgramControlFlow,
-    TooManyInstructions,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,13 +51,6 @@ impl GuestMaxwellShaderProgramImage {
     ) -> Result<MaxwellShaderProgramView<'_>, ShaderProgramReadError> {
         MaxwellShaderProgramView::new(self.stage, &self.image)
     }
-}
-
-
-/// Reader for the bounded live GM20B subset. The reported contiguous extent is
-/// a mapping/allocation limit only; the shader scanner must find unconditional EXIT.
-pub trait GuestGpuShaderProgramReader: GuestGpuMemoryReader {
-    fn readable_contiguous_extent(&self, gpu_va: u64) -> Result<u64, Self::Error>;
 }
 
 pub const fn shader_stage_from_maxwell_id(stage_id: u8) -> Option<ShaderStage> {
@@ -120,7 +107,7 @@ pub fn read_guest_maxwell_shader_program<R: GuestGpuMemoryReader>(
         ));
     }
     let code_bytes = exact_program_byte_len - GRAPHICS_SHADER_HEADER_BYTES;
-    if code_bytes % core::mem::size_of::<u64>() != 0 {
+    if !code_bytes.is_multiple_of(core::mem::size_of::<u64>()) {
         return Err(GuestMaxwellShaderImageError::InvalidProgramImage(
             ShaderProgramReadError::CodeNotWordAligned,
         ));
@@ -164,158 +151,6 @@ pub fn read_guest_maxwell_shader_program<R: GuestGpuMemoryReader>(
     })
 }
 
-
-/// Acquire one Switch GM20B graphics program from its exact SetProgram slot.
-/// The current GPU mapping bounds the read; only a verified unconditional EXIT
-/// determines the returned image extent. Scheduler words are skipped, unknown
-/// instructions are preserved for the full decoder to reject, and all chunks
-/// must come from one allocation generation and one content revision.
-pub fn read_guest_maxwell_shader_program_to_exit<R: GuestGpuShaderProgramReader>(
-    subchannel: &MaxwellShaderSubchannelState,
-    stage_slot: u8,
-    reader: &R,
-) -> Result<GuestMaxwellShaderProgramImage, GuestMaxwellShaderImageError<R::Error>> {
-    let binding = subchannel.stages.get(usize::from(stage_slot))
-        .ok_or(GuestMaxwellShaderImageError::InvalidStageSlot)?;
-    if !binding.enabled() {
-        return Err(GuestMaxwellShaderImageError::DisabledStage);
-    }
-    let stage_id = binding.stage_id();
-    let stage = shader_stage_from_maxwell_id(stage_id)
-        .ok_or(GuestMaxwellShaderImageError::InvalidStageId(stage_id))?;
-    if !matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment) {
-        return Err(GuestMaxwellShaderImageError::UnsupportedProgramControlFlow);
-    }
-    let guest_gpu_va = binding.program_gpu_va(subchannel.program_region)
-        .ok_or(GuestMaxwellShaderImageError::MissingProgramAddress)?;
-    let mapped_extent = reader
-        .readable_contiguous_extent(guest_gpu_va)
-        .map_err(GuestMaxwellShaderImageError::GuestMemory)?;
-    let maximum_slots = MAX_GM20B_GRAPHICS_INSTRUCTIONS
-        .checked_add((MAX_GM20B_GRAPHICS_INSTRUCTIONS + 2) / 3)
-        .and_then(|count| count.checked_mul(8))
-        .and_then(|bytes| bytes.checked_add(GRAPHICS_SHADER_HEADER_BYTES))
-        .ok_or(GuestMaxwellShaderImageError::ProgramTooLarge)?;
-    let maximum_image_bytes = usize::try_from(mapped_extent)
-        .unwrap_or(usize::MAX)
-        .min(MAX_GRAPHICS_SHADER_IMAGE_BYTES)
-        .min(maximum_slots)
-        & !7usize;
-    if maximum_image_bytes < GRAPHICS_SHADER_HEADER_BYTES + 8 {
-        return Err(GuestMaxwellShaderImageError::MissingProgramLength);
-    }
-
-    let (base_identity, content_revision) = reader
-        .identity_and_revision(guest_gpu_va, GRAPHICS_SHADER_HEADER_BYTES)
-        .map_err(GuestMaxwellShaderImageError::GuestMemory)?;
-    let mut image = Vec::new();
-    image.try_reserve_exact(GRAPHICS_SHADER_HEADER_BYTES + 4096)
-        .map_err(|_| GuestMaxwellShaderImageError::AllocationFailure)?;
-    image.resize(GRAPHICS_SHADER_HEADER_BYTES, 0);
-    let header_revision = reader
-        .read_with_identity_and_revision(guest_gpu_va, base_identity, &mut image)
-        .map_err(GuestMaxwellShaderImageError::GuestMemory)?;
-    if header_revision != content_revision {
-        image.fill(0);
-        return Err(GuestMaxwellShaderImageError::GuestMemoryChanged);
-    }
-
-    let mut instruction_count = 0usize;
-    while image.len() < maximum_image_bytes {
-        let remaining = maximum_image_bytes - image.len();
-        let chunk_len = remaining.min(32) & !7usize;
-        if chunk_len == 0 {
-            break;
-        }
-        let chunk_offset = u64::try_from(image.len())
-            .map_err(|_| GuestMaxwellShaderImageError::ProgramTooLarge)?;
-        let chunk_address = guest_gpu_va.checked_add(chunk_offset)
-            .ok_or(GuestMaxwellShaderImageError::ProgramTooLarge)?;
-        let (chunk_identity, chunk_revision) = reader
-            .identity_and_revision(chunk_address, chunk_len)
-            .map_err(GuestMaxwellShaderImageError::GuestMemory)?;
-        let expected_offset = base_identity.allocation_offset.checked_add(chunk_offset)
-            .ok_or(GuestMaxwellShaderImageError::ProgramTooLarge)?;
-        if chunk_identity.memory_handle != base_identity.memory_handle
-            || chunk_identity.allocation_generation != base_identity.allocation_generation
-            || chunk_identity.allocation_offset != expected_offset
-            || chunk_revision != content_revision
-        {
-            image.fill(0);
-            return Err(GuestMaxwellShaderImageError::GuestMemoryChanged);
-        }
-        let mut chunk = [0u8; 32];
-        let copied_revision = reader
-            .read_with_identity_and_revision(
-                chunk_address,
-                chunk_identity,
-                &mut chunk[..chunk_len],
-            )
-            .map_err(GuestMaxwellShaderImageError::GuestMemory)?;
-        if copied_revision != content_revision {
-            image.fill(0);
-            return Err(GuestMaxwellShaderImageError::GuestMemoryChanged);
-        }
-
-        let first_slot = (image.len() - GRAPHICS_SHADER_HEADER_BYTES) / 8;
-        let mut exit_end = None;
-        for local_offset in (0..chunk_len).step_by(8) {
-            let slot_index = first_slot + local_offset / 8;
-            if slot_index % 4 == 0 {
-                continue; // scheduler word, not an instruction
-            }
-            instruction_count += 1;
-            if instruction_count > MAX_GM20B_GRAPHICS_INSTRUCTIONS {
-                image.fill(0);
-                return Err(GuestMaxwellShaderImageError::TooManyInstructions);
-            }
-            let raw = u64::from_le_bytes(
-                chunk[local_offset..local_offset + 8]
-                    .try_into()
-                    .map_err(|_| GuestMaxwellShaderImageError::ProgramTooLarge)?,
-            );
-            match classify_gm20b_exit_instruction(raw) {
-                Gm20bExitInstructionClass::NotExit => {}
-                Gm20bExitInstructionClass::Unconditional => {
-                    exit_end = Some(local_offset + 8);
-                    break;
-                }
-                Gm20bExitInstructionClass::Unsupported => {
-                    image.fill(0);
-                    return Err(GuestMaxwellShaderImageError::UnsupportedProgramControlFlow);
-                }
-            }
-        }
-
-        let bytes_to_append = exit_end.unwrap_or(chunk_len);
-        image.try_reserve(bytes_to_append)
-            .map_err(|_| GuestMaxwellShaderImageError::AllocationFailure)?;
-        image.extend_from_slice(&chunk[..bytes_to_append]);
-        if exit_end.is_some() {
-            let (final_identity, final_revision) = reader
-                .identity_and_revision(guest_gpu_va, image.len())
-                .map_err(GuestMaxwellShaderImageError::GuestMemory)?;
-            if final_identity != base_identity || final_revision != content_revision {
-                image.fill(0);
-                return Err(GuestMaxwellShaderImageError::GuestMemoryChanged);
-            }
-            MaxwellShaderProgramView::new(stage, &image)
-                .map_err(GuestMaxwellShaderImageError::InvalidProgramImage)?;
-            return Ok(GuestMaxwellShaderProgramImage {
-                stage_slot,
-                stage_id,
-                stage,
-                guest_gpu_va,
-                identity: base_identity,
-                content_revision,
-                image,
-            });
-        }
-    }
-    image.fill(0);
-    Err(GuestMaxwellShaderImageError::MissingProgramTerminator)
-}
-
 pub const fn abi_self_check() -> bool {
     MAX_GRAPHICS_SHADER_IMAGE_BYTES == MAX_SHADER_PROGRAM_CODE_BYTES + 0x50
         && matches!(shader_stage_from_maxwell_id(0), Some(ShaderStage::Vertex))
@@ -327,7 +162,6 @@ pub const fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maxwell_guest_shader_program::shader_stage_from_maxwell_id;
     use crate::maxwell_shader_state::{
         apply_one, MaxwellShaderProgramRegion,
         APPLY_RECOGNIZED,
@@ -344,6 +178,8 @@ mod tests {
 
     impl GuestGpuMemoryReader for Reader {
         type Error = ();
+
+        fn session_identity(&self) -> (u64, u64) { (1, 1) }
 
         fn identity_and_revision(
             &self,
@@ -380,11 +216,13 @@ mod tests {
     }
 
     fn state_with_vertex_stage() -> MaxwellShaderSubchannelState {
-        let mut state = MaxwellShaderSubchannelState::default();
-        state.program_region = MaxwellShaderProgramRegion {
-            address: 0x12_0000,
-            upper_valid: true,
-            lower_valid: true,
+        let mut state = MaxwellShaderSubchannelState {
+            program_region: MaxwellShaderProgramRegion {
+                address: 0x12_0000,
+                upper_valid: true,
+                lower_valid: true,
+            },
+            ..MaxwellShaderSubchannelState::default()
         };
         assert_eq!(apply_one_state(&mut state), APPLY_RECOGNIZED);
         state

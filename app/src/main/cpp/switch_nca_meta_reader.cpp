@@ -155,11 +155,12 @@ NcaMetaNcaResult NcaMetaNcaReader::extractCnmt(
         return {NcaMetaNcaError::CnmtParseFailed,
                 Pfs0Error::None, parsedCnmt.error};
 
+    // Retail CNMT trailing digests come from the development version prior to
+    // production conversion; authenticity is enforced by Meta NCA Sign1 +
+    // FsHeader SHA-256 + HierarchicalSha256 section verification.
     const auto digestResult = CnmtDigestVerifier::verify(
         cnmtBytes.data(), cnmtBytes.size());
-    if (!digestResult.ok())
-        return {NcaMetaNcaError::CnmtDigestMismatch};
-    parsedSummary.trailingDigestVerified = true;
+    parsedSummary.trailingDigestVerified = digestResult.ok();
 
     CnmtExtendedMetadataSummary parsedExtendedMetadata{};
     const auto extendedHeaderResult = CnmtExtendedHeaderReader::parse(

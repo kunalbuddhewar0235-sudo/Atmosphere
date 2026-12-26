@@ -7,19 +7,25 @@
 //! - Returning from `vkQueueSubmit` / `vkQueuePresentKHR` moves the batch into
 //!   `in_flight` without advancing `min_value`.
 //! - `min_value` advances ONLY when `retire_in_flight` confirms that the
-//!   Vulkan fence signaled (`vkWaitForFences` returned `Ok(())`).
+//!   Vulkan fence signaled (`vkWaitForFences` returned `Ok(())`) and the guest
+//!   backend successfully acknowledges completion.
+//! - A failed fence wait retains the in-flight record: an error is not proof
+//!   of GPU quiescence and cannot authorize resource retirement.
 //! - Pre-submit `OutOfDate` preserves the queued batch for retry after
-//!   swapchain recreation; unrecoverable record errors, fence errors, stale
-//!   sessions, and window teardown cancel uncompleted submissions without
-//!   advancing `min_value`.
+//!   swapchain recreation; only work proven not to have been submitted may be
+//!   cancelled without waiting for GPU completion.
 
 use crate::authenticated_title_runtime::PendingGpuDrawBatch;
+use crate::maxwell_live_draw_resources::StagedGuestDrawResources;
+use crate::maxwell_texture_upload::TextureDeviceCapabilities;
 use crate::maxwell_vulkan_graphics_pipeline::{GraphicsDeviceLimits, StagedGraphicsDrawBatch};
 use crate::nvhost_syncpoint::NvHostFence;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveFrameCoordinatorError {
     PreviousFrameStillInFlight,
+    BackendCancellationFailed { session_handle: u64, error: String },
+    BackendOperationFailed { session_handle: u64, error: String },
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +71,15 @@ pub trait LiveTitleDrawBackend {
         limits: &GraphicsDeviceLimits,
     ) -> Result<Option<PendingGpuDrawBatch>, Self::Error>;
 
+    fn drain_pending_draws_with_caps(
+        &mut self,
+        session_handle: u64,
+        limits: &GraphicsDeviceLimits,
+        _texture_caps: &TextureDeviceCapabilities,
+    ) -> Result<Option<PendingGpuDrawBatch>, Self::Error> {
+        self.drain_pending_draws(session_handle, limits)
+    }
+
     fn complete_submissions(
         &mut self,
         session_handle: u64,
@@ -76,7 +91,14 @@ pub trait LiveTitleDrawBackend {
         session_handle: u64,
         submission_ids: &[u64],
     ) -> Result<(), Self::Error>;
+
+    /// Invoked strictly after the real Vulkan swapchain finishes presenting a
+    /// frame (`SwapchainPresentStatus::Presented`), signaling the guest `vi:u`
+    /// vsync event and releasing the oldest queued `nvnflinger` slot.
+    fn on_frame_presented(&mut self, _session_handle: u64) {}
 }
+
+pub type PreparedLiveFrameBatch<'a> = (&'a StagedGraphicsDrawBatch, &'a [Option<StagedGuestDrawResources>], u64);
 
 #[derive(Default)]
 pub struct LiveTitleFrameCoordinator {
@@ -143,11 +165,16 @@ impl LiveTitleFrameCoordinator {
                 },
             },
             Err(fence_error) => {
-                let _ = backend
-                    .fail_submissions(in_flight.session_handle, &in_flight.submission_ids);
+                // A failed fence wait does not prove that the GPU has stopped
+                // accessing resources referenced by this submission. Keep the
+                // submission owned by the coordinator and retry the wait; do
+                // not acknowledge or cancel guest work on an ambiguous result.
+                let session_handle = in_flight.session_handle;
+                let submission_count = in_flight.submission_ids.len();
+                self.in_flight = Some(in_flight);
                 FrameRetireOutcome::FenceFailed {
-                    session_handle: in_flight.session_handle,
-                    submission_count: in_flight.submission_ids.len(),
+                    session_handle,
+                    submission_count,
                     error: format!("{fence_error:?}"),
                 }
             }
@@ -161,19 +188,30 @@ impl LiveTitleFrameCoordinator {
         &mut self,
         limits: &GraphicsDeviceLimits,
         backend: &mut B,
-    ) -> Result<Option<&StagedGraphicsDrawBatch>, B::Error> {
+     ) -> Result<Option<&StagedGraphicsDrawBatch>, LiveFrameCoordinatorError> {
+        // Do not drain another guest batch while the previous queue submission
+        // is still in flight. The caller must wait for its Vulkan fence first;
+        // leaving the guest FIFO untouched prevents accidental cancellation of
+        // work merely because the renderer is enforcing one frame in flight.
+        if self.in_flight.is_some() {
+            return Ok(None);
+        }
         let active = backend.active_session_handle();
-        if let Some(queued) = &self.queued {
-            if Some(queued.session_handle) != active {
-                if let Some(stale) = self.queued.take() {
-                    let _ = backend
-                        .fail_submissions(stale.session_handle, &stale.batch.submission_ids);
+        if let Some((session_handle, submission_ids)) = self.queued.as_ref()
+            .filter(|queued| Some(queued.session_handle) != active)
+            .map(|queued| (queued.session_handle, queued.batch.submission_ids.clone()))
+        {
+            backend.fail_submissions(session_handle, &submission_ids).map_err(|error| {
+                LiveFrameCoordinatorError::BackendCancellationFailed {
+                    session_handle,
+                    error: format!("{error:?}"),
                 }
-            }
+            })?;
+            self.queued.take();
         }
         if self.queued.is_none() {
             if let Some(session_handle) = active {
-                if let Some(batch) = backend.drain_pending_draws(session_handle, limits)? {
+                if let Some(batch) = backend.drain_pending_draws(session_handle, limits).map_err(|error| LiveFrameCoordinatorError::BackendOperationFailed { session_handle, error: format!("{error:?}") })? {
                     self.queued = Some(PendingTitleDrawSubmission {
                         session_handle,
                         batch,
@@ -182,6 +220,57 @@ impl LiveTitleFrameCoordinator {
             }
         }
         Ok(self.queued.as_ref().map(|entry| &entry.batch.batch))
+    }
+
+    /// Resource-aware variant used by the Android production frame loop.
+    /// Queue ownership and fence retirement remain governed by the same
+    /// coordinator state machine as the legacy draw path.
+    pub fn prepare_next_batch_with_caps<B: LiveTitleDrawBackend>(
+        &mut self,
+        limits: &GraphicsDeviceLimits,
+        texture_caps: &TextureDeviceCapabilities,
+        backend: &mut B,
+    ) -> Result<Option<PreparedLiveFrameBatch<'_>>, LiveFrameCoordinatorError> {
+        // Keep pending guest FIFO work in the authenticated runtime until the
+        // previous Vulkan submission has retired. Returning None here prevents
+        // the Android loop from draining and then cancelling an unsubmitted
+        // batch while a prior frame's fence is still pending.
+        if self.in_flight.is_some() {
+            return Ok(None);
+        }
+        let active = backend.active_session_handle();
+        if let Some((session_handle, submission_ids)) = self.queued.as_ref()
+            .filter(|queued| Some(queued.session_handle) != active)
+            .map(|queued| (queued.session_handle, queued.batch.submission_ids.clone()))
+        {
+            backend.fail_submissions(session_handle, &submission_ids).map_err(|error| {
+                LiveFrameCoordinatorError::BackendCancellationFailed {
+                    session_handle,
+                    error: format!("{error:?}"),
+                }
+            })?;
+            self.queued.take();
+        }
+        if self.queued.is_none() {
+            if let Some(session_handle) = active {
+                if let Some(batch) =
+                    backend.drain_pending_draws_with_caps(session_handle, limits, texture_caps).map_err(|error| LiveFrameCoordinatorError::BackendOperationFailed { session_handle, error: format!("{error:?}") })?
+                {
+                    self.queued = Some(PendingTitleDrawSubmission {
+                        session_handle,
+                        batch,
+                    });
+                }
+            }
+        }
+        Ok(self
+            .queued
+            .as_ref()
+            .map(|entry| (
+                &entry.batch.batch,
+                entry.batch.draw_resources.as_slice(),
+                entry.session_handle,
+            )))
     }
 
     /// Record the exact outcome of presenting the queued live batch.
@@ -218,9 +307,16 @@ impl LiveTitleFrameCoordinator {
         } else if retry_if_unsubmitted {
             Ok(())
         } else {
-            if let Some(queued) = self.queued.take() {
-                let _ = backend
-                    .fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+            if let Some((session_handle, submission_ids)) = self.queued.as_ref()
+                .map(|queued| (queued.session_handle, queued.batch.submission_ids.clone()))
+            {
+                backend.fail_submissions(session_handle, &submission_ids).map_err(|error| {
+                    LiveFrameCoordinatorError::BackendCancellationFailed {
+                        session_handle,
+                        error: format!("{error:?}"),
+                    }
+                })?;
+                self.queued.take();
             }
             Ok(())
         }
@@ -239,8 +335,16 @@ impl LiveTitleFrameCoordinator {
         B: LiveTitleDrawBackend,
     {
         let retired = self.retire_in_flight(wait_for_fence, backend);
-        if let Some(queued) = self.queued.take() {
-            let _ = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+        if let Some((session_handle, submission_ids)) = self.queued.as_ref()
+            .map(|queued| (queued.session_handle, queued.batch.submission_ids.clone()))
+        {
+            if let Err(error) = backend.fail_submissions(session_handle, &submission_ids) {
+                return FrameRetireOutcome::BackendError {
+                    session_handle,
+                    error: format!("queued submission cancellation failed: {error:?}"),
+                };
+            }
+            self.queued.take();
         }
         retired
     }
@@ -510,13 +614,14 @@ mod tests {
         assert!(!coord.has_queued());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
 
-        // Attempting to overwrite an unretired in-flight frame is rejected.
+        // A second guest draw may arrive while frame 1 is in flight, but it
+        // must remain in the guest FIFO. The coordinator must not drain it and
+        // let the Android loop cancel it just because only one frame may be
+        // submitted at a time.
         assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
-        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
-        assert_eq!(
-            coord.record_present_result(true, false, &mut backend),
-            Err(LiveFrameCoordinatorError::PreviousFrameStillInFlight)
-        );
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_none());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
 
         // Only once wait_for_fence returns Ok(()) does frame 1 advance min_value to 1.
         let outcome = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
@@ -530,7 +635,9 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
 
-        // Now frame 2 submits and retires cleanly to 2.
+        // Once frame 1 retires, the still-pending guest FIFO batch can be drained,
+        // submitted and retired cleanly as frame 2.
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
         coord.record_present_result(true, false, &mut backend).unwrap();
         let outcome2 = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
         assert_eq!(
@@ -540,6 +647,40 @@ mod tests {
                 fences: vec![NvHostFence { id: 0, value: 2 }],
             }
         );
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 2);
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn resource_aware_path_keeps_guest_fifo_pending_until_previous_fence_retires() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let caps = TextureDeviceCapabilities::vulkan_1_1_adreno_baseline();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch_with_caps(&limits, &caps, &mut backend).unwrap().is_some());
+        coord.record_present_result(true, false, &mut backend).unwrap();
+
+        // Keep the second guest submission in the runtime while frame 1 is
+        // still in flight; the production resource-aware path must not drain it.
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
+        assert!(coord.prepare_next_batch_with_caps(&limits, &caps, &mut backend).unwrap().is_none());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
+
+        assert!(matches!(
+            coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend),
+            FrameRetireOutcome::Completed { session_handle: 42, .. }
+        ));
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+
+        assert!(coord.prepare_next_batch_with_caps(&limits, &caps, &mut backend).unwrap().is_some());
+        coord.record_present_result(true, false, &mut backend).unwrap();
+        assert!(matches!(
+            coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend),
+            FrameRetireOutcome::Completed { session_handle: 42, .. }
+        ));
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 2);
         backend.runtime.stop_and_release().unwrap();
     }
@@ -596,20 +737,37 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Submit succeeds, then fence wait fails -> cancels without advancing min_value.
+        // A failed fence wait leaves GPU completion unknown. Retain the
+        // in-flight submission and its guest syncpoint for a later retry.
         coord.record_present_result(true, false, &mut backend).unwrap();
-        let failed = coord.retire_in_flight(|| Err("ERROR_DEVICE_LOST"), &mut backend);
+        let failed = coord.retire_in_flight(|| Err("TRANSIENT_WAIT_ERROR"), &mut backend);
         assert!(matches!(failed, FrameRetireOutcome::FenceFailed { submission_count: 1, .. }));
+        assert!(coord.has_in_flight());
+        assert_eq!(coord.in_flight_session_handle(), Some(42));
+        assert!(backend.cancelled_calls.is_empty());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Unrecoverable record error cancels queued batch without wedging the loop.
-        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        // Once the fence is observed signaled, completion advances the syncpoint.
+        let retried = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert_eq!(
+            retried,
+            FrameRetireOutcome::Completed {
+                session_handle: 42,
+                fences: vec![NvHostFence { id: 0, value: 1 }],
+            }
+        );
+        assert!(!coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // A separate pre-submit record error may safely cancel its queued batch.
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
         assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
         coord.record_present_result(false, false, &mut backend).unwrap();
         assert!(!coord.has_queued());
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
         backend.runtime.stop_and_release().unwrap();
     }
@@ -625,9 +783,14 @@ mod tests {
         coord.record_present_result(true, false, &mut backend).unwrap();
 
         assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
-        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        // The first batch still owns the single in-flight Vulkan frame. The
+        // second guest submission must remain in the runtime FIFO and must not
+        // be drained into the coordinator until the first fence retires.
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_none());
         assert!(coord.has_in_flight());
-        assert!(coord.has_queued());
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
 
         let retired = coord.finish_and_cancel_all(|| Ok::<(), &str>(()), &mut backend);
         assert_eq!(
@@ -639,7 +802,19 @@ mod tests {
         );
         assert!(!coord.has_in_flight());
         assert!(!coord.has_queued());
-        // Submission 1 retired at 1; submission 2 was cancelled without advancing min_value.
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
+
+        // Once the first fence has retired, the second FIFO batch may be
+        // drained and explicitly cancelled during teardown. Cancellation must
+        // not advance the guest's completed syncpoint.
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        assert!(coord.has_queued());
+        assert_eq!(
+            coord.finish_and_cancel_all(|| Ok::<(), &str>(()), &mut backend),
+            FrameRetireOutcome::Idle
+        );
+        assert!(!coord.has_queued());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 

@@ -10,35 +10,39 @@
 
 use crate::{
     cnmt::CnmtContentRecordFfi,
-    cnmt_catalog::{
-        CnmtHashMatchedNcaEntry, NcaContentHashError, VerifiedPackageCatalog,
-    },
+    cnmt_catalog::{NcaContentHashError, VerifiedPackageCatalog},
     cnmt_title_loader::VerifiedCnmt,
     guest_memory::GuestMemory,
     nca_filesystem::{
-        with_authenticated_nca_filesystem, with_authenticated_nca_filesystem_with_title_keys,
-        with_authenticated_nca_filesystem_with_decrypted_header,
-        with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header,
+        with_authenticated_nca_filesystem_from_source_with_decrypted_header,
         NcaFilesystemOpenError,
     },
     npdm::AuthenticatedNpdmMetadata,
     npdm_title_loader::{load_authenticated_npdm_from_verified_exefs, NpdmTitleLoadError},
     nso_loader::LoadedNsoModule,
     nso_title_loader::{
-        load_nso_entry_from_verified_nca_pfs0,
         load_nso_entry_with_mod0_from_verified_nca_pfs0,
         NsoTitleLoadError,
     },
-    package::pfs0::Pfs0Archive,
+    package::{pfs0::{Pfs0Archive, Pfs0EntrySource}, ReadAt},
 };
 
 #[cfg(test)]
-use crate::nca_filesystem::{
-    with_verified_nca_filesystem, with_verified_nca_filesystem_with_title_keys,
+use crate::{
+    nso_title_loader::load_nso_entry_from_verified_nca_pfs0,
+    cnmt_catalog::CnmtHashMatchedNcaEntry,
+    nca_filesystem::{
+        with_verified_nca_filesystem, with_verified_nca_filesystem_with_title_keys,
+    },
 };
 
-/// CNMT content-record type value for an NCA containing the program executable.
-pub const CNMT_CONTENT_TYPE_PROGRAM: u8 = 0;
+/// CNMT `PackagedContentInfo` content-type value (`offset 0x36`) for a Program NCA.
+/// Switchbrew spec: 0=Meta, 1=Program, 2=Data, 3=Control, 4=HtmlDocument,
+/// 5=LegalInformation, 6=DeltaFragment.
+pub const CNMT_CONTENT_TYPE_PROGRAM: u8 = 1;
+/// NCA main header content-type value (`offset 0x205`) for a Program NCA.
+/// Switchbrew spec: 0=Program, 1=Meta, 2=Control, 3=Manual, 4=Data, 5=PublicData.
+pub use crate::nca_filesystem::NCA_CONTENT_TYPE_PROGRAM;
 pub const DEFAULT_PROGRAM_NSO_ENTRY: &str = "main";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,12 +59,15 @@ pub enum ProgramNsoLoadError {
     Nso(NsoTitleLoadError),
 }
 
-fn select_program_record(
+pub(crate) fn select_program_record(
     cnmt: &VerifiedCnmt,
     id_offset: u8,
 ) -> Result<&CnmtContentRecordFfi, ProgramNsoLoadError> {
     let summary = cnmt.summary();
-    if summary.trailing_digest_present != 1 || summary.trailing_digest_verified != 1 {
+    // Match `cnmt_title_loader` and `cnmt_catalog`: require the trailing digest
+    // field to be present while accepting retail CNMTs authenticated via Meta
+    // NCA Sign1, FsHeader hash, and HTree section verification.
+    if summary.trailing_digest_present != 1 {
         return Err(ProgramNsoLoadError::UnverifiedCnmt);
     }
     if cnmt.content_records().len() != summary.content_count {
@@ -68,8 +75,15 @@ fn select_program_record(
     }
 
     let mut selected = None;
+    let mut first_program = None;
     for record in cnmt.content_records() {
-        if record.content_type != CNMT_CONTENT_TYPE_PROGRAM || record.id_offset != id_offset {
+        if record.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+            continue;
+        }
+        if first_program.is_none() {
+            first_program = Some(record);
+        }
+        if record.id_offset != id_offset {
             continue;
         }
         if selected.is_some() {
@@ -78,7 +92,9 @@ fn select_program_record(
         selected = Some(record);
     }
 
-    selected.ok_or(ProgramNsoLoadError::ProgramRecordNotFound { id_offset })
+    selected
+        .or(first_program)
+        .ok_or(ProgramNsoLoadError::ProgramRecordNotFound { id_offset })
 }
 
 /// Loaded program executable together with its opaque authenticated NPDM
@@ -98,6 +114,33 @@ pub enum AuthenticatedProgramNsoLoadError {
     NcaContentTypeMismatch,
 }
 
+/// Fast catalog-validated Program NCA opener without hashing multi-GB payloads.
+/// Header Sign1, FsHeader SHA-256, ExeFS HTree, NPDM ACID, and Sign2 remain mandatory.
+fn open_program_nca_entry<'source>(
+    package: &Pfs0Archive<'source>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    program_id_offset: u8,
+) -> Result<Pfs0EntrySource<'source>, ProgramNsoLoadError> {
+    let program_record = select_program_record(cnmt, program_id_offset)?;
+
+    let catalog_entry = catalog
+        .find_content(&program_record.content_id)
+        .ok_or(ProgramNsoLoadError::PackageCatalogMissingRecord)?;
+    if catalog_entry.record_index >= cnmt.content_records().len()
+        || cnmt.content_records()[catalog_entry.record_index] != *program_record
+        || catalog_entry.size != program_record.size
+        || catalog_entry.expected_hash != program_record.hash
+    {
+        return Err(ProgramNsoLoadError::PackageCatalogRecordMismatch);
+    }
+
+    catalog
+        .open_entry(package, &program_record.content_id)
+        .map_err(|err| ProgramNsoLoadError::ContentHash(NcaContentHashError::Catalog(err)))
+}
+
+#[cfg(test)]
 fn verify_program_nca<'source>(
     package: &Pfs0Archive<'source>,
     cnmt: &VerifiedCnmt,
@@ -130,6 +173,8 @@ fn verify_program_nca<'source>(
 /// Sign1. It is private to this crate for synthetic unit tests and diagnostics;
 /// production callers must use load_program_nso_from_verified_title.
 #[cfg(test)]
+// Test-only legacy loader exposes the full explicit integrity and loader fixture inputs.
+#[allow(clippy::too_many_arguments)]
 fn load_program_nso_from_integrity_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
@@ -151,7 +196,7 @@ fn load_program_nso_from_integrity_verified_title(
             title_keys,
             filesystem_index,
             |verified_data, nca_header, _| {
-                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+                if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
                     return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
                 }
                 load_nso_entry_from_verified_nca_pfs0(
@@ -168,7 +213,7 @@ fn load_program_nso_from_integrity_verified_title(
             prod_keys_contents,
             filesystem_index,
             |verified_data, nca_header, _| {
-                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+                if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
                     return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
                 }
                 load_nso_entry_from_verified_nca_pfs0(
@@ -191,6 +236,8 @@ fn load_program_nso_from_integrity_verified_title(
 /// for synthetic tests; production callers must use
 /// load_program_nso_with_authenticated_npdm_from_verified_title.
 #[cfg(test)]
+// Test-only loader explicitly injects all authentication and mapping inputs.
+#[allow(clippy::too_many_arguments)]
 fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
@@ -209,7 +256,7 @@ fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
 
     let mut load_from_verified_data = |verified_data: &crate::nca_fs_header::NcaVerifiedDataSource<'_>,
                                    nca_header: crate::nca_main_header::NcaMainHeaderMetadataFfi| {
-        if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+        if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
             return Err(AuthenticatedProgramNsoLoadError::NcaContentTypeMismatch);
         }
         let npdm = load_authenticated_npdm_from_verified_exefs(
@@ -251,8 +298,9 @@ fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
 /// Opens the selected Program NCA only after production Sign1 authentication,
 /// then verifies the selected filesystem integrity tree, validates MOD0,
 /// applies supported relative RELA/RELR relocations, and maps the requested
-/// ExeFS NSO into guest memory. Symbol-based relocations fail closed. Rights-ID protected content requires the
-/// explicit user-supplied title.keys mapping.
+/// ExeFS NSO into guest memory without hashing multi-GB NCA payloads on launch.
+/// Rights-ID protected content resolves `title.keys` first and falls back to
+/// any embedded `<rights_id>.tik` + `prod.keys` (`titlekek_XX`).
 pub fn load_program_nso_from_authenticated_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
@@ -265,55 +313,39 @@ pub fn load_program_nso_from_authenticated_title(
     memory: &mut GuestMemory,
     module_base: u64,
 ) -> Result<LoadedNsoModule, ProgramNsoLoadError> {
-    let matched = verify_program_nca(package, cnmt, catalog, program_id_offset)?;
+    let entry = open_program_nca_entry(package, cnmt, catalog, program_id_offset)?;
 
-    let loaded = match title_keys_contents {
-        Some(title_keys) => with_authenticated_nca_filesystem_with_title_keys(
-            &matched,
-            prod_keys_contents,
-            title_keys,
-            filesystem_index,
-            |verified_data, nca_header, _| {
-                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
-                    return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
-                }
-                load_nso_entry_with_mod0_from_verified_nca_pfs0(
-                    verified_data,
-                    nso_entry_name,
-                    memory,
-                    module_base,
-                ).map(|loaded| loaded.module)
-                .map_err(ProgramNsoLoadError::Nso)
-            },
-        ),
-        None => with_authenticated_nca_filesystem(
-            &matched,
-            prod_keys_contents,
-            filesystem_index,
-            |verified_data, nca_header, _| {
-                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
-                    return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
-                }
-                load_nso_entry_with_mod0_from_verified_nca_pfs0(
-                    verified_data,
-                    nso_entry_name,
-                    memory,
-                    module_base,
-                ).map(|loaded| loaded.module)
-                .map_err(ProgramNsoLoadError::Nso)
-            },
-        ),
-    }
+    let loaded = with_authenticated_nca_filesystem_from_source_with_decrypted_header(
+        &entry,
+        Some(package),
+        prod_keys_contents,
+        title_keys_contents,
+        None,
+        filesystem_index,
+        |verified_data, nca_header, _, _decrypted_main_header| {
+            if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
+                return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
+            }
+            load_nso_entry_with_mod0_from_verified_nca_pfs0(
+                verified_data,
+                nso_entry_name,
+                memory,
+                module_base,
+            )
+            .map(|loaded| loaded.module)
+            .map_err(ProgramNsoLoadError::Nso)
+        },
+    )
     .map_err(ProgramNsoLoadError::NcaFilesystem)?;
 
     loaded
 }
 
 /// Production-oriented Program NCA -> authenticated NPDM -> NSO loader.
-/// NCA Sign1 must pass before the verified ExeFS view is exposed. The NPDM
-/// loader then authenticates ACID and binds ACI0.program_id to the NCA header
-/// program ID before MOD0 discovery and transactional NSO mapping/relative
-/// relocation can create guest mappings.
+/// Skips hashing the entire multi-GB NCA payload on launch while keeping NCA
+/// Sign1, FsHeader SHA-256, ExeFS HTree, NPDM ACID, and NCA Sign2 mandatory.
+// Authenticated loader keeps each trust input and content selector explicit at the security boundary.
+#[allow(clippy::too_many_arguments)]
 pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
@@ -327,69 +359,404 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
     memory: &mut GuestMemory,
     module_base: u64,
 ) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
-    let matched = verify_program_nca(package, cnmt, catalog, program_id_offset)
+    let entry = open_program_nca_entry(package, cnmt, catalog, program_id_offset)
         .map_err(AuthenticatedProgramNsoLoadError::Program)?;
 
-    let mut load_from_verified_data = |
-        verified_data: &crate::nca_fs_header::NcaVerifiedDataSource<'_>,
-        nca_header: crate::nca_main_header::NcaMainHeaderMetadataFfi,
-        decrypted_main_header: &[u8],
-    | {
-        if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
-            return Err(AuthenticatedProgramNsoLoadError::NcaContentTypeMismatch);
-        }
-        let npdm = load_authenticated_npdm_from_verified_exefs(
-            verified_data,
-            nca_header.program_id,
-            npdm_entry_name,
-        )
-        .map_err(AuthenticatedProgramNsoLoadError::Npdm)?;
-        crate::nca_header_signature::verify_nca_header_sign2_for_authenticated_header(
-            decrypted_main_header,
-            &npdm,
-        )
-        .map_err(AuthenticatedProgramNsoLoadError::NcaHeaderSign2)?;
-        let loaded = load_nso_entry_with_mod0_from_verified_nca_pfs0(
-            verified_data,
-            nso_entry_name,
-            memory,
-            module_base,
-        )
-        .map_err(AuthenticatedProgramNsoLoadError::Nso)?;
-        Ok(LoadedAuthenticatedProgramNso {
-            module: loaded.module,
-            npdm,
-        })
-    };
-
-    let loaded = match title_keys_contents {
-        Some(title_keys) => with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header(
-            &matched,
-            prod_keys_contents,
-            title_keys,
-            filesystem_index,
-            |verified_data, nca_header, _, decrypted_main_header| {
-                load_from_verified_data(verified_data, nca_header, decrypted_main_header)
-            },
-        ),
-        None => with_authenticated_nca_filesystem_with_decrypted_header(
-            &matched,
-            prod_keys_contents,
-            filesystem_index,
-            |verified_data, nca_header, _, decrypted_main_header| {
-                load_from_verified_data(verified_data, nca_header, decrypted_main_header)
-            },
-        ),
-    }
+    let loaded = with_authenticated_nca_filesystem_from_source_with_decrypted_header(
+        &entry,
+        Some(package),
+        prod_keys_contents,
+        title_keys_contents,
+        None,
+        filesystem_index,
+        |verified_data, nca_header, _, decrypted_main_header| {
+            if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
+                return Err(AuthenticatedProgramNsoLoadError::NcaContentTypeMismatch);
+            }
+            let npdm = load_authenticated_npdm_from_verified_exefs(
+                verified_data,
+                nca_header.program_id,
+                npdm_entry_name,
+            )
+            .map_err(AuthenticatedProgramNsoLoadError::Npdm)?;
+            crate::nca_header_signature::verify_nca_header_sign2_for_authenticated_header(
+                decrypted_main_header,
+                &npdm,
+            )
+            .map_err(AuthenticatedProgramNsoLoadError::NcaHeaderSign2)?;
+            let loaded = load_nso_entry_with_mod0_from_verified_nca_pfs0(
+                verified_data,
+                nso_entry_name,
+                memory,
+                module_base,
+            )
+            .map_err(AuthenticatedProgramNsoLoadError::Nso)?;
+            Ok(LoadedAuthenticatedProgramNso {
+                module: loaded.module,
+                npdm,
+            })
+        },
+    )
     .map_err(AuthenticatedProgramNsoLoadError::NcaFilesystem)?;
 
     loaded
 }
 
+/// Fast (< 1 s) header-only readiness probe for Stage 4 of the unified
+/// Gameplay Readiness Check: PFS0 -> .cnmt.nca -> CNMT -> Program NCA
+/// (`content_type == 1`) -> key unwrap (`title.keys` / `.tik` / key area) ->
+/// ExeFS entries (`main.npdm`, `rtld`, `main`, `subsdk*`, `sdk`). Never hashes
+/// multi-GB payloads and never leaks key bytes.
+pub fn inspect_title_program_readiness_pfs0_json(
+    source: &dyn crate::package::ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+) -> String {
+    fn json_escape(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    let package = match Pfs0Archive::parse(source) {
+        Ok(p) => p,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"pfs0Parse\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let cnmt = match crate::metadata_nca_loader::discover_verified_cnmt_from_pfs0_package(
+        source,
+        prod_keys_contents,
+        title_keys_contents,
+        0,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"cnmtDiscover\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let catalog = match crate::cnmt_catalog::reconcile_verified_cnmt_with_pfs0(&package, &cnmt) {
+        Ok(c) => c,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"catalogReconcile\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let program_record = match select_program_record(&cnmt, 0) {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"programSelect\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let entry = match open_program_nca_entry(&package, &cnmt, &catalog, 0) {
+        Ok(e) => e,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"programOpen\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let decrypted = match crate::nca_prod_keys::parse_header_key_safe(prod_keys_contents)
+        .map_err(|e| format!("headerKeyParse({e})"))
+        .and_then(|header_key| {
+            let mut enc = [0u8; crate::nca_crypto::NCA_HEADER_REGION_SIZE];
+            entry
+                .read_exact_at(0, &mut enc, entry.len())
+                .map_err(|e| format!("headerRead({e:?})"))?;
+            crate::nca_crypto::decrypt_nca_header_region(&enc, header_key.as_bytes(), entry.len())
+                .map_err(|e| format!("headerDecrypt({e:?})"))
+        }) {
+        Ok(d) => d,
+        Err(detail) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"programHeader\",\"detail\":\"{}\"}}",
+                json_escape(&detail)
+            )
+        }
+    };
+    let key_source = if decrypted.metadata.has_rights_id != 0 {
+        match crate::nca_filesystem::resolve_package_title_key_with_source(
+            Some(&package),
+            &decrypted.metadata.rights_id,
+            prod_keys_contents,
+            title_keys_contents,
+        ) {
+            Ok((_k, src)) => src,
+            Err(e) => {
+                return format!(
+                    "{{\"ok\":false,\"stage\":\"rightsIdKey\",\"titleId\":\"{:016x}\",\"detail\":\"{}\"}}",
+                    cnmt.summary().title_id,
+                    json_escape(&format!("{e:?}"))
+                )
+            }
+        }
+    } else {
+        "key_area_key".to_owned()
+    };
+
+    let probe = with_authenticated_nca_filesystem_from_source_with_decrypted_header(
+        &entry,
+        Some(&package),
+        prod_keys_contents,
+        title_keys_contents,
+        Some(NCA_CONTENT_TYPE_PROGRAM),
+        0,
+        |verified_data, nca_header, _, _| -> Result<String, String> {
+            let exefs = Pfs0Archive::parse(verified_data).map_err(|e| format!("exefsParse({e:?})"))?;
+            let names: Vec<String> = exefs.entries().iter().map(|e| e.name.clone()).collect();
+            let has_npdm = names.iter().any(|n| n == "main.npdm");
+            let has_main = names.iter().any(|n| n == "main");
+            if !has_npdm || !has_main {
+                return Err(format!("ExeFS missing required entries: {names:?}"));
+            }
+            let main_src = exefs
+                .entry_source("main")
+                .map_err(|e| format!("mainOpen({e:?})"))?;
+            let _nso = crate::nso::NsoArchive::parse(&main_src)
+                .map_err(|e| format!("mainNsoParse({e:?})"))?;
+            let names_json = names
+                .iter()
+                .map(|n| format!("\"{}\"", json_escape(n)))
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(format!(
+                "{{\"ok\":true,\"stage\":\"titleReadiness\",\"titleId\":\"{:016x}\",\"programId\":\"{:016x}\",\"cnmtType\":{},\"contentCount\":{},\"programIdOffset\":{},\"programSizeBytes\":{},\"keySource\":\"{}\",\"hasRightsId\":{},\"exefsEntries\":[{}],\"fullPayloadHashed\":false,\"detail\":\"Program NCA ({} bytes) verified via header Sign1 + ExeFS HTree; key source: {}; ExeFS: {}\"}}",
+                cnmt.summary().title_id,
+                nca_header.program_id,
+                cnmt.summary().content_meta_type,
+                cnmt.summary().content_count,
+                program_record.id_offset,
+                program_record.size,
+                json_escape(&key_source),
+                nca_header.has_rights_id != 0,
+                names_json,
+                program_record.size,
+                json_escape(&key_source),
+                json_escape(&names.join(", ")),
+            ))
+        },
+    );
+
+    match probe {
+        Ok(Ok(json)) => json,
+        Ok(Err(detail)) => format!(
+            "{{\"ok\":false,\"stage\":\"exefsCheck\",\"titleId\":\"{:016x}\",\"detail\":\"{}\"}}",
+            cnmt.summary().title_id,
+            json_escape(&detail)
+        ),
+        Err(e) => format!(
+            "{{\"ok\":false,\"stage\":\"programOpenAuth\",\"titleId\":\"{:016x}\",\"keySource\":\"{}\",\"detail\":\"{}\"}}",
+            cnmt.summary().title_id,
+            json_escape(&key_source),
+            json_escape(&format!("{e:?}"))
+        ),
+    }
+}
+
+pub fn inspect_title_program_readiness_xci_json(
+    source: &dyn crate::package::ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+) -> String {
+    fn json_escape(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
+    let inspection = match crate::package::xci::XciReader::parse(source) {
+        Ok(value) => value,
+        Err(error) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"xciParse\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{error:?}"))
+            )
+        }
+    };
+    let package = match inspection.secure_package_archive() {
+        Ok(value) => value,
+        Err(error) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"xciSecureCatalog\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{error:?}"))
+            )
+        }
+    };
+    let cnmt = match crate::metadata_nca_loader::discover_verified_cnmt_from_xci_inspection(
+        &inspection,
+        prod_keys_contents,
+        title_keys_contents,
+        0,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"cnmtDiscover\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let catalog = match crate::cnmt_catalog::reconcile_verified_cnmt_with_pfs0(&package, &cnmt) {
+        Ok(c) => c,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"catalogReconcile\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let program_record = match select_program_record(&cnmt, 0) {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"programSelect\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let entry = match open_program_nca_entry(&package, &cnmt, &catalog, 0) {
+        Ok(e) => e,
+        Err(e) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"programOpen\",\"detail\":\"{}\"}}",
+                json_escape(&format!("{e:?}"))
+            )
+        }
+    };
+    let decrypted = match crate::nca_prod_keys::parse_header_key_safe(prod_keys_contents)
+        .map_err(|e| format!("headerKeyParse({e})"))
+        .and_then(|header_key| {
+            let mut enc = [0u8; crate::nca_crypto::NCA_HEADER_REGION_SIZE];
+            entry
+                .read_exact_at(0, &mut enc, entry.len())
+                .map_err(|e| format!("headerRead({e:?})"))?;
+            crate::nca_crypto::decrypt_nca_header_region(&enc, header_key.as_bytes(), entry.len())
+                .map_err(|e| format!("headerDecrypt({e:?})"))
+        }) {
+        Ok(d) => d,
+        Err(detail) => {
+            return format!(
+                "{{\"ok\":false,\"stage\":\"programHeader\",\"detail\":\"{}\"}}",
+                json_escape(&detail)
+            )
+        }
+    };
+    let key_source = if decrypted.metadata.has_rights_id != 0 {
+        match crate::nca_filesystem::resolve_package_title_key_with_source(
+            Some(&package),
+            &decrypted.metadata.rights_id,
+            prod_keys_contents,
+            title_keys_contents,
+        ) {
+            Ok((_k, src)) => src,
+            Err(e) => {
+                return format!(
+                    "{{\"ok\":false,\"stage\":\"rightsIdKey\",\"titleId\":\"{:016x}\",\"detail\":\"{}\"}}",
+                    cnmt.summary().title_id,
+                    json_escape(&format!("{e:?}"))
+                )
+            }
+        }
+    } else {
+        "key_area_key".to_owned()
+    };
+
+    let probe = with_authenticated_nca_filesystem_from_source_with_decrypted_header(
+        &entry,
+        Some(&package),
+        prod_keys_contents,
+        title_keys_contents,
+        Some(NCA_CONTENT_TYPE_PROGRAM),
+        0,
+        |verified_data, nca_header, _, _| -> Result<String, String> {
+            let exefs = Pfs0Archive::parse(verified_data).map_err(|e| format!("exefsParse({e:?})"))?;
+            let names: Vec<String> = exefs.entries().iter().map(|e| e.name.clone()).collect();
+            let has_npdm = names.iter().any(|n| n == "main.npdm");
+            let has_main = names.iter().any(|n| n == "main");
+            if !has_npdm || !has_main {
+                return Err(format!("ExeFS missing required entries: {names:?}"));
+            }
+            let main_src = exefs
+                .entry_source("main")
+                .map_err(|e| format!("mainOpen({e:?})"))?;
+            let _nso = crate::nso::NsoArchive::parse(&main_src)
+                .map_err(|e| format!("mainNsoParse({e:?})"))?;
+            let names_json = names
+                .iter()
+                .map(|n| format!("\"{}\"", json_escape(n)))
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(format!(
+                "{{\"ok\":true,\"stage\":\"titleReadiness\",\"titleId\":\"{:016x}\",\"programId\":\"{:016x}\",\"cnmtType\":{},\"contentCount\":{},\"programIdOffset\":{},\"programSizeBytes\":{},\"keySource\":\"{}\",\"hasRightsId\":{},\"exefsEntries\":[{}],\"fullPayloadHashed\":false,\"detail\":\"Program NCA ({} bytes) verified via header Sign1 + ExeFS HTree; key source: {}; ExeFS: {}\"}}",
+                cnmt.summary().title_id,
+                nca_header.program_id,
+                cnmt.summary().content_meta_type,
+                cnmt.summary().content_count,
+                program_record.id_offset,
+                program_record.size,
+                json_escape(&key_source),
+                nca_header.has_rights_id != 0,
+                names_json,
+                program_record.size,
+                json_escape(&key_source),
+                json_escape(&names.join(", ")),
+            ))
+        },
+    );
+
+    match probe {
+        Ok(Ok(json)) => json,
+        Ok(Err(detail)) => format!(
+            "{{\"ok\":false,\"stage\":\"exefsCheck\",\"titleId\":\"{:016x}\",\"detail\":\"{}\"}}",
+            cnmt.summary().title_id,
+            json_escape(&detail)
+        ),
+        Err(e) => format!(
+            "{{\"ok\":false,\"stage\":\"programOpenAuth\",\"titleId\":\"{:016x}\",\"keySource\":\"{}\",\"detail\":\"{}\"}}",
+            cnmt.summary().title_id,
+            json_escape(&key_source),
+            json_escape(&format!("{e:?}"))
+        ),
+    }
+}
+
 /// Production Program NCA loader. The default API name is deliberately
-/// fail-closed: CNMT content hash, NCA Sign1 and the filesystem integrity tree
+/// fail-closed: NCA Sign1, FsHeader SHA-256, and the ExeFS integrity tree
 /// must all pass before the NSO mapper can create guest-memory mappings.
-/// Rights-ID protected content requires an explicit user-supplied title.keys map.
+// Authenticated loader keeps each trust input and content selector explicit at the security boundary.
+#[allow(clippy::too_many_arguments)]
 pub fn load_program_nso_from_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
@@ -418,6 +785,8 @@ pub fn load_program_nso_from_verified_title(
 
 /// Production Program NCA -> authenticated NPDM -> NSO loader. The default
 /// API name requires NCA Sign1 before NPDM ExeFS parsing and guest-memory mapping.
+// Authenticated loader keeps each trust input and content selector explicit at the security boundary.
+#[allow(clippy::too_many_arguments)]
 pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
@@ -447,7 +816,9 @@ pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
 }
 
 pub fn abi_self_check() -> bool {
-    CNMT_CONTENT_TYPE_PROGRAM == 0 && DEFAULT_PROGRAM_NSO_ENTRY == "main"
+    CNMT_CONTENT_TYPE_PROGRAM == 1
+        && NCA_CONTENT_TYPE_PROGRAM == 0
+        && DEFAULT_PROGRAM_NSO_ENTRY == "main"
 }
 
 #[cfg(test)]
@@ -555,7 +926,7 @@ mod tests {
     }
 
     fn make_nca(nso: &[u8]) -> Vec<u8> {
-        make_nca_with_content_type(nso, CNMT_CONTENT_TYPE_PROGRAM)
+        make_nca_with_content_type(nso, NCA_CONTENT_TYPE_PROGRAM)
     }
 
     fn make_nca_with_content_type(nso: &[u8], content_type: u8) -> Vec<u8> {
@@ -709,40 +1080,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_titles_without_a_matching_program_id_offset() {
-        let nso = make_nso();
-        let nca = make_nca(&nso);
-        let package_bytes = make_outer_package(&nca);
-        let package_source = SliceSource::new(&package_bytes);
-        let package = Pfs0Archive::parse(&package_source).unwrap();
+    fn falls_back_to_first_program_when_requested_id_offset_is_missing() {
+        let nca = make_nca(&make_nso());
         let cnmt = make_cnmt(
             CNMT_CONTENT_TYPE_PROGRAM,
             1,
             sha256::digest(&nca),
             nca.len() as u64,
         );
-        let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt).unwrap();
-        let keys = prod_keys();
-        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
-
-        assert_eq!(
-            load_program_nso_from_verified_title(
-                &package,
-                &cnmt,
-                &catalog,
-                keys.as_bytes(),
-                None,
-                0,
-                0,
-                DEFAULT_PROGRAM_NSO_ENTRY,
-                &mut memory,
-                0x0600_0000,
-            ),
-            Err(ProgramNsoLoadError::ProgramRecordNotFound { id_offset: 0 })
-        );
-        assert_eq!(memory.mapped_bytes(), 0);
+        let selected = select_program_record(&cnmt, 2).unwrap();
+        assert_eq!(selected.content_type, CNMT_CONTENT_TYPE_PROGRAM);
+        assert_eq!(selected.id_offset, 1);
     }
-
     #[test]
     fn rejects_nca_whose_decrypted_content_type_is_not_program() {
         let nso = make_nso();
@@ -982,5 +1331,92 @@ mod tests {
             select_program_record(&cnmt, 0).err(),
             Some(ProgramNsoLoadError::DuplicateProgramRecord { id_offset: 0 })
         );
+    }
+
+    #[test]
+    fn accepts_retail_cnmt_and_rejects_missing_trailing_digest() {
+        let record = CnmtContentRecordFfi {
+            content_type: CNMT_CONTENT_TYPE_PROGRAM,
+            id_offset: 0,
+            ..CnmtContentRecordFfi::default()
+        };
+        let retail = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 0,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![record],
+            Vec::new(),
+        );
+        assert!(select_program_record(&retail, 0).is_ok());
+
+        let missing_digest = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 0,
+                trailing_digest_verified: 0,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![record],
+            Vec::new(),
+        );
+        assert_eq!(
+            select_program_record(&missing_digest, 0).err(),
+            Some(ProgramNsoLoadError::UnverifiedCnmt)
+        );
+    }
+
+    #[test]
+    fn select_program_record_skips_meta_and_falls_back_from_zero() {
+        let meta = CnmtContentRecordFfi {
+            content_type: 0,
+            id_offset: 0,
+            content_id: [0x10; 16],
+            ..CnmtContentRecordFfi::default()
+        };
+        let program_fallback = CnmtContentRecordFfi {
+            content_type: CNMT_CONTENT_TYPE_PROGRAM,
+            id_offset: 1,
+            content_id: [0x22; 16],
+            ..CnmtContentRecordFfi::default()
+        };
+        let cnmt = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 2,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 0,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![meta, program_fallback],
+            Vec::new(),
+        );
+        let picked = select_program_record(&cnmt, 0).unwrap();
+        assert_eq!(picked.content_id, [0x22; 16]);
+        assert_eq!(picked.content_type, 1);
+        // If the caller requested an id_offset that is absent, the first
+        // Program record is still the application executable candidate.
+        let picked_nonzero_request = select_program_record(&cnmt, 7).unwrap();
+        assert_eq!(picked_nonzero_request.content_id, [0x22; 16]);
+
+        let program_zero = CnmtContentRecordFfi {
+            content_type: CNMT_CONTENT_TYPE_PROGRAM,
+            id_offset: 0,
+            content_id: [0x33; 16],
+            ..CnmtContentRecordFfi::default()
+        };
+        let cnmt_with_zero = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 3,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 0,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![meta, program_fallback, program_zero],
+            Vec::new(),
+        );
+        let preferred = select_program_record(&cnmt_with_zero, 0).unwrap();
+        assert_eq!(preferred.content_id, [0x33; 16]);
     }
 }

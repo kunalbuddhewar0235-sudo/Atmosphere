@@ -183,8 +183,8 @@ pub(crate) fn parse_decrypted_header(
         if lhs.start_sector == 0 && lhs.end_sector == 0 {
             continue;
         }
-        for rhs_index in (lhs_index + 1)..candidate.file_systems.len() {
-            let rhs = candidate.file_systems[rhs_index];
+        for rhs in candidate.file_systems.iter().skip(lhs_index + 1) {
+            let rhs = *rhs;
             if rhs.start_sector == 0 && rhs.end_sector == 0 {
                 continue;
             }

@@ -158,6 +158,7 @@ impl HidInputState {
     }
 
     /// Y axes are inverted so positive values represent upward movement.
+    #[allow(clippy::too_many_arguments)] // Android MotionEvent axis values are passed as one sample.
     pub fn update_android_axes(
         &mut self,
         device_id: i32,
@@ -246,7 +247,7 @@ impl HidInputState {
                 .ok_or(HidInputError::TouchLimit)?,
         };
         let previous = self.touches[index];
-        let started = previous.map_or(true, |point| !point.active);
+        let started = previous.is_none_or(|point| !point.active);
         if previous.is_some_and(|point| {
             point.active && point.x == normalized_x && point.y == normalized_y
                 && point.started == started
@@ -322,7 +323,7 @@ impl HidInputState {
         for (_, device) in self.devices.iter().flatten() {
             snapshot.buttons |= device.buttons;
             if device.axis_sample_number != 0
-                && newest_axes.map_or(true, |current| {
+                && newest_axes.is_none_or(|current| {
                     device.axis_sample_number > current.axis_sample_number
                 })
             {

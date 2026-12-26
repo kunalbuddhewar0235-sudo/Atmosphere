@@ -397,6 +397,11 @@ pub extern "C" fn peanuts_vram_manager_create_default() -> *mut VramManagerOpaqu
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vram_manager_destroy(manager: *mut VramManagerOpaque) {
     if !manager.is_null() {
         drop(unsafe { Box::from_raw(manager) });
@@ -416,6 +421,11 @@ pub unsafe extern "C" fn peanuts_vram_manager_allocate_id(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vram_manager_track(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
@@ -430,6 +440,11 @@ pub unsafe extern "C" fn peanuts_vram_manager_track(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vram_manager_touch(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
@@ -442,6 +457,11 @@ pub unsafe extern "C" fn peanuts_vram_manager_touch(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vram_manager_set_pinned(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
@@ -454,6 +474,11 @@ pub unsafe extern "C" fn peanuts_vram_manager_set_pinned(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vram_manager_commit_eviction(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
@@ -468,6 +493,11 @@ pub unsafe extern "C" fn peanuts_vram_manager_commit_eviction(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vram_manager_forget(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
@@ -479,6 +509,11 @@ pub unsafe extern "C" fn peanuts_vram_manager_forget(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vram_manager_plan_eviction(
     manager: *mut VramManagerOpaque,
     additional_bytes: u64,
@@ -505,6 +540,11 @@ pub unsafe extern "C" fn peanuts_vram_manager_plan_eviction(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vram_manager_plan_trim(
     manager: *mut VramManagerOpaque,
     target_bytes: u64,
@@ -531,6 +571,11 @@ pub unsafe extern "C" fn peanuts_vram_manager_plan_trim(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vram_manager_get_stats(
     manager: *mut VramManagerOpaque,
     output: *mut VramManagerStatsFfi,

@@ -179,7 +179,7 @@ fn parse_layout(
         || !block_size_u32.is_power_of_two()
         || block_size_u32 < HASH_SIZE as u32
         || block_size_u32 > MAX_HASH_BLOCK_SIZE
-        || block_size_u32 % HASH_SIZE as u32 != 0
+        || !block_size_u32.is_multiple_of(HASH_SIZE as u32)
     {
         return Err(ERROR_INVALID_BLOCK_SIZE);
     }
@@ -197,6 +197,8 @@ fn parse_layout(
     }
 
     let block_size = block_size_u32 as usize;
+    // The master hash authenticates this single hash layer; the two-layer
+    // HierarchicalSha256Storage format requires it to fit in one data block.
     if hash_region.size > u64::from(block_size_u32) {
         return Err(ERROR_HASH_REGION_TOO_LARGE);
     }
@@ -609,7 +611,7 @@ mod tests {
 
     #[test]
     fn verifies_master_and_data_hashes_using_rust_sha256() {
-        let (header, info, mut storage, layout) = valid_section_fixture();
+        let (header, info, storage, layout) = valid_section_fixture();
         let result = verify_inner_with_reader(
             &header,
             info,
@@ -627,7 +629,7 @@ mod tests {
 
     #[test]
     fn rejects_master_and_data_hash_mismatches() {
-        let (mut header, info, mut storage, _) = valid_section_fixture();
+        let (mut header, info, storage, _) = valid_section_fixture();
         header[0x08] ^= 1;
         let master_failure = verify_inner_with_reader(
             &header,
@@ -716,6 +718,24 @@ mod tests {
         key_area[offset..offset + ENCRYPTED_BLOCK.len()]
             .copy_from_slice(&ENCRYPTED_BLOCK);
         crate::nca_crypto::decrypt_aes_ctr_key(&key_area, &access_key).unwrap()
+    }
+
+    #[test]
+    fn rejects_hash_layer_larger_than_hash_target_block_size() {
+        let mut header = valid_header();
+        let info = NcaFileSystemInfoFfi {
+            start_sector: 6,
+            end_sector: 46,
+            hash_sectors: 0,
+            reserved: 0,
+        };
+        // Three data blocks need only 96 digest bytes, but the full declared
+        // hash layer still cannot exceed the single target block.
+        header[0x38..0x40].copy_from_slice(&0x420u64.to_le_bytes());
+        assert_eq!(
+            parse_layout(&header, info, 0xC00 + 0x5000, false),
+            Err(ERROR_HASH_REGION_TOO_LARGE)
+        );
     }
 
     #[test]

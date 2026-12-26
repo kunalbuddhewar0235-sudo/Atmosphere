@@ -192,10 +192,10 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
     fn lock(&self) -> MutexGuard<'_, ManagerState<B::Backing>> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    fn checked_record<'a>(
-        state: &'a mut ManagerState<B::Backing>,
+    fn checked_record(
+        state: &mut ManagerState<B::Backing>,
         identity: GpuAllocationIdentity,
-    ) -> Result<&'a mut AllocationRecord<B::Backing>, GpuMemoryError<B::Error>> {
+    ) -> Result<&mut AllocationRecord<B::Backing>, GpuMemoryError<B::Error>> {
         identity.validate().map_err(|_| GpuMemoryError::InvalidAllocation)?;
         let record = state.allocations.get_mut(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
         if record.identity != identity { return Err(GpuMemoryError::StaleAllocation); }
@@ -442,7 +442,7 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         insert_dirty_range(&mut record.dirty_cpu_ranges, range);
         insert_dirty_range(&mut record.invalid_cpu_ranges, range);
         self.backend.cpu_write(&record.backing, offset, bytes)
-            .map_err(|error| GpuMemoryError::Backend(error))?;
+            .map_err(GpuMemoryError::Backend)?;
         subtract_dirty_range(&mut record.invalid_cpu_ranges, range);
         Ok(())
     }
@@ -1127,8 +1127,7 @@ mod tests {
 
     #[test]
     fn native_backing_is_required_and_full_gpu_range_is_validated() {
-        let mut backend = TestBackend::default();
-        backend.native_info_available = false;
+        let backend = TestBackend { native_info_available: false, ..TestBackend::default() };
         let manager = manager(backend);
         let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
         assert_eq!(

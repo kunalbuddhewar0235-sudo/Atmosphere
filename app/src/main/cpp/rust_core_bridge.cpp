@@ -9,11 +9,31 @@
 namespace {
 constexpr std::uint32_t kExpectedRustCoreAbiVersion = 1;
 constexpr char kRustCoreLogTag[] = "PeanutRustCore";
+std::uint32_t g_rust_core_abi_version = 0;
+std::int32_t g_rust_core_self_check = 0;
+
+std::string jsonEscape(const std::string& input) {
+    std::string out;
+    out.reserve(input.size() + 8);
+    for (unsigned char c : input) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default: out += (c < 0x20 ? ' ' : static_cast<char>(c)); break;
+        }
+    }
+    return out;
+}
 }
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
     const std::uint32_t abiVersion = peanuts_rust_core_abi_version();
     const std::int32_t selfCheck = peanuts_rust_core_self_check();
+    g_rust_core_abi_version = abiVersion;
+    g_rust_core_self_check = selfCheck;
     const bool ready = abiVersion == kExpectedRustCoreAbiVersion && selfCheck == 1;
 
     __android_log_print(
@@ -27,6 +47,18 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
     // Preserve the existing C++ runtime if a future Rust-core self-check
     // detects a mismatch. The log entry makes the fault visible during tests.
     return JNI_VERSION_1_6;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_getRustCoreStatus(
+    JNIEnv* env, jobject) {
+    const bool ready = g_rust_core_abi_version == kExpectedRustCoreAbiVersion &&
+        g_rust_core_self_check == 1;
+    std::string report = std::string("{\"ok\":") + (ready ? "true" : "false") +
+        ",\"abiVersion\":" + std::to_string(g_rust_core_abi_version) +
+        ",\"expectedAbiVersion\":" + std::to_string(kExpectedRustCoreAbiVersion) +
+        ",\"selfCheck\":" + std::to_string(g_rust_core_self_check) + "}";
+    return env->NewStringUTF(report.c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -57,7 +89,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_trimMemory(
     report += R"(,"evictedEntries":)" + std::to_string(evictedEntries);
     report += R"(,"freedBytes":)" + std::to_string(freedBytes);
     report += R"(,"detail":")";
-    report += error.empty() ? "ok" : error;
+    report += jsonEscape(error.empty() ? "ok" : error);
     report += R"("})";
 
     // Make memory-pressure behavior observable on real devices even though

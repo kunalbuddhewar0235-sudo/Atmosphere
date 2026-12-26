@@ -326,10 +326,14 @@ pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> 
         return Err(TicketParseError::InputTooLarge);
     }
 
-    // ES SignatureBlock stores its identifier in big-endian order.
-    let raw_signature_type = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let signature_type = TicketSignatureType::from_raw(raw_signature_type)
-        .ok_or(TicketParseError::UnsupportedSignatureType(raw_signature_type))?;
+    // Nintendo Switch ES tickets store SignatureType in little-endian order
+    // (e.g. [0x04, 0x00, 0x01, 0x00] == 0x0001_0004 Rsa2048Sha256). Fall back
+    // to big-endian only for legacy Wii/3DS fixtures; the value ranges never overlap.
+    let le_signature_type = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let be_signature_type = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let signature_type = TicketSignatureType::from_raw(le_signature_type)
+        .or_else(|| TicketSignatureType::from_raw(be_signature_type))
+        .ok_or(TicketParseError::UnsupportedSignatureType(be_signature_type))?;
     let signature_body_offset = signature_type.envelope_size();
 
     if bytes.len() < signature_body_offset {
@@ -467,10 +471,11 @@ mod tests {
         little_endian_type[..4].copy_from_slice(
             &TicketSignatureType::Rsa2048Sha256.raw_value().to_le_bytes(),
         );
-        assert!(matches!(
-            parse_ticket(&little_endian_type),
-            Err(TicketParseError::UnsupportedSignatureType(_))
-        ));
+        let parsed_le = parse_ticket(&little_endian_type).unwrap();
+        assert_eq!(parsed_le.signature_type(), TicketSignatureType::Rsa2048Sha256);
+        assert_eq!(parsed_le.signature_body_offset(), 0x140);
+        assert_eq!(parsed_le.format_version(), 2);
+        assert_eq!(parsed_le.rights_id(), &RIGHTS_ID);
     }
 
     #[test]

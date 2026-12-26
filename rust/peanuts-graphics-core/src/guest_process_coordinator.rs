@@ -149,6 +149,7 @@ struct ManagedGuestProcess {
     maxwell_command_processor: MaxwellCommandProcessorState,
     next_maxwell_shader_context_id: u64,
     main_thread_policy: Option<AuthenticatedGuestMainThreadPolicy>,
+    last_sync_instant: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +255,7 @@ impl GuestProcessSessionCoordinator {
             maxwell_command_processor: MaxwellCommandProcessorState::default(),
             next_maxwell_shader_context_id: 1,
             main_thread_policy: None,
+            last_sync_instant: None,
         };
 
         if slot == self.processes.len() {
@@ -424,8 +426,8 @@ impl GuestProcessSessionCoordinator {
         let stack_top = stack_base.checked_add(stack_size_u64)
             .ok_or(GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
         if stack_size < crate::guest_memory::PAGE_SIZE
-            || stack_base % crate::guest_memory::PAGE_SIZE as u64 != 0
-            || stack_size % crate::guest_memory::PAGE_SIZE != 0
+            || !stack_base.is_multiple_of(crate::guest_memory::PAGE_SIZE as u64)
+            || !stack_size.is_multiple_of(crate::guest_memory::PAGE_SIZE)
             || stack_top & 0xF != 0
         {
             return Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid);
@@ -529,8 +531,8 @@ impl GuestProcessSessionCoordinator {
                 .checked_add(stack_size_u64)
                 .ok_or(GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
             if stack_size < 16
-                || stack_base % crate::guest_memory::PAGE_SIZE as u64 != 0
-                || stack_size % crate::guest_memory::PAGE_SIZE != 0
+                || !stack_base.is_multiple_of(crate::guest_memory::PAGE_SIZE as u64)
+                || !stack_size.is_multiple_of(crate::guest_memory::PAGE_SIZE)
                 || stack_top & 0xF != 0
                 || !memory.validate_write(stack_base, stack_size)
                 || (stack_base < image_end && stack_top > loaded.module.module_base)
@@ -754,6 +756,16 @@ impl GuestProcessSessionCoordinator {
                     input_snapshot,
                 )
                 .map_err(GuestProcessCoordinatorError::Ipc)?;
+            let now = std::time::Instant::now();
+            if let Some(previous) = record.last_sync_instant.replace(now) {
+                let elapsed_ns = now
+                    .saturating_duration_since(previous)
+                    .as_nanos()
+                    .min(50_000_000) as u64;
+                if elapsed_ns > 0 {
+                    record.sync_runtime.advance_time(elapsed_ns);
+                }
+            }
             let mut thread_services = GuestThreadSvcRuntime::new(
                 &mut record.thread_resources,
                 policy,
@@ -1253,6 +1265,58 @@ impl GuestProcessSessionCoordinator {
         )?)
     }
 
+    /// Write one exact GPU-mapped guest range after checking the current
+    /// memory handle, allocation generation and byte offset. The process-owned
+    /// GuestMemory revision is returned after the successful write.
+    pub fn write_guest_gpu_memory_with_expected_identity(
+        &mut self,
+        token: &GuestProcessToken,
+        guest_gpu_va: u64,
+        expected: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+        expected_revision: u64,
+        input: &[u8],
+    ) -> Result<u64, GuestProcessCoordinatorError> {
+        if input.is_empty() {
+            return Err(GuestProcessCoordinatorError::GpuMemoryMap(
+                GuestGpuMemoryMapError::InvalidArgument,
+            ));
+        }
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space_mut()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        Ok(record.gpu_memory_map.write_with_expected_identity_and_revision(
+            memory, guest_gpu_va, expected, expected_revision, input,
+        )?)
+    }
+
+    /// Atomically prevalidate and commit a set of GPU-produced guest
+    /// attachment writes while the process coordinator owns the exclusive
+    /// GuestMemory borrow.
+    pub fn write_guest_gpu_memory_batch_with_expected_identity(
+        &mut self,
+        token: &GuestProcessToken,
+        writes: &[crate::guest_gpu_memory_map::GuestGpuMemoryWriteRequest<'_>],
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let memory = record.session.address_space_mut()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        record.gpu_memory_map.write_batch_with_expected_identity_and_revision(
+            memory, writes,
+        )?;
+        Ok(())
+    }
+
     /// Decode one guest FIFO_DMA pushbuffer into process-owned B197 draw and
     /// render state. The returned writes remain ordered for the subsequent
     /// GPU-method/launch decoder. This does not imply that unknown methods are
@@ -1365,6 +1429,56 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         Ok(record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id))
+    }
+
+    pub fn attach_romfs(
+        &mut self,
+        token: &GuestProcessToken,
+        source: std::sync::Arc<dyn crate::romfs::RomFsSource>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record
+            .ipc_runtime
+            .attach_romfs(source)
+            .map_err(|_| GuestProcessCoordinatorError::Ipc(HorizonIpcError::InvalidState))
+    }
+
+    pub fn signal_vi_vsync(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record
+            .ipc_runtime
+            .signal_vi_vsync(&mut record.session, &mut record.sync_runtime)
+            .map_err(GuestProcessCoordinatorError::Ipc)
+    }
+
+    pub fn attach_audio_sink(
+        &mut self,
+        token: &GuestProcessToken,
+        sink: Box<dyn crate::horizon_audren::AudrenAudioSink>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.attach_audio_sink(sink);
+        Ok(())
+    }
+
+    pub fn detach_audio_sink(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.detach_audio_sink();
+        Ok(())
     }
 
     /// Capture one Maxwell shader launch from this exact process's GPU VA

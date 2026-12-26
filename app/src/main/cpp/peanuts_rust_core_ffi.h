@@ -154,6 +154,8 @@ std::int32_t peanuts_package_inspect_owned_fd(
 // Persistent Rust-owned authenticated NSP title sessions. The package
 // descriptor is transferred to Rust; key byte arrays are borrowed synchronously.
 struct PeanutsTitleSessionCreateReport {
+    // Android-approved initial resident host-backing allowance, not the logical
+    // Switch title ApplicationPool cap. See PeanutsGuestMemoryBudgetReport.
     std::uint32_t abi_version;
     std::int32_t status;
     std::uint64_t session_handle;
@@ -181,6 +183,8 @@ static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, applied_budget_b
               "Rust title memory-pressure report offset mismatch");
 
 struct PeanutsGuestMemoryBudgetReport {
+    // guest_memory_budget_bytes is the resident backing allowance from the
+    // current Android sample. effective/absolute caps are the Switch ApplicationPool.
     std::uint32_t abi_version;
     std::int32_t status;
     std::uint64_t total_memory_bytes;
@@ -247,6 +251,27 @@ std::int32_t peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     PeanutsGuestMemoryBudgetReport* plan_output) noexcept;
 
 std::int32_t peanuts_title_session_create_from_pfs0_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint64_t guest_memory_budget_bytes,
+    PeanutsTitleSessionCreateReport* output) noexcept;
+std::int32_t peanuts_title_session_create_from_xci_owned_fd_with_memory_sample(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint64_t total_memory_bytes,
+    std::uint64_t available_memory_bytes,
+    std::uint64_t memory_threshold_bytes,
+    std::uint32_t low_memory,
+    std::uint32_t low_ram_device,
+    PeanutsTitleSessionCreateReport* output,
+    PeanutsGuestMemoryBudgetReport* plan_output) noexcept;
+std::int32_t peanuts_title_session_create_from_xci_owned_fd(
     std::int32_t owned_fd,
     const std::uint8_t* prod_keys,
     std::size_t prod_keys_size,
@@ -405,6 +430,9 @@ std::int32_t peanuts_title_session_apply_memory_pressure(
 
 std::int32_t peanuts_title_session_stop_and_release(
     std::uint64_t session_handle) noexcept;
+std::size_t peanuts_title_session_last_error(
+    std::uint8_t* output,
+    std::size_t output_capacity) noexcept;
 
 // Rust-owned validation for selected package and prod.keys inputs.
 std::int32_t peanuts_diagnostic_detect_package_format(
@@ -873,3 +901,23 @@ static_assert(sizeof(PeanutsMaxwellDrawValidationResult) == 32,
               "Rust Maxwell draw-validation result ABI mismatch");
 static_assert(offsetof(PeanutsMaxwellDrawValidationResult, index_start_address) == 16,
               "Rust Maxwell draw-validation result offset mismatch");
+
+extern "C" std::uint64_t peanuts_title_session_active_handle() noexcept;
+extern "C" std::int32_t peanuts_verify_title_readiness_pfs0_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* out_len) noexcept;
+extern "C" std::int32_t peanuts_verify_title_readiness_xci_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* out_len) noexcept;

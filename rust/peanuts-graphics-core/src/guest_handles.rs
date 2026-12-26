@@ -270,8 +270,8 @@ impl GuestHandleTable {
     }
 
     fn rebuild_free_list(&mut self) {
-        for index in 0..GUEST_HANDLE_TABLE_CAPACITY {
-            self.free_slots[index] = index as u16;
+        for (index, slot) in self.free_slots.iter_mut().enumerate() {
+            *slot = index as u16;
         }
         self.free_count = GUEST_HANDLE_TABLE_CAPACITY;
     }

@@ -194,14 +194,6 @@ impl HidSharedMemory {
         ]
     }
 
-    fn npad_full_key_ring(&self) -> usize {
-        Self::npad_full_key_ring_for_index(self.npad_state_index)
-    }
-
-    fn npad_system_ext_ring(&self) -> usize {
-        Self::npad_system_ext_ring_for_index(self.npad_state_index)
-    }
-
     pub fn set_touch_resolution(&mut self, width: u32, height: u32) -> bool {
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return false;
@@ -416,10 +408,9 @@ impl HidSharedMemory {
         write_u32(&mut self.bytes, state + 8, touch_count as u32);
         write_u32(&mut self.bytes, state + 12, 0);
 
-        for index in 0..MAXIMUM_TOUCH_POINTS {
+        for (index, point) in snapshot.touches.iter().take(MAXIMUM_TOUCH_POINTS).enumerate() {
             let touch_offset = state + 16 + index * TOUCH_STATE_SIZE;
             if index < touch_count {
-                let point = snapshot.touches[index];
                 let attribute = if point.started {
                     TOUCH_START
                 } else if !point.active {

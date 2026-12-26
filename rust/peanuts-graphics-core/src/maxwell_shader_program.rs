@@ -79,7 +79,7 @@ impl<'a> MaxwellShaderProgramView<'a> {
         if code.len() > MAX_SHADER_PROGRAM_CODE_BYTES {
             return Err(ShaderProgramReadError::CodeTooLarge);
         }
-        if code.len() % core::mem::size_of::<u64>() != 0 {
+        if !code.len().is_multiple_of(core::mem::size_of::<u64>()) {
             return Err(ShaderProgramReadError::CodeNotWordAligned);
         }
 
@@ -123,7 +123,7 @@ impl<'a> MaxwellShaderProgramView<'a> {
 
     /// Counts scheduler slots at 0, 4, 8, ... without decoding their payload.
     pub const fn scheduler_word_count(&self) -> usize {
-        (self.word_count() + 3) / 4
+        self.word_count().div_ceil(4)
     }
 
     pub const fn instruction_word_count(&self) -> usize {

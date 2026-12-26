@@ -339,7 +339,7 @@ impl ShaderModule {
                     reject,
                     reject_arguments,
                 } => {
-                    if get_type(*condition, &local_values)?.is_bool_scalar() == false {
+                    if !get_type(*condition, &local_values)?.is_bool_scalar() {
                         return Err(ValidationError::InvalidConditionType);
                     }
                     validate_edge(*accept, accept_arguments, &local_values, &blocks)?;

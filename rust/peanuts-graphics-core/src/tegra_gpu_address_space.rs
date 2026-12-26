@@ -337,7 +337,7 @@ impl TegraGpuAddressSpace {
         pages: u64,
         page_size: u32,
     ) -> Result<u64, GpuAddressSpaceError> {
-        if pages == 0 || page_size == 0 || gpu_va % u64::from(page_size) != 0 {
+        if pages == 0 || page_size == 0 || !gpu_va.is_multiple_of(u64::from(page_size)) {
             return Err(GpuAddressSpaceError::InvalidAllocationGeometry);
         }
         let size = u64::from(page_size).checked_mul(pages)

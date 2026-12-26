@@ -6,14 +6,8 @@ const BLOCK_SIZE: usize = 64;
 
 fn compress(state: &mut [u32; 5], block: &[u8; BLOCK_SIZE]) {
     let mut words = [0u32; 80];
-    for index in 0..16 {
-        let offset = index * 4;
-        words[index] = u32::from_be_bytes([
-            block[offset],
-            block[offset + 1],
-            block[offset + 2],
-            block[offset + 3],
-        ]);
+    for (word, chunk) in words.iter_mut().zip(block.as_chunks::<4>().0.iter()) {
+        *word = u32::from_be_bytes(*chunk);
     }
     for index in 16..80 {
         words[index] = (words[index - 3]
@@ -61,13 +55,10 @@ pub fn digest(bytes: &[u8]) -> [u8; 20] {
         0xc3d2_e1f0,
     ];
 
-    let mut chunks = bytes.chunks_exact(BLOCK_SIZE);
-    for chunk in &mut chunks {
-        let block: &[u8; BLOCK_SIZE] = chunk.try_into().expect("exact SHA-1 block");
+    let (chunks, remainder) = bytes.as_chunks::<BLOCK_SIZE>();
+    for block in chunks {
         compress(&mut state, block);
     }
-
-    let remainder = chunks.remainder();
     let bit_length = (bytes.len() as u64).wrapping_mul(8);
     let mut final_blocks = [[0u8; BLOCK_SIZE]; 2];
     final_blocks[0][..remainder.len()].copy_from_slice(remainder);

@@ -18,6 +18,7 @@ pub mod submission_tracker;
 pub mod resource_registry;
 pub mod maxwell_pushbuffer;
 pub mod maxwell_render_state;
+pub mod maxwell_render_target;
 pub mod maxwell_b_state_core;
 pub mod maxwell_command_processor;
 pub mod maxwell_draw_validation;
@@ -25,6 +26,7 @@ pub mod maxwell_vertex_format;
 pub mod maxwell_shader_ir;
 pub mod maxwell_shader_program;
 pub mod maxwell_shader_state;
+pub mod maxwell_pipeline_state;
 pub mod maxwell_guest_shader_program;
 pub mod maxwell_vulkan_draw_description;
 pub mod maxwell_shader_execution_context;
@@ -37,6 +39,11 @@ pub mod maxwell_sph;
 pub mod maxwell_gm20b_graphics;
 pub mod maxwell_shader_spirv;
 pub mod maxwell_graphics_spirv;
+pub mod maxwell_texture_desc;
+pub mod maxwell_texture_upload;
+pub mod maxwell_live_draw_resources;
+pub mod maxwell_texture_state;
+pub mod maxwell_guest_texture_resources;
 pub mod maxwell_vulkan_graphics_pipeline;
 pub mod maxwell_vulkan_shader;
 pub mod maxwell_vulkan_shader_cache;
@@ -90,12 +97,27 @@ pub mod process_nvdrv_memory;
 pub mod hid_input;
 pub mod hid_shared_memory;
 pub mod horizon_ipc;
+pub mod romfs;
+pub mod nca_romfs;
+pub mod horizon_fsp;
+pub mod horizon_am;
+pub mod horizon_vi;
+pub mod horizon_nvnflinger;
+pub mod horizon_audren;
+pub mod audren_mixer;
+pub mod horizon_sys_services;
+pub mod horizon_boot_services;
 pub mod elf_loader;
 pub mod guest_elf_runtime;
 pub mod guest_process_runtime;
 pub mod authenticated_title_runtime;
 pub mod a64_cpu;
+pub mod a64_ext;
+pub mod a64_simd_lse;
 pub mod a64_fp;
+pub mod a64_fp_ext;
+pub mod a64_block_cache;
+pub mod a64_jit_arm64;
 pub mod horizon_svc;
 pub mod guest_sync_abi;
 pub mod guest_sync_runtime;
@@ -109,6 +131,7 @@ pub mod guest_thread_transaction;
 pub mod guest_scheduler;
 pub mod package;
 pub mod metadata_nca_loader;
+pub mod title_catalog;
 #[cfg(unix)]
 pub mod android_title_session;
 #[cfg(unix)]
@@ -162,6 +185,16 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && process_nvdrv_memory::abi_self_check()
             && hid_shared_memory::abi_self_check()
             && horizon_ipc::abi_self_check()
+            && romfs::abi_self_check()
+            && nca_romfs::abi_self_check()
+            && horizon_fsp::abi_self_check()
+            && horizon_am::abi_self_check()
+            && horizon_vi::abi_self_check()
+            && horizon_nvnflinger::abi_self_check()
+            && horizon_audren::abi_self_check()
+            && audren_mixer::abi_self_check()
+            && horizon_sys_services::abi_self_check()
+            && horizon_boot_services::abi_self_check()
             && elf_loader::abi_self_check()
             && guest_elf_runtime::abi_self_check()
             && guest_process_runtime::abi_self_check()
@@ -170,6 +203,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && resource_registry::abi_self_check()
             && maxwell_pushbuffer::abi_self_check()
             && maxwell_render_state::abi_self_check()
+            && maxwell_render_target::abi_self_check()
             && maxwell_b_state_core::abi_self_check()
             && maxwell_command_processor::abi_self_check()
             && maxwell_draw_validation::abi_self_check()
@@ -177,6 +211,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_shader_ir::abi_self_check()
             && maxwell_shader_program::abi_self_check()
             && maxwell_shader_state::abi_self_check()
+            && maxwell_pipeline_state::abi_self_check()
             && maxwell_guest_shader_program::abi_self_check()
             && maxwell_vulkan_draw_description::abi_self_check()
             && maxwell_shader_execution_context::MaxwellShaderExecutionContext::abi_self_check()
@@ -189,6 +224,11 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_gm20b_graphics::abi_self_check()
             && maxwell_shader_spirv::abi_self_check()
             && maxwell_graphics_spirv::abi_self_check()
+            && maxwell_texture_desc::abi_self_check()
+            && maxwell_texture_upload::abi_self_check()
+            && maxwell_live_draw_resources::abi_self_check()
+            && maxwell_texture_state::abi_self_check()
+            && maxwell_guest_texture_resources::abi_self_check()
             && maxwell_vulkan_graphics_pipeline::abi_self_check()
             && maxwell_vulkan_shader::abi_self_check()
             && maxwell_vulkan_shader_cache::abi_self_check()
@@ -227,6 +267,11 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nso_mod0::abi_self_check()
             && mod0::abi_self_check()
             && horizon_svc::abi_self_check()
+            && a64_ext::abi_self_check()
+            && a64_simd_lse::abi_self_check()
+            && a64_fp_ext::abi_self_check()
+            && a64_block_cache::abi_self_check()
+            && a64_jit_arm64::abi_self_check()
             && guest_sync_abi::GuestSyncSvcAbi::abi_self_check()
             && guest_sync_runtime::GuestSyncRuntime::abi_self_check()
             && guest_handles::GuestHandleTable::abi_self_check()
@@ -240,6 +285,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && guest_scheduler::GuestRoundRobinScheduler::abi_self_check()
             && package_fd_abi_self_check()
             && metadata_nca_loader::abi_self_check()
+            && title_catalog::abi_self_check()
             && android_title_session_abi_self_check(),
     )
 }

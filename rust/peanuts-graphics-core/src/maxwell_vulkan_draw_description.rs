@@ -6,11 +6,13 @@
 //! vertex fetch ranges, and emits backend-neutral input descriptions. It does
 //! not create Vulkan objects or interpret unresolved render-target semantics.
 
-use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryWriteRequest};
 use crate::maxwell_b_state_core::{IndexElementSize, VertexStreamState};
 use crate::maxwell_command_processor::MaxwellDrawEvent;
 use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
 use crate::maxwell_shader_state::MaxwellShaderSubchannelState;
+use crate::maxwell_texture_state::MaxwellTextureSubchannelState;
+use crate::maxwell_render_state::MaxwellRenderTargetState;
 use crate::maxwell_vertex_format::{
     component_byte_width, map_vertex_format, BackendTopology, BackendVertexFormat,
 };
@@ -21,6 +23,9 @@ pub const MAXIMUM_VERTEX_BINDINGS: usize = 16;
 
 pub trait GuestGpuMemoryReader {
     type Error;
+
+    /// Manager/process pair that scopes guest GPU allocations to one title session.
+    fn session_identity(&self) -> (u64, u64);
 
     fn identity_and_revision(
         &self,
@@ -36,6 +41,38 @@ pub trait GuestGpuMemoryReader {
         expected: GuestGpuBufferIdentity,
         output: &mut [u8],
     ) -> Result<u64, Self::Error>;
+}
+
+/// Writable counterpart used only for Vulkan render-target readback. The
+/// implementation must validate mapping identity/generation and bump the
+/// owning guest-memory revision after a successful write.
+pub trait GuestGpuMemoryWriter: GuestGpuMemoryReader {
+    fn write_with_expected_identity_and_revision(
+        &mut self,
+        gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        expected_revision: u64,
+        input: &[u8],
+    ) -> Result<u64, Self::Error>;
+
+    /// Commit a set of guest target writes. Implementations with process-level
+    /// locking should override this and prevalidate the complete set before
+    /// writing any member; the default preserves compatibility for readers
+    /// that can only provide per-range writes.
+    fn write_batch_with_expected_identity_and_revision(
+        &mut self,
+        writes: &[GuestGpuMemoryWriteRequest<'_>],
+    ) -> Result<(), Self::Error> {
+        for write in writes {
+            self.write_with_expected_identity_and_revision(
+                write.gpu_virtual_address,
+                write.identity,
+                write.expected_revision,
+                write.bytes,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,7 +142,9 @@ pub struct MaxwellVulkanDrawDescription {
     pub indexed: bool,
     pub instance_subsequent: bool,
     pub render_state: MaxwellRenderStateSnapshot,
+    pub render_target_state: MaxwellRenderTargetState,
     pub shader_state: MaxwellShaderSubchannelState,
+    pub texture_state: MaxwellTextureSubchannelState,
     pub bindings: Vec<MaxwellVulkanVertexBinding>,
     pub attributes: Vec<MaxwellVulkanVertexAttribute>,
     pub index: Option<MaxwellVulkanIndexBinding>,
@@ -436,7 +475,9 @@ pub fn build_maxwell_vulkan_draw_description<R: GuestGpuMemoryReader>(
         indexed: event.indexed(),
         instance_subsequent: event.instance_subsequent != 0,
         render_state: event.render_state,
+        render_target_state: event.render_target_state,
         shader_state: event.shader_state,
+        texture_state: event.texture_state,
         bindings,
         attributes,
         index,
@@ -471,6 +512,7 @@ mod tests {
     }
     impl GuestGpuMemoryReader for FakeReader {
         type Error = ();
+        fn session_identity(&self) -> (u64, u64) { (1, 1) }
         fn identity_and_revision(&self, gpu_va: u64, byte_len: usize) -> Result<(GuestGpuBufferIdentity,u64),Self::Error> {
             let len = byte_len as u64;
             let a = self.allocations.iter().find(|a| {
@@ -516,7 +558,10 @@ mod tests {
             },
             vertex_streams: streams, vertex_attributes: attributes,
             render_state: MaxwellRenderStateSnapshot::default(),
-            shader_state: MaxwellShaderSubchannelState::default()
+            render_target_state: MaxwellRenderTargetState::default(),
+            shader_state: MaxwellShaderSubchannelState::default(),
+            texture_state: MaxwellTextureSubchannelState::default(),
+            pipeline_state: crate::maxwell_pipeline_state::MaxwellSubchannelPipelineState::default(),
         }
     }
 

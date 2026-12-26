@@ -38,6 +38,7 @@ impl<'a> ProcessNvDrvMemoryApi<'a> {
     fn map_error(error: GuestGpuMemoryMapError) -> NvDrvError {
         match error {
             GuestGpuMemoryMapError::InvalidArgument => NvDrvError::InvalidArgument,
+            GuestGpuMemoryMapError::AllocationFailure => NvDrvError::AllocationFailure,
             GuestGpuMemoryMapError::AccessDenied => NvDrvError::UncachedRequired,
             GuestGpuMemoryMapError::GenerationExhausted => NvDrvError::CounterExhausted,
             GuestGpuMemoryMapError::TooManyMemoryObjects => NvDrvError::AllocationFailure,
@@ -45,7 +46,8 @@ impl<'a> ProcessNvDrvMemoryApi<'a> {
             GuestGpuMemoryMapError::MemoryObjectNotFound => NvDrvError::InvalidHandle,
             GuestGpuMemoryMapError::StaleMemoryObject
             | GuestGpuMemoryMapError::StaleMappingIdentity => NvDrvError::IdentityMismatch,
-            GuestGpuMemoryMapError::AddressSpace(_)
+            GuestGpuMemoryMapError::StaleContentRevision { .. }
+            | GuestGpuMemoryMapError::AddressSpace(_)
             | GuestGpuMemoryMapError::GuestMemory(_) => NvDrvError::AddressSpace,
         }
     }
@@ -183,7 +185,6 @@ impl NvDrvMemoryApi for ProcessNvDrvMemoryApi<'_> {
                 _ => NvDrvError::InvalidState,
             })?;
         let report = batch.report();
-        drop(batch);
         Ok(report)
     }
 }

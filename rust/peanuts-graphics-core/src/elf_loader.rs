@@ -351,6 +351,11 @@ pub struct StaticElfLoadSegmentFfi {
 /// segments pointer must reference segment_capacity writable, aligned
 /// descriptors when capacity is nonzero.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_elf64_aarch64_plan(
     image: *const u8,
     image_size: usize,
@@ -420,8 +425,8 @@ pub unsafe extern "C" fn peanuts_elf64_aarch64_plan(
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<StaticElfLoadPlanFfi>() == 48
         && core::mem::size_of::<StaticElfLoadSegmentFfi>() == 56
-        && STACK_BASE % PAGE_SIZE == 0
-        && STACK_SIZE % PAGE_SIZE == 0
+        && STACK_BASE.is_multiple_of(PAGE_SIZE)
+        && STACK_SIZE.is_multiple_of(PAGE_SIZE)
         && MAX_LOAD_SEGMENTS == 16
 }
 

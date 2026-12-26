@@ -164,6 +164,11 @@ pub fn validate_graphics_batch(bytes: &[u8]) -> Result<GraphicsBatchValidation, 
 /// C ABI: validates one contiguous frame batch. The caller owns the memory for
 /// the duration of the call; the function never retains the pointer.
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_graphics_validate_command_batch(
     data: *const u8,
     data_bytes: usize,
@@ -618,7 +623,7 @@ mod tests {
             flags: 0,
             divisor: 0,
             guest_gpu_address: 0x1000,
-            required_bytes: if indexed { 36 } else { 36 },
+            required_bytes: 36,
         };
         let attribute = GraphicsVertexAttributePayload {
             attribute_index: 0,

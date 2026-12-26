@@ -290,7 +290,7 @@ mod tests {
         let metas:usize=entries.iter().filter(|e|e.0==0).map(|e|e.1 as usize).sum();
         let base=8+entries.len()*4+entries.len()*32;let mut d=vec![0;base+metas*16];
         put32(&mut d,0,2);put32(&mut d,4,entries.len() as u32);
-        for (n,(flag,count)) in entries.iter().enumerate(){let o=8+entries.len()*4+n*32;d[o]=*flag;put32(&mut d,o+4,*count);}d
+        for (n,(flag,count)) in entries.iter().enumerate(){let o=8+entries.len()*4+n*32;d[o] = *flag;put32(&mut d,o+4,*count);}d
     }
 
     #[test] fn parses_fixed_known_headers(){

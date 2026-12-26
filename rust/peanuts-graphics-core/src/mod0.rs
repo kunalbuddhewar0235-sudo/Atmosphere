@@ -124,7 +124,7 @@ pub struct Mod0RelocationTable {
 
 impl Mod0RelocationTable {
     pub fn entry_count(self) -> u64 {
-        if self.entry_size == 0 { 0 } else { self.size / self.entry_size }
+        self.size.checked_div(self.entry_size).unwrap_or(0)
     }
 }
 
@@ -442,7 +442,7 @@ fn decode_relr_targets(
     table_offset: u64,
     table_size: u64,
 ) -> Result<Vec<u64>, Mod0Error> {
-    if table_offset & 7 != 0 || table_size % MOD0_RELR_ENTRY_SIZE as u64 != 0 {
+    if table_offset & 7 != 0 || !table_size.is_multiple_of(MOD0_RELR_ENTRY_SIZE as u64) {
         return Err(Mod0Error::InvalidRelrTable);
     }
     validate_range(table_offset, table_size, image_size)
@@ -511,6 +511,8 @@ fn decode_relr_targets(
     Ok(targets)
 }
 
+// MOD0 relocation assembly explicitly consumes the authenticated module bounds and parsed tables.
+#[allow(clippy::too_many_arguments)]
 fn finish_dynamic(
     memory: &GuestMemory,
     module_base: u64,

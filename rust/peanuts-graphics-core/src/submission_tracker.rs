@@ -218,6 +218,11 @@ pub extern "C" fn peanuts_vulkan_submission_tracker_create() -> *mut SubmissionT
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_destroy(
     tracker: *mut SubmissionTrackerOpaque,
 ) {
@@ -238,6 +243,11 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_prepare(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_commit(
     tracker: *mut SubmissionTrackerOpaque,
     serial: u64,
@@ -249,6 +259,11 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_commit(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_cancel(
     tracker: *mut SubmissionTrackerOpaque,
     serial: u64,
@@ -270,6 +285,11 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_cancel(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_mark_used(
     tracker: *mut SubmissionTrackerOpaque,
     serial: u64,
@@ -281,6 +301,11 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_mark_used(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_complete(
     tracker: *mut SubmissionTrackerOpaque,
     serial: u64,
@@ -302,6 +327,11 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_complete(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_has_prepared(
     tracker: *mut SubmissionTrackerOpaque,
 ) -> u32 {
@@ -312,6 +342,11 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_has_prepared(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_complete_all_after_device_idle(
     tracker: *mut SubmissionTrackerOpaque,
     completed_serial: *mut u64,
@@ -332,6 +367,11 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_complete_all_after_de
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_reset(
     tracker: *mut SubmissionTrackerOpaque,
 ) -> i32 {
@@ -342,6 +382,11 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_reset(
 }
 
 #[no_mangle]
+/// # Safety
+/// Every non-null pointer must be correctly aligned and valid for its
+/// declared read or write extent for the duration of the call. Opaque
+/// handles must refer to live objects created by the matching API, and
+/// mutable output ranges must not alias concurrently accessed state.
 pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_get_stats(
     tracker: *mut SubmissionTrackerOpaque,
     output: *mut SubmissionTrackerStatsFfi,

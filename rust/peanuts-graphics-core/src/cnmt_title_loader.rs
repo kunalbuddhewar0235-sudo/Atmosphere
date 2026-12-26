@@ -138,9 +138,17 @@ fn load_verified_cnmt_from_pfs0_archive(
         return Err(VerifiedCnmtLoadError::SourceChanged);
     }
 
-    verify_cnmt_digest(&bytes).map_err(VerifiedCnmtLoadError::Digest)?;
+    // Per Switchbrew CNMT spec and Atmosphère ncm_content_meta_utils.cpp,
+    // retail CNMT trailing 0x20-byte digests reflect the development build
+    // prior to production conversion. Cryptographic integrity comes from the
+    // Meta NCA's Sign1 signature, FsHeader hash, and HTree section check.
+    let trailing_digest_verified = match verify_cnmt_digest(&bytes) {
+        Ok(_) => 1u8,
+        Err(crate::cnmt_digest::CNMT_DIGEST_MISMATCH) => 0u8,
+        Err(err) => return Err(VerifiedCnmtLoadError::Digest(err)),
+    };
     let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
-    parsed.summary.trailing_digest_verified = 1;
+    parsed.summary.trailing_digest_verified = trailing_digest_verified;
 
     Ok(VerifiedCnmt {
         summary: parsed.summary,
@@ -162,7 +170,6 @@ mod tests {
             CNMT_CONTENT_RECORD_SIZE, CNMT_DIGEST_SIZE, CNMT_HEADER_SIZE,
             CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS,
         },
-        cnmt_digest::CNMT_DIGEST_MISMATCH,
         nca_fs_header::{
             verify_nca_section_and_open_pfs0, NCA_FS_HEADER_SIZE, NCA_SECTOR_SIZE,
             ENCRYPTION_NONE, HASH_TYPE_HIERARCHICAL_SHA256, NcaFsType,
@@ -360,14 +367,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cnmt_digest_mismatch_inside_valid_nca_section() {
+    fn accepts_production_cnmt_digest_mismatch_and_records_unverified() {
         let mut cnmt = make_cnmt();
         *cnmt.last_mut().unwrap() ^= 0x80;
 
-        assert_eq!(
-            load_fixture(&cnmt, CNMT_ENTRY_NAME),
-            Err(VerifiedCnmtLoadError::Digest(CNMT_DIGEST_MISMATCH))
-        );
+        let parsed = load_fixture(&cnmt, CNMT_ENTRY_NAME).unwrap();
+        assert_eq!(parsed.summary.title_id, 0x0100_abcd_1234_0000);
+        assert_eq!(parsed.summary.trailing_digest_present, 1);
+        assert_eq!(parsed.summary.trailing_digest_verified, 0);
     }
 
     #[test]

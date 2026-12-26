@@ -6,9 +6,14 @@
 //! HOST_VISIBLE memory because GpuMemoryBackend exposes CPU read/write access.
 //! Non-coherent ranges and suballocation boundaries are atom-aligned.
 //!
-//! Images, device-local staging copies and queue/fence ownership remain separate
-//! integration work. A caller must keep the ash::Device alive through the
-//! backend and every backing allocation.
+//! Submission pinning and queue/fence retirement are coordinated by
+//! TegraGpuMemoryManager and the live-frame coordinator; this backend owns
+//! mapped buffer allocation and cache maintenance only. Sampled 2D texture
+//! images and guest color/depth attachments use separate image caches with
+//! per-image VkDeviceMemory allocations and temporary host-visible staging
+//! copies; image-memory suballocation and a reusable asynchronous upload ring
+//! are not provided by this buffer backend. A caller must keep the ash::Device
+//! alive through the backend and every backing allocation.
 
 use ash::{vk, Device};
 use ash::vk::Handle;
@@ -53,7 +58,8 @@ impl Default for VulkanBufferMemoryConfig {
                 | vk::BufferUsageFlags::TRANSFER_DST,
             required_memory: vk::MemoryPropertyFlags::HOST_VISIBLE,
             preferred_memory: vk::MemoryPropertyFlags::HOST_COHERENT
-                | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                | vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_CACHED,
         }
     }
 }
@@ -91,7 +97,7 @@ pub fn choose_memory_type(
         }
         let score = (flags & preferred).as_raw().count_ones();
         let choice = MemoryTypeChoice { index, properties: flags };
-        if best.map_or(true, |(best_score, best_choice)| {
+        if best.is_none_or(|(best_score, best_choice)| {
             score > best_score || (score == best_score && index < best_choice.index)
         }) {
             best = Some((score, choice));
@@ -222,9 +228,7 @@ impl VulkanFreeRangeAllocator {
         if let Some((&live_start, &live_size)) =
             self.allocated_ranges.range(..=aligned).next_back()
         {
-            let Some(live_end) = live_start.checked_add(live_size) else {
-                return None;
-            };
+            let live_end = live_start.checked_add(live_size)?;
             if live_end > aligned {
                 return None;
             }
@@ -643,7 +647,7 @@ pub fn create_ash_vulkan_tegra_gpu_memory_manager(
 ) -> Result<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>, AshVulkanMemoryError> {
     if page_size == 0
         || !page_size.is_power_of_two()
-        || gpu_va_base % u64::from(page_size) != 0
+        || !gpu_va_base.is_multiple_of(u64::from(page_size))
         || page_count == 0
         || budget_bytes == 0
     {
@@ -944,15 +948,18 @@ mod tests {
     use super::*;
 
     fn test_memory_properties() -> vk::PhysicalDeviceMemoryProperties {
-        let mut properties = vk::PhysicalDeviceMemoryProperties::default();
-        properties.memory_type_count = 3;
-        properties.memory_types[0].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
-        properties.memory_types[1].property_flags =
+        let mut memory_types = [vk::MemoryType::default(); 32];
+        memory_types[0].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        memory_types[1].property_flags =
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        properties.memory_types[2].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE
+        memory_types[2].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE
             | vk::MemoryPropertyFlags::HOST_COHERENT
             | vk::MemoryPropertyFlags::DEVICE_LOCAL;
-        properties
+        vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 3,
+            memory_types,
+            ..vk::PhysicalDeviceMemoryProperties::default()
+        }
     }
 
     #[test]

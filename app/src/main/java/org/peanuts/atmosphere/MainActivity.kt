@@ -1,6 +1,7 @@
 package org.peanuts.atmosphere
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -10,6 +11,8 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.net.Uri
 import android.graphics.Typeface
@@ -28,21 +31,48 @@ import android.widget.TextView
 import java.io.ByteArrayOutputStream
 import org.json.JSONObject
 import org.json.JSONArray
+import android.text.Editable
+import android.text.TextWatcher
 import org.peanuts.atmosphere.graphics.NativeVulkanProbe
 import org.peanuts.atmosphere.presentation.PresentModeBenchmarkPlan
 import org.peanuts.atmosphere.runtime.AndroidHostProfile
 import org.peanuts.atmosphere.runtime.OperationGeneration
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
+import org.peanuts.atmosphere.ui.GameLibraryItem
+import org.peanuts.atmosphere.ui.SwitchHomeActions
+import org.peanuts.atmosphere.ui.SwitchHomeState
+import org.peanuts.atmosphere.ui.SwitchHomeView
 import kotlin.concurrent.thread
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
+ private var switchHomeView: SwitchHomeView? = null
+ private var switchDeviceSummary: String = ""
+ private val switchRefreshPending = AtomicBoolean(false)
+ private var switchDisplaySize: String = ""
+ @Volatile private var gameLibraryTreeUri: Uri? = null
+ @Volatile private var updateLibraryTreeUri: Uri? = null
+ @Volatile private var dlcLibraryTreeUri: Uri? = null
+ @Volatile private var gameFolderLabel: String = ""
+ @Volatile private var folderGames: List<GameLibraryItem> = emptyList()
+ @Volatile private var selectedPackageDisplayName: String = ""
+ @Volatile private var selectedPackageSizeBytes: Long = 0L
+ @Volatile private var audioMutedPref: Boolean = false
+ @Volatile private var touchControlsPref: Boolean = true
+ @Volatile private var exportLogStatus: String = ""
+ @Volatile private var latestSettingsTestSummary: String = ""
+ @Volatile private var updatesDlcSummary: String = "No updates or DLC detected yet."
+ private var lastMainHatX: Int = 0
+ private var lastMainHatY: Int = 0
  private lateinit var presentationStatus: TextView
  private lateinit var externalElfStatus: TextView
  private lateinit var elfLifecycleStatus: TextView
@@ -83,6 +113,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var cancelContentVerificationButton:Button
  @Volatile private var packageRestorePermissionLost=false
  @Volatile private var selectedHeaderKeysUri: Uri? = null
+ @Volatile private var selectedTitleKeysUri: Uri? = null
+ @Volatile private var selectedTurnipLibraryName: String = ""
  @Volatile private var headerKeysRestorePermissionLost=false
  @Volatile private var authenticatedTitleSessionHandle=0L
  @Volatile private var authenticatedTitleSessionStopRequested=false
@@ -101,6 +133,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var authenticatedTitleSessionStatus:TextView
  private lateinit var authenticatedTitleSessionStartButton:Button
  private lateinit var authenticatedTitleSessionStopButton:Button
+ private lateinit var titleKeysSelectionStatus:TextView
+ private lateinit var turnipDriverStatus:TextView
  private lateinit var packageSelectionStatus: TextView
  private lateinit var headerKeysSelectionStatus: TextView
  private lateinit var liveStats: TextView
@@ -498,147 +532,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    status.text="Cannot start while a presentation or lifecycle diagnostic is active."
    return
   }
-  val battery=getSystemService(BATTERY_SERVICE) as? BatteryManager
-  val batteryPercent=battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?:-1
-  val charging=battery?.isCharging==true
   val hostMemoryInfo=ActivityManager.MemoryInfo()
   (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(hostMemoryInfo)
   val hostProfile=AndroidHostProfile.collect(this)
-  if(batteryPercent in 0..19&&!charging){
-   status.text="Paused · battery is "+batteryPercent+"%. Charge or connect power before running the suite."
-   return
-  }
-
-  // Both previous automated suites are combined here. Shared registries require
-  // sequential execution to avoid cross-test interference.
-  val checks:MutableList<Pair<String,()->String>> = mutableListOf(
-   "Phase 0.63A · production guest CPU smoke" to {NativeVulkanProbe.guestRuntimeSmokeReport()},
-   "Phase 0.80 · verified ExitThread SVC integration" to {NativeVulkanProbe.runGuestSvcIntegration()},
-   "Phase 1.04 · scheduler and SVC handoff" to {NativeVulkanProbe.runGuestSvcRobustness()},
-   "Phase 1.05 · block, wake and re-admission" to {NativeVulkanProbe.runGuestSchedulerBlockWake()},
-   "Phase 1.06 · synchronization-driven scheduler handoff" to {NativeVulkanProbe.runGuestSchedulerSyncHandoff()},
-   "Phase 1.70 · multi-thread service IPC and TLS lifecycle" to {NativeVulkanProbe.runGuestServiceIpcIntegration()},
-   "Phase 1.75 · production executor service IPC regression" to {NativeVulkanProbe.runGuestServiceIpcProductionRegression()},
-   "Phase 0.63A · built-in controlled ELF lifecycle · 100 cycles" to {NativeVulkanProbe.runGuestElfLifecycleBuiltIn()},
-   "Phase 0.65 · ELF loader negative-input robustness" to {NativeVulkanProbe.runGuestElfLoaderRobustness()},
-   "Phase 0.73 · process-state robustness" to {NativeVulkanProbe.runGuestProcessStateRobustness()},
-   "Phase 0.74 · processor-slot reuse" to {NativeVulkanProbe.runGuestProcessorSlotReuse()},
-   "Phase 0.75 · guest memory fault diagnostics" to {NativeVulkanProbe.runGuestMemoryFaultDiagnostics()},
-   "Phase 0.76 · cross-region memory atomicity" to {NativeVulkanProbe.runGuestMemoryTransferAtomicity()},
-   "Phase 0.77 · memory allocation recovery" to {NativeVulkanProbe.runGuestMemoryAllocationRecovery()},
-   "Guest memory isolation · 64 cycles" to {NativeVulkanProbe.runGuestMemoryIsolation()},
-   "ELF guest-process memory integration" to {NativeVulkanProbe.runGuestProcessMemoryIntegration()},
-   "Phase 1.03 · cooperative round-robin guest threads" to {NativeVulkanProbe.runCooperativeGuestThreads()},
-   "Guest synchronization · mutex, condition and atomics" to {NativeVulkanProbe.runCooperativeSynchronization()},
-   "ARM64 exclusive monitor · LDAXR/STLXR" to {NativeVulkanProbe.runA64ExclusiveMonitorTest()},
-   "Phase 0.99 · A57 exclusive reservation granule audit" to {NativeVulkanProbe.runA64ExclusiveReservationAudit()},
-   "Phase 1.00 · A64 memory barrier audit" to {NativeVulkanProbe.runA64BarrierAudit()},
-   "Phase 1.02 · A64 barrier option matrix" to {NativeVulkanProbe.runA64BarrierOptionMatrixAudit()},
-   "Vulkan device inventory" to {NativeVulkanProbe.run()},
-   "Offscreen Vulkan rendering" to {NativeVulkanProbe.render()},
-   "Vulkan resource validation" to {NativeVulkanProbe.validateResourcePath()},
-   "GPU texture sampling pipeline" to {NativeVulkanProbe.validateTextureSamplingReport()},
-   "Maxwell pushbuffer decoder" to {NativeVulkanProbe.decodeMaxwellPushbuffer()},
-   "Maxwell mapped command ingestion" to {NativeVulkanProbe.validateMappedMaxwellCommandStream()},
-   "Maxwell register-state validation" to {NativeVulkanProbe.validateMaxwellRegisterState()},
-   "Maxwell method-dispatch validation" to {NativeVulkanProbe.validateMaxwellMethodDispatch()},
-   "Vulkan resource lifetime stress" to {NativeVulkanProbe.runDeviceResourceLifetimeStressTest()},
-   "Concurrent Vulkan resource stress" to {NativeVulkanProbe.runConcurrentResourceLifetimeStressTest()},
-   "Phase 0.83 · guest buffer-cache lifecycle" to {NativeVulkanProbe.runGuestBufferCacheDeviceTest()},
-   "Phase 0.84 · multi-submission cache stress" to {NativeVulkanProbe.runGuestBufferCacheStressTest()},
-   "Phase 0.85 · cache capacity and cleanup" to {NativeVulkanProbe.runGuestBufferCacheCapacityTest()},
-   "Phase 0.86 · cache concurrency" to {NativeVulkanProbe.runGuestBufferCacheConcurrencyTest()},
-   "Phase 0.87 · retained buffer lease lifetime" to {NativeVulkanProbe.runGuestBufferLeaseLifetimeTest()},
-   "Phase 0.89 · draw-buffer lease handoff" to {NativeVulkanProbe.runGuestBufferDrawIntegrationTest()},
-   "Phase 0.90 · real graphics draw lease lifecycle" to {NativeVulkanProbe.runGuestBufferRendererLifecycleTest()}
-  )
-  val inputSkipped=mutableListOf<Pair<String,String>>()
-  val packageUri=if(skipSavedPackageForUnifiedRun)null else selectedPackageUri
-  val keysUri=if(skipSavedKeysForUnifiedRun)null else selectedHeaderKeysUri
-  val elfBytes=lastSelectedElfBytes
-  if(packageUri!=null){
-   checks.add("NSP/XCI · PFS0/HFS0 package inspection" to {
-    contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd)
-    }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
-   })
-   checks.add("Rust · SAF descriptor PFS0/XCI parser" to {
-    contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     NativeVulkanProbe.inspectSwitchPackageFileDescriptorRust(descriptor.fd)
-    }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
-   })
-   checks.add("Phase 0.97 · encrypted NCA header-region read" to {
-    contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     NativeVulkanProbe.readFirstNcaEncryptedHeaderRegion(descriptor.fd)
-    }?:JSONObject().put("ok",false).put("stage","ncaPrefixOpen").put("detail","Package document could not be opened").toString()
-   })
-   if(keysUri!=null){
-    checks.add("Phase 2.06 · NCA header and section-integrity validation" to {
-     contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
-      contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-       val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,false,null))
-       if(parsed.optInt("sectionIntegrityFailedCount")>0||parsed.optString("sectionIntegrityStatus")=="failed"){
-        parsed.put("ok",false)
-         .put("failureStage","ncaSectionIntegrity")
-         .put("failureDetail","NCA main-header parsing completed, but one or more decrypted filesystem sections failed hierarchical integrity verification.")
-       }
-       parsed.toString()
-      }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
-     }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
-    })
-    checks.add("CNMT · complete referenced-content SHA-256 verification" to {
-     val progressBytes=AtomicLong(0L)
-     val progressRecord=AtomicInteger(0)
-     val listener=object:NativeVulkanProbe.ContentVerificationListener{
-      override fun onProgress(recordIndex:Int,recordCount:Int,bytesHashed:Long,entryName:String):Boolean{
-       if(unifiedSuiteCancelRequested)return false
-       val previousRecord=progressRecord.getAndSet(recordIndex)
-       val previousBytes=progressBytes.get()
-       if(previousRecord!=recordIndex||bytesHashed-previousBytes>=8L*1024L*1024L){
-        progressBytes.set(bytesHashed)
-        runOnUiThread{status.text="Verifying CNMT content $recordIndex/$recordCount · $entryName · $bytesHashed bytes hashed."}
-       }
-       return !unifiedSuiteCancelRequested
-      }
-     }
-     contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
-      contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-       val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener))
-       val fullyVerified=parsed.optBoolean("cnmtParsed")&&
-        parsed.optBoolean("cnmtTrailingDigestVerified")&&
-        parsed.optBoolean("cnmtContentCatalogVerified")&&
-        parsed.optBoolean("cnmtContentHashVerificationPassed")&&
-        parsed.optInt("sectionIntegrityFailedCount")==0
-       if(!fullyVerified){
-        parsed.put("ok",false)
-         .put("failureStage","cnmtVerification")
-         .put("failureDetail","CNMT verification is incomplete: the meta section, CNMT trailing digest, package content catalog and every requested referenced-content SHA-256 check must all pass.")
-       }
-       parsed.toString()
-      }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
-     }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
-    })
-   }else{
-    inputSkipped.add("Phase 2.06 · NCA header decryption" to "Select your own prod.keys document to run this check.")
-    inputSkipped.add("CNMT · complete referenced-content SHA-256 verification" to "Select your own prod.keys document to run this check.")
-   }
-  }else{
-   inputSkipped.add("NSP/XCI · PFS0/HFS0 package inspection" to "Select an NSP/XCI test package to run this check.")
-   inputSkipped.add("Phase 0.97 · encrypted NCA header-region read" to "Select an NSP/XCI test package to run this check.")
-   inputSkipped.add("Phase 2.06 · NCA header decryption" to "Select an NSP/XCI package and your own prod.keys document.")
-   inputSkipped.add("CNMT · complete referenced-content SHA-256 verification" to "Select an NSP/XCI package and your own prod.keys document.")
-  }
-  if(elfBytes!=null){
-   checks.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to {NativeVulkanProbe.runGuestElf(elfBytes)})
-   checks.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to {NativeVulkanProbe.runGuestElfLifecycle(elfBytes)})
-   checks.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to {NativeVulkanProbe.runRustGuestElf(elfBytes)})
-   checks.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to {NativeVulkanProbe.runRustGuestElfLifecycle(elfBytes)})
-  }else{
-   inputSkipped.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
-   inputSkipped.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
-   inputSkipped.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
-   inputSkipped.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
-  }
+  val packageUri=selectedPackageUri
+  val keysUri=selectedHeaderKeysUri
+  val titleKeysUri=selectedTitleKeysUri
+  val turnipActive=selectedTurnipLibraryName.isNotBlank()
 
   fullDiagnosticSuiteRunning=true
   unifiedSuiteCancelRequested=false
@@ -646,143 +546,226 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   latestUnifiedDiagnosticJson=""
   runButton.isEnabled=false
   exportButton.isEnabled=false
-  unifiedCancelButton.visibility=android.view.View.VISIBLE
-  unifiedCancelButton.isEnabled=true
-  status.text="Starting unified suite · "+checks.size+" executable checks. Missing-input checks will be recorded as skipped."
+  unifiedCancelButton.visibility=android.view.View.GONE
+  status.text="Running Gameplay Readiness Check (All-in-One)…"
 
-  thread(name="Peanuts-Unified-Diagnostic-Suite"){
+  thread(name="Peanuts-Gameplay-Readiness-Check"){
    val startedAt=System.currentTimeMillis()
-   val results=JSONArray()
-   var passed=0
-   var failed=0
-   var blocked=0
-   var skippedForThermal=0
-   var skippedForInput=0
-   var skippedForCancel=0
-   var stoppedForThermal=false
-   var peakThermalStatus=PowerManager.THERMAL_STATUS_NONE
+   val stages=JSONArray()
+   var allRequiredPassed=true
    var runnerError=""
+
+   fun runSubcheck(name:String,fn:()->String):JSONObject{
+    val t0=System.currentTimeMillis()
+    val raw=try{JSONObject(fn())}catch(error:Throwable){
+     JSONObject().put("ok",false).put("stage","exception")
+      .put("detail",error.message?:error.javaClass.simpleName)
+    }
+    return JSONObject()
+     .put("name",name)
+     .put("ok",raw.optBoolean("ok",false))
+     .put("elapsedMs",System.currentTimeMillis()-t0)
+     .put("report",raw)
+   }
+
+   fun recordStage(stageName:String,stageStart:Long,ok:Boolean,statusLabel:String,detail:String,subchecks:JSONArray){
+    stages.put(JSONObject()
+     .put("name",stageName)
+     .put("status",statusLabel)
+     .put("ok",ok)
+     .put("elapsedMs",System.currentTimeMillis()-stageStart)
+     .put("detail",detail)
+     .put("checks",subchecks))
+    if(statusLabel=="FAIL"||statusLabel=="BLOCKED")allRequiredPassed=false
+   }
+
    try{
-    for(index in checks.indices){
-     val check=checks[index]
-     val testStartedAt=System.currentTimeMillis()
-     if(unifiedSuiteCancelRequested){
-      results.put(JSONObject().put("name",check.first).put("status","SKIPPED_CANCELLED").put("elapsedMs",0)
-       .put("report",JSONObject().put("ok",false).put("detail","Cancelled by user between tests.")))
-      skippedForCancel++
-      continue
+    if(!NativeVulkanProbe.isLoaded){
+     val detail=NativeVulkanProbe.loadFailure?:"Native library loader failed without a captured message."
+     recordStage("Rust Core & Dynarmic CPU",startedAt,false,"BLOCKED",detail,JSONArray())
+     recordStage("Kernel & Memory",startedAt,false,"BLOCKED",detail,JSONArray())
+     recordStage("Vulkan GPU (Adreno/Turnip)",startedAt,false,"BLOCKED",detail,JSONArray())
+     recordStage("Title & Crypto Pipeline",startedAt,false,"BLOCKED",detail,JSONArray())
+    }else{
+     // Stage 1: Rust Core & Dynarmic CPU (ABI + A64 exec + SVC dispatch)
+     runOnUiThread{status.text="Gameplay Readiness Check (1/4) · Rust Core & Dynarmic CPU…"}
+     run{
+      val s0=System.currentTimeMillis()
+      val subs=JSONArray()
+      val abi=runSubcheck("Rust Core ABI self-check"){NativeVulkanProbe.getRustCoreStatus()}
+      val cpu=runSubcheck("Dynarmic A64 execution smoke"){NativeVulkanProbe.guestRuntimeSmokeReport()}
+      val svc=runSubcheck("SVC dispatch (ExitThread / SendSyncRequest)"){NativeVulkanProbe.runGuestSvcIntegration()}
+      subs.put(abi).put(cpu).put(svc)
+      val ok=abi.optBoolean("ok")&&cpu.optBoolean("ok")&&svc.optBoolean("ok")
+      val failDetail=listOf(abi,cpu,svc).firstOrNull{!it.optBoolean("ok")}
+       ?.let{it.optString("name")+": "+it.optJSONObject("report")?.optString("detail",it.optJSONObject("report")?.optString("error","failed").orEmpty()).orEmpty()}
+       ?:"ABI, A64 execution, and SVC dispatch passed."
+      recordStage("Rust Core & Dynarmic CPU",s0,ok,if(ok)"PASS" else "FAIL",failDetail,subs)
      }
-     if(stoppedForThermal){
-      results.put(JSONObject().put("name",check.first).put("status","SKIPPED_THERMAL").put("elapsedMs",0)
-       .put("report",JSONObject().put("ok",false).put("detail","Android reported severe thermal status.")))
-      skippedForThermal++
-      continue
+
+     // Stage 2: Kernel & Memory (guest RX/RW/stack + threads + sync/IPC)
+     runOnUiThread{status.text="Gameplay Readiness Check (2/4) · Kernel & Memory…"}
+     run{
+      val s0=System.currentTimeMillis()
+      val subs=JSONArray()
+      val mem=runSubcheck("Guest address space (RX/RW/stack)"){NativeVulkanProbe.runGuestProcessMemoryIntegration()}
+      val thr=runSubcheck("Cooperative thread handoff"){NativeVulkanProbe.runCooperativeGuestThreads()}
+      val ipc=runSubcheck("Sync & IPC lifecycle"){NativeVulkanProbe.runGuestServiceIpcIntegration()}
+      subs.put(mem).put(thr).put(ipc)
+      val ok=mem.optBoolean("ok")&&thr.optBoolean("ok")&&ipc.optBoolean("ok")
+      val failDetail=listOf(mem,thr,ipc).firstOrNull{!it.optBoolean("ok")}
+       ?.let{it.optString("name")+": "+it.optJSONObject("report")?.optString("detail",it.optJSONObject("report")?.optString("error","failed").orEmpty()).orEmpty()}
+       ?:"Guest memory mapping, threads, and sync/IPC lifecycle passed."
+      recordStage("Kernel & Memory",s0,ok,if(ok)"PASS" else "FAIL",failDetail,subs)
      }
-     if(!NativeVulkanProbe.isLoaded){
-      val detail=NativeVulkanProbe.loadFailure?:"Native library loader failed without a captured message."
-      results.put(JSONObject().put("name",check.first).put("status","BLOCKED_NATIVE_LIBRARY").put("elapsedMs",0)
-       .put("report",JSONObject().put("ok",false).put("stage","nativeLibraryLoad").put("detail",detail)))
-      blocked++
-      continue
+
+     // Stage 3: Vulkan GPU (Adreno/Turnip)
+     runOnUiThread{status.text="Gameplay Readiness Check (3/4) · Vulkan GPU (Adreno/Turnip)…"}
+     run{
+      val s0=System.currentTimeMillis()
+      val subs=JSONArray()
+      val dev=if(turnipActive){
+       runSubcheck("Turnip device & queue init"){
+        val activeDir=java.io.File(filesDir,"turnip/active").absolutePath
+        NativeVulkanProbe.queryCustomTurnip(activeDir,applicationInfo.nativeLibraryDir)
+       }
+      }else{
+       runSubcheck("Vulkan device & queue init"){NativeVulkanProbe.run()}
+      }
+      val rp=runSubcheck("Offscreen render pass"){NativeVulkanProbe.render()}
+      val tex=runSubcheck("Texture sampling"){NativeVulkanProbe.validateTextureSamplingReport()}
+      val lease=runSubcheck("Indexed draw, buffer lease & fence retirement"){NativeVulkanProbe.runGuestBufferRendererLifecycleTest()}
+      subs.put(dev).put(rp).put(tex).put(lease)
+      val ok=dev.optBoolean("ok")&&rp.optBoolean("ok")&&tex.optBoolean("ok")&&lease.optBoolean("ok")
+      val driverLabel=if(turnipActive)"Turnip ($selectedTurnipLibraryName)" else "System Vulkan"
+      val failDetail=listOf(dev,rp,tex,lease).firstOrNull{!it.optBoolean("ok")}
+       ?.let{it.optString("name")+": "+it.optJSONObject("report")?.optString("detail",it.optJSONObject("report")?.optString("error","failed").orEmpty()).orEmpty()}
+       ?:"$driverLabel device, offscreen pass, indexed draw, texture sampling, and fence retirement passed."
+      recordStage("Vulkan GPU (Adreno/Turnip)",s0,ok,if(ok)"PASS" else "FAIL",failDetail,subs)
      }
-     runOnUiThread{
-      status.text="Running "+(index+1)+"/"+checks.size+" · "+check.first+
-       "\nPassed: "+passed+" · Failed: "+failed+" · Blocked: "+blocked+
-       "\nKeep the app open and foregrounded."
-     }
-     val result=try{JSONObject(check.second.invoke())}
-     catch(error:Throwable){
-      JSONObject().put("ok",false).put("stage","test-exception")
-       .put("detail",error.message?:error.javaClass.simpleName).put("exceptionClass",error.javaClass.name)
-     }
-     val ok=result.optBoolean("ok",false)
-     val cancellationReported=listOf(
-      result.optString("stage"),result.optString("error"),result.optString("detail"),
-      result.optString("status"),result.optString("contentHashVerificationStatus"),
-      result.optString("cnmtContentHashVerificationStatus")
-     ).any{it.contains("cancel",ignoreCase=true)}
-     val itemStatus=when{
-      ok->"PASS"
-      unifiedSuiteCancelRequested&&cancellationReported->"CANCELLED"
-      else->"FAIL"
-     }
-     results.put(JSONObject().put("name",check.first).put("status",itemStatus)
-      .put("elapsedMs",System.currentTimeMillis()-testStartedAt).put("report",result))
-     when(itemStatus){"PASS"->passed++;"CANCELLED"->skippedForCancel++;else->failed++}
-     val pm=getSystemService(POWER_SERVICE) as? PowerManager
-     val thermal=if(android.os.Build.VERSION.SDK_INT>=29)pm?.currentThermalStatus?:PowerManager.THERMAL_STATUS_NONE else PowerManager.THERMAL_STATUS_NONE
-     peakThermalStatus=maxOf(peakThermalStatus,thermal)
-     if(thermal>=PowerManager.THERMAL_STATUS_SEVERE)stoppedForThermal=true
-     try{Thread.sleep(125L)}catch(_:InterruptedException){
-      Thread.currentThread().interrupt()
-      runnerError="Suite worker interrupted between tests."
-      unifiedSuiteCancelRequested=true
+
+     // Stage 4: Title & Crypto Pipeline (fast header-only; NO multi-GB SHA-256 hashing)
+     runOnUiThread{status.text="Gameplay Readiness Check (4/4) · Title & Crypto Pipeline…"}
+     run{
+      val s0=System.currentTimeMillis()
+      val subs=JSONArray()
+      if(packageUri==null||keysUri==null){
+       val reason=when{
+        packageUri==null&&keysUri==null->"Skipped · select a game and prod.keys in Settings to verify title boot readiness."
+        packageUri==null->"Skipped · select a game package in Settings."
+        else->"Skipped · select prod.keys in Settings."
+       }
+       recordStage("Title & Crypto Pipeline",s0,true,"SKIPPED",reason,subs)
+      }else{
+       val pkg=runSubcheck("PFS0/HFS0 package parse"){
+        contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
+         NativeVulkanProbe.validateSwitchPackageFileDescriptor(descriptor.fd)
+        }?:JSONObject().put("ok",false).put("detail","Could not open selected game package.").toString()
+       }
+       subs.put(pkg)
+       val fmt=normalizePackageFormat(pkg.optJSONObject("report")?.optString("format","unknown").orEmpty())
+       if(!pkg.optBoolean("ok")){
+        recordStage("Title & Crypto Pipeline",s0,false,"FAIL",
+         pkg.optJSONObject("report")?.optString("detail","Package parse failed.").orEmpty(),subs)
+       }else{
+        val prodBytes=try{readBoundedKeyDocument(keysUri,1024*1024)}catch(_:Throwable){null}
+        val titleBytes=if(titleKeysUri!=null)try{readBoundedKeyDocument(titleKeysUri,1024*1024)}catch(_:Throwable){null}else null
+        val titleCheck=if(prodBytes==null){
+         runSubcheck("CNMT + Program NCA + rights-ID key + ExeFS readiness"){
+          JSONObject().put("ok",false).put("detail","Could not read prod.keys bytes.").toString()
+         }
+        }else{
+         runSubcheck("CNMT + Program NCA + rights-ID key + ExeFS readiness"){
+          contentResolver.openFileDescriptor(packageUri,"r")?.use{pkgFd->
+           if(fmt=="XCI"){
+            NativeVulkanProbe.verifyTitleReadinessFromXci(pkgFd.fd,prodBytes,titleBytes)
+           }else{
+            NativeVulkanProbe.verifyTitleReadinessFromPfs0(pkgFd.fd,prodBytes,titleBytes)
+           }
+          }?:JSONObject().put("ok",false).put("detail","Could not open selected game package.").toString()
+         }
+        }
+        subs.put(titleCheck)
+        val ok=titleCheck.optBoolean("ok")
+        val detail=titleCheck.optJSONObject("report")?.optString("detail")
+         ?.takeIf{it.isNotBlank()}
+         ?:if(ok) "Authenticated CNMT, Program NCA, rights-ID/key unwrap and ExeFS main.npdm/main readiness passed without full-payload hashing."
+          else titleCheck.optJSONObject("report")?.optString("detail","Title readiness failed.").orEmpty()
+        recordStage("Title & Crypto Pipeline",s0,ok,if(ok)"PASS" else "FAIL",detail,subs)
+       }
+      }
      }
     }
-   }catch(error:Throwable){runnerError=error.message?:error.javaClass.simpleName}
-
-   inputSkipped.forEach{(name,reason)->
-    results.put(JSONObject().put("name",name).put("status","SKIPPED_INPUT_REQUIRED").put("elapsedMs",0)
-     .put("report",JSONObject().put("ok",false).put("detail",reason)))
-    skippedForInput++
+   }catch(error:Throwable){
+    runnerError=error.message?:error.javaClass.simpleName
+    allRequiredPassed=false
    }
+
    val finishedAt=System.currentTimeMillis()
-   val manualOnly=JSONArray()
-    .put("Sustained live SurfaceView rendering and presentation timing require an attached live screen surface; they are intentionally not simulated by this compact test console.")
-    .put("Activity background/foreground, Activity recreation, force-stop and process-death recovery require explicit user actions and app relaunch.")
-    .put("Document permission revocation is destructive to the saved permission grant and is intentionally not run automatically.")
-    .put("The separate isolated Dynarmic ARM64 CPU smoke APK must be installed and launched independently; it is not invoked by this consolidated suite.")
-    .put("Custom Turnip driver loading needs a separately selected driver package and app-private driver directory; the default suite does not replace the system Vulkan driver.")
-    .put("External ELF execution is only a bounded static ELF smoke test, not a Nintendo Switch NRO/NSO title launch. Commercial game execution is not tested.")
-   val complete=failed==0&&blocked==0&&skippedForThermal==0&&skippedForInput==0&&skippedForCancel==0&&runnerError.isBlank()&&passed==checks.size
+   val durationMs=finishedAt-startedAt
+   val stageCount=stages.length()
+   var passed=0
+   var failed=0
+   var skipped=0
+   for(i in 0 until stageCount){
+    when(stages.optJSONObject(i)?.optString("status")){
+     "PASS"->passed++
+     "SKIPPED"->skipped++
+     else->failed++
+    }
+   }
+   val ok=allRequiredPassed&&runnerError.isBlank()
    val report=JSONObject()
-    .put("schema","peanuts-atmosphere-unified-device-diagnostics-v1")
-    .put("suite","Peanuts Atmosphere unified automated and selected-input diagnostic suite")
-    .put("startedAtEpochMs",startedAt).put("finishedAtEpochMs",finishedAt).put("durationMs",finishedAt-startedAt)
-    .put("appVersion",BuildConfig.VERSION_NAME).put("appVersionCode",BuildConfig.VERSION_CODE)
-    .put("deviceManufacturer",android.os.Build.MANUFACTURER).put("deviceModel",android.os.Build.MODEL)
-    .put("device",android.os.Build.DEVICE).put("androidRelease",android.os.Build.VERSION.RELEASE.orEmpty())
-    .put("apiLevel",android.os.Build.VERSION.SDK_INT).put("supportedAbis",JSONArray(android.os.Build.SUPPORTED_ABIS.toList()))
-    .put("batteryPercentAtStart",batteryPercent).put("chargingAtStart",charging)
+    .put("schema","peanuts-atmosphere-gameplay-readiness-v1")
+    .put("testName","Gameplay Readiness Check (All-in-One)")
+    .put("startedAtEpochMs",startedAt)
+    .put("finishedAtEpochMs",finishedAt)
+    .put("durationMs",durationMs)
+    .put("appVersion",BuildConfig.VERSION_NAME)
+    .put("appVersionCode",BuildConfig.VERSION_CODE)
+    .put("deviceManufacturer",android.os.Build.MANUFACTURER)
+    .put("deviceModel",android.os.Build.MODEL)
+    .put("device",android.os.Build.DEVICE)
+    .put("androidRelease",android.os.Build.VERSION.RELEASE.orEmpty())
+    .put("apiLevel",android.os.Build.VERSION.SDK_INT)
     .put("systemAvailableMemoryBytes",hostMemoryInfo.availMem)
     .put("systemTotalMemoryBytes",hostMemoryInfo.totalMem)
-    .put("systemLowMemory",hostMemoryInfo.lowMemory)
-    .put("systemMemoryThresholdBytes",hostMemoryInfo.threshold)
     .put("appMemoryClassMb",hostProfile.memoryClassMb)
-    .put("appLargeMemoryClassMb",hostProfile.largeMemoryClassMb)
     .put("nativeLibraryLoaded",NativeVulkanProbe.isLoaded)
-    .put("nativeLibraryLoadFailure",NativeVulkanProbe.loadFailure?:JSONObject.NULL)
-    .put("packageSelected",packageUri!=null).put("prodKeysSelected",keysUri!=null)
-    .put("prodKeysSkippedForThisRun",skipSavedKeysForUnifiedRun).put("externalElfSelected",elfBytes!=null)
-    .put("totalChecks",results.length()).put("checksAttempted",passed+failed)
-    .put("passed",passed).put("failed",failed).put("blocked",blocked)
-    .put("skippedForThermal",skippedForThermal).put("skippedForInput",skippedForInput)
-    .put("skippedForCancel",skippedForCancel).put("stoppedForThermal",stoppedForThermal)
-    .put("peakThermalStatus",peakThermalStatus).put("runnerError",runnerError).put("ok",complete)
-    .put("manualOnly",manualOnly).put("results",results)
+    .put("packageSelected",packageUri!=null)
+    .put("prodKeysSelected",keysUri!=null)
+    .put("titleKeysSelected",titleKeysUri!=null)
+    .put("turnipDriverActive",turnipActive)
+    .put("passedStages",passed)
+    .put("failedStages",failed)
+    .put("skippedStages",skipped)
+    .put("runnerError",runnerError)
+    .put("ok",ok)
+    .put("stages",stages)
+
    val summary=StringBuilder()
-    .append(if(complete)"ALL CHECKS PASSED · " else "TEST RUN FINISHED · ")
-    .append(passed).append(" passed · ").append(failed).append(" failed · ")
-    .append(blocked).append(" blocked · ").append(skippedForInput).append(" input-skipped · ")
-    .append(skippedForThermal).append(" thermal-skipped · ").append(skippedForCancel).append(" cancelled")
-   if(!NativeVulkanProbe.isLoaded)summary.append("\nNative runtime did not load: ").append(NativeVulkanProbe.loadFailure?:"unknown linker error")
-   if(stoppedForThermal)summary.append("\nStopped safely after Android reported severe thermal status.")
+    .append("Gameplay Readiness Check (All-in-One) · ")
+    .append(if(ok)"READY" else "FAILED")
+    .append(" · ").append(durationMs).append(" ms")
+    .append(" · ").append(passed).append(" pass, ").append(failed).append(" fail, ").append(skipped).append(" skipped")
    if(runnerError.isNotBlank())summary.append("\nRunner error: ").append(runnerError)
-   for(i in 0 until results.length()){
-    val item=results.optJSONObject(i)?:continue
-    summary.append("\n").append(item.optString("status")).append(" · ").append(item.optString("name"))
-    val detail=item.optJSONObject("report")?.optString("detail").orEmpty()
-    if(detail.isNotBlank()&&item.optString("status")!="PASS")summary.append(" · ").append(detail)
+   for(i in 0 until stageCount){
+    val st=stages.optJSONObject(i)?:continue
+    summary.append("\n").append(st.optString("status")).append(" · ")
+     .append(st.optString("name")).append(" (").append(st.optLong("elapsedMs")).append(" ms)")
+    val detail=st.optString("detail")
+    if(detail.isNotBlank())summary.append("\n  ").append(detail)
    }
-   summary.append("\nManual-only checks: ").append(manualOnly.length())
+   PeanutsLogStore.info("Gameplay Readiness Check finished: ${summary.lines().firstOrNull().orEmpty()}")
    runOnUiThread{
     latestFullDiagnosticSuiteJson=report.toString(2)
     latestUnifiedDiagnosticJson=latestFullDiagnosticSuiteJson
+    latestSettingsTestSummary=summary.toString()
     status.text=summary.toString()
     exportButton.isEnabled=true
     runButton.isEnabled=true
-    unifiedCancelButton.visibility=android.view.View.GONE
     fullDiagnosticSuiteRunning=false
+    refreshSwitchHome()
    }
   }
  }
@@ -885,6 +868,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
  override fun dispatchKeyEvent(event:KeyEvent):Boolean{
   val handle=authenticatedTitleSessionHandle
+  if(handle<=0L&&switchHomeView?.handleKeyEvent(event)==true)return true
   val source=event.source
   val isInputSource=
    (source and InputDevice.SOURCE_GAMEPAD)==InputDevice.SOURCE_GAMEPAD||
@@ -931,23 +915,54 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      return if(!raw.isFinite()||maximum<=minimum)0f
       else ((raw-minimum)/(maximum-minimum)).coerceIn(0f,1f)
     }
+    val hasRx=device?.getMotionRange(MotionEvent.AXIS_RX,event.source)!=null
+    val hasRy=device?.getMotionRange(MotionEvent.AXIS_RY,event.source)!=null
+    val rStickX=if(hasRx)stickAxis(MotionEvent.AXIS_RX,MotionEvent.AXIS_RX) else stickAxis(MotionEvent.AXIS_Z,MotionEvent.AXIS_Z)
+    val rStickY=if(hasRy)stickAxis(MotionEvent.AXIS_RY,MotionEvent.AXIS_RY) else stickAxis(MotionEvent.AXIS_RZ,MotionEvent.AXIS_RZ)
     NativeVulkanProbe.updateAuthenticatedTitleHidAxes(
      handle,event.deviceId,
      stickAxis(MotionEvent.AXIS_X,MotionEvent.AXIS_X),
      stickAxis(MotionEvent.AXIS_Y,MotionEvent.AXIS_Y),
-     // Most Android gamepads expose their right stick as RX/RY. Z/RZ are
-     // retained only for older generic joystick devices.
-     stickAxis(MotionEvent.AXIS_RX,MotionEvent.AXIS_Z),
-     stickAxis(MotionEvent.AXIS_RY,MotionEvent.AXIS_RZ),
+     rStickX,rStickY,
      triggerAxis(MotionEvent.AXIS_LTRIGGER,MotionEvent.AXIS_BRAKE),
      triggerAxis(MotionEvent.AXIS_RTRIGGER,MotionEvent.AXIS_GAS))
+    val hx=when{event.getAxisValue(MotionEvent.AXIS_HAT_X)<-0.5f->-1;event.getAxisValue(MotionEvent.AXIS_HAT_X)>0.5f->1;else->0}
+    val hy=when{event.getAxisValue(MotionEvent.AXIS_HAT_Y)<-0.5f->-1;event.getAxisValue(MotionEvent.AXIS_HAT_Y)>0.5f->1;else->0}
+    if(hx!=lastMainHatX){
+     if(lastMainHatX==-1)NativeVulkanProbe.updateAuthenticatedTitleHidKey(handle,event.deviceId,KeyEvent.KEYCODE_DPAD_LEFT,false)
+     if(lastMainHatX==1)NativeVulkanProbe.updateAuthenticatedTitleHidKey(handle,event.deviceId,KeyEvent.KEYCODE_DPAD_RIGHT,false)
+     if(hx==-1)NativeVulkanProbe.updateAuthenticatedTitleHidKey(handle,event.deviceId,KeyEvent.KEYCODE_DPAD_LEFT,true)
+     if(hx==1)NativeVulkanProbe.updateAuthenticatedTitleHidKey(handle,event.deviceId,KeyEvent.KEYCODE_DPAD_RIGHT,true)
+     lastMainHatX=hx
+    }
+    if(hy!=lastMainHatY){
+     if(lastMainHatY==-1)NativeVulkanProbe.updateAuthenticatedTitleHidKey(handle,event.deviceId,KeyEvent.KEYCODE_DPAD_UP,false)
+     if(lastMainHatY==1)NativeVulkanProbe.updateAuthenticatedTitleHidKey(handle,event.deviceId,KeyEvent.KEYCODE_DPAD_DOWN,false)
+     if(hy==-1)NativeVulkanProbe.updateAuthenticatedTitleHidKey(handle,event.deviceId,KeyEvent.KEYCODE_DPAD_UP,true)
+     if(hy==1)NativeVulkanProbe.updateAuthenticatedTitleHidKey(handle,event.deviceId,KeyEvent.KEYCODE_DPAD_DOWN,true)
+     lastMainHatY=hy
+    }
    }
+   return true
   }
   return super.dispatchGenericMotionEvent(event)
  }
 
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
+  PeanutsLogStore.installCrashHandler(this)
+  PeanutsLogStore.info("MainActivity.onCreate (Android ${android.os.Build.VERSION.RELEASE} API ${android.os.Build.VERSION.SDK_INT}, ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL})")
+  val gamePrefs=getSharedPreferences(PeanutsGameActivity.PREFS_GAME_UI,MODE_PRIVATE)
+  audioMutedPref=gamePrefs.getBoolean(PeanutsGameActivity.KEY_AUDIO_MUTED,false)
+  touchControlsPref=gamePrefs.getBoolean(PeanutsGameActivity.KEY_TOUCH_CONTROLS,true)
+  switchDisplaySize="${resources.displayMetrics.widthPixels}x${resources.displayMetrics.heightPixels}"
+  if(android.os.Build.VERSION.SDK_INT>=android.os.Build.VERSION_CODES.P){
+   runCatching{
+    window.attributes=window.attributes.apply{
+     layoutInDisplayCutoutMode=android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+    }
+   }
+  }
   titleInputManager=getSystemService(Context.INPUT_SERVICE) as? InputManager
   titleInputManager?.registerInputDeviceListener(titleInputDeviceListener,null)
   restorePhase091kState(savedInstanceState)
@@ -977,8 +992,36 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     null
    }
   }
-  selectedRefreshRateHz=windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
-  supportedRefreshRatesHz=windowManager.defaultDisplay.supportedModes.map{it.refreshRate}.distinct().sorted()
+  selectedTitleKeysUri=packagePrefs.getString(TITLE_KEY_URI_KEY,null)?.let{saved->
+   val uri=Uri.parse(saved)
+   if(contentResolver.persistedUriPermissions.any{it.uri==uri&&it.isReadPermission})uri else{
+    packagePrefs.edit().remove(TITLE_KEY_URI_KEY).apply()
+    null
+   }
+  }
+  gameLibraryTreeUri=packagePrefs.getString(GAME_FOLDER_URI_KEY,null)?.let{saved->
+   val uri=Uri.parse(saved)
+   if(contentResolver.persistedUriPermissions.any{it.uri==uri&&it.isReadPermission})uri else{
+    packagePrefs.edit().remove(GAME_FOLDER_URI_KEY).apply()
+    null
+   }
+  }
+  updateLibraryTreeUri=restoreLibraryTreeUri(packagePrefs,UPDATE_FOLDER_URI_KEY)
+  dlcLibraryTreeUri=restoreLibraryTreeUri(packagePrefs,DLC_FOLDER_URI_KEY)
+  selectedPackageUri?.let{uri->
+   val meta=queryDocumentMeta(uri)
+   selectedPackageDisplayName=meta.first
+   selectedPackageSizeBytes=meta.second
+   revalidateRestoredPackageAsync(uri)
+  }
+  if(gameLibraryTreeUri!=null||updateLibraryTreeUri!=null||dlcLibraryTreeUri!=null)scanGameLibraryFoldersAsync()
+  selectedTurnipLibraryName=packagePrefs.getString(TURNIP_LIB_NAME_KEY,"").orEmpty()
+  val activeDisplay = runCatching {
+   if (android.os.Build.VERSION.SDK_INT >= 30) display
+   else @Suppress("DEPRECATION") windowManager.defaultDisplay
+  }.getOrNull()
+  selectedRefreshRateHz=runCatching{activeDisplay?.refreshRate?.toInt()?:60}.getOrDefault(60).coerceAtLeast(1)
+  supportedRefreshRatesHz=runCatching{activeDisplay?.supportedModes?.map{it.refreshRate}?.distinct()?.sorted()}.getOrNull().orEmpty()
   val density=resources.displayMetrics.density
   fun dp(v:Int)=(v*density).toInt()
   fun label(v:String,size:Float,bold:Boolean=false)=TextView(this).apply{text=v;textSize=size;setTextColor(0xFFECEFF4.toInt());if(bold)setTypeface(typeface,Typeface.BOLD);setPadding(dp(4),dp(7),dp(4),dp(7))}
@@ -998,15 +1041,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val guestMemorySummary=when{
    guestMemoryPlan==null->"Rust memory planner unavailable"
    !guestMemoryPlan.optBoolean("ok")->"guest budget unavailable · "+guestMemoryPlan.optString("error","invalidMemorySample")
-   else->"Rust guest budget: "+guestMemoryPlan.optLong("guestMemoryBudgetBytes")/mib+" MiB · host reserve: "+guestMemoryPlan.optLong("hostReserveBytes")/mib+" MiB · effective cap: "+guestMemoryPlan.optLong("effectiveCapBytes")/mib+" MiB"
+   else->"Guest resident backing: "+guestMemoryPlan.optLong("guestResidentBackingBudgetBytes",guestMemoryPlan.optLong("guestMemoryBudgetBytes"))/mib+" MiB · Switch ApplicationPool cap: "+guestMemoryPlan.optLong("switchApplicationPoolBytes",guestMemoryPlan.optLong("absoluteCapBytes"))/mib+" MiB · Android host reserve: "+guestMemoryPlan.optLong("hostReserveBytes")/mib+" MiB"
   }
   root.addView(label(
    "RAM: "+host.totalMemoryBytes/mib+" MiB total · "+host.availableMemoryBytes/mib+" MiB available · "+guestMemorySummary+" · Android low-memory: "+host.lowMemory+" · low-RAM device: "+host.lowRamDevice+" · low-memory threshold: "+host.memoryThresholdBytes/mib+" MiB. Rust policy only; no memory preallocated.",
    13f))
 
 
-  root.addView(label("ONE-TAP CPU + MEMORY + HORIZON REGRESSION",18f,true))
-  root.addView(label("Runs production guest CPU, static ELF, process lifecycle, memory integrity, cooperative scheduler, synchronization and verified service-SVC tests sequentially. Individual failures are recorded and later tests continue; severe thermal status skips remaining tests.",13f))
+  root.addView(label("ARCHIVED DIAGNOSTICS",18f,true))
+  root.addView(label("Legacy diagnostic controls are retired. Use Gameplay Readiness Check (All-in-One) from Settings.",13f))
   cpuMemoryHorizonSuiteStatus=label("Ready · CPU + memory + Horizon regression suite has not been run yet.",13f)
   root.addView(cpuMemoryHorizonSuiteStatus)
   val cpuMemoryHorizonSaveButton=Button(this).apply {
@@ -1040,40 +1083,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
    }
   }
-  val cpuMemoryHorizonRunButton=Button(this).apply {
-   text="RUN CPU + MEMORY + HORIZON REGRESSION SUITE"
-   setOnClickListener {
-    runCpuMemoryHorizonRegressionSuite(this,cpuMemoryHorizonSaveButton,cpuMemoryHorizonCopyButton,cpuMemoryHorizonSuiteStatus)
-   }
-  }
-  root.addView(cpuMemoryHorizonRunButton)
-  root.addView(cpuMemoryHorizonSaveButton)
-  root.addView(cpuMemoryHorizonCopyButton)
-  root.addView(label("FULL DEVICE DIAGNOSTICS",18f,true))
-  root.addView(label("Runs the automated CPU, Horizon-service, scheduler, memory, Vulkan, Maxwell and buffer-cache checks in sequence. Manual file-picker, live-surface and process-interruption tests are listed in the final report.",13f))
-  val fullSuiteStatus = label("Ready · automated device suite has not been run yet.",13f)
-  root.addView(fullSuiteStatus)
-  val fullSuiteCopyButton = Button(this).apply {
-   text = "COPY COMPLETE TEST REPORT"
-   isEnabled = false
-   setOnClickListener {
-    if (latestFullDiagnosticSuiteJson.isBlank()) {
-     fullSuiteStatus.text = "No completed suite report is available yet."
-    } else {
-     val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-     clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts Atmosphere complete test report", latestFullDiagnosticSuiteJson))
-     fullSuiteStatus.text = fullSuiteStatus.text.toString() + "\nFull JSON report copied to clipboard."
-    }
-   }
-  }
-  root.addView(fullSuiteCopyButton)
-  val fullSuiteRunButton = Button(this).apply {
-   text = "RUN COMPLETE AUTOMATED TEST SUITE"
-   setOnClickListener {
-    runCompleteDiagnosticSuite(this, fullSuiteStatus, fullSuiteCopyButton)
-   }
-  }
-  root.addView(fullSuiteRunButton)
+  root.addView(label("GAMEPLAY READINESS CHECK",18f,true))
+  root.addView(label("All legacy 49 diagnostic checks have been consolidated into the single fast Gameplay Readiness Check (All-in-One) button in Settings.",13f))
 
   root.addView(label("PACKAGE INSPECTION · NSP / XCI",20f,true))
   root.addView(label("Select an NSP or XCI. NSP files are inspected as PFS0. XCI files validate the CardHeader magic, root HFS0 digest, secure-partition HFS0 and declared secure-entry hashes. This does not verify the RSA CardHeader signature, decrypt NCAs or launch a title.",13f))
@@ -1129,8 +1140,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     "No prod.keys selected. Choose your own prod.keys document to enable Phase 2.06.",
    13f)
   root.addView(headerKeysSelectionStatus)
-  root.addView(label("PHASE 3.25 · AUTHENTICATED NSP TITLE SESSION",18f,true))
-  root.addView(label("Loads an NSP through Rust metadata-NCA/CNMT verification, Program NCA integrity, NPDM authentication and NSO loading. Runs bounded AArch64 CPU slices. Vulkan game rendering, complete Horizon services and XCI title loading remain separate work.",13f))
+  root.addView(label("AUTHENTICATED NSP / XCI TITLE SESSION",18f,true))
+  root.addView(label("Loads NSP/PFS0 or XCI/HFS0 through Rust metadata-NCA/CNMT verification, Program NCA authentication, NPDM and NSO loading. Guest Vulkan presentation and complete Horizon compatibility remain separate work.",13f))
   authenticatedTitleSessionStatus=label("No title session active. Select an NSP package and prod.keys.",13f)
   root.addView(authenticatedTitleSessionStatus)
   authenticatedTitleSessionStartButton=Button(this).apply {
@@ -1144,6 +1155,52 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    setOnClickListener { requestStopAuthenticatedTitleSession() }
   }
   root.addView(authenticatedTitleSessionStopButton)
+  titleKeysSelectionStatus=label("No optional title.keys selected.",13f)
+  root.addView(titleKeysSelectionStatus)
+  root.addView(Button(this).apply {
+   text="SELECT TITLE.KEYS (OPTIONAL)"
+   setOnClickListener {
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9067)
+   }
+  })
+  turnipDriverStatus=label(
+   if(selectedTurnipLibraryName.isNotBlank())"Restoring Turnip driver ($selectedTurnipLibraryName)…"
+   else "Vulkan driver: Android system default (Adreno 810). Select a Mesa Turnip .zip or .so to override for the Rust shell.",
+   13f)
+  root.addView(turnipDriverStatus)
+  root.addView(Button(this).apply {
+   text="SELECT TURNIP DRIVER (.ZIP / .SO)"
+   setOnClickListener {
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9066)
+   }
+  })
+  root.addView(Button(this).apply {
+   text="USE SYSTEM VULKAN DRIVER"
+   setOnClickListener { clearCustomTurnipSelection() }
+  })
+  root.addView(Button(this).apply {
+   text="LAUNCH NSP IN RUST SHELL (VULKAN + AAUDIO)"
+   setOnClickListener { launchAuthenticatedTitleInRustShell() }
+  })
+  root.addView(Button(this).apply {
+   text="OPEN RUST SHELL (BRING-UP)"
+   setOnClickListener {
+    startActivity(Intent(this@MainActivity,android.app.NativeActivity::class.java))
+   }
+  })
+  if(selectedTurnipLibraryName.isNotBlank()){
+   restoreSavedTurnipDriver(selectedTurnipLibraryName)
+  }
   root.addView(Button(this).apply {
    text="SELECT PROD.KEYS · HEADER KEY ONLY"
    setOnClickListener {
@@ -2423,12 +2480,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   consoleRoot.addView(unifiedFilesButton)
   unifiedStatus=label(
-   if(NativeVulkanProbe.isLoaded)"Ready · native runtime loaded. Select inputs if needed, then run all tests."
-   else "BLOCKED · native runtime failed to load: "+(NativeVulkanProbe.loadFailure?:"unknown linker error")+". Run the suite to create a diagnostic report with blocked tests.",
+   if(NativeVulkanProbe.isLoaded)"Ready · native runtime loaded. Run Gameplay Readiness Check (All-in-One) below."
+   else "BLOCKED · native runtime failed to load: "+(NativeVulkanProbe.loadFailure?:"unknown linker error")+". Run the check to capture the failure.",
    14f)
   consoleRoot.addView(unifiedStatus)
   unifiedRunButton=Button(this).apply{
-   text="RUN ALL AUTOMATED TESTS"
+   text="RUN GAMEPLAY READINESS CHECK"
    setOnClickListener{runCompleteDiagnosticSuite(unifiedRunButton,unifiedStatus,unifiedExportButton)}
   }
   consoleRoot.addView(unifiedRunButton)
@@ -2448,7 +2505,147 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    setOnClickListener{exportUnifiedDiagnosticReport()}
   }
   consoleRoot.addView(unifiedExportButton)
-  setContentView(ScrollView(this).apply{addView(consoleRoot)})
+  switchDeviceSummary=
+   "${host.manufacturer} / ${host.model}\nAndroid ${host.androidRelease} (API ${host.apiLevel})\nABI: ${host.supportedAbis.joinToString()}\nRAM: ${host.totalMemoryBytes/mib} MiB total · ${host.availableMemoryBytes/mib} MiB available\n$guestMemorySummary"
+  val homeActions=SwitchHomeActions(
+   onLaunchGame={game->launchGameFromLibrary(game)},
+   onSelectGameFolder={
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply{
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+    runCatching{startActivityForResult(picker,9068)}.onFailure{err->
+     showLaunchErrorDialog("Could Not Open Folder Picker",err.message?:err.javaClass.simpleName)
+    }
+   },
+   onClearGameFolder={
+    gameLibraryTreeUri=null
+    gameFolderLabel=""
+    folderGames=emptyList()
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(GAME_FOLDER_URI_KEY).apply()
+    PeanutsLogStore.info("Cleared game library folder selection")
+    scanGameLibraryFoldersAsync()
+   },
+   onSelectUpdatesFolder={openLibraryFolderPicker(9070,"Updates")},
+   onClearUpdatesFolder={
+    updateLibraryTreeUri=null
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(UPDATE_FOLDER_URI_KEY).apply()
+    scanGameLibraryFoldersAsync()
+   },
+   onSelectDlcFolder={openLibraryFolderPicker(9071,"DLC")},
+   onClearDlcFolder={
+    dlcLibraryTreeUri=null
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(DLC_FOLDER_URI_KEY).apply()
+    scanGameLibraryFoldersAsync()
+   },
+   onSelectPackage={
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9061)
+   },
+   onOpenRustShellBringUp={
+    startActivity(Intent(this@MainActivity,PeanutsGameActivity::class.java))
+   },
+   onSelectTurnipDriver={
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9066)
+   },
+   onUseSystemVulkan={clearCustomTurnipSelection()},
+   onSelectProdKeys={
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9062)
+   },
+   onSelectTitleKeys={
+    val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+     addCategory(Intent.CATEGORY_OPENABLE)
+     type="*/*"
+     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
+    startActivityForResult(picker,9067)
+   },
+   onClearTitleKeys={
+    selectedTitleKeysUri=null
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(TITLE_KEY_URI_KEY).apply()
+    titleKeysSelectionStatus.text="Optional title.keys cleared."
+    refreshSwitchHome()
+   },
+   onRunAllTests={
+    if(!fullDiagnosticSuiteRunning){
+     latestSettingsTestSummary="Running Gameplay Readiness Check (All-in-One)…"
+     runCompleteDiagnosticSuite(unifiedRunButton,unifiedStatus,unifiedExportButton)
+     refreshSwitchHome()
+    }
+   },
+   onExportLogs={beginExportLogs()},
+   onToggleAudioMute={
+    audioMutedPref=!audioMutedPref
+    getSharedPreferences(PeanutsGameActivity.PREFS_GAME_UI,MODE_PRIVATE).edit()
+     .putBoolean(PeanutsGameActivity.KEY_AUDIO_MUTED,audioMutedPref).apply()
+    if(NativeVulkanProbe.isLoaded)NativeVulkanProbe.setRustShellAudioMuted(audioMutedPref)
+    PeanutsLogStore.info("Audio mute set to $audioMutedPref")
+    refreshSwitchHome()
+   },
+   onToggleTouchControls={
+    touchControlsPref=!touchControlsPref
+    getSharedPreferences(PeanutsGameActivity.PREFS_GAME_UI,MODE_PRIVATE).edit()
+     .putBoolean(PeanutsGameActivity.KEY_TOUCH_CONTROLS,touchControlsPref).apply()
+    refreshSwitchHome()
+   },
+   onStartCpuSession={startAuthenticatedTitleSession()},
+   onStopTitleSession={requestStopAuthenticatedTitleSession()},
+  )
+  try{
+   val diagnosticsRoot=TextView(this).apply{
+     text="Legacy phase-based diagnostics are retired. Use Gameplay Readiness Check (All-in-One) from Settings."
+     setTextColor(0xFFECEFF4.toInt())
+     setPadding(dp(24),dp(24),dp(24),dp(24))
+    }
+    val homeView=SwitchHomeView(this,consoleRoot,diagnosticsRoot,homeActions,buildSwitchHomeState())
+   switchHomeView=homeView
+   val statusWatcher=object:TextWatcher{
+    override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}
+    override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){}
+    override fun afterTextChanged(s:Editable?){scheduleSwitchHomeRefresh()}
+   }
+   listOf(
+    packageSelectionStatus,
+    headerKeysSelectionStatus,
+    titleKeysSelectionStatus,
+    turnipDriverStatus,
+    authenticatedTitleSessionStatus,
+    unifiedStatus,
+   ).forEach{it.addTextChangedListener(statusWatcher)}
+   setContentView(homeView)
+   applyImmersiveMode()
+  }catch(error:Throwable){
+   val trace=android.util.Log.getStackTraceString(error)
+   android.util.Log.e("PeanutsCrash","SwitchHomeView startup failed",error)
+   val crashBox=LinearLayout(this).apply{
+    orientation=LinearLayout.VERTICAL
+    setPadding(dp(20),dp(24),dp(20),dp(24))
+    setBackgroundColor(0xFF1A1010.toInt())
+   }
+   crashBox.addView(label("STARTUP CRASH TRACE",20f,true))
+   crashBox.addView(Button(this).apply{
+    text="COPY CRASH LOG"
+    setOnClickListener{
+     val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+     clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts crash log",trace))
+    }
+   })
+   crashBox.addView(label(trace,11f))
+   setContentView(ScrollView(this).apply{addView(crashBox)})
+  }
   val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
   val savedPhase093gReport=phase093gPrefs.getString(PHASE093G_REPORT_KEY,"").orEmpty()
   if(savedPhase093gReport.isNotBlank())applyActivityDestructionNegativeReport(savedPhase093gReport)
@@ -4237,15 +4434,38 @@ private fun saveActivityLifecycleReport(){
   }
  }
 
+ private fun createAuthenticatedSessionForFormat(
+  fileDescriptor:Int,
+  format:String,
+  prodKeys:ByteArray,
+  titleKeys:ByteArray?,
+  memorySample:AndroidHostProfile
+ ):String{
+  return if(normalizePackageFormat(format)=="XCI"){
+   NativeVulkanProbe.createAuthenticatedTitleSessionFromXci(
+    fileDescriptor,prodKeys,titleKeys,
+    memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+    memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
+  }else{
+   NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
+    fileDescriptor,prodKeys,titleKeys,
+    memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+    memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
+  }
+ }
+
  private fun startAuthenticatedTitleSession(){
   val packageUri=selectedPackageUri
   val keysUri=selectedHeaderKeysUri
   if(packageUri==null){
-   authenticatedTitleSessionStatus.text="Select an NSP package first."
+   authenticatedTitleSessionStatus.text="Select an NSP or XCI game package first."
    return
   }
-  if(selectedPackageFormat!="PFS0"){
-   authenticatedTitleSessionStatus.text="Title session currently accepts NSP/PFS0. XCI inspection is available, but XCI title loading is not connected yet."
+  val fmt=normalizePackageFormat(selectedPackageFormat)
+  if(fmt!="PFS0"&&fmt!="XCI"){
+   val msg="Title session requires a valid NSP/PFS0 or XCI package (detected format: $selectedPackageFormat)."
+   authenticatedTitleSessionStatus.text=msg
+   showLaunchErrorDialog("Unsupported Package Format",msg)
    return
   }
   if(keysUri==null){
@@ -4266,23 +4486,27 @@ private fun saveActivityLifecycleReport(){
   authenticatedTitleSessionStopButton.isEnabled=true
   authenticatedTitleSessionStatus.text="Rust is authenticating metadata NCA/CNMT, Program NCA, NPDM and NSO…"
 
+  val titleKeysUriSnapshot=selectedTitleKeysUri
   val worker=thread(name="Peanuts-Authenticated-Title-Session"){
    var handle=0L
    var keyBytes:ByteArray?=null
+   var titleKeyBytes:ByteArray?=null
    var terminalState=""
    var failure=""
    try{
     keyBytes=readBoundedKeyDocument(keysUri,1024*1024)
+    if(titleKeysUriSnapshot!=null){
+     titleKeyBytes=readBoundedKeyDocument(titleKeysUriSnapshot,1024*1024)
+    }
     val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
      val memorySample=AndroidHostProfile.collect(applicationContext)
-     JSONObject(NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
-      descriptor.fd,keyBytes!!,null,
-      memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
-      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice))
+     JSONObject(createAuthenticatedSessionForFormat(
+     descriptor.fd,fmt,keyBytes!!,titleKeyBytes,memorySample))
     }?:throw IllegalStateException("Could not open the selected NSP package")
     if(!created.optBoolean("ok")){
+     val detail=created.optString("detail","").takeIf{it.isNotBlank()}?.let{" ($it)"}.orEmpty()
      throw IllegalStateException("Rust title load failed · "+created.optString("error","unknown")+
-      " · status "+created.optInt("status"))
+      " · status "+created.optInt("status")+detail)
     }
     handle=created.optString("sessionHandle","0").toLongOrNull()
      ?:created.optLong("sessionHandle",0L)
@@ -4292,11 +4516,12 @@ private fun saveActivityLifecycleReport(){
     runOnUiThread{
      if(!isFinishing&&!isDestroyed){
       val memoryPlan=created.optJSONObject("memoryBudgetPlan")
-      val memoryMiB=created.optLong("guestMemoryBudgetBytes")/(1024L*1024L)
+      val memoryMiB=created.optLong("guestResidentBackingBudgetBytes",created.optLong("guestMemoryBudgetBytes"))/(1024L*1024L)
+      val poolMiB=created.optLong("switchApplicationPoolBytes",0L)/(1024L*1024L)
       val reserveMiB=memoryPlan?.optLong("hostReserveBytes",0L)?.div(1024L*1024L)?:0L
       authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
        " · entry "+created.optString("entryPoint")+
-       " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
+       " · resident backing allowance "+memoryMiB+" MiB · Switch ApplicationPool "+poolMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
      }
     }
 
@@ -4304,8 +4529,10 @@ private fun saveActivityLifecycleReport(){
     while(!authenticatedTitleSessionStopRequested){
      val step=JSONObject(NativeVulkanProbe.runAuthenticatedTitleSessionSlice(handle,100000L))
      if(!step.optBoolean("ok")){
+      val detail=step.optString("detail","").takeIf{it.isNotBlank()}?.let{" ($it)"}.orEmpty()
       failure="CPU slice failed · "+step.optString("error","unknown")+
-       " · status "+step.optInt("status")
+       " · status "+step.optInt("status")+detail
+      PeanutsLogStore.error(failure)
       break
      }
      slices=step.optLong("slicesCompleted",slices+1)
@@ -4324,6 +4551,7 @@ private fun saveActivityLifecycleReport(){
     failure=error.message?:error.javaClass.simpleName
    }finally{
     keyBytes?.let{java.util.Arrays.fill(it,0.toByte())}
+    titleKeyBytes?.let{java.util.Arrays.fill(it,0.toByte())}
     if(handle>0L){
      val released=try{
       JSONObject(NativeVulkanProbe.stopAuthenticatedTitleSession(handle))
@@ -4373,6 +4601,7 @@ private fun saveActivityLifecycleReport(){
   }
   authenticatedTitleSessionStopButton.isEnabled=false
   thread(name="Peanuts-Title-Session-Release"){
+   runCatching{NativeVulkanProbe.handOffTitleSessionToRustShell(0L)}
    val result=try{
     JSONObject(NativeVulkanProbe.stopAuthenticatedTitleSession(handle))
    }catch(error:Exception){
@@ -4388,6 +4617,288 @@ private fun saveActivityLifecycleReport(){
       "Title session released · guest process memory and thread/TLS resources freed."
      else "Title session release failed · "+result.optString("error","unknown")
     }
+   }
+  }
+ }
+
+ private fun isSafeTurnipLibraryName(name:String):Boolean=
+  name.length in 4..128 &&
+   name.endsWith(".so") &&
+   !name.contains("/") &&
+   !name.contains("\\") &&
+   !name.contains("..") &&
+   name.all{it.isLetterOrDigit()||it=='.'||it=='_'||it=='-'}
+
+ private fun restoreSavedTurnipDriver(libraryName:String){
+  if(!isSafeTurnipLibraryName(libraryName)){
+   clearCustomTurnipSelection()
+   return
+  }
+  if(!NativeVulkanProbe.isLoaded){
+   turnipDriverStatus.text="Vulkan driver: native library not loaded; Turnip restore skipped."
+   return
+  }
+  val activeDir=java.io.File(filesDir,"turnip/active")
+  val driverFile=java.io.File(activeDir,libraryName)
+  if(!driverFile.isFile){
+   clearCustomTurnipSelection()
+   return
+  }
+  thread(name="Peanuts-Restore-Turnip"){
+   val result=try{
+    JSONObject(NativeVulkanProbe.activateCustomTurnipForShell(
+     activeDir.absolutePath,applicationInfo.nativeLibraryDir,libraryName))
+   }catch(error:Exception){
+    JSONObject().put("ok",false).put("reason",error.message?:error.javaClass.simpleName)
+   }
+   runOnUiThread{
+    if(isFinishing||isDestroyed)return@runOnUiThread
+    if(result.optBoolean("ok")){
+     turnipDriverStatus.text="Turnip armed for Rust shell: ${result.optString("driverName",libraryName)} (${result.optString("driverInfo")})"
+    }else{
+     turnipDriverStatus.text="Saved Turnip restore failed (${result.optString("stage",result.optString("reason","unknown"))}); using system Vulkan."
+    }
+   }
+  }
+ }
+
+ private fun clearCustomTurnipSelection(){
+  selectedTurnipLibraryName=""
+  getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+   .remove(TURNIP_LIB_NAME_KEY).apply()
+  if(NativeVulkanProbe.isLoaded){
+   runCatching{NativeVulkanProbe.clearCustomTurnipForShell()}
+  }
+  turnipDriverStatus.text="Vulkan driver: Android system default (Adreno 810)."
+ }
+
+ private fun installTurnipDriverFromUri(uri:Uri){
+  if(!NativeVulkanProbe.isLoaded){
+   turnipDriverStatus.text="Native runtime library is not loaded."
+   return
+  }
+  if(NativeVulkanProbe.activeTitleSessionHandle()>0L){
+   turnipDriverStatus.text="Stop the active title session before changing the Vulkan driver."
+   return
+  }
+  turnipDriverStatus.text="Importing Turnip driver package into app-private storage…"
+  thread(name="Peanuts-Install-Turnip"){
+   val maxDriverBytes=64L*1024L*1024L
+   val turnipRoot=java.io.File(filesDir,"turnip")
+   val stagingDir=java.io.File(turnipRoot,"staging")
+   val activeDir=java.io.File(turnipRoot,"active")
+   val outcome=try{
+    if(stagingDir.exists())stagingDir.deleteRecursively()
+    if(!stagingDir.mkdirs())throw IllegalStateException("Could not create private driver staging directory")
+    var detectedName=""
+    var metaLibraryName=""
+    var firstSoName=""
+    val docName=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use{cursor->
+     if(cursor.moveToFirst())cursor.getString(0).orEmpty() else ""
+    }.orEmpty()
+    if(docName.endsWith(".so",ignoreCase=true)){
+     val targetName=if(isSafeTurnipLibraryName(docName))docName else "libvulkan_freedreno.so"
+     val outFile=java.io.File(stagingDir,targetName)
+     var total=0L
+     val buf=ByteArray(16*1024)
+     contentResolver.openInputStream(uri)?.use{input->
+      java.io.FileOutputStream(outFile).use{out->
+       while(true){
+        val n=input.read(buf)
+        if(n<0)break
+        total+=n
+        if(total>maxDriverBytes)throw IllegalArgumentException("Turnip driver exceeds 64 MiB limit")
+        out.write(buf,0,n)
+       }
+      }
+     }?:throw IllegalStateException("Could not open selected Turnip driver file")
+     if(total<=0L)throw IllegalArgumentException("Selected Turnip driver file is empty")
+     firstSoName=targetName
+    }else{
+     var totalExtracted=0L
+     var entries=0
+     val buf=ByteArray(16*1024)
+     contentResolver.openInputStream(uri)?.use{raw->
+      java.util.zip.ZipInputStream(raw).use{zip->
+       while(true){
+        val entry=zip.nextEntry?:break
+        entries++
+        if(entries>64)throw IllegalArgumentException("Turnip zip contains too many entries")
+        if(entry.isDirectory){zip.closeEntry();continue}
+        val entryName=entry.name.replace('\\','/')
+        if(entryName.startsWith("/")||entryName.contains("..")){
+         throw IllegalArgumentException("Unsafe path in Turnip zip: $entryName")
+        }
+        val baseName=entryName.substringAfterLast('/')
+        if(baseName=="meta.json"||isSafeTurnipLibraryName(baseName)){
+         val outFile=java.io.File(stagingDir,baseName)
+         var entryBytes=0L
+         java.io.FileOutputStream(outFile).use{out->
+          while(true){
+           val n=zip.read(buf)
+           if(n<0)break
+           entryBytes+=n
+           totalExtracted+=n
+           if(entryBytes>maxDriverBytes||totalExtracted>maxDriverBytes){
+            throw IllegalArgumentException("Turnip zip exceeds 64 MiB uncompressed limit")
+           }
+           out.write(buf,0,n)
+          }
+         }
+         if(baseName=="meta.json"&&entryBytes in 1..65536){
+          val meta=JSONObject(outFile.readText(Charsets.UTF_8))
+          val cand=meta.optString("libraryName","")
+          if(isSafeTurnipLibraryName(cand))metaLibraryName=cand
+         }else if(isSafeTurnipLibraryName(baseName)&&firstSoName.isEmpty()){
+          firstSoName=baseName
+         }
+        }
+        zip.closeEntry()
+       }
+      }
+     }?:throw IllegalStateException("Could not open selected Turnip zip")
+    }
+    detectedName=when{
+     metaLibraryName.isNotEmpty()&&java.io.File(stagingDir,metaLibraryName).isFile->metaLibraryName
+     firstSoName.isNotEmpty()&&java.io.File(stagingDir,firstSoName).isFile->firstSoName
+     else->throw IllegalArgumentException("No valid .so Vulkan driver found inside selection")
+    }
+    if(activeDir.exists())activeDir.deleteRecursively()
+    if(!stagingDir.renameTo(activeDir))throw IllegalStateException("Could not commit extracted Turnip driver directory")
+    val probe=JSONObject(NativeVulkanProbe.activateCustomTurnipForShell(
+     activeDir.absolutePath,applicationInfo.nativeLibraryDir,detectedName))
+    probe.put("selectedLibraryName",detectedName)
+   }catch(error:Exception){
+    stagingDir.deleteRecursively()
+    JSONObject().put("ok",false).put("reason",error.message?:error.javaClass.simpleName)
+   }
+   runOnUiThread{
+    if(isFinishing||isDestroyed)return@runOnUiThread
+    if(outcome.optBoolean("ok")){
+     val lib=outcome.optString("selectedLibraryName")
+     selectedTurnipLibraryName=lib
+     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+      .putString(TURNIP_LIB_NAME_KEY,lib).apply()
+     val label=outcome.optString("driverName",lib)
+     val info=outcome.optString("driverInfo","")
+     turnipDriverStatus.text="Turnip active for Rust shell: $label ($info) · lib=$lib"
+    }else{
+     turnipDriverStatus.text="Turnip import failed: ${outcome.optString("stage",outcome.optString("reason","unknown"))} ${outcome.optString("reason","")}"
+    }
+   }
+  }
+ }
+
+ private fun launchGameFromLibrary(game:GameLibraryItem){
+  val uri=Uri.parse(game.uri)
+  selectedPackageUri=uri
+  selectedPackageDisplayName=game.displayName
+  selectedPackageSizeBytes=game.sizeBytes
+  selectedPackageFormat=normalizePackageFormat(game.format)
+  launchAuthenticatedTitleInRustShell()
+ }
+
+ private fun launchAuthenticatedTitleInRustShell(){
+  val packageUri=selectedPackageUri
+  val keysUri=selectedHeaderKeysUri
+  if(packageUri==null){
+   val msg="No game selected. Choose a game folder or .nsp package in Settings first."
+   authenticatedTitleSessionStatus.text=msg
+   showLaunchErrorDialog("Game File Missing",msg)
+   return
+  }
+  if(keysUri==null){
+   val msg="prod.keys is missing. Select your own prod.keys file in Settings before launching a game."
+   authenticatedTitleSessionStatus.text=msg
+   showLaunchErrorDialog("prod.keys Required",msg)
+   return
+  }
+  if(authenticatedTitleSessionWorker?.isAlive==true){
+   val msg="Stop the active diagnostic CPU session before launching the game."
+   authenticatedTitleSessionStatus.text=msg
+   showLaunchErrorDialog("Session Already Running",msg)
+   return
+  }
+  if(!NativeVulkanProbe.isLoaded){
+   val msg="Native runtime library failed to load: ${NativeVulkanProbe.loadFailure ?: "unknown linker error"}"
+   authenticatedTitleSessionStatus.text=msg
+   PeanutsLogStore.error(msg)
+   showLaunchErrorDialog("Native Runtime Unavailable",msg)
+   return
+  }
+  authenticatedTitleSessionStartButton.isEnabled=false
+  authenticatedTitleSessionStatus.text="Validating package and creating title session…"
+  PeanutsLogStore.info("Launching game '${selectedPackageDisplayName.ifBlank{packageUri.toString()}}' (format=$selectedPackageFormat, turnip=${selectedTurnipLibraryName.ifBlank{"system"}})")
+  val titleKeysUri=selectedTitleKeysUri
+  thread(name="Peanuts-Launch-Rust-Shell"){
+   var prodKeys:ByteArray?=null
+   var titleKeys:ByteArray?=null
+   var createdHandle=0L
+   val errorMsg=try{
+    val existing=NativeVulkanProbe.activeTitleSessionHandle()
+    if(existing>0L)throw IllegalStateException("Another title session ($existing) is already active. Stop it before launching a new game.")
+    // Validate format on the worker thread so restored or folder-scanned items work reliably.
+    val detected=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
+     JSONObject(NativeVulkanProbe.validateSwitchPackageFileDescriptor(descriptor.fd))
+    }?:throw IllegalStateException("Could not open the selected game document for reading. Re-select it in Settings if storage permission expired.")
+    if(!detected.optBoolean("ok")){
+     val reason=detected.optString("detail",detected.optString("error","unsupportedPackageFormat"))
+     throw IllegalStateException("Package validation rejected this file: $reason")
+    }
+    val normFmt=normalizePackageFormat(detected.optString("format","unknown"))
+    selectedPackageFormat=normFmt
+    if(normFmt!="PFS0"&&normFmt!="XCI"){
+     throw IllegalStateException("Detected unsupported package format '$normFmt'. Select a valid NSP/PFS0 or XCI.")
+    }
+    prodKeys=readBoundedKeyDocument(keysUri,1024*1024)
+    if(titleKeysUri!=null){
+     titleKeys=readBoundedKeyDocument(titleKeysUri,1024*1024)
+    }
+    val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
+     val memorySample=AndroidHostProfile.collect(applicationContext)
+     JSONObject(createAuthenticatedSessionForFormat(
+      descriptor.fd,normFmt,prodKeys!!,titleKeys,memorySample))
+    }?:throw IllegalStateException("Could not open the selected NSP package descriptor.")
+    if(!created.optBoolean("ok")){
+     val code=created.optString("error","unknown")
+     val status=created.optInt("status")
+     val detail=created.optString("detail","")
+     throw IllegalStateException(buildString{
+      append("Title load failed ($code, status $status)")
+      if(detail.isNotBlank())append(": ").append(detail)
+     })
+    }
+    createdHandle=created.optString("sessionHandle","0").toLongOrNull()
+     ?:created.optLong("sessionHandle",0L)
+    if(createdHandle<=0L)throw IllegalStateException("Rust returned an invalid session handle ($createdHandle).")
+    NativeVulkanProbe.handOffTitleSessionToRustShell(createdHandle)
+    authenticatedTitleSessionHandle=createdHandle
+    ""
+   }catch(error:Exception){
+    if(createdHandle>0L){
+     runCatching{NativeVulkanProbe.handOffTitleSessionToRustShell(0L)}
+     runCatching{NativeVulkanProbe.stopAuthenticatedTitleSession(createdHandle)}
+     authenticatedTitleSessionHandle=0L
+    }
+    error.message?:error.javaClass.simpleName
+   }finally{
+    prodKeys?.let{java.util.Arrays.fill(it,0.toByte())}
+    titleKeys?.let{java.util.Arrays.fill(it,0.toByte())}
+   }
+   runOnUiThread{
+    if(isFinishing||isDestroyed)return@runOnUiThread
+    if(errorMsg.isEmpty()&&createdHandle>0L){
+     authenticatedTitleSessionStopButton.isEnabled=true
+     authenticatedTitleSessionStatus.text="Running session $createdHandle in Rust shell (16:9 Vulkan + AAudio)."
+     PeanutsLogStore.info("Handed session $createdHandle to PeanutsGameActivity")
+     startActivity(Intent(this@MainActivity,PeanutsGameActivity::class.java))
+    }else{
+     authenticatedTitleSessionStartButton.isEnabled=true
+     authenticatedTitleSessionStatus.text="Launch error: $errorMsg"
+     PeanutsLogStore.error("Game launch failed: $errorMsg")
+     showLaunchErrorDialog("Game Failed to Launch",errorMsg)
+    }
+    refreshSwitchHome()
    }
   }
  }
@@ -4488,6 +4999,87 @@ private fun saveActivityLifecycleReport(){
  @Deprecated("Deprecated in Android API 30; retained for compatibility with the app's current Activity structure")
  override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
   super.onActivityResult(requestCode,resultCode,data)
+  if(requestCode==9066&&resultCode==RESULT_OK&&data?.data!=null){
+   installTurnipDriverFromUri(data.data!!)
+   return
+  }
+  if(requestCode==9067&&resultCode==RESULT_OK&&data?.data!=null){
+   val uri=data.data!!
+   val hasRead=(data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0
+   var persisted=false
+   if(hasRead){
+    runCatching{
+     contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
+     persisted=true
+    }
+   }
+   selectedTitleKeysUri=uri
+   val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
+   if(persisted)prefs.edit().putString(TITLE_KEY_URI_KEY,uri.toString()).apply()
+   else prefs.edit().remove(TITLE_KEY_URI_KEY).apply()
+   titleKeysSelectionStatus.text=if(persisted)"title.keys selected and persisted (URI only; raw keys are never stored)." else "title.keys selected for this session only."
+   PeanutsLogStore.info("Selected title.keys (persisted=$persisted)")
+   refreshSwitchHome()
+   return
+  }
+  if(requestCode==9068&&resultCode==RESULT_OK&&data?.data!=null){
+   val treeUri=data.data!!
+   runCatching{
+    contentResolver.takePersistableUriPermission(treeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
+   }
+   gameLibraryTreeUri=treeUri
+   getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().putString(GAME_FOLDER_URI_KEY,treeUri.toString()).apply()
+   PeanutsLogStore.info("Selected game library folder: $treeUri")
+   scanGameLibraryFolderAsync(treeUri)
+   return
+  }
+  if((requestCode==9070||requestCode==9071)&&resultCode==RESULT_OK&&data?.data!=null){
+   val treeUri=data.data!!
+   runCatching{contentResolver.takePersistableUriPermission(treeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION)}
+   val isUpdates=requestCode==9070
+   if(isUpdates){
+    updateLibraryTreeUri=treeUri
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().putString(UPDATE_FOLDER_URI_KEY,treeUri.toString()).apply()
+   }else{
+    dlcLibraryTreeUri=treeUri
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().putString(DLC_FOLDER_URI_KEY,treeUri.toString()).apply()
+   }
+   PeanutsLogStore.info("Selected ${if(isUpdates)"updates" else "DLC"} folder: $treeUri")
+   scanGameLibraryFoldersAsync()
+   return
+  }
+  if(requestCode==9069&&resultCode==RESULT_OK&&data?.data!=null){
+   val outUri=data.data!!
+   thread(name="Peanuts-Export-Logs"){
+    val okMsg=try{
+     val content=PeanutsLogStore.buildStructuredExport(
+      context=applicationContext,
+      deviceSummary=switchDeviceSummary,
+      requiredFilesSummary=buildRequiredFilesSummary(),
+      latestTestReportJson=latestUnifiedDiagnosticJson,
+      latestTestSummaryText=latestSettingsTestSummary,
+      refreshRateHz=selectedRefreshRateHz,
+      displaySize=switchDisplaySize,
+      turnipName=selectedTurnipLibraryName,
+      audioMuted=audioMutedPref,
+      touchControlsEnabled=touchControlsPref,
+     )
+     contentResolver.openOutputStream(outUri)?.use{out->
+      out.write(content.toByteArray(Charsets.UTF_8))
+      out.flush()
+     }?:throw IllegalStateException("Could not open selected log file destination.")
+     "Logs exported successfully (${content.length} bytes)."
+    }catch(error:Throwable){
+     PeanutsLogStore.error("Log export failed",error)
+     "Log export failed: ${error.message ?: error.javaClass.simpleName}"
+    }
+    runOnUiThread{
+     exportLogStatus=okMsg
+     refreshSwitchHome()
+    }
+   }
+   return
+  }
   if(requestCode==9061&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
    // Older app versions may have persisted a document without checking its
    // NSP/XCI signature. Never reuse that URI when this run's picker is cancelled.
@@ -4533,7 +5125,11 @@ private fun saveActivityLifecycleReport(){
     packageSelectionStatus.text="Package selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
    }
    selectedPackageUri=uri
-   selectedPackageFormat=validation.optString("format","unknown")
+   selectedPackageFormat=normalizePackageFormat(validation.optString("format","unknown"))
+   val meta=queryDocumentMeta(uri)
+   selectedPackageDisplayName=meta.first
+   selectedPackageSizeBytes=meta.second
+   PeanutsLogStore.info("Selected game package '$selectedPackageDisplayName' (format=$selectedPackageFormat, bytes=$selectedPackageSizeBytes)")
    skipSavedPackageForUnifiedRun=false
    packageRestorePermissionLost=false
    val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
@@ -6407,7 +7003,47 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    }
   }
  }
+ private fun buildSwitchHomeState()=SwitchHomeState(
+  games=buildCurrentGamesList(),
+  activeGameUri=selectedPackageUri?.toString().orEmpty(),
+  packageSelected=selectedPackageUri!=null,
+  packageFormat=selectedPackageFormat,
+  prodKeysSelected=selectedHeaderKeysUri!=null,
+  titleKeysSelected=selectedTitleKeysUri!=null,
+  gameFolderLabel=gameFolderLabel,
+  customTurnipName=selectedTurnipLibraryName,
+  nativeLoaded=NativeVulkanProbe.isLoaded,
+  sessionActive=authenticatedTitleSessionHandle!=0L,
+  audioMuted=audioMutedPref,
+  touchControlsEnabled=touchControlsPref,
+  packageSummary=packageSelectionStatus.text?.toString().orEmpty(),
+  prodKeysSummary=headerKeysSelectionStatus.text?.toString().orEmpty(),
+  titleKeysSummary=titleKeysSelectionStatus.text?.toString().orEmpty(),
+  turnipSummary=turnipDriverStatus.text?.toString().orEmpty(),
+  sessionSummary=authenticatedTitleSessionStatus.text?.toString().orEmpty(),
+  consoleSummary=unifiedStatus.text?.toString().orEmpty(),
+  testSummaryText=latestSettingsTestSummary,
+  testRunning=fullDiagnosticSuiteRunning,
+  exportLogStatus=exportLogStatus,
+  deviceSummary=switchDeviceSummary,
+  appVersion="Peanuts Atmosphere · ${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+  updatesDlcSummary=updatesDlcSummary,
+ )
+ private fun scheduleSwitchHomeRefresh(){
+  if(switchRefreshPending.compareAndSet(false,true)){
+   monitor.post{
+    switchRefreshPending.set(false)
+    refreshSwitchHome()
+   }
+  }
+ }
+ private fun refreshSwitchHome(){
+  if(!isFinishing&&!isDestroyed){
+   switchHomeView?.updateState(buildSwitchHomeState())
+  }
+ }
  override fun onPause(){
+  switchHomeView?.stopAnimations()
   if(phase091mActive&&(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_PENDING"||phase091mStage=="RECOVERY_RUNNING"||phase091mStage=="IN_FLIGHT_RENDERER_OBSERVED")){
    automationCancelRequested=true
    if(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_RUNNING")NativeVulkanProbe.stopSurface()
@@ -6468,8 +7104,57 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    phase091jStartLatch?.countDown()
   }
  }
+ override fun onWindowFocusChanged(hasFocus:Boolean){
+  super.onWindowFocusChanged(hasFocus)
+  if(hasFocus)applyImmersiveMode()
+ }
+ @Suppress("DEPRECATION")
+ private fun applyImmersiveMode(){
+  runCatching{
+   if(android.os.Build.VERSION.SDK_INT>=android.os.Build.VERSION_CODES.R){
+    window.setDecorFitsSystemWindows(false)
+    window.insetsController?.let{ctl->
+     ctl.hide(android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars())
+     ctl.systemBarsBehavior=android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+   }else{
+    window.decorView.systemUiVisibility=(
+     android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+      or android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+      or android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+      or android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+      or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+      or android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+    )
+   }
+  }
+ }
  override fun onResume(){
   super.onResume()
+  applyImmersiveMode()
+  if(NativeVulkanProbe.isLoaded&&authenticatedTitleSessionWorker?.isAlive!=true){
+   val active=runCatching{NativeVulkanProbe.activeTitleSessionHandle()}.getOrDefault(0L)
+   if(authenticatedTitleSessionHandle!=0L&&active==0L){
+    authenticatedTitleSessionHandle=0L
+    authenticatedTitleSessionStartButton.isEnabled=true
+    authenticatedTitleSessionStopButton.isEnabled=false
+    val shellStatus=runCatching{JSONObject(NativeVulkanProbe.getRustShellStatus())}.getOrNull()
+    val exitReason=shellStatus?.optString("exitReason","").orEmpty()
+    val lastErr=shellStatus?.optString("lastError","").orEmpty()
+    val msg=when{
+     exitReason.isNotBlank()->exitReason
+     lastErr.isNotBlank()->"Game session ended with error: $lastErr"
+     else->"Game session exited cleanly."
+    }
+    authenticatedTitleSessionStatus.text=msg
+    PeanutsLogStore.info("Returned from game shell: $msg")
+    if(msg.contains("fault",true)||msg.contains("failed",true)||msg.contains("error",true)){
+     showLaunchErrorDialog("Game Session Ended",msg)
+    }
+   }
+  }
+  switchHomeView?.startAnimations()
+  refreshSwitchHome()
   val phase093gPrefs=getSharedPreferences(PHASE093G_PREFS,MODE_PRIVATE)
   if(phase093gPrefs.getBoolean(PHASE093G_PENDING_KEY,false)){
    phase093gReportPollAttempts=0
@@ -6536,12 +7221,279 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   durationStopper?.let{monitor.removeCallbacks(it)}
   titleInputManager?.unregisterInputDeviceListener(titleInputDeviceListener)
   titleInputManager=null
+  switchHomeView?.stopAnimations()
+  switchHomeView=null
   super.onDestroy()
  }
+ @Deprecated("Deprecated in API 33")
+ override fun onBackPressed(){
+  if(switchHomeView?.handleBackPressed()==true)return
+  super.onBackPressed()
+ }
+
+ private fun normalizePackageFormat(raw:String):String{
+  val up=raw.trim().uppercase(Locale.US)
+  return if(up=="NSP"||up=="PFS0")"PFS0" else up.ifBlank{"unknown"}
+ }
+
+ private fun queryDocumentMeta(uri:Uri):Pair<String,Long>{
+  var name=""
+  var size=0L
+  runCatching{
+   contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE),null,null,null)?.use{c->
+    if(c.moveToFirst()){
+     val ni=c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+     val si=c.getColumnIndex(OpenableColumns.SIZE)
+     if(ni>=0)name=c.getString(ni).orEmpty()
+     if(si>=0&&!c.isNull(si))size=c.getLong(si)
+    }
+   }
+  }
+  if(name.isBlank()){
+   name=uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':').orEmpty().ifBlank{"Switch Title"}
+  }
+  return name.removeSuffix(".nsp").removeSuffix(".NSP").removeSuffix(".xci").removeSuffix(".XCI") to size
+ }
+
+ private fun revalidateRestoredPackageAsync(uri:Uri){
+  if(!NativeVulkanProbe.isLoaded)return
+  thread(name="Peanuts-Revalidate-Package"){
+   val detected=runCatching{
+    contentResolver.openFileDescriptor(uri,"r")?.use{d->
+     val j=JSONObject(NativeVulkanProbe.validateSwitchPackageFileDescriptor(d.fd))
+     if(j.optBoolean("ok"))normalizePackageFormat(j.optString("format","unknown")) else "unknown"
+    }?:"unknown"
+   }.getOrDefault("unknown")
+   if(detected!="unknown"){
+    selectedPackageFormat=detected
+    PeanutsLogStore.info("Restored package format verified as $detected")
+    runOnUiThread{refreshSwitchHome()}
+   }
+  }
+ }
+
+ private data class ScannedPackage(
+  val uri:String,
+  val rawStem:String,
+  val cleanName:String,
+  val format:String,
+  val sizeBytes:Long,
+  val titleId:Long?,
+  val baseId:Long?,
+  val version:Long?,
+  val kind:String, // BASE, UPDATE, DLC
+ )
+
+ private fun parseTitlePackageMeta(uri:String,filename:String,format:String,sizeBytes:Long):ScannedPackage{
+  val stem=filename.substringBeforeLast('.')
+  val tidRegex=Regex("\\[([0-9A-Fa-f]{16})\\]")
+  val verRegex=Regex("\\[[vV](\\d+)\\]")
+  val tidHex=tidRegex.find(stem)?.groupValues?.get(1)
+  val tid=tidHex?.toULongOrNull(16)?.toLong()
+  val ver=verRegex.find(stem)?.groupValues?.get(1)?.toLongOrNull()
+  val clean=stem.replace(tidRegex,"").replace(verRegex,"").replace(Regex("\\s+")," ").trim().ifBlank{stem.trim()}
+  val offset=if(tid!=null)(tid and 0x1FFFL) else 0L
+  val kind=when{
+   tid==null->"BASE"
+   offset==0x0800L->"UPDATE"
+   offset>=0x1000L->"DLC"
+   else->"BASE"
+  }
+  val baseId=if(tid!=null)(tid and 0x1FFFL.inv()) else null
+  return ScannedPackage(uri,stem,clean,format,sizeBytes,tid,baseId,ver,kind)
+ }
+
+ private fun scanGameLibraryFolderAsync(treeUri:Uri){
+  // Compatibility entry point for existing callers; index all selected roots together.
+  scanGameLibraryFoldersAsync()
+ }
+
+ private fun openLibraryFolderPicker(requestCode:Int,label:String){
+  val picker=Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply{
+   addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+  }
+  runCatching{startActivityForResult(picker,requestCode)}.onFailure{err->
+   showLaunchErrorDialog("Could Not Open $label Folder Picker",err.message?:err.javaClass.simpleName)
+  }
+ }
+
+ private fun restoreLibraryTreeUri(prefs:android.content.SharedPreferences,key:String):Uri?{
+  val saved=prefs.getString(key,null)?:return null
+  val uri=Uri.parse(saved)
+  return if(contentResolver.persistedUriPermissions.any{it.uri==uri&&it.isReadPermission})uri else{
+   prefs.edit().remove(key).apply()
+   null
+  }
+ }
+
+ private fun scanGameLibraryFoldersAsync(){
+  thread(name="Peanuts-Scan-Library"){
+   val raw=mutableListOf<ScannedPackage>()
+   val sources=listOfNotNull(
+    gameLibraryTreeUri?.let{it to "GAMES"},
+    updateLibraryTreeUri?.let{it to "UPDATES"},
+    dlcLibraryTreeUri?.let{it to "DLC"},
+   )
+   val folderLabels=mutableListOf<String>()
+   sources.forEach{(treeUri,role)->
+    val label=treeUri.lastPathSegment?.substringAfterLast(':').orEmpty().ifBlank{role.lowercase(Locale.US)}
+    folderLabels+= "$role: $label"
+    runCatching{
+     val rootId=DocumentsContract.getTreeDocumentId(treeUri)
+     val childrenUri=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,rootId)
+     val proj=arrayOf(
+      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+      DocumentsContract.Document.COLUMN_SIZE,
+      DocumentsContract.Document.COLUMN_MIME_TYPE,
+     )
+     contentResolver.query(childrenUri,proj,null,null,null)?.use{cursor->
+      while(cursor.moveToNext()){
+       val docId=cursor.getString(0)?:continue
+       val name=cursor.getString(1)?:continue
+       val size=if(cursor.isNull(2))0L else cursor.getLong(2)
+       val lower=name.lowercase(Locale.US)
+       if(lower.endsWith(".nsp")||lower.endsWith(".xci")){
+        val docUri=DocumentsContract.buildDocumentUriUsingTree(treeUri,docId)
+        val fmt=if(lower.endsWith(".xci"))"XCI" else "NSP"
+        val parsed=parseTitlePackageMeta(docUri.toString(),name,fmt,size)
+        // Filename Title IDs win; folder role is only a fallback. Authenticated
+        // binary CNMT identity must be checked before content is applied.
+        val roleKind=when(role){"UPDATES"->"UPDATE";"DLC"->"DLC";else->"BASE"}
+        raw+=if(parsed.titleId==null&&role!="GAMES")parsed.copy(kind=roleKind) else parsed
+       }
+      }
+     }
+    }.onFailure{err->PeanutsLogStore.error("Failed scanning $role library folder $treeUri",err)}
+   }
+   val bases=LinkedHashMap<Long,ScannedPackage>()
+   val standalone=mutableListOf<ScannedPackage>()
+   val updatesByBase=mutableMapOf<Long,MutableList<ScannedPackage>>()
+   val dlcByBase=mutableMapOf<Long,MutableList<ScannedPackage>>()
+   var orphanedUpdates=0
+   var orphanedDlc=0
+   raw.forEach{pkg->
+    when(pkg.kind){
+     "BASE"->{val bid=pkg.baseId;if(bid!=null){if(!bases.containsKey(bid))bases[bid]=pkg}else standalone+=pkg}
+     "UPDATE"->{val bid=pkg.baseId;if(bid!=null)updatesByBase.getOrPut(bid){mutableListOf()}+=pkg else orphanedUpdates++}
+     "DLC"->{val bid=pkg.baseId;if(bid!=null)dlcByBase.getOrPut(bid){mutableListOf()}+=pkg else orphanedDlc++}
+    }
+   }
+   val grouped=mutableListOf<GameLibraryItem>()
+   var totalUpdates=0
+   var totalDlc=0
+   bases.forEach{(bid,base)->
+    val upds=updatesByBase[bid].orEmpty().sortedBy{it.version?:0L}
+    val dlcs=dlcByBase[bid].orEmpty().distinctBy{it.titleId}
+    totalUpdates+=upds.size
+    totalDlc+=dlcs.size
+    val latestVer=upds.lastOrNull()?.version?.let{"v$it"}.orEmpty()
+    grouped+=GameLibraryItem(
+     uri=base.uri,displayName=base.cleanName,format=base.format,sizeBytes=base.sizeBytes,
+     fromFolder=true,titleId=base.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
+     versionTag=base.version?.let{"v$it"}.orEmpty(),updateCount=upds.size,
+     latestUpdateLabel=latestVer,dlcCount=dlcs.size,
+    )
+   }
+   updatesByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedUpdates+=updatesByBase[it]?.size?:0}
+   dlcByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedDlc+=dlcByBase[it]?.size?:0}
+   standalone.forEach{pkg->grouped+=GameLibraryItem(uri=pkg.uri,displayName=pkg.cleanName,format=pkg.format,sizeBytes=pkg.sizeBytes,fromFolder=true)}
+   val deduped=LinkedHashMap<String,GameLibraryItem>()
+   grouped.sortedBy{it.displayName.lowercase(Locale.US)}.forEach{item->
+    val sig="${item.displayName.lowercase(Locale.US)}|${item.format}|${item.sizeBytes}"
+    if(!deduped.containsKey(sig))deduped[sig]=item
+   }
+   val found=deduped.values.toList()
+   updatesDlcSummary=buildString{
+    append("Indexed: $totalUpdates update package(s), $totalDlc distinct DLC title(s)")
+    if(orphanedUpdates>0||orphanedDlc>0)append(" · unpaired: $orphanedUpdates update(s), $orphanedDlc DLC package(s)")
+    if(folderLabels.isNotEmpty())append("\nFolders: ${folderLabels.joinToString(" · ")}")
+    append("\nGrouping uses Title ID tags as provisional metadata. Authenticated binary CNMT identity must be checked before applying content.")
+    append("\nUpdates are catalogued but not applied; DLC is catalogued but not mounted or exposed through aoc:u yet.")
+   }
+   gameFolderLabel=gameLibraryTreeUri?.let{uri->"Games: "+(uri.lastPathSegment?.substringAfterLast(':')?: "Selected Folder")}.orEmpty()
+   folderGames=found
+   PeanutsLogStore.info("Scanned library roots ${sources.size}: ${found.size} base game(s), $totalUpdates update(s), $totalDlc DLC")
+   runOnUiThread{refreshSwitchHome()}
+  }
+ }
+
+ private fun buildCurrentGamesList():List<GameLibraryItem>{
+  val byUri=LinkedHashSet<String>()
+  val bySignature=LinkedHashSet<String>()
+  val result=mutableListOf<GameLibraryItem>()
+  fun addUnique(item:GameLibraryItem){
+   val sig="${item.displayName.lowercase(Locale.US)}|${item.format.uppercase(Locale.US)}|${item.sizeBytes}"
+   if(byUri.contains(item.uri)||bySignature.contains(sig))return
+   byUri+=item.uri
+   bySignature+=sig
+   result+=item
+  }
+  folderGames.forEach{addUnique(it)}
+  selectedPackageUri?.let{uri->
+   val fmt=if(selectedPackageFormat=="PFS0")"NSP" else selectedPackageFormat.uppercase(Locale.US)
+   val safeFmt=if(fmt=="UNKNOWN")"NSP" else fmt
+   val parsed=parseTitlePackageMeta(uri.toString(),selectedPackageDisplayName.ifBlank{"Selected Title"}+"."+safeFmt.lowercase(Locale.US),safeFmt,selectedPackageSizeBytes)
+   if(parsed.kind=="BASE"){
+    addUnique(
+     GameLibraryItem(
+      uri=uri.toString(),
+      displayName=parsed.cleanName,
+      format=safeFmt,
+      sizeBytes=selectedPackageSizeBytes,
+      fromFolder=false,
+      titleId=parsed.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
+      versionTag=parsed.version?.let{"v$it"}.orEmpty(),
+     )
+    )
+   }
+  }
+  return result
+ }
+
+ private fun buildRequiredFilesSummary():String=buildString{
+  appendLine("Game Folder: ${if(gameFolderLabel.isBlank())"MISSING" else gameFolderLabel}")
+  appendLine("Single Package: ${if(selectedPackageUri==null)"MISSING" else "$selectedPackageDisplayName ($selectedPackageFormat)"}")
+  appendLine("prod.keys: ${if(selectedHeaderKeysUri==null)"MISSING" else "LOADED (URI persisted; raw keys wiped)"}")
+  appendLine("title.keys: ${if(selectedTitleKeysUri==null)"OPTIONAL / NOT SET" else "LOADED"}")
+  appendLine("Turnip Driver: ${if(selectedTurnipLibraryName.isBlank())"System Vulkan" else selectedTurnipLibraryName}")
+  appendLine("Updates & DLC: ${updatesDlcSummary.replace('\n',' ')}")
+  appendLine("Firmware / Shared Fonts: NOT LOADED (pure-Rust core synthesizes system version 17.0.0)")
+ }
+
+ private fun showLaunchErrorDialog(title:String,message:String){
+  if(isFinishing||isDestroyed)return
+  AlertDialog.Builder(this)
+   .setTitle(title)
+   .setMessage(message)
+   .setPositiveButton("Open Settings"){_,_->switchHomeView?.showOverlay(org.peanuts.atmosphere.ui.OverlayMode.SETTINGS)}
+   .setNeutralButton("Export Logs"){_,_->beginExportLogs()}
+   .setNegativeButton("Close",null)
+   .show()
+ }
+
+ private fun beginExportLogs(){
+  val stamp=SimpleDateFormat("yyyyMMdd-HHmmss",Locale.US).format(Date())
+  val intent=Intent(Intent.ACTION_CREATE_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE)
+   type="text/plain"
+   putExtra(Intent.EXTRA_TITLE,"peanuts-a059-logs-$stamp.log")
+  }
+  runCatching{startActivityForResult(intent,9069)}.onFailure{err->
+   exportLogStatus="Could not open file saver: ${err.message ?: err.javaClass.simpleName}"
+   refreshSwitchHome()
+  }
+ }
+
  companion object {
   private const val PACKAGE_SELECTION_PREFS="peanuts.package-selection"
   private const val PACKAGE_SELECTION_URI_KEY="selected_document_uri"
   private const val HEADER_KEY_URI_KEY="selected_header_keys_document_uri"
+  private const val TITLE_KEY_URI_KEY="selected_title_keys_document_uri"
+  private const val GAME_FOLDER_URI_KEY="selected_game_folder_tree_uri"
+  private const val UPDATE_FOLDER_URI_KEY="selected_update_folder_tree_uri"
+  private const val DLC_FOLDER_URI_KEY="selected_dlc_folder_tree_uri"
+  private const val TURNIP_LIB_NAME_KEY="selected_turnip_library_name"
   private const val PACKAGE_PERMISSION_TEST_KEY="permission_revocation_test_pending"
   private const val PHASE091K_STATE_KEY="peanuts.phase091k.state"
   private const val PHASE091L_PREFS="peanuts.phase091l.process"

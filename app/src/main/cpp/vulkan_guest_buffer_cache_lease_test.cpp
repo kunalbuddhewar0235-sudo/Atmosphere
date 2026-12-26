@@ -137,6 +137,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
     titleALease.reset();
     titleBHitLease.reset();
     titleBLease.reset();
+    namespaceInvalidated = 0;
+    if (!cache->invalidateAllocation(secondTitleIdentity, namespaceInvalidated, error) ||
+        namespaceInvalidated != 1) {
+        return finish(leaseReport(false, "titleNamespaceInvalidationCleanup", error.c_str()));
+    }
     cache->collect(0);
     if (cache->liveCount() != 0 || cache->retiredCount() != 0) {
         return finish(leaseReport(false, "titleNamespaceInvalidationCleanup"));
