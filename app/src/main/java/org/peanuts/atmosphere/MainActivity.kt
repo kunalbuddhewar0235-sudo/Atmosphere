@@ -961,6 +961,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState)
+  requestHighRefreshRateForUi()
   PeanutsLogStore.installCrashHandler(this)
   PeanutsLogStore.info("MainActivity.onCreate (Android ${android.os.Build.VERSION.RELEASE} API ${android.os.Build.VERSION.SDK_INT}, ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL})")
   val gamePrefs=getSharedPreferences(PeanutsGameActivity.PREFS_GAME_UI,MODE_PRIVATE)
@@ -7171,6 +7172,24 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
   if(holder===expectedSurfaceDestroyedHolder)expectedSurfaceDestroyedLatch?.countDown()
  }
+ private fun requestHighRefreshRateForUi(){
+  if(android.os.Build.VERSION.SDK_INT<android.os.Build.VERSION_CODES.M)return
+  val maximumRefreshRate=runCatching{
+   windowManager.defaultDisplay.supportedModes.maxOfOrNull{it.refreshRate}
+    ?:windowManager.defaultDisplay.refreshRate
+  }.getOrDefault(60f)
+  val requestedRefreshRate=if(maximumRefreshRate>=119f)120f else maximumRefreshRate
+  if(requestedRefreshRate>60f){
+   runCatching{
+    val attributes=window.attributes
+    attributes.preferredRefreshRate=requestedRefreshRate
+    window.attributes=attributes
+   }.onFailure{error->
+    PeanutsLogStore.info("Display refresh preference unavailable: ${error.javaClass.simpleName}")
+   }
+  }
+ }
+
  override fun onTrimMemory(level:Int){
   super.onTrimMemory(level)
   // Trim on RUNNING_LOW / RUNNING_CRITICAL as well as background pressure.
@@ -7260,6 +7279,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
  }
  override fun onPause(){
+  switchHomeView?.releaseTransientUiResources()
   switchHomeView?.stopAnimations()
   if(phase091mActive&&(phase091mStage=="RENDERING_FOR_KILL"||phase091mStage=="RECOVERY_PENDING"||phase091mStage=="RECOVERY_RUNNING"||phase091mStage=="IN_FLIGHT_RENDERER_OBSERVED")){
    automationCancelRequested=true
@@ -7348,6 +7368,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  }
  override fun onResume(){
   super.onResume()
+  requestHighRefreshRateForUi()
   applyImmersiveMode()
   if(NativeVulkanProbe.isLoaded&&authenticatedTitleSessionWorker?.isAlive!=true){
    val active=runCatching{NativeVulkanProbe.activeTitleSessionHandle()}.getOrDefault(0L)

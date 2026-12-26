@@ -8,8 +8,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Paint
@@ -28,6 +31,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.text.format.DateFormat
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -43,6 +47,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.util.Date
+import java.util.WeakHashMap
 import kotlin.math.abs
 
 /**
@@ -443,6 +448,12 @@ class SwitchHomeView(
     private var safeRightPx = 0
     private var safeTopPx = 0
     private var safeBottomPx = 0
+    private var settingsBackdropBitmap: Bitmap? = null
+    private val springCallbacks = WeakHashMap<View, Choreographer.FrameCallback>()
+    private val settingsBackdrop = ImageView(activity).apply {
+        visibility = View.GONE
+        scaleType = ImageView.ScaleType.FIT_XY
+    }
 
     private val stageContainer = object : FrameLayout(activity) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -490,6 +501,7 @@ class SwitchHomeView(
         buildHomeLayout()
         buildSettingsOverlay()
         stageContainer.addView(homeContainer, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        stageContainer.addView(settingsBackdrop, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         stageContainer.addView(settingsOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         stageContainer.addView(consoleOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         stageContainer.addView(diagnosticsOverlay, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -1344,7 +1356,102 @@ class SwitchHomeView(
         return wrapper
     }
 
+    private fun captureSettingsBackdrop() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+            || stageContainer.width <= 0 || stageContainer.height <= 0) {
+            releaseSettingsBackdrop()
+            return
+        }
+        val source = when {
+            homeContainer.visibility == View.VISIBLE -> homeContainer
+            consoleOverlay.visibility == View.VISIBLE -> consoleOverlay
+            diagnosticsOverlay.visibility == View.VISIBLE -> diagnosticsOverlay
+            else -> homeContainer
+        }
+        val bitmapWidth = (stageContainer.width / 4).coerceAtLeast(1)
+        val bitmapHeight = (stageContainer.height / 4).coerceAtLeast(1)
+        val bitmap = runCatching {
+            Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
+        }.getOrNull() ?: run {
+            releaseSettingsBackdrop()
+            return
+        }
+        runCatching {
+            val canvas = Canvas(bitmap)
+            canvas.scale(
+                bitmapWidth.toFloat() / stageContainer.width,
+                bitmapHeight.toFloat() / stageContainer.height,
+            )
+            source.draw(canvas)
+        }.onFailure {
+            bitmap.recycle()
+            releaseSettingsBackdrop()
+            return
+        }
+        settingsBackdropBitmap?.recycle()
+        settingsBackdropBitmap = bitmap
+        settingsBackdrop.setImageBitmap(bitmap)
+        settingsBackdrop.setRenderEffect(
+            RenderEffect.createBlurEffect(6f, 6f, Shader.TileMode.CLAMP),
+        )
+        settingsBackdrop.visibility = View.VISIBLE
+    }
+
+    private fun releaseSettingsBackdrop() {
+        settingsBackdrop.visibility = View.GONE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            settingsBackdrop.setRenderEffect(null)
+        }
+        settingsBackdrop.setImageDrawable(null)
+        settingsBackdropBitmap?.recycle()
+        settingsBackdropBitmap = null
+    }
+
+    fun releaseTransientUiResources() {
+        releaseSettingsBackdrop()
+        springCallbacks.values.forEach { Choreographer.getInstance().removeFrameCallback(it) }
+        springCallbacks.clear()
+    }
+
+    private fun animateScaleSpring(view: View, target: Float) {
+        val choreographer = Choreographer.getInstance()
+        springCallbacks.remove(view)?.let(choreographer::removeFrameCallback)
+        view.animate().cancel()
+        var scale = view.scaleX
+        var velocity = 0f
+        var previousFrameNanos = 0L
+        lateinit var callback: Choreographer.FrameCallback
+        callback = Choreographer.FrameCallback { frameTimeNanos ->
+            val deltaSeconds = if (previousFrameNanos == 0L) {
+                1f / 120f
+            } else {
+                ((frameTimeNanos - previousFrameNanos) / 1_000_000_000.0)
+                    .toFloat().coerceIn(1f / 240f, 1f / 30f)
+            }
+            previousFrameNanos = frameTimeNanos
+            val acceleration = (target - scale) * 560f - velocity * 40f
+            velocity += acceleration * deltaSeconds
+            scale += velocity * deltaSeconds
+            view.scaleX = scale
+            view.scaleY = scale
+            if (abs(target - scale) < 0.001f && abs(velocity) < 0.01f) {
+                view.scaleX = target
+                view.scaleY = target
+                springCallbacks.remove(view)
+            } else {
+                choreographer.postFrameCallback(callback)
+            }
+        }
+        springCallbacks[view] = callback
+        choreographer.postFrameCallback(callback)
+    }
+
     fun showOverlay(mode: OverlayMode) {
+        if (mode == OverlayMode.SETTINGS) {
+            captureSettingsBackdrop()
+        } else {
+            releaseSettingsBackdrop()
+        }
         overlayMode = mode
         homeContainer.visibility = if (mode == OverlayMode.NONE) View.VISIBLE else View.GONE
         settingsOverlay.visibility = if (mode == OverlayMode.SETTINGS) View.VISIBLE else View.GONE
@@ -1499,7 +1606,7 @@ class SwitchHomeView(
             val active = !focusInCircles && index == focusedTileIndex
             tileGlows[index].active = active
             val scale = if (active) 1.035f else 1.0f
-            wrapper.animate().scaleX(scale).scaleY(scale).setDuration(120L).start()
+            animateScaleSpring(wrapper, scale)
             if (active && animateScroll) {
                 tileScrollView.post {
                     val left = (wrapper.left - dp(36)).coerceAtLeast(0)
@@ -1516,7 +1623,7 @@ class SwitchHomeView(
             val active = focusInCircles && index == focusedCircleIndex
             circleGlows[index].active = active
             val scale = if (active) 1.08f else 1.0f
-            wrapper.animate().scaleX(scale).scaleY(scale).setDuration(120L).start()
+            animateScaleSpring(wrapper, scale)
         }
         updateActiveHeader()
     }
