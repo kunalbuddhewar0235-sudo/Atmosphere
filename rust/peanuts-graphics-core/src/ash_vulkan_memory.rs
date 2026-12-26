@@ -646,8 +646,8 @@ fn trim_idle_pool_entry<T>(
     block: &FallibleArc<T>,
     is_completely_free: impl FnOnce(&T) -> bool,
 ) -> bool {
-    if !is_completely_free(block.as_ref()) {
-    return false;
+    if !is_completely_free(&**block) {
+        return false;
     }
     let Some(index) = pool.iter().position(|candidate| FallibleArc::ptr_eq(candidate, block)) else {
     return false;
@@ -1001,14 +1001,17 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
                     return Err(error);
                 }
             };
-            match block.allocate_range(reserved_size, suballocation_alignment) {
-                Some(offset) => (block, offset),
-                None => {
-                    {
-                        let _device = lock_recover(&self.device_gate);
-                        unsafe { self.device.destroy_buffer(buffer, None) };
-                    }
+            match block.try_allocate_range(reserved_size, suballocation_alignment) {
+                Ok(Some(offset)) => (block, offset),
+                Ok(None) => {
+                    let _device = lock_recover(&self.device_gate);
+                    unsafe { self.device.destroy_buffer(buffer, None) };
                     return Err(AshVulkanMemoryError::InvalidAllocation);
+                }
+                Err(error) => {
+                    let _device = lock_recover(&self.device_gate);
+                    unsafe { self.device.destroy_buffer(buffer, None) };
+                    return Err(error);
                 }
             }
         } else {
