@@ -661,7 +661,7 @@ impl GuestRoundRobinScheduler {
                         HorizonMemorySvcResult::InvalidAddress
                     } else if size == 0 || size % PAGE_SIZE as u64 != 0 {
                         HorizonMemorySvcResult::InvalidSize
-                    } else if address.checked_add(size).map_or(true, |end| end <= address) {
+                    } else if address.checked_add(size).is_none_or(|end| end <= address) {
                         HorizonMemorySvcResult::InvalidCurrentMemory
                     } else if (mask | attribute) != mask
                         || (mask | attribute | (MEMORY_ATTRIBUTE_UNCACHED | MEMORY_ATTRIBUTE_PERMISSION_LOCKED))
