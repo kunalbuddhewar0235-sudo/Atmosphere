@@ -519,8 +519,8 @@ impl NvMapDevice {
             return Err(NvDrvError::InvalidArgument);
         }
         align = align.max(DEFAULT_SMALL_PAGE_SIZE);
-        if address == 0 || address % u64::from(DEFAULT_SMALL_PAGE_SIZE) != 0
-            || address % u64::from(align) != 0
+        if address == 0 || !address.is_multiple_of(u64::from(DEFAULT_SMALL_PAGE_SIZE))
+            || !address.is_multiple_of(u64::from(align))
         {
             // Transfer-memory-backed NvMap allocations are not implemented;
             // do not invent a physical backing allocation for addr == 0.
@@ -696,9 +696,9 @@ impl NvHostAsGpuDevice {
             return Err(NvDrvError::InvalidSize);
         }
         if start == 0 || start >= split || split >= end
-            || start % u64::from(DEFAULT_SMALL_PAGE_SIZE) != 0
-            || split % u64::from(big_page_size) != 0
-            || end % u64::from(big_page_size) != 0
+            || !start.is_multiple_of(u64::from(DEFAULT_SMALL_PAGE_SIZE))
+            || !split.is_multiple_of(u64::from(big_page_size))
+            || !end.is_multiple_of(u64::from(big_page_size))
         {
             return Err(NvDrvError::InvalidAddress);
         }
@@ -763,7 +763,7 @@ impl NvHostAsGpuDevice {
         } else {
             let alignment = if union_value == 0 { u64::from(page_size) } else { union_value };
             if alignment < u64::from(page_size)
-                || alignment % u64::from(page_size) != 0
+                || !alignment.is_multiple_of(u64::from(page_size))
                 || !alignment.is_power_of_two()
             {
                 return Err(NvDrvError::InvalidAddress);
@@ -838,8 +838,8 @@ impl NvHostAsGpuDevice {
         let page_size = object_alignment;
         if page_size < DEFAULT_SMALL_PAGE_SIZE || !page_size.is_power_of_two()
             || mapping_size == 0
-            || buffer_offset % u64::from(page_size) != 0
-            || mapping_size % u64::from(page_size) != 0
+            || !buffer_offset.is_multiple_of(u64::from(page_size))
+            || !mapping_size.is_multiple_of(u64::from(page_size))
         {
             // The native driver panics on unaligned MAP_BUFFER_EX ranges.
             // Reject cleanly instead of rounding into adjacent guest memory.
@@ -860,7 +860,7 @@ impl NvHostAsGpuDevice {
         }
         let fixed = flags & NVGPU_AS_FLAG_FIXED_OFFSET != 0;
         let (gpu_va, owns_reservation) = if fixed {
-            if fixed_offset == 0 || fixed_offset % u64::from(page_size) != 0 {
+            if fixed_offset == 0 || !fixed_offset.is_multiple_of(u64::from(page_size)) {
                 return Err(NvDrvError::InvalidAddress);
             }
             let covered_by_explicit = self.reservations.iter().any(|reservation| {
