@@ -19,6 +19,55 @@ object GameLibraryStore {
     private const val FILE_NAME = "games-index-v1.json"
     private const val MAX_INDEX_BYTES = 1024 * 1024
     private const val MAX_ENTRIES = 2048
+    private const val MAX_ICON_BYTES = 8 * 1024 * 1024
+    private const val ICON_DIRECTORY = "icons"
+
+    private fun iconDirectory(context: Context): File =
+        File(File(context.applicationContext.filesDir, "library"), ICON_DIRECTORY)
+
+    fun iconFile(context: Context, fileName: String): File? {
+        if (!fileName.matches(Regex("[0-9a-f]{16}-[0-9a-f]{8}\\.(png|jpg)"))) return null
+        val file = File(iconDirectory(context), fileName)
+        return file.takeIf { it.isFile && it.length() in 1..MAX_ICON_BYTES.toLong() }
+    }
+
+    /**
+     * Store bounded, recognized PNG/JPEG icon bytes in an app-private,
+     * identity/version keyed file. The returned filename is safe to persist.
+     */
+    fun saveIcon(context: Context, titleId: Long, titleVersion: Int, bytes: ByteArray): String {
+        require(titleId > 0 && titleVersion >= 0) { "invalid icon identity" }
+        require(bytes.size in 8..MAX_ICON_BYTES) { "icon size out of range" }
+        val extension = when {
+            bytes.size >= 8 && bytes[0] == 0x89.toByte() &&
+                bytes[1] == 0x50.toByte() && bytes[2] == 0x4e.toByte() &&
+                bytes[3] == 0x47.toByte() && bytes[4] == 0x0d.toByte() &&
+                bytes[5] == 0x0a.toByte() && bytes[6] == 0x1a.toByte() &&
+                bytes[7] == 0x0a.toByte() -> "png"
+            bytes.size >= 3 && bytes[0] == 0xff.toByte() &&
+                bytes[1] == 0xd8.toByte() && bytes[2] == 0xff.toByte() -> "jpg"
+            else -> throw IllegalArgumentException("unsupported icon format")
+        }
+        val parent = iconDirectory(context)
+        if (!parent.exists() && !parent.mkdirs() && !parent.isDirectory) {
+            throw IllegalStateException("could not create icon cache")
+        }
+        val fileName = String.format(java.util.Locale.US, "%016x-%08x.%s", titleId, titleVersion, extension)
+        val target = File(parent, fileName)
+        val temp = File(parent, "." + fileName + "." + android.os.Process.myPid() + ".tmp")
+        try {
+            FileOutputStream(temp, false).use { stream ->
+                stream.write(bytes)
+                stream.fd.sync()
+            }
+            Os.rename(temp.absolutePath, target.absolutePath)
+            runCatching { FileOutputStream(parent, true).use { it.fd.sync() } }
+        } catch (error: Throwable) {
+            runCatching { temp.delete() }
+            throw error
+        }
+        return fileName
+    }
 
     private fun indexFile(context: Context): File =
         File(File(context.applicationContext.filesDir, "library"), FILE_NAME)
@@ -38,10 +87,13 @@ object GameLibraryStore {
                 put("latestUpdate", game.latestUpdateLabel)
                 put("dlcCount", game.dlcCount.coerceAtLeast(0))
                 put("verification", game.verificationStatus)
+                put("publisher", game.publisher)
+                put("displayVersion", game.displayVersion)
+                put("iconFile", game.iconFileName)
             })
         }
         val bytes = JSONObject()
-            .put("schema", 1)
+            .put("schema", 2)
             .put("entries", array)
             .toString()
             .toByteArray(Charsets.UTF_8)
@@ -70,7 +122,7 @@ object GameLibraryStore {
         if (!file.isFile || file.length() !in 1..MAX_INDEX_BYTES.toLong()) return emptyList()
         return runCatching {
             val root = JSONObject(file.readText(Charsets.UTF_8))
-            require(root.optInt("schema", -1) == 1)
+            require(root.optInt("schema", -1) in 1..2)
             val entries = root.optJSONArray("entries") ?: return@runCatching emptyList()
             buildList {
                 val count = minOf(entries.length(), MAX_ENTRIES)
@@ -94,6 +146,9 @@ object GameLibraryStore {
                         dlcCount = row.optInt("dlcCount", 0).coerceAtLeast(0),
                         // Cached rows must be revalidated against CNMT before launch.
                         verificationStatus = if (verification == "VERIFIED") "CACHED" else "UNVERIFIED",
+                        publisher = row.optString("publisher"),
+                        displayVersion = row.optString("displayVersion"),
+                        iconFileName = row.optString("iconFile").takeIf { iconFile(context, it) != null }.orEmpty(),
                     ))
                 }
             }
@@ -102,5 +157,6 @@ object GameLibraryStore {
 
     fun clear(context: Context) {
         runCatching { indexFile(context).delete() }
+        runCatching { iconDirectory(context).listFiles()?.forEach { it.delete() } }
     }
 }
