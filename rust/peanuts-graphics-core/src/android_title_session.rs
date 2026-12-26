@@ -1017,6 +1017,12 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
         return TITLE_SESSION_INVALID_ARGUMENT;
     }
 
+    if low_memory > 1 || low_ram_device > 1 {
+        unsafe { drop(File::from_raw_fd(owned_fd)); }
+        unsafe { write_create_report(&mut *output, TITLE_SESSION_INVALID_ARGUMENT); }
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
     let requested_mode = match guest_memory_mode {
         0 => GuestMemoryMode::Auto,
         1 => GuestMemoryMode::FourGb,
@@ -1071,7 +1077,6 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
 /// owned_fd must be an open descriptor transferred to this function; it is
 /// closed on all return paths. Key pointers must reference their declared
 /// readable byte ranges. output must point to one writable report structure.
-#[no_mangle]
 unsafe fn create_title_session_with_memory_mode(
     owned_fd: i32,
     prod_keys: *const u8,
