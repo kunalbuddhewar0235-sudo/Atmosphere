@@ -2516,6 +2516,8 @@ impl VulkanGraphicsDrawExecutor {
         Self::validate_native_draws(&batch.draws, bindings)
     }
 
+    // Draw recording combines Vulkan handles, target geometry, staged draws, resources and device limits.
+    #[allow(clippy::too_many_arguments)]
     fn record_draws_inner(
         &mut self,
         command_buffer: vk::CommandBuffer,
