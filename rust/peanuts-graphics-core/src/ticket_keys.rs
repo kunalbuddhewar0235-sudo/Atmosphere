@@ -193,9 +193,9 @@ fn resolve_ticket_common_key(
 
 /// Compatibility rule used by Switch ticket importers for fake-signed
 /// > tickets: if common_key_id is zero and the signature begins with eight
-/// 0xff bytes, Rights-ID byte 15 carries the key generation for generations
-/// >= 3. This is deliberately restricted to unverified package-ticket
-/// fallback. Authenticated tickets continue to use their signed common_key_id.
+/// > 0xff bytes, Rights-ID byte 15 carries the key generation for generations
+/// > >= 3. This is deliberately restricted to unverified package-ticket
+/// > fallback. Authenticated tickets continue to use their signed common_key_id.
 pub(crate) fn common_key_generation_from_parsed_ticket(ticket: &ParsedTicket<'_>) -> u8 {
     let common_key_id = ticket.common_key_id();
     if common_key_id == 0
