@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)] // Keep focused subsystem regression modules beside the state and ABI they verify.
+
 //! Authenticated, process-owned title execution orchestration.
 //!
 //! One Rust launch-session boundary for a program whose CNMT has already been
