@@ -7495,20 +7495,16 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   selectedPackageUri?.let{uri->
    val fmt=if(selectedPackageFormat=="PFS0")"NSP" else selectedPackageFormat.uppercase(Locale.US)
    val safeFmt=if(fmt=="UNKNOWN")"NSP" else fmt
-   val parsed=parseTitlePackageMeta(uri.toString(),selectedPackageDisplayName.ifBlank{"Selected Title"}+"."+safeFmt.lowercase(Locale.US),safeFmt,selectedPackageSizeBytes)
-   if(parsed.kind=="BASE"){
-    addUnique(
-     GameLibraryItem(
-      uri=uri.toString(),
-      displayName=parsed.cleanName,
-      format=safeFmt,
-      sizeBytes=selectedPackageSizeBytes,
-      fromFolder=false,
-      titleId=parsed.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
-      versionTag=parsed.version?.let{"v$it"}.orEmpty(),
-     )
+   addUnique(
+    GameLibraryItem(
+     uri=uri.toString(),
+     displayName=selectedPackageDisplayName.substringBeforeLast('.').ifBlank{"Selected Title"},
+     format=safeFmt,
+     sizeBytes=selectedPackageSizeBytes,
+     fromFolder=false,
+     verificationStatus="UNVERIFIED",
     )
-   }
+   )
   }
   return result
  }
