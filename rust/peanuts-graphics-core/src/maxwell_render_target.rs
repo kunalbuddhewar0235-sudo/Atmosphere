@@ -17,7 +17,6 @@ use crate::memory_pools::{
 };
 use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryWriteRequest};
 use crate::maxwell_vulkan_draw_description::{GuestGpuMemoryReader, GuestGpuMemoryWriter};
-use crate::memory_pools::MemoryPoolLease;
 use crate::maxwell_texture_upload::{ImageLevelFormatInfo, deswizzle_block_linear_2d, swizzle_block_linear_2d};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1502,6 +1501,38 @@ pub fn read_guest_render_target_memory<R: GuestGpuMemoryReader>(
     if desc.colors.is_empty() || desc.colors.len() > MAX_GUEST_COLOR_TARGETS {
         return Err(GuestRenderTargetMemoryError::Translation(RenderTargetTranslationError::NoColorTarget));
     }
+
+    // Each surface reader holds its guest-source bytes while deswizzling into
+    // the normalized snapshot. Charge a two-copy peak before the first read,
+    // then retain only the final linear snapshot size on the returned object.
+    let mut expected_bytes = 0usize;
+    for target in &desc.colors {
+        let bytes = usize::try_from(target.required_backing_bytes()
+            .map_err(GuestRenderTargetMemoryError::Translation)?)
+            .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
+        expected_bytes = expected_bytes.checked_add(bytes)
+            .ok_or(GuestRenderTargetMemoryError::AllocationFailure)?;
+    }
+    if let Some(target) = desc.depth {
+        let color = desc.colors.first()
+            .ok_or(GuestRenderTargetMemoryError::MissingColorTarget)?;
+        let bytes = usize::try_from(target.required_backing_bytes(color.width, color.height)
+            .map_err(GuestRenderTargetMemoryError::Translation)?)
+            .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
+        expected_bytes = expected_bytes.checked_add(bytes)
+            .ok_or(GuestRenderTargetMemoryError::AllocationFailure)?;
+    }
+    if expected_bytes == 0 || expected_bytes > MAX_GUEST_COLOR_TARGET_TOTAL_BYTES {
+        return Err(GuestRenderTargetMemoryError::AllocationFailure);
+    }
+    let peak_reserve = expected_bytes.checked_mul(2)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(GuestRenderTargetMemoryError::AllocationFailure)?;
+    let mut pool_lease = reserve_active_memory_pool(
+        MemoryPoolKind::Application,
+        peak_reserve,
+    ).map_err(GuestRenderTargetMemoryError::MemoryPool)?;
+
     let mut colors = Vec::new();
     colors.try_reserve_exact(desc.colors.len())
         .map_err(|_| GuestRenderTargetMemoryError::AllocationFailure)?;
@@ -1514,7 +1545,25 @@ pub fn read_guest_render_target_memory<R: GuestGpuMemoryReader>(
         )?),
         None => None,
     };
-    Ok(GuestRenderTargetMemorySnapshot { colors, depth })
+    let retained_bytes = colors.iter().try_fold(0usize, |total, color| {
+        total.checked_add(color.linear_bytes.len())
+    }).and_then(|total| {
+        depth.as_ref().map_or(Some(total), |snapshot| {
+            total.checked_add(snapshot.linear_bytes.len())
+        })
+    }).filter(|bytes| *bytes <= expected_bytes)
+        .ok_or(GuestRenderTargetMemoryError::AllocationFailure)?;
+    if retained_bytes == 0 {
+        pool_lease.take();
+    } else if let Some(lease) = pool_lease.as_mut() {
+        lease.resize(retained_bytes as u64)
+            .map_err(GuestRenderTargetMemoryError::MemoryPool)?;
+    }
+    Ok(GuestRenderTargetMemorySnapshot {
+        colors,
+        depth,
+        _pool_lease: pool_lease.map(Arc::new),
+    })
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use std::sync::Arc;
 use crate::memory_pools::{
     reserve_active_memory_pool, resize_active_memory_pool_lease,
-    MemoryPoolError, MemoryPoolKind, MemoryPoolLease,
+    MemoryPoolError, MemoryPoolKind,
 };
 use crate::maxwell_command_processor::MaxwellDrawEvent;
 use crate::maxwell_render_target::{
@@ -236,36 +236,10 @@ impl GuestRenderTargetSnapshotCache {
             return Ok(Arc::clone(&entry.snapshot));
         }
 
-        // Calculate a safe upper bound from guest surface descriptions before
-        // materializing any host-side snapshot bytes.
-        let mut expected_bytes = 0usize;
-        for target in &description.colors {
-            let bytes = usize::try_from(target.required_backing_bytes()
-                .map_err(LiveDrawResourceError::RenderTargetTranslation)?)
-                .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
-            expected_bytes = expected_bytes.checked_add(bytes)
-                .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
-        }
-        if let Some(depth) = description.depth {
-            let color = description.colors.first().ok_or(
-                LiveDrawResourceError::RenderTargetTranslation(RenderTargetTranslationError::NoColorTarget)
-            )?;
-            let bytes = usize::try_from(depth.required_backing_bytes(color.width, color.height)
-                .map_err(LiveDrawResourceError::RenderTargetTranslation)?)
-                .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
-            expected_bytes = expected_bytes.checked_add(bytes)
-                .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
-        }
-        let reserved_total = self.total_bytes.checked_add(expected_bytes)
-            .filter(|total| *total <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
-            .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
-        // Each retained snapshot carries its own charge, so staged draws can
-        // outlive this batch cache without releasing accounting prematurely.
-        let mut snapshot_pool_lease = reserve_active_memory_pool(
-            MemoryPoolKind::Application,
-            expected_bytes.max(1) as u64,
-        ).map_err(LiveDrawResourceError::MemoryPool)?;
-        let mut snapshot = read_guest_render_target_memory(description, reader)
+        // The reader precharges the temporary guest-source + normalized-image
+        // peak and stores the retained charge on the snapshot itself. This cache
+        // only enforces its independent per-submission byte ceiling.
+        let snapshot = read_guest_render_target_memory(description, reader)
             .map_err(LiveDrawResourceError::RenderTargetMemory)?;
         let actual_key = Self::key_for_snapshot(reader.session_identity(), &snapshot);
         if actual_key != key {
@@ -284,18 +258,9 @@ impl GuestRenderTargetSnapshotCache {
         let next_total = self.total_bytes.checked_add(byte_len)
             .filter(|total| *total <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
             .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
-        if byte_len > expected_bytes {
-            return Err(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded);
-        }
         self.entries.try_reserve(1)
             .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
         let snapshot = Arc::new(snapshot);
-        if byte_len == 0 {
-            snapshot_pool_lease.take();
-        } else if let Some(lease) = snapshot_pool_lease.as_mut() {
-            lease.resize(byte_len as u64).map_err(LiveDrawResourceError::MemoryPool)?;
-        }
-        snapshot._pool_lease = snapshot_pool_lease.map(Arc::new);
         self.entries.push(GuestRenderTargetSnapshotCacheEntry {
             key,
             snapshot: Arc::clone(&snapshot),
@@ -1276,6 +1241,7 @@ mod render_target_pass_plan_tests {
                 linear_bytes: vec![bytes; 64],
             }],
             depth: None,
+            _pool_lease: None,
         }
     }
 
