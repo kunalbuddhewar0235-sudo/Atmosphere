@@ -306,6 +306,31 @@ mod mounted_title_tests {
     }
 
     #[test]
+    fn fsp_promotes_base_only_romfs_when_verified_dlc_is_attached() {
+        let base = reader(&[("base.bin", b"base-only")]);
+        let dlc = reader(&[("aoc.bin", b"dlc-only")]);
+        let mut fsp = FspServiceState::new();
+        // Model the ordinary no-update title-load path.
+        fsp.romfs = Some(MountedFileSystem::RomFs((*base).clone()));
+
+        fsp.attach_verified_dlc_reader(
+            0x0100_0000_0000_0000,
+            12,
+            dlc,
+        ).unwrap();
+
+        let base_file = fsp.open_file("base.bin").unwrap();
+        assert_eq!(read_all(&fsp, base_file), b"base-only");
+        fsp.close_file(base_file);
+
+        assert_eq!(fsp.entry_type("aoc.bin"), Err(RESULT_FS_PATH_NOT_FOUND));
+        let dlc_file = fsp.open_dlc_file(12, "aoc.bin").unwrap();
+        assert_eq!(read_all(&fsp, dlc_file), b"dlc-only");
+        fsp.close_file(dlc_file);
+        assert_eq!(fsp.open_dlc_file(13, "aoc.bin"), Err(RESULT_FS_PATH_NOT_FOUND));
+    }
+
+    #[test]
     fn fsp_guest_file_access_uses_mod_update_base_mount_precedence() {
         let base = reader(&[
             ("shared.bin", b"base"),
