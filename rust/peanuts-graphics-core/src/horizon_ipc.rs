@@ -631,10 +631,11 @@ impl GuestIpcRuntime {
     /// new isolated namespace entry.
     pub fn attach_verified_dlc_reader(
         &mut self,
+        base_title_id: u64,
         dlc_index: u32,
         reader: Arc<crate::romfs::RomFsReader>,
     ) -> Result<(), u64> {
-        self.fsp.attach_verified_dlc_reader(dlc_index, reader)?;
+        self.fsp.attach_verified_dlc_reader(base_title_id, dlc_index, reader)?;
         let mut indices = self.boot.installed_dlc_indices().to_vec();
         if !indices.contains(&dlc_index) {
             indices.push(dlc_index);
