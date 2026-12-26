@@ -255,8 +255,10 @@ pub unsafe extern "C" fn peanuts_rust_guest_elf_run(
     }
     unsafe { core::ptr::write(output, RustGuestElfRunReport::default()) };
     if image.is_null() || image_size == 0 || image_size > MAX_IMAGE_BYTES {
-        let mut report = RustGuestElfRunReport::default();
-        report.cycles_requested = cycles;
+        let report = RustGuestElfRunReport {
+            cycles_requested: cycles,
+            ..RustGuestElfRunReport::default()
+        };
         unsafe { core::ptr::write(output, report) };
         return report.status;
     }
