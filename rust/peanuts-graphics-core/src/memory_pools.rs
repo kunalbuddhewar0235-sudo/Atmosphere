@@ -634,6 +634,26 @@ mod tests {
     }
 
     #[test]
+    fn temporary_application_borrow_reduces_guest_backing_and_returns_on_drop() {
+        let pools = manager();
+        let borrow = pools.borrow_temporary(
+            MemoryPoolKind::System,
+            MemoryPoolKind::Application,
+            4 * 1024 * 1024,
+        ).unwrap();
+        assert_eq!(
+            pools.application_guest_backing_limit_bytes(),
+            1024 * 1024 * 1024 - 4 * 1024 * 1024,
+        );
+        drop(borrow);
+        assert_eq!(
+            pools.application_guest_backing_limit_bytes(),
+            1024 * 1024 * 1024,
+        );
+        assert_eq!(pools.snapshot().total_temporary_borrowed_bytes, 0);
+    }
+
+    #[test]
     fn application_pool_combines_guest_backing_and_gpu_leases() {
         let pools = manager();
         let gpu_lease = pools.reserve(
