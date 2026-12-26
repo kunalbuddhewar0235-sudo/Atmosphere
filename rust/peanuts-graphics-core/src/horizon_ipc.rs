@@ -685,7 +685,7 @@ impl GuestIpcRuntime {
         reader: Arc<crate::romfs::RomFsReader>,
     ) -> Result<(), u64> {
         self.fsp.attach_verified_dlc_reader(base_title_id, dlc_index, reader)?;
-        let mut indices = self.boot.installed_dlc_indices().to_vec();
+        let mut indices = self.boot.installed_dlc_indices.clone();
         if !indices.contains(&dlc_index) {
             indices.push(dlc_index);
             indices.sort_unstable();
