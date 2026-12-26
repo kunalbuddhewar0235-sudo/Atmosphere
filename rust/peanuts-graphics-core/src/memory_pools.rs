@@ -603,8 +603,12 @@ mod tests {
             ..MemoryPoolPlan::default()
         };
         let snapshot = pools.reconfigure(plan).unwrap();
-        assert_eq!(snapshot.applet.limit_bytes, 12 * 1024 * 1024);
+        assert_eq!(snapshot.applet.limit_bytes, APPLET_POOL_GAMEPLAY_BYTES);
         assert_eq!(snapshot.applet.used_bytes, 12 * 1024 * 1024);
+        assert!(matches!(
+            pools.reserve(MemoryPoolKind::Applet, 5 * 1024 * 1024),
+            Err(MemoryPoolError::PoolLimitExceeded { .. })
+        ));
         drop(lease);
         assert_eq!(pools.snapshot().applet.used_bytes, 0);
     }
