@@ -240,6 +240,8 @@ impl TegraGpuAddressSpace {
         if state.memory_objects.iter().any(|object| object.handle == handle) {
             return Err(GpuAddressSpaceError::DuplicateMemoryHandle);
         }
+        state.memory_objects.try_reserve(1)
+            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
         state.memory_objects.push(MemoryObject {
             handle,
             size: allocation_size,
@@ -309,6 +311,8 @@ impl TegraGpuAddressSpace {
 
                 match collision_end {
                     None => {
+                        state.reservations.try_reserve(1)
+                            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
                         state.reservations.push(Reservation {
                             base: candidate,
                             size,
@@ -546,6 +550,8 @@ impl TegraGpuAddressSpace {
             return Err(GpuAddressSpaceError::TooManyMappings);
         }
 
+        state.mappings.try_reserve(1)
+            .map_err(|_| GpuAddressSpaceError::MetadataAllocationFailure)?;
         state.mappings.push(Mapping {
             gpu_va,
             size: mapping_size,
