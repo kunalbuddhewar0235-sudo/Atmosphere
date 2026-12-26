@@ -2724,7 +2724,6 @@ impl VulkanGraphicsDrawExecutor {
     ///
     /// Draws with `None` in `per_draw` use the bootstrap passthrough shaders
     /// and are validated via `validate_bootstrap_passthrough_inputs`.
-    #[allow(clippy::too_many_arguments)]
     /// Record one render-pass segment after resetting the per-frame descriptor pool.
     /// Subsequent target segments in the same command buffer must use
     /// `record_frame_draws_with_resources_continued` so descriptor sets used by
