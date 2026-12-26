@@ -166,7 +166,7 @@ mod tests {
             512 * 1024 * 1024,
         ));
         assert_eq!(plan.status, 0);
-        assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }
 
