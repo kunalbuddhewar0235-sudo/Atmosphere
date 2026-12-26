@@ -14,6 +14,7 @@
 //! process.
 
 use crate::sha256;
+use crate::memory_pools::{reserve_active_memory_pool, MemoryPoolKind, MemoryPoolLease};
 use std::collections::HashSet;
 
 const NPDM_HEADER_SIZE: usize = 0x80;
@@ -290,6 +291,7 @@ pub struct AuthenticatedNpdmMetadata {
     services: Vec<NpdmServiceAccess>,
     fs_access_control: Option<FsAccessControlPolicy>,
     service_access_control: Vec<ServiceAccessEntry>,
+    _pool_lease: Option<MemoryPoolLease>,
 }
 
 impl AuthenticatedNpdmMetadata {
@@ -1257,6 +1259,10 @@ pub fn parse_npdm_thread_affinity(image: &[u8]) -> Result<NpdmThreadAffinity, Np
     if image.len() < NPDM_HEADER_SIZE || image.len() > MAXIMUM_NPDM_SIZE {
         return Err(NpdmError::InvalidImageSize);
     }
+    let _scratch_pool_lease = reserve_active_memory_pool(
+        MemoryPoolKind::System,
+        (image.len() as u64).saturating_mul(2).max(1),
+    ).map_err(|_| NpdmError::AllocationFailure)?;
     if read_u32(image, 0) != Some(u32::from_le_bytes(*b"META")) {
         return Err(NpdmError::InvalidMetaMagic);
     }
@@ -1570,6 +1576,9 @@ fn authenticate_with_modulus(
     if trust_modulus.len() != RSA2048_BYTES {
         return Err(NpdmError::InvalidTrustAnchor);
     }
+    let retained_bytes = (image.len() as u64).saturating_mul(2).max(1);
+    let pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, retained_bytes)
+        .map_err(|_| NpdmError::AllocationFailure)?;
 
     // Work from one bounded snapshot throughout authentication.
     let mut stable_image = Vec::new();
@@ -1733,6 +1742,7 @@ fn authenticate_with_modulus(
         services,
         fs_access_control,
         service_access_control,
+        _pool_lease: pool_lease,
     })
 }
 

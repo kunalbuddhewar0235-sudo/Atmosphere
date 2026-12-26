@@ -5,6 +5,8 @@
 //! verifies its own trailing SHA-256 digest, and only then exposes parsed
 //! metadata through fully owned Rust values.
 
+use std::sync::Arc;
+use crate::memory_pools::{reserve_active_memory_pool, MemoryPoolKind, MemoryPoolLease};
 use crate::{
     cnmt::{
         parse_cnmt, CnmtContentMetaRecordFfi, CnmtContentRecordFfi, CnmtSummaryFfi,
@@ -45,6 +47,7 @@ pub struct VerifiedCnmt {
     content_meta_records: Vec<CnmtContentMetaRecordFfi>,
     extended_metadata_status: i32,
     extended_metadata: CnmtExtendedMetadataSummaryFfi,
+    _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 impl VerifiedCnmt {
@@ -82,6 +85,7 @@ impl VerifiedCnmt {
             content_meta_records,
             extended_metadata_status: crate::cnmt_extended_header::INVALID_INPUT,
             extended_metadata: CnmtExtendedMetadataSummaryFfi::default(),
+            _pool_lease: None,
         }
     }
 }
@@ -142,6 +146,10 @@ fn load_verified_cnmt_from_pfs0_archive(
     let allocation_len =
         usize::try_from(entry_len).map_err(|_| VerifiedCnmtLoadError::EntryTooLarge)?;
 
+    let _cnmt_source_lease = reserve_active_memory_pool(
+        MemoryPoolKind::System,
+        entry_len.max(1),
+    ).map_err(|_| VerifiedCnmtLoadError::AllocationFailure)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(allocation_len)
@@ -193,6 +201,7 @@ fn load_verified_cnmt_from_pfs0_archive(
         content_meta_records: parsed.content_meta_records,
         extended_metadata_status,
         extended_metadata,
+        _pool_lease: parsed._pool_lease,
     })
 }
 

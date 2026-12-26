@@ -6,6 +6,8 @@
 //! owned values. No parser retains caller pointers.
 
 use core::{mem, ptr, slice};
+use std::sync::Arc;
+use crate::memory_pools::{reserve_active_memory_pool, MemoryPoolKind, MemoryPoolLease};
 
 pub const CNMT_PARSE_OK: i32 = 0;
 pub const CNMT_PARSE_INVALID_ARGUMENT: i32 = -1;
@@ -179,6 +181,7 @@ pub struct ParsedCnmt {
     pub summary: CnmtSummaryFfi,
     pub content_records: Vec<CnmtContentRecordFfi>,
     pub content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+    pub(crate) _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 /// Parses bounded plaintext CNMT bytes without crossing the C ABI or retaining
@@ -186,6 +189,18 @@ pub struct ParsedCnmt {
 /// trailing digest first, then set the summary's verified flag.
 pub fn parse_cnmt(bytes: &[u8]) -> Result<ParsedCnmt, i32> {
     let (layout, summary) = checked_layout(bytes)?;
+    let persistent_bytes = layout.content_count
+        .checked_mul(core::mem::size_of::<CnmtContentRecordFfi>())
+        .and_then(|bytes| bytes.checked_add(
+            layout.meta_count.checked_mul(core::mem::size_of::<CnmtContentMetaRecordFfi>())?
+        ))
+        .and_then(|bytes| bytes.checked_add(core::mem::size_of::<ParsedCnmt>()))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(CNMT_PARSE_ALLOCATION_FAILURE)?;
+    let pool_lease = reserve_active_memory_pool(
+        MemoryPoolKind::System,
+        persistent_bytes.max(1),
+    ).map_err(|_| CNMT_PARSE_ALLOCATION_FAILURE)?;
 
     let mut content_records = Vec::new();
     content_records
@@ -224,6 +239,7 @@ pub fn parse_cnmt(bytes: &[u8]) -> Result<ParsedCnmt, i32> {
         summary,
         content_records,
         content_meta_records,
+        _pool_lease: pool_lease.map(Arc::new),
     })
 }
 
