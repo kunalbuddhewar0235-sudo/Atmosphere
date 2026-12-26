@@ -14,7 +14,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::layered_fs::{LayeredFileHandle, LayeredFileSystem, LayeredFsError, ReadOnlyLayer, RomFsReadOnlyLayer};
-use crate::romfs::RomFsReader;
+use crate::bktr::{BktrBucketInfo, BktrIndirectStorage};
+use crate::package::ReadAt;
+use crate::romfs::{RomFsReader, RomFsSource};
 
 pub struct MountedTitleFileSystem {
     base_title_id: u64,
@@ -57,6 +59,43 @@ impl MountedTitleFileSystem {
         let effective = LayeredFileSystem::new(layers)?;
 
         Ok(Self { base_title_id, base, update, mods, dlc: dlc_map, effective })
+    }
+
+    /// Compose a verified base filesystem with a BKTR-relocated update.
+    ///
+    /// The supplied original section, patch-data source, and metadata source
+    /// must already have passed the selected NCA authentication, encryption,
+    /// and patch-meta integrity gates. The metadata offset allows callers to
+    /// pass either the original section view or a separately authenticated
+    /// metadata view. This constructor performs the actual two-source BKTR
+    /// mapping and attaches the resulting RomFS as the update layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_bktr_update(
+        base_title_id: u64,
+        base: Arc<RomFsReader>,
+        original_indirectable_storage: Arc<dyn ReadAt + Send + Sync>,
+        patch_data_storage: Arc<dyn ReadAt + Send + Sync>,
+        indirect_metadata_storage: Arc<dyn ReadAt + Send + Sync>,
+        indirect_metadata_offset: u64,
+        indirect_info: BktrBucketInfo,
+        mods: Vec<Arc<RomFsReader>>,
+        dlc: Vec<(u32, Arc<RomFsReader>)>,
+    ) -> Result<Self, LayeredFsError> {
+        let update_storage = BktrIndirectStorage::open_with_metadata(
+            original_indirectable_storage,
+            patch_data_storage,
+            indirect_metadata_storage,
+            indirect_metadata_offset,
+            indirect_info,
+        ).map_err(LayeredFsError::Bktr)?;
+        if update_storage.index().start_offset() != 0 {
+            return Err(LayeredFsError::Bktr(crate::bktr::BktrError::InvalidReadRange));
+        }
+        let update_source: Arc<dyn RomFsSource> = Arc::new(update_storage);
+        let update = Arc::new(
+            RomFsReader::open(update_source).map_err(LayeredFsError::RomFs)?
+        );
+        Self::new(base_title_id, base, Some(update), mods, dlc)
     }
 
     pub fn base_title_id(&self) -> u64 { self.base_title_id }
