@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)] // Keep focused subsystem regression modules beside the state and ABI they verify.
+
 //! Transactional bridge from bounded FIFO_DMA packets to Rust-owned Maxwell
 //! per-subchannel draw and render state.
 //!
