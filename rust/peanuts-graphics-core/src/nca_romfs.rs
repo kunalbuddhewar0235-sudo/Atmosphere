@@ -646,7 +646,7 @@ pub fn open_program_nca_romfs_from_owned_package(
         let ctr_key = match fs_meta.encryption_type {
             NcaEncryptionType::None => None,
             NcaEncryptionType::AesCtr => Some((
-                unwrap_ctr_key(&decrypted, Some(&archive), prod_keys_contents, title_keys_contents)?,
+                unwrap_ctr_key(&decrypted, Some(archive), prod_keys_contents, title_keys_contents)?,
                 fs_meta.aes_ctr_upper_iv,
             )),
             other => return Err(NcaRomFsError::UnsupportedEncryption(other as u8)),
