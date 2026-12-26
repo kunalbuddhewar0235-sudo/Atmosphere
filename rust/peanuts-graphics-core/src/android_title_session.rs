@@ -494,6 +494,7 @@ pub fn update_title_hid_key(
         .map_err(hid_input_error_status)
 }
 
+#[allow(clippy::too_many_arguments)] // Mirrors the Android joystick/trigger event tuple without lossy repacking.
 pub fn update_title_hid_axes(
     session_handle: u64, device_id: i32,
     left_x: f32, left_y: f32, right_x: f32, right_y: f32,
