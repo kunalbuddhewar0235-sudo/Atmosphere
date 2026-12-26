@@ -216,11 +216,13 @@ mod tests {
     }
 
     fn state_with_vertex_stage() -> MaxwellShaderSubchannelState {
-        let mut state = MaxwellShaderSubchannelState::default();
-        state.program_region = MaxwellShaderProgramRegion {
-            address: 0x12_0000,
-            upper_valid: true,
-            lower_valid: true,
+        let mut state = MaxwellShaderSubchannelState {
+            program_region: MaxwellShaderProgramRegion {
+                address: 0x12_0000,
+                upper_valid: true,
+                lower_valid: true,
+            },
+            ..MaxwellShaderSubchannelState::default()
         };
         assert_eq!(apply_one_state(&mut state), APPLY_RECOGNIZED);
         state
