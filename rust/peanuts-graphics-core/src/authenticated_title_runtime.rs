@@ -1189,7 +1189,7 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         let mounted = crate::mounted_title_fs::MountedTitleFileSystem::new_with_verified_nca_bktr_update(
-            self.coordinator.authenticated_program_id(&self.token)?,
+            base_cnmt.summary().title_id,
             base_reader,
             base_package_source,
             base_archive,
