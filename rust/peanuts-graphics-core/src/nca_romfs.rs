@@ -588,55 +588,78 @@ pub fn open_program_nca_romfs_from_owned_pfs0(
 
 /// Open the Program NCA RomFS using a prevalidated package view. This also
 /// supports XCI secure HFS0 entries projected into Pfs0Archive without copying.
-pub fn open_program_nca_romfs_from_owned_package(
+/// Open any CNMT-addressed content NCA's RomFS after validating the selected
+/// CNMT record, package catalog identity, NCA header Sign1 and IVFC tree.
+///
+/// The caller supplies both the CNMT record type and NCA main-header type
+/// explicitly because their numeric enumerations differ. This is used for
+/// Program, Control and eligible Data NCAs. BKTR, sparse and compressed NCA
+/// storage transforms are rejected by the IVFC parser; this API never treats a
+/// patch NCA as a plain RomFS image.
+pub fn open_cnmt_content_romfs_from_owned_package(
     source: Arc<dyn ReadAt + Send + Sync>,
     archive: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
     catalog: &VerifiedPackageCatalog,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
-    program_id_offset: u8,
+    content_id: &[u8; 16],
+    expected_cnmt_content_type: u8,
+    expected_nca_content_type: u8,
 ) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
-    let record = select_program_record(cnmt, program_id_offset)
-        .map_err(|_| NcaRomFsError::MissingProgramRecord)?;
+    let summary = cnmt.summary();
+    if summary.trailing_digest_present != 1 {
+        return Err(NcaRomFsError::MissingProgramRecord);
+    }
+    let mut selected = None;
+    for (index, record) in cnmt.content_records().iter().enumerate() {
+        if &record.content_id != content_id { continue; }
+        if selected.is_some() {
+            return Err(NcaRomFsError::ProgramNotFoundInPackage);
+        }
+        if record.content_type != expected_cnmt_content_type {
+            return Err(NcaRomFsError::UnsupportedFsType);
+        }
+        selected = Some((index, record));
+    }
+    let (record_index, record) = selected.ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
     let catalog_entry = catalog
-        .find_content(&record.content_id)
+        .find_content(content_id)
         .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
-    let pfs0_entry = archive
-        .entries()
-        .get(catalog_entry.package_entry_index)
-        .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
-    let (nca_abs_offset, pfs0_size) = archive
-        .entry_absolute_range(&pfs0_entry.name)
-        .map_err(|_| NcaRomFsError::ProgramNotFoundInPackage)?;
-    let nca = OwnedRangeReadAt::new(source.clone(), nca_abs_offset, pfs0_size)?;
+    if catalog_entry.record_index != record_index
+        || catalog_entry.size != record.size
+        || catalog_entry.expected_hash != record.hash
+    {
+        return Err(NcaRomFsError::ProgramNotFoundInPackage);
+    }
 
-    let header_key =
-        parse_header_key_safe(prod_keys_contents).map_err(NcaRomFsError::HeaderKeyParse)?;
+    let pfs0_entry = archive.entries().get(catalog_entry.package_entry_index)
+        .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
+    let (nca_abs_offset, pfs0_size) = archive.entry_absolute_range(&pfs0_entry.name)
+        .map_err(|_| NcaRomFsError::ProgramNotFoundInPackage)?;
+    let nca = OwnedRangeReadAt::new(source, nca_abs_offset, pfs0_size)?;
+
+    let header_key = parse_header_key_safe(prod_keys_contents)
+        .map_err(NcaRomFsError::HeaderKeyParse)?;
     let mut enc_hdr = [0u8; NCA_HEADER_REGION_SIZE];
-    nca.read_exact_at(0, &mut enc_hdr, nca.len())
-        .map_err(NcaRomFsError::HeaderRead)?;
+    nca.read_exact_at(0, &mut enc_hdr, nca.len()).map_err(NcaRomFsError::HeaderRead)?;
     let dec_res = decrypt_nca_header_region(&enc_hdr, header_key.as_bytes(), nca.len());
     enc_hdr.zeroize();
     let decrypted = dec_res.map_err(NcaRomFsError::HeaderCrypto)?;
-    let _sign1 = verify_production_nca_header_sign1(&decrypted.plaintext[..0x400])
+    verify_production_nca_header_sign1(&decrypted.plaintext[..0x400])
         .map_err(NcaRomFsError::HeaderSign1)?;
-    if decrypted.metadata.content_type != NCA_CONTENT_TYPE_PROGRAM {
+    if decrypted.metadata.content_type != expected_nca_content_type {
         return Err(NcaRomFsError::UnsupportedFsType);
     }
 
     for fs_idx in 0..decrypted.metadata.file_systems.len() {
         let info = decrypted.metadata.file_systems[fs_idx];
-        if info.start_sector == 0 || info.end_sector <= info.start_sector {
-            continue;
-        }
+        if info.start_sector == 0 || info.end_sector <= info.start_sector { continue; }
         let h_start = SECTION_HEADER_OFFSET + fs_idx * SECTION_HEADER_SIZE;
         let h_end = h_start + SECTION_HEADER_SIZE;
         let fs_header = &decrypted.plaintext[h_start..h_end];
         let fs_meta = parse_romfs_fs_header_fields(fs_header)?;
-        if fs_meta.fs_type != NcaFsType::RomFs {
-            continue;
-        }
+        if fs_meta.fs_type != NcaFsType::RomFs { continue; }
         let section_offset = u64::from(info.start_sector)
             .checked_mul(NCA_SECTOR_SIZE)
             .ok_or(NcaRomFsError::SectionRangeInvalid)?;
@@ -655,6 +678,31 @@ pub fn open_program_nca_romfs_from_owned_package(
         return Ok(Some(Arc::new(romfs)));
     }
     Ok(None)
+}
+
+/// Open the Program NCA RomFS using its authenticated CNMT record.
+pub fn open_program_nca_romfs_from_owned_package(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    archive: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
+    let record = select_program_record(cnmt, program_id_offset)
+        .map_err(|_| NcaRomFsError::MissingProgramRecord)?;
+    open_cnmt_content_romfs_from_owned_package(
+        source,
+        archive,
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        &record.content_id,
+        crate::title_program_loader::CNMT_CONTENT_TYPE_PROGRAM,
+        NCA_CONTENT_TYPE_PROGRAM,
+    )
 }
 
 pub const fn abi_self_check() -> bool {
