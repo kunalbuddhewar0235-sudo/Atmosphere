@@ -180,6 +180,7 @@ pub struct AtmosphereCheatVm {
     saved_registers: [u64; REGISTER_COUNT],
     static_registers: [u64; 256],
     previous_held_key_mask: u64,
+    paused: bool,
     executed_instructions: u64,
 }
 
@@ -192,6 +193,7 @@ impl AtmosphereCheatVm {
         self.saved_registers = [0; REGISTER_COUNT];
         self.static_registers = [0; 256];
         self.previous_held_key_mask = 0;
+        self.paused = false;
         self.executed_instructions = 0;
     }
 
@@ -201,6 +203,8 @@ impl AtmosphereCheatVm {
         self.static_registers[index as usize] = value;
     }
     pub fn executed_instructions(&self) -> u64 { self.executed_instructions }
+    pub fn is_paused(&self) -> bool { self.paused }
+    pub fn set_paused(&mut self, paused: bool) { self.paused = paused; }
 
     pub fn execute<M: CheatMemory>(
         &mut self,
@@ -209,6 +213,9 @@ impl AtmosphereCheatVm {
         held_key_mask: u64,
         instruction_budget: usize,
     ) -> Result<u64, CheatVmError> {
+        if self.paused {
+            return Ok(0);
+        }
         if program_words.len() > MAX_PROGRAM_WORDS {
             return Err(CheatVmError::ProgramTooLarge);
         }
@@ -444,10 +451,13 @@ impl AtmosphereCheatVm {
                         continue;
                     }
                 }
-                Instruction::PauseProcess => memory.pause_guest_process()
-                    .map_err(|_| CheatVmError::MemoryFault)?,
-                Instruction::ResumeProcess => memory.resume_guest_process()
-                    .map_err(|_| CheatVmError::MemoryFault)?,
+                Instruction::PauseProcess => {
+                    self.paused = true;
+                    break;
+                }
+                Instruction::ResumeProcess => {
+                    self.paused = false;
+                },
                 Instruction::DebugLog { width, log_id, operand_type, memory_type, address_register, value_register, offset_register, relative_address } => {
                     let value = match operand_type {
                         0 => {
