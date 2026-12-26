@@ -716,7 +716,8 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         let mut state = self.lock();
         let watermark;
         {
-            let (allocations, submissions) = (&mut state.allocations, &mut state.submissions);
+            let state_ref = &mut *state;
+            let (allocations, submissions) = (&mut state_ref.allocations, &mut state_ref.submissions);
             let record = submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?;
             if record.committed {
                 return Err(GpuMemoryError::SubmissionAlreadyCommitted);
@@ -809,7 +810,8 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
                 break;
             };
             {
-                let (allocations, submissions) = (&mut state.allocations, &mut state.submissions);
+                let state_ref = &mut *state;
+            let (allocations, submissions) = (&mut state_ref.allocations, &mut state_ref.submissions);
                 let record = submissions.get(&serial)
                     .ok_or(GpuMemoryError::SubmissionNotFound)?;
                 let status = self.resource_registry.unpin_many(
