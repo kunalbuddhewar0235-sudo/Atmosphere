@@ -46,6 +46,16 @@ pub enum LayeredFsError {
     Io,
 }
 
+fn reserve_layered_path_scratch() -> Result<Option<MemoryPoolLease>, LayeredFsError> {
+    let bytes = crate::romfs::MAX_ROMFS_PATH_BYTES
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(4096))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(LayeredFsError::Io)?;
+    reserve_active_memory_pool(MemoryPoolKind::System, bytes)
+        .map_err(|_| LayeredFsError::Io)
+}
+
 /// A stable, read-only file view. Implementations must bounds-check every read.
 pub trait LayeredFileSource: Send + Sync {
     fn len(&self) -> u64;
@@ -116,6 +126,7 @@ impl LayeredFileSystem {
 
     /// The first layer containing the path determines its effective type.
     pub fn entry_type(&self, path: &str) -> Result<EntryType, LayeredFsError> {
+        let _path_scratch_lease = reserve_layered_path_scratch()?;
         let path = normalize_path(path)?;
         for layer in &self.layers {
             if let Some(kind) = layer.entry_type(&path)? { return Ok(kind); }
@@ -124,6 +135,7 @@ impl LayeredFileSystem {
     }
 
     pub fn open_file(&self, path: &str) -> Result<LayeredFileHandle, LayeredFsError> {
+        let _path_scratch_lease = reserve_layered_path_scratch()?;
         let path = normalize_path(path)?;
         for layer in &self.layers {
             match layer.entry_type(&path)? {
@@ -141,6 +153,7 @@ impl LayeredFileSystem {
     /// Merge same-path directories. A higher-priority file shadows the path;
     /// lower-priority file conflicts are ignored beneath a higher directory.
     pub fn read_directory(&self, path: &str) -> Result<Vec<DirectoryEntry>, LayeredFsError> {
+        let _path_scratch_lease = reserve_layered_path_scratch()?;
         let path = normalize_path(path)?;
         let effective = self.entry_type(&path)?;
         if effective == EntryType::File { return Err(LayeredFsError::NotDirectory); }
@@ -228,6 +241,7 @@ fn validate_entry_name(name: &str) -> Result<(), LayeredFsError> {
 struct RomFsLayerFile {
     reader: Arc<RomFsReader>,
     handle: RomFsFileHandle,
+    _pool_lease: Option<MemoryPoolLease>,
 }
 
 impl LayeredFileSource for RomFsLayerFile {
@@ -259,7 +273,17 @@ impl ReadOnlyLayer for RomFsReadOnlyLayer {
 
     fn open_file(&self, path: &str) -> Result<Option<Arc<dyn LayeredFileSource>>, LayeredFsError> {
         match self.reader.open_file(path) {
-            Ok(handle) => Ok(Some(Arc::new(RomFsLayerFile { reader: self.reader.clone(), handle }))),
+            Ok(handle) => {
+                let pool_lease = reserve_active_memory_pool(
+                    MemoryPoolKind::System,
+                    (core::mem::size_of::<RomFsLayerFile>() + 96) as u64,
+                ).map_err(|_| LayeredFsError::Io)?;
+                Ok(Some(Arc::new(RomFsLayerFile {
+                    reader: self.reader.clone(),
+                    handle,
+                    _pool_lease: pool_lease,
+                })))
+            },
             Err(RomFsError::PathNotFound) => Ok(None),
             Err(error) => Err(map_romfs_error(error)),
         }
