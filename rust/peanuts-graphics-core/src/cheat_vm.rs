@@ -6,6 +6,112 @@
 //! semantics are ported. Memory access is delegated to a caller-owned adapter
 //! that must enforce guest address-space permissions and mapping bounds.
 
+use crate::guest_memory::GuestMemory;
+use std::cell::Cell;
+
+/// One Atmosphère cheat memory area, expressed as a checked guest VA extent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheatMemoryRegion {
+    pub base: u64,
+    pub size: u64,
+}
+
+impl CheatMemoryRegion {
+    pub fn is_present(self) -> bool {
+        self.base != 0 && self.size != 0 && self.base.checked_add(self.size).is_some()
+    }
+}
+
+/// Memory layout matching dmnt::cheat::CheatProcessMetadata.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheatProcessMemoryLayout {
+    pub main_nso: CheatMemoryRegion,
+    pub heap: CheatMemoryRegion,
+    pub alias: CheatMemoryRegion,
+    pub aslr: CheatMemoryRegion,
+}
+
+/// Bounded adapter from the DMNT VM to the active Rust-owned process address
+/// space. Region-relative accesses are confined to their declared extent;
+/// absolute register-pointer operations are still checked by GuestMemory's
+/// mapping and read/write permissions.
+pub struct GuestProcessCheatMemory<'a> {
+    memory: &'a mut GuestMemory,
+    layout: CheatProcessMemoryLayout,
+    pending_region_bound: Cell<Option<(u64, u64)>>,
+}
+
+impl<'a> GuestProcessCheatMemory<'a> {
+    pub fn new(memory: &'a mut GuestMemory, layout: CheatProcessMemoryLayout) -> Self {
+        Self {
+            memory,
+            layout,
+            pending_region_bound: Cell::new(None),
+        }
+    }
+
+    fn region_for_type(&self, memory_type: u8) -> Result<CheatMemoryRegion, ()> {
+        let region = match memory_type {
+            0 => self.layout.main_nso,
+            1 => self.layout.heap,
+            2 => self.layout.alias,
+            3 => self.layout.aslr,
+            4 => return Err(()),
+            _ => return Err(()),
+        };
+        if !region.is_present() {
+            return Err(());
+        }
+        Ok(region)
+    }
+
+    fn validate_pending_bound(&self, address: u64, length: usize) -> Result<(), ()> {
+        let Some((base, end)) = self.pending_region_bound.take() else {
+            return Ok(());
+        };
+        let access_end = address.checked_add(u64::try_from(length).map_err(|_| ())?)
+            .ok_or(())?;
+        if address < base || access_end > end || access_end < address {
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+impl CheatMemory for GuestProcessCheatMemory<'_> {
+    fn resolve_address(
+        &self,
+        memory_type: u8,
+        relative_address: u64,
+        register_offset: u64,
+    ) -> Result<u64, ()> {
+        let offset = relative_address.checked_add(register_offset).ok_or(())?;
+        if memory_type == 4 {
+            self.pending_region_bound.set(None);
+            return Ok(offset);
+        }
+        let region = self.region_for_type(memory_type)?;
+        if offset >= region.size {
+            return Err(());
+        }
+        let end = region.base.checked_add(region.size).ok_or(())?;
+        let address = region.base.checked_add(offset).ok_or(())?;
+        self.pending_region_bound.set(Some((region.base, end)));
+        Ok(address)
+    }
+
+    fn read_guest(&self, address: u64, output: &mut [u8]) -> Result<(), ()> {
+        self.validate_pending_bound(address, output.len())?;
+        self.memory.read(address, output).map_err(|_| ())
+    }
+
+    fn write_guest(&mut self, address: u64, input: &[u8]) -> Result<(), ()> {
+        self.validate_pending_bound(address, input.len())?;
+        self.memory.write(address, input).map_err(|_| ())
+    }
+}
+
+
 pub const REGISTER_COUNT: usize = 16;
 pub const MAX_PROGRAM_WORDS: usize = 16 * 1024;
 pub const DEFAULT_INSTRUCTION_BUDGET: usize = 1_000_000;
@@ -449,6 +555,33 @@ mod tests {
         let mut vm = AtmosphereCheatVm::new();
         assert_eq!(vm.execute(&words, &mut memory, 0, 100).unwrap(), 1);
         assert_eq!(&memory.bytes[8..12], &0xAABB_CCDDu32.to_le_bytes());
+    }
+
+    #[test]
+    fn live_guest_memory_adapter_enforces_memory_area_and_guest_permissions() {
+        use crate::guest_memory::{Permissions, PAGE_SIZE};
+
+        let mut guest = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        guest.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        guest.map(0x3000, PAGE_SIZE, Permissions::READ, None).unwrap();
+        let layout = CheatProcessMemoryLayout {
+            main_nso: CheatMemoryRegion { base: 0x1000, size: PAGE_SIZE as u64 },
+            heap: CheatMemoryRegion::default(),
+            alias: CheatMemoryRegion::default(),
+            aslr: CheatMemoryRegion::default(),
+        };
+        let mut memory = GuestProcessCheatMemory::new(&mut guest, layout);
+        assert_eq!(memory.resolve_address(0, 0x10, 4), Ok(0x1014));
+        memory.write_guest(0x1014, &[0xAA, 0xBB]).unwrap();
+        let mut output = [0u8; 2];
+        memory.read_guest(0x1014, &mut output).unwrap();
+        assert_eq!(output, [0xAA, 0xBB]);
+
+        assert!(memory.resolve_address(0, PAGE_SIZE as u64 - 1, 0).is_ok());
+        assert!(memory.write_guest(0x1FFF, &[1, 2]).is_err());
+        assert!(memory.resolve_address(1, 0, 0).is_err());
+        assert_eq!(memory.resolve_address(4, 0x3000, 0), Ok(0x3000));
+        assert!(memory.write_guest(0x3000, &[1]).is_err());
     }
 
     #[test]
