@@ -551,6 +551,16 @@ impl AuthenticatedTitleRuntime {
         }).map_err(|_| CheatVmError::MemoryFault)?
     }
 
+    /// Pause or resume the title-scoped DMNT VM without stopping guest execution.
+    /// This is the host control surface corresponding to FF0/FF1 process opcodes.
+    pub fn set_cheat_process_paused(&mut self, paused: bool) -> Result<(), CheatVmError> {
+        if self.released {
+            return Err(CheatVmError::MemoryFault);
+        }
+        self.cheat_vm.set_paused(paused);
+        Ok(())
+    }
+
     /// Reset VM registers and loop state when changing or unloading a title.
     pub fn reset_cheat_vm(&mut self) {
         self.cheat_vm.reset();
