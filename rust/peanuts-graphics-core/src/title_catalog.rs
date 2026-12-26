@@ -305,7 +305,7 @@ pub fn group_titles(entries: &[TitlePackageEntry]) -> Vec<GroupedBaseTitle> {
     out
 }
 
-pub const fn abi_self_check() -> bool {
+pub fn abi_self_check() -> bool {
     matches!(classify_title_id(0x0100_DCA0_064A_6000), TitleContentKind::BaseGame)
         && matches!(classify_title_id(0x0100_DCA0_064A_6800), TitleContentKind::Update)
         && matches!(classify_title_id(0x0100_DCA0_064A_7001), TitleContentKind::Dlc)
