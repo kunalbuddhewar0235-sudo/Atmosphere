@@ -578,8 +578,8 @@ impl GuestProcessSession {
         }
         if address == 0
             || size == 0
-            || address % PAGE_SIZE as u64 != 0
-            || size % PAGE_SIZE as u64 != 0
+            || !address.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE as u64)
             || permission & !0x3 != 0
             || permission == 0x2
         {
