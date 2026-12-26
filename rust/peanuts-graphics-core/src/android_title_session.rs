@@ -370,8 +370,8 @@ pub unsafe extern "C" fn peanuts_title_session_memory_pool_snapshot(
     TITLE_SESSION_OK
 }
 
-/// Reserve Applet or System pool bytes. Application backing is owned by
-/// GuestMemory and cannot be double-reserved through this interface.
+/// Reserve bytes from an owned pool. Application leases are intended for
+/// guest GPU resources and reduce the backing budget available to GuestMemory.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_reserve_memory_pool(
     session_handle: u64,
