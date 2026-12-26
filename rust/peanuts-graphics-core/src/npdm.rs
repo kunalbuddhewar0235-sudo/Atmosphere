@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)] // Keep focused subsystem regression modules beside the state and ABI they verify.
+
 //! Bounded Rust NPDM parsing and ACID authentication.
 //!
 //! The structural parser extracts process core/priority policy and supported
