@@ -2133,6 +2133,43 @@ pub unsafe extern "C" fn peanuts_title_session_attach_layeredfs_mod_directory(
     }
 }
 
+/// Replace the authenticated title's Atmosphère DMNT program. The title
+/// runtime validates opcode framing and control-flow nesting before publishing
+/// the replacement. It executes the enabled program before each guest slice.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_set_cheat_program(
+    session_handle: u64,
+    program_words: *const u32,
+    program_word_count: usize,
+    enabled: u32,
+) -> i32 {
+    if session_handle == 0 || enabled > 1
+        || program_word_count > crate::cheat_vm::MAX_PROGRAM_WORDS
+        || (program_word_count != 0 && program_words.is_null())
+    {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let words: &[u32] = if program_word_count == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(program_words, program_word_count) }
+    };
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    match session.runtime.set_cheat_program(words, enabled != 0) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => {
+            record_session_error(format!("Atmosphere cheat program rejected: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_run_slice(
     session_handle: u64,
