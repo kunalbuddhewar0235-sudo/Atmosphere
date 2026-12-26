@@ -912,7 +912,7 @@ mod tests {
         let words = [
             0xaaaa_0000_0000_0000,
             FADD_REGISTER_VALUE | (2u64 << 20) | (1u64 << 8) | (1u64 << 44) | 3,
-            FADD_CBUF_VALUE | (1u64 << 34) | (0u64 << 20) | (7u64 << 16) | (2u64 << 8) | 4,
+            FADD_CBUF_VALUE | (1u64 << 34) | (7u64 << 16) | (2u64 << 8) | 4,
             FADD_IMM20_VALUE | ((0x3f800u64 & 0x7ffff) << 20) | (7u64 << 16) | (1u64 << 8) | 5,
             0xdddd_0000_0000_0000,
             FADD32I_VALUE | (0x4000_0000u64 << 20) | (7u64 << 16) | (3u64 << 8) | 6,
