@@ -74,7 +74,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheStress
     pci.queueFamilyIndex = family;
     vr = vkCreateCommandPool(device, &pci, nullptr, &pool);
     if (vr != VK_SUCCESS) return finish(phase84Report(false, "vkCreateCommandPool"));
-    cache = new peanuts::vulkan::GuestBufferCache(physical, device);
+    cache = new peanuts::vulkan::GuestBufferCache(physical, device, 128ULL * 1024ULL * 1024ULL);
     constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     constexpr uint64_t keys[] = {0x840001, 0x840002, 0x840003};
     std::array<std::array<uint8_t, 32>, 3> payloads{};
