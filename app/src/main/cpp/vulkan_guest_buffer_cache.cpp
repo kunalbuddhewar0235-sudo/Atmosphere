@@ -64,6 +64,8 @@ GuestBufferCache::~GuestBufferCache() {
         const VkResult idle = device_ != VK_NULL_HANDLE
             ? vkDeviceWaitIdle(device_) : VK_ERROR_DEVICE_LOST;
         std::vector<DeviceLifetime::OrphanedRustAllocation> orphaned;
+        uint64_t reserveSessionHandle = 0;
+        uint64_t reserveLeaseHandle = 0;
         {
             std::lock_guard<std::mutex> lock(deviceLifetime_->mutex);
             if (deviceLifetime_->rustMemoryContext != nullptr) {
@@ -77,7 +79,15 @@ GuestBufferCache::~GuestBufferCache() {
                 deviceLifetime_->rustMemoryContext = nullptr;
                 deviceLifetime_->rustMemoryPoolReserveBytes = 0;
             }
+            reserveSessionHandle = deviceLifetime_->titleSessionHandle;
+            reserveLeaseHandle = deviceLifetime_->applicationPoolReserveLeaseHandle;
+            deviceLifetime_->titleSessionHandle = 0;
+            deviceLifetime_->applicationPoolReserveLeaseHandle = 0;
             orphaned.swap(deviceLifetime_->orphanedRustAllocations);
+        }
+        if (reserveSessionHandle != 0 && reserveLeaseHandle != 0) {
+            (void)peanuts_title_session_release_memory_pool_lease(
+                reserveSessionHandle, reserveLeaseHandle);
         }
         for (const auto& allocation : orphaned) {
             if (memoryManager_ && allocation.accountingId != 0)
