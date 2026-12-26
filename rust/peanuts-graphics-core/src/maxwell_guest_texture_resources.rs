@@ -380,7 +380,7 @@ mod tests {
     }
 
     fn append_words(target: &mut [u8], words: &[u32; 8]) {
-        for (chunk, word) in target.chunks_exact_mut(4).zip(words) {
+        for (chunk, word) in target.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
     }
