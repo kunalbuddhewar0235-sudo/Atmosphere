@@ -103,6 +103,7 @@ pub mod hid_shared_memory;
 pub mod horizon_ipc;
 pub mod romfs;
 pub mod nca_romfs;
+pub mod bktr;
 pub mod horizon_fsp;
 pub mod horizon_am;
 pub mod horizon_vi;
@@ -194,6 +195,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && horizon_ipc::abi_self_check()
             && romfs::abi_self_check()
             && nca_romfs::abi_self_check()
+            && bktr::abi_self_check()
             && layered_fs::abi_self_check()
             && cheat_vm::abi_self_check()
             && mounted_title_fs::abi_self_check()
