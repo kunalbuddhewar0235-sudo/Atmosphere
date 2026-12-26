@@ -313,6 +313,34 @@ pub struct GuestMemoryRegionIdentity {
     pub generation: u64,
 }
 
+/// SVC 0x06 QueryMemory result matching Atmosphère's lp64::MemoryInfo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestMemoryInfo {
+    pub base_address: u64,
+    pub size: u64,
+    pub state: u32,
+    pub attribute: u32,
+    pub permission: u32,
+    pub ipc_count: u32,
+    pub device_count: u32,
+    pub padding: u32,
+}
+
+pub const MEMORY_STATE_FREE: u32 = 0x00;
+pub const MEMORY_STATE_CODE: u32 = 0x03;
+pub const MEMORY_STATE_CODE_DATA: u32 = 0x04;
+pub const MEMORY_STATE_NORMAL: u32 = 0x05;
+pub const MEMORY_STATE_STACK: u32 = 0x0B;
+pub const MEMORY_STATE_THREAD_LOCAL: u32 = 0x0C;
+pub const MEMORY_STATE_INACCESSIBLE: u32 = 0x10;
+pub const MEMORY_ATTRIBUTE_LOCKED: u32 = 1 << 0;
+
+/// Current ARM64 user-address envelope used by the Rust guest address space.
+/// The low 128 MiB null guard and 47-bit upper bound follow the project's
+/// Switch ARM64 virtual-address profile.
+pub const USER_ADDRESS_SPACE_START: u64 = 0x0800_0000;
+pub const USER_ADDRESS_SPACE_END: u64 = 0x0000_8000_0000_0000;
+
 #[derive(Debug)]
 struct Region {
     end: u64,
@@ -495,6 +523,136 @@ impl GuestMemory {
         let applied = aligned.max(self.committed_bytes);
         self.backing_budget_bytes = applied;
         (previous, applied, self.committed_bytes)
+    }
+
+    fn effective_permissions(region: &Region, offset: usize) -> Permissions {
+        region.permission_overrides.iter()
+            .find(|range| range.start <= offset && offset < range.end)
+            .map_or(region.permissions, |range| range.permissions)
+    }
+
+    fn query_page_attribute(region: &Region, page_index: usize) -> u32 {
+        let mut attribute = u32::from(
+            region.memory_attributes.get(page_index).copied().unwrap_or(0),
+        );
+        let page_start = page_index.saturating_mul(PAGE_SIZE);
+        let page_end = page_start.saturating_add(PAGE_SIZE);
+        let locked = region.permission_locks.iter().any(|range| {
+            range.start < page_end && page_start < range.end
+        });
+        if locked && attribute & MEMORY_ATTRIBUTE_PERMISSION_LOCKED == 0 {
+            attribute |= MEMORY_ATTRIBUTE_LOCKED;
+        }
+        attribute
+    }
+
+    fn permission_bits(permissions: Permissions) -> u32 {
+        u32::from(permissions.read)
+            | (u32::from(permissions.write) << 1)
+            | (u32::from(permissions.execute) << 2)
+    }
+
+    fn state_for_region(region: &Region, permissions: Permissions) -> u32 {
+        if region.thread_local_page {
+            MEMORY_STATE_THREAD_LOCAL
+        } else if region.shared_alias {
+            MEMORY_STATE_STACK
+        } else if permissions.execute {
+            MEMORY_STATE_CODE
+        } else if permissions.read && !permissions.write {
+            MEMORY_STATE_CODE_DATA
+        } else if permissions.read || permissions.write {
+            MEMORY_STATE_NORMAL
+        } else {
+            MEMORY_STATE_INACCESSIBLE
+        }
+    }
+
+    /// Return the memory block containing the queried address, or its enclosing
+    /// free block when the address lies in a user-space gap. Adjacent pages with
+    /// different permission/attribute metadata are reported as separate blocks.
+    /// PageInfo flags are zero on Atmosphère's current QueryInfoImpl path.
+    pub fn query_info(&self, address: u64) -> GuestMemoryInfo {
+        if address < USER_ADDRESS_SPACE_START || address >= USER_ADDRESS_SPACE_END {
+            return GuestMemoryInfo {
+                base_address: USER_ADDRESS_SPACE_END,
+                size: USER_ADDRESS_SPACE_END.wrapping_neg(),
+                state: MEMORY_STATE_INACCESSIBLE,
+                ..GuestMemoryInfo::default()
+            };
+        }
+
+        if let Some((&base, region)) = self.regions.range(..=address).next_back() {
+            if address < region.end {
+                let offset = usize::try_from(address - base).unwrap_or(0);
+                let permissions = Self::effective_permissions(region, offset);
+                let page_index = offset / PAGE_SIZE;
+                let attribute = Self::query_page_attribute(region, page_index);
+
+                let mut block_start = page_index.saturating_mul(PAGE_SIZE);
+                let mut block_end = block_start.saturating_add(PAGE_SIZE).min(region.size);
+                while block_start >= PAGE_SIZE {
+                    let previous_page = block_start / PAGE_SIZE - 1;
+                    if Self::query_page_attribute(region, previous_page) != attribute {
+                        break;
+                    }
+                    block_start -= PAGE_SIZE;
+                }
+                while block_end < region.size {
+                    let next_page = block_end / PAGE_SIZE;
+                    if Self::query_page_attribute(region, next_page) != attribute {
+                        break;
+                    }
+                    block_end = block_end.saturating_add(PAGE_SIZE).min(region.size);
+                }
+
+                let mut permission_start = 0usize;
+                let mut permission_end = region.size;
+                for override_range in &region.permission_overrides {
+                    if override_range.start <= offset && offset < override_range.end {
+                        permission_start = override_range.start;
+                        permission_end = override_range.end;
+                        break;
+                    }
+                    if override_range.end <= offset {
+                        permission_start = permission_start.max(override_range.end);
+                    } else if override_range.start > offset {
+                        permission_end = permission_end.min(override_range.start);
+                        break;
+                    }
+                }
+                block_start = block_start.max(permission_start);
+                block_end = block_end.min(permission_end);
+
+                let info_base = base.saturating_add(block_start as u64);
+                return GuestMemoryInfo {
+                    base_address: info_base,
+                    size: (block_end.saturating_sub(block_start)) as u64,
+                    state: Self::state_for_region(region, permissions),
+                    attribute,
+                    permission: Self::permission_bits(permissions),
+                    ipc_count: 0,
+                    device_count: 0,
+                    padding: 0,
+                };
+            }
+        }
+
+        let previous_end = self.regions.range(..=address).next_back()
+            .map(|(_, region)| region.end)
+            .unwrap_or(USER_ADDRESS_SPACE_START)
+            .max(USER_ADDRESS_SPACE_START);
+        let next_start = self.regions.range(address..).next()
+            .map(|(&base, _)| base)
+            .unwrap_or(USER_ADDRESS_SPACE_END)
+            .min(USER_ADDRESS_SPACE_END);
+        let base = previous_end.min(next_start);
+        GuestMemoryInfo {
+            base_address: base,
+            size: next_start.saturating_sub(base),
+            state: MEMORY_STATE_FREE,
+            ..GuestMemoryInfo::default()
+        }
     }
 
     pub fn mapped_bytes(&self) -> u64 { self.mapped_bytes }
