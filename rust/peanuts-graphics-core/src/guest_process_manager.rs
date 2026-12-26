@@ -89,6 +89,7 @@ impl GuestProcessManager {
 
     /// Allocate one never-reused manager identity. Zero is reserved for an
     /// exhausted allocator and causes the new manager to fail closed.
+    #[allow(deprecated)] // fetch_update remains available on the crate's Rust 1.89 MSRV.
     fn allocate_identity() -> u64 {
         NEXT_MANAGER_IDENTITY
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
