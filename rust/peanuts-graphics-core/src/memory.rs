@@ -867,4 +867,55 @@ mod tests {
         assert_eq!(projected, 101);
         assert_eq!(flags & (1 << 3), 1 << 3);
     }
+
+    #[test]
+    fn concurrent_track_and_eviction_keep_accounting_consistent() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let manager = Arc::new(VramManager::new(4096, 80).unwrap());
+        let mut workers = Vec::new();
+        for worker in 0..8u64 {
+            let manager = Arc::clone(&manager);
+            workers.push(thread::spawn(move || {
+                for index in 0..128u64 {
+                    let id = worker * 128 + index + 1;
+                    assert_eq!(manager.track(id, 1, 0, false), STATUS_OK);
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(manager.stats().used_bytes, 1024);
+        assert_eq!(manager.stats().allocation_count, 1024);
+
+        let plan = manager.plan_trim(0, 0);
+        assert_eq!(plan.allocation_ids.len(), 1024);
+        let ids = Arc::new(plan.allocation_ids);
+        let mut evictors = Vec::new();
+        for chunk in ids.chunks(128) {
+            let manager = Arc::clone(&manager);
+            let owned = chunk.to_vec();
+            evictors.push(thread::spawn(move || {
+                for id in owned {
+                    assert_eq!(manager.commit_eviction(id, 0), STATUS_OK);
+                }
+            }));
+        }
+        let mut allocators = Vec::new();
+        for worker in 0..4u64 {
+            let manager = Arc::clone(&manager);
+            allocators.push(thread::spawn(move || {
+                for index in 0..64u64 {
+                    let id = 10_000 + worker * 64 + index;
+                    assert_eq!(manager.track(id, 2, 0, false), STATUS_OK);
+                }
+            }));
+        }
+        for evictor in evictors { evictor.join().unwrap(); }
+        for allocator in allocators { allocator.join().unwrap(); }
+        assert_eq!(manager.stats().used_bytes, 512);
+        assert_eq!(manager.stats().allocation_count, 256);
+    }
 }

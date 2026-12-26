@@ -152,7 +152,8 @@ impl<T> GuestGpuUploadRevisionCache<T> {
     /// Evict one oldest-by-key entry other than the key just inserted.
     pub fn remove_oldest_except(&mut self, keep: GuestGpuUploadCacheKey) -> Option<T> {
         let oldest = self.entries.keys()
-            .find(|candidate| **candidate != keep)
+            .filter(|candidate| **candidate != keep)
+            .min()
             .copied()?;
         self.entries.remove(&oldest).map(|(_, value)| value)
     }

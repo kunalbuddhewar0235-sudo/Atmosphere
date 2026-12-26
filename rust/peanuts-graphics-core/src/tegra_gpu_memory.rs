@@ -1513,4 +1513,49 @@ mod tests {
         assert_eq!(manager.stats().allocation_count, 0);
     }
 
+
+    #[test]
+    fn concurrent_gpu_allocations_and_releases_preserve_live_accounting() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let backend = TestBackend::default();
+        let manager = Arc::new(manager(backend.clone()));
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let manager = Arc::clone(&manager);
+            workers.push(thread::spawn(move || {
+                let mut owned = Vec::new();
+                for _ in 0..32 {
+                    owned.push(manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap());
+                }
+                owned
+            }));
+        }
+        let mut allocations = Vec::new();
+        for worker in workers {
+            allocations.extend(worker.join().unwrap());
+        }
+        assert_eq!(allocations.len(), 256);
+        assert_eq!(manager.stats().allocation_count, 256);
+        assert_eq!(manager.stats().used_bytes, 256 * 0x1000);
+        assert_eq!(backend.allocation_count(), 256);
+
+        let mut releasers = Vec::new();
+        for chunk in allocations.chunks(32) {
+            let manager = Arc::clone(&manager);
+            let owned = chunk.to_vec();
+            releasers.push(thread::spawn(move || {
+                for identity in owned {
+                    manager.release(identity).unwrap();
+                }
+            }));
+        }
+        for releaser in releasers {
+            releaser.join().unwrap();
+        }
+        assert_eq!(manager.stats().allocation_count, 0);
+        assert_eq!(manager.stats().used_bytes, 0);
+        assert_eq!(backend.allocation_count(), 0);
+    }
 }
