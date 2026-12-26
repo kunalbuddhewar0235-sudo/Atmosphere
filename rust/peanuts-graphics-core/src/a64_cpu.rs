@@ -19,7 +19,7 @@ pub enum CpuExit {
     Fault(CpuFault),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct A64State {
     pub x: [u64; 31],
     pub sp: u64,
@@ -37,16 +37,6 @@ pub struct A64State {
     pub spsr_el1: u64,
     /// Exception syndrome for the most recent AArch64 SVC.
     pub esr_el1: u64,
-}
-impl Default for A64State {
-    fn default() -> Self {
-        Self {
-            x: [0; 31], sp: 0, pc: 0, pstate: 0,
-            fpcr: 0, fpsr: 0, v: A64VectorRegisterFile::default(),
-            tpidr_el0: 0, tpidrro_el0: 0,
-            elr_el1: 0, spsr_el1: 0, esr_el1: 0,
-        }
-    }
 }
 impl A64State {
     fn read_x(&self, register: u32) -> u64 {
