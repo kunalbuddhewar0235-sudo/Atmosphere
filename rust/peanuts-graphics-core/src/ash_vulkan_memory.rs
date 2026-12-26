@@ -274,7 +274,8 @@ impl VulkanFreeRangeAllocator {
 
         let prefix = aligned - start;
         let suffix = range_end - allocation_end;
-        let additional = usize::from(prefix != 0) + usize::from(suffix != 0);
+        let additional = (if prefix != 0 { 1usize } else { 0 })
+            + (if suffix != 0 { 1usize } else { 0 });
 
         // This is the only allocation point in the allocation path. Reserve
         // every needed partition slot before changing ownership metadata.
@@ -606,23 +607,47 @@ impl AshVulkanBufferMemoryBackend {
             }
         };
 
-        let block_mut = Arc::get_mut(&mut block)
-            .expect("new Vulkan memory block must remain uniquely owned");
+        let Some(block_mut) = Arc::get_mut(&mut block) else {
+            // This is not expected for a newly-created Arc, but keep the Vulkan
+            // allocation transactional if ownership assumptions ever change.
+            unsafe {
+                self.device.unmap_memory(memory);
+                self.device.free_memory(memory, None);
+            }
+            return Err(AshVulkanMemoryError::InvalidAllocation);
+        };
         block_mut.memory = memory;
         block_mut.mapped = mapped;
         block_mut.initialized = true;
         Ok(block)
     }
 
-    /// Remove a fully returned pool block. The pool lock is deliberately
+    fn trim_idle_pool_entry<T>(
+    pool: &mut Vec<Arc<T>>,
+    block: &Arc<T>,
+    is_completely_free: impl FnOnce(&T) -> bool,
+) -> bool {
+    if !is_completely_free(block.as_ref()) {
+        return false;
+    }
+    let Some(index) = pool.iter().position(|candidate| Arc::ptr_eq(candidate, block)) else {
+        return false;
+    };
+    pool.remove(index);
+    true
+}
+
+/// Remove a fully returned pool block. The pool lock is deliberately
     /// acquired before inspecting its free ranges, matching allocation's
     /// pool -> range lock order and preventing a concurrent allocation from
     /// reusing the block between the empty check and removal.
     fn trim_idle_pool_block(&self, block: &Arc<VulkanMemoryBlock>) {
         let mut pool = lock_recover(&self.pool_blocks);
-        if block.is_completely_free() {
-            pool.retain(|candidate| !Arc::ptr_eq(candidate, block));
-        }
+        let _ = trim_idle_pool_entry(
+            &mut pool,
+            block,
+            VulkanMemoryBlock::is_completely_free,
+        );
     }
 
     fn reserve_memory_range(
@@ -1313,6 +1338,30 @@ mod tests {
             Err(AshVulkanMemoryError::MetadataAllocationFailure)
         );
         assert!(values.is_empty());
+    }
+
+    #[test]
+    fn pool_eviction_keeps_fragmented_blocks_and_removes_only_fully_free_blocks() {
+        let block = Arc::new(Mutex::new(false));
+        let other = Arc::new(Mutex::new(true));
+        let mut pool = vec![Arc::clone(&block), Arc::clone(&other)];
+
+        assert!(!trim_idle_pool_entry(&mut pool, &block, |state| {
+            *state.lock().unwrap()
+        }));
+        assert_eq!(pool.len(), 2);
+
+        // A reclaimed fragmented block becomes evictable only when the last
+        // live allocation has been returned and its neighbours coalesce.
+        *block.lock().unwrap() = true;
+        assert!(trim_idle_pool_entry(&mut pool, &block, |state| {
+            *state.lock().unwrap()
+        }));
+        assert_eq!(pool.len(), 1);
+        assert!(Arc::ptr_eq(&pool[0], &other));
+        assert!(!trim_idle_pool_entry(&mut pool, &block, |state| {
+            *state.lock().unwrap()
+        }));
     }
 
     #[test]
