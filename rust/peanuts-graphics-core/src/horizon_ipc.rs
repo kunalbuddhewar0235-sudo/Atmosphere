@@ -379,6 +379,10 @@ impl GuestIpcRuntime {
         self.boot.set_installed_dlc_indices(indices);
     }
 
+    pub fn installed_dlc_indices(&self) -> &[u32] {
+        &self.boot.installed_dlc_indices
+    }
+
     fn allocate_object_id(&mut self) -> Result<u64, HorizonIpcError> {
         let id = self.next_object_id;
         if id == 0 {
