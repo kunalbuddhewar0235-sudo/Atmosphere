@@ -1252,11 +1252,12 @@ mod tests {
     }
 
     fn context(pc: u64) -> A64State {
-        let mut state = A64State::default();
-        state.pc = pc;
-        state.sp = 0x8000;
-        state.pstate = 0x3C5;
-        state
+        A64State {
+            pc,
+            sp: 0x8000,
+            pstate: 0x3C5,
+            ..A64State::default()
+        }
     }
 
     fn ready_session() -> GuestProcessSession {
