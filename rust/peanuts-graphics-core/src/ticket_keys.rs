@@ -1,4 +1,9 @@
-//! Rust title-key recovery for authenticated common and personalized ES tickets.
+//! Switch ticket title-key recovery with explicit authentication boundaries.
+//!
+//! AuthenticatedTicket helpers verify/require ticket PKI before returning a
+//! content key. ParsedTicket compatibility helpers do not authenticate the
+//! ticket; callers must keep that path distinct and enforce the NCA's own
+//! header signature, CNMT hash and section-integrity gates.
 //!
 //! The common-ticket path uses the user-supplied ticket_commonkey/titlekek
 //! revision key, or derives it from ticket_commonkey_source and master_key_##.
@@ -209,13 +214,19 @@ pub(crate) fn common_key_generation_from_parsed_ticket(ticket: &ParsedTicket<'_>
     common_key_id
 }
 
-/// Decrypt the 16-byte encrypted common title key from an authenticated ES
-/// ticket. The ticket must have passed certificate-chain and signature checks.
-/// The returned AES-128 content key is zeroized on drop.
+/// Decrypt the 16-byte encrypted common title key from a structurally
+/// parsed but **not necessarily authenticated** ticket.
 ///
-/// Only the common AES128_CBC ticket mode is currently supported; in the
-/// ticket's existing v2 field encoding this mode's title-key block is
-/// decrypted with the revision's ticket_commonkey/titlekek AES-ECB key.
+/// This is the compatibility path used for package-embedded fake-signed
+/// common tickets. It does not verify the ticket signature or certificate
+/// chain and must never be treated as an AuthenticatedTicket capability.
+/// Callers must retain the separate NCA header Sign1, CNMT content-hash and
+/// filesystem-section integrity gates before trusting content decrypted with
+/// this candidate key. The returned AES-128 key is zeroized on drop.
+///
+/// Only the common AES128_CBC ticket mode is supported here; the ticket's
+/// encrypted title-key block is decrypted with the resolved
+/// ticket_commonkey/titlekek AES-ECB key.
 pub(crate) fn decrypt_common_ticket_title_key_from_parsed(
     ticket: &crate::ticket::ParsedTicket<'_>,
     key_file_contents: &[u8],

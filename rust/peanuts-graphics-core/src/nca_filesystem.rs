@@ -228,11 +228,14 @@ fn read_bounded_pfs0_entry(
     Some(buf)
 }
 
-/// Resolves a Rights-ID AES-CTR content key from user-supplied `title.keys`
-/// first, falling back to an embedded `<rights_id>.tik` in the outer PFS0
-/// decrypted via `prod.keys` (`titlekek_XX` / `ticket_commonkey_XX` or
-/// `titlekek_source` + `master_key_XX`). When a matching `.cert` and
-/// `pki_root_sign_key_modulus` are present, full ES PKI verification is attempted first.
+/// Resolve a Rights-ID AES-CTR content key from user-supplied `title.keys`
+/// first, falling back to an embedded `<rights_id>.tik` from the outer PFS0.
+/// A matching `.cert` and `pki_root_sign_key_modulus` are used to attempt ES
+/// PKI authentication first. If that authenticated path is unavailable, the
+/// common-ticket fallback parses/decrypts the ticket without authenticating
+/// its signature; this is key recovery, not a ticket-authentication claim.
+/// Downstream NCA header Sign1, CNMT hash matching and section HTree checks
+/// remain required before any Program/Meta content is trusted.
 pub(crate) fn resolve_package_title_key_with_source(
     package: Option<&Pfs0Archive<'_>>,
     rights_id: &[u8; 16],
