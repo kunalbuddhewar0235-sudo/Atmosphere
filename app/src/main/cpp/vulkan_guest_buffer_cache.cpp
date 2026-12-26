@@ -300,6 +300,7 @@ bool GuestBufferCache::allocateCandidateLocked(
         titleIdentity->content_revision != 0;
     if (output.buffer != VK_NULL_HANDLE || output.memory != VK_NULL_HANDLE ||
         output.rustOwned || output.size != 0 ||
+        output.titleSessionHandle != 0 || output.applicationPoolLeaseHandle != 0 ||
         (bytes == nullptr && !directTitleSource) ||
         (titleSessionHandle != 0 && !directTitleSource) ||
         usage == 0 || size == 0) {
@@ -420,12 +421,28 @@ bool GuestBufferCache::allocateCandidateLocked(
         return false;
     }
 
+    uint64_t applicationPoolLeaseHandle = 0;
+    if (directTitleSource) {
+        PeanutsTitleSessionMemoryPoolLeaseReport poolLease{};
+        const int32_t poolStatus = peanuts_title_session_reserve_memory_pool(
+            titleSessionHandle, 0, allocation.allocation_size, &poolLease);
+        if (poolStatus != 0 || poolLease.lease_handle == 0) {
+            releaseCandidate();
+            error = "guestBufferCacheApplicationPoolReserveFailed:" +
+                    std::to_string(poolStatus);
+            return false;
+        }
+        applicationPoolLeaseHandle = poolLease.lease_handle;
+    }
+
     output.buffer = buffer;
     output.memory = VK_NULL_HANDLE;
     output.size = size;
     output.allocationSize = allocation.allocation_size;
     output.rustOwned = true;
     output.rustAllocation = allocation;
+    output.titleSessionHandle = directTitleSource ? titleSessionHandle : 0;
+    output.applicationPoolLeaseHandle = applicationPoolLeaseHandle;
     return true;
 }
 
