@@ -11,6 +11,7 @@
 //! take bytes from the active Application pool.
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MEMORY_POOL_PAGE_SIZE: u64 = 4096;
 pub const SWITCH_GUEST_DRAM_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -284,6 +285,9 @@ pub struct MemoryPoolManager {
 }
 
 static ACTIVE_MEMORY_POOL_MANAGER: OnceLock<Mutex<Option<MemoryPoolManager>>> = OnceLock::new();
+/// Whether callers may consume the retained manager. The manager itself stays
+/// resident across pressure resets so outstanding leases remain observable.
+static ACTIVE_MEMORY_POOL_ENABLED: AtomicBool = AtomicBool::new(false);
 
 fn active_memory_pool_manager_slot() -> &'static Mutex<Option<MemoryPoolManager>> {
     ACTIVE_MEMORY_POOL_MANAGER.get_or_init(|| Mutex::new(None))
@@ -302,23 +306,29 @@ pub fn configure_active_memory_pools(
     let mut slot = active_memory_pool_manager_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(manager) = slot.as_ref() {
+    let result = if let Some(manager) = slot.as_ref() {
         manager.reconfigure(plan)
     } else {
         let manager = MemoryPoolManager::new(plan)?;
         let snapshot = manager.snapshot();
         *slot = Some(manager);
         Ok(snapshot)
+    };
+    if result.is_ok() {
+        ACTIVE_MEMORY_POOL_ENABLED.store(true, Ordering::Release);
     }
+    result
 }
 
-/// Disable new temporary pool loans during invalid or low-memory samples.
-/// Outstanding leases retain their Arc and still release safely when dropped.
+/// Disable new pool allocations during invalid or low-memory samples.
+/// Keep the manager itself: outstanding RAII leases and the next valid sample
+/// must share the same counters. Dropping the manager here would orphan live
+/// allocations from the next process-wide accounting snapshot.
 pub fn clear_active_memory_pools() {
-    let mut slot = active_memory_pool_manager_slot()
+    let _slot = active_memory_pool_manager_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *slot = None;
+    ACTIVE_MEMORY_POOL_ENABLED.store(false, Ordering::Release);
 }
 
 /// Temporarily borrow from the active process-wide pool manager. Ok(None)
@@ -329,14 +339,14 @@ pub fn borrow_active_memory_pool(
     borrower: MemoryPoolKind,
     bytes: u64,
 ) -> Result<Option<TemporaryMemoryBorrow>, MemoryPoolError> {
-    let manager = active_memory_pool_manager_slot()
+    let slot = active_memory_pool_manager_slot()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .cloned();
-    manager
-        .map(|manager| manager.borrow_temporary(source, borrower, bytes))
-        .transpose()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(manager) = slot.as_ref() else { return Ok(None); };
+    if !ACTIVE_MEMORY_POOL_ENABLED.load(Ordering::Acquire) {
+        return Err(MemoryPoolError::InvalidConfiguration);
+    }
+    manager.borrow_temporary(source, borrower, bytes).map(Some)
 }
 
 /// Synchronize the shared Application backing baseline from committed CPU
@@ -344,14 +354,12 @@ pub fn borrow_active_memory_pool(
 pub fn set_active_application_usage(
     committed_bytes: u64,
 ) -> Result<Option<MemoryPoolSnapshot>, MemoryPoolError> {
-    let manager = active_memory_pool_manager_slot()
+    let slot = active_memory_pool_manager_slot()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .cloned();
-    manager
-        .map(|manager| manager.set_application_usage(committed_bytes))
-        .transpose()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(manager) = slot.as_ref() else { return Ok(None); };
+    if !ACTIVE_MEMORY_POOL_ENABLED.load(Ordering::Acquire) { return Ok(None); }
+    manager.set_application_usage(committed_bytes).map(Some)
 }
 
 /// Synchronize Android-owned Applet UI usage (menu allowance plus live bitmap
@@ -359,14 +367,12 @@ pub fn set_active_application_usage(
 pub fn set_active_applet_usage(
     committed_bytes: u64,
 ) -> Result<Option<MemoryPoolSnapshot>, MemoryPoolError> {
-    let manager = active_memory_pool_manager_slot()
+    let slot = active_memory_pool_manager_slot()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .cloned();
-    manager
-        .map(|manager| manager.set_applet_usage(committed_bytes))
-        .transpose()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(manager) = slot.as_ref() else { return Ok(None); };
+    if !ACTIVE_MEMORY_POOL_ENABLED.load(Ordering::Acquire) { return Ok(None); }
+    manager.set_applet_usage(committed_bytes).map(Some)
 }
 
 /// Return the bytes held by independent Application-pool RAII leases.
@@ -385,12 +391,14 @@ pub fn reserve_active_memory_pool(
     bytes: u64,
 ) -> Result<Option<MemoryPoolLease>, MemoryPoolError> {
     if bytes == 0 { return Err(MemoryPoolError::InvalidConfiguration); }
-    let manager = active_memory_pool_manager_slot()
+    let slot = active_memory_pool_manager_slot()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .cloned();
-    manager.map(|manager| manager.reserve(pool, bytes)).transpose()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(manager) = slot.as_ref() else { return Ok(None); };
+    if !ACTIVE_MEMORY_POOL_ENABLED.load(Ordering::Acquire) {
+        return Err(MemoryPoolError::InvalidConfiguration);
+    }
+    manager.reserve(pool, bytes).map(Some)
 }
 
 /// Keep a persistent allocation lease synchronized with the current active
@@ -402,20 +410,29 @@ pub fn resize_active_memory_pool_lease(
     bytes: u64,
 ) -> Result<(), MemoryPoolError> {
     if bytes == 0 { lease.take(); return Ok(()); }
-    let manager = active_memory_pool_manager_slot()
+    let slot = active_memory_pool_manager_slot()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .cloned();
-    let Some(manager) = manager else { lease.take(); return Ok(()); };
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(manager) = slot.as_ref() else {
+        lease.take();
+        return Ok(());
+    };
+    if !ACTIVE_MEMORY_POOL_ENABLED.load(Ordering::Acquire) {
+        // While disabled, existing owners may release or shrink their charge,
+        // but no allocation may grow into a stale pre-pressure allowance.
+        return match lease.as_mut() {
+            Some(current) if current.pool == pool && bytes <= current.bytes => current.resize(bytes),
+            Some(_) => Err(MemoryPoolError::InvalidConfiguration),
+            None => Err(MemoryPoolError::InvalidConfiguration),
+        };
+    }
     match lease.as_mut() {
         Some(current) if Arc::ptr_eq(&current.state, &manager.state) && current.pool == pool => {
             current.resize(bytes)
         }
         _ => {
-            // Reserve against the new manager before releasing an old-manager
-            // lease. If the new reservation fails, the previous lease remains
-            // intact and the caller can fail closed without an accounting gap.
+            // Reserve against the retained manager before releasing an older
+            // owner lease; a failed reservation leaves the old charge intact.
             let replacement = manager.reserve(pool, bytes)?;
             *lease = Some(replacement);
             Ok(())
@@ -933,12 +950,25 @@ mod tests {
         .unwrap()
         .unwrap();
         drop(second);
+
+        let live_application = reserve_active_memory_pool(
+            MemoryPoolKind::Application,
+            5 * 1024 * 1024,
+        ).unwrap().unwrap();
+        let before_reset = active_application_reserved_bytes();
+        assert_eq!(before_reset, 5 * 1024 * 1024);
         clear_active_memory_pools();
-        assert!(borrow_active_memory_pool(
-            MemoryPoolKind::System,
+        assert!(reserve_active_memory_pool(
             MemoryPoolKind::Application,
             MEMORY_POOL_PAGE_SIZE,
-        ).unwrap().is_none());
+        ).is_err());
+        configure_active_memory_pools(plan).unwrap();
+        assert_eq!(active_application_reserved_bytes(), before_reset);
+        let refreshed = set_active_application_usage(256 * 1024 * 1024).unwrap().unwrap();
+        assert_eq!(refreshed.application.used_bytes, 261 * 1024 * 1024);
+        drop(live_application);
+        assert_eq!(active_application_reserved_bytes(), 0);
+        clear_active_memory_pools();
     }
 
     fn manager() -> MemoryPoolManager {
