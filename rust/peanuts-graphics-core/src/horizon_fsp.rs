@@ -54,6 +54,7 @@ enum MountedFileSystem {
 enum OpenFileHandle {
     RomFs(RomFsFileHandle),
     Layered(LayeredFileHandle),
+    Dlc(LayeredFileHandle),
 }
 
 pub struct FspServiceState {
@@ -149,6 +150,22 @@ impl FspServiceState {
         Ok(idx)
     }
 
+    /// Open an installed add-on-content RomFS file by AOC index. DLC
+    /// remains a separate namespace and does not shadow base/update/mod paths.
+    pub fn open_dlc_file(&mut self, dlc_index: u32, path: &str) -> Result<usize, u64> {
+        let Some(MountedFileSystem::Composed(mounted)) = self.romfs.as_ref() else {
+            return Err(RESULT_FS_TARGET_NOT_FOUND);
+        };
+        let handle = OpenFileHandle::Dlc(
+            mounted.open_dlc_file(dlc_index, path).map_err(map_layered_error)?
+        );
+        let Some((index, slot)) = self.open_files.iter_mut().enumerate().find(|(_, slot)| slot.is_none()) else {
+            return Err(RESULT_FS_UNSUPPORTED_OPERATION);
+        };
+        *slot = Some(handle);
+        Ok(index)
+    }
+
     pub fn read_file(&self, file_slot: usize, offset: i64, out: &mut [u8]) -> Result<u64, u64> {
         let Some(romfs) = self.romfs.as_ref() else {
             return Err(RESULT_FS_TARGET_NOT_FOUND);
@@ -164,7 +181,8 @@ impl FspServiceState {
                 .read_file_at(*handle, offset as u64, out)
                 .map(|n| n as u64)
                 .map_err(|_| RESULT_FS_OUT_OF_RANGE),
-            (MountedFileSystem::Composed(_), OpenFileHandle::Layered(handle)) => handle
+            (MountedFileSystem::Composed(_), OpenFileHandle::Layered(handle))
+            | (MountedFileSystem::Composed(_), OpenFileHandle::Dlc(handle)) => handle
                 .read_at(offset as u64, out)
                 .map(|n| n as u64)
                 .map_err(|_| RESULT_FS_OUT_OF_RANGE),
@@ -178,7 +196,7 @@ impl FspServiceState {
         };
         Ok(match handle {
             OpenFileHandle::RomFs(handle) => handle.byte_len,
-            OpenFileHandle::Layered(handle) => handle.len(),
+            OpenFileHandle::Layered(handle) | OpenFileHandle::Dlc(handle) => handle.len(),
         })
     }
 
@@ -226,6 +244,28 @@ mod mounted_title_tests {
         let count = fsp.read_file(slot, 0, &mut output).unwrap() as usize;
         output.truncate(count);
         output
+    }
+
+    #[test]
+    fn fsp_opens_dlc_files_in_a_separate_namespace() {
+        let base = reader(&[("base.bin", b"base")]);
+        let dlc = reader(&[("aoc.bin", b"dlc-content")]);
+        let mounted = MountedTitleFileSystem::new(
+            0x0100_0000_0000_0000,
+            base,
+            None,
+            vec![],
+            vec![(7, dlc)],
+        ).unwrap();
+
+        let mut fsp = FspServiceState::new();
+        fsp.attach_mounted_title_filesystem(mounted);
+
+        assert_eq!(fsp.entry_type("aoc.bin"), Err(RESULT_FS_PATH_NOT_FOUND));
+        let dlc_file = fsp.open_dlc_file(7, "aoc.bin").unwrap();
+        assert_eq!(read_all(&fsp, dlc_file), b"dlc-content");
+        fsp.close_file(dlc_file);
+        assert_eq!(fsp.open_dlc_file(8, "aoc.bin"), Err(RESULT_FS_PATH_NOT_FOUND));
     }
 
     #[test]
