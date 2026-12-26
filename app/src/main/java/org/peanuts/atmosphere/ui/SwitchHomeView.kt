@@ -94,6 +94,10 @@ data class SwitchHomeActions(
     val onLaunchGame: (GameLibraryItem) -> Unit,
     val onSelectGameFolder: () -> Unit,
     val onClearGameFolder: () -> Unit,
+    val onSelectUpdatesFolder: () -> Unit,
+    val onClearUpdatesFolder: () -> Unit,
+    val onSelectDlcFolder: () -> Unit,
+    val onClearDlcFolder: () -> Unit,
     val onSelectPackage: () -> Unit,
     val onOpenRustShellBringUp: () -> Unit,
     val onSelectTurnipDriver: () -> Unit,
@@ -1079,6 +1083,30 @@ class SwitchHomeView(
             setPadding(0, dp(4), 0, 0)
         })
         settingsBody.addView(addonCard)
+        val updateFolderActions = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(Button(activity).apply {
+                text = "Choose Updates Folder"
+                isAllCaps = false
+                setOnClickListener { actions.onSelectUpdatesFolder() }
+            })
+            addView(Button(activity).apply {
+                text = "Clear Updates Folder"
+                isAllCaps = false
+                setOnClickListener { actions.onClearUpdatesFolder() }
+            })
+            addView(Button(activity).apply {
+                text = "Choose DLC Folder"
+                isAllCaps = false
+                setOnClickListener { actions.onSelectDlcFolder() }
+            })
+            addView(Button(activity).apply {
+                text = "Clear DLC Folder"
+                isAllCaps = false
+                setOnClickListener { actions.onClearDlcFolder() }
+            })
+        }
+        settingsBody.addView(updateFolderActions)
 
         // Section 2: Diagnostics & Log Export
         sectionHeader("TESTS & LOG EXPORT")
