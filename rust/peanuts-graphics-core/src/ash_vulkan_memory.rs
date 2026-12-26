@@ -97,7 +97,7 @@ pub fn choose_memory_type(
         }
         let score = (flags & preferred).as_raw().count_ones();
         let choice = MemoryTypeChoice { index, properties: flags };
-        if best.map_or(true, |(best_score, best_choice)| {
+        if best.is_none_or(|(best_score, best_choice)| {
             score > best_score || (score == best_score && index < best_choice.index)
         }) {
             best = Some((score, choice));
@@ -228,9 +228,7 @@ impl VulkanFreeRangeAllocator {
         if let Some((&live_start, &live_size)) =
             self.allocated_ranges.range(..=aligned).next_back()
         {
-            let Some(live_end) = live_start.checked_add(live_size) else {
-                return None;
-            };
+            let live_end = live_start.checked_add(live_size)?;
             if live_end > aligned {
                 return None;
             }
@@ -649,7 +647,7 @@ pub fn create_ash_vulkan_tegra_gpu_memory_manager(
 ) -> Result<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>, AshVulkanMemoryError> {
     if page_size == 0
         || !page_size.is_power_of_two()
-        || gpu_va_base % u64::from(page_size) != 0
+        || !gpu_va_base.is_multiple_of(u64::from(page_size))
         || page_count == 0
         || budget_bytes == 0
     {
