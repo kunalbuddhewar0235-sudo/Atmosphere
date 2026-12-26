@@ -445,12 +445,12 @@ impl AudrenMixer {
 
                     // Resolve all `channel_ids[0..ch_count]` mix gains (up to 24 mix buffers per channel).
                     let mut ch_gains = [[0.0f32; 24]; MAX_VOICE_CHANNELS];
-                    for ci in 0..ch_count {
+                    for (ci, gains) in ch_gains.iter_mut().enumerate().take(ch_count) {
                         let ch_id = u32_at(input, voff + 0x140 + ci * 4) as usize;
                         if ch_id < channel_count {
                             let coff = channels_off + ch_id * CHANNEL_IN_BYTES;
                             if input[coff + 100] != 0 {
-                                for (mi, gain) in ch_gains[ci].iter_mut().enumerate() {
+                                for (mi, gain) in gains.iter_mut().enumerate() {
                                     let g = f32_at(input, coff + 4 + mi * 4);
                                     if g.is_finite() {
                                         *gain = g;
@@ -459,7 +459,7 @@ impl AudrenMixer {
                             }
                         } else if ci < 2 {
                             // Direct fallback to buffers 0/1 if channel descriptor omitted.
-                            ch_gains[ci][ci] = 1.0;
+                            gains[ci] = 1.0;
                         }
                     }
 
@@ -598,7 +598,7 @@ fn decode_wavebuf_channels(
         // Keep `adpcm_state` anchored at the wavebuf initial context so
         // repeated 5 ms `RequestUpdate` ticks index `sample_pos` without drift.
         let mut frame_state = adpcm_state;
-        for chunk in raw.chunks_exact(8) {
+        for chunk in raw.as_chunks::<8>().0.iter() {
             if mono.len() >= max_frames {
                 break;
             }
@@ -679,6 +679,7 @@ pub struct SubmixGraphNode {
 
 /// Kahn's topological ordering from source submixes toward final mix.
 /// Returns `Err(())` honestly if the guest graph contains a routing cycle.
+#[allow(clippy::result_unit_err)] // The graph sorter has one failure mode: a cycle in untrusted routing metadata.
 pub fn sort_submix_order(nodes: &[SubmixGraphNode]) -> Result<Vec<usize>, ()> {
     let n = nodes.len();
     let mut indegree = vec![0usize; n];
@@ -871,6 +872,7 @@ pub struct CircularBufferSink {
 }
 
 impl CircularBufferSink {
+    #[allow(clippy::result_unit_err)] // Guest ring-buffer writes fail as a single checked memory operation.
     pub fn write_pcm_i16(&mut self, memory: &mut GuestMemory, samples: &[i16]) -> Result<usize, ()> {
         if self.guest_addr == 0 || self.capacity_bytes < 2 || samples.is_empty() {
             return Err(());
