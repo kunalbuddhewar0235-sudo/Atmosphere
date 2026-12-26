@@ -184,6 +184,21 @@ impl MountedTitleFileSystem {
         Self::new(base_title_id, base_reader, Some(update_reader), mods, dlc)
     }
 
+    /// Attach an already-authenticated DLC RomFS to its isolated AOC index.
+    /// Duplicate indices are rejected; the base/mod/update namespace is
+    /// unchanged and DLC is never merged into the game's root.
+    pub fn attach_verified_dlc_reader(
+        &mut self,
+        dlc_index: u32,
+        reader: Arc<RomFsReader>,
+    ) -> Result<(), LayeredFsError> {
+        if self.dlc.contains_key(&dlc_index) {
+            return Err(LayeredFsError::Io);
+        }
+        self.dlc.insert(dlc_index, reader);
+        Ok(())
+    }
+
     pub fn base_title_id(&self) -> u64 { self.base_title_id }
     pub fn has_update_layer(&self) -> bool { self.update.is_some() }
     pub fn mod_layer_count(&self) -> usize { self.mods.len() }
