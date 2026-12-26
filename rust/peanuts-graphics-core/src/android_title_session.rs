@@ -2671,7 +2671,7 @@ mod tests {
     #[test]
     fn adaptive_title_create_rejects_android_low_memory_before_package_parsing() {
         let (path, fd) = create_temporary_file(b"not a package");
-        let keys = [b'k'];
+        let keys = *b"k";
         let mut report = PeanutsTitleSessionCreateReport::default();
         let mut plan = PeanutsGuestMemoryBudgetReport::default();
         let status = unsafe {
