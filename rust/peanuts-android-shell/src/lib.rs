@@ -24,6 +24,7 @@ use android_activity::ndk::native_window::NativeWindow;
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, attach_title_audio_sink, clear_title_hid_touches,
     guest_memory_committed_bytes, set_guest_memory_backing_budget,
+    trim_cached_guest_memory,
     detach_title_audio_sink, last_session_error, run_title_session_slice, stop_title_session,
     write_title_guest_render_target_readbacks, AndroidTitleSessionDrawBackend,
 };
@@ -1623,6 +1624,10 @@ pub fn android_main(app: AndroidApp) {
                     push_shell_log(false, "Shell resumed / focus gained".to_owned());
                 }
                 PollEvent::Main(MainEvent::LowMemory) => {
+                    // Latch the Android pressure signal before calculating new
+                    // CPU/GPU backing ceilings. A later system memory sample may
+                    // clear this flag after the pressure condition has eased.
+                    SHELL_MEMORY_LOW.store(true, Ordering::Release);
                     push_shell_log(true, "Android reported LowMemory inside Rust shell".to_owned());
                     if let Some(active) = active_vulkan_window.as_mut() {
                         // A trim notification is not proof that the GPU has stopped
@@ -1643,10 +1648,31 @@ pub fn android_main(app: AndroidApp) {
                             if let Some(executor) = active.graphics_executor.as_mut() {
                                 executor.clear_pipelines();
                             }
+                            // Guest pages may be shared with native GPU upload
+                            // resources. Compress/evict CPU backing only after the
+                            // tracked Vulkan fence has completed successfully.
+                            if let Some(handle) = active_title_session_handle() {
+                                match trim_cached_guest_memory(handle) {
+                                    Ok(released_bytes) if released_bytes > 0 => {
+                                        push_shell_log(false, format!(
+                                            "Low-memory guest-page compression released {} MiB of resident CPU backing",
+                                            released_bytes / (1024 * 1024),
+                                        ));
+                                    }
+                                    Ok(_) => {
+                                        push_shell_log(false, "Low-memory guest-page trim found no compressible or cached pages".to_owned());
+                                    }
+                                    Err(status) => {
+                                        push_shell_log(true, format!(
+                                            "Low-memory guest-page compression was rejected by the title runtime (status {status})",
+                                        ));
+                                    }
+                                }
+                            }
                         } else {
                             push_shell_log(
                                 true,
-                                "Low-memory trim retained Vulkan pipelines because fence completion was not proven".to_owned(),
+                                "Low-memory trim retained Vulkan and guest resources because fence completion was not proven".to_owned(),
                             );
                         }
                         if let Some(handle) = active_title_session_handle() {
