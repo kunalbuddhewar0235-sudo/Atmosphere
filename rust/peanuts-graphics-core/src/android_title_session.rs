@@ -433,15 +433,18 @@ pub unsafe extern "C" fn peanuts_title_session_release_memory_pool_lease(
     if session_handle == 0 || lease_handle == 0 {
         return TITLE_SESSION_INVALID_ARGUMENT;
     }
-    let mut sessions = registry().lock()
-        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
-    let session = sessions.get_mut(&session_handle)
-        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
     if session.pool_leases.remove(&lease_handle).is_some() {
-        Ok(TITLE_SESSION_OK)
+        TITLE_SESSION_OK
     } else {
-        Err(TITLE_SESSION_INVALID_ARGUMENT)
-    }.unwrap_or_else(|status| status)
+        TITLE_SESSION_INVALID_ARGUMENT
+    }
 }
 
 /// Temporarily borrow from Applet/System for work owned by another pool.
