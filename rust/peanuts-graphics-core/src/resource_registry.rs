@@ -354,7 +354,6 @@ pub extern "C" fn peanuts_vulkan_resource_registry_create() -> *mut ResourceRegi
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vulkan_resource_registry_destroy(
     registry: *mut ResourceRegistryOpaque,
 ) {
@@ -404,7 +403,6 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_register(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vulkan_resource_registry_release(
     registry: *mut ResourceRegistryOpaque,
     resource_id: u64,
@@ -421,7 +419,6 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_release(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vulkan_resource_registry_validate(
     registry: *mut ResourceRegistryOpaque,
     resource_id: u64,
@@ -441,7 +438,6 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_validate(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vulkan_resource_registry_pin_many(
     registry: *mut ResourceRegistryOpaque,
     resource_ids: *const u64,
@@ -475,7 +471,6 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_pin_many(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vulkan_resource_registry_unpin_many(
     registry: *mut ResourceRegistryOpaque,
     resource_ids: *const u64,
@@ -508,7 +503,6 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_unpin_many(
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_vulkan_resource_registry_get_stats(
     registry: *mut ResourceRegistryOpaque,
     output: *mut ResourceRegistryStatsFfi,
