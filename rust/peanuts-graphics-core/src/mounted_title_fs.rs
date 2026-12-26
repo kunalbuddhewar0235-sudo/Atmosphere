@@ -36,7 +36,6 @@ impl MountedTitleFileSystem {
     /// Application ID; the AOC index is supplied from the verified catalog.
     #[allow(clippy::too_many_arguments)]
     pub fn open_verified_dlc_reader(
-        dlc_index: u32,
         source: Arc<dyn ReadAt + Send + Sync>,
         archive: &Pfs0Archive<'_>,
         dlc_cnmt: &VerifiedCnmt,
@@ -46,6 +45,8 @@ impl MountedTitleFileSystem {
         base_title_id: u64,
         content_id: &[u8; 16],
     ) -> Result<(u32, Arc<RomFsReader>), LayeredFsError> {
+        let dlc_index = crate::title_catalog::dlc_index(dlc_cnmt.summary().title_id)
+            .ok_or(LayeredFsError::NcaRomFs(crate::nca_romfs::NcaRomFsError::InvalidDlcTitleIdentity))?;
         let source = crate::nca_romfs::open_verified_dlc_data_romfs_from_owned_package(
             source,
             archive,
