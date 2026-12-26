@@ -781,25 +781,21 @@ mod tests {
     }
 
     #[test]
-    fn cpu_and_gpu_resident_shares_never_exceed_the_dynamic_application_envelope() {
+    fn failed_memory_sample_produces_no_gpu_backing_allowance() {
+        let plan = calculate_memory_pool_plan(sample(0, 0), true);
+        assert_eq!(application_gpu_backing_limit_bytes(plan, 0, RENDERER_STAGING_RESERVE_BYTES), 0);
+    }
+
+    #[test]
+    fn gpu_budget_is_page_aligned_and_saturates_at_zero() {
         let plan = calculate_memory_pool_plan(
             sample(8 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024),
             true,
         );
-        assert_eq!(plan.status, 0);
-        let cpu = application_cpu_backing_limit_bytes(plan);
-        let gpu = application_gpu_backing_limit_bytes(plan);
-        assert_eq!(cpu + gpu, plan.application_pool_limit_bytes);
-        assert_eq!(cpu % MEMORY_POOL_PAGE_SIZE, 0);
-        assert_eq!(gpu % MEMORY_POOL_PAGE_SIZE, 0);
-        assert!(cpu > 0 && gpu > 0);
-    }
-
-    #[test]
-    fn failed_memory_sample_produces_no_gpu_backing_allowance() {
-        let plan = calculate_memory_pool_plan(sample(0, 0), true);
-        assert_eq!(application_gpu_backing_limit_bytes(plan), 0);
-        assert_eq!(application_cpu_backing_limit_bytes(plan), 0);
+        let budget = application_gpu_backing_limit_bytes(plan, 128 * 1024 * 1024, RENDERER_STAGING_RESERVE_BYTES);
+        assert_eq!(budget % MEMORY_POOL_PAGE_SIZE, 0);
+        assert!(budget < plan.application_pool_limit_bytes);
+        assert_eq!(application_gpu_backing_limit_bytes(plan, u64::MAX, 0), 0);
     }
 
     #[test]
