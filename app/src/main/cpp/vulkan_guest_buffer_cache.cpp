@@ -28,11 +28,10 @@ GuestBufferCache::GuestBufferCache(
         deviceLifetime_->rustMemoryStatus = -1;
         return;
     }
-    constexpr uint64_t kRustMemoryBudgetCap = 1024ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kGpuPageSize = 4096;
-    const uint64_t budget = std::min(maxBytes_, kRustMemoryBudgetCap);
-    const uint64_t pageCount = std::max<uint64_t>(
-        1, (budget + kGpuPageSize - 1) / kGpuPageSize);
+    const uint64_t budget = maxBytes_;
+    const uint64_t pageCount = budget / kGpuPageSize +
+        (budget % kGpuPageSize == 0 ? 0 : 1);
     void* context = nullptr;
     const int32_t status = peanuts_rust_gpu_memory_context_create(
         reinterpret_cast<void*>(instance_),
@@ -253,15 +252,14 @@ bool GuestBufferCache::ensureRustMemoryContextLocked() {
     // completed a clean epoch and the next allocation must create a new one.
     if (deviceLifetime_->rustMemoryStatus != 0) return false;
 
-    constexpr uint64_t kRustMemoryBudgetCap = 1024ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kGpuPageSize = 4096;
-    const uint64_t budget = std::min(maxBytes_, kRustMemoryBudgetCap);
+    const uint64_t budget = maxBytes_;
     if (budget == 0) {
         deviceLifetime_->rustMemoryStatus = -1;
         return false;
     }
-    const uint64_t pageCount = std::max<uint64_t>(
-        1, (budget + kGpuPageSize - 1) / kGpuPageSize);
+    const uint64_t pageCount = budget / kGpuPageSize +
+        (budget % kGpuPageSize == 0 ? 0 : 1);
     void* context = nullptr;
     const int32_t status = peanuts_rust_gpu_memory_context_create(
         reinterpret_cast<void*>(instance_),
