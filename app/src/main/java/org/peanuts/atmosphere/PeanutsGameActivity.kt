@@ -61,6 +61,7 @@ class PeanutsGameActivity : NativeActivity() {
     private var rt = 0f
 
     private lateinit var overlayRoot: FrameLayout
+    private lateinit var gameStage: FrameLayout
     private lateinit var touchLayer: FrameLayout
     private lateinit var hudPill: TextView
     private lateinit var pausePanel: LinearLayout
@@ -202,8 +203,31 @@ class PeanutsGameActivity : NativeActivity() {
 
     private fun installOverlay() {
         overlayRoot = FrameLayout(this)
-        touchLayer = FrameLayout(this)
+        gameStage = object : FrameLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxWidth = MeasureSpec.getSize(widthMeasureSpec)
+                val maxHeight = MeasureSpec.getSize(heightMeasureSpec)
+                val (stageWidth, stageHeight) = if (maxWidth * 9L > maxHeight * 16L) {
+                    ((maxHeight * 16L) / 9L).toInt() to maxHeight
+                } else {
+                    maxWidth to ((maxWidth * 9L + 8L) / 16L).toInt()
+                }
+                super.onMeasure(
+                    MeasureSpec.makeMeasureSpec(stageWidth.coerceAtLeast(1), MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(stageHeight.coerceAtLeast(1), MeasureSpec.EXACTLY),
+                )
+            }
+        }
         overlayRoot.addView(
+            gameStage,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            ),
+        )
+        touchLayer = FrameLayout(this)
+        gameStage.addView(
             touchLayer,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -211,9 +235,9 @@ class PeanutsGameActivity : NativeActivity() {
             ),
         )
 
-        // Safe-area inset listener so Nothing Phone 3a punch-hole cutout never
-        // overlaps controls or the Pause/FPS HUD.
-        overlayRoot.setOnApplyWindowInsetsListener { view, insets ->
+        // Safe-area insets adjust controls inside the fixed 16:9 stage without
+        // moving the stage away from the Vulkan viewport's centered origin.
+        gameStage.setOnApplyWindowInsetsListener { view, insets ->
             val left = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 insets.getInsets(WindowInsets.Type.displayCutout() or WindowInsets.Type.systemBars()).left
             } else {
@@ -245,7 +269,7 @@ class PeanutsGameActivity : NativeActivity() {
             }
             visibility = if (showHud) View.VISIBLE else View.GONE
         }
-        overlayRoot.addView(
+        gameStage.addView(
             hudPill,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -270,7 +294,7 @@ class PeanutsGameActivity : NativeActivity() {
             contentDescription = "Pause Game Menu"
             setOnClickListener { setPauseMenuVisible(!pauseVisible) }
         }
-        overlayRoot.addView(
+        gameStage.addView(
             menuBtn,
             FrameLayout.LayoutParams(dp(40), dp(40), Gravity.TOP or Gravity.END).apply {
                 setMargins(dp(14), dp(10), dp(14), dp(10))
@@ -279,7 +303,7 @@ class PeanutsGameActivity : NativeActivity() {
 
         pausePanel = buildPausePanel()
         pausePanel.visibility = View.GONE
-        overlayRoot.addView(
+        gameStage.addView(
             pausePanel,
             FrameLayout.LayoutParams(dp(290), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER),
         )
