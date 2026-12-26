@@ -796,6 +796,30 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_trimAuthenticatedTitleSes
 }
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_recompressAuthenticatedTitleSessionZstd(
+    JNIEnv* env, jobject, jlong sessionHandle, jint maximumPages) {
+    try {
+        if (sessionHandle <= 0 || maximumPages <= 0 || maximumPages > 64) {
+            return makeJsonString(env, gpuMemoryOperationJson(-1, "guestMemoryZstdRecompression"));
+        }
+        PeanutsTitleSessionZstdRecompressionReport report{};
+        const std::int32_t status = peanuts_title_session_recompress_idle_guest_memory_zstd(
+            static_cast<std::uint64_t>(sessionHandle),
+            static_cast<std::uint32_t>(maximumPages),
+            &report);
+        std::ostringstream fields;
+        fields << "\"pagesExamined\":" << report.pages_examined
+               << ",\"pagesRecompressed\":" << report.pages_recompressed
+               << ",\"bytesReclaimed\":" << report.bytes_reclaimed;
+        return makeJsonString(env, gpuMemoryOperationJson(
+            status, "guestMemoryZstdRecompression", status == 0 ? fields.str() : ""));
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"guestMemoryZstdRecompression","error":"nativeException"})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_applyAuthenticatedTitleSessionMemoryPressure(
     JNIEnv* env, jobject, jlong sessionHandle, jlong totalMemoryBytes,
     jlong availableMemoryBytes, jlong memoryThresholdBytes,

@@ -182,6 +182,17 @@ static_assert(sizeof(PeanutsTitleSessionMemoryPressureReport) == 56,
 static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40,
               "Rust title memory-pressure report offset mismatch");
 
+struct PeanutsTitleSessionZstdRecompressionReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t pages_examined;
+    std::uint32_t pages_recompressed;
+    std::uint64_t bytes_reclaimed;
+    std::uint64_t reserved;
+};
+static_assert(sizeof(PeanutsTitleSessionZstdRecompressionReport) == 32,
+              "Rust Zstandard recompression report ABI size mismatch");
+
 struct PeanutsGuestMemoryBudgetReport {
     // guest_memory_budget_bytes is the resident backing allowance from the
     // current Android sample. effective/absolute caps are the Switch ApplicationPool.
@@ -463,6 +474,10 @@ std::int32_t peanuts_title_session_hid_clear_touches(
 std::int32_t peanuts_title_session_trim_cached_guest_memory(
     std::uint64_t session_handle,
     std::uint64_t* output_released_bytes) noexcept;
+std::int32_t peanuts_title_session_recompress_idle_guest_memory_zstd(
+    std::uint64_t session_handle,
+    std::uint32_t maximum_pages,
+    PeanutsTitleSessionZstdRecompressionReport* output) noexcept;
 std::int32_t peanuts_title_session_apply_memory_pressure(
     std::uint64_t session_handle,
     std::uint64_t total_memory_bytes,
