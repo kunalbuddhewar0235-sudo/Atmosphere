@@ -2235,6 +2235,8 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<PeanutsGuestMemoryBudgetReport>() == 64
         && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 56
         && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40
+        && core::mem::size_of::<PeanutsTitleSessionMemoryPoolSnapshotReport>() == 88
+        && core::mem::size_of::<PeanutsTitleSessionMemoryPoolLeaseReport>() == 32
         && crate::guest_memory_budget::abi_self_check()
         && MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES == 64 * 1024 * 1024
         && core::mem::size_of::<PeanutsTitleGpuMemoryObjectIdentity>() == 16
