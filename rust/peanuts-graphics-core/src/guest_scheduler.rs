@@ -1962,6 +1962,107 @@ mod tests {
     }
 
     #[test]
+    fn query_memory_svc_reports_mapped_and_free_ranges_and_rejects_bad_outputs() {
+        const OUTPUT_BASE: u64 = 0x1_0000;
+        const INFO_POINTER: u64 = OUTPUT_BASE;
+        const PAGE_POINTER: u64 = OUTPUT_BASE + 0x40;
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        let code = [
+            svc(HorizonSvcId::QueryMemory as u16),
+            svc(HorizonSvcId::QueryMemory as u16),
+            svc(HorizonSvcId::QueryMemory as u16),
+            NOP,
+        ].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        memory.map(
+            0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code),
+        ).unwrap();
+        memory.map(
+            OUTPUT_BASE, PAGE_SIZE, Permissions::READ_WRITE, None,
+        ).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let mut context = A64State {
+            pc: 0x1000,
+            sp: 0x8000,
+            ..A64State::default()
+        };
+        context.x[0] = INFO_POINTER;
+        context.x[1] = PAGE_POINTER;
+        context.x[2] = 0x1000;
+        process.add_thread(1, context, GuestThreadState::Ready, 20, 0).unwrap();
+
+        let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
+        let mut dispatcher = GuestSvcDispatcher::new();
+        assert!(register_core_guest_svc_handlers(&mut dispatcher));
+
+        let mapped = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(mapped.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            mapped.svc_result.map(|result| result.svc_number),
+            Some(HorizonSvcId::QueryMemory as u32),
+        );
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        let mut encoded = [0u8; 40];
+        process.address_space().unwrap().read(INFO_POINTER, &mut encoded).unwrap();
+        assert_eq!(u64::from_le_bytes(encoded[0..8].try_into().unwrap()), 0x1000);
+        assert_eq!(u64::from_le_bytes(encoded[8..16].try_into().unwrap()), PAGE_SIZE as u64);
+        assert_eq!(u32::from_le_bytes(encoded[16..20].try_into().unwrap()), crate::guest_memory::MEMORY_STATE_CODE);
+        assert_eq!(u32::from_le_bytes(encoded[20..24].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(encoded[24..28].try_into().unwrap()), 5); // User R|X
+        assert_eq!(u32::from_le_bytes(encoded[28..32].try_into().unwrap()), 0);
+        let mut page_flags = [0u8; 4];
+        process.address_space().unwrap().read(PAGE_POINTER, &mut page_flags).unwrap();
+        assert_eq!(u32::from_le_bytes(page_flags), 0);
+
+        // The next SVC asks about an unmapped address in the gap before the
+        // output buffer. QueryMemory returns the enclosing free block.
+        let mut next = process.thread(1).unwrap().context.clone();
+        next.x[0] = INFO_POINTER;
+        next.x[1] = PAGE_POINTER;
+        next.x[2] = 0x3000;
+        process.update_ready_thread_context(1, next).unwrap();
+        let free = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(free.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::Success as u64,
+        );
+        process.address_space().unwrap().read(INFO_POINTER, &mut encoded).unwrap();
+        assert_eq!(u64::from_le_bytes(encoded[0..8].try_into().unwrap()), 0x2000);
+        assert_eq!(u64::from_le_bytes(encoded[8..16].try_into().unwrap()), OUTPUT_BASE - 0x2000);
+        assert_eq!(u32::from_le_bytes(encoded[16..20].try_into().unwrap()), crate::guest_memory::MEMORY_STATE_FREE);
+        assert_eq!(u32::from_le_bytes(encoded[24..28].try_into().unwrap()), 0);
+
+        // Invalid output pointers fail with the source-defined InvalidPointer result.
+        let mut invalid = process.thread(1).unwrap().context.clone();
+        invalid.x[0] = 0x5000;
+        invalid.x[1] = 0x6000;
+        invalid.x[2] = 0x1000;
+        process.update_ready_thread_context(1, invalid).unwrap();
+        let rejected = scheduler.run_next_slice_with_process_services(
+            &mut process, 1, &dispatcher,
+        );
+        assert_eq!(rejected.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
+            process.thread(1).unwrap().context.x[0],
+            HorizonMemorySvcResult::InvalidPointer as u64,
+        );
+    }
+
+    #[test]
     fn set_memory_permission_svc_applies_read_only_and_rejects_invalid_permission() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
         let code = [
