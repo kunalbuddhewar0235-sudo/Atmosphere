@@ -126,31 +126,64 @@ XciInspectionResult XciReader::parse(const ReadOnlyByteSource& source) {
         isTrimmed = true;
     }
 
-    // CardHeader.PartitionFsHeaderAddress is expressed in 0x200-byte
-    // gamecard media pages. Standard dumps place root HFS0 at 0x10000 (page
-    // 0x80); trimmed dumps without the 0x1000 key area place it at 0xF000.
+    // Retail CardHeader.partition_fs_header_address (0x130) is stored in bytes
+    // (commonly 0xF000 relative to CardHeader, placing root HFS0 at 0x10000 in
+    // untrimmed dumps and 0xF000 in trimmed dumps, or 0x10000 as a file offset).
+    // Also accept 0x200-byte page units used by earlier synthetic fixtures.
     constexpr uint64_t kGamecardPageBytes = 0x200;
     constexpr uint64_t kTrimmedRootHfs0Offset = 0xF000;
-    const uint64_t rootAddressPages = readU64(cardHeader.data() + 0x130);
+    const uint64_t rawRootAddress = readU64(cardHeader.data() + 0x130);
     const uint64_t headerSize = readU64(cardHeader.data() + 0x138);
-    uint64_t rootOffset = 0;
-    if (isTrimmed) {
-        if (rootAddressPages == kTrimmedRootHfs0Offset / kGamecardPageBytes ||
-            rootAddressPages == kExpectedRootHfs0Offset / kGamecardPageBytes) {
-            rootOffset = kTrimmedRootHfs0Offset;
-        } else {
-            return {XciError::UnsupportedPartitionOffset};
-        }
-    } else {
-        if (rootAddressPages != kExpectedRootHfs0Offset / kGamecardPageBytes)
-            return {XciError::UnsupportedPartitionOffset};
-        rootOffset = rootAddressPages * kGamecardPageBytes;
-    }
     if (headerSize == 0 || headerSize > kMaximumRootHeaderBytes)
         return {XciError::InvalidPartitionHeaderSize};
     const uint64_t sourceSize = source.size();
-    if (rootOffset > sourceSize || headerSize > sourceSize - rootOffset)
-        return {XciError::PartitionHeaderOutOfBounds};
+    const uint64_t headerEnd = isTrimmed ? kCardHeaderBytes : (kCardHeaderOffset + kCardHeaderBytes);
+    const uint64_t keyAreaBias = isTrimmed ? 0u : kCardHeaderOffset;
+    uint64_t candidates[5]{};
+    size_t candidateCount = 0;
+    auto pushCandidate = [&](uint64_t offset) {
+        for (size_t i = 0; i < candidateCount; ++i) {
+            if (candidates[i] == offset) return;
+        }
+        if (candidateCount < 5) candidates[candidateCount++] = offset;
+    };
+    if (rawRootAddress <= UINT64_MAX - keyAreaBias)
+        pushCandidate(keyAreaBias + rawRootAddress);
+    pushCandidate(rawRootAddress);
+    if (isTrimmed && rawRootAddress >= kCardHeaderOffset)
+        pushCandidate(rawRootAddress - kCardHeaderOffset);
+    if (rawRootAddress <= UINT64_MAX / kGamecardPageBytes) {
+        const uint64_t pageBytes = rawRootAddress * kGamecardPageBytes;
+        pushCandidate(pageBytes);
+        if (isTrimmed && pageBytes >= kCardHeaderOffset)
+            pushCandidate(pageBytes - kCardHeaderOffset);
+    }
+    uint64_t rootOffset = 0;
+    bool foundRoot = false;
+    for (size_t i = 0; i < candidateCount; ++i) {
+        const uint64_t candidate = candidates[i];
+        if (candidate < headerEnd || (candidate % kGamecardPageBytes) != 0 ||
+            candidate > sourceSize || headerSize > sourceSize - candidate) {
+            continue;
+        }
+        std::array<uint8_t, 4> magic{};
+        if (source.readAt(candidate, magic.data(), magic.size()) &&
+            magic[0] == 'H' && magic[1] == 'F' && magic[2] == 'S' && magic[3] == '0') {
+            rootOffset = candidate;
+            foundRoot = true;
+            break;
+        }
+    }
+    if (!foundRoot) {
+        if (rawRootAddress == kExpectedRootHfs0Offset / kGamecardPageBytes ||
+            rawRootAddress == kTrimmedRootHfs0Offset ||
+            rawRootAddress == kExpectedRootHfs0Offset) {
+            const uint64_t fallback = isTrimmed ? kTrimmedRootHfs0Offset : kExpectedRootHfs0Offset;
+            if (fallback > sourceSize || headerSize > sourceSize - fallback)
+                return {XciError::PartitionHeaderOutOfBounds};
+        }
+        return {XciError::UnsupportedPartitionOffset};
+    }
 
     rootSource_.bind(source, rootOffset, sourceSize - rootOffset);
     const auto parsed = rootArchive_.parse(rootSource_);

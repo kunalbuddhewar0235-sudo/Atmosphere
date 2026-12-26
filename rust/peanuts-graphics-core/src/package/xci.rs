@@ -263,30 +263,76 @@ impl XciReader {
             is_trimmed = true;
         }
 
-        let root_address_pages = read_u64_le(&card_header[0x130..0x138]);
+        let raw_root_address = read_u64_le(&card_header[0x130..0x138]);
         let header_size = read_u64_le(&card_header[0x138..0x140]);
-        let root_offset = if is_trimmed {
-            if root_address_pages == TRIMMED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE
-                || root_address_pages == EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE
-            {
-                TRIMMED_ROOT_HFS0_OFFSET
-            } else {
-                return Err(XciError::UnsupportedPartitionOffset);
-            }
-        } else {
-            if root_address_pages != EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE {
-                return Err(XciError::UnsupportedPartitionOffset);
-            }
-            root_address_pages
-                .checked_mul(GAMECARD_PAGE_SIZE)
-                .ok_or(XciError::PartitionHeaderOutOfBounds)?
-        };
         if header_size == 0 || header_size > MAXIMUM_ROOT_HEADER_SIZE {
             return Err(XciError::InvalidPartitionHeaderSize);
         }
-        if root_offset > source_len || header_size > source_len - root_offset {
-            return Err(XciError::PartitionHeaderOutOfBounds);
+        let header_end = if is_trimmed {
+            CARD_HEADER_SIZE as u64
+        } else {
+            standard_end
+        };
+        let key_area_bias = if is_trimmed { 0u64 } else { CARD_HEADER_OFFSET };
+        // Retail CardHeader.partition_fs_header_address (0x130) is stored in bytes
+        // (commonly 0xF000 relative to CardHeader, placing root HFS0 at 0x10000 in
+        // untrimmed dumps and 0xF000 in trimmed dumps, or 0x10000 as a file offset).
+        // Also accept 0x200-byte page units used by earlier synthetic fixtures.
+        let mut candidates = [None; 5];
+        candidates[0] = key_area_bias.checked_add(raw_root_address);
+        candidates[1] = Some(raw_root_address);
+        if is_trimmed {
+            candidates[2] = raw_root_address.checked_sub(CARD_HEADER_OFFSET);
         }
+        candidates[3] = raw_root_address.checked_mul(GAMECARD_PAGE_SIZE);
+        if is_trimmed {
+            candidates[4] = candidates[3].and_then(|value| value.checked_sub(CARD_HEADER_OFFSET));
+        }
+        let mut root_offset = None;
+        let mut seen = [None; 5];
+        let mut seen_count = 0usize;
+        for candidate in candidates.into_iter().flatten() {
+            if seen[..seen_count].contains(&Some(candidate)) {
+                continue;
+            }
+            seen[seen_count] = Some(candidate);
+            seen_count += 1;
+            if candidate < header_end
+                || candidate % GAMECARD_PAGE_SIZE != 0
+                || candidate > source_len
+                || header_size > source_len - candidate
+            {
+                continue;
+            }
+            let mut magic = [0u8; 4];
+            if source.read_exact_at(candidate, &mut magic, source_len).is_ok()
+                && &magic == b"HFS0"
+            {
+                root_offset = Some(candidate);
+                break;
+            }
+        }
+        let root_offset = match root_offset {
+            Some(offset) => offset,
+            None => {
+                // Preserve PartitionHeaderOutOfBounds for legacy fixtures whose
+                // offset matches a standard slot but extends past EOF.
+                if raw_root_address == EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE
+                    || raw_root_address == TRIMMED_ROOT_HFS0_OFFSET
+                    || raw_root_address == EXPECTED_ROOT_HFS0_OFFSET
+                {
+                    let fallback = if is_trimmed {
+                        TRIMMED_ROOT_HFS0_OFFSET
+                    } else {
+                        EXPECTED_ROOT_HFS0_OFFSET
+                    };
+                    if fallback > source_len || header_size > source_len - fallback {
+                        return Err(XciError::PartitionHeaderOutOfBounds);
+                    }
+                }
+                return Err(XciError::UnsupportedPartitionOffset);
+            }
+        };
 
         let root_source = RangeSource::new(source, root_offset, source_len - root_offset)?;
         let root_archive = Hfs0Archive::parse(&root_source)
@@ -594,5 +640,46 @@ mod tests {
         assert_eq!(&inspection.package_id, b"TRIMXCI1");
         assert_eq!(inspection.root_hfs0_offset, trimmed_root_offset as u64);
         assert_eq!(inspection.secure_nca_count(), 1);
+    }
+
+    #[test]
+    fn inspects_retail_byte_encoded_xci_root_offsets() {
+        let secure = make_hfs0(&[("retail.nca", b"retail-nca!", 11)]);
+        let root = make_hfs0(&[("secure", &secure, secure.len())]);
+        let root_header_size = (16 + 64 + "secure".len() + 1) as u64;
+        let root_hash = digest(&root[..root_header_size as usize]);
+
+        // Untrimmed retail XCI: CardHeader[0x130] = 0xF000 (relative to CardHeader at 0x1000 -> 0x10000).
+        for raw_addr in [0xF000u64, 0x10000u64] {
+            let mut image = vec![0u8; EXPECTED_ROOT_HFS0_OFFSET as usize + root.len()];
+            let card = &mut image[CARD_HEADER_OFFSET as usize
+                ..CARD_HEADER_OFFSET as usize + CARD_HEADER_SIZE];
+            card[0x100..0x104].copy_from_slice(b"HEAD");
+            card[0x110..0x118].copy_from_slice(b"RETXCI01");
+            card[0x130..0x138].copy_from_slice(&raw_addr.to_le_bytes());
+            card[0x138..0x140].copy_from_slice(&root_header_size.to_le_bytes());
+            card[0x140..0x160].copy_from_slice(&root_hash);
+            image[EXPECTED_ROOT_HFS0_OFFSET as usize..].copy_from_slice(&root);
+            let source = SliceSource::new(&image);
+            let inspection = XciReader::parse(&source).unwrap();
+            assert_eq!(inspection.root_hfs0_offset, EXPECTED_ROOT_HFS0_OFFSET);
+            assert_eq!(inspection.secure_nca_count(), 1);
+        }
+
+        // Trimmed retail XCI: CardHeader[0x130] = 0xF000 or unadjusted 0x10000 -> root at 0xF000.
+        let trimmed_root_offset = 0xF000usize;
+        for raw_addr in [0xF000u64, 0x10000u64] {
+            let mut image = vec![0u8; trimmed_root_offset + root.len()];
+            image[0x100..0x104].copy_from_slice(b"HEAD");
+            image[0x110..0x118].copy_from_slice(b"TRETXCI1");
+            image[0x130..0x138].copy_from_slice(&raw_addr.to_le_bytes());
+            image[0x138..0x140].copy_from_slice(&root_header_size.to_le_bytes());
+            image[0x140..0x160].copy_from_slice(&root_hash);
+            image[trimmed_root_offset..].copy_from_slice(&root);
+            let source = SliceSource::new(&image);
+            let inspection = XciReader::parse(&source).unwrap();
+            assert_eq!(inspection.root_hfs0_offset, trimmed_root_offset as u64);
+            assert_eq!(inspection.secure_nca_count(), 1);
+        }
     }
 }

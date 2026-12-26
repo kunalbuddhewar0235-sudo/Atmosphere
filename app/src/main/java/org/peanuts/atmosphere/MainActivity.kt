@@ -58,6 +58,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private var switchHomeView: SwitchHomeView? = null
  private var switchDeviceSummary: String = ""
  private val switchRefreshPending = AtomicBoolean(false)
+ private val gameLaunchInFlight = AtomicBoolean(false)
  private var switchDisplaySize: String = ""
  @Volatile private var gameLibraryTreeUri: Uri? = null
  @Volatile private var gameFolderLabel: String = ""
@@ -4815,6 +4816,10 @@ private fun saveActivityLifecycleReport(){
    showLaunchErrorDialog("Native Runtime Unavailable",msg)
    return
   }
+  if(!gameLaunchInFlight.compareAndSet(false,true)){
+   PeanutsLogStore.info("Ignored duplicate launch tap while a game launch is already in progress.")
+   return
+  }
   authenticatedTitleSessionStartButton.isEnabled=false
   authenticatedTitleSessionStatus.text="Validating package and creating title session…"
   PeanutsLogStore.info("Launching game '${selectedPackageDisplayName.ifBlank{packageUri.toString()}}' (format=$selectedPackageFormat, turnip=${selectedTurnipLibraryName.ifBlank{"system"}})")
@@ -4885,13 +4890,29 @@ private fun saveActivityLifecycleReport(){
     titleKeys?.let{java.util.Arrays.fill(it,0.toByte())}
    }
    runOnUiThread{
-    if(isFinishing||isDestroyed)return@runOnUiThread
+    if(isFinishing||isDestroyed){
+     gameLaunchInFlight.set(false)
+     return@runOnUiThread
+    }
     if(errorMsg.isEmpty()&&createdHandle>0L){
      authenticatedTitleSessionStopButton.isEnabled=true
      authenticatedTitleSessionStatus.text="Running session $createdHandle in Rust shell (16:9 Vulkan + AAudio)."
      PeanutsLogStore.info("Handed session $createdHandle to PeanutsGameActivity")
-     startActivity(Intent(this@MainActivity,PeanutsGameActivity::class.java))
+     try{
+      startActivity(Intent(this@MainActivity,PeanutsGameActivity::class.java))
+     }catch(error:Exception){
+      gameLaunchInFlight.set(false)
+      runCatching{NativeVulkanProbe.handOffTitleSessionToRustShell(0L)}
+      runCatching{NativeVulkanProbe.stopAuthenticatedTitleSession(createdHandle)}
+      authenticatedTitleSessionHandle=0L
+      authenticatedTitleSessionStartButton.isEnabled=true
+      val msg=error.message?:error.javaClass.simpleName
+      authenticatedTitleSessionStatus.text="Launch error: $msg"
+      PeanutsLogStore.error("Failed to open PeanutsGameActivity: $msg")
+      showLaunchErrorDialog("Game Failed to Launch",msg)
+     }
     }else{
+     gameLaunchInFlight.set(false)
      authenticatedTitleSessionStartButton.isEnabled=true
      authenticatedTitleSessionStatus.text="Launch error: $errorMsg"
      PeanutsLogStore.error("Game launch failed: $errorMsg")
@@ -7135,6 +7156,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  }
  override fun onResume(){
   super.onResume()
+  gameLaunchInFlight.set(false)
   applyImmersiveMode()
   if(NativeVulkanProbe.isLoaded&&authenticatedTitleSessionWorker?.isAlive!=true){
    val active=runCatching{NativeVulkanProbe.activeTitleSessionHandle()}.getOrDefault(0L)
