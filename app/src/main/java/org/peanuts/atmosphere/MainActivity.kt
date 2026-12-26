@@ -7343,36 +7343,81 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     dlcLibraryTreeUri?.let{it to "DLC"},
    )
    val folderLabels=mutableListOf<String>()
-   sources.forEach{(treeUri,role)->
-    val label=treeUri.lastPathSegment?.substringAfterLast(':').orEmpty().ifBlank{role.lowercase(Locale.US)}
-    folderLabels+= "$role: $label"
-    runCatching{
-     val rootId=DocumentsContract.getTreeDocumentId(treeUri)
-     val childrenUri=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,rootId)
-     val proj=arrayOf(
-      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-      DocumentsContract.Document.COLUMN_SIZE,
-      DocumentsContract.Document.COLUMN_MIME_TYPE,
-     )
-     contentResolver.query(childrenUri,proj,null,null,null)?.use{cursor->
-      while(cursor.moveToNext()){
-       val docId=cursor.getString(0)?:continue
-       val name=cursor.getString(1)?:continue
-       val size=if(cursor.isNull(2))0L else cursor.getLong(2)
-       val lower=name.lowercase(Locale.US)
-       if(lower.endsWith(".nsp")||lower.endsWith(".xci")){
+   var unverifiedPackages=0
+   var folderRoleMismatches=0
+   val keysUriSnapshot=selectedHeaderKeysUri
+   val titleKeysUriSnapshot=selectedTitleKeysUri
+   var prodKeys:ByteArray?=null
+   var titleKeys:ByteArray?=null
+   try{
+    prodKeys=keysUriSnapshot?.let{runCatching{readBoundedKeyDocument(it,1024*1024)}.getOrNull()}
+    titleKeys=titleKeysUriSnapshot?.let{runCatching{readBoundedKeyDocument(it,1024*1024)}.getOrNull()}
+    sources.forEach{(treeUri,role)->
+     val label=treeUri.lastPathSegment?.substringAfterLast(':').orEmpty().ifBlank{role.lowercase(Locale.US)}
+     folderLabels+="$role: $label"
+     runCatching{
+      val rootId=DocumentsContract.getTreeDocumentId(treeUri)
+      val childrenUri=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,rootId)
+      val proj=arrayOf(
+       DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+       DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+       DocumentsContract.Document.COLUMN_SIZE,
+       DocumentsContract.Document.COLUMN_MIME_TYPE,
+      )
+      contentResolver.query(childrenUri,proj,null,null,null)?.use{cursor->
+       while(cursor.moveToNext()){
+        val docId=cursor.getString(0)?:continue
+        val name=cursor.getString(1)?:continue
+        val size=if(cursor.isNull(2))0L else cursor.getLong(2)
+        val lower=name.lowercase(Locale.US)
+        if(!lower.endsWith(".nsp")&&!lower.endsWith(".xci"))continue
         val docUri=DocumentsContract.buildDocumentUriUsingTree(treeUri,docId)
         val fmt=if(lower.endsWith(".xci"))"XCI" else "NSP"
-        val parsed=parseTitlePackageMeta(docUri.toString(),name,fmt,size)
-        // Filename Title IDs win; folder role is only a fallback. Authenticated
-        // binary CNMT identity must be checked before content is applied.
-        val roleKind=when(role){"UPDATES"->"UPDATE";"DLC"->"DLC";else->"BASE"}
-        raw+=if(parsed.titleId==null&&role!="GAMES")parsed.copy(kind=roleKind) else parsed
+        val parsedName=parseTitlePackageMeta(docUri.toString(),name,fmt,size)
+        val keys=prodKeys
+        if(!NativeVulkanProbe.isLoaded||keys==null){
+         unverifiedPackages++
+         if(role=="GAMES")raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="UNVERIFIED")
+         continue
+        }
+        val report=runCatching{
+         contentResolver.openFileDescriptor(docUri,"r")?.use{descriptor->
+          val json=if(fmt=="XCI"){
+           NativeVulkanProbe.inspectVerifiedCnmtFromXci(descriptor.fd,keys,titleKeys)
+          }else{
+           NativeVulkanProbe.inspectVerifiedCnmtFromPfs0(descriptor.fd,keys,titleKeys)
+          }
+          JSONObject(json)
+         }?:JSONObject().put("ok",false).put("stage","documentOpen")
+        }.getOrElse{JSONObject().put("ok",false).put("stage","cnmtInspection").put("error",it.javaClass.simpleName)}
+        if(!report.optBoolean("ok")){
+         unverifiedPackages++
+         PeanutsLogStore.warn("Package metadata not accepted: $name (${report.optString("stage")}, ${report.optInt("errorCode")})")
+         if(role=="GAMES")raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="UNVERIFIED")
+         continue
+        }
+        val kind=report.optString("kind").uppercase(Locale.US)
+        val expectedKind=when(role){"UPDATES"->"UPDATE";"DLC"->"DLC";else->"BASE"}
+        if(kind!=expectedKind){
+         folderRoleMismatches++
+         PeanutsLogStore.warn("Rejected $name: binary CNMT type $kind does not belong in the $role folder")
+         continue
+        }
+        val titleId=report.optString("titleId").toULongOrNull(16)?.toLong()
+        val baseId=report.optString("baseApplicationId").toULongOrNull(16)?.toLong()
+        val version=if(report.has("version"))report.optLong("version") else null
+        if(titleId==null||baseId==null||baseId==0L||version==null){
+         unverifiedPackages++
+         continue
+        }
+        raw+=parsedName.copy(titleId=titleId,baseId=baseId,version=version,kind=kind)
        }
       }
-     }
-    }.onFailure{err->PeanutsLogStore.error("Failed scanning $role library folder $treeUri",err)}
+     }.onFailure{err->PeanutsLogStore.error("Failed scanning $role library folder $treeUri",err)}
+    }
+   }finally{
+    prodKeys?.let{java.util.Arrays.fill(it,0.toByte())}
+    titleKeys?.let{java.util.Arrays.fill(it,0.toByte())}
    }
    val bases=LinkedHashMap<Long,ScannedPackage>()
    val standalone=mutableListOf<ScannedPackage>()
@@ -7385,21 +7430,22 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
      "BASE"->{val bid=pkg.baseId;if(bid!=null){if(!bases.containsKey(bid))bases[bid]=pkg}else standalone+=pkg}
      "UPDATE"->{val bid=pkg.baseId;if(bid!=null)updatesByBase.getOrPut(bid){mutableListOf()}+=pkg else orphanedUpdates++}
      "DLC"->{val bid=pkg.baseId;if(bid!=null)dlcByBase.getOrPut(bid){mutableListOf()}+=pkg else orphanedDlc++}
+     "UNVERIFIED"->standalone+=pkg
     }
    }
    val grouped=mutableListOf<GameLibraryItem>()
    var totalUpdates=0
    var totalDlc=0
    bases.forEach{(bid,base)->
-    val upds=updatesByBase[bid].orEmpty().sortedBy{it.version?:0L}
-    val dlcs=dlcByBase[bid].orEmpty().distinctBy{it.titleId}
+    val upds=updatesByBase[bid].orEmpty().groupBy{it.version?:0L}.values.map{it.maxBy{pkg->pkg.sizeBytes}}.sortedBy{it.version?:0L}
+    val dlcs=dlcByBase[bid].orEmpty().groupBy{it.titleId}.values.map{it.maxBy{pkg->pkg.version?:0L}}.sortedBy{it.titleId?:0L}
     totalUpdates+=upds.size
     totalDlc+=dlcs.size
-    val latestVer=upds.lastOrNull()?.version?.let{"v$it"}.orEmpty()
+    val latestVer=upds.lastOrNull()?.version?.let{formatCnmtVersion(it)}.orEmpty()
     grouped+=GameLibraryItem(
      uri=base.uri,displayName=base.cleanName,format=base.format,sizeBytes=base.sizeBytes,
      fromFolder=true,titleId=base.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
-     versionTag=base.version?.let{"v$it"}.orEmpty(),updateCount=upds.size,
+     versionTag=base.version?.let{formatCnmtVersion(it)}.orEmpty(),updateCount=upds.size,
      latestUpdateLabel=latestVer,dlcCount=dlcs.size,
     )
    }
@@ -7413,19 +7459,27 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    }
    val found=deduped.values.toList()
    updatesDlcSummary=buildString{
-    append("Indexed: $totalUpdates update package(s), $totalDlc distinct DLC title(s)")
+    append("Indexed: $totalUpdates verified update version(s), $totalDlc distinct verified DLC title(s)")
     if(orphanedUpdates>0||orphanedDlc>0)append(" · unpaired: $orphanedUpdates update(s), $orphanedDlc DLC package(s)")
+    if(unverifiedPackages>0)append(" · $unverifiedPackages package(s) need valid keys or verified CNMT metadata")
+    if(folderRoleMismatches>0)append(" · rejected $folderRoleMismatches package(s) in the wrong folder")
     if(folderLabels.isNotEmpty())append("\nFolders: ${folderLabels.joinToString(" · ")}")
-    append("\nGrouping uses Title ID tags as provisional metadata. Authenticated binary CNMT identity must be checked before applying content.")
-    append("\nUpdates are catalogued but not applied; DLC is catalogued but not mounted or exposed through aoc:u yet.")
+    append("\nIdentity, content type, parent Application ID and version are read from authenticated binary CNMT, not filenames.")
+    append("\nCataloging is not mounting: update BKTR overlay and DLC aoc:u mounting remain unavailable until their runtime mount paths are integrated.")
    }
    gameFolderLabel=gameLibraryTreeUri?.let{uri->"Games: "+(uri.lastPathSegment?.substringAfterLast(':')?: "Selected Folder")}.orEmpty()
    folderGames=found
-   PeanutsLogStore.info("Scanned library roots ${sources.size}: ${found.size} base game(s), $totalUpdates update(s), $totalDlc DLC")
+   PeanutsLogStore.info("Scanned ${sources.size} library roots: ${found.size} base/diagnostic entries, $totalUpdates updates, $totalDlc DLC, $unverifiedPackages unverified, $folderRoleMismatches wrong-folder")
    runOnUiThread{refreshSwitchHome()}
   }
  }
 
+ private fun formatCnmtVersion(version:Long):String{
+  val major=(version ushr 26) and 0x3f
+  val minor=(version ushr 20) and 0x3f
+  val micro=(version ushr 16) and 0x0f
+  return "v$major.$minor.$micro"
+ }
  private fun buildCurrentGamesList():List<GameLibraryItem>{
   val byUri=LinkedHashSet<String>()
   val bySignature=LinkedHashSet<String>()
