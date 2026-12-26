@@ -685,6 +685,7 @@ impl GuestRoundRobinScheduler {
                                 | MemoryError::PermissionLocked
                                 | MemoryError::InvalidInput
                                 | MemoryError::AddressOverflow
+                                | MemoryError::PermissionDenied
                                 | MemoryError::VersionExhausted
                                 | MemoryError::MappingGenerationExhausted
                                 | MemoryError::StaleMappingIdentity
