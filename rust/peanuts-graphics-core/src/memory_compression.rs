@@ -510,6 +510,27 @@ impl<C: MemoryCompressionCodec> MemoryCompressionWorker<C> {
     }
 }
 
+/// Validate the actual platform codec bridge at runtime on Android.
+/// Host tests use deterministic mock codecs and intentionally skip native FFI.
+pub fn platform_codec_self_check() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        if !platform_codec_abi_self_check() {
+            return false;
+        }
+        let codec = PlatformMemoryCompressionCodec;
+        let source = vec![0xA5; 4096];
+        let Ok(lz4) = codec.compress_lz4(&source) else { return false; };
+        let Ok(lz4_round_trip) = codec.decompress_lz4(&lz4, source.len()) else { return false; };
+        let Ok(zstd) = codec.compress_zstd(&source, DEFAULT_ZSTD_LEVEL) else { return false; };
+        let Ok(zstd_round_trip) = codec.decompress_zstd(&zstd, source.len()) else { return false; };
+        lz4_round_trip == source && zstd_round_trip == source && lz4.len() < source.len() && zstd.len() < source.len()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        true
+    }
+}
 pub fn abi_self_check() -> bool {
     MEMORY_COMPRESSION_ABI_VERSION == 1
         && DEFAULT_ZSTD_LEVEL == 3
