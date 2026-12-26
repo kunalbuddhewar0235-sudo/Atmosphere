@@ -1,3 +1,5 @@
+#![allow(clippy::items_after_test_module)] // Keep focused subsystem regression modules beside the state and ABI they verify.
+
 //! Generation-safe metadata registry for device-scoped Vulkan resources.
 //!
 //! This registry owns only resource identities and dependency metadata. Vulkan
