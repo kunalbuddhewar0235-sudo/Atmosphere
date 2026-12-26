@@ -51,8 +51,9 @@ use ash::{vk, vk::Handle, Device};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Hard upper bound for transient vertex/index/UBO staging per draw batch (16 MiB)
-/// to preserve Nothing Phone 3a (A059) memory headroom under the 3.2 GiB guest ceiling.
+/// Hard per-batch upper bound for transient vertex/index/UBO staging (16 MiB).
+/// This upload bound is independent of the 3,285 MiB Switch guest ApplicationPool
+/// and the separately sampled Android resident-backing allowance.
 pub const MAX_GRAPHICS_DRAW_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
 /// Minimum buffer-offset alignment inside the shared staging buffer.
 pub const DRAW_STAGING_ALIGNMENT_BYTES: u64 = 16;
