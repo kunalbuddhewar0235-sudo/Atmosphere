@@ -1462,6 +1462,52 @@ mod tests {
     }
 
     #[test]
+    fn map_memory_alias_hides_source_and_exact_unmap_restores_it() {
+        const SIZE: usize = PAGE_SIZE;
+        let mut memory = GuestMemory::new((PAGE_SIZE * 16) as u64).unwrap();
+        memory.map(
+            0x20_000,
+            SIZE,
+            Permissions::READ_WRITE,
+            Some(b"map-memory"),
+        ).unwrap();
+
+        let mut session = GuestProcessSession::new();
+        session.create(memory).unwrap();
+        session.bind_address_space_owner(0x5151).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+
+        session.map_memory(0x40_000, 0x20_000, SIZE as u64).unwrap();
+        let mut bytes = [0u8; 10];
+        assert_eq!(
+            session.address_space().unwrap().read(0x20_000, &mut bytes),
+            Err(MemoryError::PermissionDenied),
+        );
+        session.address_space().unwrap().read(0x40_000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"map-memory");
+        session.address_space_mut().unwrap()
+            .write(0x40_000, b"new-content").unwrap();
+
+        assert_eq!(
+            session.unmap_memory(0x40_000, 0x21_000, SIZE as u64),
+            Err(MemoryError::StaleMappingIdentity),
+        );
+        session.unmap_memory(0x40_000, 0x20_000, SIZE as u64).unwrap();
+        let mut restored = [0u8; 11];
+        session.address_space().unwrap().read(0x20_000, &mut restored).unwrap();
+        assert_eq!(&restored, b"new-content");
+        assert_eq!(
+            session.address_space().unwrap().read(0x40_000, &mut [0u8; 1]),
+            Err(MemoryError::MissingMapping),
+        );
+
+        // A fully unmapped source can be aliased again with a fresh destination.
+        session.map_memory(0x60_000, 0x20_000, SIZE as u64).unwrap();
+        session.unmap_memory(0x60_000, 0x20_000, SIZE as u64).unwrap();
+    }
+
+    #[test]
     fn process_session_provider_rejects_unbound_or_not_ready_allocations() {
         use crate::guest_thread_resources::GuestThreadLocalRegionRegistry;
 
