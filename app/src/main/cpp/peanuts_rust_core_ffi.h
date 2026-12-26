@@ -180,6 +180,34 @@ static_assert(sizeof(PeanutsTitleSessionMemoryPressureReport) == 56,
 static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40,
               "Rust title memory-pressure report offset mismatch");
 
+struct PeanutsTitleSessionMemoryPoolSnapshotReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint64_t application_limit_bytes;
+    std::uint64_t application_used_bytes;
+    std::uint64_t applet_limit_bytes;
+    std::uint64_t applet_used_bytes;
+    std::uint64_t applet_borrowed_bytes;
+    std::uint64_t system_limit_bytes;
+    std::uint64_t system_used_bytes;
+    std::uint64_t system_borrowed_bytes;
+    std::uint64_t temporary_borrowed_bytes;
+    std::uint64_t temporary_borrow_limit_bytes;
+};
+static_assert(sizeof(PeanutsTitleSessionMemoryPoolSnapshotReport) == 88,
+              "Rust title memory-pool snapshot ABI size mismatch");
+
+struct PeanutsTitleSessionMemoryPoolLeaseReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint64_t lease_handle;
+    std::uint32_t pool_id;
+    std::uint32_t borrower_pool_id;
+    std::uint64_t bytes;
+};
+static_assert(sizeof(PeanutsTitleSessionMemoryPoolLeaseReport) == 32,
+              "Rust title memory-pool lease ABI size mismatch");
+
 struct PeanutsGuestMemoryBudgetReport {
     std::uint32_t abi_version;
     std::int32_t status;
@@ -394,6 +422,27 @@ std::int32_t peanuts_title_session_hid_clear_touches(
 std::int32_t peanuts_title_session_trim_cached_guest_memory(
     std::uint64_t session_handle,
     std::uint64_t* output_released_bytes) noexcept;
+std::int32_t peanuts_title_session_memory_pool_snapshot(
+    std::uint64_t session_handle,
+    PeanutsTitleSessionMemoryPoolSnapshotReport* output) noexcept;
+std::int32_t peanuts_title_session_reserve_memory_pool(
+    std::uint64_t session_handle,
+    std::uint32_t pool_id,
+    std::uint64_t bytes,
+    PeanutsTitleSessionMemoryPoolLeaseReport* output) noexcept;
+std::int32_t peanuts_title_session_release_memory_pool_lease(
+    std::uint64_t session_handle,
+    std::uint64_t lease_handle) noexcept;
+std::int32_t peanuts_title_session_borrow_memory_pool(
+    std::uint64_t session_handle,
+    std::uint32_t source_pool_id,
+    std::uint32_t borrower_pool_id,
+    std::uint64_t bytes,
+    PeanutsTitleSessionMemoryPoolLeaseReport* output) noexcept;
+std::int32_t peanuts_title_session_release_memory_pool_borrow(
+    std::uint64_t session_handle,
+    std::uint64_t borrow_handle) noexcept;
+
 std::int32_t peanuts_title_session_apply_memory_pressure(
     std::uint64_t session_handle,
     std::uint64_t total_memory_bytes,
