@@ -80,7 +80,7 @@ object NativeVulkanProbe {
     external fun inspectSwitchPackageFileDescriptor(fileDescriptor: Int): String
     external fun inspectSwitchPackageFileDescriptorRust(fileDescriptor: Int): String
     external fun planGuestMemory(totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
-    external fun createAuthenticatedTitleSessionFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
+    external fun createAuthenticatedTitleSessionFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean, guestMemoryMode: Int, guestPhysicalMemoryBytes: Long): String
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
     external fun queryAuthenticatedTitleSession(sessionHandle: Long): String
     external fun openAuthenticatedTitleNvDrvDevice(sessionHandle: Long, deviceKind: Int): String
