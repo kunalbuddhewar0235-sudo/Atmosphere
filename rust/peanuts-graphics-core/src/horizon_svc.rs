@@ -25,6 +25,7 @@ use crate::guest_thread_transaction::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum HorizonSvcId {
+    SetHeapSize = 0x01,
     SetMemoryAttribute = 0x03,
     ExitProcess = 0x07,
     CreateThread = 0x08,
@@ -52,6 +53,9 @@ pub enum HorizonMemorySvcResult {
     InvalidAddress = (102 << 9) | 1,
     InvalidCurrentMemory = (106 << 9) | 1,
     InvalidCombination = (116 << 9) | 1,
+    OutOfResource = (103 << 9) | 1,
+    OutOfMemory = (104 << 9) | 1,
+    LimitReached = (132 << 9) | 1,
 }
 
 /// Guest result values mirror GuestThreadSvcAbi::Result in
@@ -619,6 +623,10 @@ pub fn run_guest_slice_with_svc_dispatch(
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<GuestSvcContext>() == 96
         && core::mem::size_of::<GuestSvcResult>() == 8
+        && HorizonSvcId::SetHeapSize as u32 == 0x01
+        && HorizonMemorySvcResult::OutOfResource as u32 == 0xCE01
+        && HorizonMemorySvcResult::OutOfMemory as u32 == 0xD001
+        && HorizonMemorySvcResult::LimitReached as u32 == 0x10801
         && HorizonSvcId::SetMemoryAttribute as u32 == 0x03
         && HorizonMemorySvcResult::InvalidSize as u32 == 0xCA01
         && HorizonMemorySvcResult::InvalidAddress as u32 == 0xCC01
