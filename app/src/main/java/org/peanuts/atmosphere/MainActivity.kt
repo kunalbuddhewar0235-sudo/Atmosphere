@@ -4823,6 +4823,13 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun launchGameFromLibrary(game:GameLibraryItem){
+  if(game.verificationStatus!="VERIFIED"){
+   showLaunchErrorDialog(
+    "Package Not Launchable",
+    "This library entry is marked ${game.verificationStatus}. Only an authenticated base-game package can be launched. Check the folder assignment, keys and package integrity, then rescan."
+   )
+   return
+  }
   val titleId=normalizeModTitleId(game.titleId).orEmpty()
   selectedModFolderTitleId=titleId
   selectedModFolderUri=if(titleId.isNotBlank()){
@@ -5165,6 +5172,10 @@ private fun saveActivityLifecycleReport(){
   }
   if(requestCode==9068&&resultCode==RESULT_OK&&data?.data!=null){
    val treeUri=data.data!!
+   if(treeUri==updateLibraryTreeUri||treeUri==dlcLibraryTreeUri){
+    showLaunchErrorDialog("Folder Already Assigned","Choose a different directory for Games. Games, Updates and DLC folders must be independent.")
+    return
+   }
    if(!persistLibraryTreeReadPermission(treeUri,"Games"))return
    gameLibraryTreeUri=treeUri
    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().putString(GAME_FOLDER_URI_KEY,treeUri.toString()).apply()
@@ -5175,6 +5186,11 @@ private fun saveActivityLifecycleReport(){
   if((requestCode==9070||requestCode==9071)&&resultCode==RESULT_OK&&data?.data!=null){
    val treeUri=data.data!!
    val isUpdates=requestCode==9070
+   val otherAddonTree=if(isUpdates)dlcLibraryTreeUri else updateLibraryTreeUri
+   if(treeUri==gameLibraryTreeUri||treeUri==otherAddonTree){
+    showLaunchErrorDialog("Folder Already Assigned","Choose a different directory. Games, Updates and DLC folders are independent and cannot share the same tree.")
+    return
+   }
    if(!persistLibraryTreeReadPermission(treeUri,if(isUpdates)"Updates" else "DLC"))return
    if(isUpdates){
     updateLibraryTreeUri=treeUri
