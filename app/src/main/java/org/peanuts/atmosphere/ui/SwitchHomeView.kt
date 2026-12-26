@@ -64,6 +64,8 @@ data class GameLibraryItem(
     val publisher: String = "",
     val displayVersion: String = "",
     val iconFileName: String = "",
+    /** Locator for the highest verified, supported PFS0 update; always reauthenticated at mount. */
+    val latestUpdateUri: String = "",
 )
 
 /**
