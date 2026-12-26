@@ -1158,6 +1158,32 @@ impl AuthenticatedTitleRuntime {
         Ok(())
     }
 
+    /// Register the DLC indices from an authenticated mounted-title
+    /// composition with this process's aoc:u service.
+    pub fn register_mounted_title_dlc(
+        &mut self,
+        mounted: &crate::mounted_title_fs::MountedTitleFileSystem,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.set_installed_dlc_indices(
+            &self.token,
+            mounted.dlc_indices().collect(),
+        )?;
+        Ok(())
+    }
+
+    /// Diagnostic snapshot of the indices currently exposed through aoc:u.
+    pub fn installed_dlc_indices(
+        &self,
+    ) -> Result<Vec<u32>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.coordinator.installed_dlc_indices(&self.token)?)
+    }
+
     pub fn signal_vi_vsync(&mut self) -> Result<(), AuthenticatedTitleRuntimeError> {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
