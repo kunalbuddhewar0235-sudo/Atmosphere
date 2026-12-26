@@ -11,16 +11,11 @@ pub enum VectorRegisterError {
     LaneOutOfRange,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct A64VectorRegisterFile {
     registers: [u128; 32],
 }
 
-impl Default for A64VectorRegisterFile {
-    fn default() -> Self {
-        Self { registers: [0; 32] }
-    }
-}
 
 impl A64VectorRegisterFile {
     pub fn read_raw(&self, register: usize) -> Result<u128, VectorRegisterError> {
