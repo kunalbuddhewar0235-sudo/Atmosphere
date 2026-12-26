@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use crate::cnmt::CnmtSummaryFfi;
+use crate::cnmt_extended_header::CnmtExtendedMetadataSummaryFfi;
 
 pub const TITLE_ID_OFFSET_MASK: u64 = 0x1FFF;
 pub const TITLE_ID_UPDATE_OFFSET: u64 = 0x0800;
@@ -50,6 +51,10 @@ pub enum CnmtTitleIdMatchError {
     InvalidCnmtTitleId,
     InvalidExpectedBaseTitleId,
     BaseTitleMismatch,
+    ExtendedHeaderNotVerified,
+    ContentMetaTypeMismatch,
+    ParentApplicationMismatch,
+    InvalidPatchId,
 }
 
 /// Match a structurally parsed CNMT header against an optional expected base
@@ -82,6 +87,51 @@ pub fn match_cnmt_title_id(
         version: cnmt.version,
     })
 }
+
+/// Match an authenticated CNMT header together with its verified type-specific
+/// extended header. Patch and AddOnContent records must explicitly name the
+/// same parent ApplicationId; filenames never participate in this decision.
+pub fn match_verified_cnmt_metadata(
+    cnmt: &CnmtSummaryFfi,
+    extended: &CnmtExtendedMetadataSummaryFfi,
+    expected_base_title_id: Option<u64>,
+) -> Result<CnmtTitleIdMatch, CnmtTitleIdMatchError> {
+    let matched = match_cnmt_title_id(cnmt, expected_base_title_id)?;
+    if extended.content_meta_type != cnmt.content_meta_type
+        || extended.recognized_type != 1
+        || extended.extended_header_validated != 1
+        || extended.extended_data_size_validated != 1
+        || extended.nested_extended_data_validated != 1
+    {
+        return Err(CnmtTitleIdMatchError::ExtendedHeaderNotVerified);
+    }
+
+    let expected_type = match matched.kind {
+        TitleContentKind::BaseGame => 0x80,
+        TitleContentKind::Update => 0x81,
+        TitleContentKind::Dlc => 0x82,
+    };
+    if cnmt.content_meta_type != expected_type {
+        return Err(CnmtTitleIdMatchError::ContentMetaTypeMismatch);
+    }
+
+    match matched.kind {
+        TitleContentKind::BaseGame => {
+            if extended.patch_id != 0
+                && extended.patch_id != matched.base_application_id + TITLE_ID_UPDATE_OFFSET
+            {
+                return Err(CnmtTitleIdMatchError::InvalidPatchId);
+            }
+        }
+        TitleContentKind::Update | TitleContentKind::Dlc => {
+            if extended.application_id != matched.base_application_id {
+                return Err(CnmtTitleIdMatchError::ParentApplicationMismatch);
+            }
+        }
+    }
+    Ok(matched)
+}
+
 
 /// Returns the parent base Application ID for a base, update, or DLC Title ID.
 pub const fn base_application_id(title_id: u64) -> u64 {
@@ -262,6 +312,11 @@ pub const fn abi_self_check() -> bool {
         && base_application_id(0x0100_DCA0_064A_6800) == 0x0100_DCA0_064A_6000
         && base_application_id(0x0100_DCA0_064A_7001) == 0x0100_DCA0_064A_6000
         && matches!(dlc_index(0x0100_DCA0_064A_7001), Some(1))
+        && match_verified_cnmt_metadata(
+            &CnmtSummaryFfi { title_id: 0x0100_DCA0_064A_6800, content_meta_type: 0x81, ..Default::default() },
+            &CnmtExtendedMetadataSummaryFfi { content_meta_type: 0x81, recognized_type: 1, extended_header_validated: 1, extended_data_size_validated: 1, nested_extended_data_validated: 1, application_id: 0x0100_DCA0_064A_6000, ..Default::default() },
+            Some(0x0100_DCA0_064A_6000),
+        ).is_ok()
 }
 
 #[cfg(test)]
@@ -314,6 +369,115 @@ mod tests {
         assert_eq!(match_cnmt_title_id(&invalid_offset, None), Err(CnmtTitleIdMatchError::InvalidCnmtTitleId));
         let update = CnmtSummaryFfi { title_id: base | TITLE_ID_UPDATE_OFFSET, ..Default::default() };
         assert_eq!(match_cnmt_title_id(&update, Some(base | TITLE_ID_UPDATE_OFFSET)), Err(CnmtTitleIdMatchError::InvalidExpectedBaseTitleId));
+    }
+
+    #[test]
+    fn verified_extended_headers_bind_patch_and_dlc_to_the_exact_application() {
+        let base = 0x0100_DCA0_064A_6000;
+        let mut base_cnmt = CnmtSummaryFfi {
+            title_id: base,
+            content_meta_type: 0x80,
+            version: 0,
+            ..Default::default()
+        };
+        let mut base_ext = CnmtExtendedMetadataSummaryFfi {
+            content_meta_type: 0x80,
+            recognized_type: 1,
+            extended_header_validated: 1,
+            extended_data_size_validated: 1,
+            nested_extended_data_validated: 1,
+            patch_id: base + TITLE_ID_UPDATE_OFFSET,
+            ..Default::default()
+        };
+        let matched = match_verified_cnmt_metadata(&base_cnmt, &base_ext, Some(base)).unwrap();
+        assert_eq!(matched.kind, TitleContentKind::BaseGame);
+        assert_eq!(matched.base_application_id, base);
+
+        let update_cnmt = CnmtSummaryFfi {
+            title_id: base + TITLE_ID_UPDATE_OFFSET,
+            content_meta_type: 0x81,
+            version: 196608,
+            ..Default::default()
+        };
+        let update_ext = CnmtExtendedMetadataSummaryFfi {
+            content_meta_type: 0x81,
+            recognized_type: 1,
+            extended_header_validated: 1,
+            extended_data_size_validated: 1,
+            nested_extended_data_validated: 1,
+            application_id: base,
+            ..Default::default()
+        };
+        let update = match_verified_cnmt_metadata(&update_cnmt, &update_ext, Some(base)).unwrap();
+        assert_eq!(update.kind, TitleContentKind::Update);
+        assert_eq!(update.version, 196608);
+
+        let dlc_cnmt = CnmtSummaryFfi {
+            title_id: base + 0x1002,
+            content_meta_type: 0x82,
+            version: 0,
+            ..Default::default()
+        };
+        let dlc_ext = CnmtExtendedMetadataSummaryFfi {
+            content_meta_type: 0x82,
+            recognized_type: 1,
+            extended_header_validated: 1,
+            extended_data_size_validated: 1,
+            nested_extended_data_validated: 1,
+            application_id: base,
+            ..Default::default()
+        };
+        let dlc = match_verified_cnmt_metadata(&dlc_cnmt, &dlc_ext, Some(base)).unwrap();
+        assert_eq!(dlc.kind, TitleContentKind::Dlc);
+        assert_eq!(dlc_index(dlc.cnmt_title_id), Some(2));
+
+        base_cnmt.content_meta_type = 0x81;
+        assert_eq!(
+            match_verified_cnmt_metadata(&base_cnmt, &base_ext, Some(base)),
+            Err(CnmtTitleIdMatchError::ContentMetaTypeMismatch)
+        );
+        base_ext.patch_id = base + 0x1000;
+        assert_eq!(
+            match_verified_cnmt_metadata(
+                &CnmtSummaryFfi { title_id: base, content_meta_type: 0x80, ..Default::default() },
+                &base_ext,
+                Some(base),
+            ),
+            Err(CnmtTitleIdMatchError::InvalidPatchId)
+        );
+    }
+
+    #[test]
+    fn verified_patch_and_dlc_parent_ids_must_match_exactly() {
+        let base = 0x0100_DCA0_064A_6000;
+        let update = CnmtSummaryFfi {
+            title_id: base + TITLE_ID_UPDATE_OFFSET,
+            content_meta_type: 0x81,
+            ..Default::default()
+        };
+        let wrong_parent = CnmtExtendedMetadataSummaryFfi {
+            content_meta_type: 0x81,
+            recognized_type: 1,
+            extended_header_validated: 1,
+            extended_data_size_validated: 1,
+            nested_extended_data_validated: 1,
+            application_id: base + 0x2000,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_verified_cnmt_metadata(&update, &wrong_parent, Some(base)),
+            Err(CnmtTitleIdMatchError::ParentApplicationMismatch)
+        );
+        let unverified = CnmtExtendedMetadataSummaryFfi {
+            content_meta_type: 0x81,
+            recognized_type: 1,
+            application_id: base,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_verified_cnmt_metadata(&update, &unverified, Some(base)),
+            Err(CnmtTitleIdMatchError::ExtendedHeaderNotVerified)
+        );
     }
 
     #[test]
