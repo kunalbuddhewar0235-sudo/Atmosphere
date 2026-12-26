@@ -307,6 +307,230 @@ pub fn apply_title_memory_pressure_sample(
     Ok((plan.status, released, previous, requested, applied, committed))
 }
 
+
+fn write_memory_pool_snapshot(
+    report: &mut PeanutsTitleSessionMemoryPoolSnapshotReport,
+    session: &ActiveTitleSession,
+) {
+    let snapshot = session.memory_pools.snapshot();
+    report.abi_version = TITLE_SESSION_ABI_VERSION;
+    report.status = TITLE_SESSION_OK;
+    report.application_limit_bytes = snapshot.application.limit_bytes;
+    report.application_used_bytes = snapshot.application.used_bytes;
+    report.applet_limit_bytes = snapshot.applet.limit_bytes;
+    report.applet_used_bytes = snapshot.applet.used_bytes;
+    report.applet_borrowed_bytes = snapshot.applet.borrowed_bytes;
+    report.system_limit_bytes = snapshot.system.limit_bytes;
+    report.system_used_bytes = snapshot.system.used_bytes;
+    report.system_borrowed_bytes = snapshot.system.borrowed_bytes;
+    report.temporary_borrowed_bytes = snapshot.total_temporary_borrowed_bytes;
+    report.temporary_borrow_limit_bytes = snapshot.temporary_borrow_limit_bytes;
+}
+
+/// Query live Application/Applet/System pool usage and limits.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_memory_pool_snapshot(
+    session_handle: u64,
+    output: *mut PeanutsTitleSessionMemoryPoolSnapshotReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsTitleSessionMemoryPoolSnapshotReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsTitleSessionMemoryPoolSnapshotReport::default()
+    };
+    if session_handle == 0 {
+        output.status = TITLE_SESSION_NOT_FOUND;
+        return TITLE_SESSION_NOT_FOUND;
+    }
+    let sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            output.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    let Some(session) = sessions.get(&session_handle) else {
+        output.status = TITLE_SESSION_NOT_FOUND;
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    write_memory_pool_snapshot(output, session);
+    TITLE_SESSION_OK
+}
+
+/// Reserve Applet or System pool bytes. Application backing is owned by
+/// GuestMemory and cannot be double-reserved through this interface.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_reserve_memory_pool(
+    session_handle: u64,
+    pool_id: u32,
+    bytes: u64,
+    output: *mut PeanutsTitleSessionMemoryPoolLeaseReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsTitleSessionMemoryPoolLeaseReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsTitleSessionMemoryPoolLeaseReport::default()
+    };
+    if session_handle == 0 || bytes == 0 {
+        output.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let Some(pool) = memory_pool_kind_from_id(pool_id) else {
+        output.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    if pool == MemoryPoolKind::Application {
+        output.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            output.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        output.status = TITLE_SESSION_NOT_FOUND;
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    let lease = match session.memory_pools.reserve(pool, bytes) {
+        Ok(lease) => lease,
+        Err(error) => {
+            let status = memory_pool_error_status(error);
+            output.status = status;
+            return status;
+        }
+    };
+    let lease_handle = match next_pool_handle(session) {
+        Ok(handle) => handle,
+        Err(status) => {
+            drop(lease);
+            output.status = status;
+            return status;
+        }
+    };
+    session.pool_leases.insert(lease_handle, lease);
+    output.status = TITLE_SESSION_OK;
+    output.lease_handle = lease_handle;
+    output.pool_id = pool_id;
+    output.bytes = bytes;
+    TITLE_SESSION_OK
+}
+
+/// Release an Applet/System reservation. Session teardown releases all leases.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_release_memory_pool_lease(
+    session_handle: u64,
+    lease_handle: u64,
+) -> i32 {
+    if session_handle == 0 || lease_handle == 0 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let mut sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    if session.pool_leases.remove(&lease_handle).is_some() {
+        Ok(TITLE_SESSION_OK)
+    } else {
+        Err(TITLE_SESSION_INVALID_ARGUMENT)
+    }.unwrap_or_else(|status| status)
+}
+
+/// Temporarily borrow from Applet/System for work owned by another pool.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_borrow_memory_pool(
+    session_handle: u64,
+    source_pool_id: u32,
+    borrower_pool_id: u32,
+    bytes: u64,
+    output: *mut PeanutsTitleSessionMemoryPoolLeaseReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    *output = PeanutsTitleSessionMemoryPoolLeaseReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_INVALID_ARGUMENT,
+        ..PeanutsTitleSessionMemoryPoolLeaseReport::default()
+    };
+    if session_handle == 0 || bytes == 0 {
+        output.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let (Some(source), Some(borrower)) = (
+        memory_pool_kind_from_id(source_pool_id),
+        memory_pool_kind_from_id(borrower_pool_id),
+    ) else {
+        output.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            output.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        output.status = TITLE_SESSION_NOT_FOUND;
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    let borrow = match session.memory_pools.borrow_temporary(source, borrower, bytes) {
+        Ok(borrow) => borrow,
+        Err(error) => {
+            let status = memory_pool_error_status(error);
+            output.status = status;
+            return status;
+        }
+    };
+    let borrow_handle = match next_pool_handle(session) {
+        Ok(handle) => handle,
+        Err(status) => {
+            drop(borrow);
+            output.status = status;
+            return status;
+        }
+    };
+    session.temporary_borrows.insert(borrow_handle, borrow);
+    output.status = TITLE_SESSION_OK;
+    output.lease_handle = borrow_handle;
+    output.pool_id = source_pool_id;
+    output.borrower_pool_id = borrower_pool_id;
+    output.bytes = bytes;
+    TITLE_SESSION_OK
+}
+
+/// Return a temporary borrow to its source pool.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_release_memory_pool_borrow(
+    session_handle: u64,
+    borrow_handle: u64,
+) -> i32 {
+    if session_handle == 0 || borrow_handle == 0 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    if session.temporary_borrows.remove(&borrow_handle).is_some() {
+        TITLE_SESSION_OK
+    } else {
+        TITLE_SESSION_INVALID_ARGUMENT
+    }
+}
+
 /// Release the title's bounded pool of currently unused guest backing pages.
 /// The registry lock serializes the trim with CPU slices and session teardown.
 pub fn trim_cached_guest_memory(session_handle: u64) -> Result<u64, i32> {
@@ -933,6 +1157,34 @@ pub struct PeanutsTitleSessionMemoryPressureReport {
     pub requested_budget_bytes: u64,
     pub applied_budget_bytes: u64,
     pub committed_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsTitleSessionMemoryPoolSnapshotReport {
+    pub abi_version: u32,
+    pub status: i32,
+    pub application_limit_bytes: u64,
+    pub application_used_bytes: u64,
+    pub applet_limit_bytes: u64,
+    pub applet_used_bytes: u64,
+    pub applet_borrowed_bytes: u64,
+    pub system_limit_bytes: u64,
+    pub system_used_bytes: u64,
+    pub system_borrowed_bytes: u64,
+    pub temporary_borrowed_bytes: u64,
+    pub temporary_borrow_limit_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsTitleSessionMemoryPoolLeaseReport {
+    pub abi_version: u32,
+    pub status: i32,
+    pub lease_handle: u64,
+    pub pool_id: u32,
+    pub borrower_pool_id: u32,
+    pub bytes: u64,
 }
 
 /// Rebudget a live title from the latest Android ActivityManager sample.
