@@ -1533,7 +1533,7 @@ impl VulkanTextureCache {
         while self.images.len() >= MAX_CACHED_GUEST_TEXTURES
             || self.total_image_allocation_bytes
                 .checked_add(allocation_size)
-                .map_or(true, |total| total > MAX_CACHED_GUEST_TEXTURE_ALLOCATION_BYTES)
+                .is_none_or(|total| total > MAX_CACHED_GUEST_TEXTURE_ALLOCATION_BYTES)
         {
             let attempts_remaining = self.image_lru.len();
             if attempts_remaining == 0 {
