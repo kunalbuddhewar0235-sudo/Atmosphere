@@ -4296,10 +4296,20 @@ private fun saveActivityLifecycleReport(){
     runOnUiThread{
      if(!isFinishing&&!isDestroyed){
       val memoryPlan=created.optJSONObject("memoryBudgetPlan")
-      val memoryMiB=created.optLong("guestMemoryBudgetBytes")/(1024L*1024L)
-      val reserveMiB=memoryPlan?.optLong("hostReserveBytes",0L)?.div(1024L*1024L)?:0L
-      authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
-       " · entry "+created.optString("entryPoint")+
+       val memoryMiB=created.optLong("guestMemoryBudgetBytes")/(1024L*1024L)
+       val reserveMiB=memoryPlan?.optLong("hostReserveBytes",0L)?.div(1024L*1024L)?:0L
+       val applicationPoolMiB=created.optLong("applicationPoolBytes")/(1024L*1024L)
+       val applicationGameplayMiB=created.optLong("applicationGameplayBytes")/(1024L*1024L)
+       val emergencyBorrowMiB=created.optLong("applicationEmergencyBorrowBytes")/(1024L*1024L)
+       val appletGameplayMiB=created.optLong("appletGameplayBytes")/(1024L*1024L)
+       val systemCoreMiB=created.optLong("systemCoreBytes")/(1024L*1024L)
+       val systemModHeapMiB=created.optLong("systemModAssetHeapBytes")/(1024L*1024L)
+       authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
+        " · entry "+created.optString("entryPoint")+
+        " · guest resident ceiling "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB"+
+        " · Application "+applicationPoolMiB+" MiB ("+applicationGameplayMiB+" MiB gameplay + "+emergencyBorrowMiB+" MiB emergency)"+
+        " · Applet "+appletGameplayMiB+" MiB · System "+systemCoreMiB+" MiB + "+systemModHeapMiB+" MiB mod heap"+
+        " · running bounded CPU slices (graphics not connected)"
        " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
      }
     }
