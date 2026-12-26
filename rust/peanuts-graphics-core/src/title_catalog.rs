@@ -556,6 +556,54 @@ mod tests {
         assert_eq!(groups[0].selected_update().unwrap().1.filename, "orphan-update.nsp");
     }
     #[test]
+    fn library_metadata_is_attached_to_verified_base_identity_and_uses_highest_version() {
+        let base = 0x0100_DCA0_064A_6000;
+        let groups = group_verified_titles(&[
+            verified_package(base, TitleContentKind::BaseGame, 0, "base-game.nsp"),
+            verified_package(base | TITLE_ID_UPDATE_OFFSET, TitleContentKind::Update, 196608, "update.nsp"),
+            verified_package(base | 0x1001, TitleContentKind::Dlc, 0, "dlc.nsp"),
+        ]);
+        let stale = crate::nacp::ExtractedControlLibraryMetadata {
+            title_id: base,
+            title_version: 0,
+            title: "Old title".to_owned(),
+            publisher: "Publisher".to_owned(),
+            display_version: "1.0".to_owned(),
+            language: crate::nacp::NacpLanguage::AmericanEnglish,
+            icon_bytes: vec![0x89, b'P', b'N', b'G'],
+        };
+        let current = crate::nacp::ExtractedControlLibraryMetadata {
+            title_id: base,
+            title_version: 1,
+            title: "Display title".to_owned(),
+            publisher: "Studio".to_owned(),
+            display_version: "1.1".to_owned(),
+            language: crate::nacp::NacpLanguage::AmericanEnglish,
+            icon_bytes: vec![0x89, b'P', b'N', b'G', 1],
+        };
+        let library = build_verified_title_library(groups, [stale, current]);
+        assert_eq!(library.len(), 1);
+        assert_eq!(library[0].display_name(), "Display title");
+        assert_eq!(library[0].publisher(), "Studio");
+        assert_eq!(library[0].display_version(), "1.1");
+        assert_eq!(library[0].icon_bytes(), Some(&[0x89, b'P', b'N', b'G', 1][..]));
+        assert!(library[0].is_launchable());
+        assert_eq!(library[0].title.installed_dlc_indices().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn library_entries_keep_filename_fallback_when_control_metadata_is_missing() {
+        let base = 0x0100_DCA0_064A_6000;
+        let groups = group_verified_titles(&[
+            verified_package(base, TitleContentKind::BaseGame, 0, "fallback-game.nsp"),
+        ]);
+        let library = build_verified_title_library(groups, []);
+        assert_eq!(library[0].display_name(), "fallback-game.nsp");
+        assert_eq!(library[0].publisher(), "");
+        assert_eq!(library[0].icon_bytes(), None);
+    }
+
+    #[test]
     fn classifies_base_update_and_dlc_title_ids() {
         // Luigi's Mansion 3 family
         assert_eq!(classify_title_id(0x0100_DCA0_064A_6000), TitleContentKind::BaseGame);
