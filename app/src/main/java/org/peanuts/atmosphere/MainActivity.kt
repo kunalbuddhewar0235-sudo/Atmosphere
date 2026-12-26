@@ -65,6 +65,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var selectedUpdatePackageUri: Uri? = null
  @Volatile private var selectedDlcPackageUris: List<String> = emptyList()
  @Volatile private var dlcLibraryTreeUri: Uri? = null
+ @Volatile private var selectedModFolderUri: Uri? = null
+ @Volatile private var selectedModFolderTitleId: String = ""
+ @Volatile private var pendingModFolderTitleId: String = ""
  @Volatile private var gameFolderLabel: String = ""
  @Volatile private var folderGames: List<GameLibraryItem> = emptyList()
  @Volatile private var selectedPackageDisplayName: String = ""
@@ -2548,6 +2551,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(DLC_FOLDER_URI_KEY).apply()
     scanGameLibraryFoldersAsync()
    },
+   onSelectModFolder={game->openModFolderPicker(game)},
+   onClearModFolder={game->clearModFolderForGame(game)},
    onSelectPackage={
     val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
      addCategory(Intent.CATEGORY_OPENABLE)
@@ -4801,6 +4806,12 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun launchGameFromLibrary(game:GameLibraryItem){
+  val titleId=normalizeModTitleId(game.titleId).orEmpty()
+  selectedModFolderTitleId=titleId
+  selectedModFolderUri=if(titleId.isNotBlank()){
+   val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
+   restoreLibraryTreeUri(prefs,modFolderPrefsKey(titleId))
+  }else null
   val uri=Uri.parse(game.uri)
   selectedPackageUri=uri
   selectedUpdatePackageUri=game.latestUpdateUri.takeIf{it.isNotBlank()}?.let(Uri::parse)
@@ -4926,6 +4937,24 @@ private fun saveActivityLifecycleReport(){
      attachedDlcCount++
     }
     if(attachedDlcCount>0)updateMountStatus+=" · $attachedDlcCount authenticated DLC package(s) mounted"
+
+    val modTree=selectedModFolderUri
+    val modTitleId=selectedModFolderTitleId
+    if(modTree!=null&&modTitleId.isNotBlank()){
+     val staged=stageLayeredFsModDirectory(modTree,modTitleId)
+     val modRoot=java.io.File(staged,"romfs").takeIf{it.isDirectory}?:staged
+     val modReport=JSONObject(NativeVulkanProbe.attachAuthenticatedTitleLayeredFsModFromDirectory(
+      createdHandle,modRoot.absolutePath
+     ))
+     if(!modReport.optBoolean("ok")){
+      throw IllegalStateException(
+       "LayeredFS mod mount failed · "+modReport.optString("stage","LayeredFS")+
+        " · status "+modReport.optInt("status")
+      )
+     }
+     updateMountStatus+=" · LayeredFS mod attached"
+     PeanutsLogStore.info("Attached LayeredFS mod for title $modTitleId from staged directory ${modRoot.name}")
+    }
 
     NativeVulkanProbe.setRustShellMemoryPoolSample(
      memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
@@ -5105,6 +5134,32 @@ private fun saveActivityLifecycleReport(){
    }
    PeanutsLogStore.info("Selected ${if(isUpdates)"updates" else "DLC"} folder: $treeUri")
    scanGameLibraryFoldersAsync()
+   return
+  }
+  if(requestCode==9072&&resultCode==RESULT_OK&&data?.data!=null){
+   val titleId=pendingModFolderTitleId
+   val treeUri=data.data!!
+   if(titleId.isBlank()){
+    showLaunchErrorDialog("Mod Folder Not Bound","Select a game tile first, then choose its LayeredFS mod folder.")
+    return
+   }
+   var persisted=false
+   runCatching{
+    contentResolver.takePersistableUriPermission(
+     treeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION
+    )
+    persisted=true
+   }
+   if(!persisted){
+    showLaunchErrorDialog("Mod Folder Permission","Android did not grant persistent read access. Re-select the folder and allow access.")
+    return
+   }
+   getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+    .putString(modFolderPrefsKey(titleId),treeUri.toString()).apply()
+   if(selectedModFolderTitleId==titleId)selectedModFolderUri=treeUri
+   PeanutsLogStore.info("Persisted LayeredFS mod folder for title $titleId")
+   pendingModFolderTitleId=""
+   refreshSwitchHome()
    return
   }
   if(requestCode==9069&&resultCode==RESULT_OK&&data?.data!=null){
@@ -7387,6 +7442,134 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
   runCatching{startActivityForResult(picker,requestCode)}.onFailure{err->
    showLaunchErrorDialog("Could Not Open $label Folder Picker",err.message?:err.javaClass.simpleName)
+  }
+ }
+
+ private fun normalizeModTitleId(raw:String):String?{
+  val value=raw.trim().removePrefix("0x").removePrefix("0X").uppercase(Locale.US)
+  return value.takeIf{it.length==16&&it.all{ch->ch in '0'..'9'||ch in 'A'..'F'}}
+ }
+
+ private fun modFolderPrefsKey(titleId:String)="layeredfs_mod_folder_$titleId"
+
+ private fun openModFolderPicker(game:GameLibraryItem){
+  val titleId=normalizeModTitleId(game.titleId)
+  if(titleId==null){
+   showLaunchErrorDialog("Title Identity Missing","This library item has no authenticated 16-digit title ID. Scan and verify the game package first.")
+   return
+  }
+  pendingModFolderTitleId=titleId
+  val picker=Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply{
+   addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+  }
+  runCatching{startActivityForResult(picker,9072)}.onFailure{error->
+   pendingModFolderTitleId=""
+   showLaunchErrorDialog("Could Not Open Mods Folder Picker",error.message?:error.javaClass.simpleName)
+  }
+ }
+
+ private fun clearModFolderForGame(game:GameLibraryItem){
+  val titleId=normalizeModTitleId(game.titleId)?:return
+  getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+   .remove(modFolderPrefsKey(titleId)).apply()
+  if(selectedModFolderTitleId==titleId)selectedModFolderUri=null
+  java.io.File(java.io.File(filesDir,"layeredfs-mods"),titleId).deleteRecursively()
+  PeanutsLogStore.info("Cleared LayeredFS mods for title $titleId")
+  refreshSwitchHome()
+ }
+
+ /**
+  * Copy the selected SAF RomFS directory into bounded app-private staging.
+  * The native Rust LayeredFS reader receives a stable filesystem path, never
+  * a provider URI or file descriptor whose lifetime could expire mid-session.
+  */
+ private fun stageLayeredFsModDirectory(treeUri:Uri,titleId:String):java.io.File{
+  val parent=java.io.File(filesDir,"layeredfs-mods")
+  if(!parent.exists()&&!parent.mkdirs())throw IllegalStateException("Could not create private LayeredFS staging directory")
+  val target=java.io.File(parent,titleId)
+  val staging=java.io.File(parent,".$titleId.staging")
+  staging.deleteRecursively()
+  if(!staging.mkdirs())throw IllegalStateException("Could not create temporary LayeredFS mod staging directory")
+  var fileCount=0
+  var totalBytes=0L
+  val maximumFiles=20000
+  val maximumBytes=2L*1024L*1024L*1024L
+  val projection=arrayOf(
+   DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+   DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+   DocumentsContract.Document.COLUMN_SIZE,
+   DocumentsContract.Document.COLUMN_MIME_TYPE,
+  )
+  fun safeChild(parentDir:java.io.File,name:String):java.io.File{
+   if(name.isBlank()||name=="."||name==".."||name.contains('/')||name.contains('\\')||name.indexOf('\u0000')>=0){
+    throw IllegalStateException("Invalid filename in selected mod folder")
+   }
+   val child=java.io.File(parentDir,name)
+   val root=staging.canonicalFile.toPath()
+   if(!child.canonicalFile.toPath().startsWith(root))throw IllegalStateException("LayeredFS folder escaped its staging root")
+   return child
+  }
+  fun copyDirectory(documentId:String,destination:java.io.File,depth:Int){
+   if(depth>32)throw IllegalStateException("LayeredFS mod folder nesting exceeds 32 levels")
+   if(!destination.exists()&&!destination.mkdirs())throw IllegalStateException("Could not create mod subdirectory")
+   val childUri=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,documentId)
+   val cursor=contentResolver.query(childUri,projection,null,null,null)
+    ?:throw IllegalStateException("Could not enumerate a selected mod directory")
+   cursor.use{rows->
+    while(rows.moveToNext()){
+     val childId=rows.getString(0)?:continue
+     val name=rows.getString(1)?:continue
+     val mime=rows.getString(3).orEmpty()
+     val output=safeChild(destination,name)
+     if(mime==DocumentsContract.Document.MIME_TYPE_DIR){
+      copyDirectory(childId,output,depth+1)
+     }else{
+      fileCount++
+      if(fileCount>maximumFiles)throw IllegalStateException("LayeredFS mod has more than $maximumFiles files")
+      val advertised=if(rows.isNull(2))-1L else rows.getLong(2)
+      if(advertised>512L*1024L*1024L)throw IllegalStateException("A LayeredFS mod file exceeds 512 MiB")
+      val documentUri=DocumentsContract.buildDocumentUriUsingTree(treeUri,childId)
+      val input=contentResolver.openInputStream(documentUri)
+       ?:throw IllegalStateException("Could not read mod file '$name'")
+      input.use{source->
+       java.io.FileOutputStream(output).use{sink->
+        val buffer=ByteArray(64*1024)
+        while(true){
+         val count=source.read(buffer)
+         if(count<0)break
+         totalBytes+=count
+         if(totalBytes>maximumBytes)throw IllegalStateException("LayeredFS mod exceeds the 2 GiB staging limit")
+         sink.write(buffer,0,count)
+        }
+        sink.fd.sync()
+       }
+      }
+      if(advertised>=0&&output.length()!=advertised){
+       throw IllegalStateException("Mod file '$name' changed while staging (expected $advertised bytes, received ${output.length()})")
+      }
+     }
+    }
+   }
+  }
+  try{
+   val rootId=DocumentsContract.getTreeDocumentId(treeUri)
+   copyDirectory(rootId,staging,0)
+   if(fileCount==0)throw IllegalStateException("The selected mod folder contains no files")
+   val existingBackup=java.io.File(parent,".$titleId.previous")
+   existingBackup.deleteRecursively()
+   if(target.exists()&&!target.renameTo(existingBackup)){
+    throw IllegalStateException("Could not rotate the previous LayeredFS mod cache")
+   }
+   if(!staging.renameTo(target)){
+    if(existingBackup.exists())existingBackup.renameTo(target)
+    throw IllegalStateException("Could not publish the staged LayeredFS mod folder")
+   }
+   existingBackup.deleteRecursively()
+   PeanutsLogStore.info("Staged $fileCount LayeredFS files ($totalBytes bytes) for $titleId")
+   return target
+  }catch(error:Exception){
+   staging.deleteRecursively()
+   throw error
   }
  }
 
