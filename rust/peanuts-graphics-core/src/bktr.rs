@@ -844,7 +844,7 @@ mod aes_ctr_ex_tests {
         let key_bytes = [0x37u8; 16];
         let upper_iv = ((secure_value as u64) << 32) | generation as u64;
 
-        let mut plain = [0u8; data_size];
+        let mut plain = [0u8; 32];
         plain[..16].copy_from_slice(b"PLAIN-TEXT-00000");
         plain[16..].copy_from_slice(b"ENCRYPTED-SEG-01");
         let mut encrypted = plain;
