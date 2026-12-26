@@ -70,6 +70,7 @@ object NativeVulkanProbe {
     external fun getRustShellLogs(): String
     external fun getRustShellStatus(): String
     external fun setRustShellAudioMuted(muted: Boolean)
+    external fun setRustShellMemoryPoolSample(totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean)
     external fun setRustShellPaused(paused: Boolean)
     external fun requestRustShellExit()
     private fun jsonError(stage: String, error: Throwable): String {
