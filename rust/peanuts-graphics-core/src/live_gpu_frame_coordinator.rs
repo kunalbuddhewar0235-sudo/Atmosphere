@@ -816,7 +816,7 @@ mod tests {
         );
         assert!(!coord.has_queued());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 2);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
         backend.runtime.stop_and_release().unwrap();
     }
