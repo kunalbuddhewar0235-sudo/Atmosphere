@@ -195,6 +195,7 @@ pub enum MemoryPoolError {
 struct PoolState {
     limits: [u64; 3],
     used: [u64; 3],
+    application_guest_backing_used: u64,
     borrowed: [u64; 3],
     temporary_borrowed: u64,
     temporary_borrow_limit: u64,
@@ -250,6 +251,7 @@ impl MemoryPoolManager {
                     plan.system_pool_limit_bytes,
                 ],
                 used: [0; 3],
+                application_guest_backing_used: 0,
                 borrowed: [0; 3],
                 temporary_borrowed: 0,
                 temporary_borrow_limit: plan.temporary_borrow_limit_bytes,
@@ -274,9 +276,6 @@ impl MemoryPoolManager {
     ) -> Result<MemoryPoolLease, MemoryPoolError> {
         if bytes == 0 {
             return Err(MemoryPoolError::InvalidConfiguration);
-        }
-        if pool == MemoryPoolKind::Application {
-            return Err(MemoryPoolError::InvalidPool);
         }
         let mut state = self.lock();
         let index = pool.index();
@@ -365,15 +364,31 @@ impl MemoryPoolManager {
     pub fn set_application_usage(&self, committed_guest_bytes: u64) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
         let mut state = self.lock();
         let index = MemoryPoolKind::Application.index();
-        if committed_guest_bytes > state.limits[index] {
+        let non_guest_used = state.used[index]
+            .saturating_sub(state.application_guest_backing_used);
+        let total_used = non_guest_used
+            .checked_add(committed_guest_bytes)
+            .ok_or(MemoryPoolError::CounterOverflow)?;
+        if total_used > state.limits[index] {
             return Err(MemoryPoolError::PoolLimitExceeded {
                 pool: MemoryPoolKind::Application,
-                requested_bytes: committed_guest_bytes,
+                requested_bytes: total_used,
                 available_bytes: state.limits[index],
             });
         }
-        state.used[index] = committed_guest_bytes;
+        state.application_guest_backing_used = committed_guest_bytes;
+        state.used[index] = total_used;
         Ok(state.snapshot())
+    }
+
+    /// Remaining Application bytes available to GuestMemory after GPU and
+    /// other Application-pool leases have been accounted.
+    pub fn application_guest_backing_limit_bytes(&self) -> u64 {
+        let state = self.lock();
+        let index = MemoryPoolKind::Application.index();
+        let non_guest_used = state.used[index]
+            .saturating_sub(state.application_guest_backing_used);
+        state.limits[index].saturating_sub(non_guest_used)
     }
 
     /// Lower or raise the Application ceiling without invalidating live pages.
@@ -619,18 +634,34 @@ mod tests {
     }
 
     #[test]
-    fn application_pool_usage_is_synchronized_from_guest_memory_only() {
+    fn application_pool_combines_guest_backing_and_gpu_leases() {
         let pools = manager();
-        assert_eq!(
-            pools.reserve(MemoryPoolKind::Application, MEMORY_POOL_PAGE_SIZE).err(),
-            Some(MemoryPoolError::InvalidPool),
-        );
+        let gpu_lease = pools.reserve(
+            MemoryPoolKind::Application,
+            128 * 1024 * 1024,
+        ).unwrap();
         let snapshot = pools.set_application_usage(8 * 1024 * 1024).unwrap();
-        assert_eq!(snapshot.application.used_bytes, 8 * 1024 * 1024);
+        assert_eq!(
+            snapshot.application.used_bytes,
+            136 * 1024 * 1024,
+        );
+        assert_eq!(
+            pools.application_guest_backing_limit_bytes(),
+            1024 * 1024 * 1024 - 128 * 1024 * 1024,
+        );
         assert!(matches!(
-            pools.set_application_usage(2 * 1024 * 1024 * 1024),
-            Err(MemoryPoolError::PoolLimitExceeded { pool: MemoryPoolKind::Application, .. })
+            pools.set_application_usage(1024 * 1024 * 1024),
+            Err(MemoryPoolError::PoolLimitExceeded {
+                pool: MemoryPoolKind::Application,
+                ..
+            })
         ));
+        drop(gpu_lease);
+        assert_eq!(
+            pools.application_guest_backing_limit_bytes(),
+            1024 * 1024 * 1024,
+        );
+        assert_eq!(pools.snapshot().application.used_bytes, 8 * 1024 * 1024);
     }
 
     #[test]
