@@ -197,7 +197,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runDeviceResourceLifetime
     if (result != VK_SUCCESS) return fail("vkCreateDevice", result);
     vkGetDeviceQueue(device, queueFamily, 0, &queue);
 
-    resources = std::make_unique<VulkanDeviceResourceManager>(physical, device);
+    resources = std::make_unique<VulkanDeviceResourceManager>(physical, device, 256ULL * 1024ULL * 1024ULL);
     std::string managerError;
     if (!resources->initialize(managerError))
         return fail("deviceResourceManagerInitialize", VK_ERROR_INITIALIZATION_FAILED);
