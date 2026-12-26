@@ -5,7 +5,7 @@ use crate::guest_memory_budget::{
     DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES,
     MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 #[cfg(test)]
 use crate::guest_memory_budget::{SWITCH_STANDARD_APPLICATION_POOL_BYTES, SWITCH_STANDARD_DRAM_BYTES};
@@ -361,6 +361,10 @@ pub struct GuestMemory {
     thread_local_pages: Vec<ThreadLocalPage>,
     /// Recycled, zeroed 4 KiB pages. Bounded to 4 MiB to cap retained RSS.
     cached_backing_pages: Vec<GuestBackingPage>,
+    /// Compressed pages keyed by the identity of their shared lazy backing slot.
+    /// Aliased mappings therefore resolve one compressed copy of the same page.
+    compressed_pages: HashMap<usize, CompressedGuestPage>,
+    compressed_bytes: u64,
 }
 
 
@@ -369,16 +373,23 @@ impl Clone for GuestMemory {
     /// preserving shared-page relationships among its own transfer aliases.
     fn clone(&self) -> Self {
         let mut cloned_slots = HashMap::<usize, GuestBackingSlot>::new();
+        let mut cloned_compressed_pages = HashMap::<usize, CompressedGuestPage>::new();
         let mut regions = BTreeMap::new();
         for (base, region) in &self.regions {
             let pages = region.pages.iter().map(|maybe_slot| {
                 maybe_slot.as_ref().map(|slot| {
                     let identity = Arc::as_ptr(slot) as usize;
-                    cloned_slots.entry(identity).or_insert_with(|| {
+                    let cloned_slot = cloned_slots.entry(identity).or_insert_with(|| {
                         let contents = slot.read()
                             .unwrap_or_else(|error| error.into_inner()).clone();
                         Arc::new(RwLock::new(contents))
-                    }).clone()
+                    }).clone();
+                    if let Some(compressed) = self.compressed_pages.get(&identity) {
+                        cloned_compressed_pages
+                            .entry(Arc::as_ptr(&cloned_slot) as usize)
+                            .or_insert_with(|| compressed.clone());
+                    }
+                    cloned_slot
                 })
             }).collect();
             regions.insert(*base, Region {
@@ -406,6 +417,8 @@ impl Clone for GuestMemory {
             next_mapping_generation: self.next_mapping_generation,
             thread_local_pages: self.thread_local_pages.clone(),
             cached_backing_pages: self.cached_backing_pages.clone(),
+            compressed_pages: cloned_compressed_pages,
+            compressed_bytes: self.compressed_bytes,
         }
     }
 }
@@ -457,6 +470,8 @@ impl GuestMemory {
             next_mapping_generation: 1,
             thread_local_pages: Vec::new(),
             cached_backing_pages: Vec::new(),
+            compressed_pages: HashMap::new(),
+            compressed_bytes: 0,
         })
     }
 
@@ -489,6 +504,66 @@ impl GuestMemory {
     pub fn cached_backing_bytes(&self) -> u64 {
         (self.cached_backing_pages.len() as u64).saturating_mul(PAGE_SIZE as u64)
     }
+    pub fn compressed_backing_bytes(&self) -> u64 { self.compressed_bytes }
+    pub fn compressed_backing_page_count(&self) -> usize { self.compressed_pages.len() }
+
+    /// Compress resident guest pages with LZ4 block encoding or a valid
+    /// Zstandard single-RLE-block frame. Only pages that become smaller are
+    /// evicted from resident backing; the guest virtual mappings and revisions
+    /// remain unchanged. Shared transfer-memory aliases are deduplicated by
+    /// their common page-slot identity.
+    pub fn compress_backing_pages(&mut self) -> Result<GuestMemoryCompressionReport, MemoryError> {
+        let maximum_slots = self.regions.values()
+            .map(|region| region.pages.len())
+            .sum::<usize>();
+        let mut seen = HashSet::<usize>::new();
+        seen.try_reserve(maximum_slots).map_err(|_| MemoryError::AllocationFailure)?;
+        let mut staged = Vec::<(usize, GuestBackingSlot, CompressedGuestPage)>::new();
+        staged.try_reserve(maximum_slots).map_err(|_| MemoryError::AllocationFailure)?;
+
+        for region in self.regions.values() {
+            // TLRs are tiny, latency-sensitive kernel structures; do not page
+            // them out while the scheduler may use them.
+            if region.thread_local_page { continue; }
+            for slot in region.pages.iter().flatten() {
+                let identity = Arc::as_ptr(slot) as usize;
+                if !seen.insert(identity) || self.compressed_pages.contains_key(&identity) {
+                    continue;
+                }
+                let compressed = {
+                    let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+                    let Some(page) = guard.as_ref() else { continue; };
+                    compress_guest_page(page)?
+                };
+                if let Some(compressed) = compressed {
+                    staged.push((identity, Arc::clone(slot), compressed));
+                }
+            }
+        }
+        self.compressed_pages.try_reserve(staged.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+
+        let mut report = GuestMemoryCompressionReport {
+            pages_examined: seen.len(),
+            ..GuestMemoryCompressionReport::default()
+        };
+        for (identity, slot, compressed) in staged {
+            let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
+            let Some(_resident_page) = guard.take() else { continue; };
+            let stored = compressed.bytes.len() as u64;
+            match compressed.codec {
+                GuestPageCompressionCodec::Lz4Block => report.lz4_pages += 1,
+                GuestPageCompressionCodec::ZstdRleFrame => report.zstd_pages += 1,
+            }
+            report.resident_bytes_released = report.resident_bytes_released
+                .saturating_add(PAGE_SIZE as u64);
+            report.compressed_bytes_stored = report.compressed_bytes_stored.saturating_add(stored);
+            self.compressed_bytes = self.compressed_bytes.saturating_add(stored);
+            self.compressed_pages.insert(identity, compressed);
+        }
+        self.committed_bytes = self.committed_bytes.saturating_sub(report.resident_bytes_released);
+        Ok(report)
+    }
 
     /// Drop recycled pages promptly when Android reports memory pressure.
     /// Returns the number of bytes released to the host allocator.
@@ -515,6 +590,30 @@ impl GuestMemory {
         if self.cached_backing_pages.try_reserve(1).is_ok() {
             self.cached_backing_pages.push(page);
         }
+    }
+
+    fn copy_backing_slot_chunk(
+        &self,
+        slot: &GuestBackingSlot,
+        page_offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        let identity = Arc::as_ptr(slot) as usize;
+        {
+            let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+            if let Some(page) = guard.as_ref() {
+                output.copy_from_slice(&page[page_offset..page_offset + output.len()]);
+                return Ok(());
+            }
+        }
+        if let Some(compressed) = self.compressed_pages.get(&identity) {
+            let mut page = [0u8; PAGE_SIZE];
+            decompress_guest_page(compressed, &mut page)?;
+            output.copy_from_slice(&page[page_offset..page_offset + output.len()]);
+        } else {
+            output.fill(0);
+        }
+        Ok(())
     }
 
     fn zero_page() -> Result<GuestBackingPage, MemoryError> {
@@ -1193,6 +1292,10 @@ impl GuestMemory {
                     released_pages = released_pages.saturating_add(1);
                     self.release_backing_page(page);
                 }
+                if let Some(compressed) = self.compressed_pages.remove(&(Arc::as_ptr(&slot) as usize)) {
+                    self.compressed_bytes = self.compressed_bytes
+                        .saturating_sub(compressed.bytes.len() as u64);
+                }
             }
         }
         self.committed_bytes = self.committed_bytes.saturating_sub(
@@ -1465,12 +1568,7 @@ impl GuestMemory {
             if let Some(slot) = region.pages.get(page_index)
                 .ok_or(MemoryError::MissingMapping)?.as_ref()
             {
-                let guard = slot.read().unwrap_or_else(|error| error.into_inner());
-                if let Some(page) = guard.as_ref() {
-                    destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
-                } else {
-                    destination.fill(0);
-                }
+                self.copy_backing_slot_chunk(slot, page_offset, destination)?;
             } else {
                 destination.fill(0);
             }
@@ -1498,12 +1596,7 @@ impl GuestMemory {
                 if let Some(slot) = region.pages.get(page_index)
                     .ok_or(MemoryError::MissingMapping)?.as_ref()
                 {
-                    let guard = slot.read().unwrap_or_else(|error| error.into_inner());
-                    if let Some(page) = guard.as_ref() {
-                        destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
-                    } else {
-                        destination.fill(0);
-                    }
+                    self.copy_backing_slot_chunk(slot, page_offset, destination)?;
                 } else {
                     destination.fill(0);
                 }
