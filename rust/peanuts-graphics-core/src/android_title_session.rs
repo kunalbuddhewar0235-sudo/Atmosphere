@@ -2794,7 +2794,7 @@ mod tests {
     #[test]
     fn rejects_guest_memory_budget_above_device_limit() {
         let (path, fd) = create_temporary_file(b"not a package");
-        let keys = [b'k'];
+        let keys = *b"k";
         let mut report = PeanutsTitleSessionCreateReport::default();
         let status = unsafe {
             peanuts_title_session_create_from_pfs0_owned_fd(
