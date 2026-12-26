@@ -13,7 +13,6 @@
 use ash::{vk, Device};
 use ash::vk::Handle;
 use core::ptr::NonNull;
-use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -30,6 +29,7 @@ pub enum AshVulkanMemoryError {
     NullMappedPointer,
     AddressSpace(GpuAddressSpaceError),
     ManagerInitializationFailed,
+    MetadataAllocationFailure,
     Vulkan(vk::Result),
 }
 
@@ -173,6 +173,7 @@ struct VulkanMemoryBlock {
     device_gate: Arc<Mutex<()>>,
     memory: vk::DeviceMemory,
     mapped: NonNull<u8>,
+    initialized: bool,
     allocation_size: u64,
     memory_type_index: u32,
     memory_properties: vk::MemoryPropertyFlags,
@@ -183,129 +184,211 @@ struct VulkanMemoryBlock {
 unsafe impl Send for VulkanMemoryBlock {}
 unsafe impl Sync for VulkanMemoryBlock {}
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VulkanMemoryRange {
+    offset: u64,
+    size: u64,
+    allocated: bool,
+}
+
+/// Sorted, non-overlapping partition of one VkDeviceMemory block.
+///
+/// A single partition vector avoids a second live-allocation ledger and makes
+/// release allocation-free: freeing a range only flips its state and coalesces
+/// adjacent free neighbours. Splits reserve capacity before mutating the vector.
 #[derive(Debug)]
 struct VulkanFreeRangeAllocator {
     allocation_size: u64,
-    free_ranges: BTreeMap<u64, u64>,
-    /// Exact live reservations. A release is valid only when it matches one
-    /// of these entries, preventing partial or forged frees of owned bytes.
-    allocated_ranges: BTreeMap<u64, u64>,
+    ranges: Vec<VulkanMemoryRange>,
+}
+
+fn try_reserve_elements<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), AshVulkanMemoryError> {
+    values.try_reserve(additional)
+        .map_err(|_| AshVulkanMemoryError::MetadataAllocationFailure)
+}
+
+fn reserve_pool_slot<T>(pool: &mut Vec<T>) -> Result<(), AshVulkanMemoryError> {
+    try_reserve_elements(pool, 1)
+}
+
+fn can_add_pool_block(pool_bytes: u64, block_bytes: u64, pool_limit: u64) -> bool {
+    pool_bytes.checked_add(block_bytes)
+        .is_some_and(|total| total <= pool_limit)
+}
+
+fn split_vulkan_memory_budget(total_budget_bytes: u64) -> Option<(u64, u64)> {
+    if total_budget_bytes == 0 {
+        return None;
+    }
+    let pool_reserve = vulkan_memory_pool_reserve_for_budget(total_budget_bytes);
+    let live_backing_budget = total_budget_bytes.checked_sub(pool_reserve)?;
+    (live_backing_budget != 0).then_some((pool_reserve, live_backing_budget))
 }
 
 impl VulkanFreeRangeAllocator {
-    fn new(allocation_size: u64) -> Self {
-        let mut free_ranges = BTreeMap::new();
+    fn try_new(allocation_size: u64) -> Result<Self, AshVulkanMemoryError> {
+        let mut ranges = Vec::new();
         if allocation_size != 0 {
-            free_ranges.insert(0, allocation_size);
+            try_reserve_elements(&mut ranges, 1)?;
+            ranges.push(VulkanMemoryRange {
+                offset: 0,
+                size: allocation_size,
+                allocated: false,
+            });
         }
-        Self {
-            allocation_size,
-            free_ranges,
-            allocated_ranges: BTreeMap::new(),
-        }
+        Ok(Self { allocation_size, ranges })
     }
 
-    fn allocate_range(&mut self, size: u64, alignment: u64) -> Option<u64> {
+    #[cfg(test)]
+    fn new(allocation_size: u64) -> Self {
+        Self::try_new(allocation_size).expect("test allocator metadata allocation")
+    }
+
+    fn try_allocate_range(
+        &mut self,
+        size: u64,
+        alignment: u64,
+    ) -> Result<Option<u64>, AshVulkanMemoryError> {
         if size == 0 || alignment == 0 {
-            return None;
+            return Ok(None);
         }
-        let candidate = self.free_ranges.iter().find_map(|(&start, &length)| {
-            let aligned = align_up(start, alignment)?;
-            let range_end = start.checked_add(length)?;
-            let allocation_end = aligned.checked_add(size)?;
-            (allocation_end <= range_end).then_some((start, aligned, range_end, allocation_end))
-        })?;
-        let (start, aligned, range_end, allocation_end) = candidate;
-        // The free-range map and live-reservation ledger must agree. Check
-        // the predecessor and successor before changing either map so stale
-        // free metadata can never create an overlapping live allocation.
-        if let Some((&live_start, &live_size)) =
-            self.allocated_ranges.range(..=aligned).next_back()
-        {
-            let Some(live_end) = live_start.checked_add(live_size) else {
-                return None;
+
+        let Some((index, start, range_end, aligned, allocation_end)) =
+            self.ranges.iter().enumerate().find_map(|(index, range)| {
+                if range.allocated {
+                    return None;
+                }
+                let end = range.offset.checked_add(range.size)?;
+                let aligned = align_up(range.offset, alignment)?;
+                let allocation_end = aligned.checked_add(size)?;
+                (allocation_end <= end).then_some((
+                    index, range.offset, end, aligned, allocation_end,
+                ))
+            })
+        else {
+            return Ok(None);
+        };
+
+        let prefix = aligned - start;
+        let suffix = range_end - allocation_end;
+        let additional = usize::from(prefix != 0) + usize::from(suffix != 0);
+
+        // This is the only allocation point in the allocation path. Reserve
+        // every needed partition slot before changing ownership metadata.
+        try_reserve_elements(&mut self.ranges, additional)?;
+
+        if prefix != 0 {
+            self.ranges[index] = VulkanMemoryRange {
+                offset: start,
+                size: prefix,
+                allocated: false,
             };
-            if live_end > aligned {
-                return None;
+            self.ranges.insert(index + 1, VulkanMemoryRange {
+                offset: aligned,
+                size,
+                allocated: true,
+            });
+            if suffix != 0 {
+                self.ranges.insert(index + 2, VulkanMemoryRange {
+                    offset: allocation_end,
+                    size: suffix,
+                    allocated: false,
+                });
+            }
+        } else {
+            self.ranges[index] = VulkanMemoryRange {
+                offset: aligned,
+                size,
+                allocated: true,
+            };
+            if suffix != 0 {
+                self.ranges.insert(index + 1, VulkanMemoryRange {
+                    offset: allocation_end,
+                    size: suffix,
+                    allocated: false,
+                });
             }
         }
-        if let Some((&live_start, _)) = self.allocated_ranges.range(aligned..).next() {
-            if live_start < allocation_end {
-                return None;
-            }
-        }
-        self.free_ranges.remove(&start);
-        if aligned > start {
-            self.free_ranges.insert(start, aligned - start);
-        }
-        if allocation_end < range_end {
-            self.free_ranges.insert(allocation_end, range_end - allocation_end);
-        }
-        self.allocated_ranges.insert(aligned, size);
-        Some(aligned)
+
+        Ok(Some(aligned))
     }
 
-    /// Rejects invalid, overlapping, and duplicate releases without mutation.
-    fn is_completely_free(&self) -> bool {
-        self.allocated_ranges.is_empty()
-            && self.free_ranges.len() == 1
-            && self.free_ranges.get(&0).copied() == Some(self.allocation_size)
+    /// Test-only compatibility helper. Production always uses the fallible API.
+    #[cfg(test)]
+    fn allocate_range(&mut self, size: u64, alignment: u64) -> Option<u64> {
+        self.try_allocate_range(size, alignment).ok().flatten()
     }
 
+    /// Release never allocates: it coalesces into an existing partition slot.
     fn release_range(&mut self, offset: u64, size: u64) -> bool {
-        let Some(end) = offset.checked_add(size) else { return false; };
-        if size == 0 || end > self.allocation_size
-            || self.allocated_ranges.get(&offset).copied() != Some(size)
-        {
+        let Some(mut index) = self.ranges.iter().position(|range| range.offset == offset) else {
+            return false;
+        };
+        if size == 0 || !self.ranges[index].allocated || self.ranges[index].size != size {
             return false;
         }
 
-        let previous = self.free_ranges.range(..=offset).next_back()
-            .map(|(&start, &length)| (start, length));
-        let next = self.free_ranges.range(offset..).next()
-            .map(|(&start, &length)| (start, length));
+        self.ranges[index].allocated = false;
 
-        let previous_merge = if let Some((start, length)) = previous {
-            let Some(previous_end) = start.checked_add(length) else { return false; };
-            if previous_end > offset {
-                return false;
+        if index > 0 {
+            let previous = self.ranges[index - 1];
+            let current = self.ranges[index];
+            if !previous.allocated
+                && previous.offset.checked_add(previous.size) == Some(current.offset)
+            {
+                self.ranges[index - 1].size += current.size;
+                self.ranges.remove(index);
+                index -= 1;
             }
-            (previous_end == offset).then_some(start)
-        } else {
-            None
-        };
-        let next_merge = if let Some((start, length)) = next {
-            if start < end {
-                return false;
-            }
-            if start == end {
-                let Some(merged_end) = start.checked_add(length) else { return false; };
-                Some((start, merged_end))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        }
 
-        let start = previous_merge.unwrap_or(offset);
-        let mut merged_end = end;
-        if let Some(previous_start) = previous_merge {
-            self.free_ranges.remove(&previous_start);
+        if index + 1 < self.ranges.len() {
+            let current = self.ranges[index];
+            let next = self.ranges[index + 1];
+            if !next.allocated
+                && current.offset.checked_add(current.size) == Some(next.offset)
+            {
+                self.ranges[index].size += next.size;
+                self.ranges.remove(index + 1);
+            }
         }
-        if let Some((next_start, next_end)) = next_merge {
-            self.free_ranges.remove(&next_start);
-            merged_end = next_end;
-        }
-        self.free_ranges.insert(start, merged_end - start);
-        self.allocated_ranges.remove(&offset);
         true
+    }
+
+    fn is_completely_free(&self) -> bool {
+        self.allocation_size == 0 && self.ranges.is_empty()
+            || self.ranges.len() == 1
+                && self.ranges[0].offset == 0
+                && self.ranges[0].size == self.allocation_size
+                && !self.ranges[0].allocated
+    }
+
+    #[cfg(test)]
+    fn partition_is_valid(&self) -> bool {
+        let mut cursor = 0u64;
+        for range in &self.ranges {
+            if range.size == 0 || range.offset != cursor {
+                return false;
+            }
+            let Some(end) = range.offset.checked_add(range.size) else {
+                return false;
+            };
+            cursor = end;
+        }
+        cursor == self.allocation_size
     }
 }
 
 impl VulkanMemoryBlock {
-    fn allocate_range(&self, size: u64, alignment: u64) -> Option<u64> {
-        lock_recover(&self.free_ranges).allocate_range(size, alignment)
+    fn try_allocate_range(
+        &self,
+        size: u64,
+        alignment: u64,
+    ) -> Result<Option<u64>, AshVulkanMemoryError> {
+        lock_recover(&self.free_ranges).try_allocate_range(size, alignment)
     }
 
     fn release_range(&self, offset: u64, size: u64) {
@@ -319,6 +402,12 @@ impl VulkanMemoryBlock {
 
 impl Drop for VulkanMemoryBlock {
     fn drop(&mut self) {
+        // The Arc and all allocator metadata are created before VkDeviceMemory.
+        // Failed allocation/mapping therefore drops an uninitialized shell and
+        // cannot leak a partially-created Vulkan memory object.
+        if !self.initialized {
+            return;
+        }
         let _device = lock_recover(&self.device_gate);
         unsafe {
             self.device.unmap_memory(self.memory);
@@ -455,11 +544,26 @@ impl AshVulkanBufferMemoryBackend {
         if allocation_size == 0 {
             return Err(AshVulkanMemoryError::InvalidAllocation);
         }
+
+        // All recoverable host metadata growth occurs before the Vulkan
+        // allocation. Arc allocation itself uses Rust's infallible global
+        // allocator API, so create its shell before acquiring driver memory.
+        let free_ranges = VulkanFreeRangeAllocator::try_new(allocation_size)?;
+        let mut block = Arc::new(VulkanMemoryBlock {
+            device: Arc::clone(&self.device),
+            device_gate: Arc::clone(&self.device_gate),
+            memory: vk::DeviceMemory::null(),
+            mapped: NonNull::dangling(),
+            initialized: false,
+            allocation_size,
+            memory_type_index: choice.index,
+            memory_properties: choice.properties,
+            free_ranges: Mutex::new(free_ranges),
+        });
+
         let _device = lock_recover(&self.device_gate);
         let memory = match dedicated_buffer {
             Some(buffer) => {
-                // A requiresDedicatedAllocation result must be honored by
-                // chaining VkMemoryDedicatedAllocateInfo for this exact buffer.
                 let mut dedicated_info =
                     vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
                 let allocation_info = vk::MemoryAllocateInfo::default()
@@ -481,6 +585,7 @@ impl AshVulkanBufferMemoryBackend {
                 }
             }
         };
+
         let mapped_ptr = match unsafe {
             self.device.map_memory(memory, 0, allocation_size, vk::MemoryMapFlags::empty())
         } {
@@ -500,16 +605,13 @@ impl AshVulkanBufferMemoryBackend {
                 return Err(AshVulkanMemoryError::NullMappedPointer);
             }
         };
-        Ok(Arc::new(VulkanMemoryBlock {
-            device: Arc::clone(&self.device),
-            device_gate: Arc::clone(&self.device_gate),
-            memory,
-            mapped,
-            allocation_size,
-            memory_type_index: choice.index,
-            memory_properties: choice.properties,
-            free_ranges: Mutex::new(VulkanFreeRangeAllocator::new(allocation_size)),
-        }))
+
+        let block_mut = Arc::get_mut(&mut block)
+            .expect("new Vulkan memory block must remain uniquely owned");
+        block_mut.memory = memory;
+        block_mut.mapped = mapped;
+        block_mut.initialized = true;
+        Ok(block)
     }
 
     /// Remove a fully returned pool block. The pool lock is deliberately
@@ -535,38 +637,45 @@ impl AshVulkanBufferMemoryBackend {
         let mut pool = lock_recover(&self.pool_blocks);
         for block in pool.iter() {
             if block.memory_type_index == choice.index {
-                if let Some(offset) = block.allocate_range(reserved_size, alignment) {
+                if let Some(offset) = block.try_allocate_range(reserved_size, alignment)? {
                     return Ok((Arc::clone(block), offset));
                 }
             }
         }
 
-        let pool_bytes = pool.iter().fold(0u64, |total, block| {
-            total.saturating_add(block.allocation_size)
-        });
+        let pool_bytes = pool.iter().try_fold(0u64, |total, block| {
+            total.checked_add(block.allocation_size)
+        }).ok_or(AshVulkanMemoryError::AddressSpaceOverflow)?;
         let can_pool = reserved_size <= VULKAN_MEMORY_POOL_BLOCK_BYTES
             && alignment <= VULKAN_MEMORY_POOL_BLOCK_BYTES
-            && pool_bytes.saturating_add(VULKAN_MEMORY_POOL_BLOCK_BYTES)
-                <= self.pool_max_bytes;
+            && can_add_pool_block(
+                pool_bytes,
+                VULKAN_MEMORY_POOL_BLOCK_BYTES,
+                self.pool_max_bytes,
+            );
         if can_pool {
-            if let Ok(block) = self.create_memory_block(
+            // Reserve before allocate_memory/map_memory: push below is now
+            // guaranteed not to allocate after a Vulkan block has been created.
+            reserve_pool_slot(&mut pool)?;
+            let block = self.create_memory_block(
                 choice, VULKAN_MEMORY_POOL_BLOCK_BYTES, None,
-            ) {
-                if let Some(offset) = block.allocate_range(reserved_size, alignment) {
-                    pool.push(Arc::clone(&block));
-                    return Ok((block, offset));
-                }
-            }
+            )?;
+            let Some(offset) = block.try_allocate_range(reserved_size, alignment)? else {
+                return Err(AshVulkanMemoryError::InvalidAllocation);
+            };
+            pool.push(Arc::clone(&block));
+            return Ok((block, offset));
         }
 
-        // Large or pressure-constrained requests get a dedicated block. It is
+        // Large or pressure-constrained requests get dedicated memory that is
         // destroyed with the backing instead of permanently expanding the pool.
         drop(pool);
         let dedicated_size = align_up(reserved_size, alignment)
             .ok_or(AshVulkanMemoryError::AddressSpaceOverflow)?;
         let block = self.create_memory_block(choice, dedicated_size, None)?;
-        let offset = block.allocate_range(reserved_size, alignment)
-            .ok_or(AshVulkanMemoryError::InvalidAllocation)?;
+        let Some(offset) = block.try_allocate_range(reserved_size, alignment)? else {
+            return Err(AshVulkanMemoryError::InvalidAllocation);
+        };
         Ok((block, offset))
     }
 
@@ -653,9 +762,7 @@ pub fn create_ash_vulkan_tegra_gpu_memory_manager(
     // suballocation bytes. Since every shared block is bounded by this reserve
     // and dedicated blocks are charged at their exact rounded size, the sum of
     // physical VkDeviceMemory allocations cannot exceed the caller's budget.
-    let pool_reserve = vulkan_memory_pool_reserve_for_budget(budget_bytes);
-    let live_backing_budget = budget_bytes.checked_sub(pool_reserve)
-        .filter(|remaining| *remaining != 0)
+    let (pool_reserve, live_backing_budget) = split_vulkan_memory_budget(budget_bytes)
         .ok_or(AshVulkanMemoryError::InvalidConfiguration)?;
     let backend = AshVulkanBufferMemoryBackend::default_config(
         device, memory_properties, non_coherent_atom_size,
@@ -978,30 +1085,6 @@ mod tests {
     }
 
     #[test]
-    fn free_range_allocator_preserves_live_ledger_on_internal_collision() {
-        let mut allocator = VulkanFreeRangeAllocator::new(128);
-        // Simulate corrupted free-map metadata: offset zero is still owned,
-        // even though a stale free range claims it is available.
-        allocator.allocated_ranges.insert(0, 64);
-
-        assert_eq!(allocator.allocate_range(64, 1), None);
-        assert_eq!(allocator.allocated_ranges.get(&0), Some(&64));
-        assert_eq!(allocator.free_ranges.get(&0), Some(&128));
-    }
-
-    #[test]
-    fn free_range_allocator_rejects_overlap_with_different_live_start() {
-        let mut allocator = VulkanFreeRangeAllocator::new(128);
-        // Simulate stale free metadata that overlaps an existing live range
-        // whose start is not equal to the candidate allocation's start.
-        allocator.allocated_ranges.insert(16, 64);
-
-        assert_eq!(allocator.allocate_range(32, 1), None);
-        assert_eq!(allocator.allocated_ranges.get(&16), Some(&64));
-        assert_eq!(allocator.free_ranges.get(&0), Some(&128));
-    }
-
-    #[test]
     fn free_range_allocator_coalesces_both_neighbors() {
         let mut allocator = VulkanFreeRangeAllocator::new(256);
         let a = allocator.allocate_range(64, 1).unwrap();
@@ -1184,6 +1267,160 @@ mod tests {
         assert!(allocator.is_completely_free());
         assert_eq!(allocator.allocate_range(BLOCK_BYTES, 1), Some(0));
         assert_eq!(allocator.allocate_range(1, 1), None);
+    }
+
+
+    #[test]
+    fn free_range_allocator_keeps_a_canonical_ordered_partition() {
+        let mut allocator = VulkanFreeRangeAllocator::new(1024);
+        let a = allocator.allocate_range(128, 64).unwrap();
+        let b = allocator.allocate_range(96, 128).unwrap();
+        let c = allocator.allocate_range(256, 32).unwrap();
+        assert_eq!((a, b, c), (0, 128, 256));
+        assert!(allocator.partition_is_valid());
+
+        assert!(allocator.release_range(b, 96));
+        assert!(allocator.partition_is_valid());
+        assert!(allocator.release_range(a, 128));
+        assert!(allocator.partition_is_valid());
+        assert!(allocator.release_range(c, 256));
+        assert!(allocator.partition_is_valid());
+        assert!(allocator.is_completely_free());
+        assert_eq!(allocator.ranges.len(), 1);
+    }
+
+    #[test]
+    fn free_range_release_is_allocation_free_and_coalesces_both_neighbours() {
+        let mut allocator = VulkanFreeRangeAllocator::new(512);
+        let a = allocator.allocate_range(128, 1).unwrap();
+        let b = allocator.allocate_range(128, 1).unwrap();
+        let c = allocator.allocate_range(128, 1).unwrap();
+        assert_eq!((a, b, c), (0, 128, 256));
+
+        assert!(allocator.release_range(a, 128));
+        assert!(allocator.release_range(c, 128));
+        let capacity_before_release = allocator.ranges.capacity();
+        assert!(allocator.release_range(b, 128));
+        assert_eq!(allocator.ranges.capacity(), capacity_before_release);
+        assert!(allocator.is_completely_free());
+    }
+
+    #[test]
+    fn allocator_metadata_reservation_reports_capacity_overflow() {
+        let mut values = Vec::<u8>::new();
+        assert_eq!(
+            try_reserve_elements(&mut values, usize::MAX),
+            Err(AshVulkanMemoryError::MetadataAllocationFailure)
+        );
+        assert!(values.is_empty());
+    }
+
+    #[test]
+    fn pool_vector_capacity_is_reserved_before_insertion() {
+        let mut pool = Vec::<u32>::new();
+        reserve_pool_slot(&mut pool).unwrap();
+        assert!(pool.capacity() >= 1);
+        pool.push(7);
+        assert_eq!(pool, vec![7]);
+    }
+
+    #[test]
+    fn fragmented_pool_reuses_released_ranges_and_reclaims_the_whole_block() {
+        const BLOCK: u64 = 4096;
+        let mut allocator = VulkanFreeRangeAllocator::new(BLOCK);
+        let first = allocator.allocate_range(1024, 256).unwrap();
+        let second = allocator.allocate_range(1024, 256).unwrap();
+        let third = allocator.allocate_range(1024, 256).unwrap();
+        assert_eq!((first, second, third), (0, 1024, 2048));
+
+        assert!(allocator.release_range(second, 1024));
+        let reused = allocator.allocate_range(768, 256).unwrap();
+        assert_eq!(reused, second);
+        assert!(allocator.release_range(first, 1024));
+        assert!(allocator.release_range(third, 1024));
+        assert!(allocator.release_range(reused, 768));
+        assert!(allocator.is_completely_free());
+        assert_eq!(allocator.allocate_range(BLOCK, 1), Some(0));
+    }
+
+    #[test]
+    fn concurrent_allocations_and_releases_remain_disjoint_and_reclaimable() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 32;
+        const RANGE_SIZE: u64 = 16;
+        let allocator = Arc::new(Mutex::new(VulkanFreeRangeAllocator::new(
+            (THREADS * PER_THREAD) as u64 * RANGE_SIZE,
+        )));
+
+        let workers: Vec<_> = (0..THREADS).map(|_| {
+            let allocator = Arc::clone(&allocator);
+            std::thread::spawn(move || {
+                let mut offsets = Vec::new();
+                offsets.try_reserve_exact(PER_THREAD).unwrap();
+                for _ in 0..PER_THREAD {
+                    let offset = allocator.lock().unwrap()
+                        .try_allocate_range(RANGE_SIZE, RANGE_SIZE).unwrap()
+                        .expect("pool should have enough space for every worker");
+                    offsets.push(offset);
+                }
+                offsets
+            })
+        }).collect();
+
+        let mut all_offsets = Vec::new();
+        all_offsets.try_reserve_exact(THREADS * PER_THREAD).unwrap();
+        for worker in workers {
+            all_offsets.extend(worker.join().unwrap());
+        }
+        all_offsets.sort_unstable();
+        assert_eq!(all_offsets.len(), THREADS * PER_THREAD);
+        for (index, offset) in all_offsets.iter().copied().enumerate() {
+            assert_eq!(offset, index as u64 * RANGE_SIZE);
+        }
+
+        let release_workers: Vec<_> = all_offsets.chunks(PER_THREAD).map(|chunk| {
+            let allocator = Arc::clone(&allocator);
+            let offsets = chunk.to_vec();
+            std::thread::spawn(move || {
+                for offset in offsets {
+                    assert!(allocator.lock().unwrap().release_range(offset, RANGE_SIZE));
+                }
+            })
+        }).collect();
+        for worker in release_workers {
+            worker.join().unwrap();
+        }
+        assert!(allocator.lock().unwrap().is_completely_free());
+    }
+
+    #[test]
+    fn physical_pool_reserve_and_live_budget_never_exceed_total_budget() {
+        for total in [
+            1u64,
+            4 * 1024 * 1024,
+            64 * 1024 * 1024,
+            128 * 1024 * 1024,
+            512 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            u64::MAX,
+        ] {
+            let (pool_reserve, live_budget) =
+                split_vulkan_memory_budget(total).expect("nonzero budget");
+            assert_eq!(pool_reserve.checked_add(live_budget), Some(total));
+            assert!(pool_reserve <= VULKAN_MEMORY_POOL_MAX_BYTES);
+            assert_eq!(pool_reserve % VULKAN_MEMORY_POOL_BLOCK_BYTES, 0);
+            assert!(live_budget > 0);
+        }
+        assert_eq!(split_vulkan_memory_budget(0), None);
+    }
+
+    #[test]
+    fn pool_growth_uses_checked_budget_arithmetic() {
+        const BLOCK: u64 = 4 * 1024 * 1024;
+        assert!(can_add_pool_block(0, BLOCK, BLOCK));
+        assert!(!can_add_pool_block(BLOCK, BLOCK, BLOCK));
+        assert!(!can_add_pool_block(u64::MAX - 1, BLOCK, u64::MAX));
+        assert!(!can_add_pool_block(0, BLOCK, BLOCK - 1));
     }
 
 }
