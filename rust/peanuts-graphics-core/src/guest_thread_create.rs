@@ -306,7 +306,7 @@ impl GuestThreadCreatePlan {
         entropy: &mut E,
     ) -> Result<A64State, GuestThreadCreateError> {
         if thread_local_region_base == 0
-            || (thread_local_region_base % GUEST_THREAD_LOCAL_REGION_SIZE) != 0
+            || !thread_local_region_base.is_multiple_of(GUEST_THREAD_LOCAL_REGION_SIZE)
         {
             return Err(GuestThreadCreateError::OutOfResource);
         }
