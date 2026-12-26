@@ -12,6 +12,7 @@
 
 pub mod graphics_batch;
 pub mod memory;
+pub mod layered_fs;
 pub mod diagnostic_input;
 pub mod runtime_policy;
 pub mod submission_tracker;
