@@ -1976,6 +1976,55 @@ mod tests {
     }
 
     #[test]
+    fn transfer_memory_svc_model_tracks_and_restores_exact_alias() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 16) as u64).unwrap();
+        memory.map(
+            0x20_000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            Some(b"transfer"),
+        ).unwrap();
+
+        let mut session = GuestProcessSession::new();
+        session.create(memory).unwrap();
+        session.bind_address_space_owner(0x5151).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+
+        let handle = session.create_transfer_memory(0x20_000, PAGE_SIZE as u64, 3).unwrap();
+        let destination = 0x40_000;
+        session.map_transfer_memory(handle, destination, PAGE_SIZE as u64, 1).unwrap();
+        let mut bytes = [0u8; 8];
+        session.address_space().unwrap().read(destination, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"transfer");
+
+        // A transfer alias reduces permissions without hiding or locking source.
+        assert_eq!(
+            session.address_space_mut().unwrap().write(destination, b"blocked!"),
+            Err(MemoryError::PermissionDenied),
+        );
+        session.address_space_mut().unwrap().write(0x20_000, b"changed!").unwrap();
+        session.address_space().unwrap().read(destination, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"changed!");
+
+        // A live mapping keeps its owning transfer-memory handle alive.
+        assert_eq!(
+            session.close_handle(handle),
+            Err(GuestProcessError::InvalidTransferMemory),
+        );
+        assert_eq!(
+            session.unmap_transfer_memory(handle, destination + PAGE_SIZE as u64, PAGE_SIZE as u64),
+            Err(GuestProcessError::InvalidTransferMemory),
+        );
+        session.unmap_transfer_memory(handle, destination, PAGE_SIZE as u64).unwrap();
+        assert_eq!(
+            session.address_space().unwrap().read(destination, &mut [0u8; 1]),
+            Err(MemoryError::MissingMapping),
+        );
+        session.close_handle(handle).unwrap();
+    }
+
+    #[test]
     fn transfer_memory_handle_tracks_exact_region_and_alias_lifetime() {
         let mut session = ready_session();
         session.address_space_mut().unwrap()
