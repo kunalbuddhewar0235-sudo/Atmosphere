@@ -226,8 +226,8 @@ impl BktrIndirectIndex {
                 let physical_offset = read_i64(&set, pos + 8);
                 let storage_index = read_i32(&set, pos + 16);
                 if virtual_offset < 0 || physical_offset < 0
-                    || virtual_offset as u64 < starts[set_index]
-                    || virtual_offset as u64 >= expected_end
+                    || (virtual_offset as u64) < starts[set_index]
+                    || (virtual_offset as u64) >= expected_end
                     || entries.last().is_some_and(|entry: &BktrIndirectEntry| {
                         entry.virtual_offset >= virtual_offset as u64
                     })
