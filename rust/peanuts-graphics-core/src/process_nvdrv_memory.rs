@@ -185,7 +185,6 @@ impl NvDrvMemoryApi for ProcessNvDrvMemoryApi<'_> {
                 _ => NvDrvError::InvalidState,
             })?;
         let report = batch.report();
-        drop(batch);
         Ok(report)
     }
 }
