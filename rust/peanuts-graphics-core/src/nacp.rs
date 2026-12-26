@@ -8,9 +8,17 @@ use crate::romfs::{RomFsError, RomFsReader};
 use crate::{
     cnmt_catalog::{reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog},
     cnmt_title_loader::VerifiedCnmt,
-    metadata_nca_loader::{discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError},
+    metadata_nca_loader::{
+        discover_verified_cnmt_from_pfs0_package,
+        discover_verified_cnmt_from_xci_inspection,
+        MetadataNcaDiscoveryError,
+    },
     nca_romfs::NcaRomFsError,
-    package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt},
+    package::{
+        pfs0::{Pfs0Archive, Pfs0Error},
+        xci::{XciError, XciReader},
+        ReadAt,
+    },
 };
 use std::sync::Arc;
 use crate::sha256::Sha256;
@@ -121,6 +129,7 @@ pub enum NacpError {
     MissingControlContent,
     AmbiguousControlContent,
     Package(Pfs0Error),
+    Xci(XciError),
     MetadataNca(MetadataNcaDiscoveryError),
     Catalog(CatalogValidationError),
 }
@@ -355,6 +364,44 @@ pub fn extract_base_control_library_metadata_from_owned_pfs0(
 
     extract_base_control_library_metadata_from_verified_package(
         source.clone(),
+        &archive,
+        &cnmt,
+        &catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        language_preferences,
+        icon_cache_root,
+    )
+}
+
+/// End-to-end XCI secure-partition Control metadata path. The verified
+/// secure HFS0 entries are projected into the common PFS0 catalog view without
+/// copying NCA contents. Meta NCA/CNMT authentication and Control NCA
+/// reconciliation are the same strict operations used for NSP.
+pub fn extract_base_control_library_metadata_from_owned_xci(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    metadata_filesystem_index: usize,
+    language_preferences: &[NacpLanguage],
+    icon_cache_root: Option<&Path>,
+) -> Result<ExtractedControlLibraryMetadata, NacpError> {
+    if !source.is_stable() {
+        return Err(NacpError::Xci(XciError::SourceChanged));
+    }
+    let inspection = XciReader::parse(source.as_ref()).map_err(NacpError::Xci)?;
+    let archive = inspection.secure_package_archive().map_err(NacpError::Package)?;
+    let cnmt = discover_verified_cnmt_from_xci_inspection(
+        &inspection,
+        prod_keys_contents,
+        title_keys_contents,
+        metadata_filesystem_index,
+    ).map_err(NacpError::MetadataNca)?;
+    let catalog = reconcile_verified_cnmt_with_pfs0(&archive, &cnmt)
+        .map_err(NacpError::Catalog)?;
+
+    extract_base_control_library_metadata_from_verified_package(
+        source,
         &archive,
         &cnmt,
         &catalog,
