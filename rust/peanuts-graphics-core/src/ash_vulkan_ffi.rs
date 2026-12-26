@@ -345,8 +345,9 @@ mod android {
             // Free alternating extents to create holes, then allocate smaller
             // extents that must reuse the fragmented pool partition.
             for index in (1..INITIAL_COUNT).step_by(2) {
-                if let Some((identity, _)) = allocations[index].take() {
+                if let Some((identity, _)) = allocations[index] {
                     manager.release(identity).map_err(|_| STATUS_BACKEND_FAILURE)?;
+                    allocations[index] = None;
                 }
             }
 
@@ -394,8 +395,10 @@ mod android {
 
         let mut cleanup_ok = true;
         for allocation in allocations.iter_mut() {
-            if let Some((identity, _)) = allocation.take() {
-                if manager.release(identity).is_err() {
+            if let Some((identity, _)) = *allocation {
+                if manager.release(identity).is_ok() {
+                    *allocation = None;
+                } else {
                     cleanup_ok = false;
                 }
             }

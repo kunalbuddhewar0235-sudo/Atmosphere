@@ -2241,9 +2241,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      val result=try{JSONObject(NativeVulkanProbe.runGuestBufferCacheDeviceTest())}
       catch(error:Throwable){JSONObject().put("ok",false).put("stage","bufferCacheDeviceJNI").put("detail",error.message?:error.javaClass.simpleName)}
      runOnUiThread {
-      guestBufferCacheStatus.text=if(result.optBoolean("ok"))
-       "PASS · "+result.optString("deviceName")+" · upload/cache hit/revision replacement verified · old buffer retained before fence and released after fence"
-      else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
+      guestBufferCacheStatus.text=if(result.optBoolean("ok")){
+       val pool=result.optJSONObject("rustVulkanPoolReclamation")
+       val poolSummary=if(pool!=null&&pool.optBoolean("ok"))
+        " · Vulkan pool blocks "+pool.optInt("poolBlocksBefore")+"/"+pool.optInt("peakPoolBlocks")+"/"+pool.optInt("poolBlocksAfter")+" (before/peak/after), bytes "+pool.optLong("poolBytesBefore")+"/"+pool.optLong("peakPoolBytes")+"/"+pool.optLong("poolBytesAfter")
+       else " · Vulkan pool reclamation report missing"
+       "PASS · "+result.optString("deviceName")+" · upload/cache hit/revision replacement verified · old buffer retained before fence and released after fence"+poolSummary
+      }else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
       button.isEnabled=true
      }
     }

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -54,7 +55,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     vr = vkEnumeratePhysicalDevices(instance, &physicalCount, nullptr);
     if (vr != VK_SUCCESS || physicalCount == 0)
         return finish(false, report(false, "vkEnumeratePhysicalDevices"));
-    std::vector<VkPhysicalDevice> physicals(physicalCount);
+    std::vector<VkPhysicalDevice> physicals;
+    try {
+        physicals.resize(physicalCount);
+    } catch (const std::bad_alloc&) {
+        return finish(false, report(false, "physicalDeviceMetadataAllocationFailed"));
+    }
     vr = vkEnumeratePhysicalDevices(instance, &physicalCount, physicals.data());
     if (vr != VK_SUCCESS) return finish(false, report(false, "enumeratePhysicalDevices"));
     physical = physicals.front();
@@ -62,7 +68,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     vkGetPhysicalDeviceProperties(physical, &properties);
     uint32_t familyCount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, nullptr);
-    std::vector<VkQueueFamilyProperties> families(familyCount);
+    std::vector<VkQueueFamilyProperties> families;
+    try {
+        families.resize(familyCount);
+    } catch (const std::bad_alloc&) {
+        return finish(false, report(false, "queueFamilyMetadataAllocationFailed"));
+    }
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &familyCount, families.data());
     uint32_t family = UINT32_MAX;
     for (uint32_t i = 0; i < familyCount; ++i) {
@@ -81,7 +92,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     vkGetDeviceQueue(device, family, 0, &queue);
 
     stage = "cacheUpload";
-    cachePtr = new peanuts::vulkan::GuestBufferCache(instance, physical, device);
+    try {
+        cachePtr = new peanuts::vulkan::GuestBufferCache(instance, physical, device);
+    } catch (const std::bad_alloc&) {
+        return finish(false, report(false, "guestBufferCacheConstructionAllocationFailed"));
+    }
     constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const std::array<uint8_t, 16> first{{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}};
     const std::array<uint8_t, 16> second{{16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1}};

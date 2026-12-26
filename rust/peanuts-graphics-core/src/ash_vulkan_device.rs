@@ -200,6 +200,7 @@ mod android {
         MissingInstanceExtension(&'static str),
         NoCompatiblePhysicalDevice,
         MemoryBackend(AshVulkanMemoryError),
+        MetadataAllocationFailure,
         NoSurfaceFormats,
         NoFifoPresentMode,
         NoColorAttachmentUsage,
@@ -586,18 +587,24 @@ mod android {
                 .expect("surface loader was created");
 
             let choice = choose_physical_device(instance, surface_loader, surface)?;
-            let mut family_indices = vec![choice.graphics_family, choice.present_family];
-            family_indices.sort_unstable();
-            family_indices.dedup();
+            // Two stack slots cover the graphics/present queue families.
+            // Reserve the Vulkan create-info storage before constructing the device.
+            let mut family_indices = [choice.graphics_family, choice.present_family];
+            if family_indices[0] > family_indices[1] {
+                family_indices.swap(0, 1);
+            }
+            let family_count = if family_indices[0] == family_indices[1] { 1 } else { 2 };
             let priority = [1.0_f32];
-            let queue_infos: Vec<_> = family_indices
-                .iter()
-                .map(|&family| {
+            let mut queue_infos = Vec::new();
+            queue_infos.try_reserve_exact(family_count)
+                .map_err(|_| VulkanAndroidBootstrapError::MetadataAllocationFailure)?;
+            for &family in &family_indices[..family_count] {
+                queue_infos.push(
                     vk::DeviceQueueCreateInfo::default()
                         .queue_family_index(family)
-                        .queue_priorities(&priority)
-                })
-                .collect();
+                        .queue_priorities(&priority),
+                );
+            }
             let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
             let device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_infos)
@@ -628,11 +635,13 @@ mod android {
 
             let frame_sync = AndroidFrameSync::new(Arc::clone(&device), choice.graphics_family)?;
 
-            let physical_device_name = unsafe {
-                CStr::from_ptr(choice.properties.device_name.as_ptr())
-                    .to_string_lossy()
-                    .into_owned()
+            let device_name = unsafe {
+                CStr::from_ptr(choice.properties.device_name.as_ptr()).to_string_lossy()
             };
+            let mut physical_device_name = String::new();
+            physical_device_name.try_reserve_exact(device_name.len())
+                .map_err(|_| VulkanAndroidBootstrapError::MetadataAllocationFailure)?;
+            physical_device_name.push_str(&device_name);
 
             let instance = cleanup.instance.take().expect("instance was created");
             let surface_loader = cleanup
@@ -862,7 +871,17 @@ mod android {
                 }
             };
 
-            let mut image_views = Vec::with_capacity(images.len());
+            let mut image_views = Vec::new();
+            let mut framebuffers = Vec::new();
+            let mut render_finished_semaphores = Vec::new();
+            if image_views.try_reserve_exact(images.len()).is_err()
+                || framebuffers.try_reserve_exact(images.len()).is_err()
+                || render_finished_semaphores.try_reserve_exact(images.len()).is_err()
+            {
+                // No child objects have been created yet; retire only this new swapchain.
+                unsafe { loader.destroy_swapchain(handle, None); }
+                return Err(VulkanAndroidBootstrapError::MetadataAllocationFailure);
+            }
             for image in images.iter().copied() {
                 let view_info = vk::ImageViewCreateInfo::default()
                     .image(image)
@@ -930,7 +949,7 @@ mod android {
                 }
             };
 
-            let mut framebuffers = Vec::with_capacity(image_views.len());
+            // framebuffers was reserved above before the first image view exists.
             for view in image_views.iter().copied() {
                 let attachments = [view];
                 let framebuffer_info = vk::FramebufferCreateInfo::default()
@@ -956,7 +975,7 @@ mod android {
             }
 
             let semaphore_info = vk::SemaphoreCreateInfo::default();
-            let mut render_finished_semaphores = Vec::with_capacity(images.len());
+            // render_finished_semaphores was reserved before creating child objects.
             for _ in 0..images.len() {
                 match unsafe { self.device.create_semaphore(&semaphore_info, None) } {
                     Ok(semaphore) => render_finished_semaphores.push(semaphore),

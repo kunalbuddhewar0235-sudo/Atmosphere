@@ -392,11 +392,22 @@ impl GuestMemory {
         }
     }
 
+    fn zero_page_with(
+        allocate: impl FnOnce(Layout) -> *mut u8,
+    ) -> Result<GuestBackingPage, MemoryError> {
+        let layout = Layout::new::<[u8; PAGE_SIZE]>();
+        let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
+            .ok_or(MemoryError::AllocationFailure)?;
+        // SAFETY: pointer is fresh and satisfies Layout::new::<[u8; PAGE_SIZE]>().
+        // Writing the array initializes every byte before Box owns the allocation.
+        unsafe {
+            pointer.as_ptr().write([0; PAGE_SIZE]);
+            Ok(Box::from_raw(pointer.as_ptr()))
+        }
+    }
+
     fn zero_page() -> Result<GuestBackingPage, MemoryError> {
-        let mut page = Vec::new();
-        page.try_reserve_exact(PAGE_SIZE).map_err(|_| MemoryError::AllocationFailure)?;
-        page.resize(PAGE_SIZE, 0);
-        page.into_boxed_slice().try_into().map_err(|_| MemoryError::AllocationFailure)
+        Self::zero_page_with(|layout| unsafe { alloc(layout) })
     }
 
     pub fn map(
@@ -2510,6 +2521,17 @@ mod tests {
         assert_eq!(memory.committed_bytes(), page * 3);
     }
 
+
+    #[test]
+    fn zero_page_uses_one_fallible_host_allocation() {
+        assert_eq!(
+            GuestMemory::zero_page_with(|_layout| core::ptr::null_mut()).err(),
+            Some(MemoryError::AllocationFailure),
+        );
+        let page = GuestMemory::zero_page().unwrap();
+        assert!(page.iter().all(|byte| *byte == 0));
+        assert_eq!(page.len(), PAGE_SIZE);
+    }
 
     #[test]
     fn snapshot_page_copy_reports_allocation_failure_without_losing_source() {
