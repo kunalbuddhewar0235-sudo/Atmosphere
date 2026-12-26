@@ -301,6 +301,11 @@ std::int32_t peanuts_title_session_attach_layeredfs_mod_directory(
     const std::uint8_t* path_bytes,
     std::size_t path_len) noexcept;
 
+std::int32_t peanuts_title_session_set_cheat_program(
+    std::uint64_t session_handle,
+    const std::uint32_t* program_words,
+    std::size_t program_word_count,
+    std::uint32_t enabled) noexcept;
 std::int32_t peanuts_title_session_run_slice(
     std::uint64_t session_handle,
     std::uint64_t instruction_budget,
