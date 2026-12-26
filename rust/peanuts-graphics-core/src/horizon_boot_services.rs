@@ -10,6 +10,7 @@ use crate::horizon_fsp::horizon_result;
 
 pub const MAX_LM_PACKET_BYTES: usize = 4096;
 pub const MAX_LM_RECORDS: usize = 16;
+pub const MAX_FATAL_RECORDS: usize = 8;
 pub const MAX_LM_TEXT_BYTES: usize = 256;
 pub const LOG_PACKET_HEADER_BYTES: usize = 0x18;
 
@@ -209,6 +210,8 @@ pub struct BootServicesState {
     pub lm_destination_mask: u32,
     pub lm_logger_pid: u64,
     pub lm_records: Vec<LmLogRecord>,
+    /// Bounded crash/fatal subset retained independently from ordinary logs.
+    pub fatal_records: Vec<LmLogRecord>,
     pub aoc_changed_event: Option<(u32, u32)>,
     pub installed_dlc_indices: Vec<u32>,
     pub pctl_initialized: bool,
@@ -224,6 +227,7 @@ impl Default for BootServicesState {
             lm_destination_mask: 0,
             lm_logger_pid: 0,
             lm_records: Vec::new(),
+            fatal_records: Vec::new(),
             aoc_changed_event: None,
             installed_dlc_indices: Vec::new(),
             pctl_initialized: false,
@@ -265,11 +269,18 @@ impl BootServicesState {
             self.lm_records.remove(0);
         }
         self.lm_records.push(record.clone());
+        if record.severity == 4 {
+            if self.fatal_records.len() >= MAX_FATAL_RECORDS {
+                self.fatal_records.remove(0);
+            }
+            self.fatal_records.push(record.clone());
+        }
         Some(record)
     }
 
     pub fn clear_lm_and_events(&mut self) {
         self.lm_records.clear();
+        self.fatal_records.clear();
         self.aoc_changed_event = None;
         self.nifm_request_events = [None, None];
     }
@@ -322,6 +333,29 @@ mod tests {
         assert_eq!(rec.line_number, Some(42));
         assert_eq!(rec.module_name, "boot");
         assert_eq!(rec.text, "hello?switch");
+    }
+
+    #[test]
+    fn fatal_log_records_are_retained_in_a_separate_bounded_crash_ring() {
+        let mut state = BootServicesState::new();
+        for index in 0..(MAX_FATAL_RECORDS + 2) {
+            let message = format!("fatal-{index}");
+            let mut chunks = vec![LM_CHUNK_TEXT_LOG as u8, message.len() as u8];
+            chunks.extend_from_slice(message.as_bytes());
+            let mut packet = vec![0u8; LOG_PACKET_HEADER_BYTES];
+            packet[0x00..0x08].copy_from_slice(&123u64.to_le_bytes());
+            packet[0x08..0x10].copy_from_slice(&(456 + index as u64).to_le_bytes());
+            packet[0x12] = 4;
+            packet[0x14..0x18].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+            packet.extend_from_slice(&chunks);
+            state.record_lm_packet(&packet).unwrap();
+        }
+        assert_eq!(state.lm_records.len(), MAX_LM_RECORDS);
+        assert_eq!(state.fatal_records.len(), MAX_FATAL_RECORDS);
+        assert_eq!(state.fatal_records.first().unwrap().text, "fatal-2");
+        assert_eq!(state.fatal_records.last().unwrap().text, "fatal-9");
+        state.clear_lm_and_events();
+        assert!(state.fatal_records.is_empty());
     }
 
     #[test]
