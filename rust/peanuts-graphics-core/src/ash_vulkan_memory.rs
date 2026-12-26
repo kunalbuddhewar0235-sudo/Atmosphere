@@ -948,15 +948,18 @@ mod tests {
     use super::*;
 
     fn test_memory_properties() -> vk::PhysicalDeviceMemoryProperties {
-        let mut properties = vk::PhysicalDeviceMemoryProperties::default();
-        properties.memory_type_count = 3;
-        properties.memory_types[0].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
-        properties.memory_types[1].property_flags =
+        let mut memory_types = [vk::MemoryType::default(); 32];
+        memory_types[0].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        memory_types[1].property_flags =
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        properties.memory_types[2].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE
+        memory_types[2].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE
             | vk::MemoryPropertyFlags::HOST_COHERENT
             | vk::MemoryPropertyFlags::DEVICE_LOCAL;
-        properties
+        vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 3,
+            memory_types,
+            ..vk::PhysicalDeviceMemoryProperties::default()
+        }
     }
 
     #[test]
