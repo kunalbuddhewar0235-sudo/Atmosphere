@@ -332,6 +332,8 @@ pub const MEMORY_STATE_CODE_DATA: u32 = 0x04;
 pub const MEMORY_STATE_NORMAL: u32 = 0x05;
 pub const MEMORY_STATE_STACK: u32 = 0x0B;
 pub const MEMORY_STATE_THREAD_LOCAL: u32 = 0x0C;
+pub const MEMORY_STATE_TRANSFERED: u32 = 0x0D;
+pub const MEMORY_STATE_SHARED_TRANSFERED: u32 = 0x0E;
 pub const MEMORY_STATE_INACCESSIBLE: u32 = 0x10;
 pub const MEMORY_ATTRIBUTE_LOCKED: u32 = 1 << 0;
 
@@ -355,6 +357,9 @@ struct Region {
     /// Direct-indexed slots keep sparse backing metadata compact and cache-friendly.
     pages: Vec<Option<GuestBackingSlot>>,
     shared_alias: bool,
+    /// 0 denotes a generic MapMemory stack alias; nonzero values are
+    /// Horizon transfer-memory states (Transfered / SharedTransfered).
+    shared_alias_state: u32,
     /// Set on a source region after another VMA aliases one of its pages.
     /// This lets writes update all shared region revisions without scanning
     /// page metadata for ordinary, unaliased regions.
@@ -431,6 +436,7 @@ impl Clone for GuestMemory {
                 memory_attributes: region.memory_attributes.clone(),
                 pages,
                 shared_alias: region.shared_alias,
+                shared_alias_state: region.shared_alias_state,
                 has_shared_page_aliases: region.has_shared_page_aliases,
                 write_version: region.write_version,
             });
@@ -556,7 +562,11 @@ impl GuestMemory {
         if region.thread_local_page {
             MEMORY_STATE_THREAD_LOCAL
         } else if region.shared_alias {
-            MEMORY_STATE_STACK
+            if region.shared_alias_state == 0 {
+                MEMORY_STATE_STACK
+            } else {
+                region.shared_alias_state
+            }
         } else if permissions.execute {
             MEMORY_STATE_CODE
         } else if permissions.read && !permissions.write {
@@ -1019,7 +1029,8 @@ impl GuestMemory {
             end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(), memory_attributes, pages,
-            shared_alias: false, has_shared_page_aliases: false, write_version: 1,
+            shared_alias: false, shared_alias_state: 0,
+            has_shared_page_aliases: false, write_version: 1,
         });
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
@@ -1174,6 +1185,12 @@ impl GuestMemory {
         {
             return Err(MemoryError::InvalidInput);
         }
+        let owner_permissions = Self::effective_permissions(source_region, source_offset);
+        let alias_state = if owner_permissions == Permissions::default() {
+            MEMORY_STATE_TRANSFERED
+        } else {
+            MEMORY_STATE_SHARED_TRANSFERED
+        };
         let first_page = source_offset / PAGE_SIZE;
         let page_count = size / PAGE_SIZE;
         let last_page = first_page.checked_add(page_count)
@@ -1229,6 +1246,7 @@ impl GuestMemory {
             memory_attributes,
             pages,
             shared_alias: true,
+            shared_alias_state: alias_state,
             has_shared_page_aliases: false,
             write_version: initial_revision.max(1),
         });
@@ -1291,6 +1309,10 @@ impl GuestMemory {
             Permissions::READ_WRITE,
             source_identity,
         )?;
+        // SVC 0x04 uses Stack state, not transfer-memory states.
+        if let Some(destination_region) = self.regions.get_mut(&destination) {
+            destination_region.shared_alias_state = 0;
+        }
         if let Err(error) = self.protect_and_lock(source, size, Permissions::default()) {
             // The source permission transition is still all-or-nothing. If its
             // metadata allocation failed, remove the just-published alias.
