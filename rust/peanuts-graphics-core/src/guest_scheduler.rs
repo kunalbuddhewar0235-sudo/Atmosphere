@@ -703,6 +703,98 @@ impl GuestRoundRobinScheduler {
                         svc_number: u32::from(svc_number),
                     }
                 } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::MapMemory as u32
+                {
+                    // Atmosphere kern_svc_memory.cpp MapMemory64:
+                    // X0=destination, X1=source, X2=size; X0 returns Result.
+                    let destination = context.x[0];
+                    let source = context.x[1];
+                    let size = context.x[2];
+                    let code = if !destination.is_multiple_of(PAGE_SIZE as u64)
+                        || !source.is_multiple_of(PAGE_SIZE as u64)
+                    {
+                        HorizonMemorySvcResult::InvalidAddress
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize
+                    } else if destination.checked_add(size).is_none_or(|end| end <= destination)
+                        || source.checked_add(size).is_none_or(|end| end <= source)
+                    {
+                        HorizonMemorySvcResult::InvalidCurrentMemory
+                    } else {
+                        match process.map_memory(destination, source, size) {
+                            Ok(()) => HorizonMemorySvcResult::Success,
+                            Err(MemoryError::OverlappingMapping) =>
+                                HorizonMemorySvcResult::InvalidMemoryRegion,
+                            Err(MemoryError::AllocationFailure
+                                | MemoryError::BackingBudgetExceeded
+                                | MemoryError::BudgetExceeded) =>
+                                HorizonMemorySvcResult::OutOfResource,
+                            Err(MemoryError::EmptyMapping
+                                | MemoryError::AddressOverflow
+                                | MemoryError::MissingMapping
+                                | MemoryError::PermissionDenied
+                                | MemoryError::InvalidInput
+                                | MemoryError::VersionExhausted
+                                | MemoryError::MappingGenerationExhausted
+                                | MemoryError::StaleMappingIdentity
+                                | MemoryError::UnalignedProtection
+                                | MemoryError::PermissionLocked
+                                | MemoryError::InvalidMemoryAttribute) =>
+                                HorizonMemorySvcResult::InvalidCurrentMemory,
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::UnmapMemory as u32
+                {
+                    // Atmosphere kern_svc_memory.cpp UnmapMemory64 uses the
+                    // same destination/source/size register order as MapMemory.
+                    let destination = context.x[0];
+                    let source = context.x[1];
+                    let size = context.x[2];
+                    let code = if !destination.is_multiple_of(PAGE_SIZE as u64)
+                        || !source.is_multiple_of(PAGE_SIZE as u64)
+                    {
+                        HorizonMemorySvcResult::InvalidAddress
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize
+                    } else if destination.checked_add(size).is_none_or(|end| end <= destination)
+                        || source.checked_add(size).is_none_or(|end| end <= source)
+                    {
+                        HorizonMemorySvcResult::InvalidCurrentMemory
+                    } else {
+                        match process.unmap_memory(destination, source, size) {
+                            Ok(()) => HorizonMemorySvcResult::Success,
+                            Err(MemoryError::StaleMappingIdentity
+                                | MemoryError::OverlappingMapping) =>
+                                HorizonMemorySvcResult::InvalidMemoryRegion,
+                            Err(MemoryError::AllocationFailure
+                                | MemoryError::BackingBudgetExceeded
+                                | MemoryError::BudgetExceeded) =>
+                                HorizonMemorySvcResult::OutOfResource,
+                            Err(MemoryError::EmptyMapping
+                                | MemoryError::AddressOverflow
+                                | MemoryError::MissingMapping
+                                | MemoryError::PermissionDenied
+                                | MemoryError::InvalidInput
+                                | MemoryError::VersionExhausted
+                                | MemoryError::MappingGenerationExhausted
+                                | MemoryError::UnalignedProtection
+                                | MemoryError::PermissionLocked
+                                | MemoryError::InvalidMemoryAttribute) =>
+                                HorizonMemorySvcResult::InvalidCurrentMemory,
+                        }
+                    };
+                    context.x[0] = code as u64;
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::SetMemoryAttribute as u32
                 {
                     // Atmosphere kern_svc_memory.cpp: SetMemoryAttribute64
