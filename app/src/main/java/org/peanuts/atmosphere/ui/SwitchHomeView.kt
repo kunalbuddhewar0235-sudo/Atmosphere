@@ -58,6 +58,7 @@ data class GameLibraryItem(
     val updateCount: Int = 0,
     val latestUpdateLabel: String = "",
     val dlcCount: Int = 0,
+    val verificationStatus: String = "VERIFIED",
 )
 
 /**
@@ -142,7 +143,7 @@ private data class SwitchPalette(
     companion object {
         fun forTheme(theme: SwitchTheme): SwitchPalette = when (theme) {
             SwitchTheme.DARK -> SwitchPalette(
-                outerPillarbox = 0xFF0E1013.toInt(),
+                outerPillarbox = Color.BLACK,
                 background = 0xFF14161A.toInt(),
                 surface = 0xFF21242B.toInt(),
                 cardBorder = 0x24FFFFFF,
@@ -163,7 +164,7 @@ private data class SwitchPalette(
                 overlayBg = 0xFF191C21.toInt(),
             )
             SwitchTheme.LIGHT -> SwitchPalette(
-                outerPillarbox = 0xFFD8D8D8.toInt(),
+                outerPillarbox = Color.BLACK,
                 background = 0xFFEBEBEB.toInt(),
                 surface = 0xFFFFFFFF.toInt(),
                 cardBorder = 0xFFD0D0D0.toInt(),
@@ -826,12 +827,33 @@ class SwitchHomeView(
             }
             card.addView(monogram, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
+            if (game.verificationStatus != "VERIFIED") {
+                val diagnosticBadge = TextView(activity).apply {
+                    text = game.verificationStatus
+                    textSize = 8f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(6), dp(3), dp(6), dp(3))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dpF(4f)
+                        setColor(0xE0B3261E.toInt())
+                    }
+                }
+                card.addView(
+                    diagnosticBadge,
+                    LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                        setMargins(0, 0, dp(6), dp(34))
+                    },
+                )
+            }
+
             if (game.updateCount > 0 || game.dlcCount > 0) {
                 val extraLabel = buildString {
-                    if (game.updateCount > 0) append("UPD")
+                    if (game.latestUpdateLabel.isNotBlank()) append(game.latestUpdateLabel)
+                    else if (game.updateCount > 0) append("UPDATE")
                     if (game.dlcCount > 0) {
-                        if (isNotEmpty()) append("·")
-                        append("${game.dlcCount}D")
+                        if (isNotEmpty()) append(" · ")
+                        append("${game.dlcCount} DLC")
                     }
                 }
                 val extraBadge = TextView(activity).apply {
