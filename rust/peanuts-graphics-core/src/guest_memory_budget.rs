@@ -1,18 +1,25 @@
-//! Device-aware guest-memory budgeting owned by the Rust runtime.
+//! Device-aware guest-memory budgeting delegated to the three-pool policy.
 //!
-//! Android supplies raw ActivityManager memory observations. This module owns
-//! the policy: host reserve, low-memory refusal, low-RAM cap, page alignment,
-//! minimum launch budget and the absolute 4 GiB limit. The budget bounds sparse
-//! guest backing commitment; it is not an eager allocation or RAM reservation.
+//! The Switch guest keeps its 4 GiB physical DRAM model. This module calculates
+//! how much of that guest memory may be backed by host pages at the current
+//! Android memory pressure. Applet and System reserves are subtracted before
+//! the Application budget is computed; the low-RAM flag increases host
+//! headroom instead of imposing an unrelated 512 MiB guest cap.
 
-pub const GUEST_MEMORY_PAGE_SIZE: u64 = 4096;
-pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
-pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = 768 * 1024 * 1024;
-pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-pub const MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+use crate::memory_pools::{
+    calculate_memory_pool_plan, MemoryPoolPlanStatus, MemoryPoolSample,
+    MEMORY_POOL_PAGE_SIZE, MINIMUM_ANDROID_HOST_RESERVE_BYTES,
+    MINIMUM_APPLICATION_POOL_BYTES, POOL_PLAN_FLAG_LOW_MEMORY,
+    POOL_PLAN_FLAG_LOW_RAM_DEVICE, SWITCH_GUEST_DRAM_LIMIT_BYTES,
+};
 
-pub const MEMORY_PLAN_FLAG_LOW_MEMORY: u32 = 1 << 0;
-pub const MEMORY_PLAN_FLAG_LOW_RAM_DEVICE: u32 = 1 << 1;
+pub const GUEST_MEMORY_PAGE_SIZE: u64 = MEMORY_POOL_PAGE_SIZE;
+pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = MINIMUM_APPLICATION_POOL_BYTES;
+pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = MINIMUM_ANDROID_HOST_RESERVE_BYTES;
+pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = SWITCH_GUEST_DRAM_LIMIT_BYTES;
+
+pub const MEMORY_PLAN_FLAG_LOW_MEMORY: u32 = POOL_PLAN_FLAG_LOW_MEMORY;
+pub const MEMORY_PLAN_FLAG_LOW_RAM_DEVICE: u32 = POOL_PLAN_FLAG_LOW_RAM_DEVICE;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GuestMemoryBudgetSample {
@@ -47,6 +54,7 @@ pub struct GuestMemoryBudgetPlan {
     pub total_memory_bytes: u64,
     pub available_memory_bytes: u64,
     pub host_reserve_bytes: u64,
+    /// Application-pool host backing ceiling, not a change to Switch guest DRAM.
     pub guest_memory_budget_bytes: u64,
     pub effective_cap_bytes: u64,
     pub absolute_cap_bytes: u64,
@@ -54,54 +62,34 @@ pub struct GuestMemoryBudgetPlan {
 }
 
 pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMemoryBudgetPlan {
-    let flags = (if sample.low_memory { MEMORY_PLAN_FLAG_LOW_MEMORY } else { 0 })
-        | (if sample.low_ram_device { MEMORY_PLAN_FLAG_LOW_RAM_DEVICE } else { 0 });
-    let reserve_divisor = if sample.low_ram_device { 3 } else { 4 };
-    let effective_cap = if sample.low_ram_device {
-        MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES
-    } else {
-        MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
-    };
-    let host_reserve = MINIMUM_HOST_HEADROOM_BYTES
-        .max(sample.memory_threshold_bytes)
-        .max(sample.total_memory_bytes / reserve_divisor);
+    let pool_plan = calculate_memory_pool_plan(
+        MemoryPoolSample {
+            total_memory_bytes: sample.total_memory_bytes,
+            available_memory_bytes: sample.available_memory_bytes,
+            memory_threshold_bytes: sample.memory_threshold_bytes,
+            low_memory: sample.low_memory,
+            low_ram_device: sample.low_ram_device,
+        },
+        true,
+    );
 
-    let mut plan = GuestMemoryBudgetPlan {
-        status: GuestMemoryBudgetStatus::InvalidSample.code(),
-        total_memory_bytes: sample.total_memory_bytes,
-        available_memory_bytes: sample.available_memory_bytes,
-        host_reserve_bytes: host_reserve,
-        guest_memory_budget_bytes: 0,
-        effective_cap_bytes: effective_cap,
-        absolute_cap_bytes: MAXIMUM_GUEST_MEMORY_BUDGET_BYTES,
-        flags,
+    let status = match pool_plan.status {
+        0 => GuestMemoryBudgetStatus::Ready,
+        -1 => GuestMemoryBudgetStatus::InvalidSample,
+        _ if sample.low_memory => GuestMemoryBudgetStatus::AndroidLowMemory,
+        _ => GuestMemoryBudgetStatus::InsufficientAvailableMemory,
     };
 
-    // Reject inconsistent readings instead of allowing an invalid OS sample to
-    // create an unbounded or underflowed budget.
-    if sample.total_memory_bytes == 0
-        || sample.available_memory_bytes > sample.total_memory_bytes
-        || sample.memory_threshold_bytes > sample.total_memory_bytes
-    {
-        return plan;
+    GuestMemoryBudgetPlan {
+        status: status.code(),
+        total_memory_bytes: pool_plan.total_memory_bytes,
+        available_memory_bytes: pool_plan.available_memory_bytes,
+        host_reserve_bytes: pool_plan.host_reserve_bytes,
+        guest_memory_budget_bytes: pool_plan.application_pool_limit_bytes,
+        effective_cap_bytes: pool_plan.guest_dram_limit_bytes,
+        absolute_cap_bytes: SWITCH_GUEST_DRAM_LIMIT_BYTES,
+        flags: pool_plan.flags,
     }
-
-    if sample.low_memory {
-        plan.status = GuestMemoryBudgetStatus::AndroidLowMemory.code();
-        return plan;
-    }
-
-    let remaining = sample.available_memory_bytes.saturating_sub(host_reserve);
-    let bounded = remaining.min(effective_cap);
-    let page_aligned = bounded - (bounded % GUEST_MEMORY_PAGE_SIZE);
-    if page_aligned < MINIMUM_GUEST_MEMORY_BUDGET_BYTES {
-        plan.status = GuestMemoryBudgetStatus::InsufficientAvailableMemory.code();
-        return plan;
-    }
-
-    plan.status = GuestMemoryBudgetStatus::Ready.code();
-    plan.guest_memory_budget_bytes = page_aligned;
-    plan
 }
 
 pub fn abi_self_check() -> bool {
@@ -109,9 +97,8 @@ pub fn abi_self_check() -> bool {
         && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 64 * 1024 * 1024
         && MINIMUM_HOST_HEADROOM_BYTES == 768 * 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
-        && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES == 512 * 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES % GUEST_MEMORY_PAGE_SIZE == 0
-        && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES % GUEST_MEMORY_PAGE_SIZE == 0
+        && crate::memory_pools::abi_self_check()
 }
 
 #[cfg(test)]
@@ -129,7 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_device_budget_uses_runtime_availability_and_host_reserve() {
+    fn normal_device_budget_reserves_host_applet_and_system_pools() {
         let plan = calculate_guest_memory_budget(sample(
             8 * 1024 * 1024 * 1024,
             5 * 1024 * 1024 * 1024,
@@ -137,11 +124,16 @@ mod tests {
         ));
         assert_eq!(plan.status, 0);
         assert_eq!(plan.host_reserve_bytes, 2 * 1024 * 1024 * 1024);
-        assert_eq!(plan.guest_memory_budget_bytes, 3 * 1024 * 1024 * 1024);
+        assert_eq!(
+            plan.guest_memory_budget_bytes,
+            5 * 1024 * 1024 * 1024
+                - 2 * 1024 * 1024 * 1024
+                - 64 * 1024 * 1024
+        );
     }
 
     #[test]
-    fn budget_is_capped_at_four_gibibytes_and_page_aligned() {
+    fn guest_memory_model_stays_four_gib_while_host_backing_scales_dynamically() {
         let plan = calculate_guest_memory_budget(sample(
             16 * 1024 * 1024 * 1024,
             15 * 1024 * 1024 * 1024,
@@ -149,11 +141,13 @@ mod tests {
         ));
         assert_eq!(plan.status, 0);
         assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(plan.effective_cap_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(plan.absolute_cap_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }
 
     #[test]
-    fn low_ram_device_uses_larger_reserve_and_lower_budget_cap() {
+    fn low_ram_signal_increases_host_reserve_without_a_fixed_512_mib_guest_cap() {
         let mut input = sample(
             4 * 1024 * 1024 * 1024,
             3 * 1024 * 1024 * 1024,
@@ -163,7 +157,8 @@ mod tests {
         let plan = calculate_guest_memory_budget(input);
         assert_eq!(plan.status, 0);
         assert_eq!(plan.host_reserve_bytes, 4 * 1024 * 1024 * 1024 / 3);
-        assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES);
+        assert!(plan.guest_memory_budget_bytes > 512 * 1024 * 1024);
+        assert_eq!(plan.effective_cap_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
         assert_eq!(plan.flags & MEMORY_PLAN_FLAG_LOW_RAM_DEVICE, MEMORY_PLAN_FLAG_LOW_RAM_DEVICE);
     }
 
