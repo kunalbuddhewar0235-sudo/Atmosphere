@@ -1,10 +1,9 @@
-//! Bounded Atmosphere DMNT base-opcode interpreter.
+//! Bounded Atmosphere DMNT cheat virtual machine.
 //!
-//! This implements the classic 0x0-0x8 DMNT VM instruction family and the
-//! standard 16-register/32-bit-word program representation. Extended-width
-//! opcodes (0xC0+, 0xFF0+) are rejected explicitly until their full decoder and
-//! semantics are ported. Memory access is delegated to a caller-owned adapter
-//! that must enforce guest address-space permissions and mapping bounds.
+//! The decoder covers base opcodes 0x0-0xA, extended opcodes 0xC0-0xC4,
+//! and process/debug opcodes 0xFF0/0xFF1/0xFFF. Memory access is mediated by
+//! a title-bound adapter that enforces authenticated region extents and
+//! GuestMemory permissions and mapping bounds.
 
 use crate::guest_memory::GuestMemory;
 use std::cell::Cell;
@@ -940,10 +939,125 @@ mod tests {
     }
 
     #[test]
-    fn rejects_extended_opcode_and_truncated_program() {
+    fn ported_register_arithmetic_and_store_register_to_address() {
+        let base = 0x1000;
+        let mut memory = Memory { base, bytes: vec![0; 64] };
+        let words = [
+            0x4001_0000, 0, 5,
+            0x4002_0000, 0, 3,
+            0x9803_1020,             // R3 = R1 + R2
+            0x4004_0000, 0, 0x1008,
+            0xA434_1000,             // [R4] = R3; advance R4 by 4
+        ];
+        let mut vm = AtmosphereCheatVm::new();
+        assert_eq!(vm.execute(&words, &mut memory, 0, 100).unwrap(), 5);
+        assert_eq!(vm.registers()[3], 8);
+        assert_eq!(u32::from_le_bytes(memory.bytes[8..12].try_into().unwrap()), 8);
+        assert_eq!(vm.registers()[4], 0x100C);
+    }
+
+    #[test]
+    fn ported_register_conditional_save_restore_and_static_register_opcodes() {
+        let mut memory = Memory { base: 0x1000, bytes: vec![0; 64] };
+        let words = [
+            0x4001_0000, 0, 9,          // R1 = 9
+            0xC100_0110,                // save R1 to saved[0]
+            0x4001_0000, 0, 2,          // R1 = 2
+            0xC101_0000,                // restore R1 from saved[0]
+            0xC045_1400, 9,              // C0: if R1 == 9
+            0x4002_0000, 0, 0x55,
+            0x2000_0000,
+            0xC210_0003,                // C2: save R0 and R1
+            0xC300_0003,                // C3: static[0] -> R3
+        ];
+        let mut vm = AtmosphereCheatVm::new();
+        vm.set_static_register(0, 0x1234);
+        assert_eq!(vm.execute(&words, &mut memory, 0, 100).unwrap(), 9);
+        assert_eq!(vm.registers()[1], 9);
+        assert_eq!(vm.registers()[2], 0x55);
+        assert_eq!(vm.registers()[3], 0x1234);
+    }
+
+    #[test]
+    fn extended_keypress_condition_uses_edge_and_repeat_semantics() {
+        let mut memory = Memory { base: 0, bytes: vec![0; 64] };
+        let edge_words = [
+            0x4001_0000, 0, 0,
+            0xC400_0000, 0, 1,
+            0x4001_0000, 0, 9,
+            0x2000_0000,
+        ];
+        let mut vm = AtmosphereCheatVm::new();
+        vm.execute(&edge_words, &mut memory, 1, 100).unwrap();
+        assert_eq!(vm.registers()[1], 9);
+        vm.execute(&edge_words, &mut memory, 1, 100).unwrap();
+        assert_eq!(vm.registers()[1], 0);
+
+        let repeat_words = [
+            0x4001_0000, 0, 0,
+            0xC410_0000, 0, 1,
+            0x4001_0000, 0, 7,
+            0x2000_0000,
+        ];
+        vm.execute(&repeat_words, &mut memory, 1, 100).unwrap();
+        vm.execute(&repeat_words, &mut memory, 1, 100).unwrap();
+        assert_eq!(vm.registers()[1], 7);
+    }
+
+    #[test]
+    fn double_extended_pause_resume_and_debug_log_decode() {
+        struct LoggingMemory {
+            inner: Memory,
+            last_log: Option<(u8, u64)>,
+            pauses: usize,
+            resumes: usize,
+        }
+        impl CheatMemory for LoggingMemory {
+            fn resolve_address(&self, memory_type: u8, relative_address: u64, register_offset: u64) -> Result<u64, ()> {
+                self.inner.resolve_address(memory_type, relative_address, register_offset)
+            }
+            fn read_guest(&self, address: u64, output: &mut [u8]) -> Result<(), ()> {
+                self.inner.read_guest(address, output)
+            }
+            fn write_guest(&mut self, address: u64, input: &[u8]) -> Result<(), ()> {
+                self.inner.write_guest(address, input)
+            }
+            fn pause_guest_process(&mut self) -> Result<(), ()> {
+                self.pauses += 1;
+                Ok(())
+            }
+            fn resume_guest_process(&mut self) -> Result<(), ()> {
+                self.resumes += 1;
+                Ok(())
+            }
+            fn debug_log(&mut self, log_id: u8, value: u64) {
+                self.last_log = Some((log_id, value));
+            }
+        }
+        let mut memory = LoggingMemory {
+            inner: Memory { base: 0x1000, bytes: vec![0; 64] },
+            last_log: None,
+            pauses: 0,
+            resumes: 0,
+        };
+        let words = [
+            0x4001_0000, 0, 0x1234_5678,
+            0xFFF4_2401,                // R1 -> log id 2
+            0xFF00_0000,
+            0xFF10_0000,
+        ];
+        let mut vm = AtmosphereCheatVm::new();
+        assert_eq!(vm.execute(&words, &mut memory, 0, 100).unwrap(), 4);
+        assert_eq!(memory.last_log, Some((2, 0x1234_5678)));
+        assert_eq!(memory.pauses, 1);
+        assert_eq!(memory.resumes, 1);
+    }
+
+    #[test]
+    fn rejects_truncated_programs_and_unknown_extended_variants() {
         let mut memory = Memory { base: 0, bytes: vec![0; 64] };
         let mut vm = AtmosphereCheatVm::new();
-        assert_eq!(vm.execute(&[0xC000_0000], &mut memory, 0, 100), Err(CheatVmError::UnsupportedOpcode(12)));
         assert_eq!(vm.execute(&[0x4001_0000], &mut memory, 0, 100), Err(CheatVmError::TruncatedProgram));
+        assert_eq!(vm.execute(&[0xC500_0000], &mut memory, 0, 100), Err(CheatVmError::UnsupportedOpcode(0xC5)));
     }
 }
