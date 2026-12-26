@@ -460,32 +460,44 @@ impl GuestMemory {
         let page_count = size / PAGE_SIZE;
         let last_page = first_page.checked_add(page_count)
             .ok_or(MemoryError::AddressOverflow)?;
-        let source_region = self.regions.get_mut(&source_base)
-            .ok_or(MemoryError::MissingMapping)?;
-        let source_pages = source_region.pages.get_mut(first_page..last_page)
-            .ok_or(MemoryError::MissingMapping)?;
-        let mut pages = Vec::new();
-        pages.try_reserve_exact(page_count)
-            .map_err(|_| MemoryError::AllocationFailure)?;
-        // Materialize shared slot wrappers only for pages participating in a
-        // transfer-memory alias. Ordinary sparse mappings keep unallocated
-        // slots until their first write.
-        for source_slot in source_pages {
-            let slot = source_slot.get_or_insert_with(|| Arc::new(RwLock::new(None)));
-            pages.push(Arc::clone(slot));
-        }
 
-        source_region.has_shared_page_aliases = true;
-        let attributes = source_region.memory_attributes.get(first_page..last_page)
-            .ok_or(MemoryError::InvalidInput)?;
-        let mut memory_attributes = Vec::new();
-        memory_attributes.try_reserve_exact(attributes.len())
-            .map_err(|_| MemoryError::AllocationFailure)?;
-        memory_attributes.extend_from_slice(attributes);
-        let initial_revision = source_region.write_version;
+        // Complete every fallible validation and vector allocation before
+        // changing source page slots or setting its shared-alias marker.
+        let (memory_attributes, initial_revision) = {
+            let source_region = self.regions.get(&source_base)
+                .ok_or(MemoryError::MissingMapping)?;
+            source_region.pages.get(first_page..last_page)
+                .ok_or(MemoryError::MissingMapping)?;
+            let attributes = source_region.memory_attributes.get(first_page..last_page)
+                .ok_or(MemoryError::InvalidInput)?;
+            let mut copied_attributes = Vec::new();
+            copied_attributes.try_reserve_exact(attributes.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            copied_attributes.extend_from_slice(attributes);
+            (copied_attributes, source_region.write_version)
+        };
+
         let mapping_generation = self.next_mapping_generation;
         if mapping_generation == 0 {
             return Err(MemoryError::MappingGenerationExhausted);
+        }
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+
+        // Materialize shared slot wrappers only for pages participating in a
+        // transfer-memory alias. Ordinary sparse mappings keep unallocated
+        // slots until their first write. All fallible work is now complete.
+        {
+            let source_region = self.regions.get_mut(&source_base)
+                .ok_or(MemoryError::MissingMapping)?;
+            let source_pages = source_region.pages.get_mut(first_page..last_page)
+                .ok_or(MemoryError::MissingMapping)?;
+            for source_slot in source_pages {
+                let slot = source_slot.get_or_insert_with(|| Arc::new(RwLock::new(None)));
+                pages.push(Arc::clone(slot));
+            }
+            source_region.has_shared_page_aliases = true;
         }
 
         self.regions.insert(destination, Region {
@@ -506,7 +518,6 @@ impl GuestMemory {
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
     }
-
     /// Apply Horizon SVC 0x03 memory-attribute changes to page-aligned
     /// guest ranges. Only Uncached and PermissionLocked are supported by the
     /// Switch kernel interface. Validation completes before any page is changed.
@@ -2491,6 +2502,27 @@ mod tests {
         assert_eq!(memory.read_u64(address).unwrap(), 7);
         let region = memory.regions.get(&0x1000).unwrap();
         assert_eq!(region.pages.iter().filter(|slot| slot.is_some()).count(), 1);
+    }
+
+    #[test]
+    fn failed_transfer_alias_does_not_mutate_source_sparse_slots() {
+        let mut memory = GuestMemory::new(16 * PAGE_SIZE as u64).unwrap();
+        memory.map(0x1000, 2 * PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let source = memory.mapped_region_identity(0x1000, 2 * PAGE_SIZE).unwrap();
+        memory.next_mapping_generation = 0;
+
+        assert_eq!(
+            memory.map_transfer_memory_alias(
+                0x4000, 0x1000, 2 * PAGE_SIZE, Permissions::READ_WRITE, source,
+            ),
+            Err(MemoryError::MappingGenerationExhausted)
+        );
+        let source_region = memory.regions.get(&0x1000).unwrap();
+        assert!(!source_region.has_shared_page_aliases);
+        assert!(source_region.pages.iter().all(Option::is_none));
+        assert!(!memory.regions.contains_key(&0x4000));
+        assert_eq!(memory.mapped_bytes(), 2 * PAGE_SIZE as u64);
+        assert_eq!(memory.committed_bytes(), 0);
     }
 
     #[test]
