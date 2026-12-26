@@ -507,6 +507,46 @@ uint64_t GuestBufferCache::rustSubmissionFailures() const {
     return deviceLifetime_->rustSubmissionFailures;
 }
 
+bool GuestBufferCache::runRustMemoryReclamationTest(
+    std::string& reportJson, std::string& error) {
+    reportJson.clear();
+    error.clear();
+    std::lock_guard<std::mutex> cacheLock(mutex_);
+    if (!deviceLifetime_) {
+        error = "rustMemoryDeviceLifetimeUnavailable";
+        return false;
+    }
+    std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+    if (!deviceLifetime_->alive || deviceLifetime_->rustMemoryContext == nullptr) {
+        error = "rustMemoryContextUnavailable";
+        return false;
+    }
+
+    PeanutsRustGpuMemoryReclamationReport report{};
+    const int32_t status = peanuts_rust_gpu_memory_run_reclamation_test(
+        deviceLifetime_->rustMemoryContext, &report);
+    const bool ok = status == 0 && report.status == 0 &&
+                    report.abi_version == 1;
+    reportJson =
+        std::string("{\"ok\":") + (ok ? "true" : "false") +
+        ",\"status\":" + std::to_string(status) +
+        ",\"abiVersion\":" + std::to_string(report.abi_version) +
+        ",\"allocationsTested\":" + std::to_string(report.allocations_tested) +
+        ",\"poolBlocksBefore\":" + std::to_string(report.pool_blocks_before) +
+        ",\"peakPoolBlocks\":" + std::to_string(report.peak_pool_blocks) +
+        ",\"poolBlocksAfter\":" + std::to_string(report.pool_blocks_after) +
+        ",\"poolBytesBefore\":" + std::to_string(report.pool_bytes_before) +
+        ",\"peakPoolBytes\":" + std::to_string(report.peak_pool_bytes) +
+        ",\"poolBytesAfter\":" + std::to_string(report.pool_bytes_after) +
+        ",\"liveBytesBefore\":" + std::to_string(report.live_bytes_before) +
+        ",\"liveBytesAfter\":" + std::to_string(report.live_bytes_after) + "}";
+    if (!ok) {
+        error = "rustVulkanPoolReclamationProbeFailed:" +
+                std::to_string(status) + ":" + std::to_string(report.status);
+    }
+    return ok;
+}
+
 bool GuestBufferCache::readCpuSnapshot(
     const GuestBuffer& buffer, uint64_t offset,
     std::vector<uint8_t>& output, std::string& error) const {

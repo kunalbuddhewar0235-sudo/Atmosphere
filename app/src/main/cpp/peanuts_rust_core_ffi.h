@@ -12,6 +12,22 @@ std::int32_t peanuts_rust_core_self_check() noexcept;
 // Trusted renderer-only bridge to Rust-owned Vulkan buffer memory. The
 // VkInstance/VkPhysicalDevice/VkDevice are borrowed from the existing C++
 // renderer; Rust never creates or destroys these dispatchable objects.
+struct PeanutsRustGpuMemoryReclamationReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t allocations_tested;
+    std::uint32_t pool_blocks_before;
+    std::uint32_t peak_pool_blocks;
+    std::uint32_t pool_blocks_after;
+    std::uint64_t pool_bytes_before;
+    std::uint64_t peak_pool_bytes;
+    std::uint64_t pool_bytes_after;
+    std::uint64_t live_bytes_before;
+    std::uint64_t live_bytes_after;
+};
+static_assert(sizeof(PeanutsRustGpuMemoryReclamationReport) == 64,
+              "Rust Vulkan reclamation report ABI size mismatch");
+
 struct PeanutsRustGpuAllocation {
     std::uint32_t abi_version;
     std::int32_t status;
@@ -48,6 +64,9 @@ static_assert(offsetof(PeanutsTitleGuestGpuBufferIdentity, content_revision) == 
 // Keep the C++ renderer-wide VRAM budget aware of Rust Vulkan pool slack.
 std::uint64_t peanuts_rust_gpu_memory_pool_reserve_for_budget(
     std::uint64_t total_budget_bytes) noexcept;
+std::int32_t peanuts_rust_gpu_memory_run_reclamation_test(
+    void* context,
+    PeanutsRustGpuMemoryReclamationReport* output) noexcept;
 std::int32_t peanuts_rust_gpu_memory_context_create(
     void* instance,
     void* physical_device,

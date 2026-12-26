@@ -103,6 +103,11 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     if (!initialBytesMatch)
         return finish(false, report(false, "initialUploadBytesMismatch"));
 
+    stage = "rustVulkanPoolReclamation";
+    std::string rustPoolReclamationReport;
+    if (!cachePtr->runRustMemoryReclamationTest(rustPoolReclamationReport, failure))
+        return finish(false, report(false, "rustVulkanPoolReclamation", failure.c_str()));
+
     stage = "cacheHit";
     peanuts::vulkan::GuestBuffer* reused = nullptr;
     if (!cachePtr->acquire(0x830001, 1, first.data(), first.size(), usage, reused, hit, failure) ||
@@ -186,5 +191,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
         + std::to_string(cachePtr->rustSubmissionFailures()) + ","
         "\"cacheHitsBeforeReset\":1,\"cacheMissesBeforeReset\":2,\"liveEntriesBeforeReset\":1,"
         "\"retiredEntriesAfterFence\":0,\"submissionFence\":\"passed\"}";
-    return finish(true, json);
+    const std::string completedJson =
+        json.substr(0, json.size() - 1) +
+        ",\"rustVulkanPoolReclamation\":" + rustPoolReclamationReport + "}";
+    return finish(true, completedJson);
 }
