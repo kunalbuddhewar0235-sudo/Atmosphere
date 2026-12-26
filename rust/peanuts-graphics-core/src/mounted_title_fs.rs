@@ -31,6 +31,36 @@ pub struct MountedTitleFileSystem {
 }
 
 impl MountedTitleFileSystem {
+    /// Open one DLC Data NCA as a verified RomFS reader for the separate
+    /// AOC namespace. Its title identity must bind to the selected base
+    /// Application ID; the AOC index is supplied from the verified catalog.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_verified_dlc_reader(
+        dlc_index: u32,
+        source: Arc<dyn ReadAt + Send + Sync>,
+        archive: &Pfs0Archive<'_>,
+        dlc_cnmt: &VerifiedCnmt,
+        catalog: &VerifiedPackageCatalog,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        base_title_id: u64,
+        content_id: &[u8; 16],
+    ) -> Result<(u32, Arc<RomFsReader>), LayeredFsError> {
+        let source = crate::nca_romfs::open_verified_dlc_data_romfs_from_owned_package(
+            source,
+            archive,
+            dlc_cnmt,
+            catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            base_title_id,
+            content_id,
+        ).map_err(LayeredFsError::NcaRomFs)?
+            .ok_or(LayeredFsError::NotFound)?;
+        let reader = Arc::new(RomFsReader::open(source).map_err(LayeredFsError::RomFs)?);
+        Ok((dlc_index, reader))
+    }
+
     /// Compose already-authenticated readers. Mods are ordered from highest to
     /// lowest user-selected priority. Duplicate DLC indices are rejected.
     pub fn new(
