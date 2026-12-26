@@ -60,6 +60,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private val switchRefreshPending = AtomicBoolean(false)
  private var switchDisplaySize: String = ""
  @Volatile private var gameLibraryTreeUri: Uri? = null
+ @Volatile private var updateLibraryTreeUri: Uri? = null
+ @Volatile private var dlcLibraryTreeUri: Uri? = null
  @Volatile private var gameFolderLabel: String = ""
  @Volatile private var folderGames: List<GameLibraryItem> = emptyList()
  @Volatile private var selectedPackageDisplayName: String = ""
@@ -1004,6 +1006,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     null
    }
   }
+  updateLibraryTreeUri=restoreLibraryTreeUri(packagePrefs,UPDATE_FOLDER_URI_KEY)
+  dlcLibraryTreeUri=restoreLibraryTreeUri(packagePrefs,DLC_FOLDER_URI_KEY)
   selectedPackageUri?.let{uri->
    val meta=queryDocumentMeta(uri)
    selectedPackageDisplayName=meta.first
@@ -2520,6 +2524,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(GAME_FOLDER_URI_KEY).apply()
     PeanutsLogStore.info("Cleared game library folder selection")
     refreshSwitchHome()
+   },
+   onSelectUpdatesFolder={openLibraryFolderPicker(9070,"Updates")},
+   onClearUpdatesFolder={
+    updateLibraryTreeUri=null
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(UPDATE_FOLDER_URI_KEY).apply()
+    scanGameLibraryFoldersAsync()
+   },
+   onSelectDlcFolder={openLibraryFolderPicker(9071,"DLC")},
+   onClearDlcFolder={
+    dlcLibraryTreeUri=null
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(DLC_FOLDER_URI_KEY).apply()
+    scanGameLibraryFoldersAsync()
    },
    onSelectPackage={
     val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -5017,6 +5033,21 @@ private fun saveActivityLifecycleReport(){
    scanGameLibraryFolderAsync(treeUri)
    return
   }
+  if((requestCode==9070||requestCode==9071)&&resultCode==RESULT_OK&&data?.data!=null){
+   val treeUri=data.data!!
+   runCatching{contentResolver.takePersistableUriPermission(treeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION)}
+   val isUpdates=requestCode==9070
+   if(isUpdates){
+    updateLibraryTreeUri=treeUri
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().putString(UPDATE_FOLDER_URI_KEY,treeUri.toString()).apply()
+   }else{
+    dlcLibraryTreeUri=treeUri
+    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().putString(DLC_FOLDER_URI_KEY,treeUri.toString()).apply()
+   }
+   PeanutsLogStore.info("Selected ${if(isUpdates)"updates" else "DLC"} folder: $treeUri")
+   scanGameLibraryFoldersAsync()
+   return
+  }
   if(requestCode==9069&&resultCode==RESULT_OK&&data?.data!=null){
    val outUri=data.data!!
    thread(name="Peanuts-Export-Logs"){
@@ -7273,33 +7304,67 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  }
 
  private fun scanGameLibraryFolderAsync(treeUri:Uri){
+  // Compatibility entry point for existing callers; index all selected roots together.
+  scanGameLibraryFoldersAsync()
+ }
+
+ private fun openLibraryFolderPicker(requestCode:Int,label:String){
+  val picker=Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply{
+   addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+  }
+  runCatching{startActivityForResult(picker,requestCode)}.onFailure{err->
+   showLaunchErrorDialog("Could Not Open $label Folder Picker",err.message?:err.javaClass.simpleName)
+  }
+ }
+
+ private fun restoreLibraryTreeUri(prefs:android.content.SharedPreferences,key:String):Uri?{
+  val saved=prefs.getString(key,null)?:return null
+  val uri=Uri.parse(saved)
+  return if(contentResolver.persistedUriPermissions.any{it.uri==uri&&it.isReadPermission})uri else{
+   prefs.edit().remove(key).apply()
+   null
+  }
+ }
+
+ private fun scanGameLibraryFoldersAsync(){
   thread(name="Peanuts-Scan-Library"){
    val raw=mutableListOf<ScannedPackage>()
-   var label=treeUri.lastPathSegment?.substringAfterLast(':').orEmpty().ifBlank{"Selected Folder"}
-   runCatching{
-    val rootId=DocumentsContract.getTreeDocumentId(treeUri)
-    val childrenUri=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,rootId)
-    val proj=arrayOf(
-     DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-     DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-     DocumentsContract.Document.COLUMN_SIZE,
-     DocumentsContract.Document.COLUMN_MIME_TYPE,
-    )
-    contentResolver.query(childrenUri,proj,null,null,null)?.use{cursor->
-     while(cursor.moveToNext()){
-      val docId=cursor.getString(0)?:continue
-      val name=cursor.getString(1)?:continue
-      val size=if(cursor.isNull(2))0L else cursor.getLong(2)
-      val lower=name.lowercase(Locale.US)
-      if(lower.endsWith(".nsp")||lower.endsWith(".xci")){
-       val docUri=DocumentsContract.buildDocumentUriUsingTree(treeUri,docId)
-       val fmt=if(lower.endsWith(".xci"))"XCI" else "NSP"
-       raw+=parseTitlePackageMeta(docUri.toString(),name,fmt,size)
+   val sources=listOfNotNull(
+    gameLibraryTreeUri?.let{it to "GAMES"},
+    updateLibraryTreeUri?.let{it to "UPDATES"},
+    dlcLibraryTreeUri?.let{it to "DLC"},
+   )
+   val folderLabels=mutableListOf<String>()
+   sources.forEach{(treeUri,role)->
+    val label=treeUri.lastPathSegment?.substringAfterLast(':').orEmpty().ifBlank{role.lowercase(Locale.US)}
+    folderLabels+= "$role: $label"
+    runCatching{
+     val rootId=DocumentsContract.getTreeDocumentId(treeUri)
+     val childrenUri=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,rootId)
+     val proj=arrayOf(
+      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+      DocumentsContract.Document.COLUMN_SIZE,
+      DocumentsContract.Document.COLUMN_MIME_TYPE,
+     )
+     contentResolver.query(childrenUri,proj,null,null,null)?.use{cursor->
+      while(cursor.moveToNext()){
+       val docId=cursor.getString(0)?:continue
+       val name=cursor.getString(1)?:continue
+       val size=if(cursor.isNull(2))0L else cursor.getLong(2)
+       val lower=name.lowercase(Locale.US)
+       if(lower.endsWith(".nsp")||lower.endsWith(".xci")){
+        val docUri=DocumentsContract.buildDocumentUriUsingTree(treeUri,docId)
+        val fmt=if(lower.endsWith(".xci"))"XCI" else "NSP"
+        val parsed=parseTitlePackageMeta(docUri.toString(),name,fmt,size)
+        // Filename Title IDs win; folder role is only a fallback. Authenticated
+        // binary CNMT identity must be checked before content is applied.
+        val roleKind=when(role){"UPDATES"->"UPDATE";"DLC"->"DLC";else->"BASE"}
+        raw+=if(parsed.titleId==null&&role!="GAMES")parsed.copy(kind=roleKind) else parsed
+       }
       }
      }
-    }
-   }.onFailure{err->
-    PeanutsLogStore.error("Failed scanning game library folder $treeUri",err)
+    }.onFailure{err->PeanutsLogStore.error("Failed scanning $role library folder $treeUri",err)}
    }
    val bases=LinkedHashMap<Long,ScannedPackage>()
    val standalone=mutableListOf<ScannedPackage>()
@@ -7309,22 +7374,9 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    var orphanedDlc=0
    raw.forEach{pkg->
     when(pkg.kind){
-     "BASE"->{
-      val bid=pkg.baseId
-      if(bid!=null){
-       if(!bases.containsKey(bid))bases[bid]=pkg
-      }else{
-       standalone+=pkg
-      }
-     }
-     "UPDATE"->{
-      val bid=pkg.baseId
-      if(bid!=null)updatesByBase.getOrPut(bid){mutableListOf()}+=pkg
-     }
-     "DLC"->{
-      val bid=pkg.baseId
-      if(bid!=null)dlcByBase.getOrPut(bid){mutableListOf()}+=pkg
-     }
+     "BASE"->{val bid=pkg.baseId;if(bid!=null){if(!bases.containsKey(bid))bases[bid]=pkg}else standalone+=pkg}
+     "UPDATE"->{val bid=pkg.baseId;if(bid!=null)updatesByBase.getOrPut(bid){mutableListOf()}+=pkg else orphanedUpdates++}
+     "DLC"->{val bid=pkg.baseId;if(bid!=null)dlcByBase.getOrPut(bid){mutableListOf()}+=pkg else orphanedDlc++}
     }
    }
    val grouped=mutableListOf<GameLibraryItem>()
@@ -7337,45 +7389,31 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     totalDlc+=dlcs.size
     val latestVer=upds.lastOrNull()?.version?.let{"v$it"}.orEmpty()
     grouped+=GameLibraryItem(
-     uri=base.uri,
-     displayName=base.cleanName,
-     format=base.format,
-     sizeBytes=base.sizeBytes,
-     fromFolder=true,
-     titleId=base.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
-     versionTag=base.version?.let{"v$it"}.orEmpty(),
-     updateCount=upds.size,
-     latestUpdateLabel=latestVer,
-     dlcCount=dlcs.size,
+     uri=base.uri,displayName=base.cleanName,format=base.format,sizeBytes=base.sizeBytes,
+     fromFolder=true,titleId=base.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
+     versionTag=base.version?.let{"v$it"}.orEmpty(),updateCount=upds.size,
+     latestUpdateLabel=latestVer,dlcCount=dlcs.size,
     )
    }
    updatesByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedUpdates+=updatesByBase[it]?.size?:0}
    dlcByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedDlc+=dlcByBase[it]?.size?:0}
-   standalone.forEach{pkg->
-    grouped+=GameLibraryItem(
-     uri=pkg.uri,
-     displayName=pkg.cleanName,
-     format=pkg.format,
-     sizeBytes=pkg.sizeBytes,
-     fromFolder=true,
-    )
-   }
+   standalone.forEach{pkg->grouped+=GameLibraryItem(uri=pkg.uri,displayName=pkg.cleanName,format=pkg.format,sizeBytes=pkg.sizeBytes,fromFolder=true)}
    val deduped=LinkedHashMap<String,GameLibraryItem>()
    grouped.sortedBy{it.displayName.lowercase(Locale.US)}.forEach{item->
     val sig="${item.displayName.lowercase(Locale.US)}|${item.format}|${item.sizeBytes}"
     if(!deduped.containsKey(sig))deduped[sig]=item
    }
    val found=deduped.values.toList()
-   val addonMsg=buildString{
+   updatesDlcSummary=buildString{
     append("Indexed: $totalUpdates update package(s), $totalDlc distinct DLC title(s)")
     if(orphanedUpdates>0||orphanedDlc>0)append(" · unpaired: $orphanedUpdates update(s), $orphanedDlc DLC package(s)")
-    append("\nLibrary grouping: base applications, numeric update versions and distinct DLC title IDs. The newest tagged update is shown on the game tile; it is not applied to the executable yet.\n")
-    append("DLC packages are counted for each base title but are not mounted or exposed as owned content yet. Runtime work still needed: authenticated update-content composition, BKTR/AesCtrEx RomFS + ExeFS overlays, and populated aoc:u/fsp-srv DLC enumeration.")
+    if(folderLabels.isNotEmpty())append("\nFolders: ${folderLabels.joinToString(" · ")}")
+    append("\nGrouping uses Title ID tags as provisional metadata. Authenticated binary CNMT identity must be checked before applying content.")
+    append("\nUpdates are catalogued but not applied; DLC is catalogued but not mounted or exposed through aoc:u yet.")
    }
-   updatesDlcSummary=addonMsg
-   gameFolderLabel="$label (${found.size} game${if(found.size==1)"" else "s"})"
+   gameFolderLabel=gameLibraryTreeUri?.let{uri->"Games: "+(uri.lastPathSegment?.substringAfterLast(':')?: "Selected Folder")}.orEmpty()
    folderGames=found
-   PeanutsLogStore.info("Scanned game library folder '$label': ${found.size} base game(s), $totalUpdates update(s), $totalDlc DLC")
+   PeanutsLogStore.info("Scanned library roots ${sources.size}: ${found.size} base game(s), $totalUpdates update(s), $totalDlc DLC")
    runOnUiThread{refreshSwitchHome()}
   }
  }
@@ -7453,6 +7491,8 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   private const val HEADER_KEY_URI_KEY="selected_header_keys_document_uri"
   private const val TITLE_KEY_URI_KEY="selected_title_keys_document_uri"
   private const val GAME_FOLDER_URI_KEY="selected_game_folder_tree_uri"
+  private const val UPDATE_FOLDER_URI_KEY="selected_update_folder_tree_uri"
+  private const val DLC_FOLDER_URI_KEY="selected_dlc_folder_tree_uri"
   private const val TURNIP_LIB_NAME_KEY="selected_turnip_library_name"
   private const val PACKAGE_PERMISSION_TEST_KEY="permission_revocation_test_pending"
   private const val PHASE091K_STATE_KEY="peanuts.phase091k.state"
