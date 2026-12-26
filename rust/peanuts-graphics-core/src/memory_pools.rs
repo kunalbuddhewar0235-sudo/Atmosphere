@@ -29,6 +29,9 @@ pub const SYSTEM_POOL_LIMIT_BYTES: u64 = 48 * 1024 * 1024;
 pub const SYSTEM_CORE_TARGET_BYTES: u64 = 12 * 1024 * 1024;
 pub const SYSTEM_MOD_ASSET_HEAP_BYTES: u64 = 32 * 1024 * 1024;
 pub const SYSTEM_METADATA_RESERVE_BYTES: u64 = 4 * 1024 * 1024;
+/// Resident bytes unavailable to mod/asset work and temporary loans.
+pub const SYSTEM_BASE_RESERVED_BYTES: u64 =
+    SYSTEM_CORE_TARGET_BYTES + SYSTEM_METADATA_RESERVE_BYTES;
 /// Upper bound for the renderer's transient vertex/index/UBO staging allocation.
 pub const RENDERER_STAGING_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
 pub const TEMPORARY_BORROW_LIMIT_BYTES: u64 = 10 * 1024 * 1024;
@@ -366,7 +369,10 @@ impl MemoryPoolManager {
                     plan.applet_pool_limit_bytes,
                     plan.system_pool_limit_bytes,
                 ],
-                used: [0; 3],
+                // Keep the runtime's core and metadata budget unavailable to
+                // mod staging and temporary loans. The remaining 32 MiB is the
+                // bounded mod/asset heap plus the 10 MiB temporary loan ceiling.
+                used: [0, 0, SYSTEM_BASE_RESERVED_BYTES],
                 borrowed: [0; 3],
                 temporary_borrowed: 0,
                 temporary_borrow_limit: plan.temporary_borrow_limit_bytes,
@@ -599,6 +605,7 @@ pub fn abi_self_check() -> bool {
         && SYSTEM_POOL_LIMIT_BYTES == 48 * 1024 * 1024
         && SYSTEM_CORE_TARGET_BYTES + SYSTEM_MOD_ASSET_HEAP_BYTES
             + SYSTEM_METADATA_RESERVE_BYTES == SYSTEM_POOL_LIMIT_BYTES
+        && SYSTEM_BASE_RESERVED_BYTES == 16 * 1024 * 1024
         && TEMPORARY_BORROW_LIMIT_BYTES == 10 * 1024 * 1024
         && RENDERER_STAGING_RESERVE_BYTES == 16 * 1024 * 1024
 }
@@ -722,6 +729,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn active_pool_manager_accounts_live_usage_and_releases_raii_borrows() {
+        clear_active_memory_pools();
+        let plan = MemoryPoolPlan {
+            status: MemoryPoolPlanStatus::Ready.code(),
+            application_pool_limit_bytes: 1024 * 1024 * 1024,
+            applet_pool_limit_bytes: APPLET_POOL_GAMEPLAY_BYTES,
+            system_pool_limit_bytes: SYSTEM_POOL_LIMIT_BYTES,
+            temporary_borrow_limit_bytes: TEMPORARY_BORROW_LIMIT_BYTES,
+            ..MemoryPoolPlan::default()
+        };
+        let configured = configure_active_memory_pools(plan).unwrap();
+        assert_eq!(configured.system.used_bytes, SYSTEM_BASE_RESERVED_BYTES);
+
+        let application = set_active_application_usage(256 * 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(application.application.used_bytes, 256 * 1024 * 1024);
+
+        {
+            let borrow = borrow_active_memory_pool(
+                MemoryPoolKind::System,
+                MemoryPoolKind::Application,
+                TEMPORARY_BORROW_LIMIT_BYTES,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(borrow.bytes(), TEMPORARY_BORROW_LIMIT_BYTES);
+        }
+
+        // A second full-size loan succeeds only if Drop returned the first one.
+        let second = borrow_active_memory_pool(
+            MemoryPoolKind::System,
+            MemoryPoolKind::Application,
+            TEMPORARY_BORROW_LIMIT_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        drop(second);
+        clear_active_memory_pools();
+        assert!(borrow_active_memory_pool(
+            MemoryPoolKind::System,
+            MemoryPoolKind::Application,
+            MEMORY_POOL_PAGE_SIZE,
+        ).unwrap().is_none());
+    }
+
     fn manager() -> MemoryPoolManager {
         MemoryPoolManager::new(MemoryPoolPlan {
             status: 0,
@@ -731,6 +785,33 @@ mod tests {
             temporary_borrow_limit_bytes: TEMPORARY_BORROW_LIMIT_BYTES,
             ..MemoryPoolPlan::default()
         }).unwrap()
+    }
+
+    #[test]
+    fn system_pool_keeps_core_and_metadata_reserves_and_bounds_mod_heap() {
+        let pools = manager();
+        assert_eq!(pools.snapshot().system.used_bytes, SYSTEM_BASE_RESERVED_BYTES);
+        assert_eq!(
+            pools.snapshot().system.limit_bytes - pools.snapshot().system.used_bytes,
+            SYSTEM_MOD_ASSET_HEAP_BYTES,
+        );
+
+        let mod_heap = pools
+            .reserve(MemoryPoolKind::System, SYSTEM_MOD_ASSET_HEAP_BYTES)
+            .unwrap();
+        assert_eq!(
+            pools.snapshot().system.used_bytes,
+            SYSTEM_POOL_LIMIT_BYTES,
+        );
+        assert!(matches!(
+            pools.reserve(MemoryPoolKind::System, MEMORY_POOL_PAGE_SIZE),
+            Err(MemoryPoolError::PoolLimitExceeded { .. })
+        ));
+        drop(mod_heap);
+        assert_eq!(
+            pools.snapshot().system.used_bytes,
+            SYSTEM_BASE_RESERVED_BYTES,
+        );
     }
 
     #[test]
@@ -767,7 +848,8 @@ mod tests {
         ));
         drop(borrowed);
         let snapshot = pools.snapshot();
-        assert_eq!(snapshot.system.used_bytes, 0);
+        assert_eq!(snapshot.system.used_bytes, SYSTEM_BASE_RESERVED_BYTES);
+        assert_eq!(snapshot.system.borrowed_bytes, 0);
         assert_eq!(snapshot.total_temporary_borrowed_bytes, 0);
     }
 
