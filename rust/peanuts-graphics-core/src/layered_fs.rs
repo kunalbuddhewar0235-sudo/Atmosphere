@@ -71,11 +71,10 @@ impl LayeredFileHandle {
         if output.len() > MAX_ROMFS_READ_BYTES {
             return Err(LayeredFsError::ReadTooLarge);
         }
-        let end = offset.checked_add(output.len() as u64).ok_or(LayeredFsError::Io)?;
-        if end > self.len() {
-            return Err(LayeredFsError::Io);
-        }
-        self.source.read_at(offset, output)
+        if offset > self.len() { return Err(LayeredFsError::Io); }
+        let available = self.len() - offset;
+        let bounded_len = output.len().min(usize::try_from(available).unwrap_or(usize::MAX));
+        self.source.read_at(offset, &mut output[..bounded_len])
     }
 }
 
