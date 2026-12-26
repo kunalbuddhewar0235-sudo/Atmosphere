@@ -15,6 +15,7 @@ use crate::{
     },
     guest_process::GuestProcessState,
     guest_memory_budget::{calculate_guest_memory_budget, calculate_guest_memory_budget_for_mode, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
+    guest_memory_pools::GuestMemoryMode,
     guest_scheduler::GuestSchedulerDisposition,
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
@@ -974,7 +975,7 @@ pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
 /// process-owned GuestMemory creation. A rejected plan closes the transferred
 /// descriptor and returns before NSP parsing or guest-memory construction.
 #[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample_and_mode(
     owned_fd: i32,
     prod_keys: *const u8,
     prod_keys_size: usize,
@@ -985,6 +986,8 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
     memory_threshold_bytes: u64,
     low_memory: u32,
     low_ram_device: u32,
+    guest_memory_mode: u32,
+    guest_physical_memory_bytes: u64,
     output: *mut PeanutsTitleSessionCreateReport,
     plan_output: *mut PeanutsGuestMemoryBudgetReport,
 ) -> i32 {
@@ -1014,17 +1017,30 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
         return TITLE_SESSION_INVALID_ARGUMENT;
     }
 
-    let mut plan = PeanutsGuestMemoryBudgetReport::default();
-    let plan_status = unsafe {
-        peanuts_guest_memory_budget_plan(
+    let requested_mode = match guest_memory_mode {
+        0 => GuestMemoryMode::Auto,
+        1 => GuestMemoryMode::FourGb,
+        2 => GuestMemoryMode::SixGb,
+        3 => GuestMemoryMode::EightGb,
+        _ => {
+            unsafe { drop(File::from_raw_fd(owned_fd)); }
+            unsafe { write_create_report(&mut *output, TITLE_SESSION_INVALID_ARGUMENT); }
+            return TITLE_SESSION_INVALID_ARGUMENT;
+        }
+    };
+    let plan = calculate_guest_memory_budget_for_mode(
+        GuestMemoryBudgetSample {
             total_memory_bytes,
             available_memory_bytes,
             memory_threshold_bytes,
-            low_memory,
-            low_ram_device,
-            &mut plan,
-        )
-    };
+            low_memory: low_memory != 0,
+            low_ram_device: low_ram_device != 0,
+        },
+        requested_mode,
+        (guest_physical_memory_bytes != 0).then_some(guest_physical_memory_bytes),
+    );
+    let plan_status = plan.status;
+    let plan = guest_memory_budget_report(plan);
     if let Some(plan_output) = unsafe { plan_output.as_mut() } {
         *plan_output = plan;
     }
@@ -1035,13 +1051,15 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
     }
 
     unsafe {
-        peanuts_title_session_create_from_pfs0_owned_fd(
+        create_title_session_with_memory_mode(
             owned_fd,
             prod_keys,
             prod_keys_size,
             title_keys,
             title_keys_size,
             plan.guest_memory_budget_bytes,
+            requested_mode,
+            (guest_physical_memory_bytes != 0).then_some(guest_physical_memory_bytes),
             output,
         )
     }
@@ -1054,13 +1072,15 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
 /// closed on all return paths. Key pointers must reference their declared
 /// readable byte ranges. output must point to one writable report structure.
 #[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
+unsafe fn create_title_session_with_memory_mode(
     owned_fd: i32,
     prod_keys: *const u8,
     prod_keys_size: usize,
     title_keys: *const u8,
     title_keys_size: usize,
     guest_memory_budget_bytes: u64,
+    guest_memory_mode: GuestMemoryMode,
+    guest_physical_memory_bytes: Option<u64>,
     output: *mut PeanutsTitleSessionCreateReport,
 ) -> i32 {
     if owned_fd < 0 {
@@ -1124,6 +1144,8 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
     }
     let config = AuthenticatedTitleRuntimeConfig {
         guest_memory_budget_bytes: memory_budget,
+        guest_memory_mode,
+        guest_physical_memory_bytes,
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
@@ -1235,6 +1257,50 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         system_mod_asset_heap_bytes: memory_pool_plan.system_mod_asset_heap_bytes,
     };
     TITLE_SESSION_OK
+}
+
+/// Backward-compatible adaptive title creation defaults to Auto guest mode.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionCreateReport,
+    plan_output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
+    unsafe {
+        peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample_and_mode(
+            owned_fd, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            total_memory_bytes, available_memory_bytes, memory_threshold_bytes,
+            low_memory, low_ram_device, 0, 0, output, plan_output,
+        )
+    }
+}
+
+/// Backward-compatible direct title creation uses conservative Auto/4 GB mode.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    guest_memory_budget_bytes: u64,
+    output: *mut PeanutsTitleSessionCreateReport,
+) -> i32 {
+    unsafe {
+        create_title_session_with_memory_mode(
+            owned_fd, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            guest_memory_budget_bytes, GuestMemoryMode::Auto, None, output,
+        )
+    }
 }
 
 /// Execute one bounded CPU slice for a live title session.
