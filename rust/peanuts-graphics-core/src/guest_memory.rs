@@ -633,6 +633,141 @@ impl GuestMemory {
         self.map_with_data(base, size, permissions, 0, initial)
     }
 
+    /// Find a page-aligned free range in a caller-selected virtual-address
+    /// window. This is used by kernel SVC emulation for process-owned regions;
+    /// it does not reserve memory, so callers must map the returned range while
+    /// holding exclusive access to this GuestMemory.
+    pub fn find_free_range(
+        &self,
+        search_start: u64,
+        search_end: u64,
+        size: u64,
+        alignment: u64,
+    ) -> Result<u64, MemoryError> {
+        if search_start >= search_end || size == 0 || alignment == 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let align = |value: u64| -> Result<u64, MemoryError> {
+            let remainder = value % alignment;
+            if remainder == 0 {
+                Ok(value)
+            } else {
+                value.checked_add(alignment - remainder)
+                    .ok_or(MemoryError::AddressOverflow)
+            }
+        };
+        let mut candidate = align(search_start)?;
+        loop {
+            let end = candidate.checked_add(size).ok_or(MemoryError::AddressOverflow)?;
+            if end > search_end {
+                return Err(MemoryError::BudgetExceeded);
+            }
+            if let Some((_, previous)) = self.regions.range(..=candidate).next_back() {
+                if previous.end > candidate {
+                    candidate = align(previous.end)?;
+                    continue;
+                }
+            }
+            if let Some((&next_base, next)) = self.regions.range(candidate..).next() {
+                if end > next_base {
+                    candidate = align(next.end)?;
+                    continue;
+                }
+            }
+            return Ok(candidate);
+        }
+    }
+
+    /// Resize an existing private mapping without replacing its resident pages.
+    /// New pages remain sparse; shrinking drops only the removed tail pages.
+    /// Shared-alias and TLS mappings are deliberately excluded.
+    pub fn resize_region(&mut self, base: u64, new_size: usize) -> Result<(), MemoryError> {
+        if new_size == 0 || !new_size.is_multiple_of(PAGE_SIZE) {
+            return Err(MemoryError::InvalidInput);
+        }
+        let new_size_u64 = u64::try_from(new_size).map_err(|_| MemoryError::AddressOverflow)?;
+        let new_end = base.checked_add(new_size_u64).ok_or(MemoryError::AddressOverflow)?;
+        let (old_size, old_end, old_permissions, old_write_version, old_page_count) = {
+            let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+            if region.thread_local_page || region.shared_alias || region.has_shared_page_aliases {
+                return Err(MemoryError::PermissionLocked);
+            }
+            (
+                region.size,
+                region.end,
+                region.permissions,
+                region.write_version,
+                region.pages.len(),
+            )
+        };
+        if old_size == new_size {
+            return Ok(());
+        }
+        if old_write_version == u64::MAX {
+            return Err(MemoryError::VersionExhausted);
+        }
+        if new_size > old_size {
+            if let Some((&next_base, _)) = self.regions.range((base + 1)..).next() {
+                if next_base < new_end {
+                    return Err(MemoryError::OverlappingMapping);
+                }
+            }
+            let new_total = self.mapped_bytes.checked_add(new_size_u64 - old_size as u64)
+                .ok_or(MemoryError::BudgetExceeded)?;
+            if new_total > self.budget_bytes {
+                return Err(MemoryError::BudgetExceeded);
+            }
+            let new_page_count = new_size / PAGE_SIZE;
+            let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+            region.pages.try_reserve_exact(new_page_count.saturating_sub(old_page_count))
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            region.memory_attributes.try_reserve_exact(new_page_count.saturating_sub(region.memory_attributes.len()))
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            region.pages.resize_with(new_page_count, || None);
+            region.memory_attributes.resize(new_page_count, 0);
+            region.size = new_size;
+            region.end = new_end;
+            region.write_version += 1;
+            self.mapped_bytes = new_total;
+            return Ok(());
+        }
+
+        let new_page_count = new_size / PAGE_SIZE;
+        let mut removed_slots = Vec::new();
+        removed_slots.try_reserve_exact(old_page_count.saturating_sub(new_page_count))
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        {
+            let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+            removed_slots.extend(region.pages.drain(new_page_count..).flatten());
+            region.memory_attributes.truncate(new_page_count);
+            region.size = new_size;
+            region.end = new_end;
+            region.write_version += 1;
+        }
+        let mut released_resident_pages = 0u64;
+        for slot in removed_slots {
+            if Arc::strong_count(&slot) != 1 {
+                return Err(MemoryError::PermissionLocked);
+            }
+            let identity = Arc::as_ptr(&slot) as usize;
+            if let Some(compressed) = self.compressed_pages.remove(&identity) {
+                self.compressed_bytes = self.compressed_bytes
+                    .saturating_sub(compressed.bytes.len() as u64);
+            }
+            if let Some(page) = slot.write().unwrap_or_else(|error| error.into_inner()).take() {
+                released_resident_pages = released_resident_pages.saturating_add(1);
+                self.release_backing_page(page);
+            }
+        }
+        self.committed_bytes = self.committed_bytes.saturating_sub(
+            released_resident_pages.saturating_mul(PAGE_SIZE as u64),
+        );
+        self.mapped_bytes = self.mapped_bytes.saturating_sub((old_size - new_size) as u64);
+        let _ = old_end;
+        let _ = old_permissions;
+        Ok(())
+    }
+
     /// Map a region and initialize a bounded byte range at an offset within it.
     /// Uninitialized pages stay uncommitted and read as zeros.
     pub fn map_with_data(
@@ -2677,6 +2812,35 @@ mod tests {
         memory.protect(0x5000, PAGE_SIZE, Permissions::READ_WRITE).unwrap();
         memory.write_u64(0x5000, 0x5555).unwrap();
         assert_eq!(memory.read_u64(0x5000).unwrap(), 0x5555);
+    }
+
+    #[test]
+    fn free_range_search_and_resize_preserve_heap_contents() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 32) as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE * 2, Permissions::READ_EXECUTE, None).unwrap();
+        memory.map(0x6000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        assert_eq!(
+            memory.find_free_range(0x1000, 0x20_000, PAGE_SIZE as u64 * 2, PAGE_SIZE as u64),
+            Ok(0x3000),
+        );
+        let heap_base = memory.find_free_range(
+            0x20_000, 0x80_000, (PAGE_SIZE * 2) as u64, (PAGE_SIZE * 2) as u64,
+        ).unwrap();
+        memory.map(heap_base, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        memory.write(heap_base, b"heap-data").unwrap();
+        memory.resize_region(heap_base, PAGE_SIZE * 4).unwrap();
+        let mut output = [0u8; 9];
+        memory.read(heap_base, &mut output).unwrap();
+        assert_eq!(&output, b"heap-data");
+        memory.write(heap_base + (PAGE_SIZE * 3) as u64, b"tail").unwrap();
+        memory.resize_region(heap_base, PAGE_SIZE * 2).unwrap();
+        assert_eq!(memory.read(heap_base, &mut output), Ok(()));
+        assert_eq!(memory.find_free_range(
+            heap_base + (PAGE_SIZE * 2) as u64,
+            heap_base + (PAGE_SIZE * 4) as u64,
+            PAGE_SIZE as u64,
+            PAGE_SIZE as u64,
+        ), Ok(heap_base + (PAGE_SIZE * 2) as u64));
     }
 
     #[test]
