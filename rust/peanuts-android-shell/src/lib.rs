@@ -1541,21 +1541,23 @@ pub fn android_main(app: AndroidApp) {
                 let mut need_recreate = false;
                 let mut live_stage_failed = false;
                 let texture_caps = active._gpu.texture_device_capabilities();
+                // Snapshot in-flight state before borrowing the coordinator's
+                // queued batch. The returned session handle is carried with
+                // those borrowed slices, avoiding a second coordinator borrow.
+                let coordinator_has_in_flight = active.frame_coordinator.has_in_flight();
                 let live_present = match active
                     .frame_coordinator
                     .prepare_next_batch_with_caps(&graphics_limits, &texture_caps, &mut backend)
                 {
-                    Ok(Some((live_batch, draw_resources))) => {
+                    Ok(Some((live_batch, draw_resources, session_handle))) => {
                         if active.in_flight_gpu_memory_submission_serial.is_some()
-                            || active.frame_coordinator.has_in_flight()
+                            || coordinator_has_in_flight
                         {
                             push_shell_log(true, "Guest GPU submission remains pinned after an unretired fence; live draws are paused".to_owned());
                             Some(None)
                         } else {
-                            let session_handle = active.frame_coordinator.queued_session_handle()
-                                .filter(|handle| *handle != 0);
-                            let prepared = match session_handle {
-                                Some(session_handle) => prepare_native_gpu_submission(
+                            let prepared = if session_handle != 0 {
+                                prepare_native_gpu_submission(
                                     &mut active._gpu,
                                     &mut active.guest_buffer_upload_cache,
                                     &mut active.pending_gpu_memory_submission_serial,
@@ -1563,8 +1565,9 @@ pub fn android_main(app: AndroidApp) {
                                     &active.next_gpu_memory_submission_serial,
                                     session_handle,
                                     live_batch,
-                                ),
-                                None => Err("production guest draw rejected: queued batch has no authenticated title session".to_owned()),
+                                )
+                            } else {
+                                Err("production guest draw rejected: queued batch has no authenticated title session".to_owned())
                             };
                             match prepared {
                                 Ok(native_bindings) => {

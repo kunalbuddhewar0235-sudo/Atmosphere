@@ -221,7 +221,7 @@ impl LiveTitleFrameCoordinator {
         limits: &GraphicsDeviceLimits,
         texture_caps: &TextureDeviceCapabilities,
         backend: &mut B,
-    ) -> Result<Option<(&StagedGraphicsDrawBatch, &[Option<StagedGuestDrawResources>])>, LiveFrameCoordinatorError> {
+    ) -> Result<Option<(&StagedGraphicsDrawBatch, &[Option<StagedGuestDrawResources>], u64)>, LiveFrameCoordinatorError> {
         let active = backend.active_session_handle();
         if let Some((session_handle, submission_ids)) = self.queued.as_ref()
             .filter(|queued| Some(queued.session_handle) != active)
@@ -250,7 +250,11 @@ impl LiveTitleFrameCoordinator {
         Ok(self
             .queued
             .as_ref()
-            .map(|entry| (&entry.batch.batch, entry.batch.draw_resources.as_slice())))
+            .map(|entry| (
+                &entry.batch.batch,
+                entry.batch.draw_resources.as_slice(),
+                entry.session_handle,
+            )))
     }
 
     /// Record the exact outcome of presenting the queued live batch.
