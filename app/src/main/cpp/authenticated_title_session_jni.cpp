@@ -909,3 +909,90 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_verifyTitleReadinessFromX
             R"({"ok":false,"stage":"titleReadinessException","detail":"nativeException"})");
     }
 }
+
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectVerifiedCnmtFromPfs0(
+    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+    jbyteArray titleKeysArray) {
+    try {
+        if (fileDescriptor < 0) {
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"verifiedCnmtFd","errorCode":-2})");
+        }
+        ZeroizingByteVector prodKeys;
+        ZeroizingByteVector titleKeys;
+        const char* keyFailure = "invalidKeys";
+        if (!copyJavaBytes(env, prodKeysArray, prodKeys, true, &keyFailure) ||
+            !copyJavaBytes(env, titleKeysArray, titleKeys, false, &keyFailure)) {
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"verifiedCnmtKeys","errorCode":-3})");
+        }
+        ScopedFd ownedFd(::dup(fileDescriptor));
+        if (ownedFd.get() < 0) {
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"verifiedCnmtFd","errorCode":-2})");
+        }
+        std::vector<std::uint8_t> buffer(4096, 0);
+        std::size_t outLen = 0;
+        const std::int32_t status = peanuts_inspect_verified_cnmt_pfs0_owned_fd(
+            ownedFd.release(),
+            prodKeys.bytes.data(), prodKeys.bytes.size(),
+            titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+            titleKeys.bytes.size(),
+            buffer.data(), buffer.size(), &outLen);
+        if (outLen > 0 && outLen <= buffer.size()) {
+            return makeJsonString(env,
+                std::string(reinterpret_cast<const char*>(buffer.data()), outLen));
+        }
+        return makeJsonString(env,
+            std::string("{\"ok\":false,\"stage\":\"verifiedCnmtFfi\",\"errorCode\":")
+            + std::to_string(status) + "}");
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"verifiedCnmtException","errorCode":-99})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectVerifiedCnmtFromXci(
+    JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
+    jbyteArray titleKeysArray) {
+    try {
+        if (fileDescriptor < 0) {
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"verifiedCnmtFd","errorCode":-2})");
+        }
+        ZeroizingByteVector prodKeys;
+        ZeroizingByteVector titleKeys;
+        const char* keyFailure = "invalidKeys";
+        if (!copyJavaBytes(env, prodKeysArray, prodKeys, true, &keyFailure) ||
+            !copyJavaBytes(env, titleKeysArray, titleKeys, false, &keyFailure)) {
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"verifiedCnmtKeys","errorCode":-3})");
+        }
+        ScopedFd ownedFd(::dup(fileDescriptor));
+        if (ownedFd.get() < 0) {
+            return makeJsonString(env,
+                R"({"ok":false,"stage":"verifiedCnmtFd","errorCode":-2})");
+        }
+        std::vector<std::uint8_t> buffer(4096, 0);
+        std::size_t outLen = 0;
+        const std::int32_t status = peanuts_inspect_verified_cnmt_xci_owned_fd(
+            ownedFd.release(),
+            prodKeys.bytes.data(), prodKeys.bytes.size(),
+            titleKeys.bytes.empty() ? nullptr : titleKeys.bytes.data(),
+            titleKeys.bytes.size(),
+            buffer.data(), buffer.size(), &outLen);
+        if (outLen > 0 && outLen <= buffer.size()) {
+            return makeJsonString(env,
+                std::string(reinterpret_cast<const char*>(buffer.data()), outLen));
+        }
+        return makeJsonString(env,
+            std::string("{\"ok\":false,\"stage\":\"verifiedCnmtFfi\",\"errorCode\":")
+            + std::to_string(status) + "}");
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"verifiedCnmtException","errorCode":-99})");
+    }
+}

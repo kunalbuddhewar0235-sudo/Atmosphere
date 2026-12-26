@@ -170,6 +170,7 @@ extern "C" {
 void peanuts_android_shell_set_vulkan_loader(const void* get_instance_proc_addr, uint32_t is_custom);
 void peanuts_android_shell_set_session_ownership(uint64_t session_handle);
 void peanuts_android_shell_set_audio_muted(uint32_t muted);
+void peanuts_android_shell_set_memory_pool_sample(uint64_t total_memory_bytes, uint64_t available_memory_bytes, uint64_t memory_threshold_bytes, uint32_t low_memory, uint32_t low_ram_device);
 void peanuts_android_shell_set_paused(uint32_t paused);
 void peanuts_android_shell_request_exit();
 size_t peanuts_android_shell_copy_logs(uint8_t* out_ptr, size_t out_cap);
@@ -401,6 +402,27 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setRustShellAudioMuted(
     JNIEnv*, jobject, jboolean muted) {
     peanuts_android_shell_set_audio_muted(muted == JNI_TRUE ? 1u : 0u);
 }
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setRustShellMemoryPoolSample(
+    JNIEnv*, jobject, jlong totalMemoryBytes, jlong availableMemoryBytes,
+    jlong memoryThresholdBytes, jboolean lowMemory, jboolean lowRamDevice) {
+    const bool valid = totalMemoryBytes > 0 && availableMemoryBytes >= 0
+        && memoryThresholdBytes >= 0
+        && (lowMemory == JNI_FALSE || lowMemory == JNI_TRUE)
+        && (lowRamDevice == JNI_FALSE || lowRamDevice == JNI_TRUE);
+    if (!valid) {
+        peanuts_android_shell_set_memory_pool_sample(0, 0, 0, 1u, 0u);
+        return;
+    }
+    peanuts_android_shell_set_memory_pool_sample(
+        static_cast<uint64_t>(totalMemoryBytes),
+        static_cast<uint64_t>(availableMemoryBytes),
+        static_cast<uint64_t>(memoryThresholdBytes),
+        lowMemory == JNI_TRUE ? 1u : 0u,
+        lowRamDevice == JNI_TRUE ? 1u : 0u);
+}
+
 
 extern "C" JNIEXPORT void JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setRustShellPaused(

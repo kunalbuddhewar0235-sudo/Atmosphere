@@ -2067,6 +2067,169 @@ pub unsafe extern "C" fn peanuts_verify_title_readiness_xci_owned_fd(
     }
 }
 
+
+fn inspect_verified_package_cnmt_json(
+    source: &FileSource,
+    is_xci: bool,
+    prod_keys: &[u8],
+    title_keys: Option<&[u8]>,
+) -> String {
+    let verified = if is_xci {
+        crate::metadata_nca_loader::discover_verified_cnmt_from_xci_package(
+            source, prod_keys, title_keys, 0,
+        )
+    } else {
+        crate::metadata_nca_loader::discover_verified_cnmt_from_pfs0_package(
+            source, prod_keys, title_keys, 0,
+        )
+    };
+    let cnmt = match verified {
+        Ok(cnmt) => cnmt,
+        Err(_) => {
+            return "{\"ok\":false,\"stage\":\"metadataNcaOrCnmt\",\"errorCode\":-20}".to_owned();
+        }
+    };
+    if cnmt.extended_metadata_status() != crate::cnmt_extended_header::OK {
+        return format!(
+            "{{\"ok\":false,\"stage\":\"cnmtExtendedHeader\",\"errorCode\":{}}}",
+            cnmt.extended_metadata_status(),
+        );
+    }
+    let extended = cnmt.extended_metadata();
+    let matched = match crate::title_catalog::match_verified_cnmt_metadata(
+        cnmt.summary(),
+        extended,
+        None,
+    ) {
+        Ok(matched) => matched,
+        Err(_) => {
+            return "{\"ok\":false,\"stage\":\"cnmtParentIdentity\",\"errorCode\":-21}".to_owned();
+        }
+    };
+    let kind = match matched.kind {
+        crate::title_catalog::TitleContentKind::BaseGame => "BASE",
+        crate::title_catalog::TitleContentKind::Update => "UPDATE",
+        crate::title_catalog::TitleContentKind::Dlc => "DLC",
+    };
+    let dlc_index = crate::title_catalog::dlc_index(matched.cnmt_title_id)
+        .map_or_else(|| "null".to_owned(), |index| index.to_string());
+    format!(
+        "{{\"ok\":true,\"stage\":\"verifiedCnmt\",\"titleId\":\"{:016x}\",\"baseApplicationId\":\"{:016x}\",\"version\":{},\"kind\":\"{}\",\"contentMetaType\":{},\"applicationId\":\"{:016x}\",\"patchId\":\"{:016x}\",\"dataPatchId\":\"{:016x}\",\"dlcIndex\":{},\"trailingDigestPresent\":{},\"trailingDigestVerified\":{}}}",
+        matched.cnmt_title_id,
+        matched.base_application_id,
+        matched.version,
+        kind,
+        cnmt.summary().content_meta_type,
+        extended.application_id,
+        extended.patch_id,
+        extended.data_patch_id,
+        dlc_index,
+        cnmt.summary().trailing_digest_present != 0,
+        cnmt.summary().trailing_digest_verified != 0,
+    )
+}
+
+unsafe fn inspect_verified_package_cnmt_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+    is_xci: bool,
+) -> i32 {
+    if !out_len.is_null() {
+        unsafe { out_len.write(0) };
+    }
+    if owned_fd < 0 {
+        return TITLE_SESSION_INVALID_FD;
+    }
+    let file = unsafe { File::from_raw_fd(owned_fd) };
+    if output.is_null()
+        || output_capacity == 0
+        || out_len.is_null()
+        || prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+    {
+        drop(file);
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+    let source = match FileSource::from_file(file) {
+        Ok(source) => source,
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let json = inspect_verified_package_cnmt_json(
+        &source,
+        is_xci,
+        prod_key_bytes,
+        title_key_bytes,
+    );
+    let bytes = json.as_bytes();
+    if bytes.len() > output_capacity {
+        unsafe { out_len.write(bytes.len()) };
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+        out_len.write(bytes.len());
+    }
+    TITLE_SESSION_OK
+}
+
+/// Authenticate a package's metadata NCA and return binary CNMT identity.
+/// This is a bounded folder-index operation; it does not load Program NCA or
+/// hash the complete package payload.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_inspect_verified_cnmt_pfs0_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe {
+        inspect_verified_package_cnmt_owned_fd(
+            owned_fd, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            output, output_capacity, out_len, false,
+        )
+    }
+}
+
+/// XCI counterpart of the verified CNMT package inspection entry point.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_inspect_verified_cnmt_xci_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe {
+        inspect_verified_package_cnmt_owned_fd(
+            owned_fd, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            output, output_capacity, out_len, true,
+        )
+    }
+}
+
 /// Add a per-title GPU virtual-address region.
 #[no_mangle]
 /// # Safety

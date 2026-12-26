@@ -49,6 +49,7 @@ struct Allocation {
 struct State {
     budget_bytes: u64,
     soft_limit_bytes: u64,
+    soft_limit_percent: u32,
     used_bytes: u64,
     next_touch: u64,
     // Zero is the exhausted sentinel. IDs are never wrapped or reused.
@@ -72,6 +73,7 @@ impl VramManager {
             state: Mutex::new(State {
                 budget_bytes,
                 soft_limit_bytes,
+                soft_limit_percent,
                 used_bytes: 0,
                 next_touch: 1,
                 next_allocation_id: 1,
@@ -84,6 +86,21 @@ impl VramManager {
         Self::new(DEFAULT_VRAM_BUDGET_BYTES, DEFAULT_SOFT_LIMIT_PERCENT)
             .expect("validated default VRAM manager configuration")
     }
+
+    /// Reconfigure the hard budget without invalidating live allocations.
+    /// A reduced limit bottoms out at current use, blocking new allocations until
+    /// fence-safe cache retirement brings usage below the requested ceiling.
+    /// A zero request therefore closes the allocator to new allocations.
+    pub fn set_budget_bytes(&self, requested_bytes: u64) -> u64 {
+        let mut state = self.lock();
+        let applied = requested_bytes.max(state.used_bytes);
+        state.budget_bytes = applied;
+        state.soft_limit_bytes = applied
+            .saturating_mul(u64::from(state.soft_limit_percent))
+            / 100;
+        applied
+    }
+
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -676,6 +693,21 @@ mod tests {
         assert!(!unique.contains(&0));
         assert_eq!(unique.first(), Some(&1));
         assert_eq!(unique.last(), Some(&4096));
+    }
+
+    #[test]
+    fn dynamic_budget_shrink_never_revokes_live_allocations() {
+        let manager = VramManager::new(100, 80).unwrap();
+        assert_eq!(manager.track(1, 60, 0, false), STATUS_OK);
+        assert_eq!(manager.set_budget_bytes(20), 60);
+        let stats = manager.stats();
+        assert_eq!(stats.budget_bytes, 60);
+        assert_eq!(stats.used_bytes, 60);
+        assert_eq!(stats.soft_limit_bytes, 48);
+        assert_eq!(manager.track(2, 1, 0, false), STATUS_HARD_CAP_EXCEEDED);
+        assert_eq!(manager.forget(1), STATUS_OK);
+        assert_eq!(manager.set_budget_bytes(20), 20);
+        assert_eq!(manager.track(2, 20, 0, false), STATUS_OK);
     }
 
     #[test]
