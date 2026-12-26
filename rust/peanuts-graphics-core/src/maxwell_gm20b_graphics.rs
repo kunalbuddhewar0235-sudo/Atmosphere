@@ -762,7 +762,7 @@ fn is_plain_nop(raw: u64) -> bool {
 
 enum RawGm20bItem {
     Ssy { slot_index: usize, target_pc: i64 },
-    Sync { slot_index: usize },
+    Sync,
     Bra { slot_index: usize, guard: Gm20bPredRef, target_pc: i64 },
 }
 
@@ -984,7 +984,7 @@ fn lower_cfg_slice(
                 out.push(op);
                 i += 1;
             }
-            ResolvedCfgItem::Ssy { .. } | ResolvedCfgItem::Sync { .. } => {
+            ResolvedCfgItem::Ssy { .. } | ResolvedCfgItem::Sync => {
                 i += 1;
             }
             ResolvedCfgItem::Bra {
@@ -1119,7 +1119,7 @@ fn lower_structured_cfg(
                         detail: "sync_target_mismatch",
                     });
                 }
-                resolved.push(ResolvedCfgItem::Sync { slot_index });
+                resolved.push(ResolvedCfgItem::Sync);
             }
             Err(RawGm20bItem::Bra {
                 slot_index,
