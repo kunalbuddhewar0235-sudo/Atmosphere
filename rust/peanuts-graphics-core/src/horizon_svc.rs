@@ -30,6 +30,7 @@ pub enum HorizonSvcId {
     SetMemoryAttribute = 0x03,
     MapMemory = 0x04,
     UnmapMemory = 0x05,
+    QueryMemory = 0x06,
     ExitProcess = 0x07,
     CreateThread = 0x08,
     StartThread = 0x09,
@@ -61,6 +62,7 @@ pub enum HorizonMemorySvcResult {
     LimitReached = (132 << 9) | 1,
     InvalidMemoryRegion = (110 << 9) | 1,
     InvalidNewMemoryPermission = (108 << 9) | 1,
+    InvalidPointer = (115 << 9) | 1,
 }
 
 /// Guest result values mirror GuestThreadSvcAbi::Result in
@@ -637,6 +639,8 @@ pub fn abi_self_check() -> bool {
         && HorizonSvcId::SetMemoryAttribute as u32 == 0x03
         && HorizonSvcId::MapMemory as u32 == 0x04
         && HorizonSvcId::UnmapMemory as u32 == 0x05
+        && HorizonSvcId::QueryMemory as u32 == 0x06
+        && HorizonMemorySvcResult::InvalidPointer as u32 == 0xE601
         && HorizonMemorySvcResult::InvalidMemoryRegion as u32 == 0xDC01
         && HorizonMemorySvcResult::InvalidSize as u32 == 0xCA01
         && HorizonMemorySvcResult::InvalidAddress as u32 == 0xCC01
