@@ -383,8 +383,7 @@ impl<'a> NcaVerifiedDataSource<'a> {
             return Err(NcaFsHeaderError::DataRegionOutOfBounds);
         }
 
-        let expected_blocks = metadata.data_region.size / u64::from(metadata.hash_block_size)
-            + u64::from(metadata.data_region.size % u64::from(metadata.hash_block_size) != 0);
+        let expected_blocks = metadata.data_region.size.div_ceil(u64::from(metadata.hash_block_size));
         if expected_blocks != integrity.blocks_verified {
             return Err(NcaFsHeaderError::IntegrityNotVerified);
         }
