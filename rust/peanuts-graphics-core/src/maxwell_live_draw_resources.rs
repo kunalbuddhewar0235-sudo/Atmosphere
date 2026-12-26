@@ -11,6 +11,10 @@
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use std::sync::Arc;
+use crate::memory_pools::{
+    reserve_active_memory_pool, resize_active_memory_pool_lease,
+    MemoryPoolError, MemoryPoolKind, MemoryPoolLease,
+};
 use crate::maxwell_command_processor::MaxwellDrawEvent;
 use crate::maxwell_render_target::{
     read_guest_render_target_memory, translate_render_targets,
@@ -41,7 +45,8 @@ pub const GM20B_BUNDLE_BYTES: usize = 32;
 /// Maximum live textures staged per single draw event.
 pub const MAX_LIVE_TEXTURES_PER_DRAW: usize = 16;
 /// Maximum unique guest target snapshots staged for one GPFIFO submission batch.
-pub const MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES: usize =
+    crate::memory_pools::RENDERER_STAGING_RESERVE_BYTES as usize;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveDrawResourceError<E> {
@@ -67,6 +72,8 @@ pub enum LiveDrawResourceError<E> {
     RenderTargetTranslation(RenderTargetTranslationError),
     RenderTargetMemory(GuestRenderTargetMemoryError<E>),
     RenderTargetSnapshotBudgetExceeded,
+    DrawStagingBudgetExceeded,
+    MemoryPool(MemoryPoolError),
     GuestMemoryChanged,
     ArithmeticOverflow,
     GuestMemory(E),
@@ -130,6 +137,7 @@ struct GuestRenderTargetSnapshotCacheEntry {
 pub struct GuestRenderTargetSnapshotCache {
     entries: Vec<GuestRenderTargetSnapshotCacheEntry>,
     total_bytes: usize,
+    pool_lease: Option<MemoryPoolLease>,
 }
 
 impl GuestRenderTargetSnapshotCache {
@@ -224,11 +232,26 @@ impl GuestRenderTargetSnapshotCache {
         description: &GuestRenderTargetDescription,
         reader: &R,
     ) -> Result<Arc<GuestRenderTargetMemorySnapshot>, LiveDrawResourceError<R::Error>> {
+        // Rebind accounting after Android can disable/re-enable the process
+        // pool manager while this per-submission cache remains alive.
+        resize_active_memory_pool_lease(
+            &mut self.pool_lease,
+            MemoryPoolKind::Application,
+            self.total_bytes as u64,
+        ).map_err(LiveDrawResourceError::MemoryPool)?;
         let key = Self::key_for_description(description, reader)?;
         if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
             return Ok(Arc::clone(&entry.snapshot));
         }
 
+        // Reserve the maximum supported snapshot envelope before allocating
+        // color/depth copies. The RAII reservation is shrunk to actual bytes below.
+        let snapshot_reservation = MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES as u64;
+        resize_active_memory_pool_lease(
+            &mut self.pool_lease,
+            MemoryPoolKind::Application,
+            self.total_bytes as u64 + snapshot_reservation,
+        ).map_err(LiveDrawResourceError::MemoryPool)?;
         let snapshot = read_guest_render_target_memory(description, reader)
             .map_err(LiveDrawResourceError::RenderTargetMemory)?;
         let actual_key = Self::key_for_snapshot(reader.session_identity(), &snapshot);
@@ -248,6 +271,11 @@ impl GuestRenderTargetSnapshotCache {
         let next_total = self.total_bytes.checked_add(byte_len)
             .filter(|total| *total <= MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES)
             .ok_or(LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
+        resize_active_memory_pool_lease(
+            &mut self.pool_lease,
+            MemoryPoolKind::Application,
+            next_total as u64,
+        ).map_err(LiveDrawResourceError::MemoryPool)?;
         self.entries.try_reserve(1)
             .map_err(|_| LiveDrawResourceError::RenderTargetSnapshotBudgetExceeded)?;
         let snapshot = Arc::new(snapshot);
@@ -271,6 +299,8 @@ pub struct StagedGuestDrawResources {
     pub depth_state: Option<GraphicsPipelineDepthState>,
     pub stencil_state: Option<GraphicsPipelineStencilState>,
     pub raster_state: Option<GraphicsPipelineRasterState>,
+    /// Retains Application-pool accounting with this staged draw and its clones.
+    _pool_lease: Option<Arc<MemoryPoolLease>>,
 }
 
 /// A contiguous range of guest draws that bind the same captured render target.
@@ -561,6 +591,10 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
     let (vs_id, vs_addr) = vs_va.ok_or(LiveDrawResourceError::MissingVertexShaderStage)?;
     let (fs_id, fs_addr) = fs_va.ok_or(LiveDrawResourceError::MissingFragmentShaderStage)?;
 
+    let _shader_compile_scratch_lease = reserve_active_memory_pool(
+        MemoryPoolKind::System,
+        (2 * MAX_GUEST_SHADER_CODE_BYTES) as u64,
+    ).map_err(LiveDrawResourceError::MemoryPool)?;
     let vs_bytes = read_gm20b_shader_program(reader, vs_id, vs_addr)?;
     let fs_bytes = read_gm20b_shader_program(reader, fs_id, fs_addr)?;
     let shaders = CompiledGuestGraphicsShaderPair::from_gm20b_programs(&vs_bytes, &fs_bytes)
@@ -732,6 +766,34 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
         .transpose()
         .map_err(LiveDrawResourceError::RasterState)?;
 
+    // Charge persistent CPU staging to the same Application envelope as guest
+    // pages, Vulkan buffers and sampled-image allocations. Cloned draw records
+    // share the single lease until the final batch reference is retired.
+    let mut staged_bytes = shaders.vertex_spirv.words().len()
+        .checked_mul(core::mem::size_of::<u32>())
+        .and_then(|bytes| bytes.checked_add(
+            shaders.fragment_spirv.words().len() * core::mem::size_of::<u32>()
+        ))
+        .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
+    for buffer in &constant_buffers {
+        staged_bytes = staged_bytes.checked_add(buffer.bytes.len())
+            .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
+    }
+    for texture in &textures {
+        staged_bytes = staged_bytes.checked_add(texture.guest_bytes.len())
+            .ok_or(LiveDrawResourceError::DrawStagingBudgetExceeded)?;
+    }
+    if staged_bytes > MAX_BATCH_GUEST_RENDER_TARGET_SNAPSHOT_BYTES {
+        return Err(LiveDrawResourceError::DrawStagingBudgetExceeded);
+    }
+    let staged_pool_lease = if staged_bytes == 0 {
+        None
+    } else {
+        reserve_active_memory_pool(MemoryPoolKind::Application, staged_bytes as u64)
+            .map_err(LiveDrawResourceError::MemoryPool)?
+            .map(Arc::new)
+    };
+
     Ok(Some(StagedGuestDrawResources {
         session_identity: reader.session_identity(),
         shaders,
@@ -741,6 +803,7 @@ pub fn stage_guest_draw_resources_with_cache<R: GuestGpuMemoryReader>(
         depth_state,
         stencil_state,
         raster_state,
+        _pool_lease: staged_pool_lease,
     }))
 }
 

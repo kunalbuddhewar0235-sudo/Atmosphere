@@ -16,7 +16,11 @@ use crate::maxwell_texture_desc::{
 };
 use ash::{vk, Device};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use crate::memory_pools::{
+    reserve_active_memory_pool, resize_active_memory_pool_lease,
+    MemoryPoolKind, MemoryPoolLease,
+};
 
 /// Tegra X1 Group of Bytes (GOB) width in bytes.
 pub const TEGRA_GOB_WIDTH_BYTES: usize = 64;
@@ -95,6 +99,7 @@ pub enum TextureUploadError {
     TextureCacheFull,
     SamplerCacheFull,
     InvalidTextureCacheIdentity,
+    MemoryPool(crate::memory_pools::MemoryPoolError),
 }
 
 impl From<vk::Result> for TextureUploadError {
@@ -1120,6 +1125,8 @@ struct OwnedGuestImage {
     format: vk::Format,
     mip_levels: u32,
     allocation_size: u64,
+    /// Application-pool charge follows the VkImage until its final draw lease drops.
+    _pool_lease: Mutex<Option<MemoryPoolLease>>,
 }
 
 impl Drop for OwnedGuestImage {
@@ -1187,7 +1194,6 @@ pub struct VulkanTextureCache {
     image_lru: VecDeque<GuestTextureImageCacheKey>,
     total_image_allocation_bytes: u64,
     samplers: BTreeMap<[u32; 8], OwnedGuestSampler>,
-    scratch_linear: Vec<u8>,
 }
 
 impl VulkanTextureCache {
@@ -1212,7 +1218,6 @@ impl VulkanTextureCache {
             image_lru: VecDeque::new(),
             total_image_allocation_bytes: 0,
             samplers: BTreeMap::new(),
-            scratch_linear: Vec::new(),
         })
     }
 
@@ -1289,6 +1294,12 @@ impl VulkanTextureCache {
             content_revision,
         };
         if let Some(existing) = self.images.get(&key) {
+            resize_active_memory_pool_lease(
+                &mut existing._pool_lease.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                MemoryPoolKind::Application,
+                existing.allocation_size,
+            ).map_err(TextureUploadError::MemoryPool)?;
             let lease = GuestTextureImageLease { image: Arc::clone(existing) };
             let result = (lease, existing.format, existing.mip_levels);
             self.image_lru.retain(|cached| *cached != key);
@@ -1297,12 +1308,29 @@ impl VulkanTextureCache {
         }
         let tic = MaxwellTicDescriptor::parse_words(&tic_words)
             .map_err(|_| TextureUploadError::InvalidBlockDimensions)?;
+        // Guest texture staging is a transient Application-pool allocation.
+        // Its lease is local to this upload and is returned on every exit path.
+        let mut scratch_pool_lease = reserve_active_memory_pool(
+            MemoryPoolKind::Application,
+            source_len,
+        ).map_err(TextureUploadError::MemoryPool)?;
+        let scratch_capacity = usize::try_from(source_len)
+            .map_err(|_| TextureUploadError::UploadBudgetExceeded)?;
+        let mut scratch_linear = Vec::new();
+        scratch_linear.try_reserve_exact(scratch_capacity)
+            .map_err(|_| TextureUploadError::UploadBudgetExceeded)?;
         let (info, regions) = prepare_tic_2d_mipchain_upload(
             &tic,
             guest_bytes,
             &self.caps,
-            &mut self.scratch_linear,
+            &mut scratch_linear,
         )?;
+        resize_active_memory_pool_lease(
+            &mut scratch_pool_lease,
+            MemoryPoolKind::Application,
+            u64::try_from(scratch_linear.capacity())
+                .map_err(|_| TextureUploadError::UploadBudgetExceeded)?,
+        ).map_err(TextureUploadError::MemoryPool)?;
         let mip_levels = regions.len() as u32;
         let aspect_mask = if info.is_depth {
             vk::ImageAspectFlags::DEPTH
@@ -1311,7 +1339,7 @@ impl VulkanTextureCache {
         };
 
         // Allocate temporary HOST_VISIBLE staging buffer.
-        let staging_size = self.scratch_linear.len() as u64;
+        let staging_size = scratch_linear.len() as u64;
         let buf_info = vk::BufferCreateInfo::default()
             .size(staging_size)
             .usage(vk::BufferUsageFlags::TRANSFER_SRC)
@@ -1325,6 +1353,16 @@ impl VulkanTextureCache {
         ) else {
             unsafe { self.device.destroy_buffer(staging_buf, None); }
             return Err(TextureUploadError::NoCompatibleMemoryType);
+        };
+        let staging_pool_lease = match reserve_active_memory_pool(
+            MemoryPoolKind::Application,
+            buf_reqs.size,
+        ) {
+            Ok(lease) => lease,
+            Err(error) => {
+                unsafe { self.device.destroy_buffer(staging_buf, None); }
+                return Err(TextureUploadError::MemoryPool(error));
+            }
         };
         let buf_alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(buf_reqs.size)
@@ -1343,9 +1381,9 @@ impl VulkanTextureCache {
                     .device
                     .map_memory(staging_mem, 0, staging_size, vk::MemoryMapFlags::empty())?;
                 core::ptr::copy_nonoverlapping(
-                    self.scratch_linear.as_ptr(),
+                    scratch_linear.as_ptr(),
                     mapped.cast::<u8>(),
-                    self.scratch_linear.len(),
+                    scratch_linear.len(),
                 );
                 self.device.unmap_memory(staging_mem);
             }
@@ -1377,6 +1415,10 @@ impl VulkanTextureCache {
             let img_alloc = vk::MemoryAllocateInfo::default()
                 .allocation_size(img_reqs.size)
                 .memory_type_index(img_mem_type);
+            let image_pool_lease = reserve_active_memory_pool(
+                MemoryPoolKind::Application,
+                img_reqs.size,
+            ).map_err(TextureUploadError::MemoryPool)?;
             let image_mem = match unsafe { self.device.allocate_memory(&img_alloc, None) } {
                 Ok(m) => m,
                 Err(e) => {
@@ -1521,6 +1563,7 @@ impl VulkanTextureCache {
             format: info.vk_format,
             mip_levels,
             allocation_size,
+            _pool_lease: Mutex::new(image_pool_lease),
         });
         if allocation_size > MAX_CACHED_GUEST_TEXTURE_ALLOCATION_BYTES {
             drop(owned);
