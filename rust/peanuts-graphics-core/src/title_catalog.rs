@@ -360,6 +360,22 @@ pub fn build_verified_title_library(
     groups: Vec<VerifiedGroupedBaseTitle>,
     control_metadata: impl IntoIterator<Item = crate::nacp::ExtractedControlLibraryMetadata>,
 ) -> Vec<VerifiedTitleLibraryEntry> {
+    if groups.is_empty() { return Vec::new(); }
+    let output_reserve = match groups.len()
+        .checked_mul(core::mem::size_of::<VerifiedTitleLibraryEntry>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+    {
+        Some(bytes) if bytes > 0 => bytes,
+        _ => return Vec::new(),
+    };
+    // Reserve the output vector and grow the metadata-map allowance before
+    // inserting each new title key. This covers temporary BTreeMap nodes and
+    // then contracts to the retained output-vector capacity.
+    let mut pool_lease = match reserve_active_memory_pool(MemoryPoolKind::System, output_reserve) {
+        Ok(lease) => lease,
+        Err(_) => return Vec::new(),
+    };
+    let mut metadata_map_reserve = 0u64;
     let mut by_title_id = BTreeMap::new();
     for metadata in control_metadata {
         let should_replace = by_title_id.get(&metadata.title_id)
@@ -368,6 +384,25 @@ pub fn build_verified_title_library(
             })
             .unwrap_or(true);
         if should_replace {
+            if !by_title_id.contains_key(&metadata.title_id) {
+                metadata_map_reserve = match metadata_map_reserve.checked_add(
+                    (core::mem::size_of::<(u64, crate::nacp::ExtractedControlLibraryMetadata)>() + 96) as u64
+                ) {
+                    Some(bytes) => bytes,
+                    None => return Vec::new(),
+                };
+                let total_reserve = match output_reserve.checked_add(metadata_map_reserve) {
+                    Some(bytes) => bytes,
+                    None => return Vec::new(),
+                };
+                if resize_active_memory_pool_lease(
+                    &mut pool_lease,
+                    MemoryPoolKind::System,
+                    total_reserve,
+                ).is_err() {
+                    return Vec::new();
+                }
+            }
             by_title_id.insert(metadata.title_id, metadata);
         }
     }
@@ -384,11 +419,16 @@ pub fn build_verified_title_library(
         .checked_mul(core::mem::size_of::<VerifiedTitleLibraryEntry>())
         .and_then(|bytes| u64::try_from(bytes).ok())
         .unwrap_or(u64::MAX);
-    if retained_bytes > 0 {
-        if let Ok(Some(lease)) = reserve_active_memory_pool(MemoryPoolKind::System, retained_bytes) {
-            let shared = Arc::new(lease);
-            for entry in &mut output { entry._pool_lease = Some(shared.clone()); }
-        }
+    if resize_active_memory_pool_lease(
+        &mut pool_lease,
+        MemoryPoolKind::System,
+        retained_bytes,
+    ).is_err() {
+        return Vec::new();
+    }
+    let shared_lease = pool_lease.map(Arc::new);
+    for entry in &mut output {
+        entry._pool_lease = shared_lease.clone();
     }
     output
 }
@@ -641,7 +681,9 @@ mod tests {
             publisher: "Publisher".to_owned(),
             display_version: "1.0".to_owned(),
             language: crate::nacp::NacpLanguage::AmericanEnglish,
-            icon_bytes: vec![0x89, b'P', b'N', b'G'],
+            icon_bytes: Arc::new(vec![0x89, b'P', b'N', b'G']),
+            _icon_pool_lease: None,
+            _metadata_pool_lease: None,
         };
         let current = crate::nacp::ExtractedControlLibraryMetadata {
             title_id: base,
@@ -650,7 +692,9 @@ mod tests {
             publisher: "Studio".to_owned(),
             display_version: "1.1".to_owned(),
             language: crate::nacp::NacpLanguage::AmericanEnglish,
-            icon_bytes: vec![0x89, b'P', b'N', b'G', 1],
+            icon_bytes: Arc::new(vec![0x89, b'P', b'N', b'G', 1]),
+            _icon_pool_lease: None,
+            _metadata_pool_lease: None,
         };
         let library = build_verified_title_library(groups, [stale, current]);
         assert_eq!(library.len(), 1);

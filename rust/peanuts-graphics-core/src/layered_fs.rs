@@ -139,6 +139,11 @@ impl LayeredFileSystem {
             let entries = layer.read_directory(&path)?.ok_or(LayeredFsError::Io)?;
             for entry in entries {
                 validate_entry_name(&entry.name)?;
+                if !merged.contains_key(&entry.name)
+                    && merged.len() >= crate::romfs::MAX_ROMFS_TRAVERSAL_STEPS
+                {
+                    return Err(LayeredFsError::ReadTooLarge);
+                }
                 match merged.get(&entry.name) {
                     None => {
                         let entry_charge = u64::try_from(
@@ -335,6 +340,9 @@ impl ReadOnlyLayer for DirectoryReadOnlyLayer {
             let kind = item.file_type().map_err(|_| LayeredFsError::Io)?;
             if kind.is_symlink() || (!kind.is_file() && !kind.is_dir()) { continue; }
             let Some(name) = item.file_name().to_str().map(str::to_owned) else { continue; };
+            if output.len() >= crate::romfs::MAX_ROMFS_TRAVERSAL_STEPS {
+                return Err(LayeredFsError::ReadTooLarge);
+            }
             validate_entry_name(&name)?;
             let file_size = if kind.is_file() {
                 item.metadata().map_err(|_| LayeredFsError::Io)?.len()
