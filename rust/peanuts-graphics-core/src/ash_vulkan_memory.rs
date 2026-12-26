@@ -12,12 +12,118 @@
 
 use ash::{vk, Device};
 use ash::vk::Handle;
+use core::ops::Deref;
 use core::ptr::NonNull;
+use std::alloc::{alloc, dealloc, Layout};
 use std::convert::TryFrom;
+use std::ptr;
+use std::sync::atomic::{fence, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::tegra_gpu_address_space::{GpuAddressSpaceError, TegraGpuAddressSpace};
 use crate::tegra_gpu_memory::{GpuMemoryBackend, TegraGpuMemoryManager};
+
+/// Fallibly allocated shared ownership for Vulkan memory blocks.
+struct FallibleArcInner<T> {
+    strong: AtomicUsize,
+    value: T,
+}
+
+struct FallibleArc<T> {
+    pointer: NonNull<FallibleArcInner<T>>,
+}
+
+impl<T> FallibleArc<T> {
+    fn try_new(value: T) -> Result<Self, T> {
+        Self::try_new_with(value, |layout| unsafe { alloc(layout) })
+    }
+
+    fn try_new_with(
+        value: T,
+        allocate: impl FnOnce(Layout) -> *mut u8,
+    ) -> Result<Self, T> {
+        let layout = Layout::new::<FallibleArcInner<T>>();
+        let Some(pointer) = NonNull::new(allocate(layout).cast::<FallibleArcInner<T>>()) else {
+            return Err(value);
+        };
+        unsafe {
+            pointer.as_ptr().write(FallibleArcInner {
+                strong: AtomicUsize::new(1),
+                value,
+            });
+        }
+        Ok(Self { pointer })
+    }
+
+    fn get_mut(&mut self) -> Option<&mut T> {
+        let inner = unsafe { self.pointer.as_ref() };
+        if inner.strong.load(Ordering::Acquire) != 1 {
+            return None;
+        }
+        // SAFETY: the count is one, and &mut self prevents cloning this handle.
+        Some(unsafe { &mut self.pointer.as_mut().value })
+    }
+
+    fn ptr_eq(left: &Self, right: &Self) -> bool {
+        left.pointer == right.pointer
+    }
+
+    #[cfg(test)]
+    fn strong_count(&self) -> usize {
+        unsafe { self.pointer.as_ref().strong.load(Ordering::Acquire) }
+    }
+}
+
+impl<T> Clone for FallibleArc<T> {
+    fn clone(&self) -> Self {
+        let strong = unsafe { &self.pointer.as_ref().strong };
+        let mut current = strong.load(Ordering::Relaxed);
+        loop {
+            if current >= isize::MAX as usize {
+                std::process::abort();
+            }
+            match strong.compare_exchange_weak(
+                current, current + 1, Ordering::Relaxed, Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        Self { pointer: self.pointer }
+    }
+}
+
+impl<T> Deref for FallibleArc<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: a live strong owner keeps the allocation alive.
+        unsafe { &self.pointer.as_ref().value }
+    }
+}
+
+impl<T> Drop for FallibleArc<T> {
+    fn drop(&mut self) {
+        let previous = unsafe {
+            self.pointer.as_ref().strong.fetch_sub(1, Ordering::Release)
+        };
+        if previous == 1 {
+            fence(Ordering::Acquire);
+            unsafe {
+                ptr::drop_in_place(self.pointer.as_ptr());
+                dealloc(
+                    self.pointer.as_ptr().cast::<u8>(),
+                    Layout::new::<FallibleArcInner<T>>(),
+                );
+            }
+        }
+    }
+}
+
+// SAFETY: shared access to T is immutable; get_mut requires unique ownership.
+unsafe impl<T: Send + Sync> Send for FallibleArc<T> {}
+unsafe impl<T: Send + Sync> Sync for FallibleArc<T> {}
+
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AshVulkanMemoryError {
@@ -422,7 +528,7 @@ impl Drop for VulkanMemoryBlock {
 pub struct AshVulkanBufferBacking {
     device_gate: Arc<Mutex<()>>,
     buffer: vk::Buffer,
-    block: Arc<VulkanMemoryBlock>,
+    block: FallibleArc<VulkanMemoryBlock>,
     memory_offset: u64,
     logical_size: u64,
     allocation_size: u64,
@@ -532,18 +638,18 @@ pub struct AshVulkanBufferMemoryBackend {
     non_coherent_atom_size: u64,
     config: VulkanBufferMemoryConfig,
     pool_max_bytes: u64,
-    pool_blocks: Mutex<Vec<Arc<VulkanMemoryBlock>>>,
+    pool_blocks: Mutex<Vec<FallibleArc<VulkanMemoryBlock>>>,
 }
 
 fn trim_idle_pool_entry<T>(
-    pool: &mut Vec<Arc<T>>,
-    block: &Arc<T>,
+    pool: &mut Vec<FallibleArc<T>>,
+    block: &FallibleArc<T>,
     is_completely_free: impl FnOnce(&T) -> bool,
 ) -> bool {
     if !is_completely_free(block.as_ref()) {
     return false;
     }
-    let Some(index) = pool.iter().position(|candidate| Arc::ptr_eq(candidate, block)) else {
+    let Some(index) = pool.iter().position(|candidate| FallibleArc::ptr_eq(candidate, block)) else {
     return false;
     };
     pool.remove(index);
@@ -557,16 +663,16 @@ impl AshVulkanBufferMemoryBackend {
         choice: MemoryTypeChoice,
         allocation_size: u64,
         dedicated_buffer: Option<vk::Buffer>,
-    ) -> Result<Arc<VulkanMemoryBlock>, AshVulkanMemoryError> {
+    ) -> Result<FallibleArc<VulkanMemoryBlock>, AshVulkanMemoryError> {
         if allocation_size == 0 {
             return Err(AshVulkanMemoryError::InvalidAllocation);
         }
 
-        // All recoverable host metadata growth occurs before the Vulkan
-        // allocation. Arc allocation itself uses Rust's infallible global
-        // allocator API, so create its shell before acquiring driver memory.
+        // Allocate the shared block shell fallibly before asking Vulkan for
+        // device memory. OOM returns MetadataAllocationFailure without any
+        // Vulkan handle having been acquired.
         let free_ranges = VulkanFreeRangeAllocator::try_new(allocation_size)?;
-        let mut block = Arc::new(VulkanMemoryBlock {
+        let mut block = FallibleArc::try_new(VulkanMemoryBlock {
             device: Arc::clone(&self.device),
             device_gate: Arc::clone(&self.device_gate),
             memory: vk::DeviceMemory::null(),
@@ -576,7 +682,7 @@ impl AshVulkanBufferMemoryBackend {
             memory_type_index: choice.index,
             memory_properties: choice.properties,
             free_ranges: Mutex::new(free_ranges),
-        });
+        }).map_err(|_| AshVulkanMemoryError::MetadataAllocationFailure)?;
 
         let _device = lock_recover(&self.device_gate);
         let memory = match dedicated_buffer {
@@ -623,8 +729,8 @@ impl AshVulkanBufferMemoryBackend {
             }
         };
 
-        let Some(block_mut) = Arc::get_mut(&mut block) else {
-            // This is not expected for a newly-created Arc, but keep the Vulkan
+        let Some(block_mut) = block.get_mut() else {
+            // This is not expected for a newly-created owner, but keep the Vulkan
             // allocation transactional if ownership assumptions ever change.
             unsafe {
                 self.device.unmap_memory(memory);
@@ -643,7 +749,7 @@ impl AshVulkanBufferMemoryBackend {
     /// acquired before inspecting its free ranges, matching allocation's
     /// pool -> range lock order and preventing a concurrent allocation from
     /// reusing the block between the empty check and removal.
-    fn trim_idle_pool_block(&self, block: &Arc<VulkanMemoryBlock>) {
+    fn trim_idle_pool_block(&self, block: &FallibleArc<VulkanMemoryBlock>) {
         let mut pool = lock_recover(&self.pool_blocks);
         let _ = trim_idle_pool_entry(
             &mut pool,
@@ -657,7 +763,7 @@ impl AshVulkanBufferMemoryBackend {
         choice: MemoryTypeChoice,
         reserved_size: u64,
         alignment: u64,
-    ) -> Result<(Arc<VulkanMemoryBlock>, u64), AshVulkanMemoryError> {
+    ) -> Result<(FallibleArc<VulkanMemoryBlock>, u64), AshVulkanMemoryError> {
         if reserved_size == 0 || alignment == 0 {
             return Err(AshVulkanMemoryError::InvalidAllocation);
         }
@@ -665,7 +771,7 @@ impl AshVulkanBufferMemoryBackend {
         for block in pool.iter() {
             if block.memory_type_index == choice.index {
                 if let Some(offset) = block.try_allocate_range(reserved_size, alignment)? {
-                    return Ok((Arc::clone(block), offset));
+                    return Ok((FallibleArc::clone(block), offset));
                 }
             }
         }
@@ -690,7 +796,7 @@ impl AshVulkanBufferMemoryBackend {
             let Some(offset) = block.try_allocate_range(reserved_size, alignment)? else {
                 return Err(AshVulkanMemoryError::InvalidAllocation);
             };
-            pool.push(Arc::clone(&block));
+            pool.push(FallibleArc::clone(&block));
             return Ok((block, offset));
         }
 
@@ -944,7 +1050,7 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         })
     }
     fn release(&self, backing: Self::Backing) {
-        let block = Arc::clone(&backing.block);
+        let block = FallibleArc::clone(&backing.block);
         drop(backing);
         self.trim_idle_pool_block(&block);
     }
@@ -1343,10 +1449,63 @@ mod tests {
     }
 
     #[test]
+    fn fallible_owner_returns_value_when_control_block_allocation_fails() {
+        use core::sync::atomic::AtomicBool;
+        struct DropProbe<'a>(&'a AtomicBool);
+        impl Drop for DropProbe<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+        }
+        let dropped = AtomicBool::new(false);
+        let failed = FallibleArc::try_new_with(
+            DropProbe(&dropped), |_layout| core::ptr::null_mut(),
+        );
+        let value = match failed {
+            Ok(_) => panic!("injected allocator failure unexpectedly succeeded"),
+            Err(value) => value,
+        };
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(value);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fallible_owner_clone_and_drop_preserve_single_final_destructor() {
+        use std::sync::atomic::AtomicUsize;
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let first = match FallibleArc::try_new(DropCounter(Arc::clone(&drops))) {
+            Ok(value) => value,
+            Err(_) => panic!("FallibleArc allocation failed"),
+        };
+        assert_eq!(first.strong_count(), 1);
+        let second = FallibleArc::clone(&first);
+        assert_eq!(first.strong_count(), 2);
+        drop(first);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(second);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fallible_owner_exposes_mutability_only_when_uniquely_owned() {
+        let mut first = match FallibleArc::try_new(7u32) {
+            Ok(value) => value,
+            Err(_) => panic!("FallibleArc allocation failed"),
+        };
+        *first.get_mut().unwrap() = 11;
+        let second = FallibleArc::clone(&first);
+        assert!(first.get_mut().is_none());
+        assert_eq!(*second, 11);
+    }
+
+    #[test]
     fn pool_eviction_keeps_fragmented_blocks_and_removes_only_fully_free_blocks() {
-        let block = Arc::new(Mutex::new(false));
-        let other = Arc::new(Mutex::new(true));
-        let mut pool = vec![Arc::clone(&block), Arc::clone(&other)];
+        let block = FallibleArc::try_new(Mutex::new(false)).unwrap();
+        let other = FallibleArc::try_new(Mutex::new(true)).unwrap();
+        let mut pool = vec![FallibleArc::clone(&block), FallibleArc::clone(&other)];
 
         assert!(!trim_idle_pool_entry(&mut pool, &block, |state| {
             *state.lock().unwrap()
@@ -1360,7 +1519,7 @@ mod tests {
             *state.lock().unwrap()
         }));
         assert_eq!(pool.len(), 1);
-        assert!(Arc::ptr_eq(&pool[0], &other));
+        assert!(FallibleArc::ptr_eq(&pool[0], &other));
         assert!(!trim_idle_pool_entry(&mut pool, &block, |state| {
             *state.lock().unwrap()
         }));
