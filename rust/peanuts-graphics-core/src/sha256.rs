@@ -107,12 +107,13 @@ impl Sha256 {
         for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             schedule[index] = u32::from_be_bytes(*chunk);
         }
-        for (index, word) in schedule.iter_mut().enumerate().skip(16) {
+        #[allow(clippy::needless_range_loop)] // SHA-256's word schedule is a recurrence over earlier indexed words.
+        for index in 16..64 {
             let x = schedule[index - 15];
             let y = schedule[index - 2];
             let sigma0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
             let sigma1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
-            *word = schedule[index - 16]
+            schedule[index] = schedule[index - 16]
                 .wrapping_add(sigma0)
                 .wrapping_add(schedule[index - 7])
                 .wrapping_add(sigma1);
