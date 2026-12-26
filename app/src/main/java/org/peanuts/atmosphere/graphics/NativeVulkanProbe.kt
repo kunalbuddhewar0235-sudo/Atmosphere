@@ -100,6 +100,7 @@ object NativeVulkanProbe {
     external fun verifyTitleReadinessFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun verifyTitleReadinessFromXci(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun inspectVerifiedCnmtFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
+    external fun extractControlMetadataFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, languagePreferences: IntArray?): android.os.Bundle?
     external fun inspectVerifiedCnmtFromXci(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
     external fun queryAuthenticatedTitleSession(sessionHandle: Long): String
