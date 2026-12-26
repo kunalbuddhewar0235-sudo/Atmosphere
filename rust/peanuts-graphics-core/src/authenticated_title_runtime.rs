@@ -171,10 +171,10 @@ impl AuthenticatedTitleRuntimeConfig {
             || self.guest_memory_budget_bytes > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES
             || self.npdm_entry_name.is_empty()
             || self.nso_entry_name.is_empty()
-            || self.module_base % PAGE_SIZE as u64 != 0
-            || self.main_stack_base % PAGE_SIZE as u64 != 0
+            || !self.module_base.is_multiple_of(PAGE_SIZE as u64)
+            || !self.main_stack_base.is_multiple_of(PAGE_SIZE as u64)
             || self.main_stack_size < PAGE_SIZE
-            || self.main_stack_size % PAGE_SIZE != 0
+            || !self.main_stack_size.is_multiple_of(PAGE_SIZE)
             || stack_top & 0xF != 0
         {
             return Err(AuthenticatedTitleRuntimeError::InvalidConfiguration);
@@ -1297,9 +1297,9 @@ impl AuthenticatedTitleRuntime {
             && DEFAULT_GUEST_MEMORY_BUDGET_BYTES == SWITCH_STANDARD_APPLICATION_POOL_BYTES
             && DEFAULT_GUEST_MEMORY_BUDGET_BYTES >= DEFAULT_MAIN_STACK_SIZE as u64
             && DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES
-            && DEFAULT_PROGRAM_MODULE_BASE % PAGE_SIZE as u64 == 0
-            && DEFAULT_MAIN_STACK_BASE % PAGE_SIZE as u64 == 0
-            && DEFAULT_MAIN_STACK_SIZE % PAGE_SIZE == 0
+            && DEFAULT_PROGRAM_MODULE_BASE.is_multiple_of(PAGE_SIZE as u64)
+            && DEFAULT_MAIN_STACK_BASE.is_multiple_of(PAGE_SIZE as u64)
+            && DEFAULT_MAIN_STACK_SIZE.is_multiple_of(PAGE_SIZE)
             && DEFAULT_NPDM_ENTRY_NAME == "main.npdm"
             && DEFAULT_NSO_ENTRY_NAME == "main"
     }
