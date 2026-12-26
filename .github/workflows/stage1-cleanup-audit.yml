@@ -1,0 +1,35 @@
+name: Stage 1 cleanup and lint baseline
+on:
+  push:
+    branches:
+      - 'rust/stage1-*'
+  pull_request:
+    branches:
+      - 'android/**'
+      - 'rust/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: peanuts-stage1-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  strict-rust-lints:
+    name: Strict Rust dead-code and import baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+          # clippy is installed with the stable toolchain
+      - name: Run strict Clippy across every Rust crate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --all-targets -- -D dead_code -D unused_imports
+          cargo clippy --manifest-path rust/peanuts-android-shell/Cargo.toml --all-targets -- -D dead_code -D unused_imports
+          cargo clippy --manifest-path rust/peanuts-shader-tool/Cargo.toml --all-targets -- -D dead_code -D unused_imports
+      - name: Verify Android Gradle dependency report is available
+        run: |
+          ./gradlew :app:dependencies --configuration debugRuntimeClasspath
