@@ -91,7 +91,7 @@ mod android {
         RUST_GPU_MEMORY_ABI_VERSION, RUST_GPU_MEMORY_RECLAMATION_ABI_VERSION,
     };
     use crate::ash_vulkan_memory::{
-        AshVulkanBufferMemoryBackend, AshVulkanMemoryError,
+        AshVulkanBufferMemoryBackend, AshVulkanMemoryError, FallibleArc,
         create_ash_vulkan_tegra_gpu_memory_manager,
     };
     use crate::android_title_session::{
@@ -110,7 +110,6 @@ mod android {
     use core::ptr;
     use std::convert::TryFrom;
     use std::slice;
-    use std::sync::Arc;
 
     const STATUS_OK: i32 = 0;
     const STATUS_INVALID_ARGUMENT: i32 = -1;
@@ -144,7 +143,7 @@ mod android {
     /// Vulkan objects themselves remain owned by the C++ renderer.
     struct RustGpuMemoryContext {
         manager: TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
-        _device: Arc<Device>,
+        _device: FallibleArc<Device>,
         _instance: Instance,
         _entry: Entry,
     }
@@ -223,13 +222,16 @@ mod android {
         }
 
         // The wrapper loads device dispatch functions from the supplied
-        // instance. It does not own or destroy the raw VkDevice.
-        // std::sync::Arc has no stable fallible constructor. Its control-block
-        // allocation therefore follows Rust's process-fatal global-OOM policy;
-        // the exported context object itself is allocated fallibly below.
-        let device = Arc::new(unsafe { Device::load(instance.fp_v1_0(), device_handle) });
+        // instance. It does not own or destroy the raw VkDevice. Its shared
+        // control block is allocated fallibly so host OOM returns an FFI status.
+        let device = match FallibleArc::try_new(unsafe {
+            Device::load(instance.fp_v1_0(), device_handle)
+        }) {
+            Ok(device) => device,
+            Err(_device) => return STATUS_BACKEND_FAILURE,
+        };
         let manager = match create_ash_vulkan_tegra_gpu_memory_manager(
-            Arc::clone(&device),
+            FallibleArc::clone(&device),
             memory_properties,
             non_coherent_atom_size,
             gpu_va_base,

@@ -18,7 +18,9 @@ use std::alloc::{alloc, dealloc, Layout};
 use std::convert::TryFrom;
 use std::ptr;
 use std::sync::atomic::{fence, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
+#[cfg(test)]
+use std::sync::Arc;
 
 use crate::tegra_gpu_address_space::{GpuAddressSpaceError, TegraGpuAddressSpace};
 use crate::tegra_gpu_memory::{
@@ -31,12 +33,12 @@ struct FallibleArcInner<T> {
     value: T,
 }
 
-struct FallibleArc<T> {
+pub(crate) struct FallibleArc<T> {
     pointer: NonNull<FallibleArcInner<T>>,
 }
 
 impl<T> FallibleArc<T> {
-    fn try_new(value: T) -> Result<Self, T> {
+    pub(crate) fn try_new(value: T) -> Result<Self, T> {
         Self::try_new_with(value, |layout| unsafe { alloc(layout) })
     }
 
@@ -277,7 +279,7 @@ fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Persistently mapped Vulkan memory block shared by multiple buffers.
 struct VulkanMemoryBlock {
-    device: Arc<Device>,
+    device: FallibleArc<Device>,
     device_gate: FallibleArc<Mutex<()>>,
     memory: vk::DeviceMemory,
     mapped: NonNull<u8>,
@@ -634,7 +636,7 @@ fn checked_lcm(left: u64, right: u64) -> Option<u64> {
 /// The constructor receives physical-device memory properties and
 /// nonCoherentAtomSize queried from the same device as the supplied VkDevice.
 pub struct AshVulkanBufferMemoryBackend {
-    device: Arc<Device>,
+    device: FallibleArc<Device>,
     device_gate: FallibleArc<Mutex<()>>,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     non_coherent_atom_size: u64,
@@ -675,7 +677,7 @@ impl AshVulkanBufferMemoryBackend {
         // Vulkan handle having been acquired.
         let free_ranges = VulkanFreeRangeAllocator::try_new(allocation_size)?;
         let mut block = FallibleArc::try_new(VulkanMemoryBlock {
-            device: Arc::clone(&self.device),
+            device: FallibleArc::clone(&self.device),
             device_gate: FallibleArc::clone(&self.device_gate),
             memory: vk::DeviceMemory::null(),
             mapped: NonNull::dangling(),
@@ -814,8 +816,8 @@ impl AshVulkanBufferMemoryBackend {
         Ok((block, offset))
     }
 
-    pub fn new(
-        device: Arc<Device>,
+    pub(crate) fn new(
+        device: FallibleArc<Device>,
         memory_properties: vk::PhysicalDeviceMemoryProperties,
         non_coherent_atom_size: u64,
         config: VulkanBufferMemoryConfig,
@@ -845,8 +847,8 @@ impl AshVulkanBufferMemoryBackend {
         self
     }
 
-    pub fn default_config(
-        device: Arc<Device>,
+    pub(crate) fn default_config(
+        device: FallibleArc<Device>,
         memory_properties: vk::PhysicalDeviceMemoryProperties,
         non_coherent_atom_size: u64,
     ) -> Result<Self, AshVulkanMemoryError> {
@@ -877,8 +879,8 @@ impl AshVulkanBufferMemoryBackend {
 /// VkBuffer/VkDeviceMemory backing and the metadata mappings that authorize it.
 /// The caller must keep the VkDevice alive and retire queue submissions through
 /// TegraGpuMemoryManager's prepare/commit/complete fence protocol.
-pub fn create_ash_vulkan_tegra_gpu_memory_manager(
-    device: Arc<Device>,
+pub(crate) fn create_ash_vulkan_tegra_gpu_memory_manager(
+    device: FallibleArc<Device>,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     non_coherent_atom_size: u64,
     gpu_va_base: u64,
