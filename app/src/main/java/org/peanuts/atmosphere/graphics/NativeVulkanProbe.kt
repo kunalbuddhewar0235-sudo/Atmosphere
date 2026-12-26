@@ -70,6 +70,7 @@ object NativeVulkanProbe {
     external fun getRustShellLogs(): String
     external fun getRustShellStatus(): String
     external fun setRustShellAudioMuted(muted: Boolean)
+    external fun setRustShellMemoryPoolSample(totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean)
     external fun setRustShellPaused(paused: Boolean)
     external fun requestRustShellExit()
     private fun jsonError(stage: String, error: Throwable): String {
@@ -98,7 +99,18 @@ object NativeVulkanProbe {
     external fun createAuthenticatedTitleSessionFromXci(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
     external fun verifyTitleReadinessFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun verifyTitleReadinessFromXci(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
+    external fun inspectVerifiedCnmtFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
+    external fun extractControlMetadataFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, languagePreferences: IntArray?): android.os.Bundle?
+    external fun extractControlMetadataFromXci(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, languagePreferences: IntArray?): android.os.Bundle?
+    external fun inspectVerifiedCnmtFromXci(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
+    external fun setAuthenticatedTitleCheatProgram(sessionHandle: Long, programWords: IntArray, enabled: Boolean): String
+    external fun setAuthenticatedTitleCheatPaused(sessionHandle: Long, paused: Boolean): String
+    external fun registerAuthenticatedTitleCheatMemoryRegion(sessionHandle: Long, memoryType: Int, base: Long, size: Long): String
+    external fun mountAuthenticatedTitleSessionBktrUpdateFromPfs0(sessionHandle: Long, baseFileDescriptor: Int, updateFileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, programIdOffset: Int): String
+    external fun mountAuthenticatedTitleSessionBktrUpdateFromXci(sessionHandle: Long, baseFileDescriptor: Int, updateFileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, programIdOffset: Int): String
+    external fun attachAuthenticatedTitleDlcFromPfs0(sessionHandle: Long, dlcFileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?): String
+    external fun attachAuthenticatedTitleLayeredFsModFromDirectory(sessionHandle: Long, directoryPath: String): String
     external fun queryAuthenticatedTitleSession(sessionHandle: Long): String
     external fun openAuthenticatedTitleNvDrvDevice(sessionHandle: Long, deviceKind: Int): String
     external fun ioctlAuthenticatedTitleNvDrv(sessionHandle: Long, fd: Int, command: Int, input: ByteArray): String

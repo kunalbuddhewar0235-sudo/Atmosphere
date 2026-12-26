@@ -6,6 +6,16 @@
 //! execution slices. One active title is allowed to bound device memory use.
 
 use crate::{
+    cnmt_catalog::reconcile_verified_cnmt_with_pfs0,
+    cnmt_title_loader::VerifiedCnmt,
+    metadata_nca_loader::{
+        discover_verified_cnmt_from_pfs0_package,
+        discover_verified_cnmt_from_xci_inspection,
+    },
+    title_catalog::{match_verified_cnmt_metadata, TitleContentKind},
+    nca_romfs::open_program_nca_romfs_from_owned_package,
+    romfs::RomFsReader,
+    package::{pfs0::Pfs0Archive, ReadAt},
     guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity},
     parallel_runtime_contracts::ResourceAccess,
     authenticated_title_runtime::{
@@ -320,6 +330,35 @@ pub fn trim_cached_guest_memory(session_handle: u64) -> Result<u64, i32> {
     let session = sessions.get_mut(&session_handle)
         .ok_or(TITLE_SESSION_NOT_FOUND)?;
     session.runtime.trim_cached_guest_memory()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Apply a shared-envelope CPU backing limit without revoking live guest pages.
+pub fn set_guest_memory_backing_budget(
+    session_handle: u64,
+    requested_bytes: u64,
+) -> Result<(u64, u64, u64), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let mut sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.set_guest_memory_backing_budget(requested_bytes)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
+}
+
+/// Query resident guest CPU backing for dynamic CPU/GPU budget coordination.
+pub fn guest_memory_committed_bytes(session_handle: u64) -> Result<u64, i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    session.runtime.guest_memory_committed_bytes()
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)
 }
 
@@ -1058,6 +1097,8 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
         AuthenticatedTitleRuntimeError::Process(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ThreadPolicy(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::RomFs(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::LayeredFs(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::CheatVm(_) => TITLE_SESSION_RUNTIME_FAILED,
         AuthenticatedTitleRuntimeError::ServiceRegistrationFailed => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::NvDrv(_) => TITLE_SESSION_RUNTIME_FAILED,
         AuthenticatedTitleRuntimeError::Released => TITLE_SESSION_NOT_FOUND,
@@ -1734,6 +1775,661 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_xci_owned_fd(
 ///
 /// # Safety
 /// output must point to one writable step report structure.
+/// Reopen and authenticate both installed packages at mount time, then
+/// attach the selected Update Program NCA through the package-level BKTR
+/// pipeline. Descriptor ownership transfers to this function on entry.
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_mount_bktr_update_from_pfs0_owned_fds(
+    session_handle: u64,
+    owned_base_fd: i32,
+    owned_update_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    program_id_offset: u32,
+) -> i32 {
+    if owned_base_fd < 0 || owned_update_fd < 0 {
+        if owned_base_fd >= 0 {
+            drop(unsafe { File::from_raw_fd(owned_base_fd) });
+        }
+        if owned_update_fd >= 0 {
+            drop(unsafe { File::from_raw_fd(owned_update_fd) });
+        }
+        return TITLE_SESSION_INVALID_FD;
+    }
+    let base_file = unsafe { File::from_raw_fd(owned_base_fd) };
+    let update_file = unsafe { File::from_raw_fd(owned_update_fd) };
+
+    if session_handle == 0
+        || prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+        || program_id_offset > u8::MAX as u32
+    {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+
+    let base_source = match FileSource::from_file(base_file) {
+        Ok(source) => std::sync::Arc::new(source),
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let update_source = match FileSource::from_file(update_file) {
+        Ok(source) => std::sync::Arc::new(source),
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let base_source: std::sync::Arc<dyn ReadAt + Send + Sync> = base_source;
+    let update_source: std::sync::Arc<dyn ReadAt + Send + Sync> = update_source;
+
+    let base_archive = match Pfs0Archive::parse(base_source.as_ref()) {
+        Ok(archive) => archive,
+        Err(error) => {
+            record_session_error(format!("base PFS0 parse failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let update_archive = match Pfs0Archive::parse(update_source.as_ref()) {
+        Ok(archive) => archive,
+        Err(error) => {
+            record_session_error(format!("update PFS0 parse failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+
+    let base_cnmt = match discover_verified_cnmt_from_pfs0_package(
+        base_source.as_ref(),
+        prod_key_bytes,
+        title_key_bytes,
+        0,
+    ) {
+        Ok(cnmt) => cnmt,
+        Err(error) => {
+            record_session_error(format!("base Meta/CNMT authentication failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let update_cnmt = match discover_verified_cnmt_from_pfs0_package(
+        update_source.as_ref(),
+        prod_key_bytes,
+        title_key_bytes,
+        0,
+    ) {
+        Ok(cnmt) => cnmt,
+        Err(error) => {
+            record_session_error(format!("update Meta/CNMT authentication failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+
+    if base_cnmt.extended_metadata_status() != crate::cnmt_extended_header::OK
+        || update_cnmt.extended_metadata_status() != crate::cnmt_extended_header::OK
+    {
+        return TITLE_SESSION_LOAD_FAILED;
+    }
+    let base_match = match match_verified_cnmt_metadata(
+        base_cnmt.summary(),
+        base_cnmt.extended_metadata(),
+        None,
+    ) {
+        Ok(matched) if matched.kind == TitleContentKind::BaseGame => matched,
+        _ => return TITLE_SESSION_LOAD_FAILED,
+    };
+    let update_match = match match_verified_cnmt_metadata(
+        update_cnmt.summary(),
+        update_cnmt.extended_metadata(),
+        Some(base_match.base_application_id),
+    ) {
+        Ok(matched) if matched.kind == TitleContentKind::Update => matched,
+        _ => return TITLE_SESSION_LOAD_FAILED,
+    };
+    if update_match.base_application_id != base_match.base_application_id {
+        return TITLE_SESSION_LOAD_FAILED;
+    }
+
+    let base_catalog = match reconcile_verified_cnmt_with_pfs0(&base_archive, &base_cnmt) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            record_session_error(format!("base package/CNMT reconciliation failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let update_catalog = match reconcile_verified_cnmt_with_pfs0(&update_archive, &update_cnmt) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            record_session_error(format!("update package/CNMT reconciliation failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+
+    let base_romfs_source = match open_program_nca_romfs_from_owned_package(
+        base_source.clone(),
+        &base_archive,
+        &base_cnmt,
+        &base_catalog,
+        prod_key_bytes,
+        title_key_bytes,
+        program_id_offset as u8,
+    ) {
+        Ok(Some(source)) => source,
+        Ok(None) => return TITLE_SESSION_LOAD_FAILED,
+        Err(error) => {
+            record_session_error(format!("base Program RomFS authentication failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let base_reader = match RomFsReader::open(base_romfs_source) {
+        Ok(reader) => std::sync::Arc::new(reader),
+        Err(error) => {
+            record_session_error(format!("base Program RomFS parse failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    match session.runtime.mount_verified_bktr_update(
+        base_reader,
+        base_source.clone(),
+        &base_archive,
+        &base_cnmt,
+        &base_catalog,
+        update_source.clone(),
+        &update_archive,
+        &update_cnmt,
+        &update_catalog,
+        prod_key_bytes,
+        title_key_bytes,
+        program_id_offset as u8,
+        Vec::new(),
+        Vec::new(),
+    ) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => runtime_error_status(&error),
+    }
+}
+
+
+/// Authenticate an XCI base through its secure HFS0 partition, then mount
+/// a separately authenticated NSP/PFS0 update using the package-level BKTR
+/// pipeline. The secure partition is exposed as an external-entry catalog over
+/// the original positional XCI source; no NCA/package bytes are copied.
+/// Ownership of both file descriptors transfers to this function.
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_mount_bktr_update_from_xci_owned_fds(
+    session_handle: u64,
+    owned_base_fd: i32,
+    owned_update_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    program_id_offset: u32,
+) -> i32 {
+    if owned_base_fd < 0 || owned_update_fd < 0 {
+        if owned_base_fd >= 0 {
+            drop(unsafe { File::from_raw_fd(owned_base_fd) });
+        }
+        if owned_update_fd >= 0 {
+            drop(unsafe { File::from_raw_fd(owned_update_fd) });
+        }
+        return TITLE_SESSION_INVALID_FD;
+    }
+    let base_file = unsafe { File::from_raw_fd(owned_base_fd) };
+    let update_file = unsafe { File::from_raw_fd(owned_update_fd) };
+
+    if session_handle == 0
+        || prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+        || program_id_offset > u8::MAX as u32
+    {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+
+    let base_source = match FileSource::from_file(base_file) {
+        Ok(source) => std::sync::Arc::new(source),
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let update_source = match FileSource::from_file(update_file) {
+        Ok(source) => std::sync::Arc::new(source),
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let base_source: std::sync::Arc<dyn ReadAt + Send + Sync> = base_source;
+    let update_source: std::sync::Arc<dyn ReadAt + Send + Sync> = update_source;
+
+    // Verify the XCI card/secure partition, then project the validated
+    // secure HFS0 entries into the existing bounded package-catalog interface.
+    // The archive still references the original positional XCI source.
+    let base_inspection = match crate::package::xci::XciReader::parse(base_source.as_ref()) {
+        Ok(inspection) => inspection,
+        Err(error) => {
+            record_session_error(format!("base XCI validation failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let base_archive = match base_inspection.secure_package_archive() {
+        Ok(archive) => archive,
+        Err(error) => {
+            record_session_error(format!("base XCI secure archive projection failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let update_archive = match Pfs0Archive::parse(update_source.as_ref()) {
+        Ok(archive) => archive,
+        Err(error) => {
+            record_session_error(format!("update PFS0 parse failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+
+    let base_cnmt = match discover_verified_cnmt_from_xci_inspection(
+        &base_inspection,
+        prod_key_bytes,
+        title_key_bytes,
+        0,
+    ) {
+        Ok(cnmt) => cnmt,
+        Err(error) => {
+            record_session_error(format!("base XCI Meta/CNMT authentication failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let update_cnmt = match discover_verified_cnmt_from_pfs0_package(
+        update_source.as_ref(),
+        prod_key_bytes,
+        title_key_bytes,
+        0,
+    ) {
+        Ok(cnmt) => cnmt,
+        Err(error) => {
+            record_session_error(format!("update Meta/CNMT authentication failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+
+    if base_cnmt.extended_metadata_status() != crate::cnmt_extended_header::OK
+        || update_cnmt.extended_metadata_status() != crate::cnmt_extended_header::OK
+    {
+        return TITLE_SESSION_LOAD_FAILED;
+    }
+    let base_match = match match_verified_cnmt_metadata(
+        base_cnmt.summary(),
+        base_cnmt.extended_metadata(),
+        None,
+    ) {
+        Ok(matched) if matched.kind == TitleContentKind::BaseGame => matched,
+        _ => return TITLE_SESSION_LOAD_FAILED,
+    };
+    let update_match = match match_verified_cnmt_metadata(
+        update_cnmt.summary(),
+        update_cnmt.extended_metadata(),
+        Some(base_match.base_application_id),
+    ) {
+        Ok(matched) if matched.kind == TitleContentKind::Update => matched,
+        _ => return TITLE_SESSION_LOAD_FAILED,
+    };
+    if update_match.base_application_id != base_match.base_application_id {
+        return TITLE_SESSION_LOAD_FAILED;
+    }
+
+    let base_catalog = match reconcile_verified_cnmt_with_pfs0(&base_archive, &base_cnmt) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            record_session_error(format!("base package/CNMT reconciliation failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let update_catalog = match reconcile_verified_cnmt_with_pfs0(&update_archive, &update_cnmt) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            record_session_error(format!("update package/CNMT reconciliation failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+
+    let base_romfs_source = match open_program_nca_romfs_from_owned_package(
+        base_source.clone(),
+        &base_archive,
+        &base_cnmt,
+        &base_catalog,
+        prod_key_bytes,
+        title_key_bytes,
+        program_id_offset as u8,
+    ) {
+        Ok(Some(source)) => source,
+        Ok(None) => return TITLE_SESSION_LOAD_FAILED,
+        Err(error) => {
+            record_session_error(format!("base Program RomFS authentication failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let base_reader = match RomFsReader::open(base_romfs_source) {
+        Ok(reader) => std::sync::Arc::new(reader),
+        Err(error) => {
+            record_session_error(format!("base Program RomFS parse failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    match session.runtime.mount_verified_bktr_update(
+        base_reader,
+        base_source.clone(),
+        &base_archive,
+        &base_cnmt,
+        &base_catalog,
+        update_source.clone(),
+        &update_archive,
+        &update_cnmt,
+        &update_catalog,
+        prod_key_bytes,
+        title_key_bytes,
+        program_id_offset as u8,
+        Vec::new(),
+        Vec::new(),
+    ) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => runtime_error_status(&error),
+    }
+}
+
+/// Authenticate one DLC NSP/PFS0 through Meta NCA, CNMT and package
+/// reconciliation, then attach its unique Data NCA RomFS to the live title's
+/// isolated AOC namespace. The AOC index is derived from CNMT title identity.
+/// The descriptor is owned and closed on every path.
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_attach_dlc_from_pfs0_owned_fd(
+    session_handle: u64,
+    owned_dlc_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+) -> i32 {
+    if owned_dlc_fd < 0 {
+        return TITLE_SESSION_INVALID_FD;
+    }
+    let dlc_file = unsafe { File::from_raw_fd(owned_dlc_fd) };
+    if session_handle == 0
+        || prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+    {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let base_title_id = {
+        let sessions = match registry().lock() {
+            Ok(sessions) => sessions,
+            Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+        };
+        let Some(session) = sessions.get(&session_handle) else {
+            return TITLE_SESSION_NOT_FOUND;
+        };
+        match session.runtime.base_application_id() {
+            Ok(title_id) => title_id,
+            Err(error) => return runtime_error_status(&error),
+        }
+    };
+
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+    let source = match FileSource::from_file(dlc_file) {
+        Ok(source) => std::sync::Arc::new(source),
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let source: std::sync::Arc<dyn ReadAt + Send + Sync> = source;
+
+    let archive = match Pfs0Archive::parse(source.as_ref()) {
+        Ok(archive) => archive,
+        Err(error) => {
+            record_session_error(format!("DLC PFS0 parse failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let cnmt = match discover_verified_cnmt_from_pfs0_package(
+        source.as_ref(),
+        prod_key_bytes,
+        title_key_bytes,
+        0,
+    ) {
+        Ok(cnmt) => cnmt,
+        Err(error) => {
+            record_session_error(format!("DLC Meta/CNMT authentication failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    if cnmt.extended_metadata_status() != crate::cnmt_extended_header::OK
+        || cnmt.summary().trailing_digest_present != 1
+    {
+        return TITLE_SESSION_LOAD_FAILED;
+    }
+    let matched = match match_verified_cnmt_metadata(
+        cnmt.summary(),
+        cnmt.extended_metadata(),
+        Some(base_title_id),
+    ) {
+        Ok(matched) if matched.kind == TitleContentKind::Dlc
+            && matched.base_application_id == base_title_id => matched,
+        _ => {
+            record_session_error("DLC CNMT does not belong to the active base Application ID");
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let catalog = match reconcile_verified_cnmt_with_pfs0(&archive, &cnmt) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            record_session_error(format!("DLC package/CNMT reconciliation failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+
+    let mut data_records = cnmt.content_records().iter()
+        .filter(|record| record.content_type == crate::nca_romfs::CNMT_CONTENT_TYPE_DATA);
+    let Some(data_record) = data_records.next() else {
+        record_session_error("DLC CNMT has no Data content record");
+        return TITLE_SESSION_LOAD_FAILED;
+    };
+    if data_records.next().is_some() {
+        record_session_error("DLC CNMT contains multiple Data records; explicit multi-content AOC layout is required");
+        return TITLE_SESSION_LOAD_FAILED;
+    }
+
+    let (dlc_index, reader) = match crate::mounted_title_fs::MountedTitleFileSystem::open_verified_dlc_reader(
+        source.clone(),
+        &archive,
+        &cnmt,
+        &catalog,
+        prod_key_bytes,
+        title_key_bytes,
+        base_title_id,
+        &data_record.content_id,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            record_session_error(format!("DLC Data NCA authentication/mount failed: {error:?}"));
+            return TITLE_SESSION_LOAD_FAILED;
+        }
+    };
+    let _verified_match = matched;
+
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    match session.runtime.attach_verified_dlc_reader(dlc_index, reader) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => runtime_error_status(&error),
+    }
+}
+
+/// Attach a staged LayeredFS mod directory to the live authenticated title.
+/// Path bytes are bounded UTF-8. The directory layer canonicalizes its root
+/// and rejects traversal or symlink escapes for every file operation.
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_attach_layeredfs_mod_directory(
+    session_handle: u64,
+    path_bytes: *const u8,
+    path_len: usize,
+) -> i32 {
+    const MAXIMUM_MOD_PATH_BYTES: usize = 4096;
+    if session_handle == 0 || path_bytes.is_null() || path_len == 0 || path_len > MAXIMUM_MOD_PATH_BYTES {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(path_bytes, path_len) };
+    if bytes.contains(&0) { return TITLE_SESSION_INVALID_ARGUMENT; }
+    let path = match core::str::from_utf8(bytes) {
+        Ok(path) => std::path::Path::new(path),
+        Err(_) => return TITLE_SESSION_INVALID_ARGUMENT,
+    };
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else { return TITLE_SESSION_NOT_FOUND; };
+    match session.runtime.attach_layeredfs_mod_from_directory(path) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => {
+            record_session_error(format!("LayeredFS mod attach failed: {error:?}"));
+            runtime_error_status(&error)
+        }
+    }
+}
+
+/// Replace the authenticated title's Atmosphère DMNT program. The title
+/// runtime validates opcode framing and control-flow nesting before publishing
+/// the replacement. It executes the enabled program before each guest slice.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_set_cheat_program(
+    session_handle: u64,
+    program_words: *const u32,
+    program_word_count: usize,
+    enabled: u32,
+) -> i32 {
+    if session_handle == 0 || enabled > 1
+        || program_word_count > crate::cheat_vm::MAX_PROGRAM_WORDS
+        || (program_word_count != 0 && program_words.is_null())
+    {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let words: &[u32] = if program_word_count == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(program_words, program_word_count) }
+    };
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    match session.runtime.set_cheat_program(words, enabled != 0) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => {
+            record_session_error(format!("Atmosphere cheat program rejected: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        }
+    }
+}
+
+/// Pause or resume the title-scoped Atmosphère DMNT VM. Guest execution
+/// continues; only cheat instruction dispatch is stopped while paused.
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_set_cheat_paused(
+    session_handle: u64,
+    paused: u32,
+) -> i32 {
+    if session_handle == 0 || paused > 1 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    match session.runtime.set_cheat_process_paused(paused != 0) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => {
+            record_session_error(format!("Atmosphere cheat pause control failed: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        }
+    }
+}
+
+/// Bind one already mapped process memory extent to an Atmosphère memory area.
+/// This registers metadata only; it never maps memory or relaxes GuestMemory
+/// permissions. Types 1, 2 and 3 are heap, alias and ASLR respectively.
+#[no_mangle]
+pub extern "C" fn peanuts_title_session_register_cheat_memory_region(
+    session_handle: u64,
+    memory_type: u32,
+    base: u64,
+    size: u64,
+) -> i32 {
+    if session_handle == 0 || memory_type > u8::MAX as u32 {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => return TITLE_SESSION_REGISTRY_POISONED,
+    };
+    let Some(session) = sessions.get_mut(&session_handle) else {
+        return TITLE_SESSION_NOT_FOUND;
+    };
+    match session.runtime.register_cheat_memory_region(memory_type as u8, base, size) {
+        Ok(()) => TITLE_SESSION_OK,
+        Err(error) => {
+            record_session_error(format!("Atmosphere cheat memory region rejected: {error:?}"));
+            TITLE_SESSION_RUNTIME_FAILED
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_run_slice(
     session_handle: u64,
@@ -2064,6 +2760,169 @@ pub unsafe extern "C" fn peanuts_verify_title_readiness_xci_owned_fd(
         TITLE_SESSION_INVALID_ARGUMENT
     } else {
         TITLE_SESSION_OK
+    }
+}
+
+
+fn inspect_verified_package_cnmt_json(
+    source: &FileSource,
+    is_xci: bool,
+    prod_keys: &[u8],
+    title_keys: Option<&[u8]>,
+) -> String {
+    let verified = if is_xci {
+        crate::metadata_nca_loader::discover_verified_cnmt_from_xci_package(
+            source, prod_keys, title_keys, 0,
+        )
+    } else {
+        crate::metadata_nca_loader::discover_verified_cnmt_from_pfs0_package(
+            source, prod_keys, title_keys, 0,
+        )
+    };
+    let cnmt = match verified {
+        Ok(cnmt) => cnmt,
+        Err(_) => {
+            return "{\"ok\":false,\"stage\":\"metadataNcaOrCnmt\",\"errorCode\":-20}".to_owned();
+        }
+    };
+    if cnmt.extended_metadata_status() != crate::cnmt_extended_header::OK {
+        return format!(
+            "{{\"ok\":false,\"stage\":\"cnmtExtendedHeader\",\"errorCode\":{}}}",
+            cnmt.extended_metadata_status(),
+        );
+    }
+    let extended = cnmt.extended_metadata();
+    let matched = match crate::title_catalog::match_verified_cnmt_metadata(
+        cnmt.summary(),
+        extended,
+        None,
+    ) {
+        Ok(matched) => matched,
+        Err(_) => {
+            return "{\"ok\":false,\"stage\":\"cnmtParentIdentity\",\"errorCode\":-21}".to_owned();
+        }
+    };
+    let kind = match matched.kind {
+        crate::title_catalog::TitleContentKind::BaseGame => "BASE",
+        crate::title_catalog::TitleContentKind::Update => "UPDATE",
+        crate::title_catalog::TitleContentKind::Dlc => "DLC",
+    };
+    let dlc_index = crate::title_catalog::dlc_index(matched.cnmt_title_id)
+        .map_or_else(|| "null".to_owned(), |index| index.to_string());
+    format!(
+        "{{\"ok\":true,\"stage\":\"verifiedCnmt\",\"titleId\":\"{:016x}\",\"baseApplicationId\":\"{:016x}\",\"version\":{},\"kind\":\"{}\",\"contentMetaType\":{},\"applicationId\":\"{:016x}\",\"patchId\":\"{:016x}\",\"dataPatchId\":\"{:016x}\",\"dlcIndex\":{},\"trailingDigestPresent\":{},\"trailingDigestVerified\":{}}}",
+        matched.cnmt_title_id,
+        matched.base_application_id,
+        matched.version,
+        kind,
+        cnmt.summary().content_meta_type,
+        extended.application_id,
+        extended.patch_id,
+        extended.data_patch_id,
+        dlc_index,
+        cnmt.summary().trailing_digest_present != 0,
+        cnmt.summary().trailing_digest_verified != 0,
+    )
+}
+
+unsafe fn inspect_verified_package_cnmt_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+    is_xci: bool,
+) -> i32 {
+    if !out_len.is_null() {
+        unsafe { out_len.write(0) };
+    }
+    if owned_fd < 0 {
+        return TITLE_SESSION_INVALID_FD;
+    }
+    let file = unsafe { File::from_raw_fd(owned_fd) };
+    if output.is_null()
+        || output_capacity == 0
+        || out_len.is_null()
+        || prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+    {
+        drop(file);
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+    let source = match FileSource::from_file(file) {
+        Ok(source) => source,
+        Err(_) => return TITLE_SESSION_SOURCE_OPEN_FAILED,
+    };
+    let json = inspect_verified_package_cnmt_json(
+        &source,
+        is_xci,
+        prod_key_bytes,
+        title_key_bytes,
+    );
+    let bytes = json.as_bytes();
+    if bytes.len() > output_capacity {
+        unsafe { out_len.write(bytes.len()) };
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+        out_len.write(bytes.len());
+    }
+    TITLE_SESSION_OK
+}
+
+/// Authenticate a package's metadata NCA and return binary CNMT identity.
+/// This is a bounded folder-index operation; it does not load Program NCA or
+/// hash the complete package payload.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_inspect_verified_cnmt_pfs0_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe {
+        inspect_verified_package_cnmt_owned_fd(
+            owned_fd, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            output, output_capacity, out_len, false,
+        )
+    }
+}
+
+/// XCI counterpart of the verified CNMT package inspection entry point.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_inspect_verified_cnmt_xci_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    output: *mut u8,
+    output_capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe {
+        inspect_verified_package_cnmt_owned_fd(
+            owned_fd, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            output, output_capacity, out_len, true,
+        )
     }
 }
 

@@ -40,6 +40,7 @@ import org.peanuts.atmosphere.runtime.OperationGeneration
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
 import org.peanuts.atmosphere.ui.GameLibraryItem
+import org.peanuts.atmosphere.ui.GameLibraryStore
 import org.peanuts.atmosphere.ui.SwitchHomeActions
 import org.peanuts.atmosphere.ui.SwitchHomeState
 import org.peanuts.atmosphere.ui.SwitchHomeView
@@ -61,7 +62,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private var switchDisplaySize: String = ""
  @Volatile private var gameLibraryTreeUri: Uri? = null
  @Volatile private var updateLibraryTreeUri: Uri? = null
+ @Volatile private var selectedUpdatePackageUri: Uri? = null
+ @Volatile private var selectedDlcPackageUris: List<String> = emptyList()
  @Volatile private var dlcLibraryTreeUri: Uri? = null
+ @Volatile private var selectedModFolderUri: Uri? = null
+ @Volatile private var selectedModFolderTitleId: String = ""
+ @Volatile private var pendingModFolderTitleId: String = ""
+ @Volatile private var selectedCheatFileUri: Uri? = null
+ @Volatile private var selectedCheatFileTitleId: String = ""
+ @Volatile private var pendingCheatFileTitleId: String = ""
  @Volatile private var gameFolderLabel: String = ""
  @Volatile private var folderGames: List<GameLibraryItem> = emptyList()
  @Volatile private var selectedPackageDisplayName: String = ""
@@ -117,6 +126,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var selectedTurnipLibraryName: String = ""
  @Volatile private var headerKeysRestorePermissionLost=false
  @Volatile private var authenticatedTitleSessionHandle=0L
+ @Volatile private var activeTitleSessionTitleId:String=""
  @Volatile private var authenticatedTitleSessionStopRequested=false
  @Volatile private var authenticatedTitleSessionWorker:Thread?=null
  private var titleInputManager:InputManager?=null
@@ -1008,6 +1018,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   }
   updateLibraryTreeUri=restoreLibraryTreeUri(packagePrefs,UPDATE_FOLDER_URI_KEY)
   dlcLibraryTreeUri=restoreLibraryTreeUri(packagePrefs,DLC_FOLDER_URI_KEY)
+  // The private cache is only a fast, non-launchable presentation snapshot.
+  // Tree permissions remain authoritative and the scanner re-verifies CNMT.
+  if(gameLibraryTreeUri!=null||updateLibraryTreeUri!=null||dlcLibraryTreeUri!=null){
+   folderGames=GameLibraryStore.load(applicationContext)
+  }else{
+   folderGames=emptyList()
+   GameLibraryStore.clear(applicationContext)
+  }
   selectedPackageUri?.let{uri->
    val meta=queryDocumentMeta(uri)
    selectedPackageDisplayName=meta.first
@@ -2537,6 +2555,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(DLC_FOLDER_URI_KEY).apply()
     scanGameLibraryFoldersAsync()
    },
+   onSelectModFolder={game->openModFolderPicker(game)},
+   onClearModFolder={game->clearModFolderForGame(game)},
+   onSelectCheatFile={game->openCheatFilePicker(game)},
+   onClearCheatFile={game->clearCheatFileForGame(game)},
+   onPauseCheats={game->setActiveTitleCheatsPaused(game,true)},
+   onResumeCheats={game->setActiveTitleCheatsPaused(game,false)},
    onSelectPackage={
     val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
      addCategory(Intent.CATEGORY_OPENABLE)
@@ -4457,6 +4481,7 @@ private fun saveActivityLifecycleReport(){
  private fun startAuthenticatedTitleSession(){
   val packageUri=selectedPackageUri
   val keysUri=selectedHeaderKeysUri
+  val cheatFileUri=selectedCheatFileUri
   if(packageUri==null){
    authenticatedTitleSessionStatus.text="Select an NSP or XCI game package first."
    return
@@ -4607,7 +4632,10 @@ private fun saveActivityLifecycleReport(){
    }catch(error:Exception){
     JSONObject().put("ok",false).put("error",error.message?:error.javaClass.simpleName)
    }
-   if(result.optBoolean("ok"))authenticatedTitleSessionHandle=0L
+   if(result.optBoolean("ok")){
+     authenticatedTitleSessionHandle=0L
+     activeTitleSessionTitleId=""
+    }
    runOnUiThread{
     if(!isFinishing&&!isDestroyed){
      val released=result.optBoolean("ok")
@@ -4790,8 +4818,21 @@ private fun saveActivityLifecycleReport(){
  }
 
  private fun launchGameFromLibrary(game:GameLibraryItem){
+  val titleId=normalizeModTitleId(game.titleId).orEmpty()
+  selectedModFolderTitleId=titleId
+  selectedModFolderUri=if(titleId.isNotBlank()){
+   val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
+   restoreLibraryTreeUri(prefs,modFolderPrefsKey(titleId))
+  }else null
+  selectedCheatFileTitleId=titleId
+  selectedCheatFileUri=if(titleId.isNotBlank()){
+   val prefs=getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE)
+   restoreLibraryTreeUri(prefs,cheatFilePrefsKey(titleId))
+  }else null
   val uri=Uri.parse(game.uri)
   selectedPackageUri=uri
+  selectedUpdatePackageUri=game.latestUpdateUri.takeIf{it.isNotBlank()}?.let(Uri::parse)
+  selectedDlcPackageUris=game.dlcPackageUris.take(256)
   selectedPackageDisplayName=game.displayName
   selectedPackageSizeBytes=game.sizeBytes
   selectedPackageFormat=normalizePackageFormat(game.format)
@@ -4800,6 +4841,15 @@ private fun saveActivityLifecycleReport(){
 
  private fun launchAuthenticatedTitleInRustShell(){
   val packageUri=selectedPackageUri
+  val updatePackageUri=selectedUpdatePackageUri
+  val dlcPackageUris=selectedDlcPackageUris.take(256)
+  // Snapshot title-bound mod state before the worker starts; changing the focused
+  // library tile cannot redirect an already-running launch to another title's mod.
+  val modFolderUriForLaunch=selectedModFolderUri
+  val modFolderTitleIdForLaunch=selectedModFolderTitleId
+  // Snapshot the cheat URI and identity with the selected game before the worker starts.
+  val cheatFileUriForLaunch=selectedCheatFileUri
+  val cheatFileTitleIdForLaunch=selectedCheatFileTitleId
   val keysUri=selectedHeaderKeysUri
   if(packageUri==null){
    val msg="No game selected. Choose a game folder or .nsp package in Settings first."
@@ -4834,6 +4884,7 @@ private fun saveActivityLifecycleReport(){
    var prodKeys:ByteArray?=null
    var titleKeys:ByteArray?=null
    var createdHandle=0L
+   var updateMountStatus=""
    val errorMsg=try{
     val existing=NativeVulkanProbe.activeTitleSessionHandle()
     if(existing>0L)throw IllegalStateException("Another title session ($existing) is already active. Stop it before launching a new game.")
@@ -4854,8 +4905,8 @@ private fun saveActivityLifecycleReport(){
     if(titleKeysUri!=null){
      titleKeys=readBoundedKeyDocument(titleKeysUri,1024*1024)
     }
+    val memorySample=AndroidHostProfile.collect(applicationContext)
     val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     val memorySample=AndroidHostProfile.collect(applicationContext)
      JSONObject(createAuthenticatedSessionForFormat(
       descriptor.fd,normFmt,prodKeys!!,titleKeys,memorySample))
     }?:throw IllegalStateException("Could not open the selected NSP package descriptor.")
@@ -4871,8 +4922,93 @@ private fun saveActivityLifecycleReport(){
     createdHandle=created.optString("sessionHandle","0").toLongOrNull()
      ?:created.optLong("sessionHandle",0L)
     if(createdHandle<=0L)throw IllegalStateException("Rust returned an invalid session handle ($createdHandle).")
+
+    if(updatePackageUri!=null){
+     val mountReport=contentResolver.openFileDescriptor(packageUri,"r")?.use{baseDescriptor->
+      contentResolver.openFileDescriptor(updatePackageUri,"r")?.use{updateDescriptor->
+       val json=if(normFmt=="PFS0"){
+        NativeVulkanProbe.mountAuthenticatedTitleSessionBktrUpdateFromPfs0(
+         createdHandle,baseDescriptor.fd,updateDescriptor.fd,prodKeys!!,titleKeys,0
+        )
+       }else{
+        NativeVulkanProbe.mountAuthenticatedTitleSessionBktrUpdateFromXci(
+         createdHandle,baseDescriptor.fd,updateDescriptor.fd,prodKeys!!,titleKeys,0
+        )
+       }
+       JSONObject(json)
+      }?:throw IllegalStateException("The selected update document is no longer readable. Regrant the Updates folder permission and rescan.")
+     }?:throw IllegalStateException("The selected base game document is no longer readable. Regrant the Games folder permission and rescan.")
+     if(!mountReport.optBoolean("ok")){
+      throw IllegalStateException(
+       "Update mount failed · "+mountReport.optString("stage","BKTR")+
+        " · status "+mountReport.optInt("status")
+      )
+     }
+     updateMountStatus=if(normFmt=="XCI"){
+      " · authenticated XCI secure-partition + BKTR update mounted"
+     }else{
+      " · authenticated NSP/PFS0 BKTR update mounted"
+     }
+    }
+
+    var attachedDlcCount=0
+    for(dlcUri in dlcPackageUris){
+     val dlcReport=contentResolver.openFileDescriptor(Uri.parse(dlcUri),"r")?.use{dlcDescriptor->
+      JSONObject(NativeVulkanProbe.attachAuthenticatedTitleDlcFromPfs0(
+       createdHandle,dlcDescriptor.fd,prodKeys!!,titleKeys
+      ))
+     }?:throw IllegalStateException("A selected DLC document is no longer readable. Regrant the DLC folder permission and rescan.")
+     if(!dlcReport.optBoolean("ok")){
+      throw IllegalStateException(
+       "DLC mount failed · "+dlcReport.optString("stage","AOC")+
+        " · status "+dlcReport.optInt("status")
+      )
+     }
+     attachedDlcCount++
+    }
+    if(attachedDlcCount>0)updateMountStatus+=" · $attachedDlcCount authenticated DLC package(s) mounted"
+
+    if(cheatFileUriForLaunch!=null){
+      runCatching{
+       val cheatWords=parseAtmosphereCheatFile(cheatFileUriForLaunch)
+       val cheatReport=JSONObject(NativeVulkanProbe.setAuthenticatedTitleCheatProgram(
+        createdHandle,cheatWords,true
+       ))
+       if(!cheatReport.optBoolean("ok")){
+        throw IllegalStateException(cheatReport.optString("stage","cheatProgram")+" status "+cheatReport.optInt("status"))
+       }
+       updateMountStatus+=" · Atmosphère cheats enabled (${cheatWords.size} words)"
+       PeanutsLogStore.info("Installed ${cheatWords.size} Atmosphère cheat VM words for title $cheatFileTitleIdForLaunch")
+      }.onFailure{error->
+       updateMountStatus+=" · cheat file rejected"
+       PeanutsLogStore.warn("Cheat program was not installed: ${error.message?:error.javaClass.simpleName}")
+      }
+     }
+
+     val modTree=modFolderUriForLaunch
+    val modTitleId=modFolderTitleIdForLaunch
+    if(modTree!=null&&modTitleId.isNotBlank()){
+     val staged=stageLayeredFsModDirectory(modTree,modTitleId)
+     val modRoot=java.io.File(staged,"romfs").takeIf{it.isDirectory}?:staged
+     val modReport=JSONObject(NativeVulkanProbe.attachAuthenticatedTitleLayeredFsModFromDirectory(
+      createdHandle,modRoot.absolutePath
+     ))
+     if(!modReport.optBoolean("ok")){
+      throw IllegalStateException(
+       "LayeredFS mod mount failed · "+modReport.optString("stage","LayeredFS")+
+        " · status "+modReport.optInt("status")
+      )
+     }
+     updateMountStatus+=" · LayeredFS mod attached"
+     PeanutsLogStore.info("Attached LayeredFS mod for title $modTitleId from staged directory ${modRoot.name}")
+    }
+
+    NativeVulkanProbe.setRustShellMemoryPoolSample(
+     memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+     memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
     NativeVulkanProbe.handOffTitleSessionToRustShell(createdHandle)
     authenticatedTitleSessionHandle=createdHandle
+    activeTitleSessionTitleId=cheatFileTitleIdForLaunch
     ""
    }catch(error:Exception){
     if(createdHandle>0L){
@@ -4890,7 +5026,7 @@ private fun saveActivityLifecycleReport(){
     if(errorMsg.isEmpty()&&createdHandle>0L){
      authenticatedTitleSessionStopButton.isEnabled=true
      authenticatedTitleSessionStatus.text="Running session $createdHandle in Rust shell (16:9 Vulkan + AAudio)."
-     PeanutsLogStore.info("Handed session $createdHandle to PeanutsGameActivity")
+     PeanutsLogStore.info("Handed session $createdHandle to PeanutsGameActivity$updateMountStatus")
      startActivity(Intent(this@MainActivity,PeanutsGameActivity::class.java))
     }else{
      authenticatedTitleSessionStartButton.isEnabled=true
@@ -5048,6 +5184,54 @@ private fun saveActivityLifecycleReport(){
    scanGameLibraryFoldersAsync()
    return
   }
+  if(requestCode==9073&&resultCode==RESULT_OK&&data?.data!=null){
+   val titleId=pendingCheatFileTitleId
+   val uri=data.data!!
+   if(titleId.isBlank()){
+    showLaunchErrorDialog("Cheat File Not Bound","Select a game tile first, then choose its Atmosphère cheat file.")
+    return
+   }
+   val persisted=runCatching{
+    contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
+   }.isSuccess
+   if(!persisted){
+    showLaunchErrorDialog("Cheat File Permission","Android did not grant persistent read access. Re-select the cheat file and grant access.")
+    return
+   }
+   getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+    .putString(cheatFilePrefsKey(titleId),uri.toString()).apply()
+   if(selectedCheatFileTitleId==titleId)selectedCheatFileUri=uri
+   pendingCheatFileTitleId=""
+   PeanutsLogStore.info("Persisted Atmosphère cheat file for title $titleId")
+   refreshSwitchHome()
+   return
+  }
+  if(requestCode==9072&&resultCode==RESULT_OK&&data?.data!=null){
+   val titleId=pendingModFolderTitleId
+   val treeUri=data.data!!
+   if(titleId.isBlank()){
+    showLaunchErrorDialog("Mod Folder Not Bound","Select a game tile first, then choose its LayeredFS mod folder.")
+    return
+   }
+   var persisted=false
+   runCatching{
+    contentResolver.takePersistableUriPermission(
+     treeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION
+    )
+    persisted=true
+   }
+   if(!persisted){
+    showLaunchErrorDialog("Mod Folder Permission","Android did not grant persistent read access. Re-select the folder and allow access.")
+    return
+   }
+   getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+    .putString(modFolderPrefsKey(titleId),treeUri.toString()).apply()
+   if(selectedModFolderTitleId==titleId)selectedModFolderUri=treeUri
+   PeanutsLogStore.info("Persisted LayeredFS mod folder for title $titleId")
+   pendingModFolderTitleId=""
+   refreshSwitchHome()
+   return
+  }
   if(requestCode==9069&&resultCode==RESULT_OK&&data?.data!=null){
    val outUri=data.data!!
    thread(name="Peanuts-Export-Logs"){
@@ -5125,6 +5309,8 @@ private fun saveActivityLifecycleReport(){
     packageSelectionStatus.text="Package selected for this Activity session only; persistent permission was refused. "+(error.message?: "")
    }
    selectedPackageUri=uri
+   selectedUpdatePackageUri=null
+   selectedDlcPackageUris=emptyList()
    selectedPackageFormat=normalizePackageFormat(validation.optString("format","unknown"))
    val meta=queryDocumentMeta(uri)
    selectedPackageDisplayName=meta.first
@@ -6992,10 +7178,15 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   // serializes the trim with guest CPU slices and session teardown.
   val titleHandle=authenticatedTitleSessionHandle
   thread(name="Peanuts-Memory-Pressure-Trim",isDaemon=true){
+   val sample=AndroidHostProfile.collect(applicationContext)
+   try{
+    NativeVulkanProbe.setRustShellMemoryPoolSample(
+     sample.totalMemoryBytes,sample.availableMemoryBytes,sample.memoryThresholdBytes,
+     sample.lowMemory,sample.lowRamDevice)
+   }catch(_:Throwable){}
    try{NativeVulkanProbe.trimMemory(level)}catch(_:Throwable){}
    if(titleHandle>0L){
     try{
-     val sample=AndroidHostProfile.collect(applicationContext)
      NativeVulkanProbe.applyAuthenticatedTitleSessionMemoryPressure(
       titleHandle,sample.totalMemoryBytes,sample.availableMemoryBytes,
       sample.memoryThresholdBytes,sample.lowMemory,sample.lowRamDevice)
@@ -7136,6 +7327,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
    val active=runCatching{NativeVulkanProbe.activeTitleSessionHandle()}.getOrDefault(0L)
    if(authenticatedTitleSessionHandle!=0L&&active==0L){
     authenticatedTitleSessionHandle=0L
+    activeTitleSessionTitleId=""
     authenticatedTitleSessionStartButton.isEnabled=true
     authenticatedTitleSessionStopButton.isEnabled=false
     val shellStatus=runCatching{JSONObject(NativeVulkanProbe.getRustShellStatus())}.getOrNull()
@@ -7284,6 +7476,13 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   val kind:String, // BASE, UPDATE, DLC
  )
 
+ private data class ScannedControlPresentation(
+  val title:String,
+  val publisher:String,
+  val displayVersion:String,
+  val iconFileName:String,
+ )
+
  private fun parseTitlePackageMeta(uri:String,filename:String,format:String,sizeBytes:Long):ScannedPackage{
   val stem=filename.substringBeforeLast('.')
   val tidRegex=Regex("\\[([0-9A-Fa-f]{16})\\]")
@@ -7317,6 +7516,232 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   }
  }
 
+ private fun normalizeModTitleId(raw:String):String?{
+  val value=raw.trim().removePrefix("0x").removePrefix("0X").uppercase(Locale.US)
+  return value.takeIf{it.length==16&&it.all{ch->ch in '0'..'9'||ch in 'A'..'F'}}
+ }
+
+ private fun modFolderPrefsKey(titleId:String)="layeredfs_mod_folder_$titleId"
+
+ private fun cheatFilePrefsKey(titleId:String)="atmosphere_cheat_file_$titleId"
+
+ private fun openCheatFilePicker(game:GameLibraryItem){
+  val titleId=normalizeModTitleId(game.titleId)
+  if(titleId==null){
+   showLaunchErrorDialog("Title Identity Missing","This library item has no authenticated 16-digit title ID. Scan and verify the game package first.")
+   return
+  }
+  pendingCheatFileTitleId=titleId
+  val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply{
+   addCategory(Intent.CATEGORY_OPENABLE)
+   type="text/plain"
+   addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+  }
+  runCatching{startActivityForResult(picker,9073)}.onFailure{error->
+   pendingCheatFileTitleId=""
+   showLaunchErrorDialog("Could Not Open Cheat File Picker",error.message?:error.javaClass.simpleName)
+  }
+ }
+
+ private fun setActiveTitleCheatsPaused(game:GameLibraryItem,paused:Boolean){
+  val requestedTitleId=normalizeModTitleId(game.titleId)
+  val activeTitleId=activeTitleSessionTitleId
+  val handle=authenticatedTitleSessionHandle
+  if(requestedTitleId==null||requestedTitleId!=activeTitleId||handle<=0L){
+   showLaunchErrorDialog(
+    "No Matching Active Game",
+    "Cheat pause controls only affect the currently running title. Launch this game first, then retry."
+   )
+   return
+  }
+  if(!NativeVulkanProbe.isLoaded){
+   showLaunchErrorDialog("Native Runtime Unavailable","The Rust runtime is not loaded, so cheat controls cannot reach the active title.")
+   return
+  }
+  runCatching{
+   JSONObject(NativeVulkanProbe.setAuthenticatedTitleCheatPaused(handle,paused))
+  }.onSuccess{report->
+   if(report.optBoolean("ok")){
+    val state=if(paused)"paused" else "resumed"
+    authenticatedTitleSessionStatus.text="Atmosphère cheats $state for active title $activeTitleId."
+    PeanutsLogStore.info("Atmosphère cheats $state for active title $activeTitleId")
+   }else{
+    showLaunchErrorDialog(
+     "Cheat Control Failed",
+     report.optString("stage","setCheatPaused")+" · "+report.optString("error",report.optString("status","unknown"))
+    )
+   }
+  }.onFailure{error->
+   showLaunchErrorDialog("Cheat Control Failed",error.message?:error.javaClass.simpleName)
+  }
+ }
+
+ private fun clearCheatFileForGame(game:GameLibraryItem){
+  val titleId=normalizeModTitleId(game.titleId)?:return
+  getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+   .remove(cheatFilePrefsKey(titleId)).apply()
+  if(selectedCheatFileTitleId==titleId)selectedCheatFileUri=null
+  PeanutsLogStore.info("Cleared Atmosphère cheat file for title $titleId")
+  refreshSwitchHome()
+ }
+
+ /**
+  * Parse Atmosphère's text cheat format as 32-bit VM words.
+  * Section names/comments are ignored; malformed tokens fail closed.
+  */
+ private fun parseAtmosphereCheatFile(uri:Uri):IntArray{
+  val maximumTextBytes=2*1024*1024
+  val text=contentResolver.openInputStream(uri)?.use{input->
+   val output=ByteArrayOutputStream()
+   val buffer=ByteArray(8192)
+   var total=0
+   while(true){
+    val count=input.read(buffer)
+    if(count<0)break
+    total+=count
+    if(total>maximumTextBytes)throw IllegalStateException("Atmosphère cheat file exceeds 2 MiB")
+    output.write(buffer,0,count)
+   }
+   String(output.toByteArray(),Charsets.UTF_8)
+  }?:throw IllegalStateException("Could not read the selected Atmosphère cheat file")
+  val words=ArrayList<Int>()
+  text.lineSequence().forEachIndexed{lineIndex,line->
+   val clean=line.substringBefore("//").substringBefore('#').substringBefore(';').trim()
+   if(clean.isEmpty()||(clean.startsWith("[")&&clean.endsWith("]")))return@forEachIndexed
+   val tokens=clean.split(Regex("\\s+"))
+   for(token in tokens){
+    if(!token.matches(Regex("[0-9A-Fa-f]{8}"))){
+     throw IllegalStateException("Invalid cheat opcode word at line ${lineIndex+1}: '$token'")
+    }
+    if(words.size>=16*1024)throw IllegalStateException("Atmosphère cheat program exceeds 16,384 words")
+    words.add(token.toLong(16).toInt())
+   }
+  }
+  if(words.isEmpty())throw IllegalStateException("No Atmosphère cheat opcode words were found")
+  return words.toIntArray()
+ }
+
+ private fun openModFolderPicker(game:GameLibraryItem){
+  val titleId=normalizeModTitleId(game.titleId)
+  if(titleId==null){
+   showLaunchErrorDialog("Title Identity Missing","This library item has no authenticated 16-digit title ID. Scan and verify the game package first.")
+   return
+  }
+  pendingModFolderTitleId=titleId
+  val picker=Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply{
+   addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+  }
+  runCatching{startActivityForResult(picker,9072)}.onFailure{error->
+   pendingModFolderTitleId=""
+   showLaunchErrorDialog("Could Not Open Mods Folder Picker",error.message?:error.javaClass.simpleName)
+  }
+ }
+
+ private fun clearModFolderForGame(game:GameLibraryItem){
+  val titleId=normalizeModTitleId(game.titleId)?:return
+  getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+   .remove(modFolderPrefsKey(titleId)).apply()
+  if(selectedModFolderTitleId==titleId)selectedModFolderUri=null
+  java.io.File(java.io.File(filesDir,"layeredfs-mods"),titleId).deleteRecursively()
+  PeanutsLogStore.info("Cleared LayeredFS mods for title $titleId")
+  refreshSwitchHome()
+ }
+
+ /**
+  * Copy the selected SAF RomFS directory into bounded app-private staging.
+  * The native Rust LayeredFS reader receives a stable filesystem path, never
+  * a provider URI or file descriptor whose lifetime could expire mid-session.
+  */
+ private fun stageLayeredFsModDirectory(treeUri:Uri,titleId:String):java.io.File{
+  val parent=java.io.File(filesDir,"layeredfs-mods")
+  if(!parent.exists()&&!parent.mkdirs())throw IllegalStateException("Could not create private LayeredFS staging directory")
+  val target=java.io.File(parent,titleId)
+  val staging=java.io.File(parent,".$titleId.staging")
+  staging.deleteRecursively()
+  if(!staging.mkdirs())throw IllegalStateException("Could not create temporary LayeredFS mod staging directory")
+  var fileCount=0
+  var totalBytes=0L
+  val maximumFiles=20000
+  val maximumBytes=2L*1024L*1024L*1024L
+  val projection=arrayOf(
+   DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+   DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+   DocumentsContract.Document.COLUMN_SIZE,
+   DocumentsContract.Document.COLUMN_MIME_TYPE,
+  )
+  fun safeChild(parentDir:java.io.File,name:String):java.io.File{
+   if(name.isBlank()||name=="."||name==".."||name.contains('/')||name.contains('\\')||name.indexOf('\u0000')>=0){
+    throw IllegalStateException("Invalid filename in selected mod folder")
+   }
+   val child=java.io.File(parentDir,name)
+   val root=staging.canonicalFile.toPath()
+   if(!child.canonicalFile.toPath().startsWith(root))throw IllegalStateException("LayeredFS folder escaped its staging root")
+   return child
+  }
+  fun copyDirectory(documentId:String,destination:java.io.File,depth:Int){
+   if(depth>32)throw IllegalStateException("LayeredFS mod folder nesting exceeds 32 levels")
+   if(!destination.exists()&&!destination.mkdirs())throw IllegalStateException("Could not create mod subdirectory")
+   val childUri=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,documentId)
+   val cursor=contentResolver.query(childUri,projection,null,null,null)
+    ?:throw IllegalStateException("Could not enumerate a selected mod directory")
+   cursor.use{rows->
+    while(rows.moveToNext()){
+     val childId=rows.getString(0)?:continue
+     val name=rows.getString(1)?:continue
+     val mime=rows.getString(3).orEmpty()
+     val output=safeChild(destination,name)
+     if(mime==DocumentsContract.Document.MIME_TYPE_DIR){
+      copyDirectory(childId,output,depth+1)
+     }else{
+      fileCount++
+      if(fileCount>maximumFiles)throw IllegalStateException("LayeredFS mod has more than $maximumFiles files")
+      val advertised=if(rows.isNull(2))-1L else rows.getLong(2)
+      if(advertised>512L*1024L*1024L)throw IllegalStateException("A LayeredFS mod file exceeds 512 MiB")
+      val documentUri=DocumentsContract.buildDocumentUriUsingTree(treeUri,childId)
+      val input=contentResolver.openInputStream(documentUri)
+       ?:throw IllegalStateException("Could not read mod file '$name'")
+      input.use{source->
+       java.io.FileOutputStream(output).use{sink->
+        val buffer=ByteArray(64*1024)
+        while(true){
+         val count=source.read(buffer)
+         if(count<0)break
+         totalBytes+=count
+         if(totalBytes>maximumBytes)throw IllegalStateException("LayeredFS mod exceeds the 2 GiB staging limit")
+         sink.write(buffer,0,count)
+        }
+        sink.fd.sync()
+       }
+      }
+      if(advertised>=0&&output.length()!=advertised){
+       throw IllegalStateException("Mod file '$name' changed while staging (expected $advertised bytes, received ${output.length()})")
+      }
+     }
+    }
+   }
+  }
+  try{
+   val rootId=DocumentsContract.getTreeDocumentId(treeUri)
+   copyDirectory(rootId,staging,0)
+   if(fileCount==0)throw IllegalStateException("The selected mod folder contains no files")
+   val existingBackup=java.io.File(parent,".$titleId.previous")
+   existingBackup.deleteRecursively()
+   if(target.exists()&&!target.renameTo(existingBackup)){
+    throw IllegalStateException("Could not rotate the previous LayeredFS mod cache")
+   }
+   if(!staging.renameTo(target)){
+    if(existingBackup.exists())existingBackup.renameTo(target)
+    throw IllegalStateException("Could not publish the staged LayeredFS mod folder")
+   }
+   existingBackup.deleteRecursively()
+   PeanutsLogStore.info("Staged $fileCount LayeredFS files ($totalBytes bytes) for $titleId")
+   return target
+  }catch(error:Exception){
+   staging.deleteRecursively()
+   throw error
+  }
+ }
+
  private fun restoreLibraryTreeUri(prefs:android.content.SharedPreferences,key:String):Uri?{
   val saved=prefs.getString(key,null)?:return null
   val uri=Uri.parse(saved)
@@ -7329,42 +7754,126 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
  private fun scanGameLibraryFoldersAsync(){
   thread(name="Peanuts-Scan-Library"){
    val raw=mutableListOf<ScannedPackage>()
+   val controlByBase=LinkedHashMap<Long,ScannedControlPresentation>()
    val sources=listOfNotNull(
     gameLibraryTreeUri?.let{it to "GAMES"},
     updateLibraryTreeUri?.let{it to "UPDATES"},
     dlcLibraryTreeUri?.let{it to "DLC"},
    )
    val folderLabels=mutableListOf<String>()
-   sources.forEach{(treeUri,role)->
-    val label=treeUri.lastPathSegment?.substringAfterLast(':').orEmpty().ifBlank{role.lowercase(Locale.US)}
-    folderLabels+= "$role: $label"
-    runCatching{
-     val rootId=DocumentsContract.getTreeDocumentId(treeUri)
-     val childrenUri=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,rootId)
-     val proj=arrayOf(
-      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-      DocumentsContract.Document.COLUMN_SIZE,
-      DocumentsContract.Document.COLUMN_MIME_TYPE,
-     )
-     contentResolver.query(childrenUri,proj,null,null,null)?.use{cursor->
-      while(cursor.moveToNext()){
-       val docId=cursor.getString(0)?:continue
-       val name=cursor.getString(1)?:continue
-       val size=if(cursor.isNull(2))0L else cursor.getLong(2)
-       val lower=name.lowercase(Locale.US)
-       if(lower.endsWith(".nsp")||lower.endsWith(".xci")){
+   var unverifiedPackages=0
+   var folderRoleMismatches=0
+   val keysUriSnapshot=selectedHeaderKeysUri
+   val titleKeysUriSnapshot=selectedTitleKeysUri
+   var prodKeys:ByteArray?=null
+   var titleKeys:ByteArray?=null
+   try{
+    prodKeys=keysUriSnapshot?.let{runCatching{readBoundedKeyDocument(it,1024*1024)}.getOrNull()}
+    titleKeys=titleKeysUriSnapshot?.let{runCatching{readBoundedKeyDocument(it,1024*1024)}.getOrNull()}
+    sources.forEach{(treeUri,role)->
+     val label=treeUri.lastPathSegment?.substringAfterLast(':').orEmpty().ifBlank{role.lowercase(Locale.US)}
+     folderLabels+="$role: $label"
+     runCatching{
+      val rootId=DocumentsContract.getTreeDocumentId(treeUri)
+      val childrenUri=DocumentsContract.buildChildDocumentsUriUsingTree(treeUri,rootId)
+      val proj=arrayOf(
+       DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+       DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+       DocumentsContract.Document.COLUMN_SIZE,
+       DocumentsContract.Document.COLUMN_MIME_TYPE,
+      )
+      contentResolver.query(childrenUri,proj,null,null,null)?.use{cursor->
+       while(cursor.moveToNext()){
+        val docId=cursor.getString(0)?:continue
+        val name=cursor.getString(1)?:continue
+        val size=if(cursor.isNull(2))0L else cursor.getLong(2)
+        val lower=name.lowercase(Locale.US)
+        if(!lower.endsWith(".nsp")&&!lower.endsWith(".xci"))continue
         val docUri=DocumentsContract.buildDocumentUriUsingTree(treeUri,docId)
         val fmt=if(lower.endsWith(".xci"))"XCI" else "NSP"
-        val parsed=parseTitlePackageMeta(docUri.toString(),name,fmt,size)
-        // Filename Title IDs win; folder role is only a fallback. Authenticated
-        // binary CNMT identity must be checked before content is applied.
-        val roleKind=when(role){"UPDATES"->"UPDATE";"DLC"->"DLC";else->"BASE"}
-        raw+=if(parsed.titleId==null&&role!="GAMES")parsed.copy(kind=roleKind) else parsed
+        val parsedName=parseTitlePackageMeta(docUri.toString(),name,fmt,size)
+        val keys=prodKeys
+        if(!NativeVulkanProbe.isLoaded||keys==null){
+         unverifiedPackages++
+         if(role=="GAMES")raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="UNVERIFIED")
+         continue
+        }
+        val report=runCatching{
+         contentResolver.openFileDescriptor(docUri,"r")?.use{descriptor->
+          val json=if(fmt=="XCI"){
+           NativeVulkanProbe.inspectVerifiedCnmtFromXci(descriptor.fd,keys,titleKeys)
+          }else{
+           NativeVulkanProbe.inspectVerifiedCnmtFromPfs0(descriptor.fd,keys,titleKeys)
+          }
+          JSONObject(json)
+         }?:JSONObject().put("ok",false).put("stage","documentOpen")
+        }.getOrElse{JSONObject().put("ok",false).put("stage","cnmtInspection").put("error",it.javaClass.simpleName)}
+        if(!report.optBoolean("ok")){
+         unverifiedPackages++
+         PeanutsLogStore.info("Package metadata not accepted: $name (${report.optString("stage")}, ${report.optInt("errorCode")})")
+         if(role=="GAMES")raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="UNVERIFIED")
+         continue
+        }
+        val kind=report.optString("kind").uppercase(Locale.US)
+        val expectedKind=when(role){"UPDATES"->"UPDATE";"DLC"->"DLC";else->"BASE"}
+        if(kind!=expectedKind){
+         folderRoleMismatches++
+         PeanutsLogStore.info("Rejected $name: binary CNMT type $kind does not belong in the $role folder")
+         continue
+        }
+        val titleId=report.optString("titleId").toULongOrNull(16)?.toLong()
+        val baseId=report.optString("baseApplicationId").toULongOrNull(16)?.toLong()
+        val version=if(report.has("version"))report.optLong("version") else null
+        if(titleId==null||baseId==null||baseId==0L||version==null){
+         unverifiedPackages++
+         continue
+        }
+        if(role=="GAMES"&&kind=="BASE"){
+         val control=runCatching{
+          contentResolver.openFileDescriptor(docUri,"r")?.use{controlDescriptor->
+           if(fmt=="XCI"){
+            NativeVulkanProbe.extractControlMetadataFromXci(
+             controlDescriptor.fd,keys,titleKeys,intArrayOf(0)
+            )
+           }else{
+            NativeVulkanProbe.extractControlMetadataFromPfs0(
+             controlDescriptor.fd,keys,titleKeys,intArrayOf(0)
+            )
+           }
+          }
+         }.getOrNull()
+         if(control?.getBoolean("ok",false)==true){
+          val controlTitleId=control.getLong("titleId")
+          if(controlTitleId==baseId){
+           val iconBytes=control.getByteArray("iconBytes")
+           val iconFile=if(iconBytes!=null&&iconBytes.isNotEmpty()){
+            runCatching{
+             GameLibraryStore.saveIcon(
+              applicationContext,controlTitleId,control.getInt("titleVersion"),iconBytes
+             )
+            }.getOrDefault("")
+           }else ""
+           controlByBase[baseId]=ScannedControlPresentation(
+            title=control.getString("title").orEmpty(),
+            publisher=control.getString("publisher").orEmpty(),
+            displayVersion=control.getString("displayVersion").orEmpty(),
+            iconFileName=iconFile,
+           )
+          }else{
+           PeanutsLogStore.warn("Ignored Control metadata with mismatched title identity for $name")
+          }
+         }else{
+          PeanutsLogStore.info("Control NACP/icon metadata unavailable for $name")
+         }
+        }
+        raw+=parsedName.copy(titleId=titleId,baseId=baseId,version=version,kind=kind)
        }
       }
-     }
-    }.onFailure{err->PeanutsLogStore.error("Failed scanning $role library folder $treeUri",err)}
+     }.onFailure{err->PeanutsLogStore.error("Failed scanning $role library folder $treeUri",err)}
+    }
+   }finally{
+    prodKeys?.let{java.util.Arrays.fill(it,0.toByte())}
+    titleKeys?.let{java.util.Arrays.fill(it,0.toByte())}
    }
    val bases=LinkedHashMap<Long,ScannedPackage>()
    val standalone=mutableListOf<ScannedPackage>()
@@ -7377,47 +7886,69 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
      "BASE"->{val bid=pkg.baseId;if(bid!=null){if(!bases.containsKey(bid))bases[bid]=pkg}else standalone+=pkg}
      "UPDATE"->{val bid=pkg.baseId;if(bid!=null)updatesByBase.getOrPut(bid){mutableListOf()}+=pkg else orphanedUpdates++}
      "DLC"->{val bid=pkg.baseId;if(bid!=null)dlcByBase.getOrPut(bid){mutableListOf()}+=pkg else orphanedDlc++}
+     "UNVERIFIED"->standalone+=pkg
     }
    }
    val grouped=mutableListOf<GameLibraryItem>()
    var totalUpdates=0
    var totalDlc=0
    bases.forEach{(bid,base)->
-    val upds=updatesByBase[bid].orEmpty().sortedBy{it.version?:0L}
-    val dlcs=dlcByBase[bid].orEmpty().distinctBy{it.titleId}
+    val upds=updatesByBase[bid].orEmpty().groupBy{it.version?:0L}.values.map{it.maxBy{pkg->pkg.sizeBytes}}.sortedBy{it.version?:0L}
+    val dlcs=dlcByBase[bid].orEmpty().groupBy{it.titleId}.values.map{it.maxBy{pkg->pkg.version?:0L}}.sortedBy{it.titleId?:0L}
     totalUpdates+=upds.size
     totalDlc+=dlcs.size
-    val latestVer=upds.lastOrNull()?.version?.let{"v$it"}.orEmpty()
+    val latestVer=upds.lastOrNull()?.version?.let{formatCnmtVersion(it)}.orEmpty()
+    val latestMountableUpdate=upds.filter{it.format=="NSP"||it.format=="PFS0"}
+     .maxByOrNull{it.version?:Long.MIN_VALUE}
+    val mountableDlcPackages=dlcs.filter{it.format=="NSP"||it.format=="PFS0"}
+    val control=controlByBase[bid]
     grouped+=GameLibraryItem(
-     uri=base.uri,displayName=base.cleanName,format=base.format,sizeBytes=base.sizeBytes,
+     uri=base.uri,
+     displayName=control?.title?.takeIf{it.isNotBlank()}?:base.cleanName,
+     format=base.format,sizeBytes=base.sizeBytes,
      fromFolder=true,titleId=base.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
-     versionTag=base.version?.let{"v$it"}.orEmpty(),updateCount=upds.size,
+     versionTag=base.version?.let{formatCnmtVersion(it)}.orEmpty(),updateCount=upds.size,
      latestUpdateLabel=latestVer,dlcCount=dlcs.size,
+     publisher=control?.publisher.orEmpty(),
+     displayVersion=control?.displayVersion.orEmpty(),
+     iconFileName=control?.iconFileName.orEmpty(),
+     latestUpdateUri=latestMountableUpdate?.uri.orEmpty(),
+     dlcPackageUris=mountableDlcPackages.map{it.uri},
     )
    }
    updatesByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedUpdates+=updatesByBase[it]?.size?:0}
    dlcByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedDlc+=dlcByBase[it]?.size?:0}
-   standalone.forEach{pkg->grouped+=GameLibraryItem(uri=pkg.uri,displayName=pkg.cleanName,format=pkg.format,sizeBytes=pkg.sizeBytes,fromFolder=true)}
+   standalone.forEach{pkg->grouped+=GameLibraryItem(uri=pkg.uri,displayName=pkg.cleanName,format=pkg.format,sizeBytes=pkg.sizeBytes,fromFolder=true,verificationStatus=if(pkg.kind=="UNVERIFIED")"UNVERIFIED" else "VERIFIED")}
    val deduped=LinkedHashMap<String,GameLibraryItem>()
    grouped.sortedBy{it.displayName.lowercase(Locale.US)}.forEach{item->
     val sig="${item.displayName.lowercase(Locale.US)}|${item.format}|${item.sizeBytes}"
     if(!deduped.containsKey(sig))deduped[sig]=item
    }
    val found=deduped.values.toList()
+   runCatching{GameLibraryStore.save(applicationContext,found)}
+    .onFailure{PeanutsLogStore.warn("Could not persist game library index: ${it.javaClass.simpleName}")}
    updatesDlcSummary=buildString{
-    append("Indexed: $totalUpdates update package(s), $totalDlc distinct DLC title(s)")
+    append("Indexed: $totalUpdates verified update version(s), $totalDlc distinct verified DLC title(s)")
     if(orphanedUpdates>0||orphanedDlc>0)append(" · unpaired: $orphanedUpdates update(s), $orphanedDlc DLC package(s)")
+    if(unverifiedPackages>0)append(" · $unverifiedPackages package(s) need valid keys or verified CNMT metadata")
+    if(folderRoleMismatches>0)append(" · rejected $folderRoleMismatches package(s) in the wrong folder")
     if(folderLabels.isNotEmpty())append("\nFolders: ${folderLabels.joinToString(" · ")}")
-    append("\nGrouping uses Title ID tags as provisional metadata. Authenticated binary CNMT identity must be checked before applying content.")
-    append("\nUpdates are catalogued but not applied; DLC is catalogued but not mounted or exposed through aoc:u yet.")
+    append("\nIdentity, content type, parent Application ID and version are read from authenticated binary CNMT, not filenames.")
+    append("\nMounting status: authenticated NSP/PFS0 and XCI secure-partition bases can mount verified NSP/PFS0 updates through BKTR; verified DLC packages are authenticated and attached to the title AOC namespace.")
    }
    gameFolderLabel=gameLibraryTreeUri?.let{uri->"Games: "+(uri.lastPathSegment?.substringAfterLast(':')?: "Selected Folder")}.orEmpty()
    folderGames=found
-   PeanutsLogStore.info("Scanned library roots ${sources.size}: ${found.size} base game(s), $totalUpdates update(s), $totalDlc DLC")
+   PeanutsLogStore.info("Scanned ${sources.size} library roots: ${found.size} base/diagnostic entries, $totalUpdates updates, $totalDlc DLC, $unverifiedPackages unverified, $folderRoleMismatches wrong-folder")
    runOnUiThread{refreshSwitchHome()}
   }
  }
 
+ private fun formatCnmtVersion(version:Long):String{
+  val major=(version ushr 26) and 0x3f
+  val minor=(version ushr 20) and 0x3f
+  val micro=(version ushr 16) and 0x0f
+  return "v$major.$minor.$micro"
+ }
  private fun buildCurrentGamesList():List<GameLibraryItem>{
   val byUri=LinkedHashSet<String>()
   val bySignature=LinkedHashSet<String>()
@@ -7433,20 +7964,16 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   selectedPackageUri?.let{uri->
    val fmt=if(selectedPackageFormat=="PFS0")"NSP" else selectedPackageFormat.uppercase(Locale.US)
    val safeFmt=if(fmt=="UNKNOWN")"NSP" else fmt
-   val parsed=parseTitlePackageMeta(uri.toString(),selectedPackageDisplayName.ifBlank{"Selected Title"}+"."+safeFmt.lowercase(Locale.US),safeFmt,selectedPackageSizeBytes)
-   if(parsed.kind=="BASE"){
-    addUnique(
-     GameLibraryItem(
-      uri=uri.toString(),
-      displayName=parsed.cleanName,
-      format=safeFmt,
-      sizeBytes=selectedPackageSizeBytes,
-      fromFolder=false,
-      titleId=parsed.titleId?.toULong()?.toString(16)?.uppercase(Locale.US)?.padStart(16,'0').orEmpty(),
-      versionTag=parsed.version?.let{"v$it"}.orEmpty(),
-     )
+   addUnique(
+    GameLibraryItem(
+     uri=uri.toString(),
+     displayName=selectedPackageDisplayName.substringBeforeLast('.').ifBlank{"Selected Title"},
+     format=safeFmt,
+     sizeBytes=selectedPackageSizeBytes,
+     fromFolder=false,
+     verificationStatus="UNVERIFIED",
     )
-   }
+   )
   }
   return result
  }

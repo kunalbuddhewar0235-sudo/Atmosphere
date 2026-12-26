@@ -111,6 +111,28 @@ pub struct GuestTransferMemoryInfo {
     /// Horizon MemoryPermission bits: read=1, write=2. Execute is never valid.
     pub(crate) permission: u32,
     pub(crate) region: GuestMemoryRegionIdentity,
+    pub(crate) original_permissions: Permissions,
+}
+
+/// Exact source/destination identity retained by SVC 0x04 until SVC 0x05
+/// restores the source's original read/write mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuestMemoryAliasInfo {
+    destination: u64,
+    source: u64,
+    size: u64,
+    source_region: GuestMemoryRegionIdentity,
+    destination_region: GuestMemoryRegionIdentity,
+}
+
+/// Exact destination VMA created by SVC 0x51 for a retained transfer-memory object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuestTransferMemoryMappingInfo {
+    object_id: u64,
+    destination: u64,
+    size: u64,
+    source_region: GuestMemoryRegionIdentity,
+    destination_region: GuestMemoryRegionIdentity,
 }
 
 /// Single-owner process lifecycle and saved-thread-context table.
@@ -133,6 +155,13 @@ pub struct GuestProcessSession {
     threads: BTreeMap<u64, GuestThreadRecord>,
     handles: GuestHandleTable,
     transfer_memories: BTreeMap<u64, GuestTransferMemoryInfo>,
+    /// SVC 0x51 aliases retained until the exact SVC 0x52 unmap.
+    transfer_memory_mappings: Vec<GuestTransferMemoryMappingInfo>,
+    /// Paired SVC 0x04/0x05 aliases. These remain process-owned, not handle-owned.
+    memory_aliases: Vec<GuestMemoryAliasInfo>,
+    /// Kernel-owned virtual heap mapping established by SVC 0x01.
+    heap_base: u64,
+    heap_size: u64,
 }
 
 impl Default for GuestProcessSession {
@@ -201,6 +230,10 @@ impl GuestProcessSession {
             threads: BTreeMap::new(),
             handles: GuestHandleTable::new(),
             transfer_memories: BTreeMap::new(),
+            transfer_memory_mappings: Vec::new(),
+            memory_aliases: Vec::new(),
+            heap_base: 0,
+            heap_size: 0,
         }
     }
 
@@ -281,6 +314,142 @@ impl GuestProcessSession {
 
     pub fn address_space_mut(&mut self) -> Option<&mut GuestMemory> {
         self.address_space.as_mut()
+    }
+
+    pub fn heap_region(&self) -> Option<(u64, u64)> {
+        (self.heap_base != 0 && self.heap_size != 0)
+            .then_some((self.heap_base, self.heap_size))
+    }
+
+    /// Apply Horizon SVC 0x01. The virtual heap base is selected once from the
+    /// emulator's user heap arena and remains stable across resize/shrink cycles.
+    /// The mapped pages are sparse and guest writes preserve the existing tail.
+    pub fn set_heap_size(&mut self, size: u64) -> Result<u64, MemoryError> {
+        const HEAP_ARENA_START: u64 = 0x8000_0000;
+        const HEAP_ARENA_END: u64 = crate::guest_memory::THREAD_LOCAL_ARENA_FLOOR;
+        const HEAP_ALIGNMENT: u64 = 0x20_0000;
+        const MAX_HEAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+        if self.state != GuestProcessState::Ready
+            || size > MAX_HEAP_BYTES
+            || !size.is_multiple_of(HEAP_ALIGNMENT)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let old_base = self.heap_base;
+        let old_size = self.heap_size;
+        let program_id = self.authenticated_program_id.unwrap_or(0);
+        let process_id = self.address_space_owner_process_id;
+        let lifecycle = self.lifecycle_generation;
+
+        let memory = self.address_space.as_mut().ok_or(MemoryError::InvalidInput)?;
+        if size == 0 {
+            if old_size != 0 {
+                memory.unmap(old_base)?;
+            }
+            self.heap_size = 0;
+            return Ok(old_base);
+        }
+        let requested = usize::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let base = if old_base == 0 {
+            let available_slots = (HEAP_ARENA_END - HEAP_ARENA_START)
+                .saturating_sub(size) / HEAP_ALIGNMENT;
+            if available_slots == 0 {
+                return Err(MemoryError::BudgetExceeded);
+            }
+            // Per-process address-space identity supplies a stable ASLR seed
+            // without exposing platform entropy or modifying guest state.
+            let seed = process_id
+                .rotate_left(17)
+                ^ program_id.rotate_left(31)
+                ^ lifecycle.rotate_left(7);
+            let start = HEAP_ARENA_START
+                .checked_add((seed % available_slots).saturating_mul(HEAP_ALIGNMENT))
+                .ok_or(MemoryError::AddressOverflow)?;
+            memory.find_free_range(start, HEAP_ARENA_END, size, HEAP_ALIGNMENT)
+                .or_else(|_| memory.find_free_range(
+                    HEAP_ARENA_START, start, size, HEAP_ALIGNMENT,
+                ))?
+        } else {
+            old_base
+        };
+
+        if old_base == 0 || old_size == 0 {
+            memory.map(base, requested, Permissions::READ_WRITE, None)?;
+        } else {
+            memory.resize_region(base, requested)?;
+        }
+        self.heap_base = base;
+        self.heap_size = size;
+        Ok(base)
+    }
+
+    /// Map a user read/write source into a free stack-area destination using
+    /// shared backing pages, matching Atmosphère SVC 0x04. The source VA is
+    /// inaccessible until the exact paired UnmapMemory request succeeds.
+    pub fn map_memory(
+        &mut self,
+        destination: u64,
+        source: u64,
+        size: u64,
+    ) -> Result<(), MemoryError> {
+        if self.state != GuestProcessState::Ready
+            || destination == 0 || source == 0 || size == 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE as u64)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.memory_aliases.iter().any(|alias| alias.destination == destination) {
+            return Err(MemoryError::OverlappingMapping);
+        }
+        self.memory_aliases.try_reserve(1).map_err(|_| MemoryError::AllocationFailure)?;
+        let length = usize::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let memory = self.address_space.as_mut().ok_or(MemoryError::MissingMapping)?;
+        let (source_region, destination_region) =
+            memory.map_memory_alias(destination, source, length)?;
+        self.memory_aliases.push(GuestMemoryAliasInfo {
+            destination,
+            source,
+            size,
+            source_region,
+            destination_region,
+        });
+        Ok(())
+    }
+
+    /// Unmap only the exact destination/source pair created by this process's
+    /// MapMemory call. Reversed, partial, stale, or mismatched pairs are rejected.
+    pub fn unmap_memory(
+        &mut self,
+        destination: u64,
+        source: u64,
+        size: u64,
+    ) -> Result<(), MemoryError> {
+        if self.state != GuestProcessState::Ready
+            || destination == 0 || source == 0 || size == 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE as u64)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let index = self.memory_aliases.iter().position(|alias| {
+            alias.destination == destination && alias.source == source && alias.size == size
+        }).ok_or(MemoryError::StaleMappingIdentity)?;
+        let alias = self.memory_aliases[index];
+        let length = usize::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let memory = self.address_space.as_mut().ok_or(MemoryError::MissingMapping)?;
+        memory.unmap_memory_alias(
+            destination,
+            source,
+            length,
+            alias.source_region,
+            alias.destination_region,
+        )?;
+        self.memory_aliases.swap_remove(index);
+        Ok(())
     }
 
     pub fn has_address_space(&self) -> bool {
@@ -580,22 +749,23 @@ impl GuestProcessSession {
             || size == 0
             || !address.is_multiple_of(PAGE_SIZE as u64)
             || !size.is_multiple_of(PAGE_SIZE as u64)
-            || permission & !0x3 != 0
-            || permission == 0x2
+            || !matches!(permission, 0 | 1 | 3)
         {
-            return Err(if permission & !0x3 != 0 || permission == 0x2 {
+            return Err(if !matches!(permission, 0 | 1 | 3) {
                 GuestProcessError::InvalidTransferMemoryPermission
             } else {
                 GuestProcessError::InvalidTransferMemory
             });
         }
         let length = usize::try_from(size).map_err(|_| GuestProcessError::InvalidTransferMemory)?;
-        let memory = self.address_space.as_ref().ok_or(GuestProcessError::InvalidState)?;
-        // Transfer-memory permission is a kernel/service ownership policy,
-        // not a requirement that the local process can currently read/write
-        // the range. In particular libnx initializes nvdrv with Perm_None.
-        let region = memory.mapped_region_identity(address, length)
-            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        let owner_permissions = match permission {
+            0 => Permissions::default(),
+            1 => Permissions::READ,
+            3 => Permissions::READ_WRITE,
+            _ => return Err(GuestProcessError::InvalidTransferMemoryPermission),
+        };
+        // Consume an object generation before changing source permissions. An
+        // exhausted identity counter cannot leave a half-locked source VMA.
         let object_id = NEXT_GUEST_TRANSFER_MEMORY_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
@@ -604,12 +774,32 @@ impl GuestProcessSession {
         if object_id == 0 {
             return Err(GuestProcessError::InvalidTransferMemory);
         }
-        let info = GuestTransferMemoryInfo { object_id, address, size, permission, region };
+        let (region, original_permissions) = self.address_space.as_mut()
+            .ok_or(GuestProcessError::InvalidState)?
+            .lock_transfer_memory_range(address, length, owner_permissions)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        let info = GuestTransferMemoryInfo {
+            object_id,
+            address,
+            size,
+            permission,
+            region,
+            original_permissions,
+        };
         self.transfer_memories.insert(object_id, info);
         match self.handles.insert(GuestHandleObject::TransferMemory { object_id }) {
             Ok(handle) => Ok(handle),
             Err(error) => {
                 self.transfer_memories.remove(&object_id);
+                if let Some(memory) = self.address_space.as_mut() {
+                    let _ = memory.unlock_transfer_memory_range(
+                        address,
+                        length,
+                        region,
+                        owner_permissions,
+                        original_permissions,
+                    );
+                }
                 Err(GuestProcessError::Handle(error))
             }
         }
@@ -649,36 +839,77 @@ impl GuestProcessSession {
         permission: u32,
     ) -> Result<GuestMemoryRegionIdentity, GuestProcessError> {
         let info = self.transfer_memory_info(handle)?;
-        if permission & !0x3 != 0 || permission == 0x2
-            || permission & !info.permission != 0
-            || size != info.size
-        {
-            return Err(if permission & !0x3 != 0 || permission == 0x2
-                || permission & !info.permission != 0
-            {
-                GuestProcessError::InvalidTransferMemoryPermission
-            } else {
-                GuestProcessError::InvalidTransferMemory
-            });
+        if !matches!(permission, 0 | 1 | 3) || permission != info.permission {
+            return Err(GuestProcessError::InvalidTransferMemoryPermission);
+        }
+        if size != info.size || destination == 0 {
+            return Err(GuestProcessError::InvalidTransferMemory);
+        }
+        if self.transfer_memory_mappings.iter().any(|mapping| {
+            mapping.object_id == info.object_id
+        }) {
+            // Atmosphère KTransferMemory owns one active destination mapping.
+            return Err(GuestProcessError::InvalidTransferMemory);
         }
         let length = usize::try_from(size)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
-        let permissions = match permission {
-            0 => Permissions::default(),
-            1 => Permissions::READ,
-            3 => Permissions::READ_WRITE,
-            _ => return Err(GuestProcessError::InvalidTransferMemoryPermission),
-        };
-        self.address_space.as_mut()
+        self.transfer_memory_mappings.try_reserve(1)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        let destination_region = self.address_space.as_mut()
             .ok_or(GuestProcessError::InvalidState)?
             .map_transfer_memory_alias(
                 destination,
                 info.address,
                 length,
-                permissions,
+                Permissions::READ_WRITE,
                 info.region,
             )
-            .map_err(|_| GuestProcessError::InvalidTransferMemory)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        self.transfer_memory_mappings.push(GuestTransferMemoryMappingInfo {
+            object_id: info.object_id,
+            destination,
+            size,
+            source_region: info.region,
+            destination_region,
+        });
+        Ok(destination_region)
+    }
+
+    /// SVC 0x52 must name the same live handle, destination and full extent that
+    /// were used for SVC 0x51. Page backing identities are rechecked on unmap.
+    pub fn unmap_transfer_memory(
+        &mut self,
+        handle: GuestHandle,
+        destination: u64,
+        size: u64,
+    ) -> Result<(), GuestProcessError> {
+        let info = self.transfer_memory_info(handle)?;
+        if size != info.size || destination == 0 {
+            return Err(GuestProcessError::InvalidTransferMemory);
+        }
+        let index = self.transfer_memory_mappings.iter().position(|mapping| {
+            mapping.object_id == info.object_id
+                && mapping.destination == destination
+                && mapping.size == size
+        }).ok_or(GuestProcessError::InvalidTransferMemory)?;
+        let mapping = self.transfer_memory_mappings[index];
+        if mapping.source_region != info.region {
+            return Err(GuestProcessError::InvalidTransferMemory);
+        }
+        let length = usize::try_from(size)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        self.address_space.as_mut()
+            .ok_or(GuestProcessError::InvalidState)?
+            .unmap_transfer_memory_alias_exact(
+                destination,
+                info.address,
+                length,
+                mapping.source_region,
+                mapping.destination_region,
+            )
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        self.transfer_memory_mappings.swap_remove(index);
+        Ok(())
     }
 
     pub fn transfer_memory_reference_count(&self, object_id: u64) -> usize {
@@ -715,6 +946,39 @@ impl GuestProcessSession {
         &mut self,
         handle: GuestHandle,
     ) -> Result<GuestHandleObject, GuestProcessError> {
+        let pending = self.handles.get(handle).map_err(GuestProcessError::Handle)?;
+        if let GuestHandleObject::TransferMemory { object_id } = pending {
+            if self.handles.object_reference_count(pending) == 1 {
+                if self.transfer_memory_mappings.iter()
+                    .any(|mapping| mapping.object_id == object_id)
+                {
+                    // KTransferMemory must be unmapped before its final handle
+                    // reference can retire and restore the owner mapping.
+                    return Err(GuestProcessError::InvalidTransferMemory);
+                }
+                let info = self.transfer_memories.get(&object_id).copied()
+                    .ok_or(GuestProcessError::InvalidTransferMemory)?;
+                let length = usize::try_from(info.size)
+                    .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+                let owner_permissions = match info.permission {
+                    0 => Permissions::default(),
+                    1 => Permissions::READ,
+                    3 => Permissions::READ_WRITE,
+                    _ => return Err(GuestProcessError::InvalidTransferMemoryPermission),
+                };
+                self.address_space.as_mut()
+                    .ok_or(GuestProcessError::InvalidState)?
+                    .unlock_transfer_memory_range(
+                        info.address,
+                        length,
+                        info.region,
+                        owner_permissions,
+                        info.original_permissions,
+                    )
+                    .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+            }
+        }
+
         let object = self.handles.remove(handle).map_err(GuestProcessError::Handle)?;
         if let GuestHandleObject::TransferMemory { object_id } = object {
             if self.handles.object_reference_count(object) == 0 {
@@ -1151,9 +1415,13 @@ impl GuestProcessSession {
         // counter is retained so these aliases cannot be reused accidentally.
         self.handles.remove_all_of_type(GuestHandleType::TransferMemory);
         self.transfer_memories.clear();
+        self.transfer_memory_mappings.clear();
+        self.memory_aliases.clear();
         self.destroyed_address_space_identity = self.address_space_identity;
         self.destroyed_address_space_generation = self.lifecycle_generation;
         self.address_space = None;
+        self.heap_base = 0;
+        self.heap_size = 0;
         self.address_space_identity = 0;
         Ok(())
     }
@@ -1167,7 +1435,10 @@ impl GuestProcessSession {
         self.threads.clear();
         self.handles.reset();
         self.transfer_memories.clear();
+        self.memory_aliases.clear();
         self.address_space = None;
+        self.heap_base = 0;
+        self.heap_size = 0;
         self.address_space_owner_process_id = 0;
         self.authenticated_program_id = None;
         self.address_space_identity = 0;
@@ -1267,6 +1538,83 @@ mod tests {
         session.begin_loading().unwrap();
         session.finish_loading().unwrap();
         session
+    }
+
+    #[test]
+    fn set_heap_size_maps_resizes_preserves_and_releases_live_process_heap() {
+        const MIB: u64 = 1024 * 1024;
+        let mut session = GuestProcessSession::new();
+        session.create(GuestMemory::new(16 * MIB).unwrap()).unwrap();
+        session.bind_address_space_owner(0x5151).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+
+        assert_eq!(
+            session.set_heap_size(2 * MIB - PAGE_SIZE as u64),
+            Err(MemoryError::InvalidInput),
+        );
+        let base = session.set_heap_size(2 * MIB).unwrap();
+        assert!(base >= 0x8000_0000);
+        assert_eq!(session.heap_region(), Some((base, 2 * MIB)));
+
+        session.address_space_mut().unwrap().write(base, b"live-heap").unwrap();
+        session.set_heap_size(4 * MIB).unwrap();
+        let mut observed = [0u8; 9];
+        session.address_space().unwrap().read(base, &mut observed).unwrap();
+        assert_eq!(&observed, b"live-heap");
+        assert_eq!(session.heap_region(), Some((base, 4 * MIB)));
+
+        session.set_heap_size(2 * MIB).unwrap();
+        assert_eq!(session.heap_region(), Some((base, 2 * MIB)));
+        session.set_heap_size(0).unwrap();
+        assert_eq!(session.heap_region(), None);
+        assert_eq!(session.set_heap_size(2 * MIB), Ok(base));
+    }
+
+    #[test]
+    fn map_memory_alias_hides_source_and_exact_unmap_restores_it() {
+        const SIZE: usize = PAGE_SIZE;
+        let mut memory = GuestMemory::new((PAGE_SIZE * 16) as u64).unwrap();
+        memory.map(
+            0x20_000,
+            SIZE,
+            Permissions::READ_WRITE,
+            Some(b"map-memory"),
+        ).unwrap();
+
+        let mut session = GuestProcessSession::new();
+        session.create(memory).unwrap();
+        session.bind_address_space_owner(0x5151).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+
+        session.map_memory(0x40_000, 0x20_000, SIZE as u64).unwrap();
+        let mut bytes = [0u8; 10];
+        assert_eq!(
+            session.address_space().unwrap().read(0x20_000, &mut bytes),
+            Err(MemoryError::PermissionDenied),
+        );
+        session.address_space().unwrap().read(0x40_000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"map-memory");
+        session.address_space_mut().unwrap()
+            .write(0x40_000, b"new-content").unwrap();
+
+        assert_eq!(
+            session.unmap_memory(0x40_000, 0x21_000, SIZE as u64),
+            Err(MemoryError::StaleMappingIdentity),
+        );
+        session.unmap_memory(0x40_000, 0x20_000, SIZE as u64).unwrap();
+        let mut restored = [0u8; 11];
+        session.address_space().unwrap().read(0x20_000, &mut restored).unwrap();
+        assert_eq!(&restored, b"new-content");
+        assert_eq!(
+            session.address_space().unwrap().read(0x40_000, &mut [0u8; 1]),
+            Err(MemoryError::MissingMapping),
+        );
+
+        // A fully unmapped source can be aliased again with a fresh destination.
+        session.map_memory(0x60_000, 0x20_000, SIZE as u64).unwrap();
+        session.unmap_memory(0x60_000, 0x20_000, SIZE as u64).unwrap();
     }
 
     #[test]
@@ -1664,6 +2012,56 @@ mod tests {
     }
 
     #[test]
+    fn transfer_memory_svc_model_tracks_and_restores_exact_alias() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 16) as u64).unwrap();
+        memory.map(
+            0x20_000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            Some(b"transfer"),
+        ).unwrap();
+
+        let mut session = GuestProcessSession::new();
+        session.create(memory).unwrap();
+        session.bind_address_space_owner(0x5151).unwrap();
+        session.begin_loading().unwrap();
+        session.finish_loading().unwrap();
+
+        let handle = session.create_transfer_memory(0x20_000, PAGE_SIZE as u64, 1).unwrap();
+        let destination = 0x40_000;
+        // Owner permission 1 keeps the source read-only while the mapped
+        // transfer destination itself is always user read/write.
+        session.map_transfer_memory(handle, destination, PAGE_SIZE as u64, 1).unwrap();
+        let mut bytes = [0u8; 8];
+        session.address_space().unwrap().read(destination, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"transfer");
+        session.address_space_mut().unwrap().write(destination, b"changed!").unwrap();
+        session.address_space().unwrap().read(0x20_000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"changed!");
+        assert_eq!(
+            session.address_space_mut().unwrap().write(0x20_000, b"blocked!"),
+            Err(MemoryError::PermissionDenied),
+        );
+
+        // A live mapping keeps its owning transfer-memory handle alive.
+        assert_eq!(
+            session.close_handle(handle),
+            Err(GuestProcessError::InvalidTransferMemory),
+        );
+        assert_eq!(
+            session.unmap_transfer_memory(handle, destination + PAGE_SIZE as u64, PAGE_SIZE as u64),
+            Err(GuestProcessError::InvalidTransferMemory),
+        );
+        session.unmap_transfer_memory(handle, destination, PAGE_SIZE as u64).unwrap();
+        assert_eq!(
+            session.address_space().unwrap().read(destination, &mut [0u8; 1]),
+            Err(MemoryError::MissingMapping),
+        );
+        session.close_handle(handle).unwrap();
+        session.address_space_mut().unwrap().write(0x20_000, b"restored").unwrap();
+    }
+
+    #[test]
     fn transfer_memory_handle_tracks_exact_region_and_alias_lifetime() {
         let mut session = ready_session();
         session.address_space_mut().unwrap()
@@ -1679,10 +2077,16 @@ mod tests {
         assert_eq!(session.transfer_memory_info(alias), Ok(info));
         assert_eq!(session.transfer_memory_reference_count(info.object_id), 1);
 
-        session.address_space_mut().unwrap().unmap(0x20_000).unwrap();
-        assert_eq!(session.transfer_memory_info(alias), Err(GuestProcessError::InvalidTransferMemory));
+        assert_eq!(
+            session.address_space_mut().unwrap().unmap(0x20_000),
+            Err(MemoryError::PermissionLocked),
+        );
         session.close_handle(alias).unwrap();
         assert_eq!(session.transfer_memory_reference_count(info.object_id), 0);
+        assert_eq!(
+            session.address_space_mut().unwrap().unmap(0x20_000),
+            Ok(()),
+        );
     }
 
     #[test]
@@ -1708,13 +2112,18 @@ mod tests {
         let handle = session.create_transfer_memory(0x50_000, PAGE_SIZE as u64, 0).unwrap();
         let info = session.transfer_memory_info(handle).unwrap();
         assert_eq!(info.permission, 0);
-        // Transfer-memory handle validity follows mapping identity, not the
-        // current local CPU read/write permissions.
+        // The owner mapping remains locked while the transfer object exists.
         assert_eq!(session.transfer_memory_info(handle), Ok(info));
+        assert_eq!(
+            session.address_space_mut().unwrap().unmap(0x50_000),
+            Err(MemoryError::PermissionLocked),
+        );
+        session.close_handle(handle).unwrap();
+        // Closing the final handle restores the original owner permissions.
         session.address_space_mut().unwrap().unmap(0x50_000).unwrap();
         assert_eq!(
             session.transfer_memory_info(handle),
-            Err(GuestProcessError::InvalidTransferMemory)
+            Err(GuestProcessError::Handle(GuestHandleError::InvalidHandle))
         );
     }
 

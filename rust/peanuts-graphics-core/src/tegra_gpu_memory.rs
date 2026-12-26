@@ -192,6 +192,14 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
     fn lock(&self) -> MutexGuard<'_, ManagerState<B::Backing>> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Adjust the guest GPU backing ceiling after an Android memory sample.
+    /// Existing resources remain valid; the applied limit never falls below
+    /// currently accounted Vulkan allocations.
+    pub fn set_budget_bytes(&self, requested_bytes: u64) -> u64 {
+        self.vram.set_budget_bytes(requested_bytes)
+    }
+
     fn checked_record(
         state: &mut ManagerState<B::Backing>,
         identity: GpuAllocationIdentity,

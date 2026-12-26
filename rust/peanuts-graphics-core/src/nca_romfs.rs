@@ -32,6 +32,10 @@ use crate::{
 };
 use zeroize::Zeroize;
 
+/// Switch CNMT PackagedContentInfo::ContentType value for Data content.
+pub const CNMT_CONTENT_TYPE_DATA: u8 = 2;
+/// Switch NCA main-header content type for Data NCA.
+pub const NCA_CONTENT_TYPE_DATA: u8 = 4;
 pub const IVFC_MAGIC: [u8; 4] = *b"IVFC";
 pub const IVFC_VERSION_MAJOR_MASK: u32 = 0xFFFF_0000;
 pub const IVFC_SUPPORTED_VERSION: u32 = 0x0002_0000;
@@ -75,8 +79,10 @@ pub enum NcaRomFsError {
     ProgramNotFoundInPackage,
     UnsupportedFsType,
     UnsupportedHashType(u8),
+    InvalidDlcTitleIdentity,
     UnsupportedEncryption(u8),
     UnsupportedStorageTransform,
+    Bktr(crate::bktr::BktrError),
     InvalidIvfcHeader,
     SectionRangeInvalid,
     RightsIdRequiresTitleKey,
@@ -184,6 +190,14 @@ pub fn parse_ivfc_meta_info(
     fs_header: &[u8],
     section_size: u64,
 ) -> Result<(RomFsSectionHeaderFields, IvfcMetaInfo), NcaRomFsError> {
+    parse_ivfc_meta_info_internal(fs_header, section_size, false)
+}
+
+fn parse_ivfc_meta_info_internal(
+    fs_header: &[u8],
+    section_size: u64,
+    allow_bktr_patch_layer: bool,
+) -> Result<(RomFsSectionHeaderFields, IvfcMetaInfo), NcaRomFsError> {
     let fs_meta = parse_romfs_fs_header_fields(fs_header)?;
     if fs_meta.fs_type != NcaFsType::RomFs {
         return Err(NcaRomFsError::UnsupportedFsType);
@@ -200,7 +214,7 @@ pub fn parse_ivfc_meta_info(
         ));
     }
     if fs_meta.metadata_hash_type != NcaMetadataHashType::None
-        || fs_meta.has_patch_layer
+        || (fs_meta.has_patch_layer && !allow_bktr_patch_layer)
         || fs_meta.has_sparse_layer
         || fs_meta.has_compression_layer
     {
@@ -379,12 +393,29 @@ impl OwnedSectionReader {
     }
 }
 
+impl ReadAt for OwnedSectionReader {
+    fn len(&self) -> u64 {
+        if self.nca.is_stable() { self.section_size } else { 0 }
+    }
+
+    fn is_stable(&self) -> bool {
+        self.nca.is_stable()
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        if !self.is_stable() {
+            return Err(SourceReadError::SourceChanged);
+        }
+        self.read_plain(offset, output)
+    }
+}
+
 /// Positional `RomFsSource` over an IVFC-verified NCA RomFS section.
 ///
 /// Every read verifies the full IVFC SHA-256 block chain up to `master_hash`
 /// using strictly bounded scratch memory (`<= 1 MiB` per block).
 pub struct NcaRomFsSource {
-    section: OwnedSectionReader,
+    section: Arc<dyn ReadAt + Send + Sync>,
     ivfc: IvfcMetaInfo,
 }
 
@@ -415,12 +446,67 @@ impl NcaRomFsSource {
             return Err(NcaRomFsError::SectionRangeInvalid);
         }
         Ok(Self {
-            section: OwnedSectionReader {
+            section: Arc::new(OwnedSectionReader {
                 nca,
                 section_offset,
                 section_size,
                 ctr_key,
-            },
+            }),
+            ivfc,
+        })
+    }
+
+    /// Open a BKTR-relocated update RomFS and verify its IVFC tree over
+    /// the *virtual* post-relocation storage. Both supplied sources must
+    /// already be authenticated, immutable section views; the patch source
+    /// must be plaintext AES-CTR where applicable. AES-CTR-EX, sparse,
+    /// compressed, and patch-meta-hash variants fail closed until their
+    /// metadata authentication/decryption layer is connected here.
+    pub fn open_bktr_update_section(
+        original_indirectable_storage: Arc<dyn ReadAt + Send + Sync>,
+        patch_section_plaintext: Arc<dyn ReadAt + Send + Sync>,
+        fs_header: &[u8],
+    ) -> Result<Self, NcaRomFsError> {
+        let fs_meta = parse_romfs_fs_header_fields(fs_header)?;
+        if fs_meta.fs_type != NcaFsType::RomFs {
+            return Err(NcaRomFsError::UnsupportedFsType);
+        }
+        if fs_meta.hash_type != NcaHashType::HierarchicalIntegrity {
+            return Err(NcaRomFsError::UnsupportedHashType(fs_meta.hash_type as u8));
+        }
+        if !matches!(fs_meta.encryption_type, NcaEncryptionType::None | NcaEncryptionType::AesCtr)
+            || fs_meta.metadata_hash_type != NcaMetadataHashType::None
+            || !fs_meta.has_patch_layer
+            || fs_meta.has_sparse_layer
+            || fs_meta.has_compression_layer
+        {
+            return Err(NcaRomFsError::UnsupportedStorageTransform);
+        }
+        if !original_indirectable_storage.is_stable() || !patch_section_plaintext.is_stable() {
+            return Err(NcaRomFsError::SourceChanged);
+        }
+
+        let patch_info = crate::bktr::BktrPatchInfo::parse_from_fs_header(
+            fs_header,
+            patch_section_plaintext.len(),
+        ).map_err(NcaRomFsError::Bktr)?;
+        let indirect_info = patch_info.indirect.ok_or(NcaRomFsError::UnsupportedStorageTransform)?;
+        if patch_info.aes_ctr_ex.is_some() {
+            return Err(NcaRomFsError::UnsupportedStorageTransform);
+        }
+
+        let mapped = crate::bktr::BktrIndirectStorage::open(
+            original_indirectable_storage,
+            patch_section_plaintext,
+            indirect_info,
+        ).map_err(NcaRomFsError::Bktr)?;
+        if mapped.index().start_offset() != 0 || mapped.len() == 0 {
+            return Err(NcaRomFsError::UnsupportedStorageTransform);
+        }
+        let virtual_section_size = mapped.len();
+        let (_, ivfc) = parse_ivfc_meta_info_internal(fs_header, virtual_section_size, true)?;
+        Ok(Self {
+            section: Arc::new(mapped),
             ivfc,
         })
     }
@@ -456,7 +542,7 @@ impl NcaRomFsSource {
             .checked_add(block_start)
             .ok_or(RomFsError::ArithmeticOverflow)?;
         self.section
-            .read_plain(sec_off, &mut out_block[..to_read])
+            .read_exact_at(sec_off, &mut out_block[..to_read], self.section.len())
             .map_err(|_| RomFsError::SourceIo)?;
 
         // Match read-only IntegrityVerificationStorage::CalcBlockHash: SHA-256 of
@@ -588,55 +674,78 @@ pub fn open_program_nca_romfs_from_owned_pfs0(
 
 /// Open the Program NCA RomFS using a prevalidated package view. This also
 /// supports XCI secure HFS0 entries projected into Pfs0Archive without copying.
-pub fn open_program_nca_romfs_from_owned_package(
+/// Open any CNMT-addressed content NCA's RomFS after validating the selected
+/// CNMT record, package catalog identity, NCA header Sign1 and IVFC tree.
+///
+/// The caller supplies both the CNMT record type and NCA main-header type
+/// explicitly because their numeric enumerations differ. This is used for
+/// Program, Control and eligible Data NCAs. BKTR, sparse and compressed NCA
+/// storage transforms are rejected by the IVFC parser; this API never treats a
+/// patch NCA as a plain RomFS image.
+pub fn open_cnmt_content_romfs_from_owned_package(
     source: Arc<dyn ReadAt + Send + Sync>,
     archive: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
     catalog: &VerifiedPackageCatalog,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
-    program_id_offset: u8,
+    content_id: &[u8; 16],
+    expected_cnmt_content_type: u8,
+    expected_nca_content_type: u8,
 ) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
-    let record = select_program_record(cnmt, program_id_offset)
-        .map_err(|_| NcaRomFsError::MissingProgramRecord)?;
+    let summary = cnmt.summary();
+    if summary.trailing_digest_present != 1 {
+        return Err(NcaRomFsError::MissingProgramRecord);
+    }
+    let mut selected = None;
+    for (index, record) in cnmt.content_records().iter().enumerate() {
+        if &record.content_id != content_id { continue; }
+        if selected.is_some() {
+            return Err(NcaRomFsError::ProgramNotFoundInPackage);
+        }
+        if record.content_type != expected_cnmt_content_type {
+            return Err(NcaRomFsError::UnsupportedFsType);
+        }
+        selected = Some((index, record));
+    }
+    let (record_index, record) = selected.ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
     let catalog_entry = catalog
-        .find_content(&record.content_id)
+        .find_content(content_id)
         .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
-    let pfs0_entry = archive
-        .entries()
-        .get(catalog_entry.package_entry_index)
-        .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
-    let (nca_abs_offset, pfs0_size) = archive
-        .entry_absolute_range(&pfs0_entry.name)
-        .map_err(|_| NcaRomFsError::ProgramNotFoundInPackage)?;
-    let nca = OwnedRangeReadAt::new(source.clone(), nca_abs_offset, pfs0_size)?;
+    if catalog_entry.record_index != record_index
+        || catalog_entry.size != record.size
+        || catalog_entry.expected_hash != record.hash
+    {
+        return Err(NcaRomFsError::ProgramNotFoundInPackage);
+    }
 
-    let header_key =
-        parse_header_key_safe(prod_keys_contents).map_err(NcaRomFsError::HeaderKeyParse)?;
+    let pfs0_entry = archive.entries().get(catalog_entry.package_entry_index)
+        .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
+    let (nca_abs_offset, pfs0_size) = archive.entry_absolute_range(&pfs0_entry.name)
+        .map_err(|_| NcaRomFsError::ProgramNotFoundInPackage)?;
+    let nca = OwnedRangeReadAt::new(source, nca_abs_offset, pfs0_size)?;
+
+    let header_key = parse_header_key_safe(prod_keys_contents)
+        .map_err(NcaRomFsError::HeaderKeyParse)?;
     let mut enc_hdr = [0u8; NCA_HEADER_REGION_SIZE];
-    nca.read_exact_at(0, &mut enc_hdr, nca.len())
-        .map_err(NcaRomFsError::HeaderRead)?;
+    nca.read_exact_at(0, &mut enc_hdr, nca.len()).map_err(NcaRomFsError::HeaderRead)?;
     let dec_res = decrypt_nca_header_region(&enc_hdr, header_key.as_bytes(), nca.len());
     enc_hdr.zeroize();
     let decrypted = dec_res.map_err(NcaRomFsError::HeaderCrypto)?;
-    let _sign1 = verify_production_nca_header_sign1(&decrypted.plaintext[..0x400])
+    verify_production_nca_header_sign1(&decrypted.plaintext[..0x400])
         .map_err(NcaRomFsError::HeaderSign1)?;
-    if decrypted.metadata.content_type != NCA_CONTENT_TYPE_PROGRAM {
+    if decrypted.metadata.content_type != expected_nca_content_type {
         return Err(NcaRomFsError::UnsupportedFsType);
     }
 
     for fs_idx in 0..decrypted.metadata.file_systems.len() {
         let info = decrypted.metadata.file_systems[fs_idx];
-        if info.start_sector == 0 || info.end_sector <= info.start_sector {
-            continue;
-        }
+        if info.start_sector == 0 || info.end_sector <= info.start_sector { continue; }
         let h_start = SECTION_HEADER_OFFSET + fs_idx * SECTION_HEADER_SIZE;
         let h_end = h_start + SECTION_HEADER_SIZE;
         let fs_header = &decrypted.plaintext[h_start..h_end];
         let fs_meta = parse_romfs_fs_header_fields(fs_header)?;
-        if fs_meta.fs_type != NcaFsType::RomFs {
-            continue;
-        }
+        if fs_meta.fs_type != NcaFsType::RomFs { continue; }
         let section_offset = u64::from(info.start_sector)
             .checked_mul(NCA_SECTOR_SIZE)
             .ok_or(NcaRomFsError::SectionRangeInvalid)?;
@@ -655,6 +764,260 @@ pub fn open_program_nca_romfs_from_owned_package(
         return Ok(Some(Arc::new(romfs)));
     }
     Ok(None)
+}
+
+/// Resolve one NCA content record through the authenticated CNMT/catalog,
+/// read its bounded NCA entry, decrypt the main header and verify production
+/// Sign1. Payload bytes are not trusted merely because they matched a filename.
+fn open_authenticated_cnmt_content_nca(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    archive: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    content_id: &[u8; 16],
+    expected_cnmt_content_type: u8,
+    expected_nca_content_type: u8,
+) -> Result<(OwnedRangeReadAt, DecryptedNcaHeader), NcaRomFsError> {
+    if cnmt.summary().trailing_digest_present != 1 {
+        return Err(NcaRomFsError::MissingProgramRecord);
+    }
+    let mut selected = None;
+    for (index, record) in cnmt.content_records().iter().enumerate() {
+        if &record.content_id != content_id { continue; }
+        if selected.is_some() {
+            return Err(NcaRomFsError::ProgramNotFoundInPackage);
+        }
+        if record.content_type != expected_cnmt_content_type {
+            return Err(NcaRomFsError::UnsupportedFsType);
+        }
+        selected = Some((index, record));
+    }
+    let (record_index, record) =
+        selected.ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
+    let catalog_entry = catalog.find_content(content_id)
+        .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
+    if catalog_entry.record_index != record_index
+        || catalog_entry.size != record.size
+        || catalog_entry.expected_hash != record.hash
+    {
+        return Err(NcaRomFsError::ProgramNotFoundInPackage);
+    }
+    let package_entry = archive.entries().get(catalog_entry.package_entry_index)
+        .ok_or(NcaRomFsError::ProgramNotFoundInPackage)?;
+    let (absolute_offset, entry_size) = archive.entry_absolute_range(&package_entry.name)
+        .map_err(|_| NcaRomFsError::ProgramNotFoundInPackage)?;
+    let nca = OwnedRangeReadAt::new(source, absolute_offset, entry_size)?;
+
+    let header_key = parse_header_key_safe(prod_keys_contents)
+        .map_err(NcaRomFsError::HeaderKeyParse)?;
+    let mut encrypted_header = [0u8; NCA_HEADER_REGION_SIZE];
+    nca.read_exact_at(0, &mut encrypted_header, nca.len())
+        .map_err(NcaRomFsError::HeaderRead)?;
+    let decrypted_result =
+        decrypt_nca_header_region(&encrypted_header, header_key.as_bytes(), nca.len());
+    encrypted_header.zeroize();
+    let decrypted = decrypted_result.map_err(NcaRomFsError::HeaderCrypto)?;
+    verify_production_nca_header_sign1(&decrypted.plaintext[..0x400])
+        .map_err(NcaRomFsError::HeaderSign1)?;
+    if decrypted.metadata.content_type != expected_nca_content_type {
+        return Err(NcaRomFsError::UnsupportedFsType);
+    }
+    Ok((nca, decrypted))
+}
+
+/// Open the base Program RomFS section as an authenticated, decrypted raw
+/// section view for BKTR storage index 0. This source is not independently
+/// mountable: its bytes become trusted only when the update's IVFC tree is
+/// verified over the post-relocation virtual image.
+pub fn open_cnmt_program_raw_romfs_section_from_owned_package(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    archive: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+) -> Result<Arc<dyn ReadAt + Send + Sync>, NcaRomFsError> {
+    let record = select_program_record(cnmt, program_id_offset)
+        .map_err(|_| NcaRomFsError::MissingProgramRecord)?;
+    let (nca, decrypted) = open_authenticated_cnmt_content_nca(
+        source,
+        archive,
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        &record.content_id,
+        crate::title_program_loader::CNMT_CONTENT_TYPE_PROGRAM,
+        NCA_CONTENT_TYPE_PROGRAM,
+    )?;
+
+    for fs_index in 0..decrypted.metadata.file_systems.len() {
+        let info = decrypted.metadata.file_systems[fs_index];
+        if info.start_sector == 0 || info.end_sector <= info.start_sector { continue; }
+        let header_start = SECTION_HEADER_OFFSET + fs_index * SECTION_HEADER_SIZE;
+        let fs_header = &decrypted.plaintext[header_start..header_start + SECTION_HEADER_SIZE];
+        let fs_meta = parse_romfs_fs_header_fields(fs_header)?;
+        if fs_meta.fs_type != NcaFsType::RomFs { continue; }
+        if fs_meta.has_patch_layer || fs_meta.has_sparse_layer || fs_meta.has_compression_layer {
+            return Err(NcaRomFsError::UnsupportedStorageTransform);
+        }
+        let section_offset = u64::from(info.start_sector)
+            .checked_mul(NCA_SECTOR_SIZE)
+            .ok_or(NcaRomFsError::SectionRangeInvalid)?;
+        let section_size = u64::from(info.end_sector - info.start_sector)
+            .checked_mul(NCA_SECTOR_SIZE)
+            .ok_or(NcaRomFsError::SectionRangeInvalid)?;
+        let ctr_key = match fs_meta.encryption_type {
+            NcaEncryptionType::None => None,
+            NcaEncryptionType::AesCtr => Some((
+                unwrap_ctr_key(&decrypted, Some(archive), prod_keys_contents, title_keys_contents)?,
+                fs_meta.aes_ctr_upper_iv,
+            )),
+            other => return Err(NcaRomFsError::UnsupportedEncryption(other as u8)),
+        };
+        let raw = OwnedSectionReader { nca, section_offset, section_size, ctr_key };
+        if !raw.is_stable() {
+            return Err(NcaRomFsError::SourceChanged);
+        }
+        return Ok(Arc::new(raw));
+    }
+    Err(NcaRomFsError::UnsupportedFsType)
+}
+
+/// Mount a verified Update Program NCA over the original Program section via
+/// Atmosphère-compatible BKTR indirect relocation, then verify IVFC against
+/// the virtual relocated image. The caller must supply the base section view
+/// returned by open_cnmt_program_raw_romfs_section_from_owned_package.
+/// AES-CTR-EX, sparse, compression and patch-meta-hash layouts fail closed.
+pub fn open_cnmt_bktr_update_romfs_from_owned_package(
+    update_source: Arc<dyn ReadAt + Send + Sync>,
+    update_archive: &Pfs0Archive<'_>,
+    update_cnmt: &VerifiedCnmt,
+    update_catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+    original_indirectable_storage: Arc<dyn ReadAt + Send + Sync>,
+) -> Result<Arc<dyn RomFsSource>, NcaRomFsError> {
+    let record = select_program_record(update_cnmt, program_id_offset)
+        .map_err(|_| NcaRomFsError::MissingProgramRecord)?;
+    let (nca, decrypted) = open_authenticated_cnmt_content_nca(
+        update_source,
+        update_archive,
+        update_cnmt,
+        update_catalog,
+        prod_keys_contents,
+        &record.content_id,
+        crate::title_program_loader::CNMT_CONTENT_TYPE_PROGRAM,
+        NCA_CONTENT_TYPE_PROGRAM,
+    )?;
+
+    for fs_index in 0..decrypted.metadata.file_systems.len() {
+        let info = decrypted.metadata.file_systems[fs_index];
+        if info.start_sector == 0 || info.end_sector <= info.start_sector { continue; }
+        let header_start = SECTION_HEADER_OFFSET + fs_index * SECTION_HEADER_SIZE;
+        let fs_header: [u8; SECTION_HEADER_SIZE] = decrypted.plaintext
+            [header_start..header_start + SECTION_HEADER_SIZE]
+            .try_into()
+            .map_err(|_| NcaRomFsError::SectionRangeInvalid)?;
+        let fs_meta = parse_romfs_fs_header_fields(&fs_header)?;
+        if fs_meta.fs_type != NcaFsType::RomFs { continue; }
+        if !fs_meta.has_patch_layer || fs_meta.has_sparse_layer || fs_meta.has_compression_layer {
+            return Err(NcaRomFsError::UnsupportedStorageTransform);
+        }
+        if fs_meta.metadata_hash_type != NcaMetadataHashType::None {
+            return Err(NcaRomFsError::UnsupportedStorageTransform);
+        }
+        let section_offset = u64::from(info.start_sector)
+            .checked_mul(NCA_SECTOR_SIZE)
+            .ok_or(NcaRomFsError::SectionRangeInvalid)?;
+        let section_size = u64::from(info.end_sector - info.start_sector)
+            .checked_mul(NCA_SECTOR_SIZE)
+            .ok_or(NcaRomFsError::SectionRangeInvalid)?;
+        let ctr_key = match fs_meta.encryption_type {
+            NcaEncryptionType::None => None,
+            NcaEncryptionType::AesCtr => Some((
+                unwrap_ctr_key(&decrypted, Some(update_archive), prod_keys_contents, title_keys_contents)?,
+                fs_meta.aes_ctr_upper_iv,
+            )),
+            other => return Err(NcaRomFsError::UnsupportedEncryption(other as u8)),
+        };
+        let patch_section: Arc<dyn ReadAt + Send + Sync> = Arc::new(OwnedSectionReader {
+            nca,
+            section_offset,
+            section_size,
+            ctr_key,
+        });
+        let mounted = NcaRomFsSource::open_bktr_update_section(
+            original_indirectable_storage,
+            patch_section,
+            &fs_header,
+        )?;
+        return Ok(Arc::new(mounted));
+    }
+    Err(NcaRomFsError::UnsupportedFsType)
+}
+
+/// Open one verified DLC Data NCA's RomFS as a separate AOC namespace
+/// source. The DLC Application ID is checked against the authenticated base
+/// Application ID. The caller supplies the AOC index assigned by its verified
+/// add-on-content catalog; no index is inferred from a filename.
+pub fn open_verified_dlc_data_romfs_from_owned_package(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    archive: &Pfs0Archive<'_>,
+    dlc_cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    expected_base_title_id: u64,
+    content_id: &[u8; 16],
+) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
+    let title_id = dlc_cnmt.summary().title_id;
+    if expected_base_title_id == 0
+        || expected_base_title_id & 0x1fff != 0
+        || title_id & !0x1fff != expected_base_title_id
+        || title_id & 0x1fff < 0x1000
+        || dlc_cnmt.summary().trailing_digest_present != 1
+    {
+        return Err(NcaRomFsError::InvalidDlcTitleIdentity);
+    }
+    open_cnmt_content_romfs_from_owned_package(
+        source,
+        archive,
+        dlc_cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        content_id,
+        CNMT_CONTENT_TYPE_DATA,
+        NCA_CONTENT_TYPE_DATA,
+    )
+}
+
+/// Open the Program NCA RomFS using its authenticated CNMT record.
+pub fn open_program_nca_romfs_from_owned_package(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    archive: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+) -> Result<Option<Arc<dyn RomFsSource>>, NcaRomFsError> {
+    let record = select_program_record(cnmt, program_id_offset)
+        .map_err(|_| NcaRomFsError::MissingProgramRecord)?;
+    open_cnmt_content_romfs_from_owned_package(
+        source,
+        archive,
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        &record.content_id,
+        crate::title_program_loader::CNMT_CONTENT_TYPE_PROGRAM,
+        NCA_CONTENT_TYPE_PROGRAM,
+    )
 }
 
 pub const fn abi_self_check() -> bool {
@@ -733,6 +1096,93 @@ mod tests {
         fs_hdr[l1_base + 16..l1_base + 20].copy_from_slice(&(block_order as i32).to_le_bytes());
         fs_hdr[IVFC_MASTER_HASH_OFFSET..IVFC_MASTER_HASH_OFFSET + 32].copy_from_slice(&master_hash);
         (fs_hdr, section)
+    }
+
+
+    fn make_single_entry_bktr_table(
+        patch_data: &[u8],
+        storage_index: i32,
+    ) -> (Vec<u8>, crate::bktr::BktrBucketInfo) {
+        use crate::bktr::{
+            BktrBucketHeader, BktrBucketInfo, BKTR_MAGIC, BKTR_NODE_SIZE,
+        };
+        let table_size = BKTR_NODE_SIZE * 2;
+        let table_offset = patch_data.len();
+        let mut patch_section = vec![0u8; table_offset + table_size];
+        patch_section[..patch_data.len()].copy_from_slice(patch_data);
+
+        // L1 node: one entry set, spanning the complete virtual RomFS section.
+        patch_section[table_offset..table_offset + 4].copy_from_slice(&0i32.to_le_bytes());
+        patch_section[table_offset + 4..table_offset + 8].copy_from_slice(&1i32.to_le_bytes());
+        patch_section[table_offset + 8..table_offset + 16]
+            .copy_from_slice(&(patch_data.len() as i64).to_le_bytes());
+        patch_section[table_offset + 16..table_offset + 24].copy_from_slice(&0i64.to_le_bytes());
+
+        // Entry set: one relocation starting at virtual offset zero.
+        let set = table_offset + BKTR_NODE_SIZE;
+        patch_section[set..set + 4].copy_from_slice(&0i32.to_le_bytes());
+        patch_section[set + 4..set + 8].copy_from_slice(&1i32.to_le_bytes());
+        patch_section[set + 8..set + 16]
+            .copy_from_slice(&(patch_data.len() as i64).to_le_bytes());
+        patch_section[set + 16..set + 24].copy_from_slice(&0i64.to_le_bytes());
+        patch_section[set + 24..set + 32].copy_from_slice(&0i64.to_le_bytes());
+        patch_section[set + 32..set + 36].copy_from_slice(&storage_index.to_le_bytes());
+
+        let info = BktrBucketInfo {
+            offset: table_offset as u64,
+            size: table_size as u64,
+            header: BktrBucketHeader {
+                magic: BKTR_MAGIC,
+                version: 1,
+                entry_count: 1,
+                reserved: 0,
+            },
+        };
+        (patch_section, info)
+    }
+
+    #[test]
+    fn verifies_bktr_relocated_update_romfs_after_mapping() {
+        let romfs_raw = build_test_romfs(&[("updated.bin", b"bktr-update-romfs")]);
+        let (mut fs_header, patch_data) = build_two_level_ivfc_section(&romfs_raw);
+        // PatchInfo: an indirect table at the end of the patch section. The
+        // BucketTree header is embedded in NcaPatchInfo at 0x100.
+        let (patch_section, info) = make_single_entry_bktr_table(&patch_data, 1);
+        fs_header[0x100..0x108].copy_from_slice(&(info.offset as i64).to_le_bytes());
+        fs_header[0x108..0x110].copy_from_slice(&(info.size as i64).to_le_bytes());
+        fs_header[0x110..0x114].copy_from_slice(&info.header.magic.to_le_bytes());
+        fs_header[0x114..0x118].copy_from_slice(&info.header.version.to_le_bytes());
+        fs_header[0x118..0x11c].copy_from_slice(&(info.header.entry_count as i32).to_le_bytes());
+
+        let original: Arc<dyn ReadAt + Send + Sync> = Arc::new(VecReadAt(vec![0u8; patch_data.len()]));
+        let patch: Arc<dyn ReadAt + Send + Sync> = Arc::new(VecReadAt(patch_section));
+        let source = Arc::new(
+            NcaRomFsSource::open_bktr_update_section(original, patch, &fs_header).unwrap()
+        );
+        let reader = RomFsReader::open(source).unwrap();
+        let handle = reader.open_file("/updated.bin").unwrap();
+        let mut bytes = vec![0u8; handle.byte_len as usize];
+        assert_eq!(reader.read_file_at(handle, 0, &mut bytes).unwrap(), bytes.len());
+        assert_eq!(bytes, b"bktr-update-romfs");
+    }
+
+    #[test]
+    fn rejects_bktr_update_with_invalid_relocation_storage_index() {
+        let romfs_raw = build_test_romfs(&[("updated.bin", b"update")]);
+        let (mut fs_header, patch_data) = build_two_level_ivfc_section(&romfs_raw);
+        let (patch_section, info) = make_single_entry_bktr_table(&patch_data, 2);
+        fs_header[0x100..0x108].copy_from_slice(&(info.offset as i64).to_le_bytes());
+        fs_header[0x108..0x110].copy_from_slice(&(info.size as i64).to_le_bytes());
+        fs_header[0x110..0x114].copy_from_slice(&info.header.magic.to_le_bytes());
+        fs_header[0x114..0x118].copy_from_slice(&info.header.version.to_le_bytes());
+        fs_header[0x118..0x11c].copy_from_slice(&(info.header.entry_count as i32).to_le_bytes());
+
+        let original: Arc<dyn ReadAt + Send + Sync> = Arc::new(VecReadAt(vec![0u8; patch_data.len()]));
+        let patch: Arc<dyn ReadAt + Send + Sync> = Arc::new(VecReadAt(patch_section));
+        assert!(matches!(
+            NcaRomFsSource::open_bktr_update_section(original, patch, &fs_header),
+            Err(NcaRomFsError::Bktr(crate::bktr::BktrError::InvalidStorageIndex))
+        ));
     }
 
     #[test]

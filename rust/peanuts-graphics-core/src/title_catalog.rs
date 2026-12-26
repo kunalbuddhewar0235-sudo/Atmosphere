@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 use crate::cnmt::CnmtSummaryFfi;
+use crate::cnmt_extended_header::{CnmtExtendedMetadataSummaryFfi, OK as CNMT_EXTENDED_METADATA_OK};
+use crate::cnmt_title_loader::VerifiedCnmt;
 
 pub const TITLE_ID_OFFSET_MASK: u64 = 0x1FFF;
 pub const TITLE_ID_UPDATE_OFFSET: u64 = 0x0800;
@@ -50,6 +52,10 @@ pub enum CnmtTitleIdMatchError {
     InvalidCnmtTitleId,
     InvalidExpectedBaseTitleId,
     BaseTitleMismatch,
+    ExtendedHeaderNotVerified,
+    ContentMetaTypeMismatch,
+    ParentApplicationMismatch,
+    InvalidPatchId,
 }
 
 /// Match a structurally parsed CNMT header against an optional expected base
@@ -82,6 +88,51 @@ pub fn match_cnmt_title_id(
         version: cnmt.version,
     })
 }
+
+/// Match an authenticated CNMT header together with its verified type-specific
+/// extended header. Patch and AddOnContent records must explicitly name the
+/// same parent ApplicationId; filenames never participate in this decision.
+pub fn match_verified_cnmt_metadata(
+    cnmt: &CnmtSummaryFfi,
+    extended: &CnmtExtendedMetadataSummaryFfi,
+    expected_base_title_id: Option<u64>,
+) -> Result<CnmtTitleIdMatch, CnmtTitleIdMatchError> {
+    let matched = match_cnmt_title_id(cnmt, expected_base_title_id)?;
+    if extended.content_meta_type != cnmt.content_meta_type
+        || extended.recognized_type != 1
+        || extended.extended_header_validated != 1
+        || extended.extended_data_size_validated != 1
+        || extended.nested_extended_data_validated != 1
+    {
+        return Err(CnmtTitleIdMatchError::ExtendedHeaderNotVerified);
+    }
+
+    let expected_type = match matched.kind {
+        TitleContentKind::BaseGame => 0x80,
+        TitleContentKind::Update => 0x81,
+        TitleContentKind::Dlc => 0x82,
+    };
+    if cnmt.content_meta_type != expected_type {
+        return Err(CnmtTitleIdMatchError::ContentMetaTypeMismatch);
+    }
+
+    match matched.kind {
+        TitleContentKind::BaseGame => {
+            if extended.patch_id != 0
+                && extended.patch_id != matched.base_application_id + TITLE_ID_UPDATE_OFFSET
+            {
+                return Err(CnmtTitleIdMatchError::InvalidPatchId);
+            }
+        }
+        TitleContentKind::Update | TitleContentKind::Dlc => {
+            if extended.application_id != matched.base_application_id {
+                return Err(CnmtTitleIdMatchError::ParentApplicationMismatch);
+            }
+        }
+    }
+    Ok(matched)
+}
+
 
 /// Returns the parent base Application ID for a base, update, or DLC Title ID.
 pub const fn base_application_id(title_id: u64) -> u64 {
@@ -191,6 +242,181 @@ pub struct GroupedBaseTitle {
     pub dlc_indices: Vec<u32>,
     pub dlc_entries: Vec<TitlePackageEntry>,
 }
+/// A package whose identity and version came from a verified binary CNMT,
+/// including its validated type-specific extended header. Never construct this
+/// from filename tags or folder names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedTitlePackageEntry {
+    entry: TitlePackageEntry,
+    metadata: CnmtTitleIdMatch,
+}
+
+impl VerifiedTitlePackageEntry {
+    /// Construct only from CNMT produced by the authenticated metadata-NCA
+    /// loader. Public callers cannot forge verified identity from filenames.
+    pub fn from_verified_cnmt(
+        entry: TitlePackageEntry,
+        cnmt: &VerifiedCnmt,
+        expected_base_title_id: Option<u64>,
+    ) -> Result<Self, CnmtTitleIdMatchError> {
+        if cnmt.extended_metadata_status() != CNMT_EXTENDED_METADATA_OK {
+            return Err(CnmtTitleIdMatchError::ExtendedHeaderNotVerified);
+        }
+        let metadata = match_verified_cnmt_metadata(
+            cnmt.summary(),
+            cnmt.extended_metadata(),
+            expected_base_title_id,
+        )?;
+        Ok(Self { entry, metadata })
+    }
+
+    pub fn entry(&self) -> &TitlePackageEntry { &self.entry }
+    pub fn metadata(&self) -> CnmtTitleIdMatch { self.metadata }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedGroupedBaseTitle {
+    pub base_title_id: u64,
+    pub base_entry: Option<TitlePackageEntry>,
+    pub update_entries: Vec<(u32, TitlePackageEntry)>,
+    /// One entry per DLC index; duplicate package copies do not inflate count.
+    pub dlc_entries: Vec<(u32, u32, TitlePackageEntry)>,
+}
+
+impl VerifiedGroupedBaseTitle {
+    /// Highest verified CNMT update version, if an update package is present.
+    pub fn selected_update(&self) -> Option<&(u32, TitlePackageEntry)> {
+        self.update_entries.last()
+    }
+
+    /// Orphaned update/DLC packages remain visible but cannot launch without a base.
+    pub fn is_launchable(&self) -> bool {
+        self.base_entry.is_some()
+    }
+
+    /// Return the highest verified version for a DLC index.
+    pub fn selected_dlc(&self, index: u32) -> Option<&(u32, u32, TitlePackageEntry)> {
+        self.dlc_entries.iter().filter(|(dlc_index, _, _)| *dlc_index == index)
+            .max_by_key(|(_, version, _)| *version)
+    }
+
+    /// Sorted DLC indices, de-duplicated for AOC service reporting.
+    pub fn installed_dlc_indices(&self) -> impl Iterator<Item = u32> + '_ {
+        self.dlc_entries.iter().map(|(index, _, _)| *index)
+    }
+}
+
+/// UI-ready library entry. Identity, version, update selection and DLC
+/// ownership remain grounded in verified CNMT; NACP contributes display-only
+/// title/publisher/version strings and an optional validated icon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedTitleLibraryEntry {
+    pub title: VerifiedGroupedBaseTitle,
+    pub control_metadata: Option<crate::nacp::ExtractedControlLibraryMetadata>,
+}
+
+impl VerifiedTitleLibraryEntry {
+    pub fn display_name(&self) -> &str {
+        self.control_metadata.as_ref()
+            .map(|metadata| metadata.title.as_str())
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.title.base_entry.as_ref().map(|entry| entry.filename.as_str()))
+            .unwrap_or("Unknown title")
+    }
+
+    pub fn publisher(&self) -> &str {
+        self.control_metadata.as_ref()
+            .map(|metadata| metadata.publisher.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn display_version(&self) -> &str {
+        self.control_metadata.as_ref()
+            .map(|metadata| metadata.display_version.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn icon_bytes(&self) -> Option<&[u8]> {
+        self.control_metadata.as_ref().map(|metadata| metadata.icon_bytes.as_slice())
+    }
+
+    pub fn is_launchable(&self) -> bool {
+        self.title.is_launchable()
+    }
+}
+
+/// Attach authenticated Control-NCA metadata to CNMT-reconciled title groups.
+/// Duplicate metadata snapshots for one title are resolved by the highest
+/// verified CNMT version; entries without Control metadata remain visible and
+/// use their package filename as the display fallback.
+pub fn build_verified_title_library(
+    groups: Vec<VerifiedGroupedBaseTitle>,
+    control_metadata: impl IntoIterator<Item = crate::nacp::ExtractedControlLibraryMetadata>,
+) -> Vec<VerifiedTitleLibraryEntry> {
+    let mut by_title_id = BTreeMap::new();
+    for metadata in control_metadata {
+        let should_replace = by_title_id.get(&metadata.title_id)
+            .map(|current: &crate::nacp::ExtractedControlLibraryMetadata| {
+                metadata.title_version > current.title_version
+            })
+            .unwrap_or(true);
+        if should_replace {
+            by_title_id.insert(metadata.title_id, metadata);
+        }
+    }
+
+    groups.into_iter().map(|title| {
+        let control_metadata = by_title_id.remove(&title.base_title_id);
+        VerifiedTitleLibraryEntry { title, control_metadata }
+    }).collect()
+}
+
+/// Reconcile packages using only identities already authenticated by the
+/// verified CNMT matcher. Orphaned updates/DLC remain visible as groups with
+/// no base package so callers can report them instead of silently mounting.
+pub fn group_verified_titles(
+    entries: &[VerifiedTitlePackageEntry],
+) -> Vec<VerifiedGroupedBaseTitle> {
+    let mut groups: BTreeMap<u64, VerifiedGroupedBaseTitle> = BTreeMap::new();
+    for package in entries {
+        let metadata = package.metadata;
+        let group = groups.entry(metadata.base_application_id).or_insert_with(|| {
+            VerifiedGroupedBaseTitle {
+                base_title_id: metadata.base_application_id,
+                base_entry: None,
+                update_entries: Vec::new(),
+                dlc_entries: Vec::new(),
+            }
+        });
+        match metadata.kind {
+            TitleContentKind::BaseGame => {
+                if group.base_entry.is_none() {
+                    group.base_entry = Some(package.entry.clone());
+                }
+            }
+            TitleContentKind::Update => {
+                if !group.update_entries.iter().any(|(version, _)| *version == metadata.version) {
+                    group.update_entries.push((metadata.version, package.entry.clone()));
+                }
+            }
+            TitleContentKind::Dlc => {
+                let Some(index) = dlc_index(metadata.cnmt_title_id) else { continue };
+                if let Some(existing) = group.dlc_entries.iter_mut().find(|(old_index, _, _)| *old_index == index) {
+                    if metadata.version > existing.1 {
+                        *existing = (index, metadata.version, package.entry.clone());
+                    }
+                } else {
+                    group.dlc_entries.push((index, metadata.version, package.entry.clone()));
+                }
+            }
+        }
+    }
+    for group in groups.values_mut() {
+        group.update_entries.sort_by_key(|(version, _)| *version);
+        group.dlc_entries.sort_by_key(|(index, _, _)| *index);
+    }
+    groups.into_values().collect()
+}
 
 /// Groups base games, updates, and DLC packages by base Application ID.
 /// Packages without a recognizable Title ID remain standalone base entries.
@@ -255,18 +481,127 @@ pub fn group_titles(entries: &[TitlePackageEntry]) -> Vec<GroupedBaseTitle> {
     out
 }
 
-pub const fn abi_self_check() -> bool {
+pub fn abi_self_check() -> bool {
     matches!(classify_title_id(0x0100_DCA0_064A_6000), TitleContentKind::BaseGame)
         && matches!(classify_title_id(0x0100_DCA0_064A_6800), TitleContentKind::Update)
         && matches!(classify_title_id(0x0100_DCA0_064A_7001), TitleContentKind::Dlc)
         && base_application_id(0x0100_DCA0_064A_6800) == 0x0100_DCA0_064A_6000
         && base_application_id(0x0100_DCA0_064A_7001) == 0x0100_DCA0_064A_6000
         && matches!(dlc_index(0x0100_DCA0_064A_7001), Some(1))
+        && match_verified_cnmt_metadata(
+            &CnmtSummaryFfi { title_id: 0x0100_DCA0_064A_6800, content_meta_type: 0x81, ..Default::default() },
+            &CnmtExtendedMetadataSummaryFfi { content_meta_type: 0x81, recognized_type: 1, extended_header_validated: 1, extended_data_size_validated: 1, nested_extended_data_validated: 1, application_id: 0x0100_DCA0_064A_6000, ..Default::default() },
+            Some(0x0100_DCA0_064A_6000),
+        ).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verified_package(title_id: u64, kind: TitleContentKind, version: u32, name: &str) -> VerifiedTitlePackageEntry {
+        VerifiedTitlePackageEntry {
+            entry: TitlePackageEntry { uri: format!("content://{name}"), filename: name.to_owned(), size_bytes: 1 },
+            metadata: CnmtTitleIdMatch { cnmt_title_id: title_id, base_application_id: base_application_id(title_id), kind, version },
+        }
+    }
+
+    #[test]
+    fn verified_catalog_uses_cnmt_versions_and_deduplicates_dlc_indices() {
+        let base = 0x0100_DCA0_064A_6000;
+        let entries = vec![
+            verified_package(base | 0x1001, TitleContentKind::Dlc, 0, "dlc-one.nsp"),
+            verified_package(base | TITLE_ID_UPDATE_OFFSET, TitleContentKind::Update, 196608, "update-old.nsp"),
+            verified_package(base, TitleContentKind::BaseGame, 0, "base.nsp"),
+            verified_package(base | TITLE_ID_UPDATE_OFFSET, TitleContentKind::Update, 262144, "update-new.nsp"),
+            verified_package(base | 0x1001, TitleContentKind::Dlc, 1, "dlc-one-new.nsp"),
+            verified_package(base | 0x1002, TitleContentKind::Dlc, 0, "dlc-two.nsp"),
+        ];
+        let groups = group_verified_titles(&entries);
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.base_entry.as_ref().unwrap().filename, "base.nsp");
+        assert_eq!(group.update_entries.len(), 2);
+        assert_eq!(group.selected_update().unwrap().0, 262144);
+        assert_eq!(group.selected_update().unwrap().1.filename, "update-new.nsp");
+        assert_eq!(group.dlc_entries.len(), 2);
+        assert_eq!(group.dlc_entries[0].0, 1);
+        assert_eq!(group.dlc_entries[0].2.filename, "dlc-one-new.nsp");
+        assert_eq!(group.dlc_entries[1].0, 2);
+    }
+
+    #[test]
+    fn verified_group_exposes_launchability_and_highest_dlc_version() {
+        let base = 0x0100_DCA0_064A_6000;
+        let entries = vec![
+            verified_package(base | 0x1002, TitleContentKind::Dlc, 1, "dlc-two-old.nsp"),
+            verified_package(base | 0x1002, TitleContentKind::Dlc, 4, "dlc-two-new.nsp"),
+            verified_package(base, TitleContentKind::BaseGame, 0, "base.nsp"),
+        ];
+        let groups = group_verified_titles(&entries);
+        let group = &groups[0];
+        assert!(group.is_launchable());
+        assert_eq!(group.selected_dlc(2).map(|(_, version, entry)| (*version, entry.filename.as_str())),
+            Some((4, "dlc-two-new.nsp")));
+        assert_eq!(group.installed_dlc_indices().collect::<Vec<_>>(), vec![2]);
+    }
+
+    #[test]
+    fn verified_catalog_preserves_orphaned_updates_for_diagnostics() {
+        let base = 0x0100_DCA0_064A_6000;
+        let entries = vec![verified_package(base | TITLE_ID_UPDATE_OFFSET, TitleContentKind::Update, 1, "orphan-update.nsp")];
+        let groups = group_verified_titles(&entries);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].base_entry.is_none());
+        assert_eq!(groups[0].selected_update().unwrap().1.filename, "orphan-update.nsp");
+    }
+    #[test]
+    fn library_metadata_is_attached_to_verified_base_identity_and_uses_highest_version() {
+        let base = 0x0100_DCA0_064A_6000;
+        let groups = group_verified_titles(&[
+            verified_package(base, TitleContentKind::BaseGame, 0, "base-game.nsp"),
+            verified_package(base | TITLE_ID_UPDATE_OFFSET, TitleContentKind::Update, 196608, "update.nsp"),
+            verified_package(base | 0x1001, TitleContentKind::Dlc, 0, "dlc.nsp"),
+        ]);
+        let stale = crate::nacp::ExtractedControlLibraryMetadata {
+            title_id: base,
+            title_version: 0,
+            title: "Old title".to_owned(),
+            publisher: "Publisher".to_owned(),
+            display_version: "1.0".to_owned(),
+            language: crate::nacp::NacpLanguage::AmericanEnglish,
+            icon_bytes: vec![0x89, b'P', b'N', b'G'],
+        };
+        let current = crate::nacp::ExtractedControlLibraryMetadata {
+            title_id: base,
+            title_version: 1,
+            title: "Display title".to_owned(),
+            publisher: "Studio".to_owned(),
+            display_version: "1.1".to_owned(),
+            language: crate::nacp::NacpLanguage::AmericanEnglish,
+            icon_bytes: vec![0x89, b'P', b'N', b'G', 1],
+        };
+        let library = build_verified_title_library(groups, [stale, current]);
+        assert_eq!(library.len(), 1);
+        assert_eq!(library[0].display_name(), "Display title");
+        assert_eq!(library[0].publisher(), "Studio");
+        assert_eq!(library[0].display_version(), "1.1");
+        assert_eq!(library[0].icon_bytes(), Some(&[0x89, b'P', b'N', b'G', 1][..]));
+        assert!(library[0].is_launchable());
+        assert_eq!(library[0].title.installed_dlc_indices().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn library_entries_keep_filename_fallback_when_control_metadata_is_missing() {
+        let base = 0x0100_DCA0_064A_6000;
+        let groups = group_verified_titles(&[
+            verified_package(base, TitleContentKind::BaseGame, 0, "fallback-game.nsp"),
+        ]);
+        let library = build_verified_title_library(groups, []);
+        assert_eq!(library[0].display_name(), "fallback-game.nsp");
+        assert_eq!(library[0].publisher(), "");
+        assert_eq!(library[0].icon_bytes(), None);
+    }
 
     #[test]
     fn classifies_base_update_and_dlc_title_ids() {
@@ -314,6 +649,115 @@ mod tests {
         assert_eq!(match_cnmt_title_id(&invalid_offset, None), Err(CnmtTitleIdMatchError::InvalidCnmtTitleId));
         let update = CnmtSummaryFfi { title_id: base | TITLE_ID_UPDATE_OFFSET, ..Default::default() };
         assert_eq!(match_cnmt_title_id(&update, Some(base | TITLE_ID_UPDATE_OFFSET)), Err(CnmtTitleIdMatchError::InvalidExpectedBaseTitleId));
+    }
+
+    #[test]
+    fn verified_extended_headers_bind_patch_and_dlc_to_the_exact_application() {
+        let base = 0x0100_DCA0_064A_6000;
+        let mut base_cnmt = CnmtSummaryFfi {
+            title_id: base,
+            content_meta_type: 0x80,
+            version: 0,
+            ..Default::default()
+        };
+        let mut base_ext = CnmtExtendedMetadataSummaryFfi {
+            content_meta_type: 0x80,
+            recognized_type: 1,
+            extended_header_validated: 1,
+            extended_data_size_validated: 1,
+            nested_extended_data_validated: 1,
+            patch_id: base + TITLE_ID_UPDATE_OFFSET,
+            ..Default::default()
+        };
+        let matched = match_verified_cnmt_metadata(&base_cnmt, &base_ext, Some(base)).unwrap();
+        assert_eq!(matched.kind, TitleContentKind::BaseGame);
+        assert_eq!(matched.base_application_id, base);
+
+        let update_cnmt = CnmtSummaryFfi {
+            title_id: base + TITLE_ID_UPDATE_OFFSET,
+            content_meta_type: 0x81,
+            version: 196608,
+            ..Default::default()
+        };
+        let update_ext = CnmtExtendedMetadataSummaryFfi {
+            content_meta_type: 0x81,
+            recognized_type: 1,
+            extended_header_validated: 1,
+            extended_data_size_validated: 1,
+            nested_extended_data_validated: 1,
+            application_id: base,
+            ..Default::default()
+        };
+        let update = match_verified_cnmt_metadata(&update_cnmt, &update_ext, Some(base)).unwrap();
+        assert_eq!(update.kind, TitleContentKind::Update);
+        assert_eq!(update.version, 196608);
+
+        let dlc_cnmt = CnmtSummaryFfi {
+            title_id: base + 0x1002,
+            content_meta_type: 0x82,
+            version: 0,
+            ..Default::default()
+        };
+        let dlc_ext = CnmtExtendedMetadataSummaryFfi {
+            content_meta_type: 0x82,
+            recognized_type: 1,
+            extended_header_validated: 1,
+            extended_data_size_validated: 1,
+            nested_extended_data_validated: 1,
+            application_id: base,
+            ..Default::default()
+        };
+        let dlc = match_verified_cnmt_metadata(&dlc_cnmt, &dlc_ext, Some(base)).unwrap();
+        assert_eq!(dlc.kind, TitleContentKind::Dlc);
+        assert_eq!(dlc_index(dlc.cnmt_title_id), Some(2));
+
+        base_cnmt.content_meta_type = 0x81;
+        assert_eq!(
+            match_verified_cnmt_metadata(&base_cnmt, &base_ext, Some(base)),
+            Err(CnmtTitleIdMatchError::ExtendedHeaderNotVerified)
+        );
+        base_ext.patch_id = base + 0x1000;
+        assert_eq!(
+            match_verified_cnmt_metadata(
+                &CnmtSummaryFfi { title_id: base, content_meta_type: 0x80, ..Default::default() },
+                &base_ext,
+                Some(base),
+            ),
+            Err(CnmtTitleIdMatchError::InvalidPatchId)
+        );
+    }
+
+    #[test]
+    fn verified_patch_and_dlc_parent_ids_must_match_exactly() {
+        let base = 0x0100_DCA0_064A_6000;
+        let update = CnmtSummaryFfi {
+            title_id: base + TITLE_ID_UPDATE_OFFSET,
+            content_meta_type: 0x81,
+            ..Default::default()
+        };
+        let wrong_parent = CnmtExtendedMetadataSummaryFfi {
+            content_meta_type: 0x81,
+            recognized_type: 1,
+            extended_header_validated: 1,
+            extended_data_size_validated: 1,
+            nested_extended_data_validated: 1,
+            application_id: base + 0x2000,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_verified_cnmt_metadata(&update, &wrong_parent, Some(base)),
+            Err(CnmtTitleIdMatchError::ParentApplicationMismatch)
+        );
+        let unverified = CnmtExtendedMetadataSummaryFfi {
+            content_meta_type: 0x81,
+            recognized_type: 1,
+            application_id: base,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_verified_cnmt_metadata(&update, &unverified, Some(base)),
+            Err(CnmtTitleIdMatchError::ExtendedHeaderNotVerified)
+        );
     }
 
     #[test]

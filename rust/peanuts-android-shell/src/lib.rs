@@ -23,6 +23,8 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, attach_title_audio_sink, clear_title_hid_touches,
+    guest_memory_committed_bytes, set_guest_memory_backing_budget,
+    trim_cached_guest_memory,
     detach_title_audio_sink, last_session_error, run_title_session_slice, stop_title_session,
     write_title_guest_render_target_readbacks, AndroidTitleSessionDrawBackend,
 };
@@ -73,6 +75,11 @@ use std::time::{Duration, Instant};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use peanuts_graphics_core::memory_pools::{
+    application_cpu_backing_limit_bytes, application_gpu_backing_limit_bytes,
+    calculate_memory_pool_plan, MemoryPoolSample,
+    RENDERER_STAGING_RESERVE_BYTES,
+};
 
 #[cfg(target_os = "android")]
 static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
@@ -81,6 +88,21 @@ static CUSTOM_VK_IS_TURNIP: AtomicBool = AtomicBool::new(false);
 static SHELL_OWNED_SESSION_HANDLE: AtomicU64 = AtomicU64::new(0);
 static SHELL_PAUSED: AtomicBool = AtomicBool::new(false);
 static SHELL_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHELL_MEMORY_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static SHELL_MEMORY_AVAILABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static SHELL_MEMORY_THRESHOLD_BYTES: AtomicU64 = AtomicU64::new(0);
+static SHELL_MEMORY_LOW: AtomicBool = AtomicBool::new(false);
+static SHELL_MEMORY_LOW_RAM_DEVICE: AtomicBool = AtomicBool::new(false);
+
+fn current_memory_pool_sample() -> MemoryPoolSample {
+    MemoryPoolSample {
+        total_memory_bytes: SHELL_MEMORY_TOTAL_BYTES.load(Ordering::Acquire),
+        available_memory_bytes: SHELL_MEMORY_AVAILABLE_BYTES.load(Ordering::Acquire),
+        memory_threshold_bytes: SHELL_MEMORY_THRESHOLD_BYTES.load(Ordering::Acquire),
+        low_memory: SHELL_MEMORY_LOW.load(Ordering::Acquire),
+        low_ram_device: SHELL_MEMORY_LOW_RAM_DEVICE.load(Ordering::Acquire),
+    }
+}
 
 const MAX_SHELL_LOG_LINES: usize = 256;
 
@@ -193,23 +215,20 @@ const PIPELINE_CACHE_FILE_NAME: &str = "adreno_pipeline_cache.bin";
 
 #[cfg(target_os = "android")]
 fn load_pipeline_cache(path: &std::path::Path) -> Vec<u8> {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Vec::new();
-    };
-    if meta.len() == 0 || meta.len() > MAX_PIPELINE_CACHE_BYTES as u64 {
-        return Vec::new();
-    }
-    std::fs::read(path).unwrap_or_default()
+    peanuts_graphics_core::persistent_cache::load_bounded(path, MAX_PIPELINE_CACHE_BYTES)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 #[cfg(target_os = "android")]
 fn save_pipeline_cache(path: &std::path::Path, bytes: &[u8]) {
-    if bytes.is_empty() || bytes.len() > MAX_PIPELINE_CACHE_BYTES {
-        return;
-    }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    if let Err(error) = peanuts_graphics_core::persistent_cache::save_atomic(
+        path,
+        bytes,
+        MAX_PIPELINE_CACHE_BYTES,
+    ) {
+        push_shell_log(true, format!("Vulkan pipeline cache checkpoint failed: {error}"));
     }
 }
 
@@ -275,6 +294,36 @@ pub const ANDROID_SHELL_ABI_VERSION: u32 = 2;
 #[unsafe(no_mangle)]
 pub extern "C" fn peanuts_android_shell_abi_version() -> u32 {
     ANDROID_SHELL_ABI_VERSION
+}
+
+/// Update the latest Android memory sample used by the NativeActivity's
+/// Vulkan backing budget. Invalid samples disable new guest GPU allocations.
+#[unsafe(no_mangle)]
+pub extern "C" fn peanuts_android_shell_set_memory_pool_sample(
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+) {
+    let valid = total_memory_bytes != 0
+        && available_memory_bytes <= total_memory_bytes
+        && memory_threshold_bytes <= total_memory_bytes
+        && low_memory <= 1
+        && low_ram_device <= 1;
+    if !valid {
+        SHELL_MEMORY_TOTAL_BYTES.store(0, Ordering::Release);
+        SHELL_MEMORY_AVAILABLE_BYTES.store(0, Ordering::Release);
+        SHELL_MEMORY_THRESHOLD_BYTES.store(0, Ordering::Release);
+        SHELL_MEMORY_LOW.store(true, Ordering::Release);
+        SHELL_MEMORY_LOW_RAM_DEVICE.store(false, Ordering::Release);
+        return;
+    }
+    SHELL_MEMORY_TOTAL_BYTES.store(total_memory_bytes, Ordering::Release);
+    SHELL_MEMORY_AVAILABLE_BYTES.store(available_memory_bytes, Ordering::Release);
+    SHELL_MEMORY_THRESHOLD_BYTES.store(memory_threshold_bytes, Ordering::Release);
+    SHELL_MEMORY_LOW.store(low_memory != 0, Ordering::Release);
+    SHELL_MEMORY_LOW_RAM_DEVICE.store(low_ram_device != 0, Ordering::Release);
 }
 
 /// Configures the optional `libadrenotools` custom Vulkan loader entrypoint
@@ -934,13 +983,63 @@ fn release_owned_title_session(reason: Option<String>) {
 }
 
 #[cfg(target_os = "android")]
+fn refresh_shared_backing_budgets(gpu: &VulkanAndroidDevice, session_handle: u64) {
+    let plan = calculate_memory_pool_plan(current_memory_pool_sample(), true);
+    let gpu_committed_bytes = gpu.guest_gpu_memory_used_bytes().unwrap_or(0);
+    let requested_cpu = application_cpu_backing_limit_bytes(
+        plan,
+        gpu_committed_bytes,
+        RENDERER_STAGING_RESERVE_BYTES,
+    );
+    let committed_cpu_bytes = match set_guest_memory_backing_budget(session_handle, requested_cpu) {
+        Ok((_, applied, committed)) => {
+            if applied < requested_cpu {
+                push_shell_log(
+                    false,
+                    format!(
+                        "CPU guest backing held at {} MiB ({} MiB committed; Vulkan owns {} MiB)",
+                        applied / (1024 * 1024),
+                        committed / (1024 * 1024),
+                        gpu_committed_bytes / (1024 * 1024),
+                    ),
+                );
+            }
+            committed
+        }
+        Err(status) => {
+            push_shell_log(true, format!("Unable to refresh CPU guest backing limit: status {status}"));
+            guest_memory_committed_bytes(session_handle).unwrap_or(0)
+        }
+    };
+    let requested_gpu = application_gpu_backing_limit_bytes(
+        plan,
+        committed_cpu_bytes,
+        RENDERER_STAGING_RESERVE_BYTES,
+    );
+    if let Some(applied) = gpu.set_guest_gpu_memory_budget(requested_gpu) {
+        if applied < requested_gpu {
+            push_shell_log(
+                false,
+                format!(
+                    "GPU guest backing held at {} MiB ({} MiB CPU committed)",
+                    applied / (1024 * 1024),
+                    committed_cpu_bytes / (1024 * 1024),
+                ),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
 fn step_owned_title_session(active: &mut ActiveVulkanWindow) {
     let handle = SHELL_OWNED_SESSION_HANDLE.load(Ordering::Acquire);
     if handle == 0 || SHELL_PAUSED.load(Ordering::Acquire) {
         return;
     }
+    refresh_shared_backing_budgets(&active._gpu, handle);
     match run_title_session_slice(handle, SHELL_SLICE_INSTRUCTION_BUDGET) {
         Ok(outcome) => {
+            refresh_shared_backing_budgets(&active._gpu, handle);
             if let Ok(mut t) = telemetry().lock() {
                 t.slices_completed = outcome.slices_completed;
             }
@@ -1197,6 +1296,52 @@ fn record_frame_timing(
     }
 }
 
+/// Install a process-wide panic hook that persists the last Rust NativeActivity
+/// panic to app-private storage before delegating to Rust's normal hook. This
+/// also runs with panic=abort, where unwinding is disabled but the panic hook
+/// still executes before process termination.
+#[cfg(target_os = "android")]
+fn install_persistent_native_panic_hook(app_data_path: Option<std::path::PathBuf>) {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let Some(app_data_path) = app_data_path else {
+        return;
+    };
+    let log_path = app_data_path.join("logs").join("last_rust_crash.log");
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0);
+        let message = format!(
+            "[unix_ms={timestamp}] RUST NATIVEACTIVITY PANIC\n{panic_info}\n"
+        );
+        let bytes = message.as_bytes();
+        const MAX_PERSISTED_PANIC_BYTES: usize = 512 * 1024;
+        let start = bytes.len().saturating_sub(MAX_PERSISTED_PANIC_BYTES);
+        let mut start = start;
+        while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+        // Every filesystem operation in a panic hook is best-effort and must
+        // never panic again or obscure the original failure.
+        let _ = fs::create_dir_all(log_path.parent().unwrap_or(&app_data_path));
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+        {
+            let _ = file.write_all(&bytes[start..]);
+            let _ = file.sync_all();
+        }
+        previous_hook(panic_info);
+    }));
+}
+
 /// Android NativeActivity calls this exported Rust-ABI entry point on its
 /// dedicated app thread. Rendering is initialized only while a native window
 /// is available; Vulkan objects are destroyed on TerminateWindow before the
@@ -1204,6 +1349,7 @@ fn record_frame_timing(
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
+    install_persistent_native_panic_hook(app.internal_data_path());
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
@@ -1284,16 +1430,44 @@ pub fn android_main(app: AndroidApp) {
                                     t.using_custom_loader = gpu.is_using_custom_loader();
                                     t.is_turnip = gpu.is_turnip_driver();
                                 }
-                                // The production guest draw path owns native vertex/index
-                                // VkBuffers here. Its 1 GiB budget is bounded and populated lazily.
-                                let guest_gpu_budget = 1024u64 * 1024 * 1024;
-                                if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
-                                    0x4000_0000,
-                                    4096,
-                                    guest_gpu_budget / 4096,
-                                    guest_gpu_budget,
-                                ) {
-                                    push_shell_log(true, format!("Native guest GPU memory manager unavailable: {error:?}"));
+                                // CPU guest pages and Vulkan guest-resource backing share
+                                // one Android-derived Application envelope. The 50/50 split
+                                // prevents the renderer's staging allocations from spending
+                                // the same free RAM a second time.
+                                let memory_plan = calculate_memory_pool_plan(
+                                    current_memory_pool_sample(),
+                                    true,
+                                );
+                                let cpu_committed_bytes = active_title_session_handle()
+                                    .and_then(|handle| guest_memory_committed_bytes(handle).ok())
+                                    .unwrap_or(0);
+                                let guest_gpu_budget = application_gpu_backing_limit_bytes(
+                                    memory_plan,
+                                    cpu_committed_bytes,
+                                    RENDERER_STAGING_RESERVE_BYTES,
+                                );
+                                if memory_plan.status == 0 && guest_gpu_budget >= 4096 {
+                                    if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
+                                        0x4000_0000,
+                                        4096,
+                                        guest_gpu_budget / 4096,
+                                        guest_gpu_budget,
+                                    ) {
+                                        push_shell_log(true, format!("Native guest GPU memory manager unavailable: {error:?}"));
+                                    } else {
+                                        push_shell_log(false, format!(
+                                            "Dynamic Vulkan guest backing budget: {} MiB ({} MiB CPU committed; {} MiB renderer reserve)",
+                                            guest_gpu_budget / (1024 * 1024),
+                                            cpu_committed_bytes / (1024 * 1024),
+                                            RENDERER_STAGING_RESERVE_BYTES / (1024 * 1024),
+                                        ));
+                                    }
+                                } else {
+                                    push_shell_log(true, format!(
+                                        "Native guest GPU allocations disabled by Android memory plan (status={}, available={} MiB)",
+                                        memory_plan.status,
+                                        memory_plan.available_memory_bytes / (1024 * 1024),
+                                    ));
                                 }
                                 // Run heavy GPU smoke tests ONLY in standalone bring-up mode so
                                 // launching a game never stalls window initialization.
@@ -1450,6 +1624,10 @@ pub fn android_main(app: AndroidApp) {
                     push_shell_log(false, "Shell resumed / focus gained".to_owned());
                 }
                 PollEvent::Main(MainEvent::LowMemory) => {
+                    // Latch the Android pressure signal before calculating new
+                    // CPU/GPU backing ceilings. A later system memory sample may
+                    // clear this flag after the pressure condition has eased.
+                    SHELL_MEMORY_LOW.store(true, Ordering::Release);
                     push_shell_log(true, "Android reported LowMemory inside Rust shell".to_owned());
                     if let Some(active) = active_vulkan_window.as_mut() {
                         // A trim notification is not proof that the GPU has stopped
@@ -1470,11 +1648,43 @@ pub fn android_main(app: AndroidApp) {
                             if let Some(executor) = active.graphics_executor.as_mut() {
                                 executor.clear_pipelines();
                             }
+                            // Guest pages may be shared with native GPU upload
+                            // resources. Compress/evict CPU backing only after the
+                            // tracked Vulkan fence has completed successfully.
+                            if let Some(handle) = active_title_session_handle() {
+                                match trim_cached_guest_memory(handle) {
+                                    Ok(released_bytes) if released_bytes > 0 => {
+                                        push_shell_log(false, format!(
+                                            "Low-memory guest-page compression released {} MiB of resident CPU backing",
+                                            released_bytes / (1024 * 1024),
+                                        ));
+                                    }
+                                    Ok(_) => {
+                                        push_shell_log(false, "Low-memory guest-page trim found no compressible or cached pages".to_owned());
+                                    }
+                                    Err(status) => {
+                                        push_shell_log(true, format!(
+                                            "Low-memory guest-page compression was rejected by the title runtime (status {status})",
+                                        ));
+                                    }
+                                }
+                            }
                         } else {
                             push_shell_log(
                                 true,
-                                "Low-memory trim retained Vulkan pipelines because fence completion was not proven".to_owned(),
+                                "Low-memory trim retained Vulkan and guest resources because fence completion was not proven".to_owned(),
                             );
+                        }
+                        if let Some(handle) = active_title_session_handle() {
+                            refresh_shared_backing_budgets(&active._gpu, handle);
+                        } else {
+                            let plan = calculate_memory_pool_plan(current_memory_pool_sample(), true);
+                            let requested = application_gpu_backing_limit_bytes(
+                                plan,
+                                0,
+                                RENDERER_STAGING_RESERVE_BYTES,
+                            );
+                            let _ = active._gpu.set_guest_gpu_memory_budget(requested);
                         }
                     }
                 }

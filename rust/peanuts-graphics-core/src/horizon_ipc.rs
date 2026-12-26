@@ -41,7 +41,8 @@ use crate::horizon_audren::{
     AUDREN_PARAMETER_BYTES, AUDREN_UPDATE_HEADER_BYTES,
 };
 use crate::horizon_fsp::{
-    FspServiceState, FSP_CMD_OPEN_DATA_STORAGE_BY_CURRENT_PROCESS, FSP_CMD_SET_CURRENT_PROCESS,
+    FspServiceState, FSP_CMD_OPEN_DATA_STORAGE_BY_CURRENT_PROCESS, FSP_CMD_OPEN_DATA_STORAGE_BY_DATA_ID,
+    FSP_CMD_SET_CURRENT_PROCESS,
     ISTORAGE_CMD_GET_SIZE, ISTORAGE_CMD_READ, RESULT_FS_OUT_OF_RANGE,
     RESULT_FS_TARGET_NOT_FOUND,
 };
@@ -219,6 +220,7 @@ enum IpcServiceKind {
 struct DomainObject {
     id: u32,
     service: IpcServiceKind,
+    fsp_storage_data_id: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +230,9 @@ struct IpcSession {
     domain: bool,
     next_domain_object_id: u32,
     domain_objects: [Option<DomainObject>; MAXIMUM_DOMAIN_OBJECTS],
+    /// Present only on IStorage objects opened by FSP command 202.
+    /// None denotes the current-process base RomFS storage (command 200).
+    fsp_storage_data_id: Option<u64>,
 }
 
 impl IpcSession {
@@ -238,6 +243,7 @@ impl IpcSession {
             domain: false,
             next_domain_object_id: 2,
             domain_objects: [None; MAXIMUM_DOMAIN_OBJECTS],
+            fsp_storage_data_id: None,
         }
     }
 
@@ -257,6 +263,14 @@ impl IpcSession {
         &mut self,
         service: IpcServiceKind,
     ) -> Result<u32, HorizonIpcError> {
+        self.add_domain_object_with_fsp_storage_data_id(service, None)
+    }
+
+    fn add_domain_object_with_fsp_storage_data_id(
+        &mut self,
+        service: IpcServiceKind,
+        fsp_storage_data_id: Option<u64>,
+    ) -> Result<u32, HorizonIpcError> {
         let Some(slot) = self.domain_objects.iter_mut().find(|slot| slot.is_none()) else {
             return Err(HorizonIpcError::LimitReached);
         };
@@ -265,7 +279,7 @@ impl IpcSession {
             return Err(HorizonIpcError::OutOfResource);
         }
         self.next_domain_object_id = id.checked_add(1).unwrap_or(0);
-        *slot = Some(DomainObject { id, service });
+        *slot = Some(DomainObject { id, service, fsp_storage_data_id });
         Ok(id)
     }
 
@@ -379,6 +393,10 @@ impl GuestIpcRuntime {
         self.boot.set_installed_dlc_indices(indices);
     }
 
+    pub fn installed_dlc_indices(&self) -> &[u32] {
+        &self.boot.installed_dlc_indices
+    }
+
     fn allocate_object_id(&mut self) -> Result<u64, HorizonIpcError> {
         let id = self.next_object_id;
         if id == 0 {
@@ -393,13 +411,24 @@ impl GuestIpcRuntime {
         process: &mut GuestProcessSession,
         service: IpcServiceKind,
     ) -> Result<(u64, u32), HorizonIpcError> {
+        self.insert_session_with_fsp_storage_data_id(process, service, None)
+    }
+
+    fn insert_session_with_fsp_storage_data_id(
+        &mut self,
+        process: &mut GuestProcessSession,
+        service: IpcServiceKind,
+        fsp_storage_data_id: Option<u64>,
+    ) -> Result<(u64, u32), HorizonIpcError> {
         let Some(slot) = self.sessions.iter().position(Option::is_none) else {
             return Err(HorizonIpcError::LimitReached);
         };
         let object_id = self.allocate_object_id()?;
         let handle = process.insert_session_handle(object_id)
             .map_err(|_| HorizonIpcError::OutOfResource)?;
-        self.sessions[slot] = Some(IpcSession::new(object_id, service));
+        let mut session = IpcSession::new(object_id, service);
+        session.fsp_storage_data_id = fsp_storage_data_id;
+        self.sessions[slot] = Some(session);
         Ok((object_id, handle))
     }
 
@@ -416,6 +445,30 @@ impl GuestIpcRuntime {
         self.sessions.iter().position(|entry| {
             entry.is_some_and(|session| session.object_id == object_id)
         }).ok_or(HorizonIpcError::InvalidHandle)
+    }
+
+    fn fsp_storage_data_id_for_object(
+        &self,
+        session_index: usize,
+        domain_object_id: u32,
+    ) -> Result<Option<u64>, HorizonIpcError> {
+        let session = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .ok_or(HorizonIpcError::InvalidHandle)?;
+        if session.domain {
+            if domain_object_id == 1 {
+                Ok(session.fsp_storage_data_id)
+            } else {
+                session.domain_objects.iter().flatten()
+                    .find(|object| object.id == domain_object_id)
+                    .map(|object| object.fsp_storage_data_id)
+                    .ok_or(HorizonIpcError::InvalidHandle)
+            }
+        } else if domain_object_id == 0 {
+            Ok(session.fsp_storage_data_id)
+        } else {
+            Err(HorizonIpcError::InvalidHandle)
+        }
     }
 
     fn session_object_service(
@@ -615,6 +668,40 @@ impl GuestIpcRuntime {
         self.fsp.attach_romfs(source)
     }
 
+    pub fn attach_mounted_title_filesystem(
+        &mut self,
+        filesystem: crate::mounted_title_fs::MountedTitleFileSystem,
+    ) {
+        self.fsp.attach_mounted_title_filesystem(filesystem);
+    }
+
+    /// Attach a single verified DLC Data RomFS to an already-mounted title.
+    /// The guest-visible AOC index list is updated only after FSP accepts the
+    /// new isolated namespace entry.
+    pub fn attach_verified_dlc_reader(
+        &mut self,
+        base_title_id: u64,
+        dlc_index: u32,
+        reader: Arc<crate::romfs::RomFsReader>,
+    ) -> Result<(), u64> {
+        self.fsp.attach_verified_dlc_reader(base_title_id, dlc_index, reader)?;
+        let mut indices = self.boot.installed_dlc_indices.clone();
+        if !indices.contains(&dlc_index) {
+            indices.push(dlc_index);
+            indices.sort_unstable();
+            self.boot.set_installed_dlc_indices(indices);
+        }
+        Ok(())
+    }
+
+    pub fn attach_layeredfs_mod(
+        &mut self,
+        base_title_id: u64,
+        layer: Arc<dyn crate::layered_fs::ReadOnlyLayer>,
+    ) -> Result<(), u64> {
+        self.fsp.attach_layeredfs_mod(base_title_id, layer)
+    }
+
     pub fn fsp_state(&self) -> &FspServiceState {
         &self.fsp
     }
@@ -732,6 +819,34 @@ impl GuestIpcRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn issue_fsp_dlc_storage_object(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+        domain: bool,
+        data_id: u64,
+        output_domain_ids: &mut [u32; 1],
+        output_domain_count: &mut usize,
+        output_handle: &mut Option<(u32, bool)>,
+    ) -> Result<(), HorizonIpcError> {
+        if domain {
+            let entry = self.sessions.get_mut(session_index)
+                .and_then(Option::as_mut)
+                .ok_or(HorizonIpcError::InvalidHandle)?;
+            output_domain_ids[0] = entry.add_domain_object_with_fsp_storage_data_id(
+                IpcServiceKind::FspStorage, Some(data_id),
+            )?;
+            *output_domain_count = 1;
+        } else {
+            let (_, handle) = self.insert_session_with_fsp_storage_data_id(
+                process, IpcServiceKind::FspStorage, Some(data_id),
+            )?;
+            *output_handle = Some((handle, false));
+        }
+        Ok(())
+    }
+
     pub fn reconcile_closed_handles(
         &mut self,
         process: &mut GuestProcessSession,
@@ -811,62 +926,72 @@ impl GuestIpcRuntime {
         process: &mut GuestProcessSession,
         context: &GuestSvcContext,
     ) -> u32 {
+        // Atmosphere CreateTransferMemory64(out_handle, address, size, owner_perm).
         let output_address = context.x[0];
         let address = context.x[1];
         let size = context.x[2];
         let permission = match u32::try_from(context.x[3]) {
             Ok(value) => value,
-            Err(_) => return HorizonMemorySvcResult::InvalidCombination as u32,
+            Err(_) => return HorizonMemorySvcResult::InvalidNewMemoryPermission as u32,
         };
         if output_address == 0
             || !process.address_space().is_some_and(|memory| memory.validate_write(output_address, 4))
         {
+            return HorizonMemorySvcResult::InvalidPointer as u32;
+        }
+        if address == 0 || !address.is_multiple_of(PAGE_SIZE as u64) {
             return HorizonMemorySvcResult::InvalidAddress as u32;
         }
-        if address == 0 || size == 0
-            || !address.is_multiple_of(PAGE_SIZE as u64)
-            || !size.is_multiple_of(PAGE_SIZE as u64)
+        if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64)
+            || usize::try_from(size).is_err()
         {
             return HorizonMemorySvcResult::InvalidSize as u32;
         }
-        if permission & !0x3 != 0 || permission == 0x2 {
-            return HorizonMemorySvcResult::InvalidCombination as u32;
+        if address.checked_add(size).is_none_or(|end| end <= address) {
+            return HorizonMemorySvcResult::InvalidCurrentMemory as u32;
         }
+        if !matches!(permission, 0 | 1 | 3) {
+            return HorizonMemorySvcResult::InvalidNewMemoryPermission as u32;
+        }
+
         let handle = match process.create_transfer_memory(address, size, permission) {
             Ok(handle) => handle,
             Err(GuestProcessError::InvalidTransferMemoryPermission) => {
-                return HorizonMemorySvcResult::InvalidCombination as u32;
+                return HorizonMemorySvcResult::InvalidNewMemoryPermission as u32;
             }
             Err(GuestProcessError::InvalidTransferMemory) => {
                 return HorizonMemorySvcResult::InvalidCurrentMemory as u32;
             }
-            Err(_) => return GuestSyncSvcResult::OutOfResource as u32,
+            Err(GuestProcessError::Handle(crate::guest_handles::GuestHandleError::OutOfHandles)) => {
+                return HorizonMemorySvcResult::LimitReached as u32;
+            }
+            Err(_) => return HorizonMemorySvcResult::OutOfResource as u32,
         };
         let write_result = process.address_space_mut()
             .ok_or(())
             .and_then(|memory| memory.write(output_address, &handle.to_le_bytes()).map_err(|_| ()));
         if write_result.is_err() {
+            // Closing the last unmapped transfer handle restores the source range.
             let _ = process.close_handle(handle);
-            return HorizonMemorySvcResult::InvalidAddress as u32;
+            return HorizonMemorySvcResult::InvalidPointer as u32;
         }
         HorizonMemorySvcResult::Success as u32
     }
 
-    /// SVC 0x51 MapTransferMemory. This creates a virtual alias to the
-    /// process-owned physical page slots; guest bytes are never copied.
+    /// SVC 0x51 MapTransferMemory(handle, destination, size, permission).
     fn map_transfer_memory(
         &mut self,
         process: &mut GuestProcessSession,
         context: &GuestSvcContext,
     ) -> u32 {
-        let destination = context.x[0];
-        let Ok(handle) = u32::try_from(context.x[1]) else {
+        let Ok(handle) = u32::try_from(context.x[0]) else {
             return GuestSyncSvcResult::InvalidHandle as u32;
         };
+        let destination = context.x[1];
         let size = context.x[2];
         let permission = match u32::try_from(context.x[3]) {
             Ok(value) => value,
-            Err(_) => return HorizonMemorySvcResult::InvalidCombination as u32,
+            Err(_) => return GuestSyncSvcResult::InvalidState as u32,
         };
         if destination == 0 || !destination.is_multiple_of(PAGE_SIZE as u64) {
             return HorizonMemorySvcResult::InvalidAddress as u32;
@@ -876,53 +1001,56 @@ impl GuestIpcRuntime {
         {
             return HorizonMemorySvcResult::InvalidSize as u32;
         }
-        if permission & !0x3 != 0 || permission == 0x2 {
-            return HorizonMemorySvcResult::InvalidCombination as u32;
+        if destination.checked_add(size).is_none_or(|end| end <= destination) {
+            return HorizonMemorySvcResult::InvalidCurrentMemory as u32;
+        }
+        if !matches!(permission, 0 | 1 | 3) {
+            return GuestSyncSvcResult::InvalidState as u32;
         }
         match process.map_transfer_memory(handle, destination, size, permission) {
             Ok(_) => HorizonMemorySvcResult::Success as u32,
             Err(GuestProcessError::InvalidTransferMemoryPermission) => {
-                HorizonMemorySvcResult::InvalidCombination as u32
+                GuestSyncSvcResult::InvalidState as u32
             }
+            Err(GuestProcessError::Handle(_)) => GuestSyncSvcResult::InvalidHandle as u32,
             Err(GuestProcessError::InvalidTransferMemory) => {
-                HorizonMemorySvcResult::InvalidCurrentMemory as u32
+                HorizonMemorySvcResult::InvalidMemoryRegion as u32
             }
-            Err(GuestProcessError::Handle(_)) => {
-                GuestSyncSvcResult::InvalidHandle as u32
-            }
-            Err(_) => GuestSyncSvcResult::OutOfResource as u32,
+            Err(GuestProcessError::InvalidState) => GuestSyncSvcResult::InvalidState as u32,
+            Err(_) => HorizonMemorySvcResult::OutOfResource as u32,
         }
     }
 
-    /// SVC 0x52 UnmapTransferMemory only removes an exact transfer alias.
+    /// SVC 0x52 UnmapTransferMemory(handle, destination, size).
     fn unmap_transfer_memory(
         &mut self,
         process: &mut GuestProcessSession,
         context: &GuestSvcContext,
     ) -> u32 {
-        let address = context.x[0];
-        let size = match usize::try_from(context.x[1]) {
-            Ok(value) => value,
-            Err(_) => return HorizonMemorySvcResult::InvalidSize as u32,
+        let Ok(handle) = u32::try_from(context.x[0]) else {
+            return GuestSyncSvcResult::InvalidHandle as u32;
         };
-        if address == 0 || !address.is_multiple_of(PAGE_SIZE as u64) {
+        let destination = context.x[1];
+        let size = context.x[2];
+        if destination == 0 || !destination.is_multiple_of(PAGE_SIZE as u64) {
             return HorizonMemorySvcResult::InvalidAddress as u32;
         }
-        if size == 0 || !size.is_multiple_of(PAGE_SIZE) {
+        if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64)
+            || usize::try_from(size).is_err()
+        {
             return HorizonMemorySvcResult::InvalidSize as u32;
         }
-        let Some(memory) = process.address_space_mut() else {
-            return GuestSyncSvcResult::InvalidState as u32;
-        };
-        match memory.unmap_transfer_memory_alias(address, size) {
+        if destination.checked_add(size).is_none_or(|end| end <= destination) {
+            return HorizonMemorySvcResult::InvalidCurrentMemory as u32;
+        }
+        match process.unmap_transfer_memory(handle, destination, size) {
             Ok(()) => HorizonMemorySvcResult::Success as u32,
-            Err(MemoryError::MissingMapping) => {
-                HorizonMemorySvcResult::InvalidCurrentMemory as u32
+            Err(GuestProcessError::Handle(_)) => GuestSyncSvcResult::InvalidHandle as u32,
+            Err(GuestProcessError::InvalidTransferMemory) => {
+                HorizonMemorySvcResult::InvalidMemoryRegion as u32
             }
-            Err(MemoryError::InvalidInput) => {
-                HorizonMemorySvcResult::InvalidCurrentMemory as u32
-            }
-            Err(_) => GuestSyncSvcResult::InvalidState as u32,
+            Err(GuestProcessError::InvalidState) => GuestSyncSvcResult::InvalidState as u32,
+            Err(_) => HorizonMemorySvcResult::InvalidCurrentMemory as u32,
         }
     }
 
@@ -1035,7 +1163,7 @@ impl GuestIpcRuntime {
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
                 }
-                self.dispatch_control(session_index, &request)
+                self.dispatch_control(process, handle, session_index, &request)
             }
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
                 self.dispatch_cmif(
@@ -1058,6 +1186,12 @@ impl GuestIpcRuntime {
             }
         };
         if write_hipc_response(process, command_buffer_address, &reply).is_err() {
+            // Move handles are new ownership transfers. If the response could
+            // not be written, retire the untransferred alias instead of leaking it.
+            if let Some((output_handle, false)) = reply.output_handle {
+                let _ = process.close_handle(output_handle);
+                self.reconcile_closed_handles(process, sync_runtime);
+            }
             return GuestSyncSvcResult::InvalidPointer as u32;
         }
         GuestSyncSvcResult::Success as u32
@@ -1065,6 +1199,8 @@ impl GuestIpcRuntime {
 
     fn dispatch_control(
         &mut self,
+        process: &mut GuestProcessSession,
+        session_handle: u32,
         session_index: usize,
         request: &ParsedHipcMessage,
     ) -> Result<CmifReply, HorizonIpcError> {
@@ -1075,15 +1211,37 @@ impl GuestIpcRuntime {
         }
         let command_id = read_u32(&request.raw, 8).ok_or(HorizonIpcError::InvalidMessage)?;
         let mut body = [0u8; 8];
+        let mut reply = CmifReply::empty();
         let body_len = match command_id {
             // ConvertSessionToDomain; the root service is domain object 1.
             0 => {
                 let session = self.sessions.get_mut(session_index)
                     .and_then(Option::as_mut)
                     .ok_or(HorizonIpcError::InvalidHandle)?;
+                let object = process.handle_object(session_handle)
+                    .map_err(|_| HorizonIpcError::InvalidHandle)?;
+                if !matches!(object, GuestHandleObject::Session { object_id } if object_id == session.object_id) {
+                    return Err(HorizonIpcError::InvalidHandle);
+                }
                 session.domain = true;
                 write_u32(&mut body, 0, 1);
                 4
+            }
+            // DuplicateSession returns a new move-handle alias to the exact same
+            // session object. It must not create a second IPC service object.
+            1 => {
+                let session = self.sessions.get(session_index)
+                    .and_then(Option::as_ref)
+                    .ok_or(HorizonIpcError::InvalidHandle)?;
+                let object = process.handle_object(session_handle)
+                    .map_err(|_| HorizonIpcError::InvalidHandle)?;
+                if !matches!(object, GuestHandleObject::Session { object_id } if object_id == session.object_id) {
+                    return Err(HorizonIpcError::InvalidHandle);
+                }
+                let duplicate = process.duplicate_handle(session_handle)
+                    .map_err(|_| HorizonIpcError::InvalidHandle)?;
+                reply.output_handle = Some((duplicate, false));
+                0
             }
             // QueryPointerBufferSize
             3 => {
@@ -1092,7 +1250,6 @@ impl GuestIpcRuntime {
             }
             _ => return Err(HorizonIpcError::UnsupportedMessage),
         };
-        let mut reply = CmifReply::empty();
         reply.raw_len = build_cmif_response(false, RESULT_SUCCESS, &body[..body_len], &[], &mut reply.raw)?;
         Ok(reply)
     }
@@ -1154,6 +1311,11 @@ impl GuestIpcRuntime {
         };
 
         let service = self.session_object_service(session_index, domain_object_id)?;
+        let fsp_storage_data_id = if service == IpcServiceKind::FspStorage {
+            self.fsp_storage_data_id_for_object(session_index, domain_object_id)?
+        } else {
+            None
+        };
         let descriptors_allowed = match service {
             IpcServiceKind::NvDrv => true,
             IpcServiceKind::AppletOe => {
@@ -1527,6 +1689,25 @@ impl GuestIpcRuntime {
                         )?;
                     }
                 }
+                FSP_CMD_OPEN_DATA_STORAGE_BY_DATA_ID => {
+                    if payload.len() < 16 {
+                        result = RESULT_NOT_SUPPORTED;
+                    } else {
+                        // libnx fsOpenDataStorageByDataId marshals
+                        // { u8 storage_id; u64 data_id; } with natural padding.
+                        let storage_id = payload[0];
+                        let data_id = read_u64(payload, 8)
+                            .ok_or(HorizonIpcError::InvalidMessage)?;
+                        if self.fsp.can_open_data_storage_by_data_id(storage_id, data_id) {
+                            self.issue_fsp_dlc_storage_object(
+                                process, session_index, domain, data_id,
+                                &mut output_domain_ids, &mut output_domain_count, &mut output_handle,
+                            )?;
+                        } else {
+                            result = RESULT_FS_TARGET_NOT_FOUND;
+                        }
+                    }
+                }
                 _ => result = RESULT_NOT_SUPPORTED,
             },
             IpcServiceKind::FspStorage => match command_id {
@@ -1546,7 +1727,7 @@ impl GuestIpcRuntime {
                             result = RESULT_FS_OUT_OF_RANGE;
                         } else {
                             let mut tmp = vec![0u8; read_size as usize];
-                            match self.fsp.read_romfs_storage(offset, &mut tmp) {
+                            match self.fsp.read_data_storage(fsp_storage_data_id, offset, &mut tmp) {
                                 Ok(()) => {
                                     let wrote = process.address_space_mut().is_some_and(|memory| {
                                         memory.write(buf.address, &tmp).is_ok()
@@ -1560,7 +1741,7 @@ impl GuestIpcRuntime {
                         }
                     }
                 }
-                ISTORAGE_CMD_GET_SIZE => match self.fsp.romfs_storage_size() {
+                ISTORAGE_CMD_GET_SIZE => match self.fsp.data_storage_size(fsp_storage_data_id) {
                     Some(sz) => {
                         write_u64(&mut body, 0, sz);
                         body_len = 8;
@@ -3499,6 +3680,49 @@ mod copy_handle_descriptor_tests {
         process.address_space().unwrap().read(0x50_000, &mut out).unwrap();
         assert_eq!(u64::from_le_bytes(out), 0x50);
 
+        // FSP command 202 exposes the authenticated DLC RomFS as a distinct
+        // IStorage object keyed by the CNMT-derived DLC Title ID.
+        let base_title_id = 0x0100_0000_0000_0000;
+        let dlc_index = 7u32;
+        let dlc_title_id = base_title_id
+            + crate::title_catalog::TITLE_ID_DLC_BASE_OFFSET
+            + dlc_index as u64;
+        let dlc_romfs = build_test_romfs(&[("dlc.bin", b"guest-visible-dlc")]);
+        let dlc_reader = Arc::new(
+            crate::romfs::RomFsReader::open(Arc::new(dlc_romfs.clone())).unwrap()
+        );
+        runtime.attach_verified_dlc_reader(base_title_id, dlc_index, dlc_reader).unwrap();
+
+        let mut dlc_open_payload = [0u8; 16];
+        dlc_open_payload[0] = 4; // NcmStorageId_BuiltInUser; imported content is virtualized.
+        write_u64(&mut dlc_open_payload, 8, dlc_title_id);
+        let dlc_storage_reply = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            fsp, FSP_CMD_OPEN_DATA_STORAGE_BY_DATA_ID, &dlc_open_payload, false, &[], &[],
+        );
+        assert_eq!(cmif_result(&dlc_storage_reply), RESULT_SUCCESS);
+        let dlc_storage = dlc_storage_reply.output_handle.expect("DLC IStorage handle").0;
+
+        let dlc_size_reply = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            dlc_storage, ISTORAGE_CMD_GET_SIZE, &[], false, &[], &[],
+        );
+        assert_eq!(cmif_result(&dlc_size_reply), RESULT_SUCCESS);
+        assert_eq!(read_u64(&dlc_size_reply.raw, 16), Some(dlc_romfs.len() as u64));
+
+        let mut dlc_read_payload = [0u8; 16];
+        write_u64(&mut dlc_read_payload, 0, 0);
+        write_u64(&mut dlc_read_payload, 8, 16);
+        let dlc_rx = [GuestIpcMappedBuffer { address: 0x50_000, size: 64 }];
+        let dlc_read_reply = call_cmif_raw(
+            &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            dlc_storage, ISTORAGE_CMD_READ, &dlc_read_payload, false, &[], &dlc_rx,
+        );
+        assert_eq!(cmif_result(&dlc_read_reply), RESULT_SUCCESS);
+        let mut dlc_header = [0u8; 16];
+        process.address_space().unwrap().read(0x50_000, &mut dlc_header).unwrap();
+        assert_eq!(&dlc_header, &dlc_romfs[..16]);
+
         // 2. appletOE + IApplicationProxy + sub-interfaces
         let am = sm_get_service(
             &mut runtime, &mut process, &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
@@ -4216,4 +4440,64 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 /// Module-level core-initialization ABI guard.
 pub fn abi_self_check() -> bool {
     GuestIpcRuntime::abi_self_check()
+}
+
+
+#[cfg(test)]
+mod duplicate_session_control_tests {
+    use super::*;
+    use crate::guest_memory::{GuestMemory, Permissions};
+
+    #[test]
+    fn duplicate_session_control_returns_a_move_alias_to_the_same_object() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let (_object_id, original_handle) = runtime.insert_session(
+            &mut process,
+            IpcServiceKind::Sm,
+        ).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, original_handle).unwrap();
+        let original_object = process.handle_object(original_handle).unwrap();
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_CONTROL,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE,
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        write_u32(&mut request.raw, 0, CMIF_SFCI);
+        write_u32(&mut request.raw, 8, 1); // DuplicateSession
+
+        let reply = runtime.dispatch_control(
+            &mut process,
+            original_handle,
+            session_index,
+            &request,
+        ).unwrap();
+        let (duplicate_handle, is_copy) = reply.output_handle.unwrap();
+        assert!(!is_copy, "DuplicateSession transfers one newly owned alias");
+        assert_eq!(process.handle_object(duplicate_handle).unwrap(), original_object);
+        assert_eq!(process.handle_object_reference_count(original_object), 2);
+
+        // Closing one alias leaves the original session and its peer alive.
+        process.close_handle(duplicate_handle).unwrap();
+        assert_eq!(process.handle_object(original_handle).unwrap(), original_object);
+        assert_eq!(process.handle_object_reference_count(original_object), 1);
+    }
 }
