@@ -768,7 +768,7 @@ fn checked_signed_acid_subregion(
     size_field: usize,
     signed_end: usize,
     error: NpdmError,
-) -> Result<Option<&'a [u8]>, NpdmError> {
+) -> Result<Option<&[u8]>, NpdmError> {
     let offset = usize::try_from(read_u32(acid, offset_field).ok_or(error)?)
         .map_err(|_| error)?;
     let size = usize::try_from(read_u32(acid, size_field).ok_or(error)?)
