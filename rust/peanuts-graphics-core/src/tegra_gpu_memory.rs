@@ -1520,7 +1520,11 @@ mod tests {
         use std::thread;
 
         let backend = TestBackend::default();
-        let manager = Arc::new(manager(backend.clone()));
+        let address_space = TegraGpuAddressSpace::new();
+        address_space.add_va_region(0x4000_0000, 0x1000, 512).unwrap();
+        let manager = Arc::new(TegraGpuMemoryManager::new(
+            backend.clone(), address_space, 0x1000, 16 * 1024 * 1024,
+        ).unwrap());
         let mut workers = Vec::new();
         for _ in 0..8 {
             let manager = Arc::clone(&manager);
