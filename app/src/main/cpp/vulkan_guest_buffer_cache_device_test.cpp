@@ -81,7 +81,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     vkGetDeviceQueue(device, family, 0, &queue);
 
     stage = "cacheUpload";
-    cachePtr = new peanuts::vulkan::GuestBufferCache(instance, physical, device);
+    cachePtr = new peanuts::vulkan::GuestBufferCache(instance, physical, device, 128ULL * 1024ULL * 1024ULL);
     constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const std::array<uint8_t, 16> first{{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}};
     const std::array<uint8_t, 16> second{{16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1}};
