@@ -706,7 +706,6 @@ impl GuestMemory {
             .sum::<usize>();
         let mut seen = HashSet::<usize>::new();
         seen.try_reserve(maximum_slots).map_err(|_| MemoryError::AllocationFailure)?;
-        // rusty_zstd reuses its per-thread one-shot tables in std builds.
         let mut staged = Vec::<(usize, GuestBackingSlot, CompressedGuestPage)>::new();
         staged.try_reserve(maximum_slots).map_err(|_| MemoryError::AllocationFailure)?;
 

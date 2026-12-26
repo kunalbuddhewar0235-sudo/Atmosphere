@@ -1431,9 +1431,9 @@ pub fn android_main(app: AndroidApp) {
                                     t.is_turnip = gpu.is_turnip_driver();
                                 }
                                 // CPU guest pages and Vulkan guest-resource backing share
-                                // one Android-derived Application envelope. The 50/50 split
-                                // prevents the renderer's staging allocations from spending
-                                // the same free RAM a second time.
+                                // one Android-derived Application envelope. There is no static
+                                // CPU/GPU split: each limit is computed from current commitments
+                                // and the renderer staging reserve before either side allocates.
                                 let memory_plan = calculate_memory_pool_plan(
                                     current_memory_pool_sample(),
                                     true,
