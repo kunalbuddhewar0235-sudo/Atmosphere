@@ -297,8 +297,11 @@ mod android {
 
         const INITIAL_COUNT: usize = 8;
         const REPLACEMENT_COUNT: usize = 4;
-        const INITIAL_SIZE: u64 = 16 * 1024;
-        const REPLACEMENT_SIZE: u64 = 8 * 1024;
+        // Eight 1 MiB allocations force two new 4 MiB shared blocks. Half
+        // are released and replaced by 512 KiB ranges to exercise fragmentation
+        // before all test-only blocks are reclaimed to the baseline.
+        const INITIAL_SIZE: u64 = 1024 * 1024;
+        const REPLACEMENT_SIZE: u64 = 512 * 1024;
         const ALIGNMENT: u64 = 256;
         let mut allocations: Vec<Option<(crate::parallel_runtime_contracts::GpuAllocationIdentity, u64)>> =
             Vec::new();
@@ -372,6 +375,16 @@ mod android {
                     peak_pool.allocated_bytes = peak_pool.allocated_bytes.max(stats.allocated_bytes);
                 }
             }
+            let final_peak = manager.backing_pool_stats()
+                .ok_or(STATUS_BACKEND_FAILURE)?;
+            if final_peak.block_count < pool_before.block_count.saturating_add(2)
+                || final_peak.allocated_bytes
+                    < pool_before.allocated_bytes.saturating_add(2 * 4 * 1024 * 1024)
+            {
+                return Err(STATUS_BACKEND_FAILURE);
+            }
+            peak_pool.block_count = peak_pool.block_count.max(final_peak.block_count);
+            peak_pool.allocated_bytes = peak_pool.allocated_bytes.max(final_peak.allocated_bytes);
             Ok(())
         })();
 
