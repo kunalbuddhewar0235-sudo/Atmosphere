@@ -110,6 +110,8 @@ data class SwitchHomeActions(
     val onClearDlcFolder: () -> Unit,
     val onSelectModFolder: (GameLibraryItem) -> Unit,
     val onClearModFolder: (GameLibraryItem) -> Unit,
+    val onSelectCheatFile: (GameLibraryItem) -> Unit,
+    val onClearCheatFile: (GameLibraryItem) -> Unit,
     val onSelectPackage: () -> Unit,
     val onOpenRustShellBringUp: () -> Unit,
     val onSelectTurnipDriver: () -> Unit,
@@ -1198,6 +1200,22 @@ class SwitchHomeView(
                 isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
                 setOnClickListener {
                     state.games.getOrNull(focusedTileIndex)?.let(actions.onClearModFolder)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Choose Atmosphère Cheat File for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onSelectCheatFile)
+                }
+            })
+            addView(Button(activity).apply {
+                text = "Clear Cheat File for Selected Game"
+                isAllCaps = false
+                isEnabled = state.games.getOrNull(focusedTileIndex)?.titleId?.isNotBlank() == true
+                setOnClickListener {
+                    state.games.getOrNull(focusedTileIndex)?.let(actions.onClearCheatFile)
                 }
             })
         }
