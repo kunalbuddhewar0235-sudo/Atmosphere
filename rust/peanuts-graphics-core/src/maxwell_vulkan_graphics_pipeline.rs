@@ -2738,7 +2738,8 @@ impl VulkanGraphicsDrawExecutor {
         native_buffers: Option<&[NativeGpuBufferBinding]>,
     ) -> Result<(), VulkanGraphicsExecutorError> {
         self.record_frame_draws_with_resources_impl(
-            command_buffer, &[color_format], render_pass, extent, batch, limits,
+            command_buffer, &[color_format], render_pass, extent,
+            &batch.draws, &batch.staging_bytes, limits,
             per_draw, native_buffers, None, 0, true,
         ).map(|_| ())
     }
@@ -2759,7 +2760,8 @@ impl VulkanGraphicsDrawExecutor {
         native_buffers: Option<&[NativeGpuBufferBinding]>,
     ) -> Result<(), VulkanGraphicsExecutorError> {
         self.record_frame_draws_with_resources_impl(
-            command_buffer, &[color_format], render_pass, extent, batch, limits,
+            command_buffer, &[color_format], render_pass, extent,
+            &batch.draws, &batch.staging_bytes, limits,
             per_draw, native_buffers, None, 0, false,
         ).map(|_| ())
     }
