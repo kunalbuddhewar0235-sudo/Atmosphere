@@ -114,6 +114,8 @@ private:
         // Physical Vulkan pool-block slack is reserved by Rust but has no
         // per-buffer C++ allocation token; include it in the shared VRAM cap.
         uint64_t rustMemoryPoolReserveBytes = 0;
+        uint64_t titleSessionHandle = 0;
+        uint64_t applicationPoolReserveLeaseHandle = 0;
         int32_t rustMemoryStatus = -1;
         uint64_t rustReleaseFailures = 0;
         uint64_t rustSubmissionFailures = 0;
@@ -155,6 +157,8 @@ private:
     static bool preflightUploadAllocation(void* context, uint64_t allocationBytes,
                                           std::string& error);
     bool ensureRustMemoryContextLocked();
+    bool ensureApplicationPoolReservationLocked(uint64_t titleSessionHandle,
+                                                std::string& error);
     void syncMemoryPinsLocked();
     bool makeRoomLocked(uint64_t additionalBytes, std::string& error);
     bool acquireLeaseInternal(
