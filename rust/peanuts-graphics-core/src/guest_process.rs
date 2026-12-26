@@ -133,6 +133,9 @@ pub struct GuestProcessSession {
     threads: BTreeMap<u64, GuestThreadRecord>,
     handles: GuestHandleTable,
     transfer_memories: BTreeMap<u64, GuestTransferMemoryInfo>,
+    /// Kernel-owned virtual heap mapping established by SVC 0x01.
+    heap_base: u64,
+    heap_size: u64,
 }
 
 impl Default for GuestProcessSession {
@@ -201,6 +204,8 @@ impl GuestProcessSession {
             threads: BTreeMap::new(),
             handles: GuestHandleTable::new(),
             transfer_memories: BTreeMap::new(),
+            heap_base: 0,
+            heap_size: 0,
         }
     }
 
@@ -281,6 +286,74 @@ impl GuestProcessSession {
 
     pub fn address_space_mut(&mut self) -> Option<&mut GuestMemory> {
         self.address_space.as_mut()
+    }
+
+    pub fn heap_region(&self) -> Option<(u64, u64)> {
+        (self.heap_base != 0 && self.heap_size != 0)
+            .then_some((self.heap_base, self.heap_size))
+    }
+
+    /// Apply Horizon SVC 0x01. The virtual heap base is selected once from the
+    /// emulator's user heap arena and remains stable across resize/shrink cycles.
+    /// The mapped pages are sparse and guest writes preserve the existing tail.
+    pub fn set_heap_size(&mut self, size: u64) -> Result<u64, MemoryError> {
+        const HEAP_ARENA_START: u64 = 0x8000_0000;
+        const HEAP_ARENA_END: u64 = crate::guest_memory::THREAD_LOCAL_ARENA_FLOOR;
+        const HEAP_ALIGNMENT: u64 = 0x20_0000;
+        const MAX_HEAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+        if self.state != GuestProcessState::Ready
+            || size > MAX_HEAP_BYTES
+            || !size.is_multiple_of(HEAP_ALIGNMENT)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let old_base = self.heap_base;
+        let old_size = self.heap_size;
+        let program_id = self.authenticated_program_id.unwrap_or(0);
+        let process_id = self.address_space_owner_process_id;
+        let lifecycle = self.lifecycle_generation;
+
+        let memory = self.address_space.as_mut().ok_or(MemoryError::InvalidInput)?;
+        if size == 0 {
+            if old_size != 0 {
+                memory.unmap(old_base)?;
+            }
+            self.heap_size = 0;
+            return Ok(old_base);
+        }
+        let requested = usize::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let base = if old_base == 0 {
+            let available_slots = (HEAP_ARENA_END - HEAP_ARENA_START)
+                .saturating_sub(size) / HEAP_ALIGNMENT;
+            if available_slots == 0 {
+                return Err(MemoryError::BudgetExceeded);
+            }
+            // Per-process address-space identity supplies a stable ASLR seed
+            // without exposing platform entropy or modifying guest state.
+            let seed = process_id
+                .rotate_left(17)
+                ^ program_id.rotate_left(31)
+                ^ lifecycle.rotate_left(7);
+            let start = HEAP_ARENA_START
+                .checked_add((seed % available_slots).saturating_mul(HEAP_ALIGNMENT))
+                .ok_or(MemoryError::AddressOverflow)?;
+            memory.find_free_range(start, HEAP_ARENA_END, size, HEAP_ALIGNMENT)
+                .or_else(|_| memory.find_free_range(
+                    HEAP_ARENA_START, start, size, HEAP_ALIGNMENT,
+                ))?
+        } else {
+            old_base
+        };
+
+        if old_base == 0 || old_size == 0 {
+            memory.map(base, requested, Permissions::READ_WRITE, None)?;
+        } else {
+            memory.resize_region(base, requested)?;
+        }
+        self.heap_base = base;
+        self.heap_size = size;
+        Ok(base)
     }
 
     pub fn has_address_space(&self) -> bool {
@@ -1154,6 +1227,8 @@ impl GuestProcessSession {
         self.destroyed_address_space_identity = self.address_space_identity;
         self.destroyed_address_space_generation = self.lifecycle_generation;
         self.address_space = None;
+        self.heap_base = 0;
+        self.heap_size = 0;
         self.address_space_identity = 0;
         Ok(())
     }
@@ -1168,6 +1243,8 @@ impl GuestProcessSession {
         self.handles.reset();
         self.transfer_memories.clear();
         self.address_space = None;
+        self.heap_base = 0;
+        self.heap_size = 0;
         self.address_space_owner_process_id = 0;
         self.authenticated_program_id = None;
         self.address_space_identity = 0;
