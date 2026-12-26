@@ -1608,8 +1608,8 @@ mod tests {
     #[test]
     fn translates_multiple_b197_color_target_slots_and_rejects_mismatched_extents() {
         let mut state = MaxwellRenderStateSnapshot::default();
-        for i in 0..2 {
-            state.color_targets[i] = RawColorTargetState {
+        for (i, target) in state.color_targets.iter_mut().take(2).enumerate() {
+            *target = RawColorTargetState {
                 address_upper: raw(0), address_lower: raw(0x1000 + i as u32 * 0x1000),
                 width: raw(16), height: raw(16), format: raw(0xd5),
                 memory_layout: raw(0), third_dimension: raw(1),
