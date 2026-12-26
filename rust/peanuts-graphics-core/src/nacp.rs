@@ -389,7 +389,7 @@ pub fn extract_base_control_library_metadata_from_owned_xci(
     if !source.is_stable() {
         return Err(NacpError::Xci(XciError::SourceChanged));
     }
-    let inspection = XciReader::parse(source.as_ref()).map_err(NacpError::Xci)?;
+    let inspection = XciReader::parse(source.clone().as_ref()).map_err(NacpError::Xci)?;
     let archive = inspection.secure_package_archive().map_err(NacpError::Package)?;
     let cnmt = discover_verified_cnmt_from_xci_inspection(
         &inspection,
