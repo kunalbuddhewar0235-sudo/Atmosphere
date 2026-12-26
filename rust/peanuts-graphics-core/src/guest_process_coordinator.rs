@@ -1489,6 +1489,22 @@ impl GuestProcessSessionCoordinator {
         Ok(())
     }
 
+    /// Add authenticated DLC content to an already-running title. FSP's
+    /// isolated namespace and the title-scoped aoc:u index list are changed
+    /// within the same process-record operation.
+    pub fn attach_verified_dlc_reader(
+        &mut self,
+        token: &GuestProcessToken,
+        dlc_index: u32,
+        reader: std::sync::Arc<crate::romfs::RomFsReader>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.attach_verified_dlc_reader(dlc_index, reader)
+            .map_err(|_| GuestProcessCoordinatorError::Ipc(HorizonIpcError::InvalidState))
+    }
+
     pub fn attach_romfs(
         &mut self,
         token: &GuestProcessToken,
