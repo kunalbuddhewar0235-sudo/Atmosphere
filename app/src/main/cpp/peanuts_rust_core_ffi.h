@@ -179,8 +179,14 @@ struct PeanutsTitleSessionCreateReport {
     std::uint64_t program_id;
     std::uint64_t entry_point;
     std::uint64_t guest_memory_budget_bytes;
+    std::uint64_t application_pool_bytes;
+    std::uint64_t application_gameplay_bytes;
+    std::uint64_t application_emergency_borrow_bytes;
+    std::uint64_t applet_gameplay_bytes;
+    std::uint64_t system_core_bytes;
+    std::uint64_t system_mod_asset_heap_bytes;
 };
-static_assert(sizeof(PeanutsTitleSessionCreateReport) == 40,
+static_assert(sizeof(PeanutsTitleSessionCreateReport) == 88,
               "Rust title-session create report ABI layout mismatch");
 
 struct PeanutsTitleSessionMemoryPressureReport {
