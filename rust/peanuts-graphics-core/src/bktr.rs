@@ -837,7 +837,7 @@ mod aes_ctr_ex_tests {
     fn aes_ctr_ex_reader_decrypts_only_segments_marked_encrypted() {
         use crate::nca_crypto::{decrypt_aes_ctr_at_offset, SecretKey16};
 
-        let data_size = 32usize;
+        const data_size: usize = 32;
         let secure_value = 0x1234_5678u32;
         let generation = 5u32;
         let counter_base = 0x2000u64;
