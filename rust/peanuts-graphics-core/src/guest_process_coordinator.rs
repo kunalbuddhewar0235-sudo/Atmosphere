@@ -910,6 +910,25 @@ impl GuestProcessSessionCoordinator {
         })?
     }
 
+    /// Recompress only already-paged-out LZ4 pages. Call this on a delayed,
+    /// low-priority worker after the immediate pressure path has completed.
+    pub fn recompress_idle_guest_memory_zstd(
+        &mut self,
+        token: &GuestProcessToken,
+        maximum_pages: usize,
+    ) -> Result<crate::guest_memory::GuestMemoryZstdRecompressionReport, GuestProcessCoordinatorError> {
+        self.with_process_mut(token, |session, _, _| {
+            let memory = session.address_space_mut().ok_or(
+                GuestProcessCoordinatorError::Process(
+                    GuestProcessError::AddressSpaceNotOwned,
+                ),
+            )?;
+            Ok::<crate::guest_memory::GuestMemoryZstdRecompressionReport, GuestProcessCoordinatorError>(
+                memory.recompress_idle_backing_pages_zstd(maximum_pages)?,
+            )
+        })?
+    }
+
     /// Adjust the backing ceiling of one live process without evicting pages.
     /// The request is serialized with CPU slices and may not exceed launch cap.
     pub fn set_guest_memory_backing_budget(
