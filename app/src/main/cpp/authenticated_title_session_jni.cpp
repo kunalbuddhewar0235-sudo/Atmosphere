@@ -62,6 +62,7 @@ const char* titleSessionErrorName(std::int32_t status) {
     case -11: return "sessionRuntimeFailed";
     case -12: return "invalidInstructionBudget";
     case -13: return "insufficientGuestMemory";
+    case -14: return "sessionBusy";
     default: return "unknownTitleSessionError";
     }
 }
