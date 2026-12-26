@@ -2422,6 +2422,22 @@ mod tests {
     use crate::a64_cpu::{A64Cpu, CpuExit};
     use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
 
+    fn jit_mem_read(mem: *mut core::ffi::c_void, addr: u64, dst: *mut u8, size: u64) -> u32 {
+        unsafe { super::jit_mem_read(mem, addr, dst, size) }
+    }
+    fn jit_mem_read_fill(mem: *mut core::ffi::c_void, addr: u64, dst: *mut u8, size: u64, tlb: *mut JitTlbEntry) -> u32 {
+        unsafe { super::jit_mem_read_fill(mem, addr, dst, size, tlb) }
+    }
+    fn jit_mem_write(mem: *mut core::ffi::c_void, addr: u64, src: *const u8, size: u64, block_start: u64, block_end: u64) -> u32 {
+        unsafe { super::jit_mem_write(mem, addr, src, size, block_start, block_end) }
+    }
+    fn jit_mem_write_fill(mem: *mut core::ffi::c_void, addr: u64, src: *const u8, size: u64, block_start: u64, block_end: u64, tlb: *mut JitTlbEntry) -> u32 {
+        unsafe { super::jit_mem_write_fill(mem, addr, src, size, block_start, block_end, tlb) }
+    }
+    fn jit_mem_atomic(mem: *mut core::ffi::c_void, addr: u64, rs: u64, rt: u64, raw: u64, block_start: u64, block_end: u64, old: *mut u64) -> u32 {
+        unsafe { super::jit_mem_atomic(mem, addr, rs, rt, raw, block_start, block_end, old) }
+    }
+
     fn read_u64(m: &GuestMemory, addr: u64) -> u64 {
         let mut b = [0u8; 8];
         m.read(addr, &mut b).unwrap();
