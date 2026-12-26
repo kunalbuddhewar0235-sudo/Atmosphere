@@ -118,7 +118,7 @@ set_target_properties(peanuts_rust_android_shell PROPERTIES
 
 target_compile_features(peanuts_vulkan PRIVATE cxx_std_20)
 target_compile_options(peanuts_vulkan PRIVATE
-    -Wall -Wextra -Werror=return-type
+    -Wall -Wextra -Werror=return-type -Werror=unused-function -Werror=unused-variable
     # The installed/debug APK is also used for on-device validation. Keep
     # useful symbols/assertions while avoiding an -O0 interpreter hot path.
     # Do not pin -mcpu: Snapdragon 7s Gen 3 has heterogeneous CPU cores and
@@ -166,7 +166,7 @@ add_library(peanuts_dynarmic_a64 STATIC dynarmic_a64_build_probe.cpp dynarmic_a6
 target_include_directories(peanuts_dynarmic_a64 SYSTEM PRIVATE "${PEANUTS_BOOST_INCLUDE_DIR}")
 target_compile_features(peanuts_dynarmic_a64 PRIVATE cxx_std_20)
 target_compile_options(peanuts_dynarmic_a64 PRIVATE
-    -Wall -Wextra -Werror=return-type
+    -Wall -Wextra -Werror=return-type -Werror=unused-function -Werror=unused-variable
     $<$<CONFIG:Debug>:-O2>
 )
 target_compile_options(dynarmic PRIVATE $<$<CONFIG:Debug>:-O2>)
