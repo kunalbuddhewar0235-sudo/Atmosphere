@@ -27,7 +27,7 @@ std::string reportWithPool(
     std::string json = report(ok, stage, detail);
     if (poolReport.empty()) return json;
     json.pop_back();
-    json += ",\\\"rustVulkanPoolReclamation\\\":" + poolReport + "}";
+    json += ",\"rustVulkanPoolReclamation\":" + poolReport + "}";
     return json;
 }
 }
