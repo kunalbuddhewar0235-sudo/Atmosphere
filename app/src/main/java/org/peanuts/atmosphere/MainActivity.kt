@@ -2242,7 +2242,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }else{
      val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
      clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts Atmosphere Phase 0.83 Vulkan pool report",json))
-     guestBufferCacheStatus.text=guestBufferCacheStatus.text.toString()+"\\nFull Phase 0.83 JSON copied to clipboard."
+     guestBufferCacheStatus.text=guestBufferCacheStatus.text.toString()+"\nFull Phase 0.83 JSON copied to clipboard."
     }
    }
   }
