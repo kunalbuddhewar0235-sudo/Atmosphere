@@ -490,6 +490,8 @@ fn with_verified_nca_filesystem_inner<R>(
     )
 }
 
+// This internal API threads package ticket lookup, key provenance and source verification through one scope.
+#[allow(clippy::too_many_arguments)]
 fn with_verified_nca_filesystem_inner_with_package<R>(
     entry: &dyn ReadAt,
     package_for_ticket: Option<&Pfs0Archive<'_>>,
