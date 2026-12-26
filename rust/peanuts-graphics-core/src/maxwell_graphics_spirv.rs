@@ -201,7 +201,8 @@ fn finalize_module(bound: u32, body: Vec<u32>) -> Result<SpirvShaderModule, Spir
 /// Emits a SPIR-V 1.3 vertex shader consuming:
 /// - `location = 0`: `vec3<f32>` position (`xyz`, extended with `w = 1.0`)
 /// - `location = 1`: `vec4<f32>` RGBA color
-/// and emitting `BuiltIn Position` (`vec4<f32>`) and `location = 0` color.
+///
+/// The shader emits `BuiltIn Position` (`vec4<f32>`) and `location = 0` color.
 pub fn emit_bootstrap_passthrough_vertex_spirv() -> Result<SpirvShaderModule, SpirvEmitError> {
     let mut next_id = 1u32;
     let mut alloc = || -> Result<u32, SpirvEmitError> {
@@ -1765,12 +1766,10 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
             }
         }
         ShaderStage::Fragment => {
-            let mut reg_cursor = 0usize;
             let mut rt_regs: BTreeMap<u8, [Option<u8>; 4]> = BTreeMap::new();
-            for &(rt, comp) in &ir.fragment_color_registers {
+            for (reg_cursor, &(rt, comp)) in ir.fragment_color_registers.iter().enumerate() {
                 let entry = rt_regs.entry(rt).or_insert([None; 4]);
                 entry[usize::from(comp)] = Some(reg_cursor as u8);
-                reg_cursor += 1;
             }
             for (&rt, &var) in &out_color_vars {
                 let comps = rt_regs.get(&rt).copied().unwrap_or([None; 4]);
