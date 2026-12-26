@@ -666,7 +666,7 @@ pub(crate) fn apply_one(
         _ => {
             if method >= METHOD_BIND_GROUP_CONSTANT_BUFFER_BASE {
                 let rel = method - METHOD_BIND_GROUP_CONSTANT_BUFFER_BASE;
-                if rel % METHOD_BIND_GROUP_CONSTANT_BUFFER_STRIDE == 0 {
+                if rel.is_multiple_of(METHOD_BIND_GROUP_CONSTANT_BUFFER_STRIDE) {
                     let group = usize::from(rel / METHOD_BIND_GROUP_CONSTANT_BUFFER_STRIDE);
                     if group < MAX_CONSTBUF_STAGE_GROUPS {
                         let valid = (value & 1) != 0;
