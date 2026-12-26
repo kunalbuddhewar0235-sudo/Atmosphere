@@ -64,11 +64,7 @@ fn trim_ascii(mut value: &[u8]) -> &[u8] {
 
 fn ascii_equal_ignore_case(lhs: &[u8], rhs: &[u8]) -> bool {
     lhs.len() == rhs.len()
-        && lhs.iter().zip(rhs).all(|(a, b)| {
-            let left = if (b'A'..=b'Z').contains(a) { *a + 32 } else { *a };
-            let right = if (b'A'..=b'Z').contains(b) { *b + 32 } else { *b };
-            left == right
-        })
+        && lhs.iter().zip(rhs).all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 fn hex_nibble(value: u8) -> Option<u8> {
@@ -196,7 +192,7 @@ fn resolve_ticket_common_key(
 }
 
 /// Compatibility rule used by Switch ticket importers for fake-signed
-/// tickets: if common_key_id is zero and the signature begins with eight
+/// > tickets: if common_key_id is zero and the signature begins with eight
 /// 0xff bytes, Rights-ID byte 15 carries the key generation for generations
 /// >= 3. This is deliberately restricted to unverified package-ticket
 /// fallback. Authenticated tickets continue to use their signed common_key_id.
