@@ -363,6 +363,8 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
 /// The closure returns an owned value R; the local verified view and section
 /// reader cannot escape this call. Callbacks can parse the verified PFS0 data
 /// and return owned CNMT/title metadata.
+// Verification binds package metadata, cryptographic keys, header data and the source reader.
+#[allow(clippy::too_many_arguments)]
 fn verify_and_consume<R>(
     entry: &dyn ReadAt,
     fs_header: &[u8],
