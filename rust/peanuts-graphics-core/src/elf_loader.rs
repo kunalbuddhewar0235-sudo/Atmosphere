@@ -356,7 +356,6 @@ pub struct StaticElfLoadSegmentFfi {
 /// declared read or write extent for the duration of the call. Opaque
 /// handles must refer to live objects created by the matching API, and
 /// mutable output ranges must not alias concurrently accessed state.
-
 pub unsafe extern "C" fn peanuts_elf64_aarch64_plan(
     image: *const u8,
     image_size: usize,
