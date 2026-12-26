@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 use crate::cnmt::CnmtSummaryFfi;
-use crate::cnmt_extended_header::CnmtExtendedMetadataSummaryFfi;
+use crate::cnmt_extended_header::{CnmtExtendedMetadataSummaryFfi, OK as CNMT_EXTENDED_METADATA_OK};
+use crate::cnmt_title_loader::VerifiedCnmt;
 
 pub const TITLE_ID_OFFSET_MASK: u64 = 0x1FFF;
 pub const TITLE_ID_UPDATE_OFFSET: u64 = 0x0800;
@@ -241,6 +242,100 @@ pub struct GroupedBaseTitle {
     pub dlc_indices: Vec<u32>,
     pub dlc_entries: Vec<TitlePackageEntry>,
 }
+/// A package whose identity and version came from a verified binary CNMT,
+/// including its validated type-specific extended header. Never construct this
+/// from filename tags or folder names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedTitlePackageEntry {
+    entry: TitlePackageEntry,
+    metadata: CnmtTitleIdMatch,
+}
+
+impl VerifiedTitlePackageEntry {
+    /// Construct only from CNMT produced by the authenticated metadata-NCA
+    /// loader. Public callers cannot forge verified identity from filenames.
+    pub fn from_verified_cnmt(
+        entry: TitlePackageEntry,
+        cnmt: &VerifiedCnmt,
+        expected_base_title_id: Option<u64>,
+    ) -> Result<Self, CnmtTitleIdMatchError> {
+        if cnmt.extended_metadata_status() != CNMT_EXTENDED_METADATA_OK {
+            return Err(CnmtTitleIdMatchError::ExtendedHeaderNotVerified);
+        }
+        let metadata = match_verified_cnmt_metadata(
+            cnmt.summary(),
+            cnmt.extended_metadata(),
+            expected_base_title_id,
+        )?;
+        Ok(Self { entry, metadata })
+    }
+
+    pub fn entry(&self) -> &TitlePackageEntry { &self.entry }
+    pub fn metadata(&self) -> CnmtTitleIdMatch { self.metadata }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedGroupedBaseTitle {
+    pub base_title_id: u64,
+    pub base_entry: Option<TitlePackageEntry>,
+    pub update_entries: Vec<(u32, TitlePackageEntry)>,
+    /// One entry per DLC index; duplicate package copies do not inflate count.
+    pub dlc_entries: Vec<(u32, u32, TitlePackageEntry)>,
+}
+
+impl VerifiedGroupedBaseTitle {
+    /// Highest verified CNMT update version, if an update package is present.
+    pub fn selected_update(&self) -> Option<&(u32, TitlePackageEntry)> {
+        self.update_entries.last()
+    }
+}
+
+/// Reconcile packages using only identities already authenticated by the
+/// verified CNMT matcher. Orphaned updates/DLC remain visible as groups with
+/// no base package so callers can report them instead of silently mounting.
+pub fn group_verified_titles(
+    entries: &[VerifiedTitlePackageEntry],
+) -> Vec<VerifiedGroupedBaseTitle> {
+    let mut groups: BTreeMap<u64, VerifiedGroupedBaseTitle> = BTreeMap::new();
+    for package in entries {
+        let metadata = package.metadata;
+        let group = groups.entry(metadata.base_application_id).or_insert_with(|| {
+            VerifiedGroupedBaseTitle {
+                base_title_id: metadata.base_application_id,
+                base_entry: None,
+                update_entries: Vec::new(),
+                dlc_entries: Vec::new(),
+            }
+        });
+        match metadata.kind {
+            TitleContentKind::BaseGame => {
+                if group.base_entry.is_none() {
+                    group.base_entry = Some(package.entry.clone());
+                }
+            }
+            TitleContentKind::Update => {
+                if !group.update_entries.iter().any(|(version, _)| *version == metadata.version) {
+                    group.update_entries.push((metadata.version, package.entry.clone()));
+                }
+            }
+            TitleContentKind::Dlc => {
+                let Some(index) = dlc_index(metadata.cnmt_title_id) else { continue };
+                if let Some(existing) = group.dlc_entries.iter_mut().find(|(old_index, _, _)| *old_index == index) {
+                    if metadata.version > existing.1 {
+                        *existing = (index, metadata.version, package.entry.clone());
+                    }
+                } else {
+                    group.dlc_entries.push((index, metadata.version, package.entry.clone()));
+                }
+            }
+        }
+    }
+    for group in groups.values_mut() {
+        group.update_entries.sort_by_key(|(version, _)| *version);
+        group.dlc_entries.sort_by_key(|(index, _, _)| *index);
+    }
+    groups.into_values().collect()
+}
 
 /// Groups base games, updates, and DLC packages by base Application ID.
 /// Packages without a recognizable Title ID remain standalone base entries.
@@ -323,6 +418,46 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
 
+    fn verified_package(title_id: u64, kind: TitleContentKind, version: u32, name: &str) -> VerifiedTitlePackageEntry {
+        VerifiedTitlePackageEntry {
+            entry: TitlePackageEntry { uri: format!("content://{name}"), filename: name.to_owned(), size_bytes: 1 },
+            metadata: CnmtTitleIdMatch { cnmt_title_id: title_id, base_application_id: base_application_id(title_id), kind, version },
+        }
+    }
+
+    #[test]
+    fn verified_catalog_uses_cnmt_versions_and_deduplicates_dlc_indices() {
+        let base = 0x0100_DCA0_064A_6000;
+        let entries = vec![
+            verified_package(base | 0x1001, TitleContentKind::Dlc, 0, "dlc-one.nsp"),
+            verified_package(base | TITLE_ID_UPDATE_OFFSET, TitleContentKind::Update, 196608, "update-old.nsp"),
+            verified_package(base, TitleContentKind::BaseGame, 0, "base.nsp"),
+            verified_package(base | TITLE_ID_UPDATE_OFFSET, TitleContentKind::Update, 262144, "update-new.nsp"),
+            verified_package(base | 0x1001, TitleContentKind::Dlc, 1, "dlc-one-new.nsp"),
+            verified_package(base | 0x1002, TitleContentKind::Dlc, 0, "dlc-two.nsp"),
+        ];
+        let groups = group_verified_titles(&entries);
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.base_entry.as_ref().unwrap().filename, "base.nsp");
+        assert_eq!(group.update_entries.len(), 2);
+        assert_eq!(group.selected_update().unwrap().0, 262144);
+        assert_eq!(group.selected_update().unwrap().1.filename, "update-new.nsp");
+        assert_eq!(group.dlc_entries.len(), 2);
+        assert_eq!(group.dlc_entries[0].0, 1);
+        assert_eq!(group.dlc_entries[0].2.filename, "dlc-one-new.nsp");
+        assert_eq!(group.dlc_entries[1].0, 2);
+    }
+
+    #[test]
+    fn verified_catalog_preserves_orphaned_updates_for_diagnostics() {
+        let base = 0x0100_DCA0_064A_6000;
+        let entries = vec![verified_package(base | TITLE_ID_UPDATE_OFFSET, TitleContentKind::Update, 1, "orphan-update.nsp")];
+        let groups = group_verified_titles(&entries);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].base_entry.is_none());
+        assert_eq!(groups[0].selected_update().unwrap().1.filename, "orphan-update.nsp");
+    }
     #[test]
     fn classifies_base_update_and_dlc_title_ids() {
         // Luigi's Mansion 3 family
