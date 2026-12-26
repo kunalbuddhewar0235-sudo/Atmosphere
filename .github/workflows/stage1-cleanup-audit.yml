@@ -63,6 +63,11 @@ jobs:
             ! -name 'guest_thread_lifecycle_stress_test.cpp' -print0 | sort -z)
           for source in "${test_sources[@]}"; do
             echo "Syntax-checking ${source}"
+            test_definitions=()
+            if [[ "${source}" == "app/src/test/cpp/guest_npdm_authentication_test.cpp" ]]; then
+              test_definitions+=("-DPEANUTS_NPDM_TESTING=1")
+            fi
+              "${test_definitions[@]}" \
             g++ -std=c++20 -fsyntax-only -Wall -Wextra -Werror=return-type -Werror=unused-function -Werror=unused-variable \
               -I app/src/main/cpp -I app/src/test/cpp -I libraries/libvapours/include \
               -I "${JAVA_HOME}/include" -I "${JAVA_HOME}/include/linux" "${source}"
