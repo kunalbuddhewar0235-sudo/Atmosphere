@@ -59,6 +59,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private var switchHomeView: SwitchHomeView? = null
  private var switchDeviceSummary: String = ""
  private val switchRefreshPending = AtomicBoolean(false)
+ private val zstdRecompressionScheduled = AtomicBoolean(false)
  private var switchDisplaySize: String = ""
  @Volatile private var gameLibraryTreeUri: Uri? = null
  @Volatile private var updateLibraryTreeUri: Uri? = null
@@ -2536,6 +2537,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
    },
    onClearGameFolder={
+    releaseLibraryTreeReadPermission(gameLibraryTreeUri)
     gameLibraryTreeUri=null
     gameFolderLabel=""
     folderGames=emptyList()
@@ -2545,12 +2547,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    },
    onSelectUpdatesFolder={openLibraryFolderPicker(9070,"Updates")},
    onClearUpdatesFolder={
+    releaseLibraryTreeReadPermission(updateLibraryTreeUri)
     updateLibraryTreeUri=null
     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(UPDATE_FOLDER_URI_KEY).apply()
     scanGameLibraryFoldersAsync()
    },
    onSelectDlcFolder={openLibraryFolderPicker(9071,"DLC")},
    onClearDlcFolder={
+    releaseLibraryTreeReadPermission(dlcLibraryTreeUri)
     dlcLibraryTreeUri=null
     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().remove(DLC_FOLDER_URI_KEY).apply()
     scanGameLibraryFoldersAsync()
@@ -5160,9 +5164,7 @@ private fun saveActivityLifecycleReport(){
   }
   if(requestCode==9068&&resultCode==RESULT_OK&&data?.data!=null){
    val treeUri=data.data!!
-   runCatching{
-    contentResolver.takePersistableUriPermission(treeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
-   }
+   if(!persistLibraryTreeReadPermission(treeUri,"Games"))return
    gameLibraryTreeUri=treeUri
    getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().putString(GAME_FOLDER_URI_KEY,treeUri.toString()).apply()
    PeanutsLogStore.info("Selected game library folder: $treeUri")
@@ -5171,8 +5173,8 @@ private fun saveActivityLifecycleReport(){
   }
   if((requestCode==9070||requestCode==9071)&&resultCode==RESULT_OK&&data?.data!=null){
    val treeUri=data.data!!
-   runCatching{contentResolver.takePersistableUriPermission(treeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION)}
    val isUpdates=requestCode==9070
+   if(!persistLibraryTreeReadPermission(treeUri,if(isUpdates)"Updates" else "DLC"))return
    if(isUpdates){
     updateLibraryTreeUri=treeUri
     getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit().putString(UPDATE_FOLDER_URI_KEY,treeUri.toString()).apply()
@@ -7191,6 +7193,30 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
       titleHandle,sample.totalMemoryBytes,sample.availableMemoryBytes,
       sample.memoryThresholdBytes,sample.lowMemory,sample.lowRamDevice)
     }catch(_:Throwable){}
+    if(authenticatedTitleSessionHandle==titleHandle
+      && zstdRecompressionScheduled.compareAndSet(false,true)){
+     thread(name="Peanuts-Zstd-Recompression",isDaemon=true){
+      try{
+       runCatching{
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST)
+       }
+       try{
+        Thread.sleep(15_000L)
+       }catch(_:InterruptedException){
+        return@thread
+       }
+       if(authenticatedTitleSessionHandle==titleHandle){
+        runCatching{
+         NativeVulkanProbe.recompressAuthenticatedTitleSessionZstd(titleHandle,32)
+        }.onFailure{error->
+         PeanutsLogStore.info("Deferred Zstandard guest-page sweep skipped: ${error.javaClass.simpleName}")
+        }
+       }
+      }finally{
+       zstdRecompressionScheduled.set(false)
+      }
+     }
+    }
    }
   }
  }
@@ -7507,6 +7533,28 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   scanGameLibraryFoldersAsync()
  }
 
+ private fun persistLibraryTreeReadPermission(treeUri:Uri,label:String):Boolean{
+  return runCatching{
+   contentResolver.takePersistableUriPermission(treeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
+   true
+  }.getOrElse{error->
+   showLaunchErrorDialog(
+    "$label Folder Permission",
+    "Android did not grant persistent read access. Re-select this folder and grant read permission so it remains available after reboot. ${error.message?:error.javaClass.simpleName}"
+   )
+   false
+  }
+ }
+
+ private fun releaseLibraryTreeReadPermission(treeUri:Uri?){
+  if(treeUri==null)return
+  runCatching{
+   contentResolver.releasePersistableUriPermission(
+    treeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION
+   )
+  }
+ }
+
  private fun openLibraryFolderPicker(requestCode:Int,label:String){
   val picker=Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply{
    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
@@ -7795,7 +7843,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
         val keys=prodKeys
         if(!NativeVulkanProbe.isLoaded||keys==null){
          unverifiedPackages++
-         if(role=="GAMES")raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="UNVERIFIED")
+         raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="UNVERIFIED")
          continue
         }
         val report=runCatching{
@@ -7811,7 +7859,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
         if(!report.optBoolean("ok")){
          unverifiedPackages++
          PeanutsLogStore.info("Package metadata not accepted: $name (${report.optString("stage")}, ${report.optInt("errorCode")})")
-         if(role=="GAMES")raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="UNVERIFIED")
+         raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="UNVERIFIED")
          continue
         }
         val kind=report.optString("kind").uppercase(Locale.US)
@@ -7819,6 +7867,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
         if(kind!=expectedKind){
          folderRoleMismatches++
          PeanutsLogStore.info("Rejected $name: binary CNMT type $kind does not belong in the $role folder")
+         raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="WRONG_FOLDER")
          continue
         }
         val titleId=report.optString("titleId").toULongOrNull(16)?.toLong()
@@ -7826,6 +7875,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
         val version=if(report.has("version"))report.optLong("version") else null
         if(titleId==null||baseId==null||baseId==0L||version==null){
          unverifiedPackages++
+         raw+=parsedName.copy(titleId=null,baseId=null,version=null,kind="UNVERIFIED")
          continue
         }
         if(role=="GAMES"&&kind=="BASE"){
@@ -7886,7 +7936,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
      "BASE"->{val bid=pkg.baseId;if(bid!=null){if(!bases.containsKey(bid))bases[bid]=pkg}else standalone+=pkg}
      "UPDATE"->{val bid=pkg.baseId;if(bid!=null)updatesByBase.getOrPut(bid){mutableListOf()}+=pkg else orphanedUpdates++}
      "DLC"->{val bid=pkg.baseId;if(bid!=null)dlcByBase.getOrPut(bid){mutableListOf()}+=pkg else orphanedDlc++}
-     "UNVERIFIED"->standalone+=pkg
+     "UNVERIFIED","WRONG_FOLDER"->standalone+=pkg
     }
    }
    val grouped=mutableListOf<GameLibraryItem>()
@@ -7916,9 +7966,29 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
      dlcPackageUris=mountableDlcPackages.map{it.uri},
     )
    }
-   updatesByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedUpdates+=updatesByBase[it]?.size?:0}
-   dlcByBase.keys.filter{!bases.containsKey(it)}.forEach{orphanedDlc+=dlcByBase[it]?.size?:0}
-   standalone.forEach{pkg->grouped+=GameLibraryItem(uri=pkg.uri,displayName=pkg.cleanName,format=pkg.format,sizeBytes=pkg.sizeBytes,fromFolder=true,verificationStatus=if(pkg.kind=="UNVERIFIED")"UNVERIFIED" else "VERIFIED")}
+   updatesByBase.keys.filter{!bases.containsKey(it)}.forEach{baseId->
+    val orphaned=updatesByBase[baseId].orEmpty()
+    orphanedUpdates+=orphaned.size
+    orphaned.forEach{standalone+=it.copy(kind="ORPHAN_UPDATE")}
+   }
+   dlcByBase.keys.filter{!bases.containsKey(it)}.forEach{baseId->
+    val orphaned=dlcByBase[baseId].orEmpty()
+    orphanedDlc+=orphaned.size
+    orphaned.forEach{standalone+=it.copy(kind="ORPHAN_DLC")}
+   }
+   standalone.forEach{pkg->
+    val diagnostic=when(pkg.kind){
+     "UNVERIFIED"->"UNVERIFIED"
+     "WRONG_FOLDER"->"WRONG FOLDER"
+     "ORPHAN_UPDATE"->"ORPHAN UPDATE"
+     "ORPHAN_DLC"->"ORPHAN DLC"
+     else->"VERIFIED"
+    }
+    grouped+=GameLibraryItem(
+     uri=pkg.uri,displayName=pkg.cleanName,format=pkg.format,
+     sizeBytes=pkg.sizeBytes,fromFolder=true,verificationStatus=diagnostic
+    )
+   }
    val deduped=LinkedHashMap<String,GameLibraryItem>()
    grouped.sortedBy{it.displayName.lowercase(Locale.US)}.forEach{item->
     val sig="${item.displayName.lowercase(Locale.US)}|${item.format}|${item.sizeBytes}"

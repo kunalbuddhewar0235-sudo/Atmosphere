@@ -84,6 +84,7 @@ object NativeVulkanProbe {
     external fun renderSurfaceLifecycleStress(surface: Surface, width: Int, height: Int, seconds: Int, presentMode: Int, imageCount: Int, refreshRateHz: Int): String
     external fun trimMemory(level: Int): String
     external fun trimAuthenticatedTitleSessionMemory(sessionHandle: Long): String
+    external fun recompressAuthenticatedTitleSessionZstd(sessionHandle: Long, maximumPages: Int): String
     external fun applyAuthenticatedTitleSessionMemoryPressure(sessionHandle: Long, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
     external fun stopSurface()
     external fun surfaceStats(): String
