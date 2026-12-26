@@ -15,6 +15,8 @@ use crate::cnmt_catalog::{
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
+#[cfg(test)]
+use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 use crate::guest_memory_budget::{
     DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES,
     MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, SWITCH_STANDARD_APPLICATION_POOL_BYTES,
