@@ -93,7 +93,7 @@ struct Region {
     /// One byte per 4 KiB guest page models the SVC 0x03 Uncached flag.
     memory_attributes: Vec<u8>,
     /// Direct-indexed slots keep sparse backing metadata compact and cache-friendly.
-    pages: Vec<GuestBackingSlot>,
+    pages: Vec<Option<GuestBackingSlot>>,
     shared_alias: bool,
     write_version: u64,
 }
@@ -131,13 +131,15 @@ impl Clone for GuestMemory {
         let mut cloned_slots = HashMap::<usize, GuestBackingSlot>::new();
         let mut regions = BTreeMap::new();
         for (base, region) in &self.regions {
-            let pages = region.pages.iter().map(|slot| {
-                let identity = Arc::as_ptr(slot) as usize;
-                cloned_slots.entry(identity).or_insert_with(|| {
-                    let contents = slot.read()
-                        .unwrap_or_else(|error| error.into_inner()).clone();
-                    Arc::new(RwLock::new(contents))
-                }).clone()
+            let pages = region.pages.iter().map(|maybe_slot| {
+                maybe_slot.as_ref().map(|slot| {
+                    let identity = Arc::as_ptr(slot) as usize;
+                    cloned_slots.entry(identity).or_insert_with(|| {
+                        let contents = slot.read()
+                            .unwrap_or_else(|error| error.into_inner()).clone();
+                        Arc::new(RwLock::new(contents))
+                    }).clone()
+                })
             }).collect();
             regions.insert(*base, Region {
                 end: region.end,
@@ -324,7 +326,7 @@ impl GuestMemory {
         let mut pages = Vec::new();
         pages.try_reserve_exact(attribute_page_count)
             .map_err(|_| MemoryError::AllocationFailure)?;
-        pages.resize_with(attribute_page_count, || Arc::new(RwLock::new(None)));
+        pages.resize_with(attribute_page_count, || None);
         if !initial_bytes.is_empty() {
             for page_index in first_page..=last_page {
                 let page_start = page_index * PAGE_SIZE;
@@ -336,7 +338,7 @@ impl GuestMemory {
                 let mut page = match self.allocate_backing_page() {
                     Ok(page) => page,
                     Err(error) => {
-                        for slot in pages {
+                        for slot in pages.into_iter().flatten() {
                             if Arc::strong_count(&slot) == 1 {
                                 if let Some(staged_page) = slot.write()
                                     .unwrap_or_else(|error| error.into_inner()).take()
@@ -350,7 +352,7 @@ impl GuestMemory {
                 };
                 page[copy_start - page_start..copy_end - page_start]
                     .copy_from_slice(&initial_bytes[source_start..source_end]);
-                *pages[page_index].write().unwrap_or_else(|error| error.into_inner()) = Some(page);
+                pages[page_index] = Some(Arc::new(RwLock::new(Some(page))));
             }
         }
         self.regions.insert(base, Region {
@@ -420,12 +422,20 @@ impl GuestMemory {
         let page_count = size / PAGE_SIZE;
         let last_page = first_page.checked_add(page_count)
             .ok_or(MemoryError::AddressOverflow)?;
-        let source_pages = source_region.pages.get(first_page..last_page)
+        let source_region = self.regions.get_mut(&source_base)
+            .ok_or(MemoryError::MissingMapping)?;
+        let source_pages = source_region.pages.get_mut(first_page..last_page)
             .ok_or(MemoryError::MissingMapping)?;
         let mut pages = Vec::new();
         pages.try_reserve_exact(page_count)
             .map_err(|_| MemoryError::AllocationFailure)?;
-        pages.extend(source_pages.iter().cloned());
+        // Materialize shared slot wrappers only for pages participating in a
+        // transfer-memory alias. Ordinary sparse mappings keep unallocated
+        // slots until their first write.
+        for source_slot in source_pages {
+            let slot = source_slot.get_or_insert_with(|| Arc::new(RwLock::new(None)));
+            pages.push(Arc::clone(slot));
+        }
 
         let attributes = source_region.memory_attributes.get(first_page..last_page)
             .ok_or(MemoryError::InvalidInput)?;
@@ -894,7 +904,7 @@ impl GuestMemory {
         let region = self.regions.remove(&base).ok_or(MemoryError::MissingMapping)?;
         self.mapped_bytes = self.mapped_bytes.saturating_sub(region.end - base);
         let mut released_pages = 0u64;
-        for slot in region.pages {
+        for slot in region.pages.into_iter().flatten() {
             // The last virtual mapping owns release of the backing page.
             if Arc::strong_count(&slot) == 1 {
                 let page = slot.write().unwrap_or_else(|error| error.into_inner()).take();
@@ -1088,7 +1098,10 @@ impl GuestMemory {
         {
             let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
             for index in first_page..=last_page {
-                let slot = region.pages.get(index).ok_or(MemoryError::MissingMapping)?;
+                let Some(slot) = region.pages.get(index)
+                    .ok_or(MemoryError::MissingMapping)?.as_ref() else {
+                    return Ok(false);
+                };
                 if slot.read().unwrap_or_else(|error| error.into_inner()).is_none() {
                     return Ok(false);
                 }
@@ -1105,7 +1118,7 @@ impl GuestMemory {
             affected.try_reserve_exact(self.regions.len())
                 .map_err(|_| MemoryError::AllocationFailure)?;
             for (region_base, region) in &self.regions {
-                if region.pages.iter().any(|slot| {
+                if region.pages.iter().flatten().any(|slot| {
                     shared_page_ids.binary_search(&(Arc::as_ptr(slot) as usize)).is_ok()
                 }) {
                     if region.write_version == u64::MAX {
@@ -1129,7 +1142,8 @@ impl GuestMemory {
                 let page_index = cursor / PAGE_SIZE;
                 let page_offset = cursor % PAGE_SIZE;
                 let chunk = remaining.min(PAGE_SIZE - page_offset);
-                let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
+                let slot = region.pages.get(page_index)
+                    .and_then(Option::as_ref).ok_or(MemoryError::MissingMapping)?;
                 let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
                 let page = guard.as_mut().ok_or(MemoryError::MissingMapping)?;
                 page[page_offset..page_offset + chunk]
@@ -1167,10 +1181,15 @@ impl GuestMemory {
             let page_offset = cursor % PAGE_SIZE;
             let chunk = remaining.min(PAGE_SIZE - page_offset);
             let destination = &mut output[output_offset..output_offset + chunk];
-            let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-            let guard = slot.read().unwrap_or_else(|error| error.into_inner());
-            if let Some(page) = guard.as_ref() {
-                destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
+            if let Some(slot) = region.pages.get(page_index)
+                .ok_or(MemoryError::MissingMapping)?.as_ref()
+            {
+                let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+                if let Some(page) = guard.as_ref() {
+                    destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
+                } else {
+                    destination.fill(0);
+                }
             } else {
                 destination.fill(0);
             }
@@ -1195,10 +1214,15 @@ impl GuestMemory {
                 let page_offset = cursor % PAGE_SIZE;
                 let chunk = remaining.min(PAGE_SIZE - page_offset);
                 let destination = &mut output[output_offset..output_offset + chunk];
-                let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-                let guard = slot.read().unwrap_or_else(|error| error.into_inner());
-                if let Some(page) = guard.as_ref() {
-                    destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
+                if let Some(slot) = region.pages.get(page_index)
+                    .ok_or(MemoryError::MissingMapping)?.as_ref()
+                {
+                    let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+                    if let Some(page) = guard.as_ref() {
+                        destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
+                    } else {
+                        destination.fill(0);
+                    }
                 } else {
                     destination.fill(0);
                 }
@@ -1223,14 +1247,16 @@ impl GuestMemory {
                 .ok_or(MemoryError::MissingMapping)?;
             if !region.thread_local_page || region.size != PAGE_SIZE
                 || region.pages.len() != 1
-                || region.pages[0].read().unwrap_or_else(|error| error.into_inner()).is_none()
+                || region.pages[0].as_ref()
+                    .is_none_or(|slot| slot.read().unwrap_or_else(|error| error.into_inner()).is_none())
             {
                 return Err(MemoryError::InvalidInput);
             }
             if region.write_version == u64::MAX {
                 return Err(MemoryError::VersionExhausted);
             }
-            let page_slot = region.pages.get(0).ok_or(MemoryError::MissingMapping)?;
+            let page_slot = region.pages.get(0).and_then(Option::as_ref)
+                .ok_or(MemoryError::MissingMapping)?;
             let mut backing_guard = page_slot.write().unwrap_or_else(|error| error.into_inner());
             let backing = backing_guard.as_mut().ok_or(MemoryError::MissingMapping)?;
             let offset = slot * THREAD_LOCAL_REGION_SIZE;
@@ -1327,14 +1353,16 @@ impl GuestMemory {
             .ok_or(MemoryError::MissingMapping)?;
         if !region.thread_local_page || region.size != PAGE_SIZE
             || region.pages.len() != 1
-                || region.pages[0].read().unwrap_or_else(|error| error.into_inner()).is_none()
+                || region.pages[0].as_ref()
+                    .is_none_or(|slot| slot.read().unwrap_or_else(|error| error.into_inner()).is_none())
         {
             return Err(MemoryError::InvalidInput);
         }
         if region.write_version == u64::MAX {
             return Err(MemoryError::VersionExhausted);
         }
-        let page_slot = region.pages.get(0).ok_or(MemoryError::MissingMapping)?;
+        let page_slot = region.pages.get(0).and_then(Option::as_ref)
+            .ok_or(MemoryError::MissingMapping)?;
         let mut backing_guard = page_slot.write().unwrap_or_else(|error| error.into_inner());
         let backing = backing_guard.as_mut().ok_or(MemoryError::MissingMapping)?;
         backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
@@ -1347,7 +1375,7 @@ impl GuestMemory {
                 .ok_or(MemoryError::MissingMapping)?;
             self.mapped_bytes = self.mapped_bytes.saturating_sub(region.end - page_base);
             let mut released_pages = 0u64;
-            for slot in region.pages {
+            for slot in region.pages.into_iter().flatten() {
                 if Arc::strong_count(&slot) == 1 {
                     let page = slot.write().unwrap_or_else(|error| error.into_inner()).take();
                     if let Some(page) = page {
@@ -1663,12 +1691,17 @@ impl GuestMemory {
         missing_slots.try_reserve_exact(maximum_touched_pages)
             .map_err(|_| MemoryError::AllocationFailure)?;
 
+        // Only touched pages need a shared slot object. Sparse, untouched pages
+        // retain a single None pointer in the page-index vector instead of
+        // allocating one Arc<RwLock> heap object per 4 KiB of virtual space.
         for (base, region_offset, len) in &spans {
-            let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
+            let region = self.regions.get_mut(base).ok_or(MemoryError::MissingMapping)?;
             let first = *region_offset / PAGE_SIZE;
             let last = (*region_offset + *len - 1) / PAGE_SIZE;
             for page_index in first..=last {
-                let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
+                let page_slot = region.pages.get_mut(page_index)
+                    .ok_or(MemoryError::MissingMapping)?;
+                let slot = page_slot.get_or_insert_with(|| Arc::new(RwLock::new(None)));
                 let id = Arc::as_ptr(slot) as usize;
                 touched_page_ids.push(id);
                 if slot.read().unwrap_or_else(|error| error.into_inner()).is_none() {
@@ -1681,17 +1714,32 @@ impl GuestMemory {
         missing_slots.sort_unstable_by_key(|(id, _)| *id);
         missing_slots.dedup_by_key(|(id, _)| *id);
 
+        // The span owner is always affected. Other regions only need revision
+        // updates when they are explicit transfer aliases of the same pages.
+        // Avoid walking every page in every ordinary VMA on a small CPU write.
+        let alias_count = self.regions.values().filter(|region| region.shared_alias).count();
         let mut touched_regions = Vec::<u64>::new();
-        touched_regions.try_reserve_exact(self.regions.len())
+        touched_regions.try_reserve_exact(spans.len().saturating_add(alias_count))
             .map_err(|_| MemoryError::AllocationFailure)?;
-        for (base, region) in &self.regions {
-            if region.pages.iter().any(|slot| {
-                touched_page_ids.binary_search(&(Arc::as_ptr(slot) as usize)).is_ok()
-            }) {
+        for (base, _, _) in &spans {
+            if !touched_regions.contains(base) {
+                let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
                 if region.write_version == u64::MAX {
                     return Err(MemoryError::VersionExhausted);
                 }
                 touched_regions.push(*base);
+            }
+        }
+        if !touched_page_ids.is_empty() {
+            for (base, region) in &self.regions {
+                if region.shared_alias && region.pages.iter().flatten().any(|slot| {
+                    touched_page_ids.binary_search(&(Arc::as_ptr(slot) as usize)).is_ok()
+                }) && !touched_regions.contains(base) {
+                    if region.write_version == u64::MAX {
+                        return Err(MemoryError::VersionExhausted);
+                    }
+                    touched_regions.push(*base);
+                }
             }
         }
 
@@ -1736,7 +1784,8 @@ impl GuestMemory {
                 let page_index = cursor / PAGE_SIZE;
                 let page_offset = cursor % PAGE_SIZE;
                 let chunk = remaining.min(PAGE_SIZE - page_offset);
-                let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
+                let slot = region.pages.get(page_index)
+                    .and_then(Option::as_ref).ok_or(MemoryError::MissingMapping)?;
                 let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
                 let page = guard.as_mut().ok_or(MemoryError::MissingMapping)?;
                 page[page_offset..page_offset + chunk]
@@ -1873,7 +1922,7 @@ impl GuestMemory {
             return None;
         }
         let page_idx = start_offset / PAGE_SIZE;
-        let slot = region.pages.get_mut(page_idx)?;
+        let slot = region.pages.get_mut(page_idx)?.as_mut()?;
         let lock = Arc::get_mut(slot)?;
         let maybe_page = lock.get_mut().ok()?;
         let page = maybe_page.as_mut()?;
