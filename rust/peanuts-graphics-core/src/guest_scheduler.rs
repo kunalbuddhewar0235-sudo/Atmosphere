@@ -937,6 +937,141 @@ impl GuestRoundRobinScheduler {
                         svc_number: u32::from(svc_number),
                     }
                 } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::CreateTransferMemory as u32
+                {
+                    // Atmosphère CreateTransferMemory64 ABI:
+                    // X0=out handle pointer, X1=source VA, X2=size, W3=owner permission.
+                    let output_pointer = context.x[0];
+                    let source = context.x[1];
+                    let size = context.x[2];
+                    let permission = context.x[3];
+                    let code = if output_pointer == 0 {
+                        HorizonMemorySvcResult::InvalidPointer as u32
+                    } else if !source.is_multiple_of(PAGE_SIZE as u64) || source == 0 {
+                        HorizonMemorySvcResult::InvalidAddress as u32
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize as u32
+                    } else if source.checked_add(size).is_none_or(|end| end <= source) {
+                        HorizonMemorySvcResult::InvalidCurrentMemory as u32
+                    } else if !matches!(permission, 0 | 1 | 3) {
+                        HorizonMemorySvcResult::InvalidNewMemoryPermission as u32
+                    } else if !process.address_space().is_some_and(|memory| {
+                        memory.validate_write(output_pointer, core::mem::size_of::<u32>())
+                    }) {
+                        HorizonMemorySvcResult::InvalidPointer as u32
+                    } else {
+                        match process.create_transfer_memory(source, size, permission as u32) {
+                            Ok(handle) => {
+                                let encoded_handle = handle.to_le_bytes();
+                                let write_result = process.address_space_mut()
+                                    .ok_or(MemoryError::MissingMapping)
+                                    .and_then(|memory| memory.write(output_pointer, &encoded_handle));
+                                match write_result {
+                                    Ok(()) => HorizonMemorySvcResult::Success as u32,
+                                    Err(MemoryError::AllocationFailure
+                                        | MemoryError::BackingBudgetExceeded
+                                        | MemoryError::BudgetExceeded) => {
+                                        let _ = process.close_handle(handle);
+                                        HorizonMemorySvcResult::OutOfResource as u32
+                                    }
+                                    Err(_) => {
+                                        let _ = process.close_handle(handle);
+                                        HorizonMemorySvcResult::InvalidPointer as u32
+                                    }
+                                }
+                            }
+                            Err(GuestProcessError::InvalidTransferMemoryPermission) =>
+                                HorizonMemorySvcResult::InvalidNewMemoryPermission as u32,
+                            Err(GuestProcessError::Handle(
+                                crate::guest_handles::GuestHandleError::OutOfHandles,
+                            )) => HorizonThreadSvcResult::OutOfHandles as u32,
+                            Err(GuestProcessError::InvalidTransferMemory) =>
+                                HorizonMemorySvcResult::InvalidCurrentMemory as u32,
+                            Err(GuestProcessError::InvalidState) =>
+                                HorizonThreadSvcResult::InvalidState as u32,
+                            Err(_) => HorizonMemorySvcResult::OutOfResource as u32,
+                        }
+                    };
+                    context.x[0] = u64::from(code);
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::MapTransferMemory as u32
+                {
+                    // Atmosphère MapTransferMemory64 ABI:
+                    // X0=transfer handle, X1=destination VA, X2=size, W3=map permission.
+                    let handle = u32::try_from(context.x[0]).ok();
+                    let destination = context.x[1];
+                    let size = context.x[2];
+                    let permission = context.x[3];
+                    let code = if !destination.is_multiple_of(PAGE_SIZE as u64) || destination == 0 {
+                        HorizonMemorySvcResult::InvalidAddress as u32
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize as u32
+                    } else if destination.checked_add(size).is_none_or(|end| end <= destination) {
+                        HorizonMemorySvcResult::InvalidCurrentMemory as u32
+                    } else if !matches!(permission, 0 | 1 | 3) {
+                        HorizonThreadSvcResult::InvalidState as u32
+                    } else if let Some(handle) = handle {
+                        match process.map_transfer_memory(handle, destination, size, permission as u32) {
+                            Ok(_) => HorizonMemorySvcResult::Success as u32,
+                            Err(GuestProcessError::InvalidTransferMemoryPermission) =>
+                                HorizonThreadSvcResult::InvalidState as u32,
+                            Err(GuestProcessError::Handle(
+                                crate::guest_handles::GuestHandleError::OutOfHandles,
+                            )) => HorizonThreadSvcResult::OutOfHandles as u32,
+                            Err(GuestProcessError::Handle(_)) =>
+                                HorizonThreadSvcResult::InvalidHandle as u32,
+                            Err(GuestProcessError::InvalidTransferMemory) =>
+                                HorizonMemorySvcResult::InvalidMemoryRegion as u32,
+                            Err(GuestProcessError::InvalidState) =>
+                                HorizonThreadSvcResult::InvalidState as u32,
+                            Err(_) => HorizonMemorySvcResult::OutOfResource as u32,
+                        }
+                    } else {
+                        HorizonThreadSvcResult::InvalidHandle as u32
+                    };
+                    context.x[0] = u64::from(code);
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
+                    && u32::from(svc_number) == HorizonSvcId::UnmapTransferMemory as u32
+                {
+                    // Atmosphère UnmapTransferMemory64 ABI:
+                    // X0=transfer handle, X1=destination VA, X2=size.
+                    let handle = u32::try_from(context.x[0]).ok();
+                    let destination = context.x[1];
+                    let size = context.x[2];
+                    let code = if !destination.is_multiple_of(PAGE_SIZE as u64) || destination == 0 {
+                        HorizonMemorySvcResult::InvalidAddress as u32
+                    } else if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+                        HorizonMemorySvcResult::InvalidSize as u32
+                    } else if destination.checked_add(size).is_none_or(|end| end <= destination) {
+                        HorizonMemorySvcResult::InvalidCurrentMemory as u32
+                    } else if let Some(handle) = handle {
+                        match process.unmap_transfer_memory(handle, destination, size) {
+                            Ok(()) => HorizonMemorySvcResult::Success as u32,
+                            Err(GuestProcessError::Handle(_)) =>
+                                HorizonThreadSvcResult::InvalidHandle as u32,
+                            Err(GuestProcessError::InvalidTransferMemory) =>
+                                HorizonMemorySvcResult::InvalidMemoryRegion as u32,
+                            Err(GuestProcessError::InvalidState) =>
+                                HorizonThreadSvcResult::InvalidState as u32,
+                            Err(_) => HorizonMemorySvcResult::InvalidCurrentMemory as u32,
+                        }
+                    } else {
+                        HorizonThreadSvcResult::InvalidHandle as u32
+                    };
+                    context.x[0] = u64::from(code);
+                    GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number: u32::from(svc_number),
+                    }
+                } else if process_services
                     && u32::from(svc_number) == HorizonSvcId::GetThreadPriority as u32
                 {
                     // Reject nonzero upper bits instead of allowing a truncated handle
