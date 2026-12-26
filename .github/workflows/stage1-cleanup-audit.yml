@@ -36,6 +36,28 @@ jobs:
           cargo clippy --manifest-path rust/peanuts-graphics-core/Cargo.toml --target aarch64-linux-android --all-targets -- -D dead_code -D unused_imports
           cargo clippy --manifest-path rust/peanuts-android-shell/Cargo.toml --target aarch64-linux-android --all-targets -- -D dead_code -D unused_imports
           cargo clippy --manifest-path rust/peanuts-shader-tool/Cargo.toml --all-targets -- -D dead_code -D unused_imports
+      - name: Install native test headers and CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes cmake ninja-build libboost-dev libvulkan-dev
+      - name: Syntax-check every native regression source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' test_sources < <(find app/src/test/cpp -maxdepth 1 -type f -name '*.cpp' \\
+            ! -name 'dynarmic_a64_execution_smoke_test.cpp' \\
+            ! -name 'guest_thread_lifecycle_stress_test.cpp' -print0 | sort -z)
+          for source in "${test_sources[@]}"; do
+            echo "Syntax-checking ${source}"
+            g++ -std=c++20 -fsyntax-only -Wall -Wextra -Werror=return-type \\
+              -I app/src/main/cpp -I app/src/test/cpp -I libraries/libvapours/include \\
+              -I "${JAVA_HOME}/include" -I "${JAVA_HOME}/include/linux" "${source}"
+          done
+      - name: Build and run pinned Dynarmic host smoke tests
+        run: |
+          cmake -S tests/dynarmic-smoke -B build/dynarmic-smoke -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/dynarmic-smoke --parallel 2
+          ctest --test-dir build/dynarmic-smoke --output-on-failure
       - name: Set up Java 17 for Gradle dependency audit
         uses: actions/setup-java@v4
         with:
