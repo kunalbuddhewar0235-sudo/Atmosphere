@@ -426,8 +426,8 @@ impl GuestProcessSessionCoordinator {
         let stack_top = stack_base.checked_add(stack_size_u64)
             .ok_or(GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
         if stack_size < crate::guest_memory::PAGE_SIZE
-            || stack_base % crate::guest_memory::PAGE_SIZE as u64 != 0
-            || stack_size % crate::guest_memory::PAGE_SIZE != 0
+            || !stack_base.is_multiple_of(crate::guest_memory::PAGE_SIZE as u64)
+            || !stack_size.is_multiple_of(crate::guest_memory::PAGE_SIZE)
             || stack_top & 0xF != 0
         {
             return Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid);
