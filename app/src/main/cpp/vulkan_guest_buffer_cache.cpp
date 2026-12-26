@@ -1410,6 +1410,8 @@ bool GuestBufferCache::reset() {
     allocatedBytes_ = 0;
 
     retryOrphanedRustAllocationsLocked();
+    uint64_t reserveSessionHandle = 0;
+    uint64_t reserveLeaseHandle = 0;
     {
         std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
         if (!deviceLifetime_->orphanedRustAllocations.empty()) return false;
@@ -1424,6 +1426,16 @@ bool GuestBufferCache::reset() {
             deviceLifetime_->rustMemoryPoolReserveBytes = 0;
             deviceLifetime_->rustMemoryStatus = 0;
         }
+        reserveSessionHandle = deviceLifetime_->titleSessionHandle;
+        reserveLeaseHandle = deviceLifetime_->applicationPoolReserveLeaseHandle;
+        deviceLifetime_->titleSessionHandle = 0;
+        deviceLifetime_->applicationPoolReserveLeaseHandle = 0;
+    }
+    if (reserveSessionHandle != 0 && reserveLeaseHandle != 0) {
+        // If the title has already stopped, its registry teardown has already
+        // released this lease. A failed late release is therefore harmless.
+        (void)peanuts_title_session_release_memory_pool_lease(
+            reserveSessionHandle, reserveLeaseHandle);
     }
     // Both tracker layers start a new epoch after a successful device-idle
     // reset. Never carry the old completed watermark into new serial 1 work.
