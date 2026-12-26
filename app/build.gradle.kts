@@ -17,7 +17,6 @@ android {
         targetSdk = 35
         versionCode = 119
         versionName = "0.76.42-phase-3.33-title-gpu-va-android-bridge"
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
