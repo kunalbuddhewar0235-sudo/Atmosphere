@@ -2029,19 +2029,22 @@ mod tests {
 
         let handle = session.create_transfer_memory(0x20_000, PAGE_SIZE as u64, 3).unwrap();
         let destination = 0x40_000;
+        // Owner permission 1 keeps the source read-only while the mapped
+        // transfer destination itself is always user read/write.
+        let handle = session.close_handle(handle).unwrap_err();
+        assert_eq!(handle, GuestProcessError::InvalidTransferMemory);
+        let handle = session.create_transfer_memory(0x20_000, PAGE_SIZE as u64, 1).unwrap();
         session.map_transfer_memory(handle, destination, PAGE_SIZE as u64, 1).unwrap();
         let mut bytes = [0u8; 8];
         session.address_space().unwrap().read(destination, &mut bytes).unwrap();
         assert_eq!(&bytes, b"transfer");
-
-        // A transfer alias reduces permissions without hiding or locking source.
+        session.address_space_mut().unwrap().write(destination, b"changed!").unwrap();
+        session.address_space().unwrap().read(0x20_000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"changed!");
         assert_eq!(
-            session.address_space_mut().unwrap().write(destination, b"blocked!"),
+            session.address_space_mut().unwrap().write(0x20_000, b"blocked!"),
             Err(MemoryError::PermissionDenied),
         );
-        session.address_space_mut().unwrap().write(0x20_000, b"changed!").unwrap();
-        session.address_space().unwrap().read(destination, &mut bytes).unwrap();
-        assert_eq!(&bytes, b"changed!");
 
         // A live mapping keeps its owning transfer-memory handle alive.
         assert_eq!(
@@ -2058,6 +2061,7 @@ mod tests {
             Err(MemoryError::MissingMapping),
         );
         session.close_handle(handle).unwrap();
+        session.address_space_mut().unwrap().write(0x20_000, b"restored").unwrap();
     }
 
     #[test]
@@ -2078,8 +2082,11 @@ mod tests {
 
         session.address_space_mut().unwrap().unmap(0x20_000).unwrap();
         assert_eq!(session.transfer_memory_info(alias), Err(GuestProcessError::InvalidTransferMemory));
-        session.close_handle(alias).unwrap();
-        assert_eq!(session.transfer_memory_reference_count(info.object_id), 0);
+        assert_eq!(
+            session.close_handle(alias),
+            Err(GuestProcessError::InvalidTransferMemory),
+        );
+        assert_eq!(session.transfer_memory_reference_count(info.object_id), 1);
     }
 
     #[test]
