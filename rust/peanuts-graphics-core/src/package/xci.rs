@@ -47,6 +47,22 @@ pub struct XciPartitionInfo {
     pub hash: [u8; 32],
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XciContentEntry {
+    pub name: String,
+    /// Absolute byte offset from the beginning of the XCI source.
+    pub absolute_offset: u64,
+    pub size: u64,
+    pub hashed_size: u32,
+    pub hash: [u8; 32],
+}
+
+impl XciContentEntry {
+    pub fn is_nca(&self) -> bool {
+        self.name.ends_with(".nca")
+    }
+}
+
 /// Parsed XCI metadata. The source must outlive this value and remain stable.
 /// Content entries expose bounded random-access views; the XCI is never loaded
 /// as a single allocation.
