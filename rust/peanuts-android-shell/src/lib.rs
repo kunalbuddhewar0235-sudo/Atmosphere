@@ -1452,8 +1452,29 @@ pub fn android_main(app: AndroidApp) {
                 PollEvent::Main(MainEvent::LowMemory) => {
                     push_shell_log(true, "Android reported LowMemory inside Rust shell".to_owned());
                     if let Some(active) = active_vulkan_window.as_mut() {
-                        if let Some(executor) = active.graphics_executor.as_mut() {
-                            executor.clear_pipelines();
+                        // A trim notification is not proof that the GPU has stopped
+                        // referencing cached pipelines. First retire the tracked title
+                        // frame through its real Vulkan fence. A failed fence wait must
+                        // retain every object that may still be referenced by the GPU.
+                        let mut backend = AndroidTitleSessionDrawBackend;
+                        let outcome = retire_active_frame(active, &mut backend);
+                        let mut fence_safe_to_trim =
+                            !matches!(&outcome, FrameRetireOutcome::FenceFailed { .. });
+                        // Bring-up frames do not pass through the title coordinator.
+                        // Cover that path with the device's frame-fence wait as well.
+                        if fence_safe_to_trim && matches!(&outcome, FrameRetireOutcome::Idle) {
+                            fence_safe_to_trim = active._gpu.wait_for_in_flight_frame().is_ok();
+                        }
+                        log_retire_outcome(outcome);
+                        if fence_safe_to_trim {
+                            if let Some(executor) = active.graphics_executor.as_mut() {
+                                executor.clear_pipelines();
+                            }
+                        } else {
+                            push_shell_log(
+                                true,
+                                "Low-memory trim retained Vulkan pipelines because fence completion was not proven".to_owned(),
+                            );
                         }
                     }
                 }
