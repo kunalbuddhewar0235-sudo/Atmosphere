@@ -1596,6 +1596,18 @@ impl From<VulkanGraphicsPlanError> for VulkanGraphicsExecutorError {
 struct OwnedDescriptorSetLayout {
     device: Arc<Device>,
     layout: vk::DescriptorSetLayout,
+    pool_bytes: u64,
+    pool_lease: Mutex<Option<MemoryPoolLease>>,
+}
+
+impl OwnedDescriptorSetLayout {
+    fn ensure_pool_accounted(&self) -> Result<(), VulkanGraphicsExecutorError> {
+        resize_active_memory_pool_lease(
+            &mut self.pool_lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            MemoryPoolKind::System,
+            self.pool_bytes,
+        ).map_err(VulkanGraphicsExecutorError::MemoryPool)
+    }
 }
 
 impl Drop for OwnedDescriptorSetLayout {
@@ -2080,11 +2092,23 @@ impl VulkanGraphicsDrawExecutor {
         uniform_bindings: &[u8],
     ) -> Result<vk::DescriptorSetLayout, VulkanGraphicsExecutorError> {
         if let Some(existing) = self.descriptor_set_layouts.get(uniform_bindings) {
+            existing.ensure_pool_accounted()?;
             return Ok(existing.layout);
         }
         if self.descriptor_set_layouts.len() >= MAX_CACHED_DESCRIPTOR_SET_LAYOUTS {
             return Err(VulkanGraphicsExecutorError::DescriptorLayoutCacheFull);
         }
+        let key_bytes = uniform_bindings.len()
+            .checked_add(core::mem::size_of::<OwnedDescriptorSetLayout>() + 128)
+            .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+        let pool_bytes = u64::try_from(key_bytes)
+            .map_err(|_| VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+        let pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, pool_bytes)
+            .map_err(VulkanGraphicsExecutorError::MemoryPool)?;
+        let mut key = Vec::new();
+        key.try_reserve_exact(uniform_bindings.len())
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        key.extend_from_slice(uniform_bindings);
         let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = uniform_bindings
             .iter()
             .map(|&bank| {
@@ -2098,10 +2122,12 @@ impl VulkanGraphicsDrawExecutor {
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let layout = unsafe { self.device.create_descriptor_set_layout(&info, None)? };
         self.descriptor_set_layouts.insert(
-            uniform_bindings.to_vec(),
+            key,
             OwnedDescriptorSetLayout {
                 device: Arc::clone(&self.device),
                 layout,
+                pool_bytes,
+                pool_lease: Mutex::new(pool_lease),
             },
         );
         Ok(layout)
@@ -2112,11 +2138,24 @@ impl VulkanGraphicsDrawExecutor {
         texture_slots: &[u16],
     ) -> Result<vk::DescriptorSetLayout, VulkanGraphicsExecutorError> {
         if let Some(existing) = self.sampler_set_layouts.get(texture_slots) {
+            existing.ensure_pool_accounted()?;
             return Ok(existing.layout);
         }
         if self.sampler_set_layouts.len() >= MAX_CACHED_DESCRIPTOR_SET_LAYOUTS {
             return Err(VulkanGraphicsExecutorError::DescriptorLayoutCacheFull);
         }
+        let key_capacity_bytes = texture_slots.len()
+            .checked_mul(core::mem::size_of::<u16>())
+            .and_then(|bytes| bytes.checked_add(core::mem::size_of::<OwnedDescriptorSetLayout>() + 128))
+            .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+        let pool_bytes = u64::try_from(key_capacity_bytes)
+            .map_err(|_| VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+        let pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, pool_bytes)
+            .map_err(VulkanGraphicsExecutorError::MemoryPool)?;
+        let mut key = Vec::new();
+        key.try_reserve_exact(texture_slots.len())
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        key.extend_from_slice(texture_slots);
         let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = texture_slots
             .iter()
             .map(|&slot| {
@@ -2130,10 +2169,12 @@ impl VulkanGraphicsDrawExecutor {
         let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let layout = unsafe { self.device.create_descriptor_set_layout(&info, None)? };
         self.sampler_set_layouts.insert(
-            texture_slots.to_vec(),
+            key,
             OwnedDescriptorSetLayout {
                 device: Arc::clone(&self.device),
                 layout,
+                pool_bytes,
+                pool_lease: Mutex::new(pool_lease),
             },
         );
         Ok(layout)

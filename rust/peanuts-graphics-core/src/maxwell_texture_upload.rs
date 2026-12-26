@@ -1127,6 +1127,9 @@ struct OwnedGuestImage {
     allocation_size: u64,
     /// Application-pool charge follows the VkImage until its final draw lease drops.
     _pool_lease: Mutex<Option<MemoryPoolLease>>,
+    /// System-pool charge follows the retained cache key and host metadata.
+    _metadata_pool_lease: Mutex<Option<MemoryPoolLease>>,
+    metadata_pool_bytes: u64,
 }
 
 impl Drop for OwnedGuestImage {
@@ -1161,6 +1164,18 @@ impl GuestTextureImageLease {
 struct OwnedGuestSampler {
     device: Arc<Device>,
     sampler: vk::Sampler,
+    pool_bytes: u64,
+    pool_lease: Mutex<Option<MemoryPoolLease>>,
+}
+
+impl OwnedGuestSampler {
+    fn ensure_pool_accounted(&self) -> Result<(), TextureUploadError> {
+        resize_active_memory_pool_lease(
+            &mut self.pool_lease.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            MemoryPoolKind::System,
+            self.pool_bytes,
+        ).map_err(TextureUploadError::MemoryPool)
+    }
 }
 
 impl Drop for OwnedGuestSampler {
@@ -1247,6 +1262,7 @@ impl VulkanTextureCache {
         tsc_words: [u32; 8],
     ) -> Result<vk::Sampler, TextureUploadError> {
         if let Some(existing) = self.samplers.get(&tsc_words) {
+            existing.ensure_pool_accounted()?;
             return Ok(existing.sampler);
         }
         if self.samplers.len() >= MAX_CACHED_GUEST_SAMPLERS {
@@ -1255,12 +1271,18 @@ impl VulkanTextureCache {
         let tsc = MaxwellTscDescriptor::parse_words(&tsc_words)
             .map_err(|_| TextureUploadError::InvalidBlockDimensions)?;
         let sci = build_vk_sampler_create_info(&tsc, &self.caps)?;
+        let pool_bytes = (core::mem::size_of::<OwnedGuestSampler>()
+            + core::mem::size_of_val(&tsc_words) + 128) as u64;
+        let pool_lease = reserve_active_memory_pool(MemoryPoolKind::System, pool_bytes)
+            .map_err(TextureUploadError::MemoryPool)?;
         let sampler = unsafe { self.device.create_sampler(&sci, None)? };
         self.samplers.insert(
             tsc_words,
             OwnedGuestSampler {
                 device: Arc::clone(&self.device),
                 sampler,
+                pool_bytes,
+                pool_lease: Mutex::new(pool_lease),
             },
         );
         Ok(sampler)
@@ -1295,6 +1317,12 @@ impl VulkanTextureCache {
         };
         if let Some(existing) = self.images.get(&key) {
             resize_active_memory_pool_lease(
+                &mut existing._metadata_pool_lease.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                MemoryPoolKind::System,
+                existing.metadata_pool_bytes,
+            ).map_err(TextureUploadError::MemoryPool)?;
+            resize_active_memory_pool_lease(
                 &mut existing._pool_lease.lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
                 MemoryPoolKind::Application,
@@ -1308,6 +1336,12 @@ impl VulkanTextureCache {
         }
         let tic = MaxwellTicDescriptor::parse_words(&tic_words)
             .map_err(|_| TextureUploadError::InvalidBlockDimensions)?;
+        let metadata_pool_bytes = (core::mem::size_of::<GuestTextureImageCacheKey>()
+            + core::mem::size_of::<OwnedGuestImage>() + 128) as u64;
+        let metadata_pool_lease = reserve_active_memory_pool(
+            MemoryPoolKind::System,
+            metadata_pool_bytes,
+        ).map_err(TextureUploadError::MemoryPool)?;
         // Guest texture staging is a transient Application-pool allocation.
         // Its lease is local to this upload and is returned on every exit path.
         let mut scratch_pool_lease = reserve_active_memory_pool(
@@ -1565,6 +1599,8 @@ impl VulkanTextureCache {
             mip_levels,
             allocation_size,
             _pool_lease: Mutex::new(image_pool_lease),
+            _metadata_pool_lease: Mutex::new(metadata_pool_lease),
+            metadata_pool_bytes,
         });
         if allocation_size > MAX_CACHED_GUEST_TEXTURE_ALLOCATION_BYTES {
             drop(owned);
