@@ -902,6 +902,39 @@ static_assert(sizeof(PeanutsMaxwellDrawValidationResult) == 32,
 static_assert(offsetof(PeanutsMaxwellDrawValidationResult, index_start_address) == 16,
               "Rust Maxwell draw-validation result offset mismatch");
 
+struct PeanutsControlMetadataReportFfi {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint64_t title_id;
+    std::uint32_t title_version;
+    std::uint32_t language;
+    std::uint32_t title_len;
+    std::uint32_t publisher_len;
+    std::uint32_t display_version_len;
+    std::uint32_t icon_len;
+};
+static_assert(sizeof(PeanutsControlMetadataReportFfi) == 40,
+              "Rust Control metadata report ABI layout mismatch");
+
+std::int32_t peanuts_control_metadata_extract_from_pfs0_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_len,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_len,
+    std::uint64_t metadata_filesystem_index,
+    const std::uint32_t* language_preferences,
+    std::size_t language_preference_count,
+    std::uint8_t* title_out,
+    std::size_t title_capacity,
+    std::uint8_t* publisher_out,
+    std::size_t publisher_capacity,
+    std::uint8_t* display_version_out,
+    std::size_t display_version_capacity,
+    std::uint8_t* icon_out,
+    std::size_t icon_capacity,
+    PeanutsControlMetadataReportFfi* report) noexcept;
+
 extern "C" std::uint64_t peanuts_title_session_active_handle() noexcept;
 extern "C" std::int32_t peanuts_verify_title_readiness_pfs0_owned_fd(
     std::int32_t owned_fd,
