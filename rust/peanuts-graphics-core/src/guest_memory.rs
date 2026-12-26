@@ -982,6 +982,70 @@ impl GuestMemory {
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
     }
+    /// Implement Horizon SVC 0x04 MapMemory for an already-mapped, user
+    /// read/write source. The destination shares the exact sparse backing pages;
+    /// the source becomes inaccessible and permission-locked until the matching
+    /// UnmapMemory call restores it.
+    pub fn map_memory_alias(
+        &mut self,
+        destination: u64,
+        source: u64,
+        size: usize,
+    ) -> Result<(GuestMemoryRegionIdentity, GuestMemoryRegionIdentity), MemoryError> {
+        if size == 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        source.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
+        destination.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
+
+        let source_identity = self.mapped_region_identity(source, size)?;
+        let (&source_base, source_region) = self.regions.range(..=source).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let source_offset = usize::try_from(source - source_base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let source_end = source_offset.checked_add(size)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if source < source_base || source_end > source_region.size
+            || source_region.thread_local_page
+            || source_region.shared_alias
+            || source_region.has_shared_page_aliases
+            || source_region.permissions != Permissions::READ_WRITE
+            || !source_region.permission_overrides.is_empty()
+            || !source_region.permission_locks.is_empty()
+        {
+            return Err(MemoryError::PermissionDenied);
+        }
+        let first_page = source_offset / PAGE_SIZE;
+        let last_page = first_page.checked_add(size / PAGE_SIZE)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if source_region.memory_attributes.get(first_page..last_page)
+            .ok_or(MemoryError::InvalidMemoryAttribute)?
+            .iter().any(|attribute| *attribute != 0)
+        {
+            return Err(MemoryError::PermissionDenied);
+        }
+
+        let destination_identity = self.map_transfer_memory_alias(
+            destination,
+            source,
+            size,
+            Permissions::READ_WRITE,
+            source_identity,
+        )?;
+        if let Err(error) = self.protect_and_lock(source, size, Permissions::default()) {
+            // The source permission transition is still all-or-nothing. If its
+            // metadata allocation failed, remove the just-published alias.
+            let _ = self.unmap_transfer_memory_alias(destination, size);
+            return Err(error);
+        }
+        Ok((source_identity, destination_identity))
+    }
+
     /// Apply Horizon SVC 0x03 memory-attribute changes to page-aligned
     /// guest ranges. Only Uncached and PermissionLocked are supported by the
     /// Switch kernel interface. Validation completes before any page is changed.
@@ -1119,9 +1183,7 @@ impl GuestMemory {
         size: usize,
         permissions: Permissions,
     ) -> Result<(), MemoryError> {
-        if size == 0
-            || (!permissions.read && !permissions.write && !permissions.execute)
-        {
+        if size == 0 {
             return Err(MemoryError::InvalidInput);
         }
 
@@ -1450,6 +1512,89 @@ impl GuestMemory {
             return Err(MemoryError::InvalidInput);
         }
         self.unmap(base)
+    }
+
+    /// Unmap the exact alias created by SVC 0x04 and restore its source.
+    /// Both mapping generations and the shared backing-slot relationship are
+    /// checked before the destination is removed.
+    pub fn unmap_memory_alias(
+        &mut self,
+        destination: u64,
+        source: u64,
+        size: usize,
+        expected_source: GuestMemoryRegionIdentity,
+        expected_destination: GuestMemoryRegionIdentity,
+    ) -> Result<(), MemoryError> {
+        if size == 0
+            || !destination.is_multiple_of(PAGE_SIZE as u64)
+            || !source.is_multiple_of(PAGE_SIZE as u64)
+            || !size.is_multiple_of(PAGE_SIZE)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.mapped_region_identity(source, size)? != expected_source
+            || self.mapped_region_identity(destination, size)? != expected_destination
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        let (&source_base, source_region) = self.regions.range(..=source).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let (&destination_base, destination_region) = self.regions.range(..=destination).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let source_offset = usize::try_from(source - source_base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let source_end = source_offset.checked_add(size)
+            .ok_or(MemoryError::AddressOverflow)?;
+        let source_first_page = source_offset / PAGE_SIZE;
+        let page_count = size / PAGE_SIZE;
+        let source_last_page = source_first_page.checked_add(page_count)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if source < source_base || source_end > source_region.size
+            || source_region.permissions != Permissions::READ_WRITE
+            || source_region.thread_local_page
+            || source_region.permission_overrides.len() != 1
+            || source_region.permission_locks.len() != 1
+            || source_region.permission_overrides[0] != PermissionRange {
+                start: source_offset,
+                end: source_end,
+                permissions: Permissions::default(),
+            }
+            || source_region.permission_locks[0] != LockedRange {
+                start: source_offset,
+                end: source_end,
+            }
+            || source_region.write_version == u64::MAX
+        {
+            return Err(MemoryError::PermissionLocked);
+        }
+        if destination_base != destination
+            || destination_region.size != size
+            || destination_region.mapping_generation != expected_destination.generation
+            || !destination_region.shared_alias
+            || destination_region.pages.len() != page_count
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        let source_pages = source_region.pages.get(source_first_page..source_last_page)
+            .ok_or(MemoryError::MissingMapping)?;
+        for (source_slot, destination_slot) in source_pages.iter()
+            .zip(destination_region.pages.iter())
+        {
+            let source_slot = source_slot.as_ref().ok_or(MemoryError::MissingMapping)?;
+            let destination_slot = destination_slot.as_ref().ok_or(MemoryError::MissingMapping)?;
+            if !Arc::ptr_eq(source_slot, destination_slot) {
+                return Err(MemoryError::StaleMappingIdentity);
+            }
+        }
+
+        // All source metadata is validated and no allocation is needed below.
+        self.unmap_transfer_memory_alias(destination, size)?;
+        let source_region = self.regions.get_mut(&source_base)
+            .ok_or(MemoryError::MissingMapping)?;
+        source_region.permission_overrides.clear();
+        source_region.permission_locks.clear();
+        source_region.write_version += 1;
+        Ok(())
     }
 
     fn range_regions(
