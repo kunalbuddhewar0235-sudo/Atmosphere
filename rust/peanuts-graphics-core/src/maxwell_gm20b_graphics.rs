@@ -913,13 +913,13 @@ fn validate_range_closed(
                     });
                 }
             }
-            ResolvedCfgItem::Ssy { slot_index, target } => {
-                if target < start || target > end {
-                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
-                        slot_index,
-                        detail: "ssy_escapes_structured_block",
-                    });
-                }
+            ResolvedCfgItem::Ssy { slot_index, target }
+                if target < start || target > end =>
+            {
+                return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                    slot_index,
+                    detail: "ssy_escapes_structured_block",
+                });
             }
             _ => {}
         }
