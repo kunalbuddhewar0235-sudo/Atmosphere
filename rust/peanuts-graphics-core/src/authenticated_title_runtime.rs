@@ -15,7 +15,10 @@ use crate::cnmt_catalog::{
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
-use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
+use crate::guest_memory_budget::{
+    DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES,
+    MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, SWITCH_STANDARD_APPLICATION_POOL_BYTES,
+};
 use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity};
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
@@ -66,11 +69,11 @@ use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
-/// Default logical title-memory budget (800 MiB). Guest backing pages are
-/// committed lazily on demand; the adaptive Android planner may select a larger
-/// budget when verified available memory permits, never above the 3.2 GiB cap.
+/// Default Switch title resident-backing ceiling: the exact 3,285 MiB
+/// standard application pool. An Android memory sample can start it lower;
+/// the guest's logical map still uses the full ApplicationPool.
 pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 =
-    crate::guest_memory_budget::DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES;
+    DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES;
 pub const DEFAULT_PROGRAM_MODULE_BASE: u64 = 0x0800_0000;
 pub const DEFAULT_MAIN_STACK_BASE: u64 = 0x6000_0000;
 pub const DEFAULT_MAIN_STACK_SIZE: usize = 1024 * 1024;
@@ -128,8 +131,9 @@ impl From<NvDrvError> for AuthenticatedTitleRuntimeError {
     fn from(value: NvDrvError) -> Self { Self::NvDrv(value) }
 }
 
-/// Explicit guest address-space and title-selection parameters. The loader
-/// validates every mapping against GuestMemory's budget and overlap rules.
+/// Explicit title parameters. guest_memory_budget_bytes is the initial
+/// resident host-backing allowance; the logical guest mapping budget remains
+/// the Switch 1 standard application pool and is charged separately.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedTitleRuntimeConfig {
     pub guest_memory_budget_bytes: u64,
@@ -164,7 +168,7 @@ impl AuthenticatedTitleRuntimeConfig {
         let stack_top = self.main_stack_base.checked_add(stack_size)
             .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
         if self.guest_memory_budget_bytes == 0
-            || self.guest_memory_budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
+            || self.guest_memory_budget_bytes > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES
             || self.npdm_entry_name.is_empty()
             || self.nso_entry_name.is_empty()
             || self.module_base % PAGE_SIZE as u64 != 0
@@ -338,7 +342,10 @@ impl AuthenticatedTitleRuntime {
         let catalog: VerifiedPackageCatalog =
             reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
 
-        let memory = GuestMemory::new(config.guest_memory_budget_bytes)?;
+        let memory = GuestMemory::new_with_backing_budget(
+            SWITCH_STANDARD_APPLICATION_POOL_BYTES,
+            config.guest_memory_budget_bytes,
+        )?;
         let mut coordinator = GuestProcessSessionCoordinator::new();
         let token = coordinator.create_process(memory)?;
 
@@ -1286,9 +1293,10 @@ impl AuthenticatedTitleRuntime {
     }
 
     pub fn abi_self_check() -> bool {
-        DEFAULT_GUEST_MEMORY_BUDGET_BYTES == 800 * 1024 * 1024
+        DEFAULT_GUEST_MEMORY_BUDGET_BYTES == 3285 * 1024 * 1024
+            && DEFAULT_GUEST_MEMORY_BUDGET_BYTES == SWITCH_STANDARD_APPLICATION_POOL_BYTES
             && DEFAULT_GUEST_MEMORY_BUDGET_BYTES >= DEFAULT_MAIN_STACK_SIZE as u64
-            && DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
+            && DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES
             && DEFAULT_PROGRAM_MODULE_BASE % PAGE_SIZE as u64 == 0
             && DEFAULT_MAIN_STACK_BASE % PAGE_SIZE as u64 == 0
             && DEFAULT_MAIN_STACK_SIZE % PAGE_SIZE == 0

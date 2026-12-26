@@ -3,6 +3,8 @@
 //! committed lazily on writes, keeping large guest heaps sparse.
 use crate::guest_memory_budget::{
     DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES,
+    MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, SWITCH_STANDARD_APPLICATION_POOL_BYTES,
+    SWITCH_STANDARD_DRAM_BYTES,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
@@ -116,8 +118,12 @@ pub fn thread_local_abi_self_check() -> bool {
 
 #[derive(Debug)]
 pub struct GuestMemory {
+    /// Maximum logical guest physical-memory mapping charged to the title's application pool.
     budget_bytes: u64,
+    /// Current Android-approved resident host backing ceiling.
     backing_budget_bytes: u64,
+    /// Absolute resident backing ceiling from the Switch application pool.
+    backing_budget_limit_bytes: u64,
     mapped_bytes: u64,
     committed_bytes: u64,
     regions: BTreeMap<u64, Region>,
@@ -163,6 +169,7 @@ impl Clone for GuestMemory {
         Self {
             budget_bytes: self.budget_bytes,
             backing_budget_bytes: self.backing_budget_bytes,
+            backing_budget_limit_bytes: self.backing_budget_limit_bytes,
             mapped_bytes: self.mapped_bytes,
             committed_bytes: self.committed_bytes,
             regions,
@@ -174,21 +181,46 @@ impl Clone for GuestMemory {
 }
 
 impl GuestMemory {
-    /// Create a bounded logical guest address space without eagerly reserving RAM.
-    /// Initial physical backing is capped at 800 MiB (or the smaller logical
-    /// budget); the authenticated title's adaptive memory-pressure path may
-    /// raise it later, never beyond this address space's hard logical limit.
+    /// Create a guest address space with its logical budget equal to the
+    /// supplied size. Initial host backing is bounded by the Switch application
+    /// pool and remains sparse until guest pages are actually written.
     pub fn new(budget_bytes: u64) -> Result<Self, MemoryError> {
-        if budget_bytes == 0 { return Err(MemoryError::InvalidInput); }
-        if budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES {
+        let initial_backing = budget_bytes
+            .min(DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES)
+            .max(PAGE_SIZE as u64);
+        Self::new_with_backing_budget(budget_bytes, initial_backing)
+    }
+
+    /// Create a guest address space with separate logical and resident budgets.
+    /// The logical map can cover the Switch application pool while Android
+    /// limits committed host pages to the current ActivityManager-derived sample.
+    pub fn new_with_backing_budget(
+        logical_budget_bytes: u64,
+        initial_backing_budget_bytes: u64,
+    ) -> Result<Self, MemoryError> {
+        if logical_budget_bytes == 0 || initial_backing_budget_bytes == 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        if logical_budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES {
             return Err(MemoryError::BudgetExceeded);
         }
-        // Small unit-test regions still need one host page for their first write.
+        let rounded_logical = logical_budget_bytes
+            .checked_add(PAGE_SIZE as u64 - 1)
+            .ok_or(MemoryError::BudgetExceeded)?
+            & !(PAGE_SIZE as u64 - 1);
+        let backing_budget_limit_bytes = rounded_logical
+            .min(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES)
+            .max(PAGE_SIZE as u64);
+        let aligned_initial = initial_backing_budget_bytes
+            .min(backing_budget_limit_bytes)
+            & !(PAGE_SIZE as u64 - 1);
+        // Even a sub-page logical test mapping needs one physical page to model
+        // the kernel's page-granular commitment semantics.
+        let backing_budget_bytes = aligned_initial.max(PAGE_SIZE as u64);
         Ok(Self {
-            budget_bytes,
-            backing_budget_bytes: budget_bytes
-                .min(DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES)
-                .max(PAGE_SIZE as u64),
+            budget_bytes: logical_budget_bytes,
+            backing_budget_bytes,
+            backing_budget_limit_bytes,
             mapped_bytes: 0,
             committed_bytes: 0,
             regions: BTreeMap::new(),
@@ -200,6 +232,7 @@ impl GuestMemory {
 
     pub fn budget_bytes(&self) -> u64 { self.budget_bytes }
     pub fn backing_budget_bytes(&self) -> u64 { self.backing_budget_bytes }
+    pub fn backing_budget_limit_bytes(&self) -> u64 { self.backing_budget_limit_bytes }
 
     /// Recompute the maximum additional guest backing allowed by the latest
     /// Android memory sample. Never set the ceiling below pages already in use;
@@ -211,7 +244,7 @@ impl GuestMemory {
         requested_bytes: u64,
     ) -> (u64, u64, u64) {
         let previous = self.backing_budget_bytes;
-        let maximum = self.budget_bytes.max(PAGE_SIZE as u64);
+        let maximum = self.backing_budget_limit_bytes.max(PAGE_SIZE as u64);
         let aligned = requested_bytes.min(maximum);
         let aligned = aligned - (aligned % PAGE_SIZE as u64);
         let applied = aligned.max(self.committed_bytes);
@@ -2386,28 +2419,49 @@ mod tests {
     
 
     #[test]
-    fn guest_memory_enforces_hard_cap_and_uses_bounded_initial_backing() {
+    fn guest_memory_enforces_four_gib_dram_and_switch_application_pool_backing_cap() {
         let mut memory = GuestMemory::new(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES).unwrap();
-        assert_eq!(memory.budget_bytes(), MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(memory.budget_bytes(), SWITCH_STANDARD_DRAM_BYTES);
         assert_eq!(memory.backing_budget_bytes(), DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(memory.backing_budget_limit_bytes(), SWITCH_STANDARD_APPLICATION_POOL_BYTES);
         assert_eq!(memory.committed_bytes(), 0);
 
-        // A fresh, validated memory sample can raise the backing limit, but
-        // never beyond the title's logical budget or the device hard cap.
         let (previous, applied, committed) =
             memory.set_backing_budget_limit(1024 * 1024 * 1024);
         assert_eq!(previous, DEFAULT_TITLE_GUEST_MEMORY_BUDGET_BYTES);
         assert_eq!(applied, 1024 * 1024 * 1024);
         assert_eq!(committed, 0);
+
+        // A large Android sample cannot raise resident backing above the exact
+        // Switch title ApplicationPool.
         let (_, capped, _) = memory.set_backing_budget_limit(
             MAXIMUM_GUEST_MEMORY_BUDGET_BYTES + PAGE_SIZE as u64,
         );
-        assert_eq!(capped, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
-
+        assert_eq!(capped, SWITCH_STANDARD_APPLICATION_POOL_BYTES);
         assert!(matches!(
             GuestMemory::new(MAXIMUM_GUEST_MEMORY_BUDGET_BYTES + PAGE_SIZE as u64),
             Err(MemoryError::BudgetExceeded)
         ));
+    }
+
+    #[test]
+    fn title_logical_pool_is_separate_from_android_resident_backing() {
+        let mut memory = GuestMemory::new_with_backing_budget(
+            SWITCH_STANDARD_APPLICATION_POOL_BYTES,
+            2 * PAGE_SIZE as u64,
+        ).unwrap();
+        assert_eq!(memory.budget_bytes(), SWITCH_STANDARD_APPLICATION_POOL_BYTES);
+        assert_eq!(memory.backing_budget_bytes(), 2 * PAGE_SIZE as u64);
+        memory.map(0x1000, 3 * PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.write_u64(0x1000, 1).unwrap();
+        memory.write_u64(0x2000, 2).unwrap();
+        assert_eq!(memory.committed_bytes(), 2 * PAGE_SIZE as u64);
+        assert_eq!(
+            memory.write_u64(0x3000, 3),
+            Err(MemoryError::BackingBudgetExceeded)
+        );
+        assert_eq!(memory.mapped_bytes(), 3 * PAGE_SIZE as u64);
+        assert_eq!(memory.read_u64(0x3000).unwrap(), 0);
     }
 
     #[test]

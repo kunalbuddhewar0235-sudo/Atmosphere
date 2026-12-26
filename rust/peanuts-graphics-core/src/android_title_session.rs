@@ -57,7 +57,8 @@ pub const TITLE_SESSION_INSUFFICIENT_MEMORY: i32 = -13;
 
 pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
-pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
+pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 =
+    crate::guest_memory_budget::MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES;
 pub const MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 #[repr(C)]
@@ -2471,7 +2472,7 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
-        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 3_435_970_560
+        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 3285 * 1024 * 1024
         && core::mem::size_of::<PeanutsGuestMemoryBudgetReport>() == 64
         && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 56
         && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40
@@ -2539,9 +2540,10 @@ mod tests {
     }
 
     #[test]
-    fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
-        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 3_435_970_560);
-        assert_eq!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES, 800 * 1024 * 1024);
+    fn title_budget_matches_the_switch_standard_application_pool() {
+        assert_eq!(crate::guest_memory_budget::SWITCH_STANDARD_DRAM_BYTES, 4 * 1024 * 1024 * 1024);
+        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 3285 * 1024 * 1024);
+        assert_eq!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES, 3285 * 1024 * 1024);
         assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES % 4096, 0);
         assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
     }
