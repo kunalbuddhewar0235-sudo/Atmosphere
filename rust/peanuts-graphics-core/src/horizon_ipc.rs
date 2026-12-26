@@ -619,6 +619,13 @@ impl GuestIpcRuntime {
         self.fsp.attach_romfs(source)
     }
 
+    pub fn attach_mounted_title_filesystem(
+        &mut self,
+        filesystem: crate::mounted_title_fs::MountedTitleFileSystem,
+    ) {
+        self.fsp.attach_mounted_title_filesystem(filesystem);
+    }
+
     pub fn fsp_state(&self) -> &FspServiceState {
         &self.fsp
     }
