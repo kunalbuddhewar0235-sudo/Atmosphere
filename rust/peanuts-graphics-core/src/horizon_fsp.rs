@@ -73,7 +73,7 @@ impl FspServiceState {
         Self {
             process_initialized: false,
             romfs: None,
-            open_files: vec![None; 16],
+            open_files: (0..16).map(|_| None).collect(),
         }
     }
 
