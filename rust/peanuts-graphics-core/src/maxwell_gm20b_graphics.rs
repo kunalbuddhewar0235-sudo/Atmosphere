@@ -762,7 +762,7 @@ fn is_plain_nop(raw: u64) -> bool {
 
 enum RawGm20bItem {
     Ssy { slot_index: usize, target_pc: i64 },
-    Sync,
+    Sync { slot_index: usize },
     Bra { slot_index: usize, guard: Gm20bPredRef, target_pc: i64 },
 }
 
@@ -889,7 +889,7 @@ fn decode_tex_dst_regs(
 enum ResolvedCfgItem {
     Op(Gm20bGuardedOp),
     Ssy { slot_index: usize, target: usize },
-    Sync { slot_index: usize },
+    Sync,
     Bra { slot_index: usize, guard: Gm20bPredRef, target: usize },
 }
 
