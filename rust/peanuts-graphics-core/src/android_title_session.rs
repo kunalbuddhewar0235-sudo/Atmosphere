@@ -297,14 +297,15 @@ pub fn apply_title_memory_pressure_sample(
         .ok_or(TITLE_SESSION_NOT_FOUND)?;
     let released = session.runtime.trim_cached_guest_memory()
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-    let (previous, applied, committed) = session.runtime
-        .set_guest_memory_backing_budget(requested)
-        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-    session.memory_pools.set_application_limit(applied)
+    session.memory_pools.set_application_limit(requested)
         .map_err(memory_pool_error_status)?;
+    let guest_backing_limit = session.memory_pools.application_guest_backing_limit_bytes();
+    let (previous, applied, committed) = session.runtime
+        .set_guest_memory_backing_budget(guest_backing_limit)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
     session.memory_pools.set_application_usage(committed)
         .map_err(memory_pool_error_status)?;
-    Ok((plan.status, released, previous, requested, applied, committed))
+    Ok((plan.status, released, previous, guest_backing_limit, applied, committed))
 }
 
 
@@ -385,10 +386,6 @@ pub unsafe extern "C" fn peanuts_title_session_reserve_memory_pool(
         output.status = TITLE_SESSION_INVALID_ARGUMENT;
         return TITLE_SESSION_INVALID_ARGUMENT;
     };
-    if pool == MemoryPoolKind::Application {
-        output.status = TITLE_SESSION_INVALID_ARGUMENT;
-        return TITLE_SESSION_INVALID_ARGUMENT;
-    }
     let mut sessions = match registry().lock() {
         Ok(sessions) => sessions,
         Err(_) => {
@@ -417,6 +414,24 @@ pub unsafe extern "C" fn peanuts_title_session_reserve_memory_pool(
         }
     };
     session.pool_leases.insert(lease_handle, lease);
+    if pool == MemoryPoolKind::Application {
+        let guest_backing_limit = session.memory_pools.application_guest_backing_limit_bytes();
+        let (_, _, committed_guest_bytes) = match session.runtime
+            .set_guest_memory_backing_budget(guest_backing_limit)
+        {
+            Ok(report) => report,
+            Err(error) => {
+                session.pool_leases.remove(&lease_handle);
+                output.status = runtime_error_status(&error);
+                return output.status;
+            }
+        };
+        if let Err(error) = session.memory_pools.set_application_usage(committed_guest_bytes) {
+            session.pool_leases.remove(&lease_handle);
+            output.status = memory_pool_error_status(error);
+            return output.status;
+        }
+    }
     output.status = TITLE_SESSION_OK;
     output.lease_handle = lease_handle;
     output.pool_id = pool_id;
@@ -440,11 +455,24 @@ pub unsafe extern "C" fn peanuts_title_session_release_memory_pool_lease(
     let Some(session) = sessions.get_mut(&session_handle) else {
         return TITLE_SESSION_NOT_FOUND;
     };
-    if session.pool_leases.remove(&lease_handle).is_some() {
-        TITLE_SESSION_OK
-    } else {
-        TITLE_SESSION_INVALID_ARGUMENT
+    let Some(lease) = session.pool_leases.remove(&lease_handle) else {
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    let pool = lease.pool();
+    drop(lease);
+    if pool == MemoryPoolKind::Application {
+        let guest_backing_limit = session.memory_pools.application_guest_backing_limit_bytes();
+        let (_, _, committed_guest_bytes) = match session.runtime
+            .set_guest_memory_backing_budget(guest_backing_limit)
+        {
+            Ok(report) => report,
+            Err(error) => return runtime_error_status(&error),
+        };
+        if let Err(error) = session.memory_pools.set_application_usage(committed_guest_bytes) {
+            return memory_pool_error_status(error);
+        }
     }
+    TITLE_SESSION_OK
 }
 
 /// Temporarily borrow from Applet/System for work owned by another pool.
@@ -1441,7 +1469,8 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
             return status;
         }
     };
-    let (_, _, committed_guest_bytes) = match runtime.set_guest_memory_backing_budget(memory_budget) {
+    let guest_backing_limit = memory_pools.application_guest_backing_limit_bytes();
+    let (_, _, committed_guest_bytes) = match runtime.set_guest_memory_backing_budget(guest_backing_limit) {
         Ok(report) => report,
         Err(error) => {
             let mut runtime = runtime;
@@ -1609,7 +1638,7 @@ pub unsafe extern "C" fn peanuts_title_session_run_slice(
         }
     };
     session.slices_completed = session.slices_completed.saturating_add(1);
-    let application_limit = session.memory_pools.snapshot().application.limit_bytes;
+    let application_limit = session.memory_pools.application_guest_backing_limit_bytes();
     let (_, _, committed_guest_bytes) = match session.runtime
         .set_guest_memory_backing_budget(application_limit)
     {
