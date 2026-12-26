@@ -7,6 +7,7 @@
 //! - DLC (AddOnContent): `title_id & 0x1FFF` in `0x1000..=0x1FFF` (index = low 12 bits)
 
 use std::collections::BTreeMap;
+use crate::cnmt::CnmtSummaryFfi;
 
 pub const TITLE_ID_OFFSET_MASK: u64 = 0x1FFF;
 pub const TITLE_ID_UPDATE_OFFSET: u64 = 0x0800;
@@ -30,6 +31,56 @@ pub const fn classify_title_id(title_id: u64) -> TitleContentKind {
     } else {
         TitleContentKind::BaseGame
     }
+}
+
+/// Result of matching a binary CNMT header Title ID to a base application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CnmtTitleIdMatch {
+    /// Title ID read from the parsed CNMT header, not from a filename.
+    pub cnmt_title_id: u64,
+    /// Normalized parent application Title ID.
+    pub base_application_id: u64,
+    pub kind: TitleContentKind,
+    /// Version stored in the CNMT header.
+    pub version: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CnmtTitleIdMatchError {
+    InvalidCnmtTitleId,
+    InvalidExpectedBaseTitleId,
+    BaseTitleMismatch,
+}
+
+/// Match a structurally parsed CNMT header against an optional expected base
+/// Title ID. This deliberately uses the binary CNMT header fields; filename
+/// tags remain display hints only and cannot override the CNMT identity.
+pub fn match_cnmt_title_id(
+    cnmt: &CnmtSummaryFfi,
+    expected_base_title_id: Option<u64>,
+) -> Result<CnmtTitleIdMatch, CnmtTitleIdMatchError> {
+    let offset = cnmt.title_id & TITLE_ID_OFFSET_MASK;
+    let kind = match offset {
+        0 => TitleContentKind::BaseGame,
+        TITLE_ID_UPDATE_OFFSET => TitleContentKind::Update,
+        TITLE_ID_DLC_BASE_OFFSET..=TITLE_ID_OFFSET_MASK => TitleContentKind::Dlc,
+        _ => return Err(CnmtTitleIdMatchError::InvalidCnmtTitleId),
+    };
+    let base_id = base_application_id(cnmt.title_id);
+    if let Some(expected) = expected_base_title_id {
+        if expected == 0 || expected & TITLE_ID_OFFSET_MASK != 0 {
+            return Err(CnmtTitleIdMatchError::InvalidExpectedBaseTitleId);
+        }
+        if expected != base_id {
+            return Err(CnmtTitleIdMatchError::BaseTitleMismatch);
+        }
+    }
+    Ok(CnmtTitleIdMatch {
+        cnmt_title_id: cnmt.title_id,
+        base_application_id: base_id,
+        kind,
+        version: cnmt.version,
+    })
 }
 
 /// Returns the parent base Application ID for a base, update, or DLC Title ID.
@@ -234,6 +285,35 @@ mod tests {
         assert_eq!(classify_title_id(0x0100_7EF0_0011_F002), TitleContentKind::Dlc);
         assert_eq!(base_application_id(0x0100_7EF0_0011_F002), 0x0100_7EF0_0011_E000);
         assert_eq!(dlc_index(0x0100_7EF0_0011_F002), Some(2));
+    }
+
+    #[test]
+    fn matches_binary_cnmt_title_ids_for_base_update_and_dlc() {
+        let base = 0x0100_DCA0_064A_6000;
+        let cases = [
+            (base, TitleContentKind::BaseGame),
+            (base | TITLE_ID_UPDATE_OFFSET, TitleContentKind::Update),
+            (base | 0x1001, TitleContentKind::Dlc),
+        ];
+        for (title_id, expected_kind) in cases {
+            let summary = CnmtSummaryFfi { title_id, version: 196608, ..Default::default() };
+            let matched = match_cnmt_title_id(&summary, Some(base)).unwrap();
+            assert_eq!(matched.cnmt_title_id, title_id);
+            assert_eq!(matched.base_application_id, base);
+            assert_eq!(matched.kind, expected_kind);
+            assert_eq!(matched.version, 196608);
+        }
+    }
+
+    #[test]
+    fn rejects_binary_cnmt_title_id_mismatch_and_invalid_offsets() {
+        let base = 0x0100_DCA0_064A_6000;
+        let wrong_base = CnmtSummaryFfi { title_id: 0x0100_7EF0_0011_E000, ..Default::default() };
+        assert_eq!(match_cnmt_title_id(&wrong_base, Some(base)), Err(CnmtTitleIdMatchError::BaseTitleMismatch));
+        let invalid_offset = CnmtSummaryFfi { title_id: base | 0x0900, ..Default::default() };
+        assert_eq!(match_cnmt_title_id(&invalid_offset, None), Err(CnmtTitleIdMatchError::InvalidCnmtTitleId));
+        let update = CnmtSummaryFfi { title_id: base | TITLE_ID_UPDATE_OFFSET, ..Default::default() };
+        assert_eq!(match_cnmt_title_id(&update, Some(base | TITLE_ID_UPDATE_OFFSET)), Err(CnmtTitleIdMatchError::InvalidExpectedBaseTitleId));
     }
 
     #[test]
