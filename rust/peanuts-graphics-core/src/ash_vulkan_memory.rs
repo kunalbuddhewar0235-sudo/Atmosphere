@@ -535,6 +535,22 @@ pub struct AshVulkanBufferMemoryBackend {
     pool_blocks: Mutex<Vec<Arc<VulkanMemoryBlock>>>,
 }
 
+fn trim_idle_pool_entry<T>(
+    pool: &mut Vec<Arc<T>>,
+    block: &Arc<T>,
+    is_completely_free: impl FnOnce(&T) -> bool,
+) -> bool {
+    if !is_completely_free(block.as_ref()) {
+    return false;
+    }
+    let Some(index) = pool.iter().position(|candidate| Arc::ptr_eq(candidate, block)) else {
+    return false;
+    };
+    pool.remove(index);
+    true
+}
+
+
 impl AshVulkanBufferMemoryBackend {
     fn create_memory_block(
         &self,
@@ -622,20 +638,6 @@ impl AshVulkanBufferMemoryBackend {
         Ok(block)
     }
 
-    fn trim_idle_pool_entry<T>(
-    pool: &mut Vec<Arc<T>>,
-    block: &Arc<T>,
-    is_completely_free: impl FnOnce(&T) -> bool,
-) -> bool {
-    if !is_completely_free(block.as_ref()) {
-        return false;
-    }
-    let Some(index) = pool.iter().position(|candidate| Arc::ptr_eq(candidate, block)) else {
-        return false;
-    };
-    pool.remove(index);
-    true
-}
 
 /// Remove a fully returned pool block. The pool lock is deliberately
     /// acquired before inspecting its free ranges, matching allocation's
