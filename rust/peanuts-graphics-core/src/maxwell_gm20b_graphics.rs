@@ -1132,13 +1132,11 @@ fn lower_structured_cfg(
                         detail: "bra_target_not_instruction",
                     });
                 };
-                if target <= idx {
-                    if loop_headers.insert(target, idx).is_some() {
-                        return Err(Gm20bDecodeError::UnsupportedControlFlow {
-                            slot_index,
-                            detail: "multiple_back_edges_to_loop_header",
-                        });
-                    }
+                if target <= idx && loop_headers.insert(target, idx).is_some() {
+                    return Err(Gm20bDecodeError::UnsupportedControlFlow {
+                        slot_index,
+                        detail: "multiple_back_edges_to_loop_header",
+                    });
                 }
                 resolved.push(ResolvedCfgItem::Bra {
                     slot_index,
@@ -2504,7 +2502,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
     } else {
         let mut merged: Vec<(i64, Result<Gm20bGuardedOp, RawGm20bItem>)> =
             Vec::with_capacity(ops.ops.len() + ctrl_items.len() + nop_pcs.len());
-        for (pc, op) in ops.pcs.into_iter().zip(ops.ops.into_iter()) {
+        for (pc, op) in ops.pcs.into_iter().zip(ops.ops) {
             merged.push((pc, Ok(op)));
         }
         for pc in nop_pcs {
