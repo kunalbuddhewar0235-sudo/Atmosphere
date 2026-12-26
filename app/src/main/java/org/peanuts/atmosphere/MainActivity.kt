@@ -5168,6 +5168,28 @@ private fun saveActivityLifecycleReport(){
    scanGameLibraryFoldersAsync()
    return
   }
+  if(requestCode==9073&&resultCode==RESULT_OK&&data?.data!=null){
+   val titleId=pendingCheatFileTitleId
+   val uri=data.data!!
+   if(titleId.isBlank()){
+    showLaunchErrorDialog("Cheat File Not Bound","Select a game tile first, then choose its Atmosphère cheat file.")
+    return
+   }
+   val persisted=runCatching{
+    contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)
+   }.isSuccess
+   if(!persisted){
+    showLaunchErrorDialog("Cheat File Permission","Android did not grant persistent read access. Re-select the cheat file and grant access.")
+    return
+   }
+   getSharedPreferences(PACKAGE_SELECTION_PREFS,MODE_PRIVATE).edit()
+    .putString(cheatFilePrefsKey(titleId),uri.toString()).apply()
+   if(selectedCheatFileTitleId==titleId)selectedCheatFileUri=uri
+   pendingCheatFileTitleId=""
+   PeanutsLogStore.info("Persisted Atmosphère cheat file for title $titleId")
+   refreshSwitchHome()
+   return
+  }
   if(requestCode==9072&&resultCode==RESULT_OK&&data?.data!=null){
    val titleId=pendingModFolderTitleId
    val treeUri=data.data!!
