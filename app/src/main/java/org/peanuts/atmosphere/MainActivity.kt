@@ -7427,12 +7427,18 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
          unverifiedPackages++
          continue
         }
-        if(role=="GAMES"&&kind=="BASE"&&fmt=="NSP"){
+        if(role=="GAMES"&&kind=="BASE"){
          val control=runCatching{
           contentResolver.openFileDescriptor(docUri,"r")?.use{controlDescriptor->
-           NativeVulkanProbe.extractControlMetadataFromPfs0(
-            controlDescriptor.fd,keys,titleKeys,intArrayOf(0)
-           )
+           if(fmt=="XCI"){
+            NativeVulkanProbe.extractControlMetadataFromXci(
+             controlDescriptor.fd,keys,titleKeys,intArrayOf(0)
+            )
+           }else{
+            NativeVulkanProbe.extractControlMetadataFromPfs0(
+             controlDescriptor.fd,keys,titleKeys,intArrayOf(0)
+            )
+           }
           }
          }.getOrNull()
          if(control?.getBoolean("ok",false)==true){
