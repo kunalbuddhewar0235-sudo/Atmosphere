@@ -17,8 +17,9 @@ pub enum PackageFormat { Nsp, Xci }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PackageFormatError { TooSmall, Unsupported, TruncatedPfs0 }
 
-/// Classify only PFS0 at file offset zero (NSP) or CardHeader HEAD at 0x1100 (XCI).
-/// This input-kind gate is not a substitute for parsing the archive.
+/// Classify PFS0 at file offset zero (NSP) or CardHeader HEAD at 0x1100
+/// (key-area-prefixed XCI) or 0x0100 (trimmed/headerless XCI).
+/// Pass either 4 bytes (offset 0x1100 only) or 8 bytes (0x1100 then 0x0100).
 pub fn detect_package_format(
     file_size: u64,
     package_prefix: &[u8],
@@ -36,6 +37,12 @@ pub fn detect_package_format(
     if file_size >= 0x1104
         && xci_card_header_magic.len() >= 4
         && &xci_card_header_magic[..4] == b"HEAD"
+    {
+        return Ok(PackageFormat::Xci);
+    }
+    if file_size >= 0x0104
+        && xci_card_header_magic.len() >= 8
+        && &xci_card_header_magic[4..8] == b"HEAD"
     {
         return Ok(PackageFormat::Xci);
     }
@@ -94,6 +101,8 @@ mod tests {
         assert_eq!(detect_package_format(0x1104,b"XCI!",b"HEAD"),Ok(PackageFormat::Xci));
         assert_eq!(detect_package_format(0x1104,b"XCI!",b"NOPE"),Err(PackageFormatError::Unsupported));
         assert_eq!(detect_package_format(0x1103,b"XCI!",b"HEAD"),Err(PackageFormatError::Unsupported));
+        assert_eq!(detect_package_format(0x0104,b"XCI!",b"NOPEHEAD"),Ok(PackageFormat::Xci));
+        assert_eq!(detect_package_format(0x0103,b"XCI!",b"NOPEHEAD"),Err(PackageFormatError::Unsupported));
     }
     #[test]
     fn rejects_wrong_magic_short_files_and_partial_prefixes() {

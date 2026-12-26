@@ -802,11 +802,9 @@ fn checked_data_region(
         return Err(NpdmError::InvalidFsAccessControlLayout);
     }
     if length == 0 {
-        return if start == 0 {
-            Ok(None)
-        } else {
-            Err(NpdmError::InvalidFsAccessControlLayout)
-        };
+        // fssrv_access_control.cpp only checks offset + size <= data_size when
+        // size == 0; retail NPDMs may retain the header-end offset for empty tables.
+        return Ok(None);
     }
     if start < FS_ACCESS_CONTROL_DATA_HEADER_SIZE {
         return Err(NpdmError::InvalidFsAccessControlLayout);
@@ -974,7 +972,7 @@ fn parse_fs_access_control(
         .checked_add(content_ids_size)
         .and_then(|value| value.checked_add(save_ids_size))
         .ok_or(NpdmError::InvalidFsAccessControlLayout)?;
-    if required_descriptor_size != fah_descriptor.len() {
+    if required_descriptor_size > fah_descriptor.len() {
         return Err(NpdmError::InvalidFsAccessControlLayout);
     }
 
@@ -1163,14 +1161,17 @@ fn parse_npdm_access_controls(
     acid: &[u8],
     signed_end: usize,
 ) -> Result<(Option<FsAccessControlPolicy>, Vec<ServiceAccessEntry>), NpdmError> {
-    let fac_data = checked_signed_acid_subregion(
+    // Per Switchbrew NPDM and Atmosphere fssrv_access_control.hpp:
+    //   ACID (0x220/0x224) holds AccessControlDescriptor (0x2C header + owner ID lists)
+    //   ACI0 (0x20/0x24)   holds AccessControlDataHeader (0x1C header + owner info tables)
+    let acid_descriptor = checked_signed_acid_subregion(
         acid,
         0x220,
         0x224,
         signed_end,
         NpdmError::InvalidFsAccessControlLayout,
     )?;
-    let fah_descriptor = checked_npdm_subregion(
+    let aci_data = checked_npdm_subregion(
         aci,
         0x20,
         0x24,
@@ -1178,21 +1179,19 @@ fn parse_npdm_access_controls(
         NpdmError::InvalidFsAccessControlLayout,
     )?;
 
-    let fs_access_control = match (fac_data, fah_descriptor) {
+    let fs_access_control = match (aci_data, acid_descriptor) {
         (None, None) => None,
         (Some(data), Some(descriptor)) => Some(parse_fs_access_control(data, descriptor)?),
-        // A signed ACID FAC without an ACI0 FAH request grants no effective
-        // filesystem access. Still parse the signed block so malformed policy
-        // metadata cannot be hidden by the missing request descriptor.
+        // An ACI0 FAC data request without a signed ACID descriptor grants no
+        // effective filesystem access. Still validate the request layout.
         (Some(data), None) => {
-            let mut empty_request = [0u8; FS_ACCESS_CONTROL_DESCRIPTOR_SIZE];
-            empty_request[0] = FS_ACCESS_CONTROL_VERSION;
-            let _ = parse_fs_access_control(data, &empty_request)?;
+            let mut empty_descriptor = [0u8; FS_ACCESS_CONTROL_DESCRIPTOR_SIZE];
+            empty_descriptor[0] = FS_ACCESS_CONTROL_VERSION;
+            let _ = parse_fs_access_control(data, &empty_descriptor)?;
             None
         }
-        // An ACI0 FAH request without a signed ACID FAC grant is not malformed,
-        // but every requested filesystem right must be denied. Parse the FAH
-        // structure against an empty FAC header to validate its bounded layout.
+        // A signed ACID descriptor without an ACI0 FAC data request grants no
+        // effective filesystem access. Still validate the signed descriptor.
         (None, Some(descriptor)) => {
             let mut no_grants = [0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE];
             no_grants[0] = FS_ACCESS_CONTROL_VERSION;
@@ -1935,19 +1934,19 @@ mod tests {
     }
 
     fn make_npdm_access_fixture(
-        fac: &[u8],
-        fah: &[u8],
+        aci_data: &[u8],
+        acid_descriptor: &[u8],
         acid_sac: &[u8],
         aci_sac: &[u8],
     ) -> (Vec<u8>, Vec<u8>, usize) {
         let mut acid = vec![0u8; ACID_HEADER_SIZE];
         let fac_offset = acid.len();
-        acid.extend_from_slice(fac);
+        acid.extend_from_slice(acid_descriptor);
         let acid_sac_offset = acid.len();
         acid.extend_from_slice(acid_sac);
-        if !fac.is_empty() {
+        if !acid_descriptor.is_empty() {
             put32(&mut acid, 0x220, fac_offset as u32);
-            put32(&mut acid, 0x224, fac.len() as u32);
+            put32(&mut acid, 0x224, acid_descriptor.len() as u32);
         }
         if !acid_sac.is_empty() {
             put32(&mut acid, 0x228, acid_sac_offset as u32);
@@ -1956,12 +1955,12 @@ mod tests {
 
         let mut aci = vec![0u8; ACI_HEADER_SIZE];
         let fah_offset = aci.len();
-        aci.extend_from_slice(fah);
+        aci.extend_from_slice(aci_data);
         let aci_sac_offset = aci.len();
         aci.extend_from_slice(aci_sac);
-        if !fah.is_empty() {
+        if !aci_data.is_empty() {
             put32(&mut aci, 0x20, fah_offset as u32);
-            put32(&mut aci, 0x24, fah.len() as u32);
+            put32(&mut aci, 0x24, aci_data.len() as u32);
         }
         if !aci_sac.is_empty() {
             put32(&mut aci, 0x28, aci_sac_offset as u32);
@@ -2288,21 +2287,45 @@ mod tests {
             Some(NpdmError::InvalidFsAccessControlLayout)
         );
 
+        assert!(matches!(
+            checked_data_region(
+                &vec![0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE + 8],
+                FS_ACCESS_CONTROL_DATA_HEADER_SIZE as u32,
+                0,
+            ),
+            Ok(None)
+        ));
+        // Out-of-bounds offset with zero length must still fail closed.
         assert_eq!(
-            checked_data_region(&vec![0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE + 8],
-                FS_ACCESS_CONTROL_DATA_HEADER_SIZE as u32, 0)
-                .err(),
+            checked_data_region(
+                &vec![0u8; FS_ACCESS_CONTROL_DATA_HEADER_SIZE + 8],
+                (FS_ACCESS_CONTROL_DATA_HEADER_SIZE + 9) as u32,
+                0,
+            )
+            .err(),
             Some(NpdmError::InvalidFsAccessControlLayout)
         );
     }
 
     #[test]
+    fn accepts_padded_acid_descriptor_matching_fssrv_access_control() {
+        let (aci_data, mut acid_desc) = make_fs_access_fixture();
+        // Append 4 bytes of alignment padding to the signed ACID descriptor.
+        acid_desc.extend_from_slice(&[0u8; 4]);
+        let (aci, acid, signed_end) =
+            make_npdm_access_fixture(&aci_data, &acid_desc, &[], &[]);
+        let (fs, _) = parse_npdm_access_controls(&aci, &acid, signed_end).unwrap();
+        assert!(fs.is_some());
+        assert_eq!(fs.unwrap().content_owner_ids(), &[100, 300]);
+    }
+
+    #[test]
     fn missing_aci_fah_denies_all_filesystem_rights() {
-        let (fac, _) = make_fs_access_fixture();
+        let (_, acid_desc) = make_fs_access_fixture();
         let acid_sac = Vec::new();
         let aci_sac = Vec::new();
         let (aci, acid, signed_end) =
-            make_npdm_access_fixture(&fac, &[], &acid_sac, &aci_sac);
+            make_npdm_access_fixture(&[], &acid_desc, &acid_sac, &aci_sac);
 
         let (filesystem, services) =
             parse_npdm_access_controls(&aci, &acid, signed_end).unwrap();
@@ -2697,7 +2720,7 @@ mod tests {
         let modulus = test_modulus();
         let mut image = signed_npdm_fixture();
         put32(&mut image, 0x80 + ACID_FAC_OFFSET_FIELD, 0x244);
-        put32(&mut image, 0x80 + ACID_FAC_SIZE_FIELD, FS_ACCESS_CONTROL_DATA_HEADER_SIZE as u32);
+        put32(&mut image, 0x80 + ACID_FAC_SIZE_FIELD, FS_ACCESS_CONTROL_DESCRIPTOR_SIZE as u32);
         assert_eq!(
             authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).err(),
             Some(NpdmError::AcidAccessControlNotSigned)

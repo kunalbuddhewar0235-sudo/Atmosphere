@@ -254,6 +254,27 @@ std::int32_t peanuts_title_session_create_from_pfs0_owned_fd(
     std::size_t title_keys_size,
     std::uint64_t guest_memory_budget_bytes,
     PeanutsTitleSessionCreateReport* output) noexcept;
+std::int32_t peanuts_title_session_create_from_xci_owned_fd_with_memory_sample(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint64_t total_memory_bytes,
+    std::uint64_t available_memory_bytes,
+    std::uint64_t memory_threshold_bytes,
+    std::uint32_t low_memory,
+    std::uint32_t low_ram_device,
+    PeanutsTitleSessionCreateReport* output,
+    PeanutsGuestMemoryBudgetReport* plan_output) noexcept;
+std::int32_t peanuts_title_session_create_from_xci_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint64_t guest_memory_budget_bytes,
+    PeanutsTitleSessionCreateReport* output) noexcept;
 std::int32_t peanuts_title_session_run_slice(
     std::uint64_t session_handle,
     std::uint64_t instruction_budget,
@@ -405,6 +426,9 @@ std::int32_t peanuts_title_session_apply_memory_pressure(
 
 std::int32_t peanuts_title_session_stop_and_release(
     std::uint64_t session_handle) noexcept;
+std::size_t peanuts_title_session_last_error(
+    std::uint8_t* output,
+    std::size_t output_capacity) noexcept;
 
 // Rust-owned validation for selected package and prod.keys inputs.
 std::int32_t peanuts_diagnostic_detect_package_format(
@@ -873,3 +897,23 @@ static_assert(sizeof(PeanutsMaxwellDrawValidationResult) == 32,
               "Rust Maxwell draw-validation result ABI mismatch");
 static_assert(offsetof(PeanutsMaxwellDrawValidationResult, index_start_address) == 16,
               "Rust Maxwell draw-validation result offset mismatch");
+
+extern "C" std::uint64_t peanuts_title_session_active_handle() noexcept;
+extern "C" std::int32_t peanuts_verify_title_readiness_pfs0_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* out_len) noexcept;
+extern "C" std::int32_t peanuts_verify_title_readiness_xci_owned_fd(
+    std::int32_t owned_fd,
+    const std::uint8_t* prod_keys,
+    std::size_t prod_keys_size,
+    const std::uint8_t* title_keys,
+    std::size_t title_keys_size,
+    std::uint8_t* output,
+    std::size_t output_capacity,
+    std::size_t* out_len) noexcept;

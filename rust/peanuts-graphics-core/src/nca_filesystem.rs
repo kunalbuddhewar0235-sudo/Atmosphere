@@ -9,36 +9,41 @@
 //! signatures, exact Rights-ID matching and user-supplied common or personalized
 //! title-key material. It does not derive platform keys from PRODINFO.
 
+use core::cell::RefCell;
 use zeroize::Zeroize;
 
 use crate::{
     cnmt_catalog::CnmtHashMatchedNcaEntry,
     nca_crypto::{
         decrypt_aes_ctr_key, decrypt_nca_header_region, DecryptedNcaHeader, NcaCryptoError,
-        NCA_HEADER_REGION_SIZE, SECTION_HEADER_OFFSET, SECTION_HEADER_SIZE,
+        SecretKey16, NCA_HEADER_REGION_SIZE, SECTION_HEADER_OFFSET, SECTION_HEADER_SIZE,
     },
     nca_ctr_reader::{NcaCtrReaderError, NcaCtrSectionSource},
     nca_fs_header::{
-        parse_nca_fs_header, verify_nca_section_and_open_pfs0, NcaEncryptionType,
-        NcaFsHeaderError, NcaFsHeaderMetadata, NcaFsType, NcaVerifiedDataSource,
-        ENCRYPTION_AES_CTR, ENCRYPTION_NONE,
+        parse_nca_fs_header, verify_nca_section_and_open_pfs0_with_detail, NcaEncryptionType,
+        NcaFsHeaderError, NcaFsHeaderMetadata, NcaFsType, NcaSectionIntegrityFailure,
+        NcaVerifiedDataSource, ENCRYPTION_AES_CTR, ENCRYPTION_NONE,
     },
     nca_main_header::NcaMainHeaderMetadataFfi,
     nca_prod_keys::{
         parse_header_key_safe, parse_key_area_access_key_safe, HEADER_KEY_BYTES,
         KEY_AREA_KEY_BYTES,
     },
-    nca_section_integrity::NcaFileSystemInfoFfi,
+    nca_section_integrity::{
+        NcaFileSystemInfoFfi, ERROR_DATA_HASH_MISMATCH, ERROR_MASTER_HASH_MISMATCH,
+    },
     nca_title_keys::{resolve_title_key, TitleKeyLookupError},
-    ticket_pki::{
-        authenticate_ticket, parse_certificate_chain, parse_pki_root_modulus,
-        AuthenticatedTicket, PkiRootKeyError, TicketPkiError,
-    },
-    ticket::{parse_ticket, TicketParseError},
+    package::{pfs0::Pfs0Archive, xci::XciInspection, ReadAt, SourceReadError},
+    ticket::{parse_ticket, TicketParseError, MAXIMUM_TICKET_FILE_SIZE},
     ticket_keys::{
-        decrypt_common_ticket_title_key, decrypt_personalized_ticket_title_key, TicketKeyError,
+        decrypt_common_ticket_title_key, decrypt_common_ticket_title_key_for_revision,
+        decrypt_common_ticket_title_key_from_parsed, decrypt_personalized_ticket_title_key,
+        master_key_revision_from_common_key_id, TicketKeyError,
     },
-    package::{ReadAt, SourceReadError},
+    ticket_pki::{
+        authenticate_ticket, parse_certificate_chain, parse_pki_root_modulus, AuthenticatedTicket,
+        PkiRootKeyError, TicketPkiError, MAXIMUM_CERTIFICATE_CHAIN_BYTES,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,7 +201,325 @@ pub(crate) fn inspect_nca_content_type(
     Ok(decrypted.metadata.content_type)
 }
 
+/// NCA main header content-type value (`offset 0x205`) for Program NCAs.
+/// Note: differs from CNMT `PackagedContentInfo` offset `0x36` where Program is `1`.
+pub const NCA_CONTENT_TYPE_PROGRAM: u8 = 0;
 pub const NCA_CONTENT_TYPE_META: u8 = 1;
+
+/// Package container holding optional embedded `.tik` and `.cert` entries for
+/// Rights-ID content-key recovery.
+#[derive(Clone, Copy)]
+pub(crate) enum PackageTicketSource<'a, 'b> {
+    Pfs0(&'a Pfs0Archive<'b>),
+    Xci(&'a XciInspection<'b>),
+}
+
+impl PackageTicketSource<'_, '_> {
+    fn find_entry_case_insensitive(&self, expected: &str) -> Option<String> {
+        match self {
+            Self::Pfs0(pkg) => pkg
+                .entries()
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(expected))
+                .map(|e| e.name.clone()),
+            Self::Xci(xci) => xci
+                .secure_entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(expected))
+                .map(|e| e.name.clone()),
+        }
+    }
+
+    fn read_bounded_entry(&self, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        match self {
+            Self::Pfs0(pkg) => {
+                let src = pkg.entry_source(name).ok()?;
+                let len = usize::try_from(src.len()).ok()?;
+                if len == 0 || len > max_bytes {
+                    return None;
+                }
+                buf.try_reserve_exact(len).ok()?;
+                buf.resize(len, 0);
+                src.read_exact_at(0, &mut buf, src.len()).ok()?;
+            }
+            Self::Xci(xci) => {
+                let src = xci.content_source(name).ok()?;
+                let len = usize::try_from(src.len()).ok()?;
+                if len == 0 || len > max_bytes {
+                    return None;
+                }
+                buf.try_reserve_exact(len).ok()?;
+                buf.resize(len, 0);
+                src.read_exact_at(0, &mut buf, src.len()).ok()?;
+            }
+        }
+        Some(buf)
+    }
+}
+
+/// Non-secret diagnostic metadata captured when opening an NCA filesystem fails.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NcaOpenDiagnostic {
+    pub integrity: Option<NcaSectionIntegrityFailure>,
+    pub nca_proper_key_gen: u8,
+    pub ticket_common_key_id: Option<u8>,
+    pub title_keys_status: &'static str,
+    pub attempted_sources: Vec<String>,
+}
+
+thread_local! {
+    static LAST_NCA_OPEN_DIAG: RefCell<Option<NcaOpenDiagnostic>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn clear_last_nca_open_diagnostic() {
+    LAST_NCA_OPEN_DIAG.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+pub(crate) fn take_last_nca_open_diagnostic() -> Option<NcaOpenDiagnostic> {
+    LAST_NCA_OPEN_DIAG.with(|slot| slot.borrow_mut().take())
+}
+
+pub(crate) fn format_last_nca_open_diagnostic_suffix() -> String {
+    let Some(diag) = take_last_nca_open_diagnostic() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if let Some(int_err) = diag.integrity {
+        parts.push(format!(
+            "integrityError={}, mismatchBlock={}, blocksVerified={}",
+            int_err.error, int_err.mismatch_block_index, int_err.blocks_verified
+        ));
+    }
+    if diag.nca_proper_key_gen != 0 {
+        parts.push(format!("ncaProperKeyGen={}", diag.nca_proper_key_gen));
+    }
+    if let Some(ck_id) = diag.ticket_common_key_id {
+        parts.push(format!("ticketCommonKeyId={ck_id}"));
+    }
+    if !diag.title_keys_status.is_empty() {
+        parts.push(format!("titleKeys={}", diag.title_keys_status));
+    }
+    if !diag.attempted_sources.is_empty() {
+        parts.push(format!("attempted=[{}]", diag.attempted_sources.join(", ")));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join("; "))
+    }
+}
+
+fn format_rights_id_hex(rights_id: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in rights_id {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+pub(crate) struct ResolvedKeyCandidates {
+    pub candidates: Vec<(SecretKey16, String)>,
+    pub ticket_common_key_id: Option<u8>,
+    pub title_keys_status: &'static str,
+}
+
+/// Collects candidate Rights-ID AES-CTR content keys in priority order:
+/// 1. Explicit `title.keys` entry matching `rights_id`.
+/// 2. Embedded `<rights_id>.tik` in the outer PFS0/XCI container decrypted via
+///    `prod.keys` (PKI-verified first if `.cert` + root modulus exist, then
+///    deduplicated candidate `titlekek_XX` revisions for 1-based vs 0-based
+///    ticket `common_key_id` and NCA `proper_key_generation`).
+///
+/// Every candidate is still gated strictly by NCA Sign1 + FsHeader SHA-256 +
+/// HTree integrity before any plaintext bytes are exposed.
+pub(crate) fn resolve_package_title_key_candidates(
+    package: Option<PackageTicketSource<'_, '_>>,
+    rights_id: &[u8; 16],
+    nca_proper_key_gen: u8,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+) -> Result<ResolvedKeyCandidates, NcaFilesystemOpenError> {
+    let mut candidates: Vec<(SecretKey16, String)> = Vec::new();
+    let mut title_keys_status = "none";
+    let mut title_key_err: Option<TitleKeyLookupError> = None;
+
+    if let Some(title_keys) = title_keys_contents {
+        match resolve_title_key(title_keys, rights_id) {
+            Ok(key) => {
+                title_keys_status = "matched";
+                candidates.push((key, "title.keys".to_owned()));
+            }
+            Err(TitleKeyLookupError::Missing) => {
+                title_keys_status = "missing";
+                if package.is_none() {
+                    title_key_err = Some(TitleKeyLookupError::Missing);
+                }
+            }
+            Err(err) => {
+                title_keys_status = match err {
+                    TitleKeyLookupError::InputTooLarge => "tooLarge",
+                    TitleKeyLookupError::Duplicate => "duplicate",
+                    TitleKeyLookupError::InvalidEntry => "invalidEntry",
+                    TitleKeyLookupError::InvalidHex => "invalidHex",
+                    TitleKeyLookupError::Missing => "missing",
+                };
+                title_key_err = Some(err);
+            }
+        }
+    }
+
+    let mut ticket_common_key_id = None;
+    let mut last_ticket_err: Option<NcaFilesystemOpenError> = None;
+
+    if let Some(pkg) = package {
+        let expected_tik = format!("{}.tik", format_rights_id_hex(rights_id));
+        let expected_cert = format!("{}.cert", format_rights_id_hex(rights_id));
+        if let Some(tik_name) = pkg.find_entry_case_insensitive(&expected_tik) {
+            if let Some(tik_bytes) = pkg.read_bounded_entry(&tik_name, MAXIMUM_TICKET_FILE_SIZE) {
+                match parse_ticket(&tik_bytes) {
+                    Ok(parsed_ticket) => {
+                        if parsed_ticket.rights_id() != rights_id {
+                            last_ticket_err = Some(NcaFilesystemOpenError::TicketRightsIdMismatch);
+                        } else {
+                            ticket_common_key_id = Some(parsed_ticket.common_key_id());
+                            let mut pushed_pki = false;
+                            if let Some(cert_name) = pkg.find_entry_case_insensitive(&expected_cert)
+                            {
+                                if let (Ok(root), Some(cert_bytes)) = (
+                                    parse_pki_root_modulus(prod_keys_contents),
+                                    pkg.read_bounded_entry(
+                                        &cert_name,
+                                        MAXIMUM_CERTIFICATE_CHAIN_BYTES,
+                                    ),
+                                ) {
+                                    if let Ok(chain) = parse_certificate_chain(&cert_bytes) {
+                                        if let Ok(auth_ticket) = authenticate_ticket(
+                                            parse_ticket(&tik_bytes)
+                                                .map_err(NcaFilesystemOpenError::TicketParse)?,
+                                            &chain,
+                                            &root,
+                                        ) {
+                                            if let Ok(key) = decrypt_common_ticket_title_key(
+                                                &auth_ticket,
+                                                prod_keys_contents,
+                                            ) {
+                                                candidates.push((
+                                                    key,
+                                                    "embedded .tik (PKI verified)".to_owned(),
+                                                ));
+                                                pushed_pki = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let ck_id = parsed_ticket.common_key_id();
+                            let revision_specs: [(u8, &str); 4] = [
+                                (
+                                    master_key_revision_from_common_key_id(ck_id),
+                                    "embedded .tik + titlekek",
+                                ),
+                                (
+                                    nca_proper_key_gen.saturating_sub(1),
+                                    "embedded .tik + titlekek(nca-1)",
+                                ),
+                                (ck_id, "embedded .tik + titlekek(raw)"),
+                                (nca_proper_key_gen, "embedded .tik + titlekek(nca)"),
+                            ];
+                            let mut seen_revs: Vec<u8> = Vec::with_capacity(4);
+                            for (rev, label) in revision_specs {
+                                if seen_revs.contains(&rev) {
+                                    continue;
+                                }
+                                seen_revs.push(rev);
+                                if rev == master_key_revision_from_common_key_id(ck_id) && pushed_pki
+                                {
+                                    continue;
+                                }
+                                match decrypt_common_ticket_title_key_for_revision(
+                                    &parsed_ticket,
+                                    prod_keys_contents,
+                                    rev,
+                                ) {
+                                    Ok(key) => {
+                                        candidates.push((key, format!("{label} rev={rev:02x}")));
+                                    }
+                                    Err(err) => {
+                                        if last_ticket_err.is_none() {
+                                            last_ticket_err =
+                                                Some(NcaFilesystemOpenError::TicketKey(err));
+                                        }
+                                    }
+                                }
+                            }
+                            if candidates.is_empty() && last_ticket_err.is_none() {
+                                if let Err(err) = decrypt_common_ticket_title_key_from_parsed(
+                                    &parsed_ticket,
+                                    prod_keys_contents,
+                                ) {
+                                    last_ticket_err = Some(NcaFilesystemOpenError::TicketKey(err));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        last_ticket_err = Some(NcaFilesystemOpenError::TicketParse(err));
+                    }
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        LAST_NCA_OPEN_DIAG.with(|slot| {
+            *slot.borrow_mut() = Some(NcaOpenDiagnostic {
+                integrity: None,
+                nca_proper_key_gen,
+                ticket_common_key_id,
+                title_keys_status,
+                attempted_sources: Vec::new(),
+            });
+        });
+        if let Some(err) = last_ticket_err {
+            return Err(err);
+        }
+        if package.is_none() {
+            if let Some(err) = title_key_err {
+                return Err(NcaFilesystemOpenError::TitleKeyLookup(err));
+            }
+        }
+        return Err(NcaFilesystemOpenError::RightsIdRequiresTitleKey);
+    }
+
+    Ok(ResolvedKeyCandidates {
+        candidates,
+        ticket_common_key_id,
+        title_keys_status,
+    })
+}
+
+/// Resolves the primary Rights-ID AES-CTR content key from user-supplied
+/// `title.keys` first, falling back to an embedded `<rights_id>.tik` in the
+/// outer PFS0 container.
+pub(crate) fn resolve_package_title_key_with_source(
+    package: Option<&Pfs0Archive<'_>>,
+    rights_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+) -> Result<(SecretKey16, String), NcaFilesystemOpenError> {
+    let mut resolved = resolve_package_title_key_candidates(
+        package.map(PackageTicketSource::Pfs0),
+        rights_id,
+        0,
+        prod_keys_contents,
+        title_keys_contents,
+    )?;
+    Ok(resolved.candidates.remove(0))
+}
 
 /// Opens a package-sourced NCA only when its decrypted header marks it as a
 /// Meta NCA, then verifies production Sign1 and the selected filesystem's
@@ -250,28 +573,35 @@ fn verify_and_consume<R>(
         &[u8],
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
-    let verified = verify_nca_section_and_open_pfs0(
+    let verified = match verify_nca_section_and_open_pfs0_with_detail(
         fs_header,
         fs_info,
         entry.len(),
         section_source,
         uses_aes_ctr,
-    )
-    .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
+    ) {
+        Ok(v) => v,
+        Err((err, detail)) => {
+            if let Some(int_err) = detail {
+                LAST_NCA_OPEN_DIAG.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    let entry = guard.get_or_insert_with(NcaOpenDiagnostic::default);
+                    entry.integrity = Some(int_err);
+                    entry.nca_proper_key_gen = metadata.proper_key_generation;
+                });
+            }
+            return Err(NcaFilesystemOpenError::FileSystemHeader(err));
+        }
+    };
 
     if !entry.is_stable() || !section_source.is_stable() {
         return Err(NcaFilesystemOpenError::SourceChanged);
     }
 
+    clear_last_nca_open_diagnostic();
     Ok(consume(&verified, metadata, fs_metadata, decrypted_main_header))
 }
 
-/// Opens one NCA filesystem selected by index and runs the caller only while
-/// the verified data view and any AES-CTR key remain alive.
-///
-/// The closure returns an owned value R; the local verified view and section
-/// reader cannot escape this call. Callbacks can parse the verified PFS0 data
-/// and return owned CNMT/title metadata.
 /// Resolve a common ticket key only when the authenticated ticket's exact
 /// Rights ID equals the decrypted NCA header Rights ID.
 pub(crate) fn resolve_authenticated_ticket_key(
@@ -294,6 +624,66 @@ pub(crate) fn resolve_authenticated_ticket_key(
     }
 }
 
+/// Fast header-only opener for Program NCAs inside either PFS0/NSP or XCI/HFS0:
+/// validates NCA AES-XTS header, production Sign1, FsHeader SHA-256, Rights-ID
+/// key resolution (`title.keys` or embedded `.tik` + `prod.keys` `titlekek_XX`),
+/// and the selected section's hierarchical integrity tree without hashing
+/// multi-GB payloads.
+pub(crate) fn with_authenticated_nca_filesystem_from_package_with_decrypted_header<R>(
+    entry: &dyn ReadAt,
+    package_for_ticket: Option<PackageTicketSource<'_, '_>>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    expected_content_type: Option<u8>,
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner_with_package(
+        entry,
+        package_for_ticket,
+        prod_keys_contents,
+        title_keys_contents,
+        None,
+        None,
+        true,
+        expected_content_type,
+        filesystem_index,
+        consume,
+    )
+}
+
+/// Fast header-only opener for Program NCAs in PFS0 archives (wrapper around
+/// `with_authenticated_nca_filesystem_from_package_with_decrypted_header`).
+pub(crate) fn with_authenticated_nca_filesystem_from_source_with_decrypted_header<R>(
+    entry: &dyn ReadAt,
+    package_for_ticket: Option<&Pfs0Archive<'_>>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    expected_content_type: Option<u8>,
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_authenticated_nca_filesystem_from_package_with_decrypted_header(
+        entry,
+        package_for_ticket.map(PackageTicketSource::Pfs0),
+        prod_keys_contents,
+        title_keys_contents,
+        expected_content_type,
+        filesystem_index,
+        consume,
+    )
+}
+
 fn with_verified_nca_filesystem_inner<R>(
     entry: &dyn ReadAt,
     prod_keys_contents: &[u8],
@@ -310,6 +700,38 @@ fn with_verified_nca_filesystem_inner<R>(
         &[u8],
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner_with_package(
+        entry,
+        None,
+        prod_keys_contents,
+        title_keys_contents,
+        authenticated_ticket,
+        ticket_key_file_contents,
+        require_production_sign1,
+        expected_content_type,
+        filesystem_index,
+        consume,
+    )
+}
+
+fn with_verified_nca_filesystem_inner_with_package<R>(
+    entry: &dyn ReadAt,
+    package_for_ticket: Option<PackageTicketSource<'_, '_>>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    authenticated_ticket: Option<&AuthenticatedTicket<'_>>,
+    ticket_key_file_contents: Option<&[u8]>,
+    require_production_sign1: bool,
+    expected_content_type: Option<u8>,
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    clear_last_nca_open_diagnostic();
     let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
     if let Some(expected) = expected_content_type {
         if decrypted.metadata.content_type != expected {
@@ -399,22 +821,88 @@ fn with_verified_nca_filesystem_inner<R>(
             )
         }
         NcaEncryptionType::AesCtr => {
-            let section_key = if metadata.has_rights_id != 0 {
-                if let Some(ticket) = authenticated_ticket {
-                    let key_file = ticket_key_file_contents
-                        .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
-                    resolve_authenticated_ticket_key(ticket, &metadata.rights_id, key_file)?
-                } else {
-                    let title_keys = title_keys_contents
-                        .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
-                    resolve_title_key(title_keys, &metadata.rights_id)
-                        .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
+            if metadata.has_rights_id != 0 && authenticated_ticket.is_none() {
+                let resolved = resolve_package_title_key_candidates(
+                    package_for_ticket,
+                    &metadata.rights_id,
+                    metadata.proper_key_generation,
+                    prod_keys_contents,
+                    title_keys_contents,
+                )?;
+                let mut attempted_sources = Vec::with_capacity(resolved.candidates.len());
+                let mut last_err: Option<NcaFilesystemOpenError> = None;
+                let mut last_int_fail: Option<NcaSectionIntegrityFailure> = None;
+
+                for (candidate_key, label) in resolved.candidates {
+                    attempted_sources.push(label);
+                    let section_source = NcaCtrSectionSource::from_file_system(
+                        entry,
+                        &candidate_key,
+                        &metadata,
+                        fs_header,
+                        filesystem_index,
+                    )
+                    .map_err(NcaFilesystemOpenError::CtrReader)?;
+                    match verify_nca_section_and_open_pfs0_with_detail(
+                        fs_header,
+                        file_system_info,
+                        entry.len(),
+                        &section_source,
+                        true,
+                    ) {
+                        Ok(verified) => {
+                            if !entry.is_stable() || !section_source.is_stable() {
+                                return Err(NcaFilesystemOpenError::SourceChanged);
+                            }
+                            clear_last_nca_open_diagnostic();
+                            return Ok(consume(
+                                &verified,
+                                metadata,
+                                fs_metadata,
+                                &decrypted.plaintext
+                                    [..crate::nca_header_signature::NCA_MAIN_HEADER_SIZE],
+                            ));
+                        }
+                        Err((err, detail)) => {
+                            last_int_fail = detail;
+                            last_err = Some(NcaFilesystemOpenError::FileSystemHeader(err));
+                            let retryable = matches!(
+                                detail.map(|d| d.error),
+                                Some(ERROR_MASTER_HASH_MISMATCH) | Some(ERROR_DATA_HASH_MISMATCH)
+                            );
+                            if !retryable {
+                                break;
+                            }
+                        }
+                    }
                 }
+
+                LAST_NCA_OPEN_DIAG.with(|slot| {
+                    *slot.borrow_mut() = Some(NcaOpenDiagnostic {
+                        integrity: last_int_fail,
+                        nca_proper_key_gen: metadata.proper_key_generation,
+                        ticket_common_key_id: resolved.ticket_common_key_id,
+                        title_keys_status: resolved.title_keys_status,
+                        attempted_sources,
+                    });
+                });
+                return Err(last_err.unwrap_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey));
+            }
+
+            let section_key = if metadata.has_rights_id != 0 {
+                let ticket = authenticated_ticket.expect("checked above");
+                let key_file = ticket_key_file_contents
+                    .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
+                resolve_authenticated_ticket_key(ticket, &metadata.rights_id, key_file)?
             } else {
+                // Atmosphère spl::smc::GenerateAesKek maps user_generation ->
+                // max(user_generation - 1, pkg1::KeyGeneration_1_0_0), so NCA
+                // proper_key_generation 8 selects key_area_key_application_07.
+                let key_area_key_slot = metadata.proper_key_generation.saturating_sub(1);
                 let key_area_access_key = parse_key_area_access_key_safe(
                     prod_keys_contents,
                     metadata.key_index,
-                    metadata.proper_key_generation,
+                    key_area_key_slot,
                 )
                 .map_err(NcaFilesystemOpenError::KeyAreaAccessKeyParse)?;
 
@@ -422,11 +910,8 @@ fn with_verified_nca_filesystem_inner<R>(
                     .plaintext
                     .get(0x300..0x400)
                     .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
-                decrypt_aes_ctr_key(
-                    encrypted_key_area,
-                    key_area_access_key.as_bytes(),
-                )
-                .map_err(NcaFilesystemOpenError::KeyAreaUnwrap)?
+                decrypt_aes_ctr_key(encrypted_key_area, key_area_access_key.as_bytes())
+                    .map_err(NcaFilesystemOpenError::KeyAreaUnwrap)?
             };
 
             let section_source = NcaCtrSectionSource::from_file_system(
@@ -876,7 +1361,8 @@ mod tests {
         }
         output.push('\n');
         if include_key_area {
-            output.push_str("key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n");
+            // make_nca sets key_generation_2 = 3 -> pkg1 key slot 02.
+            output.push_str("key_area_key_application_02 = 000102030405060708090a0b0c0d0e0f\n");
         }
         output
     }

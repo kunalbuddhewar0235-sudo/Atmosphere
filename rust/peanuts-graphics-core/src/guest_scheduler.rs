@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::a64_block_cache::{A64BlockCache, BasicBlockCacheStats};
 use crate::a64_cpu::{A64Cpu, CpuExit};
 use crate::guest_process::{
     GuestProcessError, GuestProcessSession, GuestProcessState, GuestThreadStartError,
@@ -114,6 +115,7 @@ pub struct GuestRoundRobinScheduler {
     ready: VecDeque<QueueEntry>,
     active: BTreeMap<u64, ActiveEntry>,
     cpus: BTreeMap<u64, (u64, A64Cpu)>,
+    block_cache: A64BlockCache,
     next_ticket: u64,
     observed_lifecycle_generation: u64,
     last_running_thread: Option<(u64, u64)>,
@@ -131,10 +133,16 @@ impl GuestRoundRobinScheduler {
             ready: VecDeque::new(),
             active: BTreeMap::new(),
             cpus: BTreeMap::new(),
+            block_cache: A64BlockCache::new(),
             next_ticket: 1,
             observed_lifecycle_generation: 0,
             last_running_thread: None,
         }
+    }
+
+    /// Return live basic-block cache and ARM64 JIT telemetry counters.
+    pub fn block_cache_stats(&self) -> BasicBlockCacheStats {
+        self.block_cache.stats()
     }
 
     /// Admit exactly one Ready thread at the FIFO tail.
@@ -560,7 +568,9 @@ impl GuestRoundRobinScheduler {
                         false,
                     );
                 };
-                let exit = cpu_entry.1.run_slice(memory, instruction_budget);
+                let exit = self
+                    .block_cache
+                    .run_slice(&mut cpu_entry.1, memory, instruction_budget);
                 (cpu_entry.1.state.clone(), exit)
             };
 
@@ -1301,6 +1311,7 @@ impl GuestRoundRobinScheduler {
         self.ready.clear();
         self.active.clear();
         self.cpus.clear();
+        self.block_cache.clear();
         self.last_running_thread = None;
     }
 
