@@ -489,8 +489,20 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             self.backend.invalidate_cpu_reads(&record.backing, offset, size)
                 .map_err(GpuMemoryError::Backend)?;
         }
-        insert_dirty_range(&mut record.dirty_cpu_ranges, range);
-        insert_dirty_range(&mut record.invalid_cpu_ranges, range);
+        let mut staged_dirty = Vec::new();
+        staged_dirty.try_reserve_exact(record.dirty_cpu_ranges.len().saturating_add(1))
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        staged_dirty.extend_from_slice(&record.dirty_cpu_ranges);
+        insert_dirty_range(&mut staged_dirty, range)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        let mut staged_invalid = Vec::new();
+        staged_invalid.try_reserve_exact(record.invalid_cpu_ranges.len().saturating_add(1))
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        staged_invalid.extend_from_slice(&record.invalid_cpu_ranges);
+        insert_dirty_range(&mut staged_invalid, range)
+            .map_err(|_| GpuMemoryError::MetadataAllocationFailure)?;
+        record.dirty_cpu_ranges = staged_dirty;
+        record.invalid_cpu_ranges = staged_invalid;
         match self.backend.cpu_write_with(&record.backing, offset, size, writer) {
             Ok(Ok(())) => {
                 subtract_dirty_range(&mut record.invalid_cpu_ranges, range)
@@ -660,51 +672,64 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
     /// Publish GPU-write serials only after the Vulkan queue accepts the work.
     pub fn commit_submission(&self, serial: u64) -> Result<(), GpuMemoryError<B::Error>> {
         let mut state = self.lock();
-        let record = state.submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?;
-        if record.committed { return Err(GpuMemoryError::SubmissionAlreadyCommitted); }
-        let writes = record.gpu_write_resource_ids.clone();
-        let tracker_status = self.submission_tracker.commit(serial);
-        if tracker_status != crate::submission_tracker::STATUS_OK {
-            return Err(GpuMemoryError::SubmissionTracker(tracker_status));
-        }
-        let used_ids = state.submissions.get(&serial)
-            .ok_or(GpuMemoryError::SubmissionNotFound)?.resource_ids.clone();
-        for id in &used_ids {
-            if let Some(allocation) = state.allocations.get_mut(id) {
-                let _ = self.vram.touch(allocation.accounting_id, serial);
+        {
+            let (allocations, submissions) = (&mut state.allocations, &mut state.submissions);
+            let record = submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?;
+            if record.committed {
+                return Err(GpuMemoryError::SubmissionAlreadyCommitted);
+            }
+            let tracker_status = self.submission_tracker.commit(serial);
+            if tracker_status != crate::submission_tracker::STATUS_OK {
+                return Err(GpuMemoryError::SubmissionTracker(tracker_status));
+            }
+            for id in &record.resource_ids {
+                if let Some(allocation) = allocations.get_mut(id) {
+                    let _ = self.vram.touch(allocation.accounting_id, serial);
+                }
+            }
+            for id in &record.gpu_write_resource_ids {
+                if let Some(allocation) = allocations.get_mut(id) {
+                    allocation.pending_gpu_write_serials.remove(&serial);
+                    allocation.last_gpu_write_serial = allocation.last_gpu_write_serial.max(serial);
+                }
+            }
+            if let Some(record) = submissions.get_mut(&serial) {
+                record.committed = true;
             }
         }
-        for id in &writes {
-            if let Some(allocation) = state.allocations.get_mut(id) {
-                allocation.pending_gpu_write_serials.remove(&serial);
-                allocation.last_gpu_write_serial = allocation.last_gpu_write_serial.max(serial);
-            }
-        }
-        if let Some(record) = state.submissions.get_mut(&serial) { record.committed = true; }
         Ok(())
     }
 
     /// Cancel a prepared (not submitted) workload and release its resource pins.
     pub fn cancel_submission(&self, serial: u64) -> Result<u64, GpuMemoryError<B::Error>> {
         let mut state = self.lock();
-        let record = state.submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?;
-        if record.committed { return Err(GpuMemoryError::SubmissionAlreadyCommitted); }
-        let watermark = self.submission_tracker.cancel(serial).map_err(GpuMemoryError::SubmissionTracker)?;
-        let ids = record.resource_ids.clone();
-        let write_ids = record.gpu_write_resource_ids.clone();
-        let unpin = self.resource_registry.unpin_many(&ids, PIN_KIND_IN_FLIGHT);
-        if unpin != crate::resource_registry::STATUS_OK { return Err(GpuMemoryError::ResourceRegistry(unpin)); }
-        for id in &ids {
-            if let Some(allocation) = state.allocations.get_mut(id) {
-                allocation.pending_gpu_access_serials.remove(&serial);
+        let watermark;
+        {
+            let (allocations, submissions) = (&mut state.allocations, &mut state.submissions);
+            let record = submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?;
+            if record.committed {
+                return Err(GpuMemoryError::SubmissionAlreadyCommitted);
             }
-        }
-        for id in &write_ids {
-            if let Some(allocation) = state.allocations.get_mut(id) {
-                allocation.pending_gpu_write_serials.remove(&serial);
+            watermark = self.submission_tracker.cancel(serial)
+                .map_err(GpuMemoryError::SubmissionTracker)?;
+            let unpin = self.resource_registry.unpin_many(
+                &record.resource_ids, PIN_KIND_IN_FLIGHT,
+            );
+            if unpin != crate::resource_registry::STATUS_OK {
+                return Err(GpuMemoryError::ResourceRegistry(unpin));
             }
+            for id in &record.resource_ids {
+                if let Some(allocation) = allocations.get_mut(id) {
+                    allocation.pending_gpu_access_serials.remove(&serial);
+                }
+            }
+            for id in &record.gpu_write_resource_ids {
+                if let Some(allocation) = allocations.get_mut(id) {
+                    allocation.pending_gpu_write_serials.remove(&serial);
+                }
+            }
+            submissions.remove(&serial);
         }
-        state.submissions.remove(&serial);
         self.retire_completed_submissions(&mut state, watermark)?;
         Ok(watermark)
     }
@@ -764,19 +789,31 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         state: &mut ManagerState<B::Backing>,
         watermark: u64,
     ) -> Result<(), GpuMemoryError<B::Error>> {
-        let completed: Vec<u64> = state.submissions.iter()
-            .filter_map(|(&serial, record)| (record.committed && serial <= watermark).then_some(serial))
-            .collect();
-        for serial in completed {
-            let ids = state.submissions.get(&serial).ok_or(GpuMemoryError::SubmissionNotFound)?.resource_ids.clone();
-            let status = self.resource_registry.unpin_many(&ids, PIN_KIND_IN_FLIGHT);
-            if status != crate::resource_registry::STATUS_OK { return Err(GpuMemoryError::ResourceRegistry(status)); }
-            for id in &ids {
-                if let Some(allocation) = state.allocations.get_mut(id) {
-                    allocation.pending_gpu_access_serials.remove(&serial);
+        // Retire one eligible entry at a time so fence completion never needs
+        // temporary serial or resource-ID vectors.
+        loop {
+            let Some(serial) = state.submissions.iter().find_map(|(&serial, record)| {
+                (record.committed && serial <= watermark).then_some(serial)
+            }) else {
+                break;
+            };
+            {
+                let (allocations, submissions) = (&mut state.allocations, &mut state.submissions);
+                let record = submissions.get(&serial)
+                    .ok_or(GpuMemoryError::SubmissionNotFound)?;
+                let status = self.resource_registry.unpin_many(
+                    &record.resource_ids, PIN_KIND_IN_FLIGHT,
+                );
+                if status != crate::resource_registry::STATUS_OK {
+                    return Err(GpuMemoryError::ResourceRegistry(status));
                 }
+                for id in &record.resource_ids {
+                    if let Some(allocation) = allocations.get_mut(id) {
+                        allocation.pending_gpu_access_serials.remove(&serial);
+                    }
+                }
+                submissions.remove(&serial);
             }
-            state.submissions.remove(&serial);
         }
         Ok(())
     }
