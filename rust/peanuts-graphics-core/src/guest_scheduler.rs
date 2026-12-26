@@ -1717,7 +1717,6 @@ mod tests {
         );
         // The calling main thread is re-queued; the rejected child is not.
         assert_eq!(scheduler.pending_thread_count(), 1);
-        drop(runtime);
         assert_eq!(resources.processor_slots_in_use(), 1);
         assert_eq!(resources.thread_local_region_count(), 1);
     }
@@ -1753,7 +1752,6 @@ mod tests {
         );
         assert_eq!(exit.disposition, GuestSchedulerDisposition::ThreadExited);
         assert_eq!(exit.thread_id, child_id);
-        drop(runtime);
         let record = process.thread(child_id).unwrap();
         assert_eq!(record.state, GuestThreadState::Exited);
         assert_eq!(record.processor_slot, None);
@@ -1793,7 +1791,6 @@ mod tests {
         );
         assert_eq!(step.disposition, GuestSchedulerDisposition::QueueAdmissionFailed);
         assert_eq!(process.state(), GuestProcessState::Stopped);
-        drop(runtime);
         let record = process.thread(child_id).unwrap();
         assert_eq!(record.state, GuestThreadState::Exited);
         assert_eq!(record.processor_slot, None);
@@ -1829,7 +1826,6 @@ mod tests {
         let step = scheduler.run_next_slice_with_thread_services(
             &mut process, 1, &dispatcher, &mut thread_services,
         );
-        drop(thread_services);
 
         assert_eq!(step.disposition, GuestSchedulerDisposition::ServiceHandled);
         assert_eq!(step.thread_id, 1);
@@ -1896,7 +1892,6 @@ mod tests {
         let invalid_priority = runtime.dispatch_create_thread(&mut process, &mut context);
         assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidPriority as u64);
         assert_eq!(invalid_priority.disposition, GuestSvcDisposition::Handled);
-        drop(runtime);
         assert_eq!(resources.processor_slots_in_use(), 0);
     }
 
@@ -1931,7 +1926,6 @@ mod tests {
         assert_eq!(invalid_priority.disposition, GuestSvcDisposition::Handled);
         assert_eq!(process.thread_count(), 1);
 
-        drop(runtime);
         assert_eq!(resources.processor_slots_in_use(), 0);
         assert_eq!(resources.thread_local_region_count(), 0);
     }
@@ -1954,7 +1948,6 @@ mod tests {
         };
 
         let result = runtime.dispatch_create_thread(&mut process, &mut context);
-        drop(runtime);
         assert_eq!(result.disposition, GuestSvcDisposition::Handled);
         assert_eq!(context.x[0], HorizonThreadSvcResult::InvalidPointer as u64);
         assert_eq!(process.thread(2), None);
