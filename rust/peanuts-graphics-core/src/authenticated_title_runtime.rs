@@ -1209,6 +1209,30 @@ impl AuthenticatedTitleRuntime {
         Ok(())
     }
 
+    /// Authenticated identity of the running Program, used to bind
+    /// subsequently imported DLC packages to the live title.
+    pub fn base_application_id(&self) -> Result<u64, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.authenticated_program_id(&self.token)
+            .map_err(AuthenticatedTitleRuntimeError::Process)
+    }
+
+    /// Attach one already-authenticated DLC reader to the live title's
+    /// isolated AOC namespace and publish its CNMT-derived AOC index.
+    pub fn attach_verified_dlc_reader(
+        &mut self,
+        dlc_index: u32,
+        reader: std::sync::Arc<crate::romfs::RomFsReader>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.attach_verified_dlc_reader(&self.token, dlc_index, reader)?;
+        Ok(())
+    }
+
     pub fn attach_romfs(
         &mut self,
         source: std::sync::Arc<dyn crate::romfs::RomFsSource>,
