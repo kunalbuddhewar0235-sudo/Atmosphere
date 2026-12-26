@@ -162,7 +162,6 @@ pub const fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::maxwell_guest_shader_program::shader_stage_from_maxwell_id;
     use crate::maxwell_shader_state::{
         apply_one, MaxwellShaderProgramRegion,
         APPLY_RECOGNIZED,
