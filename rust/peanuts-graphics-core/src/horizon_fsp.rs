@@ -104,28 +104,32 @@ impl FspServiceState {
         dlc_index: u32,
         reader: Arc<RomFsReader>,
     ) -> Result<(), u64> {
-        match self.romfs.as_mut() {
-            Some(MountedFileSystem::Composed(mounted)) => {
-                mounted.attach_verified_dlc_reader(dlc_index, reader)
-                    .map_err(map_layered_error)?;
-            }
-            Some(MountedFileSystem::RomFs(base_reader)) => {
-                // A base-only title is promoted to the same composed mount used
-                // by update titles. Existing base reads remain equivalent; DLC
-                // stays in its separate indexed namespace.
-                let mounted = MountedTitleFileSystem::new(
-                    base_title_id,
-                    Arc::new(base_reader.clone()),
-                    None,
-                    Vec::new(),
-                    vec![(dlc_index, reader)],
-                ).map_err(map_layered_error)?;
-                self.romfs = Some(MountedFileSystem::Composed(mounted));
-                self.open_files.fill_with(|| None);
-            }
+        let base_only_reader = match self.romfs.as_ref() {
+            Some(MountedFileSystem::RomFs(base_reader)) => Some(base_reader.clone()),
+            Some(MountedFileSystem::Composed(_)) => None,
             None => return Err(RESULT_FS_TARGET_NOT_FOUND),
+        };
+        if let Some(base_reader) = base_only_reader {
+            // A base-only title is promoted to the same composed mount used by
+            // update titles. Existing base reads remain equivalent; DLC stays
+            // in its separate indexed namespace.
+            let mounted = MountedTitleFileSystem::new(
+                base_title_id,
+                Arc::new(base_reader),
+                None,
+                Vec::new(),
+                vec![(dlc_index, reader)],
+            ).map_err(map_layered_error)?;
+            self.romfs = Some(MountedFileSystem::Composed(mounted));
+            self.open_files.fill_with(|| None);
+            return Ok(());
         }
-        Ok(())
+
+        let Some(MountedFileSystem::Composed(mounted)) = self.romfs.as_mut() else {
+            return Err(RESULT_FS_TARGET_NOT_FOUND);
+        };
+        mounted.attach_verified_dlc_reader(dlc_index, reader)
+            .map_err(map_layered_error)
     }
 
     pub fn has_romfs(&self) -> bool {
