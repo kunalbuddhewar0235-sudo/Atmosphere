@@ -1138,6 +1138,8 @@ pub fn compute_pipeline_cache_key_full(
     )
 }
 
+// Cache identity intentionally enumerates every independent shader and fixed-function input.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_pipeline_cache_key_full_with_formats(
     compatibility_key: u64,
     color_formats: &[vk::Format],
