@@ -29,6 +29,9 @@ pub const SYSTEM_POOL_LIMIT_BYTES: u64 = 48 * 1024 * 1024;
 pub const SYSTEM_CORE_TARGET_BYTES: u64 = 12 * 1024 * 1024;
 pub const SYSTEM_MOD_ASSET_HEAP_BYTES: u64 = 32 * 1024 * 1024;
 pub const SYSTEM_METADATA_RESERVE_BYTES: u64 = 4 * 1024 * 1024;
+/// Split dynamic resident Application backing between guest CPU pages and Vulkan
+/// staging/device resources. Both share the same host-available budget.
+pub const APPLICATION_GPU_BACKING_SHARE_PERCENT: u64 = 50;
 pub const TEMPORARY_BORROW_LIMIT_BYTES: u64 = 10 * 1024 * 1024;
 
 pub const POOL_PLAN_FLAG_LOW_MEMORY: u32 = 1 << 0;
@@ -74,6 +77,25 @@ pub struct MemoryPoolPlan {
     pub temporary_borrow_limit_bytes: u64,
     pub guest_dram_limit_bytes: u64,
     pub flags: u32,
+}
+
+/// Compute the share of the resident Application budget available to Vulkan
+/// backing. This is a host-RAM policy, not the Switch guest GPU VA limit.
+pub fn application_gpu_backing_limit_bytes(plan: MemoryPoolPlan) -> u64 {
+    if plan.status != MemoryPoolPlanStatus::Ready.code() {
+        return 0;
+    }
+    let requested = plan.application_pool_limit_bytes
+        .saturating_mul(APPLICATION_GPU_BACKING_SHARE_PERCENT)
+        / 100;
+    requested - (requested % MEMORY_POOL_PAGE_SIZE)
+}
+
+/// Compute the matching resident allowance for CPU-backed guest pages. The
+/// CPU and GPU shares always sum to the dynamic Application backing envelope.
+pub fn application_cpu_backing_limit_bytes(plan: MemoryPoolPlan) -> u64 {
+    plan.application_pool_limit_bytes
+        .saturating_sub(application_gpu_backing_limit_bytes(plan))
 }
 
 /// Calculate the three-pool limits from a fresh Android memory observation.
@@ -482,6 +504,7 @@ pub fn abi_self_check() -> bool {
         && SYSTEM_CORE_TARGET_BYTES + SYSTEM_MOD_ASSET_HEAP_BYTES
             + SYSTEM_METADATA_RESERVE_BYTES == SYSTEM_POOL_LIMIT_BYTES
         && TEMPORARY_BORROW_LIMIT_BYTES == 10 * 1024 * 1024
+        && APPLICATION_GPU_BACKING_SHARE_PERCENT == 50
 }
 
 #[cfg(test)]
@@ -715,6 +738,28 @@ mod tests {
         borrowed.release();
         assert_eq!(pools.snapshot().total_temporary_borrowed_bytes, 0);
         assert_eq!(pools.snapshot().system.used_bytes, 0);
+    }
+
+    #[test]
+    fn cpu_and_gpu_resident_shares_never_exceed_the_dynamic_application_envelope() {
+        let plan = calculate_memory_pool_plan(
+            sample(8 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024),
+            true,
+        );
+        assert_eq!(plan.status, 0);
+        let cpu = application_cpu_backing_limit_bytes(plan);
+        let gpu = application_gpu_backing_limit_bytes(plan);
+        assert_eq!(cpu + gpu, plan.application_pool_limit_bytes);
+        assert_eq!(cpu % MEMORY_POOL_PAGE_SIZE, 0);
+        assert_eq!(gpu % MEMORY_POOL_PAGE_SIZE, 0);
+        assert!(cpu > 0 && gpu > 0);
+    }
+
+    #[test]
+    fn failed_memory_sample_produces_no_gpu_backing_allowance() {
+        let plan = calculate_memory_pool_plan(sample(0, 0), true);
+        assert_eq!(application_gpu_backing_limit_bytes(plan), 0);
+        assert_eq!(application_cpu_backing_limit_bytes(plan), 0);
     }
 
     #[test]
