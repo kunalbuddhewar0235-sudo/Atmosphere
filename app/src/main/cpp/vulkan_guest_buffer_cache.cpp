@@ -24,7 +24,8 @@ GuestBufferCache::GuestBufferCache(
       completedSerialState_(std::make_shared<std::atomic<uint64_t>>(0)),
       maxBytes_(maxBytes) {
     if (instance_ == VK_NULL_HANDLE || physicalDevice_ == VK_NULL_HANDLE ||
-        device_ == VK_NULL_HANDLE || maxBytes_ == 0) {
+        device_ == VK_NULL_HANDLE || maxBytes_ == 0 ||
+        maxBytes_ > kSwitchGuestDramLimitBytes) {
         deviceLifetime_->rustMemoryStatus = -1;
         return;
     }
@@ -243,7 +244,8 @@ bool GuestBufferCache::preflightUploadAllocation(
 
 bool GuestBufferCache::ensureRustMemoryContextLocked() {
     if (instance_ == VK_NULL_HANDLE || physicalDevice_ == VK_NULL_HANDLE ||
-        device_ == VK_NULL_HANDLE) return false;
+        device_ == VK_NULL_HANDLE || maxBytes_ == 0 ||
+        maxBytes_ > kSwitchGuestDramLimitBytes) return false;
     std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
     if (!deviceLifetime_->alive) return false;
     if (deviceLifetime_->rustMemoryContext != nullptr) return true;
