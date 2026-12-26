@@ -410,14 +410,23 @@ impl MemoryPoolManager {
 
     /// Lower or raise the Application ceiling without invalidating live pages.
     pub fn set_application_limit(&self, requested_bytes: u64) -> Result<MemoryPoolSnapshot, MemoryPoolError> {
-        if !(MINIMUM_APPLICATION_POOL_BYTES..=SWITCH_APPLICATION_POOL_LIMIT_BYTES)
-            .contains(&requested_bytes)
+        // Zero is the explicit "recompute from current pressure" request used
+        // by the live guest-memory owner. It may shrink the resident budget, but
+        // never below the minimum backing envelope or currently committed pages.
+        if requested_bytes != 0
+            && !(MINIMUM_APPLICATION_POOL_BYTES..=SWITCH_APPLICATION_POOL_LIMIT_BYTES)
+                .contains(&requested_bytes)
         {
             return Err(MemoryPoolError::InvalidConfiguration);
         }
         let mut state = self.lock();
         let index = MemoryPoolKind::Application.index();
-        state.limits[index] = requested_bytes.max(state.used[index]).max(MINIMUM_APPLICATION_POOL_BYTES);
+        let requested = if requested_bytes == 0 {
+            MINIMUM_APPLICATION_POOL_BYTES
+        } else {
+            requested_bytes
+        };
+        state.limits[index] = requested.max(state.used[index]).max(MINIMUM_APPLICATION_POOL_BYTES);
         Ok(state.snapshot())
     }
     /// Change limits after a new Android sample. Existing leases are never
