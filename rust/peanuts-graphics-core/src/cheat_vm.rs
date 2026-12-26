@@ -751,7 +751,10 @@ fn build_control_flow(
 
     for (index, instruction) in program.iter().enumerate() {
         match *instruction {
-            Instruction::BeginConditional { .. } | Instruction::BeginKeypressConditional { .. } => {
+            Instruction::BeginConditional { .. }
+            | Instruction::BeginKeypressConditional { .. }
+            | Instruction::BeginExtendedKeypressConditional { .. }
+            | Instruction::BeginRegisterConditional { .. } => {
                 conditional_stack.push((index, None));
             }
             Instruction::EndConditional { is_else: true } => {
