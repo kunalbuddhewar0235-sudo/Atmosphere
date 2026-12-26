@@ -77,6 +77,7 @@ pub enum NcaRomFsError {
     UnsupportedHashType(u8),
     UnsupportedEncryption(u8),
     UnsupportedStorageTransform,
+    Bktr(crate::bktr::BktrError),
     InvalidIvfcHeader,
     SectionRangeInvalid,
     RightsIdRequiresTitleKey,
