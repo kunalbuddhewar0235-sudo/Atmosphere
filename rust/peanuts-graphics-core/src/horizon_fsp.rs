@@ -209,3 +209,60 @@ pub const fn abi_self_check() -> bool {
         && ISTORAGE_CMD_READ == 0
         && ISTORAGE_CMD_GET_SIZE == 4
 }
+
+
+#[cfg(test)]
+mod mounted_title_tests {
+    use super::*;
+    use crate::mounted_title_fs::MountedTitleFileSystem;
+    use crate::romfs::build_test_romfs;
+
+    fn reader(files: &[(&str, &[u8])]) -> Arc<RomFsReader> {
+        Arc::new(RomFsReader::open(Arc::new(build_test_romfs(files))).unwrap())
+    }
+
+    fn read_all(fsp: &FspServiceState, slot: usize) -> Vec<u8> {
+        let mut output = vec![0; fsp.file_size(slot).unwrap() as usize];
+        let count = fsp.read_file(slot, 0, &mut output).unwrap() as usize;
+        output.truncate(count);
+        output
+    }
+
+    #[test]
+    fn fsp_guest_file_access_uses_mod_update_base_mount_precedence() {
+        let base = reader(&[
+            ("shared.bin", b"base"),
+            ("base-only.bin", b"base-data"),
+        ]);
+        let update = reader(&[
+            ("shared.bin", b"update"),
+            ("update-only.bin", b"update-data"),
+        ]);
+        let user_mod = reader(&[("shared.bin", b"mod")]);
+        let mounted = MountedTitleFileSystem::new(
+            0x0100_0000_0000_0000,
+            base,
+            Some(update),
+            vec![user_mod],
+            vec![],
+        ).unwrap();
+
+        let mut fsp = FspServiceState::new();
+        fsp.attach_mounted_title_filesystem(mounted);
+
+        let shared = fsp.open_file("shared.bin").unwrap();
+        assert_eq!(read_all(&fsp, shared), b"mod");
+        fsp.close_file(shared);
+
+        let update_only = fsp.open_file("update-only.bin").unwrap();
+        assert_eq!(read_all(&fsp, update_only), b"update-data");
+        fsp.close_file(update_only);
+
+        let base_only = fsp.open_file("base-only.bin").unwrap();
+        assert_eq!(read_all(&fsp, base_only), b"base-data");
+        fsp.close_file(base_only);
+
+        assert_eq!(fsp.entry_type("shared.bin"), Ok(RomFsEntryType::File));
+        assert_eq!(fsp.open_file("not-installed.bin"), Err(RESULT_FS_PATH_NOT_FOUND));
+    }
+}
