@@ -380,10 +380,10 @@ pub(crate) fn try_execute_simd_lse(
                 .v
                 .write_raw(vd, 0)
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
-            for l in 0..lanes {
+            for (l, lane) in out_lanes.iter().copied().enumerate().take(lanes) {
                 cpu.state
                     .v
-                    .write_lane(vd, elem_bits, l, out_lanes[l])
+                    .write_lane(vd, elem_bits, l, lane)
                     .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
             }
             cpu.state.pc = next_pc;
@@ -414,8 +414,8 @@ pub(crate) fn try_execute_simd_lse(
             let vn = ((instruction >> 5) & 0x1F) as usize;
             let vd = (instruction & 0x1F) as usize;
             let mut src = [0u128; 16];
-            for l in 0..lanes {
-                src[l] = cpu
+            for (l, lane) in src.iter_mut().enumerate().take(lanes) {
+                *lane = cpu
                     .state
                     .v
                     .read_lane(vn, elem_bits, l)
@@ -606,8 +606,8 @@ pub(crate) fn try_execute_simd_lse(
         let vn = ((instruction >> 5) & 0x1F) as usize;
         let vd = (instruction & 0x1F) as usize;
         let mut a = [0u128; 16];
-        for l in 0..lanes {
-            a[l] = cpu
+        for (l, lane) in a.iter_mut().enumerate().take(lanes) {
+            *lane = cpu
                 .state
                 .v
                 .read_lane(vn, elem_bits, l)
@@ -617,8 +617,8 @@ pub(crate) fn try_execute_simd_lse(
             .v
             .write_raw(vd, 0)
             .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
-        for l in 0..lanes {
-            let s = lane_signed(a[l], elem_bits);
+        for (l, lane) in a.iter().copied().enumerate().take(lanes) {
+            let s = lane_signed(lane, elem_bits);
             let hit = match cmp_zero {
                 0x0E20_8800 => s > 0,
                 0x0E20_9800 => s == 0,
@@ -762,10 +762,10 @@ pub(crate) fn try_execute_simd_lse(
             .v
             .write_raw(vd, 0)
             .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
-        for l in 0..lanes {
+        for (l, result) in results.iter().copied().enumerate().take(lanes) {
             cpu.state
                 .v
-                .write_lane(vd, elem_bits, l, u128::from(results[l]))
+                .write_lane(vd, elem_bits, l, u128::from(result))
                 .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
         }
         cpu.state.fpsr |= fpsr_add;
@@ -787,8 +787,8 @@ pub(crate) fn try_execute_simd_lse(
         let vn = ((instruction >> 5) & 0x1F) as usize;
         let vd = (instruction & 0x1F) as usize;
         let mut src = [0u128; 4];
-        for l in 0..lanes {
-            src[l] = cpu
+        for (l, lane) in src.iter_mut().enumerate().take(lanes) {
+            *lane = cpu
                 .state
                 .v
                 .read_lane(vn, elem_bits, l)
@@ -798,11 +798,11 @@ pub(crate) fn try_execute_simd_lse(
             .v
             .write_raw(vd, 0)
             .map_err(|_| CpuFault::UnsupportedInstruction(instruction))?;
-        for l in 0..lanes {
+        for (l, source) in src.iter().copied().enumerate().take(lanes) {
             let v = if fp_unary == 0x2EA0_F800 {
-                src[l] ^ sign_bit
+                source ^ sign_bit
             } else {
-                src[l] & !sign_bit
+                source & !sign_bit
             };
             cpu.state
                 .v
