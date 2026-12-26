@@ -172,7 +172,6 @@ fn validate_sm53_fadd_compute_abi(
                 {
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
-                }
             }
             SPIRV_OP_TYPE_INT => {
                 if operands.len() != 3 {
