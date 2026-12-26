@@ -5,6 +5,13 @@
 //! CNMT/NCA records, never from these strings or filenames.
 
 use crate::romfs::{RomFsError, RomFsReader};
+use crate::{
+    cnmt_catalog::VerifiedPackageCatalog,
+    cnmt_title_loader::VerifiedCnmt,
+    nca_romfs::NcaRomFsError,
+    package::{pfs0::Pfs0Archive, ReadAt},
+};
+use std::sync::Arc;
 use crate::sha256::Sha256;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -86,6 +93,8 @@ pub enum NacpError {
     InvalidIconFormat,
     MissingIcon,
     CacheIo,
+    NcaRomFs(NcaRomFsError),
+    MissingControlRomFs,
 }
 
 fn read_c_string(bytes: &[u8]) -> Result<String, NacpError> {
@@ -183,6 +192,75 @@ pub fn extract_control_metadata(
         }
     }
     Err(NacpError::MissingIcon)
+}
+
+
+/// Complete display-metadata result extracted from a Control NCA whose
+/// CNMT identity, NCA header Sign1 and RomFS IVFC tree were authenticated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedControlLibraryMetadata {
+    pub title_id: u64,
+    pub title_version: u32,
+    pub title: String,
+    pub publisher: String,
+    pub display_version: String,
+    pub language: NacpLanguage,
+    pub icon_bytes: Vec<u8>,
+}
+
+/// CNMT ContentType::Control and NCA ContentType::Control use different enums.
+pub const CNMT_CONTENT_TYPE_CONTROL: u8 = 3;
+pub const NCA_CONTENT_TYPE_CONTROL: u8 = 2;
+
+/// Connect the authenticated package -> Control NCA -> IVFC RomFS -> NACP
+/// and icon pipeline. The content ID is matched against the verified CNMT and
+/// package catalog; it is never inferred from a filename. The optional cache
+/// uses the authenticated base title ID and CNMT version as its identity.
+pub fn extract_control_library_metadata_from_verified_package(
+    source: Arc<dyn ReadAt + Send + Sync>,
+    archive: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    control_content_id: &[u8; 16],
+    language_preferences: &[NacpLanguage],
+    icon_cache_root: Option<&Path>,
+) -> Result<ExtractedControlLibraryMetadata, NacpError> {
+    let romfs_source = crate::nca_romfs::open_cnmt_content_romfs_from_owned_package(
+        source,
+        archive,
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        control_content_id,
+        CNMT_CONTENT_TYPE_CONTROL,
+        NCA_CONTENT_TYPE_CONTROL,
+    )
+    .map_err(NacpError::NcaRomFs)?
+    .ok_or(NacpError::MissingControlRomFs)?;
+    let reader = RomFsReader::open(romfs_source).map_err(NacpError::RomFs)?;
+    let (metadata, language, icon_bytes) = extract_control_metadata(&reader, language_preferences)?;
+    let localized = metadata.languages.iter()
+        .find(|entry| entry.language == language)
+        .ok_or(NacpError::NoUsableLanguage)?;
+
+    let title_id = cnmt.summary().title_id;
+    let title_version = cnmt.summary().version;
+    if let Some(root) = icon_cache_root {
+        store_cached_icon(root, title_id, title_version, language, &icon_bytes)?;
+    }
+
+    Ok(ExtractedControlLibraryMetadata {
+        title_id,
+        title_version,
+        title: localized.title.clone(),
+        publisher: localized.publisher.clone(),
+        display_version: metadata.display_version,
+        language,
+        icon_bytes,
+    })
 }
 
 fn is_supported_icon(bytes: &[u8]) -> bool {
