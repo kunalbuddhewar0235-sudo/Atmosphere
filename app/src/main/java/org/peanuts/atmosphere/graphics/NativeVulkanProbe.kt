@@ -25,6 +25,7 @@ object NativeVulkanProbe {
         describeLoadFailure(error)
     }
     val isLoaded: Boolean get() = loadFailure == null
+    external fun setCurrentThreadCpuAffinity(cpuMask: Long): Boolean
     external fun query(): String
     // driverDirectory must be app-private internal storage and contain libvulkan_freedreno.so.
     // hookDirectory must be ApplicationInfo.nativeLibraryDir.

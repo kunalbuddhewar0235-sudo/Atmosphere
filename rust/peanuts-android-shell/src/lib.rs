@@ -94,6 +94,108 @@ static SHELL_MEMORY_THRESHOLD_BYTES: AtomicU64 = AtomicU64::new(0);
 static SHELL_MEMORY_LOW: AtomicBool = AtomicBool::new(false);
 static SHELL_MEMORY_LOW_RAM_DEVICE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "android")]
+fn parse_cpu_list_mask(cpu_list: &str) -> u64 {
+    let mut mask = 0u64;
+    for segment in cpu_list.trim().split(',') {
+        let mut bounds = segment.trim().splitn(2, '-');
+        let Some(start) = bounds.next().and_then(|v| v.parse::<usize>().ok()) else {
+            continue;
+        };
+        let end = bounds
+            .next()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(start);
+        for cpu in start..=end.min(63) {
+            if cpu < 64 {
+                mask |= 1u64 << cpu;
+            }
+        }
+    }
+    mask
+}
+
+#[cfg(target_os = "android")]
+fn android_cpu_capacity_masks() -> Option<(u64, u64)> {
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").ok()?;
+    let online_mask = parse_cpu_list_mask(&online);
+    if online_mask == 0 {
+        return None;
+    }
+    let allowed = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines()
+                .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+                .map(parse_cpu_list_mask)
+        })
+        .unwrap_or(u64::MAX);
+    let eligible = online_mask & allowed;
+    let mut capacities = Vec::<(usize, u64)>::new();
+    for cpu in 0..64 {
+        if eligible & (1u64 << cpu) == 0 {
+            continue;
+        }
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+        let capacity = std::fs::read_to_string(path).ok()?
+            .trim().parse::<u64>().ok()?;
+        capacities.push((cpu, capacity));
+    }
+    if capacities.len() < 2 {
+        return None;
+    }
+    let mut ordered = capacities.iter().map(|(_, capacity)| *capacity).collect::<Vec<_>>();
+    ordered.sort_unstable();
+    let median = ordered[ordered.len() / 2];
+    let mut efficiency = 0u64;
+    let mut performance = 0u64;
+    for (cpu, capacity) in capacities {
+        if capacity < median {
+            efficiency |= 1u64 << cpu;
+        } else {
+            performance |= 1u64 << cpu;
+        }
+    }
+    if efficiency == 0 || performance == 0 {
+        return None;
+    }
+    Some((efficiency, performance))
+}
+
+#[cfg(target_os = "android")]
+fn set_current_thread_cpu_mask(mask: u64) -> bool {
+    if mask == 0 {
+        return false;
+    }
+    #[repr(C, align(8))]
+    struct CpuSet {
+        bits: [u64; 16],
+    }
+    let mut set = CpuSet { bits: [0; 16] };
+    set.bits[0] = mask;
+    unsafe extern "C" {
+        fn sched_setaffinity(
+            pid: core::ffi::c_int,
+            cpusetsize: usize,
+            mask: *const core::ffi::c_void,
+        ) -> core::ffi::c_int;
+    }
+    unsafe {
+        sched_setaffinity(
+            0,
+            core::mem::size_of::<CpuSet>(),
+            (&set as *const CpuSet).cast(),
+        ) == 0
+    }
+}
+
+#[cfg(target_os = "android")]
+fn bind_android_render_thread_to_performance_cores() -> bool {
+    android_cpu_capacity_masks()
+        .map(|(_, performance)| set_current_thread_cpu_mask(performance))
+        .unwrap_or(false)
+}
+
 fn current_memory_pool_sample() -> MemoryPoolSample {
     MemoryPoolSample {
         total_memory_bytes: SHELL_MEMORY_TOTAL_BYTES.load(Ordering::Acquire),
@@ -1380,7 +1482,16 @@ fn install_persistent_native_panic_hook(app_data_path: Option<std::path::PathBuf
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
+    let performance_affinity_applied = bind_android_render_thread_to_performance_cores();
     install_persistent_native_panic_hook(app.internal_data_path());
+    push_shell_log(
+        false,
+        if performance_affinity_applied {
+            "NativeActivity render/event thread bound to the detected high-capacity CPU cluster".to_owned()
+        } else {
+            "CPU affinity unavailable; Android scheduler retains control of the render/event thread".to_owned()
+        },
+    );
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;

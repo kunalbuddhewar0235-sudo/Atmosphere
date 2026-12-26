@@ -1,5 +1,6 @@
 package org.peanuts.atmosphere.ui
 
+import org.peanuts.atmosphere.runtime.AndroidCpuAffinity
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.app.Activity
@@ -342,7 +343,10 @@ class SwitchHomeView(
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val iconDecodeExecutor = Executors.newFixedThreadPool(2) { task ->
-        Thread(task, "Peanuts-Logo-Decode").apply {
+        Thread({
+            AndroidCpuAffinity.bindEfficiencyThread()
+            task.run()
+        }, "Peanuts-Logo-Decode").apply {
             isDaemon = true
             priority = Thread.NORM_PRIORITY - 1
         }

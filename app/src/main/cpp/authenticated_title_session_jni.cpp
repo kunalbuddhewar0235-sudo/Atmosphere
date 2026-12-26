@@ -1,6 +1,7 @@
 #include "peanuts_rust_core_ffi.h"
 
 #include <jni.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -1641,3 +1642,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_attachAuthenticatedTitleD
     }
 }
 
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_setCurrentThreadCpuAffinity(
+    JNIEnv*, jobject, jlong cpuMask) {
+    const auto mask = static_cast<std::uint64_t>(cpuMask);
+    if (mask == 0) return JNI_FALSE;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int cpu = 0; cpu < 64 && cpu < CPU_SETSIZE; ++cpu) {
+        if ((mask & (std::uint64_t{1} << cpu)) != 0) CPU_SET(cpu, &set);
+    }
+    return ::sched_setaffinity(0, sizeof(set), &set) == 0 ? JNI_TRUE : JNI_FALSE;
+}

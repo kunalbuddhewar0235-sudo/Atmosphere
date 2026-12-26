@@ -36,6 +36,7 @@ import android.text.TextWatcher
 import org.peanuts.atmosphere.graphics.NativeVulkanProbe
 import org.peanuts.atmosphere.presentation.PresentModeBenchmarkPlan
 import org.peanuts.atmosphere.runtime.AndroidHostProfile
+import org.peanuts.atmosphere.runtime.AndroidCpuAffinity
 import org.peanuts.atmosphere.runtime.OperationGeneration
 import org.peanuts.atmosphere.runtime.RuntimeCapability
 import org.peanuts.atmosphere.runtime.RuntimeReadiness
@@ -7254,6 +7255,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
     if(authenticatedTitleSessionHandle==titleHandle
       && zstdRecompressionScheduled.compareAndSet(false,true)){
      thread(name="Peanuts-Zstd-Recompression",isDaemon=true){
+      AndroidCpuAffinity.bindEfficiencyThread()
       try{
        runCatching{
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_LOWEST)
@@ -7861,6 +7863,7 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
 
  private fun scanGameLibraryFoldersAsync(){
   thread(name="Peanuts-Scan-Library"){
+   AndroidCpuAffinity.bindEfficiencyThread()
    val raw=mutableListOf<ScannedPackage>()
    val controlByBase=LinkedHashMap<Long,ScannedControlPresentation>()
    val sources=listOfNotNull(
