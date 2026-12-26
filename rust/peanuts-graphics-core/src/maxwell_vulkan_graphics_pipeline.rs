@@ -16,11 +16,14 @@
 //! avoid resize rebuilds on TBDR.
 //!
 //! SCOPE BOUNDARY:
-//! Predicated GM20B Vertex/Fragment programs with structured `if`/`else`/`do-while`,
+//! Shader execution is still limited to the supported predicated GM20B
+//! vertex/fragment instruction subset, structured `if`/`else`/`do-while`,
 //! uniform constant buffers (`set = 0, binding = bank`), and 2D sampled textures
-//! (`set = 1, binding = slot`) execute end-to-end here; guest depth/stencil render
-//! targets, live `VkImage` cache orchestration inside `ash_vulkan_device.rs`, and
-//! `TLD`/`TXQ` remain upcoming Step 4d work.
+//! (`set = 1, binding = slot`). The Android frame path now includes guest
+//! color/depth render-target image caching, MRT draw recording, tracked present,
+//! readback and fence-gated resource retirement. This is not a complete Maxwell
+//! shader/texture implementation: `TLD`/`TXQ` and broader opcode/format coverage
+//! remain unsupported or incomplete.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
