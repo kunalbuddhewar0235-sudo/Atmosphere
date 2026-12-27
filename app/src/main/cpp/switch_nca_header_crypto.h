@@ -66,9 +66,9 @@ struct NcaKeyAreaDecryptResult {
 };
 
 // Atmosphere's NcaReader passes encrypted_key_area + 2 * AES-128 key-size
-// to GenerateAesKey for the software AES-CTR key. This helper performs that
-// single AES-128 block unwrap; it does not derive key-area access keys from
-// master keys and does not handle rights-ID/title keys.
+// to SPL GenerateAesKey for the software AES-CTR key. This helper mirrors
+// its KeyGenerationSource access-key unwrap followed by the NCA slot unwrap.
+// It does not derive key-area access keys from master keys or handle rights.
 class NcaKeyAreaDecryptor {
 public:
     static constexpr size_t kEncryptedKeyAreaSize = 0x100;
