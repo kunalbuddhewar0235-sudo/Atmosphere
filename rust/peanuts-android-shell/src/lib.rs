@@ -612,18 +612,26 @@ impl Drop for ActiveVulkanWindow {
     fn drop(&mut self) {
         // A failed per-frame fence wait does not prove commands stopped using
         // pipelines, shader modules, upload buffers, or guest allocations.
-        // Establish a device-wide quiescence barrier before child destruction.
-        if let Err(error) = self._gpu.wait_for_device_idle() {
-            eprintln!(
-                "Peanuts Vulkan shutdown could not prove device idle; \
-                 retaining graphics child wrappers until VkDevice teardown: {error:?}"
-            );
-            // This field would otherwise run Vulkan destroy calls before
-            // VulkanAndroidDevice::drop gets its final chance to quiesce the
-            // device. Keep its wrappers alive; vkDestroyDevice reclaims the
-            // underlying child objects after the queue/device is torn down.
-            if let Some(executor) = self.graphics_executor.take() {
-                core::mem::forget(executor);
+        // VK_ERROR_DEVICE_LOST is the exception: Vulkan defines it as equivalent
+        // to success for determining whether submitted work is still in use.
+        match self._gpu.wait_for_device_idle() {
+            Ok(()) | Err(ash::vk::Result::ERROR_DEVICE_LOST) => {
+                // Child objects, including pipelines and shader modules, remain
+                // valid Vulkan objects on a lost device and must be destroyed
+                // explicitly before the parent VkDevice is destroyed.
+            }
+            Err(error) => {
+                eprintln!(
+                    "Peanuts Vulkan shutdown could not prove device quiescence; \
+                     preserving all native handles: {error:?}"
+                );
+                // The executor is a child owner and would otherwise run Vulkan
+                // destroy calls before VulkanAndroidDevice::drop. Keep it alive
+                // and tell the device owner to preserve the rest of the graph.
+                if let Some(executor) = self.graphics_executor.take() {
+                    core::mem::forget(executor);
+                }
+                self._gpu.preserve_device_graph_after_failed_idle();
             }
         }
     }
