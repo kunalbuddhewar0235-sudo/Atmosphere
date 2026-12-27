@@ -15,6 +15,10 @@ NcaMainHeaderError translateMainHeaderError(std::int32_t status) {
 } // namespace
 
 static_assert(sizeof(NcaFileSystemInfo) == sizeof(PeanutsNcaFileSystemInfoFfi));
+static_assert(offsetof(NcaFileSystemInfo, startSector) == offsetof(PeanutsNcaFileSystemInfoFfi, start_sector));
+static_assert(offsetof(NcaFileSystemInfo, endSector) == offsetof(PeanutsNcaFileSystemInfoFfi, end_sector));
+static_assert(offsetof(NcaFileSystemInfo, hashSectors) == offsetof(PeanutsNcaFileSystemInfoFfi, hash_sectors));
+static_assert(offsetof(NcaFileSystemInfo, reserved) == offsetof(PeanutsNcaFileSystemInfoFfi, reserved));
 static_assert(static_cast<int>(NcaMainHeaderError::OverlappingSections) == 13);
 
 NcaMainHeaderParseResult NcaMainHeaderParser::parseDecryptedHeader(

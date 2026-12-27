@@ -1,6 +1,7 @@
 #include "switch_nca_section_integrity.h"
 #include "peanuts_nca_ffi.h"
 
+#include <algorithm>
 namespace {
 
 struct ReadCallbackContext {
@@ -24,6 +25,11 @@ extern "C" std::uint8_t peanuts_nca_section_read_at_bridge(
 namespace peanuts::content {
 
 static_assert(sizeof(NcaFileSystemInfo) == sizeof(PeanutsNcaFileSystemInfoFfi));
+static_assert(offsetof(NcaFileSystemInfo, startSector) == offsetof(PeanutsNcaFileSystemInfoFfi, start_sector));
+static_assert(offsetof(NcaFileSystemInfo, endSector) == offsetof(PeanutsNcaFileSystemInfoFfi, end_sector));
+static_assert(offsetof(NcaFileSystemInfo, hashSectors) == offsetof(PeanutsNcaFileSystemInfoFfi, hash_sectors));
+static_assert(offsetof(NcaFileSystemInfo, reserved) == offsetof(PeanutsNcaFileSystemInfoFfi, reserved));
+static_assert(sizeof(PeanutsNcaSectionIntegrityResultFfi) == 136);
 static_assert(static_cast<int>(NcaSectionIntegrityError::DataHashMismatch) == 20);
 
 NcaSectionIntegrityResult NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
@@ -62,8 +68,17 @@ NcaSectionIntegrityResult NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
     result.blocksVerified = ffiResult.blocks_verified;
     result.mismatchBlockIndex = ffiResult.mismatch_block_index;
     result.sectionOffsetBytes = ffiResult.section_offset_bytes;
+    result.hashRegionOffsetBytes = ffiResult.hash_region_offset_bytes;
+    result.hashRegionSizeBytes = ffiResult.hash_region_size_bytes;
     result.dataOffsetBytes = ffiResult.data_offset_bytes;
     result.dataSizeBytes = ffiResult.data_size_bytes;
+    std::copy(std::begin(ffiResult.expected_master_hash),
+              std::end(ffiResult.expected_master_hash),
+              result.expectedMasterHash.begin());
+    std::copy(std::begin(ffiResult.calculated_master_hash),
+              std::end(ffiResult.calculated_master_hash),
+              result.calculatedMasterHash.begin());
+    result.diagnosticFlags = ffiResult.diagnostic_flags;
     return result;
 }
 

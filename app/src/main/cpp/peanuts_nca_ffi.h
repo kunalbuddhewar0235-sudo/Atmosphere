@@ -20,6 +20,12 @@ struct PeanutsNcaSectionIntegrityResultFfi {
     std::uint64_t section_offset_bytes;
     std::uint64_t data_offset_bytes;
     std::uint64_t data_size_bytes;
+    std::uint64_t hash_region_offset_bytes;
+    std::uint64_t hash_region_size_bytes;
+    std::uint8_t expected_master_hash[32];
+    std::uint8_t calculated_master_hash[32];
+    std::uint32_t diagnostic_flags;
+    std::uint32_t reserved_diagnostics;
 };
 
 struct PeanutsNcaMainHeaderMetadataFfi {
@@ -86,7 +92,15 @@ void peanuts_nca_secure_clear_key(
 
 static_assert(sizeof(PeanutsNcaFileSystemInfoFfi) == 16,
               "Rust NCA filesystem-info ABI mismatch");
-static_assert(sizeof(PeanutsNcaSectionIntegrityResultFfi) == 48,
+static_assert(offsetof(PeanutsNcaFileSystemInfoFfi, start_sector) == 0);
+static_assert(offsetof(PeanutsNcaFileSystemInfoFfi, end_sector) == 4);
+static_assert(offsetof(PeanutsNcaFileSystemInfoFfi, hash_sectors) == 8);
+static_assert(offsetof(PeanutsNcaFileSystemInfoFfi, reserved) == 12);
+static_assert(sizeof(PeanutsNcaSectionIntegrityResultFfi) == 136,
               "Rust NCA section-integrity result ABI mismatch");
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, hash_region_offset_bytes) == 48);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, expected_master_hash) == 64);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, calculated_master_hash) == 96);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, diagnostic_flags) == 128);
 static_assert(sizeof(PeanutsNcaMainHeaderMetadataFfi) == 120,
               "Rust NCA main-header metadata ABI mismatch");
