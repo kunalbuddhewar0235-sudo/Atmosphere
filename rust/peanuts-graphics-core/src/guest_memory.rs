@@ -2041,6 +2041,18 @@ impl GuestMemory {
 mod tests {
     use super::*;
 
+    fn test_pools(application_gameplay_bytes: u64) -> GuestMemoryPools {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB,
+        };
+        let mut plan = GuestMemoryPoolPlan::calculate(
+            4 * GIB,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).expect("default pool plan must be valid");
+        plan.application_gameplay_bytes = application_gameplay_bytes;
+        GuestMemoryPools::new(plan)
+    }
+
     #[test]
     fn thread_local_regions_match_native_page_and_slot_layout() {
         let mut memory = GuestMemory::new(PAGE_SIZE as u64).unwrap();
@@ -2639,6 +2651,111 @@ mod tests {
         // Unmapped pages remain resident in the bounded reuse cache.
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
         assert_eq!(memory.trim_cached_backing_pages(), PAGE_SIZE as u64);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn failed_page_backing_allocation_releases_pre_reserved_application_quota() {
+        let pools = test_pools(PAGE_SIZE as u64);
+        let reservation = pools.reserve_application_page(PAGE_SIZE as u64).unwrap();
+        let result = GuestMemory::zero_page_with_reservation(
+            |_layout| core::ptr::null_mut(),
+            Some(reservation),
+        );
+        assert!(matches!(result, Err(MemoryError::AllocationFailure)));
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn map_rolls_back_all_prior_pages_when_later_page_quota_is_exhausted() {
+        let page_bytes = PAGE_SIZE as u64;
+        let pools = test_pools(page_bytes);
+        let mut memory = GuestMemory::new_with_pools(page_bytes * 2, pools.clone()).unwrap();
+        let initial = vec![0xA5; PAGE_SIZE * 2];
+
+        assert_eq!(
+            memory.map(0x20_000, PAGE_SIZE * 2, Permissions::READ_WRITE, Some(&initial)),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+        assert_eq!(memory.region_count(), 0);
+        assert_eq!(memory.mapped_bytes(), 0);
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.cached_backing_bytes(), 0);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn cached_page_quota_is_retained_until_eviction_then_reused_by_another_region() {
+        let page_bytes = PAGE_SIZE as u64;
+        let pools = test_pools(page_bytes);
+        let mut memory = GuestMemory::new_with_pools(page_bytes * 2, pools.clone()).unwrap();
+        memory.map(0x10_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.map(0x30_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        memory.write(0x10_000, &[0x11]).unwrap();
+        assert_eq!(
+            memory.write(0x30_000, &[0x33]),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+
+        memory.unmap(0x10_000).unwrap();
+        assert_eq!(memory.cached_backing_bytes(), page_bytes);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+
+        assert_eq!(memory.trim_cached_backing_pages(), page_bytes);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+        memory.write(0x30_000, &[0x33]).unwrap();
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+    }
+
+    #[test]
+    fn cloned_guest_snapshot_charges_and_releases_its_independent_page_copy() {
+        let page_bytes = PAGE_SIZE as u64;
+        let pools = test_pools(page_bytes * 2);
+        let mut source = GuestMemory::new_with_pools(page_bytes, pools.clone()).unwrap();
+        source.map(0x10_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        source.write(0x10_000, &[0x5A]).unwrap();
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+
+        let snapshot = source.try_clone().unwrap();
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes * 2);
+        drop(snapshot);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+        drop(source);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn concurrent_guest_memory_instances_never_overcommit_shared_application_pages() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let page_bytes = PAGE_SIZE as u64;
+        let pools = test_pools(page_bytes * 2);
+        let thread_count = 3usize;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut workers = Vec::new();
+        for index in 0..thread_count {
+            let pools = pools.clone();
+            let barrier = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                let mut memory = GuestMemory::new_with_pools(page_bytes, pools)
+                    .expect("one-page title memory must fit the Application pool");
+                let base = 0x10_000 + index as u64 * 0x2_000;
+                memory.map(base, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+                barrier.wait();
+                let result = memory.write(base, &[index as u8 + 1]);
+                barrier.wait();
+                result.is_ok()
+            }));
+        }
+
+        let successes = workers.into_iter()
+            .map(|worker| worker.join().expect("allocation worker must not panic"))
+            .filter(|success| *success)
+            .count();
+        assert_eq!(successes, 2);
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
     }
 
