@@ -111,38 +111,59 @@ NcaMetaNcaResult NcaMetaNcaReader::extractCnmt(
     if (!sectionData.isValid())
         return {NcaMetaNcaError::InvalidVerifiedRange};
 
+    NcaMetaNcaResult result{};
+    result.ncaSectionDataOffsetBytes = verifiedIntegrity.dataOffsetBytes;
+    result.ncaSectionDataSizeBytes = verifiedIntegrity.dataSizeBytes;
+
     Pfs0Archive archive;
     const auto parsedArchive = archive.parse(sectionData);
     if (!parsedArchive.ok()) {
-        return {parsedArchive.error == Pfs0Error::SourceChanged
+        result.error = parsedArchive.error == Pfs0Error::SourceChanged
             ? NcaMetaNcaError::SourceChanged
-            : NcaMetaNcaError::PartitionFsParseFailed,
-            parsedArchive.error};
+            : NcaMetaNcaError::PartitionFsParseFailed;
+        result.pfs0Error = parsedArchive.error;
+        return result;
     }
+    result.pfs0DataRegionOffsetBytes = archive.dataRegionOffset();
 
     const Pfs0Entry* cnmtEntry = nullptr;
     for (const auto& entry : archive.entries()) {
         if (!hasCnmtSuffix(entry.name) || entry.size == 0) continue;
-        if (cnmtEntry != nullptr)
-            return {NcaMetaNcaError::MultipleCnmtEntries};
+        if (cnmtEntry != nullptr) {
+            result.error = NcaMetaNcaError::MultipleCnmtEntries;
+            return result;
+        }
         cnmtEntry = &entry;
     }
-    if (cnmtEntry == nullptr)
-        return {NcaMetaNcaError::NoCnmtEntry};
+    if (cnmtEntry == nullptr) {
+        result.error = NcaMetaNcaError::NoCnmtEntry;
+        return result;
+    }
+
+    // Preserve the exact inner-PFS0 location before subsequent parsing or
+    // digest verification can fail. The caller receives offsets, not content.
+    result.cnmtEntryName = cnmtEntry->name;
+    result.cnmtEntrySize = cnmtEntry->size;
+    result.cnmtEntryOffsetBytes = cnmtEntry->offset;
+
     if (cnmtEntry->size > kMaximumCnmtBytes ||
         cnmtEntry->size > static_cast<uint64_t>(static_cast<size_t>(-1))) {
-        return {NcaMetaNcaError::CnmtTooLarge};
+        result.error = NcaMetaNcaError::CnmtTooLarge;
+        return result;
     }
 
     std::vector<uint8_t> cnmtBytes;
     const Pfs0Error readError = archive.readEntry(
         sectionData, cnmtEntry->name, cnmtBytes, kMaximumCnmtBytes);
     if (readError != Pfs0Error::None) {
+        result.pfs0Error = readError;
         if (readError == Pfs0Error::SourceChanged)
-            return {NcaMetaNcaError::SourceChanged, readError};
-        if (readError == Pfs0Error::FileTooLarge)
-            return {NcaMetaNcaError::CnmtTooLarge, readError};
-        return {NcaMetaNcaError::CnmtReadFailed, readError};
+            result.error = NcaMetaNcaError::SourceChanged;
+        else if (readError == Pfs0Error::FileTooLarge)
+            result.error = NcaMetaNcaError::CnmtTooLarge;
+        else
+            result.error = NcaMetaNcaError::CnmtReadFailed;
+        return result;
     }
 
     CnmtSummary parsedSummary{};
@@ -151,14 +172,21 @@ NcaMetaNcaResult NcaMetaNcaReader::extractCnmt(
     const auto parsedCnmt = CnmtReader::parse(
         cnmtBytes.data(), cnmtBytes.size(),
         parsedSummary, parsedContents, parsedMeta);
-    if (!parsedCnmt.ok())
-        return {NcaMetaNcaError::CnmtParseFailed,
-                Pfs0Error::None, parsedCnmt.error};
+    if (!parsedCnmt.ok()) {
+        result.error = NcaMetaNcaError::CnmtParseFailed;
+        result.cnmtError = parsedCnmt.error;
+        return result;
+    }
 
     const auto digestResult = CnmtDigestVerifier::verify(
         cnmtBytes.data(), cnmtBytes.size());
-    if (!digestResult.ok())
-        return {NcaMetaNcaError::CnmtDigestMismatch};
+    result.cnmtHashedPrefixBytes = digestResult.hashedBytes;
+    result.cnmtCalculatedDigest = digestResult.calculatedDigest;
+    result.cnmtStoredDigest = digestResult.storedDigest;
+    if (!digestResult.ok()) {
+        result.error = NcaMetaNcaError::CnmtDigestMismatch;
+        return result;
+    }
     parsedSummary.trailingDigestVerified = true;
 
     CnmtExtendedMetadataSummary parsedExtendedMetadata{};
@@ -166,16 +194,16 @@ NcaMetaNcaResult NcaMetaNcaReader::extractCnmt(
         cnmtBytes.data(), cnmtBytes.size(), parsedSummary,
         parsedExtendedMetadata);
     if (!extendedHeaderResult.ok()) {
-        return {NcaMetaNcaError::CnmtExtendedMetadataInvalid,
-                Pfs0Error::None, CnmtError::None, extendedHeaderResult.error};
+        result.error = NcaMetaNcaError::CnmtExtendedMetadataInvalid;
+        result.extendedHeaderError = extendedHeaderResult.error;
+        return result;
     }
 
-    if (!sectionData.isStable() || !ncaEntry.isStable())
-        return {NcaMetaNcaError::SourceChanged};
+    if (!sectionData.isStable() || !ncaEntry.isStable()) {
+        result.error = NcaMetaNcaError::SourceChanged;
+        return result;
+    }
 
-    NcaMetaNcaResult result{};
-    result.cnmtEntryName = cnmtEntry->name;
-    result.cnmtEntrySize = cnmtEntry->size;
     result.extendedMetadata = parsedExtendedMetadata;
     summary = parsedSummary;
     contents.swap(parsedContents);
