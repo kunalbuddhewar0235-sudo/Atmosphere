@@ -1105,7 +1105,7 @@ fn build_guest_uniform_descriptor_layout_bindings(
     let mut stage_counts = [0u32; 2];
     let mut layout_bindings = Vec::new();
     layout_bindings.try_reserve_exact(constant_buffers.len())
-        .map_err(|_| VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+        .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
 
     for (&binding, &range) in constant_buffers {
         let (stage_index, stage_flags) = if binding < vertex_bank_count {
@@ -1663,9 +1663,10 @@ impl VulkanGraphicsDrawExecutor {
             }
             return Ok(());
         }
+        let binding_count = pair.constant_buffers.len();
         if descriptor_set_layout == vk::DescriptorSetLayout::null()
-            || pair.constant_buffers.len() != plan.constant_buffer_uploads.len()
-            || pair.constant_buffers.len() > MAX_GUEST_UBO_BINDINGS_PER_PIPELINE
+            || binding_count != plan.constant_buffer_uploads.len()
+            || binding_count > MAX_GUEST_UBO_BINDINGS_PER_PIPELINE
         {
             return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
         }
@@ -1675,27 +1676,18 @@ impl VulkanGraphicsDrawExecutor {
         let native_buffers = native_buffers
             .ok_or(VulkanGraphicsExecutorError::MissingNativeResourceBinding)?;
 
-        let layouts = [descriptor_set_layout];
-        let allocate_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(self.descriptor_pool)
-            .set_layouts(&layouts);
-        let sets = match unsafe { self.device.allocate_descriptor_sets(&allocate_info) } {
-            Ok(sets) => sets,
-            Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
-                return Err(VulkanGraphicsExecutorError::DescriptorSetCacheFull);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let descriptor_set = *sets.first()
-            .ok_or(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
-        self.descriptor_sets_allocated_this_frame += 1;
-
+        // Complete all fallible host allocations and validate every binding
+        // before consuming a descriptor set from the bounded Vulkan pool.
+        // A host OOM or invalid guest range must not strand an unused set.
         let mut bindings = Vec::new();
-        bindings.try_reserve_exact(pair.constant_buffers.len())
-            .map_err(|_| VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+        bindings.try_reserve_exact(binding_count)
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
         let mut buffer_infos = Vec::new();
-        buffer_infos.try_reserve_exact(pair.constant_buffers.len())
-            .map_err(|_| VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+        buffer_infos.try_reserve_exact(binding_count)
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        let mut writes = Vec::new();
+        writes.try_reserve_exact(binding_count)
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
 
         let alignment = self.graphics_limits.min_uniform_buffer_offset_alignment.max(1);
         for (&descriptor_binding, &minimum_bytes) in &pair.constant_buffers {
@@ -1731,9 +1723,27 @@ impl VulkanGraphicsDrawExecutor {
             );
         }
 
-        let mut writes = Vec::new();
-        writes.try_reserve_exact(bindings.len())
-            .map_err(|_| VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+        if bindings.len() != binding_count || buffer_infos.len() != binding_count {
+            return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+        }
+
+        let layouts = [descriptor_set_layout];
+        let allocate_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(&layouts);
+        let sets = match unsafe { self.device.allocate_descriptor_sets(&allocate_info) } {
+            Ok(sets) if sets.len() == 1 => sets,
+            Ok(_) => return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor),
+            Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
+                return Err(VulkanGraphicsExecutorError::DescriptorSetCacheFull);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let descriptor_set = sets[0];
+        self.descriptor_sets_allocated_this_frame += 1;
+
+        // Capacity was reserved before Vulkan allocation, so these pushes cannot
+        // trigger a host allocator after descriptor-set publication.
         for (binding, info) in bindings.iter().zip(buffer_infos.iter()) {
             writes.push(
                 vk::WriteDescriptorSet::default()
