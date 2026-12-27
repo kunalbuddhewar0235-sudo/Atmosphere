@@ -1,6 +1,6 @@
 //! End-to-end Rust loader from verified title metadata to a mapped program NSO.
 //!
-//! Select a program record from a digest-verified CNMT, confirm the catalog
+//! Select a program record from an NCA-authenticated CNMT, confirm the catalog
 //! points to that exact record, stream-check the NCA against its CNMT SHA-256,
 //! verify production NCA Sign1 on the strict APIs, check the filesystem tree,
 //! authenticate NPDM ACID where requested, discover MOD0, apply supported
@@ -60,7 +60,11 @@ fn select_program_record(
     id_offset: u8,
 ) -> Result<&CnmtContentRecordFfi, ProgramNsoLoadError> {
     let summary = cnmt.summary();
-    if summary.trailing_digest_present != 1 || summary.trailing_digest_verified != 1 {
+    // VerifiedCnmt is constructed only after the Meta NCA production
+    // Sign1 and section hash tree have passed. The production CNMT trailer is
+    // copied from its development counterpart, so the independent self-hash
+    // flag intentionally remains clear; only require the trailer to exist.
+    if summary.trailing_digest_present != 1 {
         return Err(ProgramNsoLoadError::UnverifiedCnmt);
     }
     if cnmt.content_records().len() != summary.content_count {
@@ -648,7 +652,7 @@ mod tests {
             CnmtSummaryFfi {
                 content_count: 1,
                 trailing_digest_present: 1,
-                trailing_digest_verified: 1,
+                trailing_digest_verified: 0,
                 ..CnmtSummaryFfi::default()
             },
             vec![record],
@@ -937,6 +941,39 @@ mod tests {
         );
         assert_eq!(memory.mapped_bytes(), 0);
         assert!(memory.is_empty());
+    }
+
+    #[test]
+    fn rejects_missing_cnmt_trailer_but_accepts_opaque_retail_digest() {
+        let cnmt = make_cnmt(
+            CNMT_CONTENT_TYPE_PROGRAM,
+            0,
+            [0x5A; 32],
+            4096,
+        );
+        assert_eq!(
+            select_program_record(&cnmt, 0).unwrap().content_type,
+            CNMT_CONTENT_TYPE_PROGRAM
+        );
+
+        let missing_trailer = VerifiedCnmt::from_parts_for_tests(
+            CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 0,
+                trailing_digest_verified: 0,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![CnmtContentRecordFfi {
+                content_type: CNMT_CONTENT_TYPE_PROGRAM,
+                id_offset: 0,
+                ..CnmtContentRecordFfi::default()
+            }],
+            Vec::new(),
+        );
+        assert_eq!(
+            select_program_record(&missing_trailer, 0).err(),
+            Some(ProgramNsoLoadError::UnverifiedCnmt)
+        );
     }
 
     #[test]
