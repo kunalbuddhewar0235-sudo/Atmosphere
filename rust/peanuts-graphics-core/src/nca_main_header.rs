@@ -30,6 +30,8 @@ pub const ERROR_SECTION_OVERLAPS_HEADER: i32 = 11;
 pub const ERROR_SECTION_OUT_OF_BOUNDS: i32 = 12;
 pub const ERROR_OVERLAPPING_SECTIONS: i32 = 13;
 
+/// Exact 16-byte NCA FsInfo record shared with Atmosphère and the C++ bridge.
+/// FsHeader region records, not this raw hash_sectors word, define hash/data extents.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct NcaFileSystemInfoFfi {
@@ -38,6 +40,14 @@ pub struct NcaFileSystemInfoFfi {
     pub hash_sectors: u32,
     pub reserved: u32,
 }
+
+const _: () = {
+    assert!(mem::size_of::<NcaFileSystemInfoFfi>() == 16);
+    assert!(mem::offset_of!(NcaFileSystemInfoFfi, start_sector) == 0);
+    assert!(mem::offset_of!(NcaFileSystemInfoFfi, end_sector) == 4);
+    assert!(mem::offset_of!(NcaFileSystemInfoFfi, hash_sectors) == 8);
+    assert!(mem::offset_of!(NcaFileSystemInfoFfi, reserved) == 12);
+};
 
 /// Fixed-width C ABI structure shared with the Android C++ adapter.
 #[repr(C)]
@@ -256,6 +266,7 @@ mod tests {
         bytes[0x240..0x244].copy_from_slice(&6u32.to_le_bytes());
         bytes[0x244..0x248].copy_from_slice(&16u32.to_le_bytes());
         bytes[0x248..0x24c].copy_from_slice(&1u32.to_le_bytes());
+        bytes[0x24c..0x250].copy_from_slice(&0xA1B2_C3D4u32.to_le_bytes());
         bytes
     }
 
@@ -282,6 +293,7 @@ mod tests {
         assert_eq!(parsed.file_systems[0].start_sector, 6);
         assert_eq!(parsed.file_systems[0].end_sector, 16);
         assert_eq!(parsed.file_systems[0].hash_sectors, 1);
+        assert_eq!(parsed.file_systems[0].reserved, 0xA1B2_C3D4);
 
         for version in 0..=3 {
             bytes[0x203] = b'0' + version;

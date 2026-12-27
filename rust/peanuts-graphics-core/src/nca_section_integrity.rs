@@ -2,6 +2,8 @@
 //! Storage reads use a narrow host callback; SHA-256 is computed in Rust.
 use core::{ffi::c_void, mem, ptr};
 
+pub use crate::nca_main_header::NcaFileSystemInfoFfi;
+
 const FS_HEADER_SIZE: usize = 0x200;
 const HASH_SIZE: usize = 0x20;
 const SECTOR_SIZE: u64 = 0x200;
@@ -30,16 +32,10 @@ const ERROR_SOURCE_READ_FAILURE: i32 = 18;
 const ERROR_MASTER_HASH_MISMATCH: i32 = 19;
 const ERROR_DATA_HASH_MISMATCH: i32 = 20;
 const NO_MISMATCH: u64 = u64::MAX;
+const DIAGNOSTIC_LAYOUT_AVAILABLE: u32 = 1 << 0;
+const DIAGNOSTIC_MASTER_HASHES_AVAILABLE: u32 = 1 << 1;
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct NcaFileSystemInfoFfi {
-    pub start_sector: u32,
-    pub end_sector: u32,
-    pub hash_sectors: u32,
-    pub reserved: u32,
-}
-
+/// Append-only diagnostic fields; the original 48-byte prefix is unchanged.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NcaSectionIntegrityResultFfi {
@@ -50,6 +46,12 @@ pub struct NcaSectionIntegrityResultFfi {
     pub section_offset_bytes: u64,
     pub data_offset_bytes: u64,
     pub data_size_bytes: u64,
+    pub hash_region_offset_bytes: u64,
+    pub hash_region_size_bytes: u64,
+    pub expected_master_hash: [u8; HASH_SIZE],
+    pub calculated_master_hash: [u8; HASH_SIZE],
+    pub diagnostic_flags: u32,
+    pub reserved_diagnostics: u32,
 }
 
 impl Default for NcaSectionIntegrityResultFfi {
@@ -62,6 +64,12 @@ impl Default for NcaSectionIntegrityResultFfi {
             section_offset_bytes: 0,
             data_offset_bytes: 0,
             data_size_bytes: 0,
+            hash_region_offset_bytes: 0,
+            hash_region_size_bytes: 0,
+            expected_master_hash: [0; HASH_SIZE],
+            calculated_master_hash: [0; HASH_SIZE],
+            diagnostic_flags: 0,
+            reserved_diagnostics: 0,
         }
     }
 }
@@ -238,6 +246,30 @@ fn failure(error: i32, blocks_verified: u64, mismatch_block_index: u64) -> NcaSe
     }
 }
 
+fn attach_layout(
+    mut result: NcaSectionIntegrityResultFfi,
+    layout: &Layout,
+) -> NcaSectionIntegrityResultFfi {
+    result.section_offset_bytes = layout.section_offset;
+    result.hash_region_offset_bytes = layout.hash_offset;
+    result.hash_region_size_bytes = layout.hash_size as u64;
+    result.data_offset_bytes = layout.data_offset;
+    result.data_size_bytes = layout.data_size;
+    result.diagnostic_flags |= DIAGNOSTIC_LAYOUT_AVAILABLE;
+    result
+}
+
+fn attach_master_hashes(
+    mut result: NcaSectionIntegrityResultFfi,
+    expected: &[u8; HASH_SIZE],
+    calculated: &[u8; HASH_SIZE],
+) -> NcaSectionIntegrityResultFfi {
+    result.expected_master_hash = *expected;
+    result.calculated_master_hash = *calculated;
+    result.diagnostic_flags |= DIAGNOSTIC_MASTER_HASHES_AVAILABLE;
+    result
+}
+
 fn constant_time_equal(lhs: &[u8; HASH_SIZE], rhs: &[u8]) -> bool {
     if rhs.len() != HASH_SIZE {
         return false;
@@ -270,41 +302,48 @@ where
 
     let mut hash_bytes = Vec::new();
     if hash_bytes.try_reserve_exact(layout.hash_size).is_err() {
-        return failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH);
+        return attach_layout(failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH), &layout);
     }
     hash_bytes.resize(layout.hash_size, 0);
 
     let mut block_bytes = Vec::new();
     if block_bytes.try_reserve_exact(layout.block_size).is_err() {
-        return failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH);
+        return attach_layout(failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH), &layout);
     }
     block_bytes.resize(layout.block_size, 0);
 
     if !read_exact(layout.hash_offset, &mut hash_bytes) {
-        return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
+        return attach_layout(failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH), &layout);
     }
-    let master_hash = hash(&hash_bytes);
-    if !constant_time_equal(&master_hash, &header[0x08..0x28]) {
-        return failure(ERROR_MASTER_HASH_MISMATCH, 0, NO_MISMATCH);
+
+    let calculated_master_hash = hash(&hash_bytes);
+    let mut expected_master_hash = [0u8; HASH_SIZE];
+    expected_master_hash.copy_from_slice(&header[0x08..0x28]);
+    let with_master_diagnostics = |result| {
+        attach_master_hashes(
+            attach_layout(result, &layout),
+            &expected_master_hash,
+            &calculated_master_hash,
+        )
+    };
+    if !constant_time_equal(&calculated_master_hash, &expected_master_hash) {
+        return with_master_diagnostics(failure(ERROR_MASTER_HASH_MISMATCH, 0, NO_MISMATCH));
     }
 
     let mut blocks_verified = 0u64;
     for block_index in 0..layout.block_count {
         let block_offset = match block_index.checked_mul(layout.block_size as u64) {
             Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            None => return with_master_diagnostics(failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH)),
         };
         let absolute_block_offset = match layout.data_offset.checked_add(block_offset) {
             Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            None => return with_master_diagnostics(failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH)),
         };
         let remaining = layout.data_size - block_offset;
         let current_size = core::cmp::min(remaining, layout.block_size as u64) as usize;
-        if !read_exact(
-            absolute_block_offset,
-            &mut block_bytes[..current_size],
-        ) {
-            return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
+        if !read_exact(absolute_block_offset, &mut block_bytes[..current_size]) {
+            return with_master_diagnostics(failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH));
         }
 
         let calculated_hash = hash(&block_bytes[..current_size]);
@@ -313,29 +352,21 @@ where
             .and_then(|index| index.checked_mul(HASH_SIZE))
         {
             Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            None => return with_master_diagnostics(failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH)),
         };
         let expected_end = match expected_offset.checked_add(HASH_SIZE) {
             Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            None => return with_master_diagnostics(failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH)),
         };
         if expected_end > hash_bytes.len()
             || !constant_time_equal(&calculated_hash, &hash_bytes[expected_offset..expected_end])
         {
-            return failure(ERROR_DATA_HASH_MISMATCH, blocks_verified, block_index);
+            return with_master_diagnostics(failure(ERROR_DATA_HASH_MISMATCH, blocks_verified, block_index));
         }
         blocks_verified += 1;
     }
 
-    NcaSectionIntegrityResultFfi {
-        error: ERROR_NONE,
-        reserved: 0,
-        blocks_verified,
-        mismatch_block_index: NO_MISMATCH,
-        section_offset_bytes: layout.section_offset,
-        data_offset_bytes: layout.data_offset,
-        data_size_bytes: layout.data_size,
-    }
+    with_master_diagnostics(failure(ERROR_NONE, blocks_verified, NO_MISMATCH))
 }
 
 /// Verify a HierarchicalSha256Hash section through a section-relative source.
@@ -465,7 +496,15 @@ pub unsafe extern "C" fn peanuts_nca_section_integrity_verify(
 pub fn abi_self_check() -> bool {
     mem::size_of::<usize>() == 8
         && mem::size_of::<NcaFileSystemInfoFfi>() == 16
-        && mem::size_of::<NcaSectionIntegrityResultFfi>() == 48
+        && mem::offset_of!(NcaFileSystemInfoFfi, start_sector) == 0
+        && mem::offset_of!(NcaFileSystemInfoFfi, end_sector) == 4
+        && mem::offset_of!(NcaFileSystemInfoFfi, hash_sectors) == 8
+        && mem::offset_of!(NcaFileSystemInfoFfi, reserved) == 12
+        && mem::size_of::<NcaSectionIntegrityResultFfi>() == 136
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, hash_region_offset_bytes) == 48
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, expected_master_hash) == 64
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, calculated_master_hash) == 96
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, diagnostic_flags) == 128
         && HASH_SIZE == 32
 }
 
@@ -827,6 +866,6 @@ mod tests {
     #[test]
     fn stable_ffi_layout() {
         assert!(abi_self_check());
-        assert_eq!(core::mem::size_of::<NcaSectionIntegrityResultFfi>(), 48);
+        assert_eq!(core::mem::size_of::<NcaSectionIntegrityResultFfi>(), 136);
     }
 }
