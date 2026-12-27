@@ -24,6 +24,7 @@ use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::maxwell_gm20b_graphics::{
     decode_and_lower_gm20b_graphics_program, validate_vertex_fragment_linkage, Gm20bDecodeError,
+    MAXWELL_CBUF_BANKS,
 };
 use crate::maxwell_graphics_spirv::{
     emit_bootstrap_graphics_shader_pair, emit_gm20b_graphics_spirv,
@@ -528,7 +529,9 @@ pub struct CompiledGuestGraphicsShaderPair {
     pub vertex_digest: [u8; 32],
     pub fragment_digest: [u8; 32],
     pub vertex_inputs: BTreeMap<u8, [bool; 4]>,
-    pub constant_buffers: BTreeMap<u8, u64>,
+    /// Descriptor binding -> minimum byte range. Vertex banks use 0..18;
+    /// fragment banks use 18..36 so equal bank indices remain stage-distinct.
+    pub constant_buffers: BTreeMap<u32, u64>,
 }
 
 impl CompiledGuestGraphicsShaderPair {
@@ -553,14 +556,16 @@ impl CompiledGuestGraphicsShaderPair {
         let vertex_digest = spirv_digest(&vertex_spirv);
         let fragment_digest = spirv_digest(&fragment_spirv);
 
-        let mut constant_buffers: BTreeMap<u8, u64> = BTreeMap::new();
-        for (&idx, &info) in vs_ir
-            .constant_buffers
-            .iter()
-            .chain(fs_ir.constant_buffers.iter())
-        {
-            let entry = constant_buffers.entry(idx).or_insert(0);
-            *entry = (*entry).max(info.min_bytes());
+        let mut constant_buffers: BTreeMap<u32, u64> = BTreeMap::new();
+        for (&idx, &info) in &vs_ir.constant_buffers {
+            constant_buffers.insert(u32::from(idx), info.min_bytes());
+        }
+        let fragment_binding_base = u32::from(MAXWELL_CBUF_BANKS);
+        for (&idx, &info) in &fs_ir.constant_buffers {
+            let descriptor_binding = fragment_binding_base
+                .checked_add(u32::from(idx))
+                .ok_or(Gm20bShaderCompileError::FragmentSpirv(SpirvEmitError::TooManyIds))?;
+            constant_buffers.insert(descriptor_binding, info.min_bytes());
         }
 
         Ok(Self {
@@ -1948,8 +1953,11 @@ mod tests {
         );
         let pair =
             CompiledGuestGraphicsShaderPair::from_gm20b_programs(&vs_bytes, &fs_bytes).unwrap();
-        // Union across VS (0x20 -> vec4 2 -> 48 bytes) and FS (0x40 -> vec4 4 -> 80 bytes).
-        assert_eq!(pair.constant_buffers.get(&1), Some(&80));
+        // Equal guest bank indices are distinct descriptor bindings: VS c1
+        // requires 48 bytes at binding 1; FS c1 requires 80 bytes at binding 19.
+        assert_eq!(pair.constant_buffers.get(&1), Some(&48));
+        assert_eq!(pair.constant_buffers.get(&19), Some(&80));
+        assert_eq!(pair.constant_buffers.len(), 2);
     }
 
     #[test]
