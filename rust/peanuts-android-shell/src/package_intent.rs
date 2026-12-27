@@ -7,14 +7,10 @@
 //! It never materializes the package in memory and never logs URI/path data.
 
 use android_activity::AndroidApp;
-use jni::{
-    jni_sig, jni_str,
-    objects::JObject,
-    JavaVM, JValue,
-};
+use jni::{jni_sig, jni_str, objects::JObject, JValue, JavaVM};
 use peanuts_graphics_core::package_fd::{
-    peanuts_package_inspect_owned_fd, PeanutsPackageInspectionReport,
-    PACKAGE_FORMAT_PFS0, PACKAGE_FORMAT_XCI, PACKAGE_INSPECTION_OK,
+    peanuts_package_inspect_owned_fd, PeanutsPackageInspectionReport, PACKAGE_FORMAT_PFS0,
+    PACKAGE_FORMAT_XCI, PACKAGE_INSPECTION_OK,
 };
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 
@@ -103,9 +99,7 @@ fn detach_launch_content_fd(app: &AndroidApp) -> Result<Option<OwnedFd>, String>
             )?
             .i()?;
         if raw_fd < 0 {
-            return Err(jni::errors::Error::NullPtr(
-                "ParcelFileDescriptor.detachFd",
-            ));
+            return Err(jni::errors::Error::NullPtr("ParcelFileDescriptor.detachFd"));
         }
 
         // SAFETY: detachFd transfers a newly opened descriptor to this caller.
@@ -116,9 +110,7 @@ fn detach_launch_content_fd(app: &AndroidApp) -> Result<Option<OwnedFd>, String>
 
 /// Inspect an externally opened package using the existing Rust PFS0/XCI
 /// parser. The descriptor is consumed on every parser return path.
-pub fn inspect_launch_package(
-    app: &AndroidApp,
-) -> Result<Option<LaunchPackageInspection>, String> {
+pub fn inspect_launch_package(app: &AndroidApp) -> Result<Option<LaunchPackageInspection>, String> {
     let Some(owned_fd) = detach_launch_content_fd(app)? else {
         return Ok(None);
     };
