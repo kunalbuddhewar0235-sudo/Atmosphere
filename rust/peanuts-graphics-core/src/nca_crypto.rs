@@ -186,6 +186,124 @@ pub fn decrypt_aes_ctr_at_offset(
     Ok(())
 }
 
+
+/// Bounded C ABI surface for the Android package-integrity adapter.
+pub const NCA_CRYPTO_FFI_OK: i32 = 0;
+pub const NCA_CRYPTO_FFI_INVALID_ARGUMENT: i32 = -1;
+pub const NCA_CRYPTO_FFI_INVALID_KEY_SIZE: i32 = -2;
+pub const NCA_CRYPTO_FFI_OFFSET_OUT_OF_RANGE: i32 = -3;
+pub const NCA_CRYPTO_FFI_READ_TOO_LARGE: i32 = -4;
+pub const NCA_CRYPTO_FFI_DECRYPTION_FAILED: i32 = -5;
+pub const MAX_NCA_CTR_FFI_READ_BYTES: usize = 1024 * 1024;
+
+fn clear_nca_ctr_key_output(output: *mut u8, output_capacity: usize) {
+    if !output.is_null() && output_capacity >= AES_BLOCK_SIZE {
+        // SAFETY: the C ABI contract requires output to be writable for the
+        // declared capacity; only the 16-byte key prefix is touched here.
+        unsafe {
+            core::slice::from_raw_parts_mut(output, AES_BLOCK_SIZE).zeroize();
+        }
+    }
+}
+
+/// Unwrap the NCA AES-CTR key slot using Atmosphere SPL GenerateAesKey.
+///
+/// The caller supplies the exact 0x100-byte encrypted NCA key area and the
+/// 16-byte key-area access key parsed from prod.keys. Key bytes are never
+/// returned in diagnostics or persisted. The output is cleared on failure.
+///
+/// # Safety
+/// Non-null input pointers must reference the declared readable spans.
+/// output must reference at least 16 writable bytes. Input and output ranges
+/// must not overlap and must remain valid for this synchronous call.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_nca_aes_ctr_key_unwrap(
+    encrypted_key_area: *const u8,
+    encrypted_key_area_size: usize,
+    key_area_access_key: *const u8,
+    key_area_access_key_size: usize,
+    output_key: *mut u8,
+    output_capacity: usize,
+) -> i32 {
+    clear_nca_ctr_key_output(output_key, output_capacity);
+    if encrypted_key_area.is_null()
+        || key_area_access_key.is_null()
+        || output_key.is_null()
+        || output_capacity < AES_BLOCK_SIZE
+        || encrypted_key_area_size != ENCRYPTED_KEY_AREA_SIZE
+    {
+        return NCA_CRYPTO_FFI_INVALID_ARGUMENT;
+    }
+    if key_area_access_key_size != AES_BLOCK_SIZE {
+        return NCA_CRYPTO_FFI_INVALID_KEY_SIZE;
+    }
+
+    // SAFETY: validated by the caller contract and the exact-size checks.
+    let encrypted = unsafe {
+        core::slice::from_raw_parts(encrypted_key_area, ENCRYPTED_KEY_AREA_SIZE)
+    };
+    // SAFETY: validated by the caller contract and the exact-size check.
+    let access_key = unsafe {
+        core::slice::from_raw_parts(key_area_access_key, AES_BLOCK_SIZE)
+    };
+
+    match decrypt_aes_ctr_key(encrypted, access_key) {
+        Ok(secret) => {
+            // SAFETY: output_key is writable for at least 16 bytes.
+            let output = unsafe {
+                core::slice::from_raw_parts_mut(output_key, AES_BLOCK_SIZE)
+            };
+            output.copy_from_slice(secret.as_bytes());
+            NCA_CRYPTO_FFI_OK
+        }
+        Err(NcaCryptoError::InvalidKeySize) => NCA_CRYPTO_FFI_INVALID_KEY_SIZE,
+        Err(_) => NCA_CRYPTO_FFI_DECRYPTION_FAILED,
+    }
+}
+
+/// Decrypt one bounded random-access range from an NCA AES-CTR section.
+///
+/// The counter is derived from the absolute NCA-entry offset, exactly as in
+/// Atmosphere's AesCtrStorage. The input buffer is decrypted in place.
+///
+/// # Safety
+/// bytes must reference byte_len writable bytes (or be null when byte_len is
+/// zero); key must reference 16 readable bytes. The ranges must not overlap
+/// and must remain valid for this synchronous call.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_nca_aes_ctr_decrypt_at_offset(
+    bytes: *mut u8,
+    byte_len: usize,
+    key: *const u8,
+    key_len: usize,
+    upper_iv: u64,
+    absolute_nca_offset: u64,
+) -> i32 {
+    if key.is_null() || (byte_len != 0 && bytes.is_null()) {
+        return NCA_CRYPTO_FFI_INVALID_ARGUMENT;
+    }
+    if key_len != AES_BLOCK_SIZE {
+        return NCA_CRYPTO_FFI_INVALID_KEY_SIZE;
+    }
+    if byte_len > MAX_NCA_CTR_FFI_READ_BYTES {
+        return NCA_CRYPTO_FFI_READ_TOO_LARGE;
+    }
+    // SAFETY: key is required to reference exactly 16 readable bytes.
+    let key_bytes = unsafe { core::slice::from_raw_parts(key, AES_BLOCK_SIZE) };
+    // SAFETY: bytes is required to reference byte_len writable bytes.
+    let output = if byte_len == 0 {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(bytes, byte_len) }
+    };
+    match decrypt_aes_ctr_at_offset(output, key_bytes, upper_iv, absolute_nca_offset) {
+        Ok(()) => NCA_CRYPTO_FFI_OK,
+        Err(NcaCryptoError::InvalidKeySize) => NCA_CRYPTO_FFI_INVALID_KEY_SIZE,
+        Err(NcaCryptoError::OffsetOutOfRange) => NCA_CRYPTO_FFI_OFFSET_OUT_OF_RANGE,
+        Err(_) => NCA_CRYPTO_FFI_DECRYPTION_FAILED,
+    }
+}
+
 fn multiply_xts_tweak(tweak: &mut [u8; AES_BLOCK_SIZE]) {
     // XTS tweak is a little-endian polynomial. Carry exits byte 15 and the
     // reduction polynomial contributes 0x87 to byte 0.
@@ -707,6 +825,90 @@ mod tests {
             decrypt_aes_ctr_at_offset(&mut partial, &key, upper_iv, i64::MAX as u64 + 1),
             Err(NcaCryptoError::OffsetOutOfRange)
         );
+    }
+
+    #[test]
+    fn rustcrypto_ctr_matches_openssl_absolute_nca_offset_vector() {
+        const KEY: [u8; 16] = [
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+            0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+        ];
+        const UPPER_IV: u64 = 0x5566_7788_1122_3344;
+        const ABSOLUTE_NCA_OFFSET: u64 = 0x0C00;
+        const PLAINTEXT: [u8; 64] = [
+            0x0b,0x30,0x55,0x7a,0x9f,0xc4,0xe9,0x0e,
+            0x33,0x58,0x7d,0xa2,0xc7,0xec,0x11,0x36,
+            0x5b,0x80,0xa5,0xca,0xef,0x14,0x39,0x5e,
+            0x83,0xa8,0xcd,0xf2,0x17,0x3c,0x61,0x86,
+            0xab,0xd0,0xf5,0x1a,0x3f,0x64,0x89,0xae,
+            0xd3,0xf8,0x1d,0x42,0x67,0x8c,0xb1,0xd6,
+            0xfb,0x20,0x45,0x6a,0x8f,0xb4,0xd9,0xfe,
+            0x23,0x48,0x6d,0x92,0xb7,0xdc,0x01,0x26,
+        ];
+        const CIPHERTEXT: [u8; 64] = [
+            0xbc,0xf3,0x81,0xd0,0xa6,0x78,0x2b,0xf4,
+            0x37,0x2b,0x46,0x82,0x80,0xbf,0x75,0x24,
+            0x36,0xb4,0x14,0x63,0x3e,0x48,0x27,0x93,
+            0x30,0xf7,0x83,0xb4,0x18,0x10,0xdd,0x94,
+            0x3b,0x28,0xb7,0x4c,0x3f,0x9e,0x5d,0x67,
+            0x17,0x8b,0xbb,0x3d,0xa9,0xec,0x9e,0x7e,
+            0xbb,0xec,0xbe,0xcf,0x10,0x1d,0xb5,0xdd,
+            0x57,0x82,0x64,0x83,0xb2,0xac,0x04,0xd3,
+        ];
+
+        let mut whole = CIPHERTEXT;
+        decrypt_aes_ctr_at_offset(
+            &mut whole, &KEY, UPPER_IV, ABSOLUTE_NCA_OFFSET,
+        ).unwrap();
+        assert_eq!(whole, PLAINTEXT);
+
+        let mut partial = CIPHERTEXT[7..31].to_vec();
+        decrypt_aes_ctr_at_offset(
+            &mut partial, &KEY, UPPER_IV, ABSOLUTE_NCA_OFFSET + 7,
+        ).unwrap();
+        assert_eq!(partial, PLAINTEXT[7..31]);
+    }
+
+    #[test]
+    fn rust_nca_crypto_ffi_unwraps_and_clears_failed_output() {
+        const ACCESS_KEY: [u8; 16] = [
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+            0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+        ];
+        const CIPHERTEXT: [u8; 16] = [
+            0xf0,0x82,0x7b,0x20,0x5a,0xe9,0xcc,0xf0,
+            0x1b,0x82,0xca,0xdd,0xf2,0x18,0x69,0x48,
+        ];
+        const EXPECTED: [u8; 16] = [
+            0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+            0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,
+        ];
+        let mut encrypted_area = [0u8; ENCRYPTED_KEY_AREA_SIZE];
+        encrypted_area[AES_CTR_KEY_OFFSET..AES_CTR_KEY_OFFSET + AES_BLOCK_SIZE]
+            .copy_from_slice(&CIPHERTEXT);
+        let mut output = [0xa5u8; AES_BLOCK_SIZE];
+        // SAFETY: all slices remain valid and non-overlapping for this call.
+        let status = unsafe {
+            peanuts_nca_aes_ctr_key_unwrap(
+                encrypted_area.as_ptr(), encrypted_area.len(),
+                ACCESS_KEY.as_ptr(), ACCESS_KEY.len(),
+                output.as_mut_ptr(), output.len(),
+            )
+        };
+        assert_eq!(status, NCA_CRYPTO_FFI_OK);
+        assert_eq!(output, EXPECTED);
+
+        output.fill(0xa5);
+        // SAFETY: pointers and capacities satisfy the FFI contract.
+        let status = unsafe {
+            peanuts_nca_aes_ctr_key_unwrap(
+                encrypted_area.as_ptr(), encrypted_area.len(),
+                ACCESS_KEY.as_ptr(), ACCESS_KEY.len() - 1,
+                output.as_mut_ptr(), output.len(),
+            )
+        };
+        assert_eq!(status, NCA_CRYPTO_FFI_INVALID_KEY_SIZE);
+        assert_eq!(output, [0; AES_BLOCK_SIZE]);
     }
 
     #[test]
