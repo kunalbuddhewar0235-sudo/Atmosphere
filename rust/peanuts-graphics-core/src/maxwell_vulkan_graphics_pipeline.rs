@@ -2123,6 +2123,71 @@ mod tests {
     }
 
     #[test]
+    fn stages_constant_buffer_bytes_and_zeroes_stale_revision_ranges() {
+        let fixture = MaxwellBringupTriangleFixture::new();
+        let mut processor = MaxwellCommandProcessorState::new();
+        processor.process_pushbuffer(&fixture.pushbuffer_words).unwrap();
+        let events = processor.take_draw_events();
+        let reader = SliceGpuMemoryReader {
+            vertex_va: fixture.vertex_gpu_va,
+            vertex_bytes: &fixture.vertex_bytes,
+            index_va: fixture.index_gpu_va,
+            index_bytes: &fixture.index_bytes,
+        };
+        let description =
+            crate::maxwell_vulkan_draw_description::build_maxwell_vulkan_draw_description(
+                &events[0], &reader,
+            )
+            .unwrap();
+        let mut plan = build_vulkan_draw_command_plan(
+            &description,
+            &GraphicsDeviceLimits::vulkan_1_1_minimum(),
+        )
+        .unwrap();
+
+        // Reuse a small verified range inside the fixture's vertex allocation
+        // as a test constant-buffer range; it exercises the same reader contract.
+        let cbuf_address = fixture.vertex_gpu_va + 4;
+        let cbuf_len = 16usize;
+        let (identity, content_revision) =
+            reader.identity_and_revision(cbuf_address, cbuf_len).unwrap();
+        let staging_offset = align_up_u64(
+            plan.total_staging_bytes,
+            DRAW_STAGING_ALIGNMENT_BYTES,
+        )
+        .unwrap();
+        let byte_len = cbuf_len as u64;
+        plan.constant_buffer_uploads.push(GuestBufferUploadSpec {
+            binding_id: None,
+            descriptor_binding: Some(19),
+            gpu_address: cbuf_address,
+            byte_len,
+            staging_offset,
+            identity,
+            content_revision,
+        });
+        plan.total_staging_bytes = staging_offset + byte_len;
+
+        let mut staging = vec![0xAA; plan.total_staging_bytes as usize];
+        stage_draw_buffers(&plan, &reader, &mut staging).unwrap();
+        let start = staging_offset as usize;
+        let end = start + cbuf_len;
+        assert_eq!(
+            &staging[start..end],
+            &fixture.vertex_bytes[4..4 + cbuf_len]
+        );
+
+        let mut stale_plan = plan.clone();
+        stale_plan.constant_buffer_uploads[0].content_revision += 1;
+        let mut stale_staging = vec![0xAA; stale_plan.total_staging_bytes as usize];
+        assert_eq!(
+            stage_draw_buffers(&stale_plan, &reader, &mut stale_staging),
+            Err(VulkanGraphicsPlanError::GuestMemoryChanged)
+        );
+        assert!(stale_staging[start..end].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
     fn rejects_device_limit_overflow_and_stale_guest_revision() {
         let fixture = MaxwellBringupTriangleFixture::new();
         let mut processor = MaxwellCommandProcessorState::new();
