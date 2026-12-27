@@ -564,15 +564,22 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 });
             }
             let offset = ((raw >> 20) & 0x3ff) as u32;
+            let target = parse_attr_offset(slot_index, offset, count, false)?;
             let Gm20bAttrTarget::Generic {
                 location,
                 first_component,
-            } = parse_attr_offset(slot_index, offset, count, false)?
+            } = target
             else {
-                unreachable!();
+                return Err(Gm20bDecodeError::InvalidAttributeOffset {
+                    slot_index,
+                    offset,
+                    count,
+                });
             };
             let SphStageIo::Vtg { imap_generic, .. } = &sph.io else {
-                unreachable!();
+                return Err(Gm20bDecodeError::UnsupportedSphFeature(
+                    "vertex_input_with_non_vertex_sph_io",
+                ));
             };
             let mask = vertex_inputs.entry(location).or_insert([false; 4]);
             for c in first_component..first_component + count {
@@ -635,7 +642,9 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 ..
             } = &sph.io
             else {
-                unreachable!();
+                return Err(Gm20bDecodeError::UnsupportedSphFeature(
+                    "vertex_output_with_non_vertex_sph_io",
+                ));
             };
             match target {
                 Gm20bAttrTarget::Position { first_component } => {
@@ -707,7 +716,9 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 ..
             } = &sph.io
             else {
-                unreachable!();
+                return Err(Gm20bDecodeError::UnsupportedSphFeature(
+                    "fragment_input_with_non_pixel_sph_io",
+                ));
             };
             match target {
                 Gm20bAttrTarget::Position { first_component } => {
