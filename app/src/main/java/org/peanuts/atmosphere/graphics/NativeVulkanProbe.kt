@@ -54,6 +54,7 @@ object NativeVulkanProbe {
     external fun runGuestMemoryFaultDiagnostics(): String
     external fun runGuestMemoryTransferAtomicity(): String
     external fun runGuestMemoryAllocationRecovery(): String
+    external fun runGuestMemoryPoolDiagnostics(): String
     external fun runGuestMemoryIsolation(): String
     external fun runGuestProcessMemoryIntegration(): String
     external fun runCooperativeGuestThreads(): String
