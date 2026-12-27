@@ -502,10 +502,10 @@ fn with_verified_nca_filesystem_inner<R>(
     }
 }
 
-/// Opens an unencrypted or rights-free AES-CTR NCA filesystem. Rights-ID
-/// protected content remains rejected by this API; use the explicit title-key
-/// API below when the caller supplies a matching user-owned title.keys mapping.
-pub fn with_verified_nca_filesystem<R>(
+/// Test-only section-integrity opener. Production code must use the
+/// Sign1-required `with_authenticated_nca_filesystem` entry points.
+#[cfg(test)]
+pub(crate) fn with_verified_nca_filesystem<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
     filesystem_index: usize,
@@ -530,11 +530,11 @@ pub fn with_verified_nca_filesystem<R>(
     )
 }
 
-/// Opens a rights-ID protected NCA filesystem with an explicit user-supplied
-/// title.keys mapping. The exact NCA Rights ID must have one unique mapping.
-/// Ticket parsing/signature verification and titlekek derivation are separate
-/// and are not implied by accepting this externally supplied key.
-pub fn with_verified_nca_filesystem_with_title_keys<R>(
+/// Test-only section-integrity opener with an explicit title.keys mapping.
+/// It deliberately does not authenticate NCA Sign1 and is unavailable in
+/// production builds.
+#[cfg(test)]
+pub(crate) fn with_verified_nca_filesystem_with_title_keys<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
     title_keys_contents: &[u8],

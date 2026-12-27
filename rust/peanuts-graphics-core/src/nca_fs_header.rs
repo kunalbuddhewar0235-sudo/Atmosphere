@@ -256,7 +256,7 @@ impl NcaFsHeaderMetadata {
 /// The integrity result is produced internally and cannot be supplied or
 /// fabricated by callers. The returned view is tied to the exact section
 /// source and metadata that were verified.
-pub fn verify_nca_section_and_open_pfs0<'a>(
+pub(crate) fn verify_nca_section_and_open_pfs0<'a>(
     fs_header: &[u8],
     fs_info: crate::nca_section_integrity::NcaFileSystemInfoFfi,
     nca_entry_size: u64,
