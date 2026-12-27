@@ -136,6 +136,7 @@ pub enum VulkanGraphicsPlanError {
     UnknownVertexAttributeBinding { attribute: u8, binding: u8 },
     DeviceLimitExceeded(&'static str),
     UploadBudgetExceeded,
+    AllocationFailure,
     ArithmeticOverflow,
     IncompatibleBootstrapShaderInput,
     IncompatibleGuestShaderInput,
@@ -380,12 +381,22 @@ pub fn build_vulkan_draw_command_plan(
         return Err(VulkanGraphicsPlanError::DeviceLimitExceeded("maxVertexInputAttributes"));
     }
 
-    let mut sorted_bindings = description.bindings.clone();
-    sorted_bindings.sort_by_key(|b| b.buffer_id);
-    let mut bindings = Vec::with_capacity(sorted_bindings.len());
-    let mut vertex_uploads = Vec::with_capacity(sorted_bindings.len());
+    let mut sorted_bindings = Vec::new();
+    sorted_bindings.try_reserve_exact(description.bindings.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
+    sorted_bindings.extend(description.bindings.iter());
+    sorted_bindings.sort_by_key(|binding| binding.buffer_id);
+
+    let mut bindings = Vec::new();
+    bindings.try_reserve_exact(sorted_bindings.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
+    let mut vertex_uploads = Vec::new();
+    vertex_uploads.try_reserve_exact(sorted_bindings.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
     let mut cursor = 0u64;
-    let mut binding_ids = Vec::with_capacity(sorted_bindings.len());
+    let mut binding_ids = Vec::new();
+    binding_ids.try_reserve_exact(sorted_bindings.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
 
     for binding in &sorted_bindings {
         if binding_ids.last().copied() == Some(binding.buffer_id) {
@@ -430,9 +441,14 @@ pub fn build_vulkan_draw_command_plan(
         cursor = next_cursor;
     }
 
-    let mut sorted_attributes = description.attributes.clone();
-    sorted_attributes.sort_by_key(|a| a.attribute_index);
-    let mut attributes = Vec::with_capacity(sorted_attributes.len());
+    let mut sorted_attributes = Vec::new();
+    sorted_attributes.try_reserve_exact(description.attributes.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
+    sorted_attributes.extend(description.attributes.iter());
+    sorted_attributes.sort_by_key(|attribute| attribute.attribute_index);
+    let mut attributes = Vec::new();
+    attributes.try_reserve_exact(sorted_attributes.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
     let mut last_location: Option<u8> = None;
     for attr in &sorted_attributes {
         if last_location == Some(attr.attribute_index) {
