@@ -854,12 +854,12 @@ impl MaxwellBringupTriangleFixture {
             &mut pushbuffer_words,
             0x1c04,
             &[(vertex_gpu_va >> 32) as u32, vertex_gpu_va as u32],
-        );
+        )?;
         push_inc(
             &mut pushbuffer_words,
             0x1f00,
             &[(vertex_limit >> 32) as u32, vertex_limit as u32],
-        );
+        )?;
         // Non-instanced stream 0: K_VERTEX_ARRAY_PER_INSTANCE (method 0x1880) = 0.
         push_imm(&mut pushbuffer_words, 0x1880, 0 )?;
 
@@ -882,7 +882,7 @@ impl MaxwellBringupTriangleFixture {
                 index_limit as u32,
                 1,
             ],
-        );
+        )?;
         // VertexBegin = TriangleList (4), DrawElementsFirst = 0, DrawElementsCount = 3.
         push_imm(&mut pushbuffer_words, 0x1618, 4 )?;
         push_imm(&mut pushbuffer_words, 0x17dc, 0 )?;
@@ -924,15 +924,24 @@ impl MaxwellBringupTriangleFixture {
             .map_err(|e| format!("draw plan: {e:?}"))?;
         validate_bootstrap_passthrough_inputs(&plan)
             .map_err(|e| format!("shader input contract: {e:?}"))?;
-        let mut staging_bytes = vec![0u8; plan.total_staging_bytes as usize];
+        let staging_len = usize::try_from(plan.total_staging_bytes)
+            .map_err(|_| "bring-up staging size exceeds host address width".to_owned())?;
+        let mut staging_bytes = Vec::new();
+        staging_bytes.try_reserve_exact(staging_len)
+            .map_err(|_| "bring-up staging allocation failed".to_owned())?;
+        staging_bytes.resize(staging_len, 0);
         stage_draw_buffers(&plan, &reader, &mut staging_bytes)
             .map_err(|e| format!("stage buffers: {e:?}"))?;
+        let mut draws = Vec::new();
+        draws.try_reserve_exact(1)
+            .map_err(|_| "bring-up draw metadata allocation failed".to_owned())?;
+        draws.push(StagedGraphicsDraw {
+            plan,
+            upload_offset: 0,
+            guest_shaders: None,
+        });
         Ok(StagedGraphicsDrawBatch {
-            draws: vec![StagedGraphicsDraw {
-                plan,
-                upload_offset: 0,
-                guest_shaders: None,
-            }],
+            draws,
             staging_bytes,
         })
     }
