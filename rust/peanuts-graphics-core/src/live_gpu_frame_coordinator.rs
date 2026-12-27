@@ -21,6 +21,7 @@ use crate::nvhost_syncpoint::NvHostFence;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveFrameCoordinatorError {
     PreviousFrameStillInFlight,
+    SubmissionCancellationFailed,
 }
 
 #[derive(Clone, Debug)]
@@ -173,14 +174,15 @@ impl LiveTitleFrameCoordinator {
         &mut self,
         limits: &GraphicsDeviceLimits,
         backend: &mut B,
-    ) -> Result<Option<&StagedGraphicsDrawBatch>, B::Error> {
+    ) -> Result<Option<(u64, &StagedGraphicsDrawBatch)>, B::Error> {
         let active = backend.active_session_handle();
-        if let Some(queued) = &self.queued {
+        if let Some(queued) = self.queued.as_ref() {
             if Some(queued.session_handle) != active {
-                if let Some(stale) = self.queued.take() {
-                    let _ = backend
-                        .fail_submissions(stale.session_handle, &stale.batch.submission_ids);
-                }
+                // Do not drop queued IDs until the owning runtime confirms their
+                // cancellation. A transient backend error must leave the exact
+                // batch available for a later retry.
+                backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids)?;
+                self.queued = None;
             }
         }
         if self.queued.is_none() {
@@ -193,7 +195,7 @@ impl LiveTitleFrameCoordinator {
                 }
             }
         }
-        Ok(self.queued.as_ref().map(|entry| &entry.batch.batch))
+        Ok(self.queued.as_ref().map(|entry| (entry.session_handle, &entry.batch.batch)))
     }
 
     /// Record the exact outcome of presenting the queued live batch.
@@ -232,10 +234,12 @@ impl LiveTitleFrameCoordinator {
         } else if retry_if_unsubmitted {
             Ok(())
         } else {
-            if let Some(queued) = self.queued.take() {
-                let _ = backend
-                    .fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+            if let Some(queued) = self.queued.as_ref() {
+                if backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids).is_err() {
+                    return Err(LiveFrameCoordinatorError::SubmissionCancellationFailed);
+                }
             }
+            self.queued = None;
             Ok(())
         }
     }
@@ -253,8 +257,14 @@ impl LiveTitleFrameCoordinator {
         B: LiveTitleDrawBackend,
     {
         let retired = self.retire_in_flight(wait_for_fence, backend);
-        if let Some(queued) = self.queued.take() {
-            let _ = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+        if let Some(queued) = self.queued.as_ref() {
+            if let Err(error) = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids) {
+                return FrameRetireOutcome::BackendError {
+                    session_handle: queued.session_handle,
+                    error: format!("queued submission cancellation failed: {error:?}"),
+                };
+            }
+            self.queued = None;
         }
         retired
     }
