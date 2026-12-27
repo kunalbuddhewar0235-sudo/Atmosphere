@@ -399,7 +399,7 @@ fn native_bindings_for_batch(
 
 #[cfg(target_os = "android")]
 fn prepare_native_gpu_submission(
-    frame_coordinator: &LiveTitleFrameCoordinator,
+    session_handle: u64,
     gpu: &VulkanAndroidDevice,
     upload_cache: &mut GuestGpuUploadCache,
     next_submission_serial: &mut u64,
@@ -407,9 +407,9 @@ fn prepare_native_gpu_submission(
     pending_session_handle: &mut Option<u64>,
     batch: &StagedGraphicsDrawBatch,
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
-    let session_handle = frame_coordinator.queued_session_handle()
-        .filter(|handle| *handle != 0)
-        .ok_or_else(|| "production guest draw rejected: queued batch has no authenticated title session".to_owned())?;
+    if session_handle == 0 {
+        return Err("production guest draw rejected: queued batch has no authenticated title session".to_owned());
+    }
     let manager = gpu.tegra_gpu_memory_manager()
         .ok_or_else(|| "production guest draw rejected: device-owned native GPU memory manager is unavailable".to_owned())?;
 
@@ -949,10 +949,10 @@ pub fn android_main(app: AndroidApp) {
                     let next_submission_serial = &mut active.next_gpu_memory_submission_serial;
                     let pending_submission_serial = &mut active.pending_gpu_memory_submission_serial;
                     let pending_session_handle = &mut active.pending_gpu_memory_session_handle;
-                    match frame_coordinator.prepare_next_batch(&graphics_limits, &mut backend) {
-                        Ok(Some(live_batch)) => {
+                    match frame_coordinator.prepare_next_batch_with_session(&graphics_limits, &mut backend) {
+                        Ok(Some((session_handle, live_batch))) => {
                             match prepare_native_gpu_submission(
-                                frame_coordinator,
+                                session_handle,
                                 gpu,
                                 upload_cache,
                                 next_submission_serial,

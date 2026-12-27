@@ -154,14 +154,15 @@ impl LiveTitleFrameCoordinator {
         }
     }
 
-    /// Return the currently queued batch (preserving submission order across
-    /// pre-submit retries) or drain the next atomic batch from the active
-    /// authenticated title session.
-    pub fn prepare_next_batch<B: LiveTitleDrawBackend>(
+    /// Return the currently queued batch together with the exact session that
+    /// owns it, preserving borrow and session identity in one operation.
+    /// Returning the handle alongside the borrowed batch avoids a second borrow
+    /// of this coordinator while Android records the batch without cloning bytes.
+    pub fn prepare_next_batch_with_session<B: LiveTitleDrawBackend>(
         &mut self,
         limits: &GraphicsDeviceLimits,
         backend: &mut B,
-    ) -> Result<Option<&StagedGraphicsDrawBatch>, B::Error> {
+    ) -> Result<Option<(u64, &StagedGraphicsDrawBatch)>, B::Error> {
         let active = backend.active_session_handle();
         if let Some(queued) = &self.queued {
             if Some(queued.session_handle) != active {
@@ -181,7 +182,18 @@ impl LiveTitleFrameCoordinator {
                 }
             }
         }
-        Ok(self.queued.as_ref().map(|entry| &entry.batch.batch))
+        Ok(self.queued.as_ref().map(|entry| (entry.session_handle, &entry.batch.batch)))
+    }
+
+    /// Backwards-compatible batch-only view for callers that do not need the
+    /// associated authenticated session handle.
+    pub fn prepare_next_batch<B: LiveTitleDrawBackend>(
+        &mut self,
+        limits: &GraphicsDeviceLimits,
+        backend: &mut B,
+    ) -> Result<Option<&StagedGraphicsDrawBatch>, B::Error> {
+        self.prepare_next_batch_with_session(limits, backend)
+            .map(|queued| queued.map(|(_session_handle, batch)| batch))
     }
 
     /// Record the exact outcome of presenting the queued live batch.
@@ -490,6 +502,23 @@ mod tests {
             .unwrap();
         assert_eq!(reply.result, NvResultCode::Success);
         u32::from_le_bytes(reply.output[20..24].try_into().unwrap())
+    }
+
+    #[test]
+    fn prepare_next_batch_returns_exact_owning_session_with_borrowed_batch() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coordinator = LiveTitleFrameCoordinator::new();
+
+        let (session_handle, batch) = coordinator
+            .prepare_next_batch_with_session(&limits, &mut backend)
+            .unwrap()
+            .expect("submitted title draw must be queued");
+        assert_eq!(session_handle, 42);
+        assert_eq!(batch.draws.len(), 1);
+        assert_eq!(coordinator.queued_session_handle(), Some(session_handle));
+        backend.runtime.stop_and_release().unwrap();
     }
 
     #[test]
