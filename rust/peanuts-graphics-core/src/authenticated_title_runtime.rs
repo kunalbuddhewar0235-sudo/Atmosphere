@@ -1438,7 +1438,6 @@ pub(crate) mod tests {
             token,
             loaded,
             &config,
-            None,
         ).unwrap()
     }
 
@@ -1623,7 +1622,7 @@ pub(crate) mod tests {
             ..AuthenticatedTitleRuntimeConfig::default()
         };
         let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program_for_tests(
-            coordinator, token, loaded, &config, None,
+            coordinator, token, loaded, &config,
         ).unwrap();
 
         let nvmap_fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
