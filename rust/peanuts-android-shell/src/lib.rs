@@ -200,6 +200,18 @@ struct GuestGpuUploadCache {
 
 #[cfg(target_os = "android")]
 impl GuestGpuUploadCache {
+    fn release_or_defer(
+        &mut self,
+        manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        allocation: GpuAllocationIdentity,
+        context: &str,
+    ) {
+        if let Err(error) = manager.release(allocation) {
+            eprintln!("Peanuts {context} allocation release deferred: {error:?}");
+            self.retired.push(allocation);
+        }
+    }
+
     fn upload_or_reuse(
         &mut self,
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
@@ -228,18 +240,23 @@ impl GuestGpuUploadCache {
                 || resolved.allocation_offset != 0
                 || resolved.requested_bytes != byte_len
                 || resolved.contiguous_bytes < byte_len
+                || resolved.native_handle == 0
+                || resolved.native_byte_len < byte_len
             {
                 return Err("cached native guest buffer no longer covers the exact uploaded range".to_owned());
             }
             return Ok(existing);
         }
 
-        // Build a replacement off to the side. It is not published in the
-        // revision cache until the entire upload and native-range validation pass.
+        // Replacing one cache key and evicting one entry can retire at most
+        // two allocations. Reserve their slots before creating a native backing.
+        self.retired.try_reserve(2)
+            .map_err(|_| "native guest upload retirement metadata allocation failed".to_owned())?;
+
         let allocation = manager.allocate(byte_len, 16, ResourceAccess::ReadOnly)
             .map_err(|error| format!("native guest buffer allocation failed: {error:?}"))?;
         if let Err(error) = manager.write_cpu(allocation, 0, bytes) {
-            let _ = manager.release(allocation);
+            self.release_or_defer(manager, allocation, "partially uploaded guest buffer");
             return Err(format!("native guest buffer upload failed: {error:?}"));
         }
         let resolved = match manager.resolve_native_gpu_address(
@@ -249,7 +266,7 @@ impl GuestGpuUploadCache {
         ) {
             Ok(resolved) => resolved,
             Err(error) => {
-                let _ = manager.release(allocation);
+                self.release_or_defer(manager, allocation, "unvalidated guest buffer");
                 return Err(format!("new native guest buffer validation failed: {error:?}"));
             }
         };
@@ -260,11 +277,18 @@ impl GuestGpuUploadCache {
             || resolved.native_handle == 0
             || resolved.native_byte_len < byte_len
         {
-            let _ = manager.release(allocation);
+            self.release_or_defer(manager, allocation, "invalid guest buffer");
             return Err("new native guest buffer does not cover the exact guest upload".to_owned());
         }
 
-        if let Some(previous) = self.revisions.insert(key, content_revision, allocation) {
+        let previous = match self.revisions.try_insert(key, content_revision, allocation) {
+            Ok(previous) => previous,
+            Err((error, unpublished)) => {
+                self.release_or_defer(manager, unpublished, "unpublished guest buffer");
+                return Err(format!("native guest upload cache publication failed: {error:?}"));
+            }
+        };
+        if let Some(previous) = previous {
             self.retired.push(previous);
         }
         if self.revisions.len() > MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES {
@@ -275,22 +299,30 @@ impl GuestGpuUploadCache {
         Ok(allocation)
     }
 
-    fn retire_other_sessions(&mut self, session_handle: u64) {
-        self.retired.extend(self.revisions.remove_other_sessions(session_handle));
+    fn retire_other_sessions(&mut self, session_handle: u64) -> Result<(), String> {
+        self.retired.try_reserve(self.revisions.len())
+            .map_err(|_| "stale-session GPU retirement metadata allocation failed".to_owned())?;
+        let removed = self.revisions.try_remove_other_sessions(session_handle)
+            .map_err(|error| format!("stale-session GPU cache removal failed: {error:?}"))?;
+        self.retired.extend(removed);
+        Ok(())
     }
 
     fn collect_retired(
         &mut self,
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
     ) {
-        let retired = core::mem::take(&mut self.retired);
-        for allocation in retired {
+        let mut index = 0;
+        while index < self.retired.len() {
+            let allocation = self.retired[index];
             match manager.release(allocation) {
-                Ok(()) | Err(GpuMemoryError::StaleAllocation) => {}
-                Err(GpuMemoryError::AllocationInUse) => self.retired.push(allocation),
+                Ok(()) | Err(GpuMemoryError::StaleAllocation) => {
+                    self.retired.swap_remove(index);
+                }
+                Err(GpuMemoryError::AllocationInUse) => index += 1,
                 Err(error) => {
                     eprintln!("Peanuts deferred native GPU buffer release failed: {error:?}");
-                    self.retired.push(allocation);
+                    index += 1;
                 }
             }
         }
