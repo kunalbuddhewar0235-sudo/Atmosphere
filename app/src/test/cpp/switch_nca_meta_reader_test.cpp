@@ -261,7 +261,7 @@ void testAcceptsRetailCnmtWithOpaqueDevelopmentDigest() {
     // Retail CNMT retains the digest from its development counterpart. Change
     // a structural record byte without resealing the embedded development
     // digest; the containing verified NCA section authenticates these bytes.
-    cnmt[0x06] ^= 0x01u; // Change the title ID but preserve structural bounds.
+    cnmt[0x00] ^= 0x01u; // Change the title ID but preserve structural bounds.
     const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
     MemorySource ncaEntry(sectionBytes);
     std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
