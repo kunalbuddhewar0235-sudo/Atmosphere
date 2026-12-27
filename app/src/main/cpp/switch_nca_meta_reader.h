@@ -47,6 +47,7 @@ enum class NcaMetaNcaError : uint8_t {
     CnmtReadFailed,
     CnmtParseFailed,
     CnmtDigestMismatch,
+    CnmtDigestInvalid,
     CnmtExtendedMetadataInvalid,
 };
 
