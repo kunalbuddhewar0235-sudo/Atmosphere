@@ -176,44 +176,72 @@ impl NvHostSyncpointTable {
         Ok(next)
     }
 
-    /// Record real GPU completion for `submission_id`. Advances `min_value`
-    /// only across the contiguous completed prefix of each affected syncpoint.
+    /// Record real GPU completion for one fenced submission. Unfenced
+    /// submissions are handled by NvDrvDevice and do not call this method.
     pub fn complete_submission(
         &mut self,
         submission_id: u64,
     ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
-        let mut completed = Vec::new();
-        let mut remaining = Vec::with_capacity(self.pending.len());
-        let mut affected_ids = [false; MAX_NVHOST_SYNCPOINTS];
-        let mut matched = false;
+        if !self.pending.iter().any(|entry| entry.submission_id == submission_id) {
+            return Err(NvHostSyncpointError::SubmissionNotFound);
+        }
+        self.complete_submissions(&[submission_id])
+    }
 
-        for entry in self.pending.drain(..) {
-            if entry.submission_id == submission_id {
-                matched = true;
+    /// Atomically retire a group of submissions whose Vulkan fences have all
+    /// signaled. All allocation and ID validation occurs before any pending
+    /// fence or syncpoint min_value is changed. This makes a retry of a failed
+    /// frame retirement safe: the caller never receives a partially retired
+    /// batch.
+    ///
+    /// Submission IDs with no syncpoint fence are allowed; NvDrv tracks those
+    /// separately and uses this method for the complete mixed batch.
+    pub fn complete_submissions(
+        &mut self,
+        submission_ids: &[u64],
+    ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
+        if submission_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (index, &submission_id) in submission_ids.iter().enumerate() {
+            if submission_ids[..index].contains(&submission_id) {
+                return Err(NvHostSyncpointError::LimitExceeded);
+            }
+        }
+
+        let matching_count = self.pending.iter()
+            .filter(|entry| submission_ids.contains(&entry.submission_id))
+            .count();
+        let mut completed = Vec::new();
+        completed.try_reserve_exact(matching_count)
+            .map_err(|_| NvHostSyncpointError::LimitExceeded)?;
+        let mut remaining = Vec::new();
+        remaining.try_reserve_exact(self.pending.len().saturating_sub(matching_count))
+            .map_err(|_| NvHostSyncpointError::LimitExceeded)?;
+
+        let mut affected_ids = [false; MAX_NVHOST_SYNCPOINTS];
+        for &entry in &self.pending {
+            if submission_ids.contains(&entry.submission_id) {
                 affected_ids[entry.fence.id as usize] = true;
                 completed.push(entry.fence);
             } else {
                 remaining.push(entry);
             }
         }
-        self.pending = remaining;
-        if !matched {
-            return Err(NvHostSyncpointError::SubmissionNotFound);
-        }
 
-        // Advance each affected syncpoint up to the value just before its
-        // oldest still-pending increment, or to max_value if none remain.
+        // The pre-reserved remaining queue is now complete. Publish it before
+        // advancing min_value; no fallible operation follows this point.
+        self.pending = remaining;
         for (index, &affected) in affected_ids.iter().enumerate() {
             if !affected {
                 continue;
             }
             let syncpt_id = index as u32;
-            let oldest_pending = self
-                .pending
-                .iter()
+            let oldest_pending = self.pending.iter()
                 .find(|entry| entry.fence.id == syncpt_id)
                 .map(|entry| entry.fence.value.wrapping_sub(1));
-            self.slots[index].min_value = oldest_pending.unwrap_or(self.slots[index].max_value);
+            self.slots[index].min_value =
+                oldest_pending.unwrap_or(self.slots[index].max_value);
         }
         Ok(completed)
     }
