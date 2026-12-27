@@ -1,0 +1,15 @@
+[package]
+name = "peanuts-runtime"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+peanuts-memory = { path = "../peanuts-memory" }
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

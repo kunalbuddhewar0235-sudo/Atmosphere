@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/peanuts-memory",
+    "crates/peanuts-package",
+    "crates/peanuts-cpu",
+    "crates/peanuts-runtime",
+    "crates/peanuts-android-app",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.101.0"
+license = "GPL-2.0-only"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

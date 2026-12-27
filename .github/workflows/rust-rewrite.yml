@@ -1,0 +1,86 @@
+name: Rust 1.101.0 clean rewrite validation
+
+on:
+  push:
+    branches:
+      - migration/rust-1.101-one-shot
+    paths:
+      - "rust/restart/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/rust-rewrite.yml"
+  pull_request:
+    branches:
+      - android/accelerated-integration-staging
+    paths:
+      - "rust/restart/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/rust-rewrite.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-rewrite-validation
+  cancel-in-progress: true
+
+jobs:
+  host-validation:
+    name: Rust rewrite host tests and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.101.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+          components: rustfmt, clippy
+          targets: aarch64-linux-android
+      - name: Verify compiler pin
+        run: |
+          set -euo pipefail
+          rustc --version | grep -F "rustc 1.101.0 "
+          cargo --version
+      - name: Format
+        run: cargo fmt --manifest-path rust/restart/Cargo.toml --all -- --check
+      - name: Test
+        run: cargo test --manifest-path rust/restart/Cargo.toml --workspace
+      - name: Clippy
+        run: cargo clippy --manifest-path rust/restart/Cargo.toml --workspace --all-targets -- -D warnings
+
+  android-arm64:
+    name: Rust NativeActivity ARM64 build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.101.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.101.0
+          targets: aarch64-linux-android
+      - name: Verify compiler pin
+        run: |
+          set -euo pipefail
+          rustc --version | grep -F "rustc 1.101.0 "
+      - name: Install Android SDK, NDK, and cargo-ndk
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes openjdk-17-jdk unzip curl
+          SDK_ROOT="$RUNNER_TEMP/android-sdk"
+          mkdir -p "$SDK_ROOT/cmdline-tools/latest"
+          curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$RUNNER_TEMP/cmdline-tools.zip"
+          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$SDK_ROOT/cmdline-tools/latest"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/cmdline-tools/bin/sdkmanager"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --version 3.3.0 --locked
+      - name: Build Rust NativeActivity
+        working-directory: rust/restart
+        run: cargo ndk -t arm64-v8a --platform 28 build --release -p peanuts-restart-android-app
