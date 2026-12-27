@@ -427,7 +427,7 @@ fn native_bindings_for_batch(
 
 #[cfg(target_os = "android")]
 fn prepare_native_gpu_submission(
-    frame_coordinator: &LiveTitleFrameCoordinator,
+    session_handle: u64,
     gpu: &VulkanAndroidDevice,
     guest_buffer_upload_cache: &mut GuestGpuUploadCache,
     next_gpu_memory_submission_serial: &mut u64,
@@ -435,9 +435,9 @@ fn prepare_native_gpu_submission(
     pending_gpu_memory_session_handle: &mut Option<u64>,
     batch: &StagedGraphicsDrawBatch,
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
-    let session_handle = frame_coordinator.queued_session_handle()
-        .filter(|handle| *handle != 0)
-        .ok_or_else(|| "production guest draw rejected: queued batch has no authenticated title session".to_owned())?;
+    if session_handle == 0 {
+        return Err("production guest draw rejected: queued batch has no authenticated title session".to_owned());
+    }
     let manager = gpu.tegra_gpu_memory_manager()
         .ok_or_else(|| "production guest draw rejected: device-owned native GPU memory manager is unavailable".to_owned())?;
 
@@ -915,14 +915,16 @@ pub fn android_main(app: AndroidApp) {
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
                 let mut live_stage_failed = false;
+                // Read coordinator flags before borrowing its staged batch mutably.
+                let previous_frame_unretired = active.in_flight_gpu_memory_submission_serial.is_some()
+                    || active.fence_completed_gpu_memory_submission_serial.is_some()
+                    || active.frame_coordinator.has_in_flight();
                 let live_present = match active
                     .frame_coordinator
                     .prepare_next_batch(&graphics_limits, &mut backend)
                 {
-                    Ok(Some(live_batch)) => {
-                        if active.in_flight_gpu_memory_submission_serial.is_some()
-                            || active.fence_completed_gpu_memory_submission_serial.is_some()
-                            || active.frame_coordinator.has_in_flight()
+                    Ok(Some((session_handle, live_batch))) => {
+                        if previous_frame_unretired
                         {
                             // Keep this already-staged batch queued. A previous
                             // frame's fence/manager retirement must not turn a
@@ -932,7 +934,7 @@ pub fn android_main(app: AndroidApp) {
                             None
                         } else {
                             match prepare_native_gpu_submission(
-                                &active.frame_coordinator,
+                                session_handle,
                                 &active._gpu,
                                 &mut active.guest_buffer_upload_cache,
                                 &mut active.next_gpu_memory_submission_serial,
