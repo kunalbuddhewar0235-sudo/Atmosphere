@@ -302,6 +302,7 @@ mod tests {
         runtime: AuthenticatedTitleRuntime,
         cancelled_calls: Vec<(u64, Vec<u64>)>,
         fail_next_completion: bool,
+        fail_next_cancel: bool,
     }
 
     impl LiveTitleDrawBackend for SingleRuntimeBackend {
@@ -348,6 +349,10 @@ mod tests {
         ) -> Result<(), Self::Error> {
             self.cancelled_calls
                 .push((session_handle, submission_ids.to_vec()));
+            if self.fail_next_cancel {
+                self.fail_next_cancel = false;
+                return Err("injected_cancellation_failure".to_owned());
+            }
             if session_handle != self.handle {
                 return Err("session_not_found".to_owned());
             }
@@ -498,6 +503,7 @@ mod tests {
                 runtime,
                 cancelled_calls: Vec::new(),
                 fail_next_completion: false,
+                fail_next_cancel: false,
             },
             gpu_fd,
             inline_entry,
@@ -523,7 +529,7 @@ mod tests {
         let mut coord = LiveTitleFrameCoordinator::new();
 
         assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
-        let batch = coord.prepare_next_batch(&limits, &mut backend).unwrap().unwrap();
+        let (_, batch) = coord.prepare_next_batch(&limits, &mut backend).unwrap().unwrap();
         assert_eq!(batch.draws.len(), 1);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
@@ -701,6 +707,52 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn stale_queued_submission_is_retained_when_backend_cancellation_fails() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        backend.active = false;
+        backend.fail_next_cancel = true;
+
+        assert!(coord.prepare_next_batch(&limits, &mut backend).is_err());
+        assert!(coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // Retrying the same stale entry after the transient error commits its
+        // cancellation before dropping the staged bytes and submission IDs.
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_none());
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn explicit_pre_submit_cancel_keeps_batch_when_backend_ack_fails() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        backend.fail_next_cancel = true;
+
+        assert_eq!(
+            coord.record_present_result(false, false, &mut backend),
+            Err(LiveFrameCoordinatorError::SubmissionCancellationFailed)
+        );
+        assert!(coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        coord.record_present_result(false, false, &mut backend).unwrap();
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
         backend.runtime.stop_and_release().unwrap();
     }
 
