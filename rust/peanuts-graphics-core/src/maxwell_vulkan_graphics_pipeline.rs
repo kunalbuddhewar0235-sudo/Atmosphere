@@ -34,7 +34,7 @@ use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
 use crate::maxwell_vulkan_draw_description::{
-    GuestGpuMemoryReader, MaxwellVulkanDrawDescription,
+    GuestGpuMemoryReader, MaxwellVulkanDrawDescription, MaxwellVulkanVertexBinding,
 };
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
@@ -381,7 +381,7 @@ pub fn build_vulkan_draw_command_plan(
         return Err(VulkanGraphicsPlanError::DeviceLimitExceeded("maxVertexInputAttributes"));
     }
 
-    let mut sorted_bindings: Vec<&NativeGpuBufferBinding> = Vec::new();
+    let mut sorted_bindings: Vec<&MaxwellVulkanVertexBinding> = Vec::new();
     sorted_bindings.try_reserve_exact(description.bindings.len())
         .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
     sorted_bindings.extend(description.bindings.iter());
