@@ -605,15 +605,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
        val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener))
-       val fullyVerified=parsed.optBoolean("cnmtParsed")&&
-        parsed.optBoolean("cnmtTrailingDigestVerified")&&
-        parsed.optBoolean("cnmtContentCatalogVerified")&&
-        parsed.optBoolean("cnmtContentHashVerificationPassed")&&
+       val sectionCount=parsed.optInt("sectionIntegritySectionCount")
+       val sectionIntegrityVerified=parsed.optBoolean("headerSignatureVerified")&&
+        parsed.optBoolean("sectionIntegrityVerified")&&
+        sectionCount>0&&
+        parsed.optInt("sectionIntegrityVerifiedCount")==sectionCount&&
+        parsed.optInt("sectionIntegrityUnsupportedCount")==0&&
         parsed.optInt("sectionIntegrityFailedCount")==0
+       val contentRecordCount=parsed.optInt("cnmtContentHashRecordCount")
+       val contentHashesVerified=parsed.optBoolean("cnmtContentHashVerificationRequested")&&
+        parsed.optBoolean("cnmtContentHashVerificationPassed")&&
+        contentRecordCount>0&&
+        parsed.optInt("cnmtContentHashVerifiedCount")==contentRecordCount
+       val fullyVerified=parsed.optBoolean("cnmtParsed")&&
+        parsed.optBoolean("cnmtTrailingDigestPresent")&&
+        parsed.optBoolean("cnmtContentCatalogVerified")&&
+        sectionIntegrityVerified&&contentHashesVerified
        if(!fullyVerified){
         parsed.put("ok",false)
          .put("failureStage","cnmtVerification")
-         .put("failureDetail","CNMT verification is incomplete: the meta section, CNMT trailing digest, package content catalog and every requested referenced-content SHA-256 check must all pass.")
+         .put("failureDetail","CNMT verification is incomplete: production meta-NCA signature and section integrity, CNMT trailer presence, package content catalog, and every requested referenced-content SHA-256 check must all pass.")
        }
        parsed.toString()
       }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
@@ -4154,7 +4165,8 @@ private fun saveActivityLifecycleReport(){
        " · package NCA references "+report.optInt("cnmtContentCatalogMatchedCount")+"/"+report.optInt("cnmtContentCatalogRecordCount")+
        " ("+report.optString("cnmtContentCatalogStatus","not attempted")+")"+
        " · meta records "+report.optInt("cnmtContentMetaCount")+
-       " · trailing digest independently verified: "+report.optBoolean("cnmtTrailingDigestVerified")+
+       " · trailing digest present: "+report.optBoolean("cnmtTrailingDigestPresent")+
+       " · trailer authentication: "+report.optString("cnmtTrailingDigestVerificationStatus","not reported")+
        "\nCNMT extended header: "+(if(report.optBoolean("cnmtExtendedHeaderValidated"))
         "validated"+
         (if(report.optBoolean("cnmtExtendedDataOpaque"))" · nested data opaque" else " · nested data validated")+
