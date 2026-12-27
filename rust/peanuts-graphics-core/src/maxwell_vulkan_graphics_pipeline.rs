@@ -381,7 +381,7 @@ pub fn build_vulkan_draw_command_plan(
         return Err(VulkanGraphicsPlanError::DeviceLimitExceeded("maxVertexInputAttributes"));
     }
 
-    let mut sorted_bindings = Vec::new();
+    let mut sorted_bindings: Vec<&NativeGpuBufferBinding> = Vec::new();
     sorted_bindings.try_reserve_exact(description.bindings.len())
         .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
     sorted_bindings.extend(description.bindings.iter());
