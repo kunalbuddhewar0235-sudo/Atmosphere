@@ -278,7 +278,7 @@ fn lock_hid_input_for_session(
 pub fn apply_title_memory_pressure_sample(
     session_handle: u64,
     sample: GuestMemoryBudgetSample,
-) -> Result<(i32, u64, u64, u64, u64, u64), i32> {
+) -> Result<(i32, u64, u64, u64, u64, u64, PeanutsTitleSessionMemoryPoolUsage), i32> {
     if session_handle == 0 {
         return Err(TITLE_SESSION_INVALID_ARGUMENT);
     }
