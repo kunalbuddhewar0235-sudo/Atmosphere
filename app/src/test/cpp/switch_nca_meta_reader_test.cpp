@@ -329,7 +329,7 @@ void testAcceptsInheritedDevelopmentDigestOnlyForProductionSignedNca() {
     assert(result.cnmtHashedPrefixBytes ==
            cnmt.size() - CnmtReader::kDigestSize);
     assert(result.cnmtCalculatedDigest != result.cnmtStoredDigest);
-    assert(summary.titleId == 0x0100ABCD12340001ull);
+    assert(summary.titleId == 0x0101ABCD12340000ull);
     assert(summary.trailingDigestPresent);
     // The inherited digest is authenticated by the enclosing signed NCA,
     // but it did not match a recomputation over this production CNMT.
