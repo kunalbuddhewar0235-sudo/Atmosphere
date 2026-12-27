@@ -1715,6 +1715,59 @@ impl NvDrvManager {
 }
 
 #[cfg(test)]
+mod nvdrv_submission_completion_tests {
+    use super::*;
+
+    #[test]
+    fn completed_frame_batch_validates_all_ids_before_advancing_any_syncpoint() {
+        let mut manager = NvDrvManager::new();
+        let fenced = manager.syncpoints.allocate_submission_id().unwrap();
+        let unfenced = manager.syncpoints.allocate_submission_id().unwrap();
+        let fence = manager.syncpoints.reserve_increment(17, fenced).unwrap();
+        manager.pending_submissions.extend([fenced, unfenced]);
+
+        // One bad ID rejects the entire frame without removing valid IDs or
+        // publishing a partially advanced guest syncpoint.
+        assert_eq!(
+            manager.complete_gpu_submissions(&[fenced, 0xFFFF]),
+            Err(NvHostSyncpointError::SubmissionNotFound),
+        );
+        assert_eq!(manager.pending_submissions, vec![fenced, unfenced]);
+        assert_eq!(manager.syncpoints.read_min(17), Ok(0));
+        assert_eq!(manager.syncpoints.read_max(17), Ok(1));
+
+        // Unfenced and fenced submissions retire together once their common
+        // Vulkan frame fence is confirmed.
+        assert_eq!(
+            manager.complete_gpu_submissions(&[unfenced, fenced]),
+            Ok(vec![fence]),
+        );
+        assert!(manager.pending_submissions.is_empty());
+        assert_eq!(manager.syncpoints.read_min(17), Ok(1));
+        assert_eq!(manager.syncpoints.read_max(17), Ok(1));
+    }
+
+    #[test]
+    fn duplicate_completed_frame_ids_are_rejected_without_partial_retirement() {
+        let mut manager = NvDrvManager::new();
+        let submission = manager.syncpoints.allocate_submission_id().unwrap();
+        let fence = manager.syncpoints.reserve_increment(23, submission).unwrap();
+        manager.pending_submissions.push(submission);
+
+        assert_eq!(
+            manager.complete_gpu_submissions(&[submission, submission]),
+            Err(NvHostSyncpointError::SubmissionNotFound),
+        );
+        assert_eq!(manager.pending_submissions, vec![submission]);
+        assert_eq!(manager.syncpoints.read_min(23), Ok(0));
+
+        assert_eq!(manager.complete_gpu_submissions(&[submission]), Ok(vec![fence]));
+        assert!(manager.pending_submissions.is_empty());
+        assert_eq!(manager.syncpoints.read_min(23), Ok(1));
+    }
+}
+
+#[cfg(test)]
 mod transfer_memory_initialization_tests {
     use super::*;
     use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
