@@ -68,6 +68,23 @@ fn try_reserve_cache_slot<K: Eq + Hash, V>(
     })
 }
 
+fn reserve_plan_metadata_with<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    reserve: impl FnOnce(&mut Vec<T>, usize) -> Result<(), ()>,
+) -> Result<(), VulkanGraphicsPlanError> {
+    reserve(values, additional).map_err(|_| VulkanGraphicsPlanError::AllocationFailure)
+}
+
+fn reserve_plan_metadata<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), VulkanGraphicsPlanError> {
+    reserve_plan_metadata_with(values, additional, |values, additional| {
+        values.try_reserve_exact(additional).map_err(|_| ())
+    })
+}
+
 const PIPELINE_CACHE_KEY_SCHEMA: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,6 +152,7 @@ pub enum VulkanGraphicsPlanError {
     UnknownVertexAttributeBinding { attribute: u8, binding: u8 },
     DeviceLimitExceeded(&'static str),
     UploadBudgetExceeded,
+    AllocationFailure,
     ArithmeticOverflow,
     IncompatibleBootstrapShaderInput,
     IncompatibleGuestShaderInput,
@@ -374,12 +392,18 @@ pub fn build_vulkan_draw_command_plan(
         return Err(VulkanGraphicsPlanError::DeviceLimitExceeded("maxVertexInputAttributes"));
     }
 
-    let mut sorted_bindings = description.bindings.clone();
+    let mut sorted_bindings = Vec::new();
+    reserve_plan_metadata(&mut sorted_bindings, description.bindings.len())?;
+    sorted_bindings.extend_from_slice(&description.bindings);
     sorted_bindings.sort_by_key(|b| b.buffer_id);
-    let mut bindings = Vec::with_capacity(sorted_bindings.len());
-    let mut vertex_uploads = Vec::with_capacity(sorted_bindings.len());
+
+    let mut bindings = Vec::new();
+    reserve_plan_metadata(&mut bindings, sorted_bindings.len())?;
+    let mut vertex_uploads = Vec::new();
+    reserve_plan_metadata(&mut vertex_uploads, sorted_bindings.len())?;
     let mut cursor = 0u64;
-    let mut binding_ids = Vec::with_capacity(sorted_bindings.len());
+    let mut binding_ids = Vec::new();
+    reserve_plan_metadata(&mut binding_ids, sorted_bindings.len())?;
 
     for binding in &sorted_bindings {
         if binding_ids.last().copied() == Some(binding.buffer_id) {
@@ -423,9 +447,12 @@ pub fn build_vulkan_draw_command_plan(
         cursor = next_cursor;
     }
 
-    let mut sorted_attributes = description.attributes.clone();
+    let mut sorted_attributes = Vec::new();
+    reserve_plan_metadata(&mut sorted_attributes, description.attributes.len())?;
+    sorted_attributes.extend_from_slice(&description.attributes);
     sorted_attributes.sort_by_key(|a| a.attribute_index);
-    let mut attributes = Vec::with_capacity(sorted_attributes.len());
+    let mut attributes = Vec::new();
+    reserve_plan_metadata(&mut attributes, sorted_attributes.len())?;
     let mut last_location: Option<u8> = None;
     for attr in &sorted_attributes {
         if last_location == Some(attr.attribute_index) {
@@ -1748,6 +1775,14 @@ mod tests {
         let result = try_reserve_cache_slot_with(&mut cache, |_cache, _additional| Err(()));
         assert!(matches!(result, Err(VulkanGraphicsExecutorError::MetadataAllocationFailure)));
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn draw_plan_metadata_reservation_failure_is_recoverable() {
+        let mut values = Vec::<u64>::new();
+        let result = reserve_plan_metadata_with(&mut values, 4, |_values, _additional| Err(()));
+        assert_eq!(result, Err(VulkanGraphicsPlanError::AllocationFailure));
+        assert!(values.is_empty());
     }
 
     #[test]
