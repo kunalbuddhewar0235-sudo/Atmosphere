@@ -26,9 +26,9 @@ use crate::maxwell_sm53_fadd::{decode_sm53_fadd, MaxwellSm53FAddSource2, SM53_CB
 use crate::maxwell_sph::{
     parse_maxwell_sph_v3_for_stage, MaxwellSphHeader, SphError, SphInterpMode, SphStageIo,
     ATTR_OFFSET_GENERIC_BASE, ATTR_OFFSET_GENERIC_END, ATTR_OFFSET_POSITION_BASE,
-    MAXWELL_COLOR_TARGET_COUNT,
+    MAXWELL_COLOR_TARGET_COUNT, MAXWELL_GENERIC_ATTR_COUNT,
 };
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 /// Maxwell register index representing the hardwired zero register `RZ` (`0.0`).
 pub const MAXWELL_RZ: u8 = 255;
@@ -269,13 +269,13 @@ pub struct Gm20bGraphicsIr {
     pub sph: MaxwellSphHeader,
     pub ops: Vec<Gm20bGraphicsOp>,
     /// Vertex generic inputs actually read (`location -> component mask`).
-    pub vertex_inputs: BTreeMap<u8, [bool; 4]>,
+    pub vertex_inputs: HashMap<u8, [bool; 4]>,
     /// Vertex `BuiltIn Position` components written by `AST`.
     pub vertex_writes_position: [bool; 4],
     /// Vertex generic outputs written by `AST` (`location -> component mask`).
-    pub vertex_generic_outputs: BTreeMap<u8, [bool; 4]>,
+    pub vertex_generic_outputs: HashMap<u8, [bool; 4]>,
     /// Fragment generic inputs read (`location -> mode + component mask`).
-    pub fragment_inputs: BTreeMap<u8, Gm20bFragmentInput>,
+    pub fragment_inputs: HashMap<u8, Gm20bFragmentInput>,
     /// True if fragment shader reads `BuiltIn FragCoord` (directly or for perspective `IPA`).
     pub reads_frag_coord: bool,
     /// Fragment color output targets enabled in SPH (`RT0..RT7 -> RGBA mask`).
@@ -285,7 +285,7 @@ pub struct Gm20bGraphicsIr {
     /// Optional fragment depth output GPR (`BuiltIn FragDepth`).
     pub fragment_depth_register: Option<u8>,
     /// Reflected constant-buffer banks referenced by `MOV` / `FADD` / `FMUL` / `FFMA`.
-    pub constant_buffers: BTreeMap<u8, Gm20bConstantBufferInfo>,
+    pub constant_buffers: HashMap<u8, Gm20bConstantBufferInfo>,
     /// Records whether any instruction requested Maxwell `.FTZ` mode.
     pub uses_ftz: bool,
 }
@@ -310,13 +310,14 @@ pub enum Gm20bDecodeError {
     MixedInterpolationMode { slot_index: usize, location: u8 },
     ConstantBufferOutOfRange { slot_index: usize, index: u8, byte_offset: i32 },
     MissingDeclaredOutput { detail: &'static str },
+    AllocationFailure,
 }
 
 fn validate_cbuf(
     slot_index: usize,
     index: u8,
     byte_offset: i32,
-    cbufs: &mut BTreeMap<u8, Gm20bConstantBufferInfo>,
+    cbufs: &mut HashMap<u8, Gm20bConstantBufferInfo>,
 ) -> Result<u32, Gm20bDecodeError> {
     if index >= MAXWELL_CBUF_BANKS
         || byte_offset < 0
@@ -454,6 +455,8 @@ pub fn decode_and_lower_gm20b_graphics_program(
 
     let mut fragment_color_outputs = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
     let mut fragment_color_registers = Vec::new();
+    fragment_color_registers.try_reserve_exact(MAXWELL_COLOR_TARGET_COUNT * 4)
+        .map_err(|_| Gm20bDecodeError::AllocationFailure)?;
     let mut fragment_depth_register = None;
     if let SphStageIo::Pixel {
         omap_color,
@@ -466,7 +469,11 @@ pub fn decode_and_lower_gm20b_graphics_program(
             return Err(Gm20bDecodeError::UnsupportedSphFeature("omap_sample_mask"));
         }
         fragment_color_outputs = *omap_color;
-        fragment_color_registers = sph.pixel_color_output_registers().unwrap_or_default();
+        for (rt, components) in omap_color.iter().enumerate() {
+            for (component, &enabled) in components.iter().enumerate() {
+                if enabled { fragment_color_registers.push((rt as u8, component as u8)); }
+            }
+        }
         if *omap_depth {
             let depth_gpr = fragment_color_registers.len();
             if depth_gpr >= usize::from(MAXWELL_RZ) {
@@ -476,12 +483,18 @@ pub fn decode_and_lower_gm20b_graphics_program(
         }
     }
 
+    let instruction_capacity = view.words().count();
     let mut ops = Vec::new();
-    let mut vertex_inputs: BTreeMap<u8, [bool; 4]> = BTreeMap::new();
+    ops.try_reserve_exact(instruction_capacity).map_err(|_| Gm20bDecodeError::AllocationFailure)?;
+    let mut vertex_inputs: HashMap<u8, [bool; 4]> = HashMap::new();
+    vertex_inputs.try_reserve(MAXWELL_GENERIC_ATTR_COUNT).map_err(|_| Gm20bDecodeError::AllocationFailure)?;
     let mut vertex_writes_position = [false; 4];
-    let mut vertex_generic_outputs: BTreeMap<u8, [bool; 4]> = BTreeMap::new();
-    let mut fragment_inputs: BTreeMap<u8, Gm20bFragmentInput> = BTreeMap::new();
-    let mut constant_buffers: BTreeMap<u8, Gm20bConstantBufferInfo> = BTreeMap::new();
+    let mut vertex_generic_outputs: HashMap<u8, [bool; 4]> = HashMap::new();
+    vertex_generic_outputs.try_reserve(MAXWELL_GENERIC_ATTR_COUNT).map_err(|_| Gm20bDecodeError::AllocationFailure)?;
+    let mut fragment_inputs: HashMap<u8, Gm20bFragmentInput> = HashMap::new();
+    fragment_inputs.try_reserve(MAXWELL_GENERIC_ATTR_COUNT).map_err(|_| Gm20bDecodeError::AllocationFailure)?;
+    let mut constant_buffers: HashMap<u8, Gm20bConstantBufferInfo> = HashMap::new();
+    constant_buffers.try_reserve(usize::from(MAXWELL_CBUF_BANKS)).map_err(|_| Gm20bDecodeError::AllocationFailure)?;
     let mut reads_frag_coord = false;
     let mut uses_ftz = false;
     let mut seen_instruction = false;
