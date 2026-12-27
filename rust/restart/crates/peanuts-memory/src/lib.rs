@@ -74,6 +74,11 @@ impl Region {
     pub const fn len(self) -> u64 {
         self.end - self.base
     }
+
+    /// Returns whether the mapping has zero length.
+    pub const fn is_empty(self) -> bool {
+        self.base == self.end
+    }
 }
 
 /// Guest address space with lazy 4 KiB backing pages.
@@ -123,7 +128,9 @@ impl GuestMemory {
         if byte_len == 0 {
             return Err(MemoryError::EmptyRange);
         }
-        if base % PAGE_SIZE as u64 != 0 || byte_len % PAGE_SIZE as u64 != 0 {
+        if !base.is_multiple_of(PAGE_SIZE as u64)
+            || !byte_len.is_multiple_of(PAGE_SIZE as u64)
+        {
             return Err(MemoryError::Misaligned);
         }
         if permissions.is_empty() {
@@ -133,15 +140,15 @@ impl GuestMemory {
         if end > self.address_limit {
             return Err(MemoryError::OutsideAddressLimit);
         }
-        if let Some((_, previous)) = self.regions.range(..=base).next_back() {
-            if previous.end > base {
-                return Err(MemoryError::Overlap);
-            }
+        if let Some((_, previous)) = self.regions.range(..=base).next_back()
+            && previous.end > base
+        {
+            return Err(MemoryError::Overlap);
         }
-        if let Some((next_base, _)) = self.regions.range(base..).next() {
-            if *next_base < end {
-                return Err(MemoryError::Overlap);
-            }
+        if let Some((next_base, _)) = self.regions.range(base..).next()
+            && *next_base < end
+        {
+            return Err(MemoryError::Overlap);
         }
         let new_total = self.mapped_bytes
             .checked_add(byte_len)
