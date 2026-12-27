@@ -66,6 +66,7 @@ jobs:
             app/src/main/cpp/switch_pfs0_reader.cpp \
             app/src/main/cpp/switch_cnmt_reader.cpp \
             app/src/main/cpp/switch_cnmt_extended_header.cpp \
+            app/src/main/cpp/switch_cnmt_patch_extended_data.cpp \
             rust/peanuts-graphics-core/target/debug/libpeanuts_graphics_core.a \
             -ldl -lpthread -lm \
             -o /tmp/switch_nca_meta_reader_test
