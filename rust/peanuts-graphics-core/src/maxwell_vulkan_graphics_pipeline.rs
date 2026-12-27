@@ -39,7 +39,7 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Hard upper bound for transient vertex/index staging per draw batch (16 MiB)
@@ -989,6 +989,7 @@ pub enum VulkanGraphicsExecutorError {
     UploadBudgetExceeded,
     PipelineCacheFull,
     ShaderModuleCacheFull,
+    AllocationFailure,
     Plan(VulkanGraphicsPlanError),
     InvalidViewportExtent,
     ArithmeticOverflow,
@@ -1277,8 +1278,8 @@ pub struct VulkanGraphicsDrawExecutor {
     fragment_module: vk::ShaderModule,
     vertex_digest: [u8; 32],
     fragment_digest: [u8; 32],
-    guest_shader_modules: BTreeMap<[u8; 32], OwnedCachedShaderModule>,
-    pipelines: BTreeMap<[u8; 32], OwnedGraphicsPipeline>,
+    guest_shader_modules: HashMap<[u8; 32], OwnedCachedShaderModule>,
+    pipelines: HashMap<[u8; 32], OwnedGraphicsPipeline>,
     upload_buffer: StagingUploadBuffer,
 }
 
@@ -1345,8 +1346,8 @@ impl VulkanGraphicsDrawExecutor {
             fragment_module,
             vertex_digest,
             fragment_digest,
-            guest_shader_modules: BTreeMap::new(),
-            pipelines: BTreeMap::new(),
+            guest_shader_modules: HashMap::new(),
+            pipelines: HashMap::new(),
             upload_buffer,
         })
     }
@@ -1391,13 +1392,22 @@ impl VulkanGraphicsDrawExecutor {
         if self.guest_shader_modules.len() >= MAX_CACHED_GUEST_SHADER_MODULES {
             return Err(VulkanGraphicsExecutorError::ShaderModuleCacheFull);
         }
+        // Reserve both host metadata stores before creating the native module.
+        // The following insert then cannot allocate after VkShaderModule exists.
+        self.guest_shader_modules.try_reserve(1)
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        let mut words = Vec::new();
+        words.try_reserve_exact(spirv.words().len())
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        words.extend_from_slice(spirv.words());
+
         let info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
         let module = unsafe { self.device.create_shader_module(&info, None)? };
         self.guest_shader_modules.insert(
             digest,
             OwnedCachedShaderModule {
                 device: Arc::clone(&self.device),
-                words: spirv.words().to_vec(),
+                words,
                 module,
             },
         );
@@ -1428,6 +1438,9 @@ impl VulkanGraphicsDrawExecutor {
         if self.pipelines.len() >= MAX_CACHED_GRAPHICS_PIPELINES {
             return Err(VulkanGraphicsExecutorError::PipelineCacheFull);
         }
+        // Reserve cache metadata before allocating any Vulkan pipeline objects.
+        self.pipelines.try_reserve(1)
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
 
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
