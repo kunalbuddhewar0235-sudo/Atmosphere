@@ -1103,6 +1103,9 @@ pub fn android_main(app: AndroidApp) {
                                 "Peanuts Vulkan live frame submission/presentation failed: {:?}",
                                 error.error
                             );
+                            if error.recreate_swapchain {
+                                need_recreate = true;
+                            }
                             settle_native_gpu_submission(active, error.submitted, false);
                             if let Err(coord_err) = active
                                 .frame_coordinator
