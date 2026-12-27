@@ -1020,6 +1020,13 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
     if low_memory > 1 || low_ram_device > 1 {
         unsafe { drop(File::from_raw_fd(owned_fd)); }
         unsafe { write_create_report(&mut *output, TITLE_SESSION_INVALID_ARGUMENT); }
+        if let Some(plan) = unsafe { plan_output.as_mut() } {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_ARGUMENT,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
+        }
         return TITLE_SESSION_INVALID_ARGUMENT;
     }
 
