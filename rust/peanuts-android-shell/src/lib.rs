@@ -563,8 +563,8 @@ fn finish_active_frame(
 
 #[cfg(target_os = "android")]
 struct ActiveVulkanWindow {
-    // Field drop order matters: destroy pipelines/shaders/upload buffer
-    // before VulkanAndroidDevice destroys VkDevice and releases NativeWindow.
+    // Drop::drop waits for device idle before any child field is destroyed.
+    // Keep Vulkan children before _gpu so they are dropped before VkDevice.
     frame_coordinator: LiveTitleFrameCoordinator,
     graphics_executor: Option<VulkanGraphicsDrawExecutor>,
     bringup_batch: Option<StagedGraphicsDrawBatch>,
@@ -575,6 +575,23 @@ struct ActiveVulkanWindow {
     in_flight_gpu_memory_submission_serial: Option<u64>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
+}
+
+#[cfg(target_os = "android")]
+impl Drop for ActiveVulkanWindow {
+    fn drop(&mut self) {
+        // A failed per-frame fence wait does not prove commands stopped using
+        // pipelines, shader modules, upload buffers, or guest allocations.
+        // Establish a device-wide quiescence barrier before dropping fields.
+        // On ERROR_DEVICE_LOST, VulkanAndroidDevice::drop abandons native
+        // backing wrappers instead of issuing allocator dispatch calls.
+        if let Err(error) = self._gpu.wait_for_device_idle() {
+            eprintln!(
+                "Peanuts Vulkan shutdown could not obtain device-idle success; \
+                 treating the device as lost before releasing child wrappers: {error:?}"
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
