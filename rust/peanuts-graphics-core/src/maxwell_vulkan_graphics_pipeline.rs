@@ -1040,6 +1040,25 @@ impl Drop for OwnedGraphicsPipeline {
     }
 }
 
+fn create_guest_descriptor_pool(
+    device: &Arc<Device>,
+) -> Result<vk::DescriptorPool, VulkanGraphicsExecutorError> {
+    let descriptor_count = MAX_GUEST_DESCRIPTOR_SETS_PER_FRAME
+        .checked_mul(MAX_GUEST_UBO_BINDINGS_PER_PIPELINE)
+        .and_then(|count| u32::try_from(count).ok())
+        .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+    let sizes = [vk::DescriptorPoolSize::default()
+        .ty(vk::DescriptorType::UNIFORM_BUFFER)
+        .descriptor_count(descriptor_count)];
+    let info = vk::DescriptorPoolCreateInfo::default()
+        .max_sets(
+            u32::try_from(MAX_GUEST_DESCRIPTOR_SETS_PER_FRAME)
+                .map_err(|_| VulkanGraphicsExecutorError::ArithmeticOverflow)?,
+        )
+        .pool_sizes(&sizes);
+    Ok(unsafe { device.create_descriptor_pool(&info, None)? })
+}
+
 struct StagingUploadBuffer {
     device: Arc<Device>,
     buffer: vk::Buffer,
@@ -1804,6 +1823,9 @@ impl Drop for VulkanGraphicsDrawExecutor {
         self.pipelines.clear();
         self.guest_shader_modules.clear();
         unsafe {
+            if self.descriptor_pool != vk::DescriptorPool::null() {
+                self.device.destroy_descriptor_pool(self.descriptor_pool, None);
+            }
             if self.fragment_module != vk::ShaderModule::null() {
                 self.device.destroy_shader_module(self.fragment_module, None);
             }
