@@ -461,11 +461,16 @@ pub unsafe extern "C" fn peanuts_nca_section_integrity_verify(
     }
     unsafe { ptr::write(output, NcaSectionIntegrityResultFfi::default()) };
 
-    if fs_header.is_null() || fs_info.is_null() || read_at.is_none() {
+    if fs_header.is_null() || fs_info.is_null() {
         let result = failure(ERROR_INVALID_INPUT, 0, NO_MISMATCH);
         unsafe { ptr::write(output, result) };
         return result.error;
     }
+    let Some(callback) = read_at else {
+        let result = failure(ERROR_INVALID_INPUT, 0, NO_MISMATCH);
+        unsafe { ptr::write(output, result) };
+        return result.error;
+    };
     if fs_header_size < FS_HEADER_SIZE {
         let result = failure(ERROR_HEADER_TOO_SMALL, 0, NO_MISMATCH);
         unsafe { ptr::write(output, result) };
@@ -474,7 +479,6 @@ pub unsafe extern "C" fn peanuts_nca_section_integrity_verify(
 
     let header = unsafe { core::slice::from_raw_parts(fs_header, FS_HEADER_SIZE) };
     let info = unsafe { ptr::read(fs_info) };
-    let callback = read_at.unwrap();
     let result = verify_inner_with_reader(
         header,
         info,
