@@ -204,6 +204,7 @@ dependencies = [
  "aes",
  "ash",
  "rsa",
+ "sha2",
  "zeroize",
 ]
 
