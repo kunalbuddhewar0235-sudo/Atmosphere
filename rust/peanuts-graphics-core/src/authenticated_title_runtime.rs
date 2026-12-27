@@ -281,7 +281,7 @@ impl AuthenticatedTitleRuntime {
             config.guest_memory_budget_bytes,
             config.applet_gameplay_limit_bytes,
         )?;
-        let memory_pools = GuestMemoryPools::new(pool_plan);
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
         let memory = GuestMemory::new_with_pools(
             pool_plan.application_gameplay_bytes,
             memory_pools.clone(),

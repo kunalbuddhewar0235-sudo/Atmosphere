@@ -5,8 +5,10 @@
 //! Android host RAM is used only to constrain resident backing. The pool limits
 //! are logical ceilings and are never eagerly reserved.
 
+use std::alloc::Layout;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
+use crate::fallible_shared::FallibleShared;
 use std::sync::atomic::Ordering;
 
 pub const MIB: u64 = 1024 * 1024;
@@ -226,7 +228,7 @@ fn lock_ledger(ledger: &Mutex<PoolLedger>) -> MutexGuard<'_, PoolLedger> {
 
 #[derive(Debug)]
 struct PoolLease {
-    ledger: Arc<Mutex<PoolLedger>>,
+    ledger: FallibleShared<Mutex<PoolLedger>>,
     class: AllocationClass,
     bytes: u64,
 }
@@ -248,7 +250,7 @@ impl PoolLease {
     fn try_clone(&self) -> Result<Self, GuestMemoryPoolError> {
         lock_ledger(&self.ledger).reserve(self.class, self.bytes)?;
         Ok(Self {
-            ledger: Arc::clone(&self.ledger),
+            ledger: self.ledger.clone(),
             class: self.class,
             bytes: self.bytes,
         })
@@ -270,7 +272,7 @@ pub struct PoolBuffer {
 
 impl PoolBuffer {
     fn try_new(
-        ledger: &Arc<Mutex<PoolLedger>>,
+        ledger: &FallibleShared<Mutex<PoolLedger>>,
         class: AllocationClass,
         bytes: u64,
     ) -> Result<Self, GuestMemoryPoolError> {
@@ -286,14 +288,14 @@ impl PoolBuffer {
     /// Injectable allocator boundary used to prove that a failed host allocation
     /// drops its already-acquired quota lease before returning to the caller.
     fn try_new_with(
-        ledger: &Arc<Mutex<PoolLedger>>,
+        ledger: &FallibleShared<Mutex<PoolLedger>>,
         class: AllocationClass,
         bytes: u64,
         allocate: impl FnOnce(usize) -> Result<Vec<u8>, GuestMemoryPoolError>,
     ) -> Result<Self, GuestMemoryPoolError> {
         let size = usize::try_from(bytes).map_err(|_| GuestMemoryPoolError::AllocationFailure)?;
         lock_ledger(ledger).reserve(class, bytes)?;
-        let lease = PoolLease { ledger: Arc::clone(ledger), class, bytes };
+        let lease = PoolLease { ledger: ledger.clone(), class, bytes };
         let storage = allocate(size)?;
         if storage.len() != size {
             return Err(GuestMemoryPoolError::AllocationFailure);
@@ -318,23 +320,38 @@ impl DerefMut for PoolBuffer {
 /// live buffer has one ledger and its lease releases exactly once.
 #[derive(Clone, Debug)]
 pub struct GuestMemoryPools {
-    ledger: Arc<Mutex<PoolLedger>>,
+    ledger: FallibleShared<Mutex<PoolLedger>>,
 }
 
 impl GuestMemoryPools {
+    fn try_new_with(
+        plan: GuestMemoryPoolPlan,
+        allocate: impl FnOnce(Layout) -> *mut u8,
+    ) -> Result<Self, GuestMemoryPoolError> {
+        let ledger = FallibleShared::try_new_with(Mutex::new(PoolLedger {
+            plan,
+            application_gameplay_used_bytes: 0,
+            applet_limit_bytes: plan.applet_gameplay_bytes,
+            application_emergency_borrowed_bytes: 0,
+            applet_used_bytes: 0,
+            system_core_used_bytes: 0,
+            system_mod_asset_used_bytes: 0,
+            fatal_crash_buffer_bytes: 0,
+        }), allocate)
+        .map_err(|_| GuestMemoryPoolError::AllocationFailure)?;
+        Ok(Self { ledger })
+    }
+
+    /// Create the shared pool ledger without an infallible host allocation.
+    pub fn try_new(plan: GuestMemoryPoolPlan) -> Result<Self, GuestMemoryPoolError> {
+        Self::try_new_with(plan, |layout| unsafe { std::alloc::alloc(layout) })
+    }
+
+    /// Test-only convenience constructor. Production launch and diagnostic
+    /// paths must handle the recoverable allocation result from try_new().
+    #[cfg(test)]
     pub fn new(plan: GuestMemoryPoolPlan) -> Self {
-        Self {
-            ledger: Arc::new(Mutex::new(PoolLedger {
-                plan,
-                application_gameplay_used_bytes: 0,
-                applet_limit_bytes: plan.applet_gameplay_bytes,
-                application_emergency_borrowed_bytes: 0,
-                applet_used_bytes: 0,
-                system_core_used_bytes: 0,
-                system_mod_asset_used_bytes: 0,
-                fatal_crash_buffer_bytes: 0,
-            })),
-        }
+        Self::try_new(plan).expect("test pool ledger allocation must succeed")
     }
 
     pub fn plan(&self) -> GuestMemoryPoolPlan {
@@ -371,7 +388,7 @@ impl GuestMemoryPools {
         lock_ledger(&self.ledger).reserve(AllocationClass::ApplicationGameplay, bytes)?;
         Ok(PoolReservation {
             _lease: PoolLease {
-                ledger: Arc::clone(&self.ledger),
+                ledger: self.ledger.clone(),
                 class: AllocationClass::ApplicationGameplay,
                 bytes,
             },
@@ -408,7 +425,7 @@ impl GuestMemoryPools {
         lock_ledger(&self.ledger).reserve(AllocationClass::SystemCoreTemporary, bytes)?;
         Ok(PoolReservation {
             _lease: PoolLease {
-                ledger: Arc::clone(&self.ledger),
+                ledger: self.ledger.clone(),
                 class: AllocationClass::SystemCoreTemporary,
                 bytes,
             },
@@ -493,7 +510,13 @@ fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnostic
         abi_version: ABI_VERSION,
         ..GuestMemoryPoolDeviceDiagnosticReport::default()
     };
-    let pools = GuestMemoryPools::new(diagnostic_plan(APPLICATION_TEST_BYTES));
+    let pools = match GuestMemoryPools::try_new(diagnostic_plan(APPLICATION_TEST_BYTES)) {
+        Ok(pools) => pools,
+        Err(_) => {
+            report.status = -1;
+            return report;
+        }
+    };
 
     let application = pools.reserve_application_page(APPLICATION_TEST_BYTES);
 
@@ -605,7 +628,13 @@ fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnostic
 
     // Four host threads share one ledger. Their 8 KiB reservations fit exactly
     // in the 32 KiB test quota, and every lease must retire to zero.
-    let concurrent_pools = GuestMemoryPools::new(diagnostic_plan(32 * 1024));
+    let concurrent_pools = match GuestMemoryPools::try_new(diagnostic_plan(32 * 1024)) {
+        Ok(pools) => pools,
+        Err(_) => {
+            report.status = -1;
+            return report;
+        }
+    };
     let mut workers = Vec::new();
     let worker_capacity_ok = workers.try_reserve_exact(4).is_ok();
     let concurrent_good = Arc::new(std::sync::atomic::AtomicBool::new(worker_capacity_ok));
