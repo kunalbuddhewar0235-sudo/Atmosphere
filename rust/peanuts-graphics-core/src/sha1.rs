@@ -63,8 +63,9 @@ pub fn digest(bytes: &[u8]) -> [u8; 20] {
 
     let mut chunks = bytes.chunks_exact(BLOCK_SIZE);
     for chunk in &mut chunks {
-        let block: &[u8; BLOCK_SIZE] = chunk.try_into().expect("exact SHA-1 block");
-        compress(&mut state, block);
+        let mut block = [0u8; BLOCK_SIZE];
+        block.copy_from_slice(chunk);
+        compress(&mut state, &block);
     }
 
     let remainder = chunks.remainder();
