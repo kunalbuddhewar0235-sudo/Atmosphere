@@ -140,7 +140,7 @@ void testNcaKeyAreaAccessKeyParsing() {
         "master_key_03 = ignored\n"
         "key_area_key_application_02 = 000102030405060708090a0b0c0d0e0f\n"
         "key_area_key_ocean_02 = 101112131415161718191a1b1c1d1e1f\n"
-        "KEY_AREA_KEY_SYSTEM_03 = 202122232425262728292a2b2c2d2e2f\n";
+        "KEY_AREA_KEY_SYSTEM_02 = 202122232425262728292a2b2c2d2e2f\n";
     std::array<uint8_t, 16> output{};
     for (uint8_t keyIndex = 0; keyIndex < 3; ++keyIndex) {
         output.fill(0xA5);
