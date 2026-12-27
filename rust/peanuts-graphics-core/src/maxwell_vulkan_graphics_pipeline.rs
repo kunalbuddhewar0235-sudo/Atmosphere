@@ -1571,6 +1571,109 @@ impl VulkanGraphicsDrawExecutor {
         Ok(())
     }
 
+    fn bind_guest_constant_buffers(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        pipeline_layout: vk::PipelineLayout,
+        descriptor_set_layout: vk::DescriptorSetLayout,
+        pair: &CompiledGuestGraphicsShaderPair,
+        plan: &VulkanDrawCommandPlan,
+        native_buffers: Option<&[NativeGpuBufferBinding]>,
+    ) -> Result<(), VulkanGraphicsExecutorError> {
+        if pair.constant_buffers.is_empty() {
+            if !plan.constant_buffer_uploads.is_empty() {
+                return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+            }
+            return Ok(());
+        }
+        if descriptor_set_layout == vk::DescriptorSetLayout::null()
+            || pair.constant_buffers.len() != plan.constant_buffer_uploads.len()
+            || pair.constant_buffers.len() > MAX_GUEST_UBO_BINDINGS_PER_PIPELINE
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+        }
+        if self.descriptor_sets_allocated_this_frame >= MAX_GUEST_DESCRIPTOR_SETS_PER_FRAME {
+            return Err(VulkanGraphicsExecutorError::DescriptorSetCacheFull);
+        }
+        let native_buffers = native_buffers
+            .ok_or(VulkanGraphicsExecutorError::MissingNativeResourceBinding)?;
+
+        let layouts = [descriptor_set_layout];
+        let allocate_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.descriptor_pool)
+            .set_layouts(&layouts);
+        let sets = unsafe { self.device.allocate_descriptor_sets(&allocate_info)? };
+        let descriptor_set = *sets.first()
+            .ok_or(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+        self.descriptor_sets_allocated_this_frame += 1;
+
+        let mut bindings = Vec::new();
+        bindings.try_reserve_exact(pair.constant_buffers.len())
+            .map_err(|_| VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+        let mut buffer_infos = Vec::new();
+        buffer_infos.try_reserve_exact(pair.constant_buffers.len())
+            .map_err(|_| VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+
+        let alignment = self.graphics_limits.min_uniform_buffer_offset_alignment.max(1);
+        for (&descriptor_binding, &minimum_bytes) in &pair.constant_buffers {
+            let mut matching = plan.constant_buffer_uploads.iter().filter(|spec| {
+                spec.descriptor_binding == Some(descriptor_binding)
+                    && spec.binding_id.is_none()
+            });
+            let spec = matching.next()
+                .ok_or(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+            if matching.next().is_some()
+                || spec.byte_len < minimum_bytes
+                || minimum_bytes == 0
+                || minimum_bytes > u64::from(self.graphics_limits.max_uniform_buffer_range)
+            {
+                return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+            }
+
+            let native = Self::native_binding_for_upload(spec, native_buffers)?;
+            let end = native.buffer_offset.checked_add(minimum_bytes)
+                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            if native.buffer_offset % alignment != 0
+                || end > native.backing_byte_len
+                || minimum_bytes > native.byte_len
+            {
+                return Err(VulkanGraphicsExecutorError::InvalidNativeResourceBinding);
+            }
+            bindings.push(descriptor_binding);
+            buffer_infos.push(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(native.buffer)
+                    .offset(native.buffer_offset)
+                    .range(minimum_bytes),
+            );
+        }
+
+        let mut writes = Vec::new();
+        writes.try_reserve_exact(bindings.len())
+            .map_err(|_| VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+        for (binding, info) in bindings.iter().zip(buffer_infos.iter()) {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(descriptor_set)
+                    .dst_binding(*binding)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(std::slice::from_ref(info)),
+            );
+        }
+        unsafe {
+            self.device.update_descriptor_sets(&writes, &[]);
+            self.device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline_layout,
+                0,
+                &[descriptor_set],
+                &[],
+            );
+        }
+        Ok(())
+    }
+
     fn record_draws_inner(
         &mut self,
         command_buffer: vk::CommandBuffer,
