@@ -612,14 +612,19 @@ impl Drop for ActiveVulkanWindow {
     fn drop(&mut self) {
         // A failed per-frame fence wait does not prove commands stopped using
         // pipelines, shader modules, upload buffers, or guest allocations.
-        // Establish a device-wide quiescence barrier before dropping fields.
-        // On ERROR_DEVICE_LOST, VulkanAndroidDevice::drop abandons native
-        // backing wrappers instead of issuing allocator dispatch calls.
+        // Establish a device-wide quiescence barrier before child destruction.
         if let Err(error) = self._gpu.wait_for_device_idle() {
             eprintln!(
-                "Peanuts Vulkan shutdown could not obtain device-idle success; \
-                 treating the device as lost before releasing child wrappers: {error:?}"
+                "Peanuts Vulkan shutdown could not prove device idle; \
+                 retaining graphics child wrappers until VkDevice teardown: {error:?}"
             );
+            // This field would otherwise run Vulkan destroy calls before
+            // VulkanAndroidDevice::drop gets its final chance to quiesce the
+            // device. Keep its wrappers alive; vkDestroyDevice reclaims the
+            // underlying child objects after the queue/device is torn down.
+            if let Some(executor) = self.graphics_executor.take() {
+                core::mem::forget(executor);
+            }
         }
     }
 }
