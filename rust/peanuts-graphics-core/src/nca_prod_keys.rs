@@ -422,7 +422,7 @@ mod tests {
         assert_eq!(prod_keys_key_area_index(8, 0), 7);
         assert_eq!(prod_keys_key_area_index(2, 8), 7);
 
-        let keys = b"key_area_key_application_00 = 000102030405060708090a0b0c0d0e0f\\nkey_area_key_application_07 = 707172737475767778797a7b7c7d7e7f\\n";
+        let keys = b"key_area_key_application_00 = 000102030405060708090a0b0c0d0e0f\nkey_area_key_application_07 = 707172737475767778797a7b7c7d7e7f\n";
         let generation_zero = parse_key_area_key(keys, 0, 0, 0).unwrap();
         let generation_one = parse_key_area_key(keys, 0, 1, 0).unwrap();
         let generation_eight = parse_key_area_key(keys, 0, 2, 8).unwrap();
