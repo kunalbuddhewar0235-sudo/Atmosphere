@@ -1008,6 +1008,7 @@ impl NvHostGpuDevice {
         memory: &mut M,
         syncpoints: &mut NvHostSyncpointTable,
         pending_submissions: &mut Vec<u64>,
+        outstanding_submissions: &mut Vec<u64>,
     ) -> Result<NvDrvReply, NvDrvError> {
         require_len(input, 24)?;
         if !channel_is_bound || self.nvmap_fd.is_none() || self.gpfifo_capacity == 0 {
@@ -1100,8 +1101,11 @@ impl NvHostGpuDevice {
             segments.push(words.get(start..end).ok_or(NvDrvError::InvalidSize)?);
         }
 
-        if pending_submissions.len() >= crate::nvhost_syncpoint::MAX_PENDING_SYNCPOINT_FENCES
+        let submission_limit = crate::nvhost_syncpoint::MAX_PENDING_SYNCPOINT_FENCES;
+        if pending_submissions.len() >= submission_limit
+            || outstanding_submissions.len() >= submission_limit
             || pending_submissions.try_reserve(1).is_err()
+            || outstanding_submissions.try_reserve(1).is_err()
         {
             return Err(NvDrvError::AllocationFailure);
         }
@@ -1157,7 +1161,12 @@ impl NvHostGpuDevice {
                 return Err(error);
             }
         };
+        // These pushes are allocation-free: both ownership ledgers were
+        // reserved before command decoding. The pending ledger may be drained
+        // to a staged frame; the outstanding ledger remains until actual
+        // fence completion or explicit cancellation.
         pending_submissions.push(submission_id);
+        outstanding_submissions.push(submission_id);
         self.last_decode_report = Some(report);
         self.decoded_submission_count = next_submission_count;
 
@@ -1199,7 +1208,11 @@ pub struct NvDrvManager {
     next_fd: u32,
     initialization: Option<NvDrvInitialization>,
     syncpoints: NvHostSyncpointTable,
+    /// Submission IDs not yet handed to the graphics staging coordinator.
     pending_submissions: Vec<u64>,
+    /// All decoded IDs not yet fence-completed/cancelled. This outlives
+    /// take_pending_gpu_submission_ids() so a staged frame remains finishable.
+    outstanding_submissions: Vec<u64>,
 }
 
 impl Default for NvDrvManager {
@@ -1211,6 +1224,7 @@ impl Default for NvDrvManager {
             initialization: None,
             syncpoints: NvHostSyncpointTable::new(),
             pending_submissions: Vec::new(),
+            outstanding_submissions: Vec::new(),
         }
     }
 }
@@ -1387,6 +1401,12 @@ impl NvDrvManager {
         &mut self,
         memory: &mut M,
     ) -> Result<(), NvDrvError> {
+        // Do not tear down process-owned NvMap or address-space state while a
+        // decoded submission is either queued for staging or retained by an
+        // in-flight frame. Shutdown must first confirm completion/cancellation.
+        if !self.outstanding_submissions.is_empty() {
+            return Err(NvDrvError::Busy);
+        }
         loop {
             let fd = self.files.iter().find_map(|file| match file {
                 NvDrvOpenFile::NvHostAsGpu { fd, .. } => Some(*fd),
@@ -1429,6 +1449,7 @@ impl NvDrvManager {
         debug_assert!(self.files.is_empty());
         debug_assert!(self.nvmap.objects.is_empty());
         self.pending_submissions.clear();
+        self.outstanding_submissions.clear();
         self.syncpoints.clear();
         self.initialization = None;
         Ok(())
@@ -1595,10 +1616,11 @@ impl NvDrvManager {
         if !nvmap_fd_is_open {
             return NvDrvReply::failure(NvResultCode::InvalidState);
         }
-        let (files, syncpoints, pending_submissions) = (
+        let (files, syncpoints, pending_submissions, outstanding_submissions) = (
             &mut self.files,
             &mut self.syncpoints,
             &mut self.pending_submissions,
+            &mut self.outstanding_submissions,
         );
         let NvDrvOpenFile::NvHostGpu { device, .. } = &mut files[index] else {
             return NvDrvReply::failure(NvResultCode::InvalidState);
@@ -1610,6 +1632,7 @@ impl NvDrvManager {
             memory,
             syncpoints,
             pending_submissions,
+            outstanding_submissions,
         ) {
             Ok(reply) => reply,
             Err(error) => NvDrvReply::failure(error.result()),
@@ -1632,34 +1655,48 @@ impl NvDrvManager {
         &self.pending_submissions
     }
 
+    pub fn outstanding_gpu_submission_count(&self) -> usize {
+        self.outstanding_submissions.len()
+    }
+
+    pub fn outstanding_gpu_submission_ids(&self) -> &[u64] {
+        &self.outstanding_submissions
+    }
+
+    /// Transfer not-yet-staged IDs while retaining their lifetime ownership in
+    /// outstanding_submissions. A staged frame can still be completed/cancelled.
     pub fn take_pending_gpu_submission_ids(&mut self) -> Vec<u64> {
         core::mem::take(&mut self.pending_submissions)
     }
 
+    /// Restore IDs to the staging queue without changing their outstanding
+    /// ownership. Only known, not-yet-staged IDs may be restored.
     pub fn restore_pending_gpu_submission_ids(&mut self, mut ids: Vec<u64>) {
+        ids.retain(|id| {
+            self.outstanding_submissions.contains(id)
+                && !self.pending_submissions.contains(id)
+        });
         ids.extend(self.pending_submissions.drain(..));
         self.pending_submissions = ids;
     }
 
-    /// Advance syncpoints only after the downstream Vulkan executor finishes
-    /// executing every submission in the supplied fence-confirmed batch.
-    ///
-    /// The entire ID set is validated before the syncpoint table or pending-ID
-    /// ledger is changed. Thus retries cannot encounter a partially completed
-    /// frame. Unfenced submissions remain valid members of the batch.
+    /// Atomically acknowledge a complete frame. Validation uses the stable
+    /// outstanding ledger rather than the staging queue, because the latter
+    /// is intentionally drained as soon as a frame is handed to Vulkan.
     pub fn complete_gpu_submissions(
         &mut self,
         submission_ids: &[u64],
     ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
         for (index, &submission_id) in submission_ids.iter().enumerate() {
             if submission_ids[..index].contains(&submission_id)
-                || !self.pending_submissions.contains(&submission_id)
+                || !self.outstanding_submissions.contains(&submission_id)
             {
                 return Err(NvHostSyncpointError::SubmissionNotFound);
             }
         }
         let completed = self.syncpoints.complete_submissions(submission_ids)?;
         self.pending_submissions.retain(|id| !submission_ids.contains(id));
+        self.outstanding_submissions.retain(|id| !submission_ids.contains(id));
         Ok(completed)
     }
 
@@ -1673,6 +1710,7 @@ impl NvDrvManager {
 
     pub fn fail_gpu_submission(&mut self, submission_id: u64) -> usize {
         self.pending_submissions.retain(|&id| id != submission_id);
+        self.outstanding_submissions.retain(|&id| id != submission_id);
         self.syncpoints.cancel_submission(submission_id)
     }
 
@@ -1716,6 +1754,62 @@ impl NvDrvManager {
 
 #[cfg(test)]
 mod nvdrv_submission_completion_tests {
+    use super::*;
+
+    #[test]
+    fn drained_staged_submissions_remain_completable_until_fence_completion() {
+        let mut manager = NvDrvManager::new();
+        let fenced = manager.syncpoints.allocate_submission_id().unwrap();
+        let unfenced = manager.syncpoints.allocate_submission_id().unwrap();
+        let fence = manager.syncpoints.reserve_increment(17, fenced).unwrap();
+        manager.pending_submissions.extend([fenced, unfenced]);
+        manager.outstanding_submissions.extend([fenced, unfenced]);
+
+        let staged = manager.take_pending_gpu_submission_ids();
+        assert_eq!(staged, vec![fenced, unfenced]);
+        assert!(manager.pending_submissions.is_empty());
+        assert_eq!(manager.outstanding_gpu_submission_ids(), &[fenced, unfenced]);
+
+        // A bad ID rejects the complete batch without removing either known ID.
+        assert_eq!(
+            manager.complete_gpu_submissions(&[fenced, 0xFFFF]),
+            Err(NvHostSyncpointError::SubmissionNotFound),
+        );
+        assert_eq!(manager.outstanding_gpu_submission_ids(), &[fenced, unfenced]);
+        assert_eq!(manager.syncpoints.read_min(17), Ok(0));
+
+        // The drained frame can now retire both fenced and unfenced work.
+        assert_eq!(
+            manager.complete_gpu_submissions(&staged),
+            Ok(vec![fence]),
+        );
+        assert!(manager.pending_gpu_submission_ids().is_empty());
+        assert!(manager.outstanding_gpu_submission_ids().is_empty());
+        assert_eq!(manager.syncpoints.read_min(17), Ok(1));
+        assert_eq!(manager.syncpoints.read_max(17), Ok(1));
+    }
+
+    #[test]
+    fn cancelled_drained_submission_is_removed_from_outstanding_ledger() {
+        let mut manager = NvDrvManager::new();
+        let submission = manager.syncpoints.allocate_submission_id().unwrap();
+        let fence = manager.syncpoints.reserve_increment(23, submission).unwrap();
+        manager.pending_submissions.push(submission);
+        manager.outstanding_submissions.push(submission);
+
+        assert_eq!(manager.take_pending_gpu_submission_ids(), vec![submission]);
+        assert_eq!(manager.fail_gpu_submission(submission), 1);
+        assert!(manager.outstanding_gpu_submission_ids().is_empty());
+        assert_eq!(manager.syncpoints.read_min(23), Ok(0));
+        assert_eq!(manager.syncpoints.read_max(23), Ok(0));
+        assert_eq!(
+            manager.complete_gpu_submissions(&[submission]),
+            Err(NvHostSyncpointError::SubmissionNotFound),
+        );
+        assert_eq!(fence.value, 1);
+    }
+}
+
     use super::*;
 
     #[test]
