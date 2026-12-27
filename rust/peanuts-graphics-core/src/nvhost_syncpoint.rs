@@ -255,16 +255,15 @@ impl NvHostSyncpointTable {
     /// `min_value`. Rewinds `max_value` only when removing the tail entry.
     pub fn cancel_submission(&mut self, submission_id: u64) -> usize {
         let before = self.pending.len();
+        let max_values = self.slots.map(|slot| slot.max_value);
         let mut affected_ids = [false; MAX_NVHOST_SYNCPOINTS];
-        let mut removed_max_values = [None; MAX_NVHOST_SYNCPOINTS];
+        let mut removed_max_values = [false; MAX_NVHOST_SYNCPOINTS];
         self.pending.retain(|entry| {
             if entry.submission_id == submission_id {
                 let index = entry.fence.id as usize;
                 affected_ids[index] = true;
-                // Preserve the exact removed value; only a removed tail value
-                // may rewind max_value.
-                if entry.fence.value == self.slots[index].max_value {
-                    removed_max_values[index] = Some(entry.fence.value);
+                if entry.fence.value == max_values[index] {
+                    removed_max_values[index] = true;
                 }
                 false
             } else {
@@ -272,22 +271,19 @@ impl NvHostSyncpointTable {
             }
         });
         for (index, &affected) in affected_ids.iter().enumerate() {
-            if !affected {
+            if !affected || !removed_max_values[index] {
                 continue;
             }
-            if let Some(removed_max) = removed_max_values[index] {
-                if self.slots[index].max_value == removed_max {
-                    let newest_pending = self.pending.iter()
-                        .rev()
-                        .find(|entry| entry.fence.id == index as u32)
-                        .map(|entry| entry.fence.value);
-                    self.slots[index].max_value =
-                        newest_pending.unwrap_or(self.slots[index].min_value);
-                }
-            }
+            // Rewind only when the canceled increment owned max_value. If
+            // earlier increments remain, max_value returns to the newest one
+            // rather than leaving a false fence threshold behind.
+            let newest_pending = self.pending.iter()
+                .rev()
+                .find(|entry| entry.fence.id == index as u32)
+                .map(|entry| entry.fence.value);
+            self.slots[index].max_value =
+                newest_pending.unwrap_or(self.slots[index].min_value);
         }
-        // A missing ID is a no-op; NvDrv's pending-ID ledger is authoritative
-        // and validates membership before invoking cancellation.
         before - self.pending.len()
     }
 
@@ -385,6 +381,22 @@ mod tests {
         assert_eq!(table.read_min(3), Ok(2));
         assert_eq!(table.read_min(9), Ok(1));
         assert_eq!(table.pending_count(), 0);
+    }
+
+    #[test]
+    fn canceling_reserved_tail_rewinds_max_to_previous_pending_fence() {
+        let mut table = NvHostSyncpointTable::new();
+        let first = table.allocate_submission_id().unwrap();
+        let second = table.allocate_submission_id().unwrap();
+        let first_fence = table.reserve_increment(6, first).unwrap();
+        let second_fence = table.reserve_increment(6, second).unwrap();
+        assert_eq!((first_fence.value, second_fence.value), (1, 2));
+        assert_eq!(table.cancel_submission(second), 1);
+        assert_eq!(table.read_min(6), Ok(0));
+        assert_eq!(table.read_max(6), Ok(1));
+        assert_eq!(table.complete_submission(first).unwrap(), vec![first_fence]);
+        assert_eq!(table.read_min(6), Ok(1));
+        assert_eq!(table.read_max(6), Ok(1));
     }
 
     #[test]
