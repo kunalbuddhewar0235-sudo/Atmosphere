@@ -1176,11 +1176,10 @@ impl AuthenticatedTitleRuntime {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
-        let mut completed = Vec::new();
-        for &id in submission_ids {
-            completed.extend(self.coordinator.complete_gpu_submission(&self.token, id)?);
-        }
-        Ok(completed)
+        // One coordinator call validates and acknowledges the complete
+        // fence-confirmed frame. Never partially advance guest syncpoints while
+        // retaining the full ID list for a later retry.
+        Ok(self.coordinator.complete_gpu_submissions(&self.token, submission_ids)?)
     }
 
     /// Cancel `submission_ids` without advancing syncpoint `min_value`.
