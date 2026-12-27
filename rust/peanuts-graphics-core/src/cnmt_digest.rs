@@ -54,9 +54,9 @@ pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
 
 /// # Safety
 /// `bytes` must point to `size` readable bytes.
-/// `hashed_bytes` must be aligned and writable. Each non-null digest output
-/// must point to 32 writable bytes. Output buffers must not overlap the input
-/// or each other.
+/// `hashed_bytes` must be aligned, writable, and must not overlap the input
+/// or either digest output. Each non-null digest output must point to 32
+/// writable bytes. Digest outputs must not overlap the input or each other.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_cnmt_digest_verify_ex(
     bytes: *const u8,
