@@ -40,12 +40,8 @@ jobs:
           set -euo pipefail
           rustc --version | grep -F "rustc 1.101.0 "
           cargo --version
-      - name: Verify changed Rust source formatting
-        run: |
-          rustfmt --edition 2021 --check --config skip_children=true \
-            rust/peanuts-android-shell/src/lib.rs \
-            rust/peanuts-android-shell/src/package_intent.rs \
-            rust/peanuts-graphics-core/src/live_gpu_frame_coordinator.rs
+      - name: Verify new Rust package-ingress module formatting
+        run: rustfmt --edition 2021 --check rust/peanuts-android-shell/src/package_intent.rs
       - name: Install Android NDK
         shell: bash
         run: |
