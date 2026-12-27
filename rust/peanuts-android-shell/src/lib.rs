@@ -513,6 +513,11 @@ fn retry_pending_native_gpu_memory_cleanup(
     active: &mut ActiveVulkanWindow,
     current_session: Option<u64>,
 ) -> Result<(), String> {
+    let stale_prepared = active.pending_gpu_memory_submission_serial.is_some()
+        && active.pending_gpu_memory_session_handle != current_session;
+    if active.pending_gpu_memory_cancel_serial.is_none() && !stale_prepared {
+        return Ok(());
+    }
     let manager = active._gpu.tegra_gpu_memory_manager()
         .ok_or_else(|| "device-owned native GPU memory manager is unavailable during submission cleanup".to_owned())?;
 
