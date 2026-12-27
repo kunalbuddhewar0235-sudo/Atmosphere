@@ -894,6 +894,17 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             cnmtExtractionResult.error =
                 NcaMetaNcaError::SectionIntegrityNotVerified;
         }
+        // Structural parsing alone is not a CNMT integrity result. The
+        // metadata-NCA extractor must have verified the trailing SHA-256 and
+        // explicitly marked it before any parsed records can be catalogued or
+        // exposed to the caller. Fail closed if the summary ever disagrees.
+        if (cnmtExtractionResult.ok() &&
+            (!cnmtSummary.trailingDigestPresent ||
+             !cnmtSummary.trailingDigestVerified)) {
+            cnmtExtractionResult.error = NcaMetaNcaError::CnmtDigestMismatch;
+            cnmtContents.clear();
+            cnmtContentMeta.clear();
+        }
         peanuts_nca_secure_clear_key(ncaAesCtrKey.data(), ncaAesCtrKey.size());
 
         CnmtPackageCatalogSummary cnmtPackageCatalogSummary{};
