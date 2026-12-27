@@ -112,9 +112,11 @@ pub fn decrypt_aes_ctr_key(
     // SPL LoadAesKey(access_key, KeyGenerationSource) derives the actual
     // AES key; SPL DecryptAes then decrypts the NCA's AES-CTR key slot.
     let mut derived_key = aes128_decrypt_block(access_key, &KEY_GENERATION_SOURCE);
-    let result = aes128_decrypt_block(&derived_key, encrypted_key);
+    let mut result = aes128_decrypt_block(&derived_key, encrypted_key);
     derived_key.zeroize();
-    Ok(SecretKey16(result))
+    let secret = SecretKey16(result);
+    result.zeroize();
+    Ok(secret)
 }
 
 /// Decrypt an arbitrary byte range of an NCA AES-CTR section in place.
