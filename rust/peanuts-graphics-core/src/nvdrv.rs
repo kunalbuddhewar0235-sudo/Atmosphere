@@ -1619,18 +1619,33 @@ impl NvDrvManager {
     }
 
     /// Advance syncpoints only after the downstream Vulkan executor finishes
-    /// executing the work associated with `submission_id`.
+    /// executing every submission in the supplied fence-confirmed batch.
+    ///
+    /// The entire ID set is validated before the syncpoint table or pending-ID
+    /// ledger is changed. Thus retries cannot encounter a partially completed
+    /// frame. Unfenced submissions remain valid members of the batch.
+    pub fn complete_gpu_submissions(
+        &mut self,
+        submission_ids: &[u64],
+    ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
+        for (index, &submission_id) in submission_ids.iter().enumerate() {
+            if submission_ids[..index].contains(&submission_id)
+                || !self.pending_submissions.contains(&submission_id)
+            {
+                return Err(NvHostSyncpointError::SubmissionNotFound);
+            }
+        }
+        let completed = self.syncpoints.complete_submissions(submission_ids)?;
+        self.pending_submissions.retain(|id| !submission_ids.contains(id));
+        Ok(completed)
+    }
+
+    /// Single-submission compatibility wrapper.
     pub fn complete_gpu_submission(
         &mut self,
         submission_id: u64,
     ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
-        self.pending_submissions.retain(|&id| id != submission_id);
-        match self.syncpoints.complete_submission(submission_id) {
-            Ok(fences) => Ok(fences),
-            // Unfenced submissions have no syncpoint increment to retire.
-            Err(NvHostSyncpointError::SubmissionNotFound) => Ok(Vec::new()),
-            Err(err) => Err(err),
-        }
+        self.complete_gpu_submissions(core::slice::from_ref(&submission_id))
     }
 
     pub fn fail_gpu_submission(&mut self, submission_id: u64) -> usize {
