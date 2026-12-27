@@ -526,6 +526,10 @@ mod android {
         gpu_memory_manager: Option<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
         swapchain: Option<AndroidVulkanSwapchain>,
         frame_sync: Option<AndroidFrameSync>,
+        /// A caller could not prove queue quiescence before its other child
+        /// wrappers were dropped. In that case this entire native device graph
+        /// must be retained rather than destroying parents with live children.
+        preserve_device_graph: bool,
     }
 
     impl VulkanAndroidDevice {
@@ -680,6 +684,7 @@ mod android {
                 gpu_memory_manager: None,
                 swapchain: None,
                 frame_sync: Some(frame_sync),
+                preserve_device_graph: false,
             })
         }
 
@@ -1067,6 +1072,10 @@ mod android {
         /// Must run before dropping device-owned pipelines, shader modules,
         /// buffers, or other children. On ERROR_DEVICE_LOST, execution has
         /// terminated and the device teardown path abandons native wrappers.
+        /// Waits until all queue work is quiescent. VK_ERROR_DEVICE_LOST is
+        /// returned unchanged; Vulkan defines it as equivalent to success when
+        /// deciding whether resources remain in use, but child objects still
+        /// require explicit destruction before vkDestroyDevice.
         pub fn wait_for_device_idle(&self) -> Result<(), vk::Result> {
             match unsafe { self.device.device_wait_idle() } {
                 Ok(()) => Ok(()),
@@ -1096,6 +1105,12 @@ mod android {
                     })
                 }
             }
+        }
+
+        /// Prevents Drop from destroying the native device graph after another
+        /// owner had to abandon a child wrapper without a quiescence proof.
+        pub fn preserve_device_graph_after_failed_idle(&mut self) {
+            self.preserve_device_graph = true;
         }
 
         pub fn wait_for_in_flight_frame(&self) -> Result<(), vk::Result> {
@@ -1437,31 +1452,26 @@ mod android {
     impl Drop for VulkanAndroidDevice {
         fn drop(&mut self) {
             unsafe {
-                let device_idle = self.wait_for_device_idle().is_ok();
-                if device_idle {
-                    // A successful device-idle wait is the quiescence proof that
-                    // allows normal child destruction and native backing release.
-                    if let Some(manager) = self.gpu_memory_manager.as_mut() {
-                        let _ = manager.complete_all_after_device_idle();
-                        manager.abandon_backings_for_device_teardown();
-                    }
-                    drop(self.gpu_memory_manager.take());
-                    drop(self.swapchain.take());
-                    drop(self.buffer_memory_backend.take());
-                    drop(self.frame_sync.take());
-                    self.surface_loader.destroy_surface(self.surface, None);
-                    self.device.destroy_device(None);
+                let wait = if self.preserve_device_graph {
+                    None
                 } else {
-                    // A failed wait is not proof that queue work has stopped. Do
-                    // not run child Drop implementations that destroy Vulkan
-                    // objects still potentially referenced by submitted commands.
-                    // The manager forgets live backing wrappers and idle pool
-                    // owners. Destroy VkDevice first so its children (including
-                    // the forgotten swapchain) are reclaimed before the surface.
-                    if let Some(manager) = self.gpu_memory_manager.as_mut() {
-                        manager.forget_backings_after_device_loss();
+                    Some(self.wait_for_device_idle())
+                };
+                let quiescent = matches!(
+                    wait,
+                    Some(Ok(())) | Some(Err(vk::Result::ERROR_DEVICE_LOST))
+                );
+
+                if !quiescent {
+                    // A non-device-loss wait error is not proof that submitted
+                    // work has stopped. If an earlier owner also abandoned a
+                    // child wrapper, or queue-idle fallback failed, preserve the
+                    // entire graph and intentionally leak the raw native handles.
+                    // Destroying a parent while child objects might still be in
+                    // use would violate Vulkan lifetime and synchronization rules.
+                    if let Some(manager) = self.gpu_memory_manager.take() {
+                        core::mem::forget(manager);
                     }
-                    drop(self.gpu_memory_manager.take());
                     if let Some(swapchain) = self.swapchain.take() {
                         core::mem::forget(swapchain);
                     }
@@ -1471,14 +1481,28 @@ mod android {
                     if let Some(frame_sync) = self.frame_sync.take() {
                         core::mem::forget(frame_sync);
                     }
-                    self.device.destroy_device(None);
-                    self.surface_loader.destroy_surface(self.surface, None);
+                    eprintln!(
+                        "Peanuts Vulkan teardown preserved the device graph because queue quiescence was not proven"
+                    );
+                    return;
                 }
+
+                // Both VK_SUCCESS and VK_ERROR_DEVICE_LOST prove no resource
+                // remains in use. Lost-device children still have valid handles
+                // and must be explicitly destroyed before their parent device.
+                if let Some(manager) = self.gpu_memory_manager.as_mut() {
+                    manager.destroy_backings_after_quiescence();
+                }
+                drop(self.gpu_memory_manager.take());
+                drop(self.swapchain.take());
+                drop(self.buffer_memory_backend.take());
+                drop(self.frame_sync.take());
+                self.surface_loader.destroy_surface(self.surface, None);
+                self.device.destroy_device(None);
                 self.instance.destroy_instance(None);
             }
         }
-    }
-}
+    }}
 
 #[cfg(target_os = "android")]
 pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager};
