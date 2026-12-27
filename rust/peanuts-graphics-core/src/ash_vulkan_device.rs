@@ -213,6 +213,7 @@ mod android {
         NoCompatiblePhysicalDevice,
         MemoryBackend(AshVulkanMemoryError),
         MetadataAllocationFailure,
+        InitializationInvariantViolation,
         NoSurfaceFormats,
         NoFifoPresentMode,
         NoColorAttachmentUsage,
@@ -608,7 +609,8 @@ mod android {
                 entry.create_instance(&instance_info, None)?
             });
 
-            let instance = cleanup.instance.as_ref().expect("instance was created");
+            let instance = cleanup.instance.as_ref()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
             let surface_loader = ash::khr::surface::Instance::new(&entry, instance);
             let android_surface_loader =
                 ash::khr::android_surface::Instance::new(&entry, instance);
@@ -619,11 +621,11 @@ mod android {
             cleanup.surface = Some(unsafe {
                 android_surface_loader.create_android_surface(&surface_info, None)?
             });
-            let surface = cleanup.surface.expect("surface was created");
-            let surface_loader = cleanup
-                .surface_loader
+            let surface = cleanup.surface
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
+            let surface_loader = cleanup.surface_loader
                 .as_ref()
-                .expect("surface loader was created");
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
 
             let choice = choose_physical_device(instance, surface_loader, surface)?;
             // Two stack slots cover the graphics/present queue families.
@@ -652,7 +654,8 @@ mod android {
             cleanup.device = Some(Arc::new(unsafe {
                 instance.create_device(choice.physical_device, &device_info, None)?
             }));
-            let device = Arc::clone(cleanup.device.as_ref().expect("device was created"));
+            let device = Arc::clone(cleanup.device.as_ref()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?);
             let graphics_queue =
                 unsafe { device.get_device_queue(choice.graphics_family, 0) };
             let present_queue =
@@ -688,13 +691,14 @@ mod android {
                 .map_err(|_| VulkanAndroidBootstrapError::MetadataAllocationFailure)?;
             physical_device_name.push_str(&device_name);
 
-            let instance = cleanup.instance.take().expect("instance was created");
-            let surface_loader = cleanup
-                .surface_loader
-                .take()
-                .expect("surface loader was created");
-            let surface = cleanup.surface.take().expect("surface was created");
-            let device = cleanup.device.take().expect("device was created");
+            let instance = cleanup.instance.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
+            let surface_loader = cleanup.surface_loader.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
+            let surface = cleanup.surface.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
+            let device = cleanup.device.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
 
             Ok(Self {
                 _entry: entry,
