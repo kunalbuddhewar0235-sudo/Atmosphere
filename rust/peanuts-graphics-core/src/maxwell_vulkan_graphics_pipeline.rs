@@ -194,8 +194,8 @@ pub struct StagedGraphicsDrawBatch {
 }
 
 /// A fully generation- and revision-qualified native VkBuffer for one guest
-/// vertex/index range. The handle remains valid only while the owning GPU
-/// memory manager allocation is pinned by the associated submission.
+/// vertex, index, or constant-buffer range. The handle remains valid only while
+/// the owning GPU memory manager allocation is pinned by the associated submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeGpuBufferBinding {
     /// Generation-safe native backing identity retained by the GPU memory manager.
@@ -1617,7 +1617,13 @@ impl VulkanGraphicsDrawExecutor {
         let allocate_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.descriptor_pool)
             .set_layouts(&layouts);
-        let sets = unsafe { self.device.allocate_descriptor_sets(&allocate_info)? };
+        let sets = match unsafe { self.device.allocate_descriptor_sets(&allocate_info) } {
+            Ok(sets) => sets,
+            Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
+                return Err(VulkanGraphicsExecutorError::DescriptorSetCacheFull);
+            }
+            Err(error) => return Err(error.into()),
+        };
         let descriptor_set = *sets.first()
             .ok_or(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
         self.descriptor_sets_allocated_this_frame += 1;
