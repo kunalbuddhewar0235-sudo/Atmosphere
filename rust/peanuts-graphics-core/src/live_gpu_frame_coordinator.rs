@@ -29,10 +29,14 @@ pub struct PendingTitleDrawSubmission {
     pub batch: PendingGpuDrawBatch,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct InFlightTitleSubmissions {
     pub session_handle: u64,
     pub submission_ids: Vec<u64>,
+    /// Keep the exact staged snapshot and guest shader Arcs alive until the
+    /// submitted command buffer has completed and NvDrv acknowledges retirement.
+    /// Native VkBuffer backing is pinned independently by the GPU memory manager.
+    pub retained_batch: StagedGraphicsDrawBatch,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,9 +221,11 @@ impl LiveTitleFrameCoordinator {
                 return Err(LiveFrameCoordinatorError::PreviousFrameStillInFlight);
             }
             if let Some(queued) = self.queued.take() {
+                let PendingGpuDrawBatch { batch, submission_ids } = queued.batch;
                 self.in_flight = Some(InFlightTitleSubmissions {
                     session_handle: queued.session_handle,
-                    submission_ids: queued.batch.submission_ids,
+                    submission_ids,
+                    retained_batch: batch,
                 });
             }
             Ok(())
@@ -585,6 +591,61 @@ mod tests {
         assert!(!coord.has_in_flight());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn submitted_batch_retains_staging_and_guest_shader_until_fence_completion() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+
+        // Attach an independently tracked guest shader pair to prove the
+        // coordinator owns its Arc after the queued batch is submitted.
+        let (vertex_program, fragment_program) =
+            crate::maxwell_gm20b_graphics::build_gm20b_passthrough_program_pair();
+        let shader_pair = std::sync::Arc::new(
+            crate::maxwell_vulkan_graphics_pipeline::CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+                &vertex_program,
+                &fragment_program,
+            ).unwrap(),
+        );
+        let shader_weak = std::sync::Arc::downgrade(&shader_pair);
+        let queued = coord.queued.as_mut().expect("prepared batch");
+        assert!(!queued.batch.batch.staging_bytes.is_empty());
+        queued.batch.batch.draws[0].guest_shaders = Some(std::sync::Arc::clone(&shader_pair));
+        let staging_len = queued.batch.batch.staging_bytes.len();
+        drop(shader_pair);
+
+        coord.record_present_result(true, false, &mut backend).unwrap();
+        assert!(!coord.has_queued());
+        assert!(coord.has_in_flight());
+        assert!(shader_weak.upgrade().is_some());
+        assert_eq!(
+            coord.in_flight.as_ref().unwrap().retained_batch.staging_bytes.len(),
+            staging_len,
+        );
+
+        // A failed fence wait must retain both CPU-side staging and shader refs.
+        let failed = coord.retire_in_flight(|| Err("TIMEOUT"), &mut backend);
+        assert!(matches!(failed, FrameRetireOutcome::FenceFailed { .. }));
+        assert!(coord.has_in_flight());
+        assert!(shader_weak.upgrade().is_some());
+        assert_eq!(
+            coord.in_flight.as_ref().unwrap().retained_batch.staging_bytes.len(),
+            staging_len,
+        );
+
+        // Only after a successful fence wait and NvDrv acknowledgement may the
+        // in-flight batch and its last shader Arc be released.
+        let completed = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(completed, FrameRetireOutcome::Completed { .. }));
+        assert!(!coord.has_in_flight());
+        assert!(shader_weak.upgrade().is_none());
+
         backend.runtime.stop_and_release().unwrap();
     }
 
