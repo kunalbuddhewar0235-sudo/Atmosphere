@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <limits>
 
 #include <vapours/crypto/crypto_sha256_generator.hpp>
 
