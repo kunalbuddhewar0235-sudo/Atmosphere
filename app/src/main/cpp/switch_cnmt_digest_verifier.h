@@ -22,8 +22,9 @@ struct CnmtDigestResult {
     bool ok() const { return error == CnmtDigestError::None; }
 };
 
-// Host/development-only helper. This source is intentionally omitted from the
-// Android production shared library: retail CNMT authenticity is established by
+// Host/development-only helper. To link this wrapper, build the Rust core with
+// `--features development-cnmt-digest`. The source is intentionally omitted from
+// the Android production shared library: retail CNMT authenticity is established by
 // NCA Sign1 and the containing section's HierarchicalSha256 tree.
 // Development-form CNMT helper only: verifies the final 0x20-byte digest
 // against SHA-256 of the preceding bytes. Retail production CNMT carries the

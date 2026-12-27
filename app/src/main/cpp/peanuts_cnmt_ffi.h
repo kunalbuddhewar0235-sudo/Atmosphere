@@ -50,6 +50,8 @@ struct PeanutsCnmtContentMetaRecordFfi {
 // Development-form CNMT only; this self-hash is not a retail CNMT
 // authenticity check. Retail data is authenticated by NCA Sign1 plus its
 // containing section's HierarchicalSha256 tree.
+// Development-form self-hash helper only; declared by the Rust core when
+// built with the `development-cnmt-digest` feature (not in Android retail builds).
 std::int32_t peanuts_cnmt_digest_verify(
     const std::uint8_t* bytes,
     std::size_t size,
