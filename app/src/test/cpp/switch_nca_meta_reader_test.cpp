@@ -256,9 +256,11 @@ void testRejectsUnverifiedOrWrongNcaSection() {
         NcaMetaNcaError::UnsupportedSectionFormat);
 }
 
-void testRejectsCnmtTrailingDigestMismatch() {
+void testAcceptsRetailCnmtWithOpaqueDevelopmentDigest() {
     auto cnmt = makeCnmt();
-    // Change a record byte without updating the trailing SHA-256.
+    // Retail CNMT retains the digest from its development counterpart. Change
+    // a structural record byte without resealing the embedded development
+    // digest; the containing verified NCA section authenticates these bytes.
     cnmt[0x06] ^= 0x01u; // Change the title ID but preserve structural bounds.
     const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
     MemorySource ncaEntry(sectionBytes);
@@ -268,15 +270,16 @@ void testRejectsCnmtTrailingDigestMismatch() {
     fsHeader[4] = NcaMetaNcaReader::kEncryptionNone;
 
     CnmtSummary summary{};
-    summary.titleId = 0xDEADBEEF;
-    std::vector<CnmtContentRecord> contents(1);
-    std::vector<CnmtContentMetaRecord> contentMeta(1);
+    std::vector<CnmtContentRecord> contents;
+    std::vector<CnmtContentMetaRecord> contentMeta;
     const auto result = NcaMetaNcaReader::extractCnmt(
         NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
         verifiedRange(sectionBytes.size()), ncaEntry,
         readPlaintext, &ncaEntry, summary, contents, contentMeta);
-    assert(result.error == NcaMetaNcaError::CnmtDigestMismatch);
-    assert(summary.titleId == 0 && !summary.trailingDigestVerified);
+    assert(result.ok());
+    assert(summary.titleId == 0x0100ABCD12340001ull);
+    assert(summary.trailingDigestPresent);
+    assert(!summary.trailingDigestVerified);
     assert(contents.empty() && contentMeta.empty());
 }
 
@@ -404,7 +407,7 @@ int main() {
     testExtractsCnmtOnlyFromVerifiedMetaPartitionFs();
     testAesCtrPartitionFsUsesPlaintextCallback();
     testRejectsUnverifiedOrWrongNcaSection();
-    testRejectsCnmtTrailingDigestMismatch();
+    testAcceptsRetailCnmtWithOpaqueDevelopmentDigest();
     testRejectsInvalidKnownExtendedHeaderBeforePublishingCnmt();
     testRejectsInvalidPatchNestedDataBeforePublishingCnmt();
     testRejectsMissingDuplicateAndMalformedCnmtEntries();
