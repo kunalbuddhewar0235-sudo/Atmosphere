@@ -13,7 +13,9 @@ use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
+use peanuts_graphics_core::ash_vulkan_device::{
+    SwapchainPresentStatus, VulkanAndroidDevice, VulkanDeviceIdleError,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
 #[cfg(target_os = "android")]
@@ -664,7 +666,7 @@ impl Drop for ActiveVulkanWindow {
         // VK_ERROR_DEVICE_LOST is the exception: Vulkan defines it as equivalent
         // to success for determining whether submitted work is still in use.
         match self._gpu.wait_for_device_idle() {
-            Ok(()) | Err(ash::vk::Result::ERROR_DEVICE_LOST) => {
+            Ok(()) | Err(VulkanDeviceIdleError::DeviceLost) => {
                 // Child objects, including pipelines and shader modules, remain
                 // valid Vulkan objects on a lost device and must be destroyed
                 // explicitly before the parent VkDevice is destroyed.
