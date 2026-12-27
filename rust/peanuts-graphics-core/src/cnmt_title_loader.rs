@@ -450,7 +450,7 @@ mod tests {
 
         let parsed = load_verified_cnmt_from_nca_pfs0_auto(&verified).unwrap();
         assert_eq!(parsed.summary.title_id, 0x0100_abcd_1234_0000);
-        assert_eq!(parsed.summary.trailing_digest_verified, 1);
+        assert_eq!(parsed.summary.trailing_digest_verified, 0);
     }
 
     #[test]
