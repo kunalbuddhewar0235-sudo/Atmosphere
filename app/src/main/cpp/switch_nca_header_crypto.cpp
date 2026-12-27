@@ -7,8 +7,6 @@
 #include <limits>
 
 #include <vapours/crypto/crypto_sha256_generator.hpp>
-#include <vapours/crypto/crypto_aes_decryptor.hpp>
-#include <vapours/crypto/crypto_aes_ctr_encryptor_decryptor.hpp>
 
 namespace peanuts::content {
 namespace {
@@ -280,15 +278,16 @@ NcaKeyAreaDecryptResult NcaKeyAreaDecryptor::decryptAesCtrKey(
     if (keyCapacity < NcaKeyAreaKeyParser::kKeyBytes)
         return {NcaKeyAreaDecryptError::DestinationTooSmall};
 
-    // Match Atmosphère NcaReader: GenerateAesKey receives the software
-    // AES-CTR key at encrypted_key_area + DecryptionKey_AesCtr * 16
-    // (slot 2) and unwraps that AES-128 block with the selected key-area key.
+    // NCA key-area slot 2 contains the software AES-CTR key encrypted with
+    // the selected key-area access key. Reuse the AES-128 primitive used by
+    // the NCA XTS header decryptor instead of the platform-gated Vapours
+    // AES implementation (which is not built for Android application code).
     std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> candidate{};
-    ams::crypto::AesDecryptor128 decryptor{};
-    decryptor.Initialize(keyAreaAccessKey, keyAreaAccessKeySize);
-    decryptor.DecryptBlock(
-        candidate.data(), candidate.size(),
-        encryptedKeyArea + kAesCtrKeyOffset, candidate.size());
+    {
+        Aes128 decryptor(keyAreaAccessKey);
+        decryptor.decryptBlock(
+            encryptedKeyArea + kAesCtrKeyOffset, candidate.data());
+    }
     std::memcpy(keyDestination, candidate.data(), candidate.size());
     secureClear(candidate.data(), candidate.size());
     return {NcaKeyAreaDecryptError::None};
@@ -308,26 +307,51 @@ NcaAesCtrDecryptResult NcaAesCtrSectionDecryptor::decryptAtOffset(
     }
     if (size == 0) return {NcaAesCtrDecryptError::None};
 
-    // Atmosphère's AES-CTR implementation owns the counter arithmetic and
-    // partial-block handling. Seed the IV with [upperIv][0] and pass the
-    // absolute NCA-entry byte offset as its byte offset. This is equivalent
-    // to NcaFileSystemDriver::MakeIv(sectionOffset) followed by a section-
-    // relative read offset, while avoiding a second handwritten CTR engine.
-    std::array<uint8_t, kBlockBytes> iv{};
+    // NCA AES-CTR starts with [big-endian upperIv][big-endian block index].
+    // The absolute NCA byte offset determines both the counter block and the
+    // byte within that block, so unaligned/random-access reads do not need to
+    // decrypt or allocate the preceding section data.
+    std::array<uint8_t, kBlockBytes> counter{};
+    std::array<uint8_t, kBlockBytes> streamBlock{};
     for (size_t i = 0; i < sizeof(upperIv); ++i) {
-        iv[i] = static_cast<uint8_t>(
+        counter[i] = static_cast<uint8_t>(
             upperIv >> ((sizeof(upperIv) - 1u - i) * 8u));
     }
 
-    ams::crypto::Aes128CtrDecryptor decryptor{};
-    decryptor.Initialize(
-        key, keySize, iv.data(), iv.size(),
-        static_cast<int64_t>(absoluteNcaOffset));
-    const size_t decryptedSize =
-        decryptor.Update(bytes, size, bytes, size);
-    secureClear(iv.data(), iv.size());
-    if (decryptedSize != size)
-        return {NcaAesCtrDecryptError::InvalidInput};
+    uint64_t blockIndex = absoluteNcaOffset / kBlockBytes;
+    size_t blockOffset = static_cast<size_t>(absoluteNcaOffset % kBlockBytes);
+    size_t processed = 0;
+    {
+        Aes128 cipher(key);
+        while (processed < size) {
+            for (size_t i = 0; i < sizeof(blockIndex); ++i) {
+                counter[sizeof(upperIv) + i] = static_cast<uint8_t>(
+                    blockIndex >> ((sizeof(blockIndex) - 1u - i) * 8u));
+            }
+
+            cipher.encryptBlock(counter.data(), streamBlock.data());
+            const size_t chunkSize = std::min(
+                kBlockBytes - blockOffset, size - processed);
+            for (size_t i = 0; i < chunkSize; ++i) {
+                bytes[processed + i] ^= streamBlock[blockOffset + i];
+            }
+            processed += chunkSize;
+            blockOffset = 0;
+            if (processed < size) {
+                // The validated signed file-offset range keeps the block
+                // counter below UINT64_MAX; retain a defensive guard anyway.
+                if (blockIndex == std::numeric_limits<uint64_t>::max()) {
+                    secureClear(counter.data(), counter.size());
+                    secureClear(streamBlock.data(), streamBlock.size());
+                    return {NcaAesCtrDecryptError::OffsetOutOfRange};
+                }
+                ++blockIndex;
+            }
+        }
+    }
+
+    secureClear(counter.data(), counter.size());
+    secureClear(streamBlock.data(), streamBlock.size());
     return {NcaAesCtrDecryptError::None};
 }
 
