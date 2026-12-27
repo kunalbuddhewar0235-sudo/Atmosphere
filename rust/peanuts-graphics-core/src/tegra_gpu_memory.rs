@@ -81,10 +81,6 @@ pub trait GpuMemoryBackend: Send + Sync {
         None
     }
 
-    /// Forget backend-owned idle native objects after device loss, without
-    /// dispatching Vulkan allocator/free calls against the lost device.
-    /// Backends without native dispatch-owned resources need no special action.
-    fn abandon_after_device_loss(&mut self) {}
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -836,20 +832,18 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         state.submissions.clear();
     }
 
-    /// Forget native backing wrappers when VkDevice is already lost and Vulkan
-    /// dispatch calls are no longer safe. vkDestroyDevice performs final native
-    /// reclamation; this intentionally leaks only the short-lived Ash wrappers.
-    pub fn forget_backings_after_device_loss(&mut self) {
+    /// Retire every manager-owned backing after vkDeviceWaitIdle succeeds or
+    /// returns VK_ERROR_DEVICE_LOST. Vulkan permits child-object destruction on
+    /// a lost device; all buffers and memory must still be explicitly destroyed
+    /// before vkDestroyDevice.
+    pub fn destroy_backings_after_device_loss(&mut self) {
         let state = self.state.get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let allocations = core::mem::take(&mut state.allocations);
         for (_, allocation) in allocations {
-            core::mem::forget(allocation.backing);
+            let _ = self.vram.forget(allocation.accounting_id);
+            self.backend.release(allocation.backing);
         }
-        // Allocations retain their backing blocks above. The backend must also
-        // forget any idle pool-only owners; dropping those could otherwise run
-        // allocator dispatch calls after the device has been lost.
-        self.backend.abandon_after_device_loss();
         state.submissions.clear();
     }
 
@@ -1048,7 +1042,6 @@ mod tests {
         allocation_granularity: u64,
         native_info_available: bool,
         fail_cpu_write_after_prefix: Arc<std::sync::atomic::AtomicBool>,
-        device_loss_abandonments: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Default for TestBackend {
         fn default() -> Self {
@@ -1057,7 +1050,6 @@ mod tests {
                 allocation_granularity: 0,
                 native_info_available: true,
                 fail_cpu_write_after_prefix: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                device_loss_abandonments: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
     }
@@ -1068,7 +1060,6 @@ mod tests {
                 allocation_granularity,
                 native_info_available: true,
                 fail_cpu_write_after_prefix: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                device_loss_abandonments: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
         fn gpu_write_first(&self, bytes: &[u8]) {
@@ -1120,9 +1111,6 @@ mod tests {
         }
         fn backing_allocation_size(&self, backing: &Self::Backing, _: u64) -> u64 {
             backing.allocation_size
-        }
-        fn abandon_after_device_loss(&mut self) {
-            self.device_loss_abandonments.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         fn native_resource_info(&self, backing: &Self::Backing) -> Option<(u64, u64)> {
             self.native_info_available.then_some((backing.id, backing.allocation_size))
@@ -1188,23 +1176,22 @@ mod tests {
     }
 
     #[test]
-    fn device_loss_forgets_live_backings_and_notifies_backend_without_release() {
+    fn device_loss_teardown_destroys_live_backings_and_reconciles_accounting() {
         let backend = TestBackend::default();
-        let allocation_count = Arc::clone(&backend.state);
-        let abandonments = Arc::clone(&backend.device_loss_abandonments);
-        let mut manager = manager(backend);
+        let backend_state = Arc::clone(&backend.state);
+        let manager = manager(backend);
         let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
-        assert_eq!(manager.stats().allocation_count, 1);
+        manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[]).unwrap();
+        manager.commit_submission(1).unwrap();
 
-        manager.forget_backings_after_device_loss();
+        // VK_ERROR_DEVICE_LOST proves the device can no longer access resources;
+        // the Vulkan backend must still explicitly destroy all child handles.
+        let mut manager = manager;
+        manager.destroy_backings_after_device_loss();
 
         assert_eq!(manager.stats().allocation_count, 0);
-        assert_eq!(manager.stats().prepared_submission_count, 0);
-        // Device-lost native backing is intentionally forgotten rather than
-        // released through the backend's Vulkan dispatch implementation.
-        assert_eq!(allocation_count.lock().unwrap().allocations.len(), 1);
-        assert_eq!(abandonments.load(std::sync::atomic::Ordering::Acquire), 1);
-        let _ = allocation;
+        assert_eq!(manager.stats().used_bytes, 0);
+        assert_eq!(backend_state.lock().unwrap().allocations.len(), 0);
     }
 
     #[test]
