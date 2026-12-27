@@ -963,17 +963,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             cnmtExtractionResult.error =
                 NcaMetaNcaError::SectionIntegrityNotVerified;
         }
-        // Structural parsing alone is not a CNMT integrity result. The
-        // metadata-NCA extractor must have verified the trailing SHA-256 and
-        // explicitly marked it before any parsed records can be catalogued or
-        // exposed to the caller. Fail closed if the summary ever disagrees.
-        if (cnmtExtractionResult.ok() &&
-            (!cnmtSummary.trailingDigestPresent ||
-             !cnmtSummary.trailingDigestVerified)) {
-            const bool trailingDigestPresent = cnmtSummary.trailingDigestPresent;
-            cnmtExtractionResult.error = NcaMetaNcaError::CnmtDigestMismatch;
+        // Retail CNMT carries the digest generated for its development
+        // counterpart, so recomputing it over retail bytes is not a valid
+        // authenticity check. The extraction path above is reached only after
+        // production NCA Sign1 and section HierarchicalSha256 verification.
+        // Require the format's trailing digest field to be present, but keep
+        // trailingDigestVerified=false and authenticate the CNMT bytes through
+        // the containing NCA instead.
+        if (cnmtExtractionResult.ok() && !cnmtSummary.trailingDigestPresent) {
+            cnmtExtractionResult.error = NcaMetaNcaError::CnmtParseFailed;
             cnmtSummary = {};
-            cnmtSummary.trailingDigestPresent = trailingDigestPresent;
             cnmtContents.clear();
             cnmtContentMeta.clear();
         }
@@ -1178,6 +1177,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtTrailingDigestPresent\":" << (cnmtSummary.trailingDigestPresent ? "true" : "false")
                << ",\"cnmtTrailingDigestVerified\":"
                << (cnmtSummary.trailingDigestVerified ? "true" : "false")
+const char* cnmtTrailingDigestVerificationStatusName(
+                << jsonQuoteUtf8(cnmtSummary.trailingDigestPresent
+                    ? "opaqueRetailDigest; authenticatedByNcaSign1AndSectionTree"
+                    : "missingOrNotParsed")
                << ",\"cnmtExtendedHeaderError\":"
                << jsonQuoteUtf8(cnmtExtendedHeaderErrorName(
                     cnmtExtractionResult.extendedHeaderError))
@@ -1227,7 +1230,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << cnmtExtractionResult.extendedMetadata.patchFragmentIndicatorCount
                << ",\"exefsExtracted\":false"
                << ",\"titleLaunched\":false"
-               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed. Supported unencrypted and zero-rights-ID AES-CTR sections use the HierarchicalSha256Hash verifier; AES-CTR reads are decrypted per requested range before the hash layer is checked. Production RSA-PSS Sign1 is required before CNMT extraction. The Meta NCA is selected from the package's .cnmt.nca catalog and its verified PartitionFS data is parsed for a single .cnmt entry; the trailing CNMT SHA-256 is verified over all bytes preceding its final 0x20-byte digest. Sign2, ticket/rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The NCA key-area AES-CTR key is reported as unwrapped only when the rights ID is zero and the matching key-area access key is available, and is upgraded to validatedBySectionHash only after supported decrypted section data passes its hierarchical SHA-256 checks. prod.keys contents and intermediate keys are wiped from working buffers and are not persisted by the app. The NCA entry is viewed directly from PFS0 data or the validated XCI secure HFS0 partition without materializing the package or NCA.\"}";
+               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed. Supported unencrypted and zero-rights-ID AES-CTR sections use the HierarchicalSha256Hash verifier; AES-CTR reads are decrypted per requested range before the hash layer is checked. Production RSA-PSS Sign1 is required before CNMT extraction. The Meta NCA is selected from the package's .cnmt.nca catalog and its verified PartitionFS data is parsed for a single .cnmt entry; the retail CNMT trailer is preserved as an opaque development-counterpart digest; production NCA Sign1 and the section HierarchicalSha256 tree authenticate the CNMT bytes, while referenced-content NCA SHA-256 hashes are checked separately. Sign2, ticket/rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The NCA key-area AES-CTR key is reported as unwrapped only when the rights ID is zero and the matching key-area access key is available, and is upgraded to validatedBySectionHash only after supported decrypted section data passes its hierarchical SHA-256 checks. prod.keys contents and intermediate keys are wiped from working buffers and are not persisted by the app. The NCA entry is viewed directly from PFS0 data or the validated XCI secure HFS0 partition without materializing the package or NCA.\"}";
         return makeString(env, report.str());
     } catch (...) {
         return makeString(env,
