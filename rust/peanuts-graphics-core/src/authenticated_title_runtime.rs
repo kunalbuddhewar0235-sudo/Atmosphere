@@ -844,6 +844,7 @@ impl AuthenticatedTitleRuntime {
         plan: &mut crate::maxwell_vulkan_graphics_pipeline::VulkanDrawCommandPlan,
         shader_state: &crate::maxwell_shader_state::MaxwellShaderSubchannelState,
         pair: &CompiledGuestGraphicsShaderPair,
+        limits: &GraphicsDeviceLimits,
     ) -> Result<(), PendingDrawStageError> {
         if pair.constant_buffers.is_empty() {
             return Ok(());
@@ -858,6 +859,10 @@ impl AuthenticatedTitleRuntime {
         let maximum_binding = bank_count
             .checked_mul(2)
             .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+        if pair.constant_buffers.len() > limits.max_descriptor_set_uniform_buffers as usize {
+            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+        }
+        let mut stage_counts = [0u32; 2];
 
         for (&descriptor_binding, &minimum_bytes) in &pair.constant_buffers {
             let (stage_index, bank_index) = if descriptor_binding < fragment_base {
@@ -867,14 +872,23 @@ impl AuthenticatedTitleRuntime {
             } else {
                 return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
             };
+            stage_counts[if stage_index == 0 { 0 } else { 1 }] = stage_counts[if stage_index == 0 { 0 } else { 1 }]
+                .checked_add(1)
+                .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            if stage_counts[if stage_index == 0 { 0 } else { 1 }]
+                > limits.max_per_stage_descriptor_uniform_buffers
+            {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
             let bank = shader_state.bound_constant_buffers[stage_index]
-                .get(bank_index as usize)
+                .get(usize::try_from(bank_index).map_err(|_| PendingDrawStageError::UnsupportedGuestShaderResources)?)
                 .copied()
                 .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
 
             if !bank.usable()
                 || minimum_bytes == 0
                 || u64::from(bank.size) < minimum_bytes
+                || minimum_bytes > u64::from(limits.max_uniform_buffer_range)
                 || minimum_bytes > MAX_GRAPHICS_DRAW_UPLOAD_BYTES
             {
                 return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
@@ -1029,6 +1043,7 @@ impl AuthenticatedTitleRuntime {
                     &mut plan,
                     &description.shader_state,
                     pair,
+                    limits,
                 )?;
                 shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
             }
