@@ -399,40 +399,45 @@ fn native_bindings_for_batch(
 
 #[cfg(target_os = "android")]
 fn prepare_native_gpu_submission(
-    active: &mut ActiveVulkanWindow,
+    frame_coordinator: &LiveTitleFrameCoordinator,
+    gpu: &VulkanAndroidDevice,
+    upload_cache: &mut GuestGpuUploadCache,
+    next_submission_serial: &mut u64,
+    pending_submission_serial: &mut Option<u64>,
+    pending_session_handle: &mut Option<u64>,
     batch: &StagedGraphicsDrawBatch,
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
-    let session_handle = active.frame_coordinator.queued_session_handle()
+    let session_handle = frame_coordinator.queued_session_handle()
         .filter(|handle| *handle != 0)
         .ok_or_else(|| "production guest draw rejected: queued batch has no authenticated title session".to_owned())?;
-    let manager = active._gpu.tegra_gpu_memory_manager()
+    let manager = gpu.tegra_gpu_memory_manager()
         .ok_or_else(|| "production guest draw rejected: device-owned native GPU memory manager is unavailable".to_owned())?;
 
     // A pre-submit OutOfDate retry may outlive its title session. The frame
     // coordinator replaces stale queued batches when the active session changes;
     // cancel the corresponding prepared Vulkan-memory submission before pinning
     // the replacement batch, otherwise the new buffers would not be fenced.
-    if let Some(serial) = active.pending_gpu_memory_submission_serial {
-        if active.pending_gpu_memory_session_handle != Some(session_handle) {
+    if let Some(serial) = *pending_submission_serial {
+        if *pending_session_handle != Some(session_handle) {
             manager.cancel_submission(serial)
                 .map_err(|error| format!("stale queued native GPU submission cancellation failed: {error:?}"))?;
-            active.pending_gpu_memory_submission_serial = None;
-            active.pending_gpu_memory_session_handle = None;
+            *pending_submission_serial = None;
+            *pending_session_handle = None;
         }
     }
 
-    active.guest_buffer_upload_cache.retire_other_sessions(session_handle)?;
+    upload_cache.retire_other_sessions(session_handle)?;
     if batch.draws.is_empty() {
-        active.guest_buffer_upload_cache.collect_retired(manager);
+        upload_cache.collect_retired(manager);
         return Ok(Vec::new());
     }
     let bindings = native_bindings_for_batch(
-        manager, &mut active.guest_buffer_upload_cache, session_handle, batch,
+        manager, upload_cache, session_handle, batch,
     )?;
     if bindings.is_empty() {
         return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
     }
-    if active.pending_gpu_memory_submission_serial.is_none() {
+    if pending_submission_serial.is_none() {
         let mut resource_ids = Vec::new();
         resource_ids.try_reserve_exact(bindings.len())
             .map_err(|_| "native GPU submission resource list allocation failed".to_owned())?;
@@ -441,7 +446,7 @@ fn prepare_native_gpu_submission(
         }
         resource_ids.sort_unstable();
         resource_ids.dedup();
-        let serial = active.next_gpu_memory_submission_serial;
+        let serial = *next_submission_serial;
         if serial == 0 {
             return Err("native GPU submission serial space exhausted".to_owned());
         }
@@ -456,8 +461,8 @@ fn prepare_native_gpu_submission(
         };
         manager.prepare_submission(&submission, &[])
             .map_err(|error| format!("native GPU resource pin/flush preparation failed: {error:?}"))?;
-        active.pending_gpu_memory_submission_serial = Some(serial);
-        active.pending_gpu_memory_session_handle = Some(session_handle);
+        *pending_submission_serial = Some(serial);
+        *pending_session_handle = Some(session_handle);
     }
     Ok(bindings)
 }
@@ -934,30 +939,36 @@ pub fn android_main(app: AndroidApp) {
                 let live_present = if live_stage_failed {
                     None
                 } else {
-                    match active
-                        .frame_coordinator
-                        .prepare_next_batch(&graphics_limits, &mut backend)
-                    {
-                    Ok(Some(live_batch)) => {
-                        // Detach the staged batch from the coordinator borrow so
-                        // the shell can safely update native GPU pins/cache state.
-                        let live_batch = live_batch.clone();
-                        if active.in_flight_gpu_memory_submission_serial.is_some()
-                            || active.frame_coordinator.has_in_flight()
-                        {
-                            eprintln!("Peanuts guest GPU submission remains pinned after an unretired fence; live draws are paused");
-                            Some(None)
-                        } else {
-                            match prepare_native_gpu_submission(active, &live_batch) {
+                    // Split the mutable owner into disjoint fields. The batch
+                    // stays borrowed from the coordinator through Vulkan
+                    // recording/submission; its staging byte vector is never cloned.
+                    let frame_coordinator = &mut active.frame_coordinator;
+                    let gpu = &mut active._gpu;
+                    let graphics_executor = &mut active.graphics_executor;
+                    let upload_cache = &mut active.guest_buffer_upload_cache;
+                    let next_submission_serial = &mut active.next_gpu_memory_submission_serial;
+                    let pending_submission_serial = &mut active.pending_gpu_memory_submission_serial;
+                    let pending_session_handle = &mut active.pending_gpu_memory_session_handle;
+                    match frame_coordinator.prepare_next_batch(&graphics_limits, &mut backend) {
+                        Ok(Some(live_batch)) => {
+                            match prepare_native_gpu_submission(
+                                frame_coordinator,
+                                gpu,
+                                upload_cache,
+                                next_submission_serial,
+                                pending_submission_serial,
+                                pending_session_handle,
+                                live_batch,
+                            ) {
                                 Ok(native_bindings) => {
-                                    let result = match active.graphics_executor.as_mut() {
+                                    let result = match graphics_executor.as_mut() {
                                         Some(executor) => Some(
-                                            active._gpu.present_graphics_draws_with_native_buffers_tracked(
-                                                clear, executor, &live_batch, &native_bindings,
+                                            gpu.present_graphics_draws_with_native_buffers_tracked(
+                                                clear, executor, live_batch, &native_bindings,
                                             )
                                         ),
                                         None if live_batch.draws.is_empty() => {
-                                            Some(active._gpu.present_clear_frame_tracked(clear))
+                                            Some(gpu.present_clear_frame_tracked(clear))
                                         }
                                         None => None,
                                     };
@@ -969,13 +980,12 @@ pub fn android_main(app: AndroidApp) {
                                 }
                             }
                         }
-                    }
-                    Ok(None) => None,
-                    Err(error) => {
-                        eprintln!("Peanuts live Maxwell draw stage failed: {error:?}");
-                        live_stage_failed = true;
-                        None
-                    }
+                        Ok(None) => None,
+                        Err(error) => {
+                            eprintln!("Peanuts live Maxwell draw stage failed: {error:?}");
+                            live_stage_failed = true;
+                            None
+                        }
                     }
                 };
                 if let Some(tracked_opt) = live_present {
