@@ -299,11 +299,19 @@ const char* cnmtExtendedHeaderErrorName(
 bool readNcaEntryExact(void* context, uint64_t offset,
                        uint8_t* destination, size_t size) {
     auto* source = static_cast<peanuts::content::ReadOnlyByteSource*>(context);
-    if (source == nullptr || destination == nullptr || !source->isStable())
+    if (destination == nullptr)
         return false;
-    if (!source->readAt(offset, destination, size))
+    if (source == nullptr || !source->isStable()) {
+        peanuts_nca_secure_clear_key(destination, size);
         return false;
-    return source->isStable();
+    }
+    if (!source->readAt(offset, destination, size) || !source->isStable()) {
+        // A failed ReadAt may already have copied a prefix. Never let a
+        // partially filled block escape to the integrity verifier's caller.
+        peanuts_nca_secure_clear_key(destination, size);
+        return false;
+    }
+    return true;
 }
 
 uint64_t readLittleEndianU64(const uint8_t* bytes) {
@@ -333,14 +341,19 @@ bool readNcaEntryAesCtrPlaintext(void* context, uint64_t offset,
     }
     if (!readContext->source->readAt(offset, destination, size) ||
         !readContext->source->isStable()) {
+        peanuts_nca_secure_clear_key(destination, size);
         return false;
     }
     const std::int32_t decryptStatus =
         peanuts_nca_aes_ctr_decrypt_at_offset(
             destination, size, readContext->key,
             kRustKeyAreaKeyBytes, readContext->upperIv, offset);
-    if (decryptStatus != 0 || !readContext->source->isStable())
+    if (decryptStatus != 0 || !readContext->source->isStable()) {
+        // The decryptor may have transformed some bytes before reporting an
+        // error; clear the entire caller-provided destination range.
+        peanuts_nca_secure_clear_key(destination, size);
         return false;
+    }
     if (size != 0) {
         if (readContext->firstReadAbsoluteOffsetBytes == std::numeric_limits<uint64_t>::max())
             readContext->firstReadAbsoluteOffsetBytes = offset;
