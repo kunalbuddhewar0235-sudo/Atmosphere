@@ -46,7 +46,10 @@ struct CnmtSummary {
     size_t contentMetaCount = 0;
     size_t opaqueExtendedDataBytes = 0;
     bool trailingDigestPresent = false;
-    bool trailingDigestVerified = false; // Deliberately false: this parser does not hash.
+    // False for production CNMT: its embedded digest is copied from the
+    // development counterpart and is not a retail self-check. NCA Sign1 and
+    // the section hash tree authenticate the production bytes separately.
+    bool trailingDigestVerified = false;
 };
 
 struct CnmtParseResult {
