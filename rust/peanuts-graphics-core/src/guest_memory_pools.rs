@@ -499,19 +499,19 @@ mod tests {
     #[test]
     fn exosphere_mem_mode_config_is_scoped_and_defaults_to_retail_four_gb() {
         assert_eq!(
-            guest_memory_mode_from_exosphere_ini("[exosphere]\\nenable_mem_mode=0"),
+            guest_memory_mode_from_exosphere_ini("[exosphere]\nenable_mem_mode=0"),
             GuestMemoryMode::FourGb,
         );
         assert_eq!(
-            guest_memory_mode_from_exosphere_ini("[exosphere]\\nenable_mem_mode=1"),
+            guest_memory_mode_from_exosphere_ini("[exosphere]\nenable_mem_mode=1"),
             GuestMemoryMode::Auto,
         );
         assert_eq!(
-            guest_memory_mode_from_exosphere_ini("[other]\\nenable_mem_mode=1\\n[exosphere]\\nenable_mem_mode=0"),
+            guest_memory_mode_from_exosphere_ini("[other]\nenable_mem_mode=1\n[exosphere]\nenable_mem_mode=0"),
             GuestMemoryMode::FourGb,
         );
         assert_eq!(
-            guest_memory_mode_from_exosphere_ini("# comment\\n[exosphere]\\nenable_mem_mode = true ; enabled"),
+            guest_memory_mode_from_exosphere_ini("# comment\n[exosphere]\nenable_mem_mode = true ; enabled"),
             GuestMemoryMode::Auto,
         );
     }
