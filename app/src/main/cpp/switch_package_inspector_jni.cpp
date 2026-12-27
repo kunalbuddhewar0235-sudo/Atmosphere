@@ -1020,7 +1020,17 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"keyGeneration\":" << static_cast<unsigned>(metadata.keyGeneration)
                << ",\"keyGeneration2\":" << static_cast<unsigned>(metadata.keyGeneration2)
                << ",\"properKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
-               << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
+               << ",\"keyAreaKeySlot\":";
+        if (metadata.properKeyGeneration < 32u) {
+            const unsigned masterKeyRevision =
+                metadata.properKeyGeneration <= 1u
+                    ? 0u
+                    : static_cast<unsigned>(metadata.properKeyGeneration - 1u);
+            report << masterKeyRevision;
+        } else {
+            report << "null";
+        }
+        report << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
                << ",\"rightsId\":" << jsonQuoteUtf8(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
                << ",\"ncaAesCtrKeyStatus\":" << jsonQuoteUtf8(ncaAesCtrKeyStatus)
                 << ",\"ncaAesCtrKeyUnwrapCompleted\":" << (ncaAesCtrKeyUnwrapCompleted ? "true" : "false")
