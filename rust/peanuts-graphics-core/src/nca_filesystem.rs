@@ -691,7 +691,6 @@ mod tests {
         nca_crypto::encrypt_nca2_header_for_test,
         package::{pfs0::Pfs0Archive, SliceSource},
     };
-    use aes::{cipher::{Array, BlockCipherEncrypt, KeyInit}, Aes128};
     use crate::{
         sha256,
     };
@@ -795,13 +794,16 @@ mod tests {
             plaintext_header[0x230..0x240].copy_from_slice(&[0x11; 16]);
         }
         if encryption == ENCRYPTION_AES_CTR {
-            let access_key: [u8; 16] = core::array::from_fn(|index| index as u8);
             let section_key: [u8; 16] = core::array::from_fn(|index| 0xa0 + index as u8);
-            let access_key_array = Array::from(access_key);
-            let cipher = Aes128::new(&access_key_array);
-            let mut encrypted_section_key = Array::from(section_key);
-            cipher.encrypt_block(&mut encrypted_section_key);
-            plaintext_header[0x320..0x330].copy_from_slice(&encrypted_section_key);
+            // Fixed OpenSSL reference for Atmosphere GenerateAesKey:
+            // decrypt KeyGenerationSource with access key 00..0f, then encrypt
+            // this section key with the derived key. A single-stage fixture
+            // would no longer model the production key unwrap sequence.
+            const ENCRYPTED_SECTION_KEY_SLOT: [u8; 16] = [
+                0x54, 0x1f, 0x6b, 0xd7, 0x83, 0x76, 0xf7, 0xa0,
+                0xfe, 0x9f, 0xd2, 0x92, 0x6f, 0x3d, 0x5d, 0x97,
+            ];
+            plaintext_header[0x320..0x330].copy_from_slice(&ENCRYPTED_SECTION_KEY_SLOT);
             crate::nca_crypto::decrypt_aes_ctr_at_offset(
                 &mut section,
                 &section_key,
