@@ -781,8 +781,19 @@ pub struct MaxwellBringupTriangleFixture {
     pub pushbuffer_words: Vec<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaxwellBringupFixtureError {
+    MetadataAllocationFailure,
+}
+
 impl MaxwellBringupTriangleFixture {
+    /// Compatibility constructor for tests and small host-only fixtures.
+    /// Production Android startup must use try_new() and handle metadata OOM.
     pub fn new() -> Self {
+        Self::try_new().unwrap_or_else(|_| std::process::abort())
+    }
+
+    pub fn try_new() -> Result<Self, MaxwellBringupFixtureError> {
         let vertex_gpu_va = 0x20_0000u64;
         let index_gpu_va = 0x21_0000u64;
 
@@ -792,7 +803,9 @@ impl MaxwellBringupTriangleFixture {
             [0.58, 0.52, 0.0, 0.20, 0.90, 0.45, 1.0],
             [-0.58, 0.52, 0.0, 0.25, 0.55, 1.0, 1.0],
         ];
-        let mut vertex_bytes = Vec::with_capacity(vertices.len() * 28);
+        let mut vertex_bytes = Vec::new();
+        vertex_bytes.try_reserve_exact(vertices.len() * 28)
+            .map_err(|_| MaxwellBringupFixtureError::MetadataAllocationFailure)?;
         for v in vertices {
             for component in v {
                 vertex_bytes.extend_from_slice(&component.to_le_bytes());
@@ -801,7 +814,9 @@ impl MaxwellBringupTriangleFixture {
         let indices: [u16; 3] = [0, 1, 2];
         // Include 2 trailing bytes so the conservative strict end boundary
         // (end < index_limit_address) stays inside the mapped guest buffer.
-        let mut index_bytes = Vec::with_capacity(indices.len() * 2 + 2);
+        let mut index_bytes = Vec::new();
+        index_bytes.try_reserve_exact(indices.len() * 2 + 2)
+            .map_err(|_| MaxwellBringupFixtureError::MetadataAllocationFailure)?;
         for idx in indices {
             index_bytes.extend_from_slice(&idx.to_le_bytes());
         }
@@ -809,24 +824,32 @@ impl MaxwellBringupTriangleFixture {
 
         let mut pushbuffer_words = Vec::new();
         let push_inc = |words: &mut Vec<u32>, method: u16, values: &[u32]| {
+            let additional = 1usize.checked_add(values.len())
+                .ok_or(MaxwellBringupFixtureError::MetadataAllocationFailure)?;
+            words.try_reserve(additional)
+                .map_err(|_| MaxwellBringupFixtureError::MetadataAllocationFailure)?;
             let header = (PACKET_INCREMENTING << 29)
                 | ((values.len() as u32) << 16)
                 | u32::from(method >> 2);
             words.push(header);
             words.extend_from_slice(values);
+            Ok::<(), MaxwellBringupFixtureError>(())
         };
         let push_imm = |words: &mut Vec<u32>, method: u16, value: u32| {
+            words.try_reserve(1)
+                .map_err(|_| MaxwellBringupFixtureError::MetadataAllocationFailure)?;
             let header = (PACKET_IMMEDIATE << 29) | (value << 16) | u32::from(method >> 2);
             words.push(header);
+            Ok::<(), MaxwellBringupFixtureError>(())
         };
 
         // Bind subchannel 0 to Maxwell 3D class 0xB197.
-        push_inc(&mut pushbuffer_words, 0x0000, &[0xb197]);
+        push_inc(&mut pushbuffer_words, 0x0000, &[0xb197] )?;
 
         // Vertex stream 0: base=0x1c00 (stride=0x10), limit base=0x1f00 (stride=0x08).
         let vertex_limit = vertex_gpu_va + vertex_bytes.len() as u64 - 1;
         // Format word: enabled (bit 12 = 0x1000) | stride (bits 0..12 = 28).
-        push_inc(&mut pushbuffer_words, 0x1c00, &[0x1000 | 28]);
+        push_inc(&mut pushbuffer_words, 0x1c00, &[0x1000 | 28] )?;
         push_inc(
             &mut pushbuffer_words,
             0x1c04,
@@ -838,14 +861,14 @@ impl MaxwellBringupTriangleFixture {
             &[(vertex_limit >> 32) as u32, vertex_limit as u32],
         );
         // Non-instanced stream 0: K_VERTEX_ARRAY_PER_INSTANCE (method 0x1880) = 0.
-        push_imm(&mut pushbuffer_words, 0x1880, 0);
+        push_imm(&mut pushbuffer_words, 0x1880, 0 )?;
 
         // Attribute 0: buffer 0, offset 0, componentFormat 0x02 (R32G32B32), numericType 7 (FLOAT).
         let attr0 = (0x02u32 << 21) | (7u32 << 27);
         // Attribute 1: buffer 0, offset 12, componentFormat 0x01 (R32G32B32A32), numericType 7 (FLOAT).
         let attr1 = (12u32 << 7) | (0x01u32 << 21) | (7u32 << 27);
         // K_VERTEX_ATTRIBUTES starts at method 0x1160.
-        push_inc(&mut pushbuffer_words, 0x1160, &[attr0, attr1]);
+        push_inc(&mut pushbuffer_words, 0x1160, &[attr0, attr1] )?;
 
         // Index buffer: addr=0x17c8/0x17cc, limit=0x17d0/0x17d4, size=0x17d8 (1=U16).
         let index_limit = index_gpu_va + index_bytes.len() as u64 - 1;
@@ -861,17 +884,17 @@ impl MaxwellBringupTriangleFixture {
             ],
         );
         // VertexBegin = TriangleList (4), DrawElementsFirst = 0, DrawElementsCount = 3.
-        push_imm(&mut pushbuffer_words, 0x1618, 4);
-        push_imm(&mut pushbuffer_words, 0x17dc, 0);
-        push_imm(&mut pushbuffer_words, 0x17e0, 3);
+        push_imm(&mut pushbuffer_words, 0x1618, 4 )?;
+        push_imm(&mut pushbuffer_words, 0x17dc, 0 )?;
+        push_imm(&mut pushbuffer_words, 0x17e0, 3 )?;
 
-        Self {
+        Ok(Self {
             vertex_gpu_va,
             index_gpu_va,
             vertex_bytes,
             index_bytes,
             pushbuffer_words,
-        }
+        })
     }
 
     pub fn decode_and_stage(
