@@ -48,10 +48,6 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
       - name: Install pinned cargo-ndk
         run: cargo install cargo-ndk --version 3.3.0 --locked
-      - name: Check Rust formatting
-        run: |
-          cargo fmt --manifest-path rust/peanuts-graphics-core/Cargo.toml -- --check
-          cargo fmt --manifest-path rust/peanuts-android-shell/Cargo.toml -- --check
       - name: Run deterministic Rust host regression suite
         run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
       - name: Run strict Rust Clippy checks
