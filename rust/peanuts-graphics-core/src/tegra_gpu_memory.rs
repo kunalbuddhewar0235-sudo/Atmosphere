@@ -822,21 +822,22 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
     /// successfully waited for vkDeviceWaitIdle. This must run before
     /// vkDestroyDevice; it is intentionally separate from ordinary release,
     /// which still checks mapping and submission pins.
-    pub fn abandon_backings_for_device_teardown(&mut self) {
+    pub fn destroy_backings_after_quiescence(&mut self) {
         let state = self.state.get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let allocations = core::mem::take(&mut state.allocations);
         for (_, allocation) in allocations {
+            let _ = self.vram.forget(allocation.accounting_id);
             self.backend.release(allocation.backing);
         }
         state.submissions.clear();
     }
 
     /// Retire every manager-owned backing after vkDeviceWaitIdle succeeds or
-    /// returns VK_ERROR_DEVICE_LOST. Vulkan permits child-object destruction on
-    /// a lost device; all buffers and memory must still be explicitly destroyed
-    /// before vkDestroyDevice.
-    pub fn destroy_backings_after_device_loss(&mut self) {
+    /// returns VK_ERROR_DEVICE_LOST. Both outcomes prove that submitted work no
+    /// longer references these buffers; Vulkan child objects must still be
+    /// explicitly destroyed before vkDestroyDevice.
+    pub fn destroy_backings_after_quiescence(&mut self) {
         let state = self.state.get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let allocations = core::mem::take(&mut state.allocations);
@@ -1187,7 +1188,7 @@ mod tests {
         // VK_ERROR_DEVICE_LOST proves the device can no longer access resources;
         // the Vulkan backend must still explicitly destroy all child handles.
         let mut manager = manager;
-        manager.destroy_backings_after_device_loss();
+        manager.destroy_backings_after_quiescence();
 
         assert_eq!(manager.stats().allocation_count, 0);
         assert_eq!(manager.stats().used_bytes, 0);
