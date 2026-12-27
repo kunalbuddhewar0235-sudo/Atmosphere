@@ -9,9 +9,10 @@
 //! - `min_value` advances ONLY when `retire_in_flight` confirms that the
 //!   Vulkan fence signaled (`vkWaitForFences` returned `Ok(())`).
 //! - Pre-submit `OutOfDate` preserves the queued batch for retry after
-//!   swapchain recreation; unrecoverable record errors, fence errors, stale
-//!   sessions, and window teardown cancel uncompleted submissions without
-//!   advancing `min_value`.
+//!   swapchain recreation; unrecoverable pre-submit record errors, stale
+//!   queued sessions, and window teardown cancel only work that was never
+//!   submitted. A failed fence wait retains in-flight IDs and resource pins
+//!   until a later successful wait or confirmed device-loss teardown.
 
 use crate::authenticated_title_runtime::PendingGpuDrawBatch;
 use crate::maxwell_vulkan_graphics_pipeline::{GraphicsDeviceLimits, StagedGraphicsDrawBatch};
