@@ -162,6 +162,16 @@ struct AllocationRecord<T> {
     /// Prepared GPU writes block CPU reads before queue submission is committed.
     pending_gpu_write_serials: HashSet<u64>,
     last_gpu_write_serial: u64,
+    // Release is a resumable transaction. Each ownership bit is cleared only
+    // after its corresponding subsystem confirms teardown, so a transient
+    // cleanup failure can be retried without replaying completed steps.
+    mapped: bool,
+    mapping_pin_held: bool,
+    reservation_owned: bool,
+    memory_registered: bool,
+    resource_registered: bool,
+    accounting_tracked: bool,
+    release_started: bool,
 }
 struct SubmissionRecord {
     resource_ids: Vec<u64>,
@@ -214,6 +224,7 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         identity.validate().map_err(|_| GpuMemoryError::InvalidAllocation)?;
         let record = state.allocations.get_mut(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
         if record.identity != identity { return Err(GpuMemoryError::StaleAllocation); }
+        if record.release_started { return Err(GpuMemoryError::AllocationInUse); }
         Ok(record)
     }
 
@@ -230,6 +241,9 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             .ok_or(GpuMemoryError::StaleAllocation)?;
         if record.identity != identity {
             return Err(GpuMemoryError::StaleAllocation);
+        }
+        if record.release_started || !record.mapped {
+            return Err(GpuMemoryError::AllocationInUse);
         }
         Ok(self.backend.native_resource_info(&record.backing))
     }
@@ -393,6 +407,13 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             dirty_cpu_ranges: Vec::new(), invalid_cpu_ranges: Vec::new(),
             pending_gpu_access_serials: HashSet::new(),
             pending_gpu_write_serials: HashSet::new(), last_gpu_write_serial: 0,
+            mapped: true,
+            mapping_pin_held: true,
+            reservation_owned: true,
+            memory_registered: true,
+            resource_registered: true,
+            accounting_tracked: true,
+            release_started: false,
         });
         Ok(identity)
     }
@@ -414,6 +435,9 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             .ok_or(GpuMemoryError::StaleAllocation)?;
         if u64::from(record.identity.generation) != mapping.allocation_generation {
             return Err(GpuMemoryError::StaleAllocation);
+        }
+        if record.release_started || !record.mapped {
+            return Err(GpuMemoryError::AllocationInUse);
         }
         if !record.identity.access.permits(requested_access) { return Err(GpuMemoryError::AccessDenied); }
         let allocation_end = mapping.buffer_offset.checked_add(size)
@@ -878,24 +902,71 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
     /// It is rejected while any prepared or submitted workload references the ID.
     pub fn release(&self, identity: GpuAllocationIdentity) -> Result<(), GpuMemoryError<B::Error>> {
         let mut state = self.lock();
-        let record = state.allocations.get(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
-        if record.identity != identity { return Err(GpuMemoryError::StaleAllocation); }
-        if state.submissions.values().any(|s| s.resource_ids.contains(&identity.resource_id)) {
+        {
+            let record = state.allocations.get(&identity.resource_id)
+                .ok_or(GpuMemoryError::StaleAllocation)?;
+            if record.identity != identity {
+                return Err(GpuMemoryError::StaleAllocation);
+            }
+        }
+        if state.submissions.values().any(|submission| {
+            submission.resource_ids.contains(&identity.resource_id)
+        }) {
             return Err(GpuMemoryError::AllocationInUse);
         }
-        let memory_handle = record.memory_handle;
-        let page_count = record.page_count;
-        let accounting_id = record.accounting_id;
-        self.address_space.unmap_buffer(identity.gpu_virtual_address).map_err(GpuMemoryError::AddressSpace)?;
-        let status = self.resource_registry.unpin_many(&[identity.resource_id], PIN_KIND_GPU_MAPPING);
-        if status != crate::resource_registry::STATUS_OK { return Err(GpuMemoryError::ResourceRegistry(status)); }
-        self.address_space.free_space(identity.gpu_virtual_address, page_count, self.page_size)
-            .map_err(GpuMemoryError::AddressSpace)?;
-        self.address_space.unregister_memory(memory_handle).map_err(GpuMemoryError::AddressSpace)?;
-        let status = self.resource_registry.release(identity.resource_id);
-        if status != crate::resource_registry::STATUS_OK { return Err(GpuMemoryError::ResourceRegistry(status)); }
-        let removed = state.allocations.remove(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
-        let _ = self.vram.forget(accounting_id);
+
+        let record = state.allocations.get_mut(&identity.resource_id)
+            .ok_or(GpuMemoryError::StaleAllocation)?;
+        if record.identity != identity {
+            return Err(GpuMemoryError::StaleAllocation);
+        }
+        // Once teardown begins, every public access path rejects the identity.
+        // A failed subsystem operation leaves its ownership bit set so a later
+        // release call resumes exactly at that step.
+        record.release_started = true;
+
+        if record.mapped {
+            self.address_space.unmap_buffer(identity.gpu_virtual_address)
+                .map_err(GpuMemoryError::AddressSpace)?;
+            record.mapped = false;
+        }
+        if record.mapping_pin_held {
+            let status = self.resource_registry.unpin_many(
+                &[identity.resource_id], PIN_KIND_GPU_MAPPING,
+            );
+            if status != crate::resource_registry::STATUS_OK {
+                return Err(GpuMemoryError::ResourceRegistry(status));
+            }
+            record.mapping_pin_held = false;
+        }
+        if record.reservation_owned {
+            self.address_space.free_space(
+                identity.gpu_virtual_address, record.page_count, self.page_size,
+            ).map_err(GpuMemoryError::AddressSpace)?;
+            record.reservation_owned = false;
+        }
+        if record.memory_registered {
+            self.address_space.unregister_memory(record.memory_handle)
+                .map_err(GpuMemoryError::AddressSpace)?;
+            record.memory_registered = false;
+        }
+        if record.resource_registered {
+            let status = self.resource_registry.release(identity.resource_id);
+            if status != crate::resource_registry::STATUS_OK {
+                return Err(GpuMemoryError::ResourceRegistry(status));
+            }
+            record.resource_registered = false;
+        }
+        if record.accounting_tracked {
+            let status = self.vram.forget(record.accounting_id);
+            if status != crate::memory::STATUS_OK {
+                return Err(GpuMemoryError::VramAccounting(status));
+            }
+            record.accounting_tracked = false;
+        }
+
+        let removed = state.allocations.remove(&identity.resource_id)
+            .ok_or(GpuMemoryError::StaleAllocation)?;
         self.backend.release(removed.backing);
         Ok(())
     }
