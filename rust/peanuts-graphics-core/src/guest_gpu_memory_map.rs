@@ -122,8 +122,8 @@ impl<T> GuestGpuUploadRevisionCache<T> {
             .map(|(_, previous)| previous))
     }
 
-    /// Compatibility wrapper for callers that cannot recover from allocator
-    /// exhaustion. Recoverable callers must use try_insert().
+    /// Test-only compatibility helper. Production callers must use try_insert().
+    #[cfg(test)]
     pub fn insert(
         &mut self,
         key: GuestGpuUploadCacheKey,
@@ -158,7 +158,8 @@ impl<T> GuestGpuUploadRevisionCache<T> {
         Ok(removed)
     }
 
-    /// Compatibility wrapper; use try_remove_other_sessions in recoverable paths.
+    /// Test-only compatibility helper; production callers must use the fallible form.
+    #[cfg(test)]
     pub fn remove_other_sessions(&mut self, session_handle: u64) -> Vec<T> {
         self.try_remove_other_sessions(session_handle)
             .unwrap_or_else(|_| std::process::abort())
