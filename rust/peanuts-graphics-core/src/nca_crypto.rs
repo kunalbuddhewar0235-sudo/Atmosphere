@@ -850,6 +850,22 @@ mod tests {
         ).unwrap();
         assert_eq!(whole, PLAINTEXT);
 
+        let mut ffi_whole = CIPHERTEXT;
+        // SAFETY: the FFI buffers are distinct, fixed-size local arrays which
+        // remain valid and writable for this synchronous call.
+        let ffi_status = unsafe {
+            peanuts_nca_aes_ctr_decrypt_at_offset(
+                ffi_whole.as_mut_ptr(),
+                ffi_whole.len(),
+                KEY.as_ptr(),
+                KEY.len(),
+                UPPER_IV,
+                ABSOLUTE_NCA_OFFSET,
+            )
+        };
+        assert_eq!(ffi_status, NCA_CRYPTO_FFI_OK);
+        assert_eq!(ffi_whole, PLAINTEXT);
+
         let mut partial = CIPHERTEXT[7..31].to_vec();
         decrypt_aes_ctr_at_offset(
             &mut partial, &KEY, UPPER_IV, ABSOLUTE_NCA_OFFSET + 7,
