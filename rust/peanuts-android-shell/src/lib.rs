@@ -781,15 +781,42 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
                 "Peanuts live draw retirement backend error for session {session_handle}: {error}"
             );
         }
+        FrameRetireOutcome::CancellationFailed {
+            session_handle,
+            error,
+        } => {
+            eprintln!(
+                "Peanuts queued draw cancellation failed for session {session_handle}; IDs and staged data retained: {error}"
+            );
+        }
     }
 }
 
 #[cfg(target_os = "android")]
 fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
-    if let Some(active) = active_vulkan_window.as_mut() {
-        let mut backend = AndroidTitleSessionDrawBackend;
-        let outcome = finish_active_frame(active, &mut backend);
-        log_retire_outcome(outcome);
+    let Some(active) = active_vulkan_window.as_mut() else {
+        return;
+    };
+    let mut backend = AndroidTitleSessionDrawBackend;
+    let outcome = finish_active_frame(active, &mut backend);
+    log_retire_outcome(outcome);
+
+    // Never destroy the device graph or forget guest NvDrv IDs while there is
+    // still an in-flight fence, an unacknowledged queued batch, or a prepared
+    // resource reservation whose cancellation failed. This is a deliberate
+    // fail-safe leak on shutdown; reclaiming these objects without proof would
+    // risk freeing buffers still referenced by the GPU or losing syncpoints.
+    let unresolved = active.frame_coordinator.has_queued()
+        || active.frame_coordinator.has_in_flight()
+        || active.pending_gpu_memory_submission_serial.is_some()
+        || active.in_flight_gpu_memory_submission_serial.is_some()
+        || active.fence_completed_gpu_memory_submission_serial.is_some();
+    if unresolved {
+        eprintln!("Peanuts Vulkan shutdown retained unresolved guest submissions and the complete native device graph");
+        if let Some(orphaned) = active_vulkan_window.take() {
+            core::mem::forget(orphaned);
+        }
+        return;
     }
     drop(active_vulkan_window.take());
 }
