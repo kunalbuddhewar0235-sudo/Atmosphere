@@ -1061,6 +1061,15 @@ mod android {
         /// Waits until the single in-flight frame fence has signaled on the GPU.
         /// Callers must call this before retiring any `nvdrv` syncpoints tied
         /// to the last submitted draw batch.
+        /// Wait for every queue submission using this device to become idle.
+        ///
+        /// Must run before dropping device-owned pipelines, shader modules,
+        /// buffers, or other children. On ERROR_DEVICE_LOST, execution has
+        /// terminated and the device teardown path abandons native wrappers.
+        pub fn wait_for_device_idle(&self) -> Result<(), vk::Result> {
+            unsafe { self.device.device_wait_idle() }
+        }
+
         pub fn wait_for_in_flight_frame(&self) -> Result<(), vk::Result> {
             let frame_sync = self.frame_sync.as_ref()
                 .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
