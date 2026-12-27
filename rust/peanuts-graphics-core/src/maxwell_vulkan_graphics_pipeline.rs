@@ -385,7 +385,7 @@ pub fn build_vulkan_draw_command_plan(
     sorted_bindings.try_reserve_exact(description.bindings.len())
         .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
     sorted_bindings.extend(description.bindings.iter());
-    sorted_bindings.sort_by_key(|binding| binding.buffer_id);
+    sorted_bindings.sort_unstable_by_key(|binding| binding.buffer_id);
 
     let mut bindings = Vec::new();
     bindings.try_reserve_exact(sorted_bindings.len())
@@ -445,7 +445,7 @@ pub fn build_vulkan_draw_command_plan(
     sorted_attributes.try_reserve_exact(description.attributes.len())
         .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
     sorted_attributes.extend(description.attributes.iter());
-    sorted_attributes.sort_by_key(|attribute| attribute.attribute_index);
+    sorted_attributes.sort_unstable_by_key(|attribute| attribute.attribute_index);
     let mut attributes = Vec::new();
     attributes.try_reserve_exact(sorted_attributes.len())
         .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
