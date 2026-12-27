@@ -16,9 +16,10 @@
 //! avoid resize rebuilds on TBDR.
 //!
 //! SCOPE BOUNDARY:
-//! Straight-line GM20B Vertex/Fragment programs without descriptor bindings
-//! execute end-to-end here; UBO descriptor-set updates, control flow, textures,
-//! samplers, and depth/stencil render targets remain upcoming Step 4b work.
+//! Straight-line GM20B Vertex/Fragment programs with reflected uniform-buffer
+//! descriptors execute through this path. General control flow, textures and
+//! samplers, depth/stencil, and complete render-target/blend/viewport/scissor
+//! translation remain unsupported and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
