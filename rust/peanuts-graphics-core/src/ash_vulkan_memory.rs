@@ -645,14 +645,6 @@ pub struct AshVulkanBufferMemoryBackend {
     pool_blocks: Mutex<Vec<FallibleArc<VulkanMemoryBlock>>>,
 }
 
-/// Drop every pool owner without running its destructor. Used only after
-/// device loss, when allocator dispatch calls against the lost device are unsafe.
-fn forget_pool_entries_after_device_loss<T>(pool: &mut Vec<T>) {
-    for entry in pool.drain(..) {
-        core::mem::forget(entry);
-    }
-}
-
 fn trim_idle_pool_entry<T>(
     pool: &mut Vec<FallibleArc<T>>,
     block: &FallibleArc<T>,
@@ -1098,11 +1090,6 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         Some(stats)
     }
 
-    fn abandon_after_device_loss(&mut self) {
-        let mut pool = lock_recover(&self.pool_blocks);
-        forget_pool_entries_after_device_loss(&mut pool);
-    }
-
     fn cpu_write(
         &self,
         backing: &Self::Backing,
@@ -1459,27 +1446,6 @@ mod tests {
         assert!(allocator.partition_is_valid());
         assert!(allocator.is_completely_free());
         assert_eq!(allocator.ranges.len(), 1);
-    }
-
-    #[test]
-    fn device_loss_forgets_pool_entries_without_running_destructors() {
-        struct DropCounter(Arc<AtomicUsize>);
-        impl Drop for DropCounter {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        let mut pool = Vec::new();
-        pool.try_reserve_exact(2).unwrap();
-        pool.push(DropCounter(Arc::clone(&drops)));
-        pool.push(DropCounter(Arc::clone(&drops)));
-
-        forget_pool_entries_after_device_loss(&mut pool);
-
-        assert!(pool.is_empty());
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
     }
 
     #[test]
