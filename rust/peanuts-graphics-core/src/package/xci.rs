@@ -237,8 +237,8 @@ impl XciReader {
             return Err(XciError::InvalidCardHeaderMagic);
         }
 
-        let root_address_pages = read_u64_le(&card_header[0x130..0x138]);
-        let header_size = read_u64_le(&card_header[0x138..0x140]);
+        let root_address_pages = read_u64_le(&card_header[0x130..0x138])?;
+        let header_size = read_u64_le(&card_header[0x138..0x140])?;
         if root_address_pages != EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE {
             return Err(XciError::UnsupportedPartitionOffset);
         }
@@ -357,9 +357,8 @@ impl XciReader {
             return Err(XciError::SourceChanged);
         }
 
-        let package_id = card_header[0x110..0x118]
-            .try_into()
-            .expect("fixed-size package identifier");
+        let mut package_id = [0u8; 8];
+        package_id.copy_from_slice(&card_header[0x110..0x118]);
         Ok(XciInspection {
             source,
             source_len,
@@ -377,8 +376,9 @@ impl XciReader {
     }
 }
 
-fn read_u64_le(bytes: &[u8]) -> u64 {
-    u64::from_le_bytes(bytes.try_into().expect("eight-byte little-endian value"))
+fn read_u64_le(bytes: &[u8]) -> Result<u64, XciError> {
+    let value: &[u8; 8] = bytes.try_into().map_err(|_| XciError::HeaderTooSmall)?;
+    Ok(u64::from_le_bytes(*value))
 }
 
 fn constant_time_equal(lhs: &[u8; 32], rhs: &[u8; 32]) -> bool {
