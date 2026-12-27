@@ -1140,6 +1140,19 @@ unsafe fn create_title_session(
         return TITLE_SESSION_INVALID_KEYS;
     }
 
+    // Validate caller-controlled arguments before contending for the
+    // process-global title slot. Invalid requests must return their argument
+    // error even while another valid title creation is in progress.
+    let memory_budget = if guest_memory_budget_bytes == 0 {
+        DEFAULT_GUEST_MEMORY_BUDGET_BYTES
+    } else {
+        guest_memory_budget_bytes
+    };
+    if memory_budget == 0 || memory_budget > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES {
+        output_ref.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
     // Reserve the single title slot before doing expensive authentication or
     // mapping. Concurrent starts cannot temporarily build multiple large
     // address spaces and then reject one only after allocation.
@@ -1166,15 +1179,6 @@ unsafe fn create_title_session(
         }
     };
 
-    let memory_budget = if guest_memory_budget_bytes == 0 {
-        DEFAULT_GUEST_MEMORY_BUDGET_BYTES
-    } else {
-        guest_memory_budget_bytes
-    };
-    if memory_budget == 0 || memory_budget > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES {
-        output_ref.status = TITLE_SESSION_INVALID_ARGUMENT;
-        return TITLE_SESSION_INVALID_ARGUMENT;
-    }
     let config = AuthenticatedTitleRuntimeConfig {
         guest_memory_budget_bytes: memory_budget,
         ..AuthenticatedTitleRuntimeConfig::default()
