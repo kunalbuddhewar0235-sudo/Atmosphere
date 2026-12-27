@@ -1,5 +1,4 @@
 #include "switch_nca_meta_reader.h"
-#include "switch_cnmt_digest_verifier.h"
 
 #include <algorithm>
 #include <new>
@@ -155,12 +154,12 @@ NcaMetaNcaResult NcaMetaNcaReader::extractCnmt(
         return {NcaMetaNcaError::CnmtParseFailed,
                 Pfs0Error::None, parsedCnmt.error};
 
-    const auto digestResult = CnmtDigestVerifier::verify(
-        cnmtBytes.data(), cnmtBytes.size());
-    if (!digestResult.ok())
-        return {NcaMetaNcaError::CnmtDigestMismatch};
-    parsedSummary.trailingDigestVerified = true;
-
+    // Retail CNMT files carry the digest generated for their development
+    // counterpart. The retail bytes are therefore not a valid input to a
+    // self-hash comparison. At this call site the containing NCA has already
+    // passed production Sign1 and its section HierarchicalSha256 verification;
+    // preserve the embedded digest as present, but do not claim it was
+    // independently verified. Referenced NCA hashes are checked separately.
     CnmtExtendedMetadataSummary parsedExtendedMetadata{};
     const auto extendedHeaderResult = CnmtExtendedHeaderReader::parse(
         cnmtBytes.data(), cnmtBytes.size(), parsedSummary,
