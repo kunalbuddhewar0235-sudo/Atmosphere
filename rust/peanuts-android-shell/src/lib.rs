@@ -49,7 +49,7 @@ use peanuts_graphics_core::tegra_gpu_memory::{
     GpuMemoryError, TegraGpuMemoryManager,
 };
 #[cfg(target_os = "android")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -726,6 +726,9 @@ struct ActiveVulkanWindow {
     in_flight_gpu_memory_submission_serial: Option<u64>,
     /// Queue fence has signaled, but manager-side pin retirement must be retried.
     fence_completed_gpu_memory_submission_serial: Option<u64>,
+    /// Backoff prevents an 8 ms event-loop retry storm when surface creation
+    /// fails transiently or the platform is still resizing the native window.
+    next_swapchain_retry_at: Option<Instant>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -887,7 +890,7 @@ pub fn android_main(app: AndroidApp) {
                                 }
                                 let width = window.width().max(0) as u32;
                                 let height = window.height().max(0) as u32;
-                                match gpu.create_or_resize_swapchain(width, height) {
+                                let swapchain_ready = match gpu.create_or_resize_swapchain(width, height) {
                                     Ok(swapchain) => {
                                         eprintln!(
                                             "Peanuts Vulkan initialized: {}; swapchain {}x{} with {} images",
@@ -896,11 +899,13 @@ pub fn android_main(app: AndroidApp) {
                                             swapchain.extent.height,
                                             swapchain.image_count
                                         );
+                                        true
                                     }
                                     Err(error) => {
                                         eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}");
+                                        false
                                     }
-                                }
+                                };
                                 let graphics_limits = gpu.graphics_device_limits();
                                 let bringup_batch = match MaxwellBringupTriangleFixture::try_new() {
                                     Ok(fixture) => match fixture.decode_and_stage(&graphics_limits) {
@@ -938,6 +943,11 @@ pub fn android_main(app: AndroidApp) {
                                     pending_gpu_memory_cancel_required: false,
                                     in_flight_gpu_memory_submission_serial: None,
                                     fence_completed_gpu_memory_submission_serial: None,
+                                    next_swapchain_retry_at: if swapchain_ready {
+                                        None
+                                    } else {
+                                        Some(Instant::now() + Duration::from_millis(250))
+                                    },
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -1009,6 +1019,35 @@ pub fn android_main(app: AndroidApp) {
         // idle, draws the bootstrap Maxwell-decoded indexed triangle (or clear
         // fallback) without touching any title syncpoints.
         if let Some(active) = active_vulkan_window.as_mut() {
+            // Swapchain construction may fail after the old swapchain is
+            // retired. Keep the window/device alive and retry with backoff
+            // instead of waiting forever for another Android resize event.
+            if active._gpu.swapchain_info().is_none()
+                && active.next_swapchain_retry_at
+                    .map_or(true, |deadline| Instant::now() >= deadline)
+            {
+                active.next_swapchain_retry_at =
+                    Some(Instant::now() + Duration::from_millis(250));
+                let width = active._window.width().max(0) as u32;
+                let height = active._window.height().max(0) as u32;
+                if width > 0 && height > 0 {
+                    match active._gpu.create_or_resize_swapchain(width, height) {
+                        Ok(info) => {
+                            eprintln!(
+                                "Peanuts Vulkan swapchain recovered: {}x{} with {} images",
+                                info.extent.width, info.extent.height, info.image_count
+                            );
+                            active.next_swapchain_retry_at = None;
+                            if let Some(executor) = active.graphics_executor.as_mut() {
+                                executor.clear_pipelines();
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("Peanuts Vulkan swapchain retry failed: {error:?}");
+                        }
+                    }
+                }
+            }
             if active._gpu.swapchain_info().is_some() {
                 let clear = [0.012, 0.020, 0.035, 1.0];
                 let mut backend = AndroidTitleSessionDrawBackend;
@@ -1158,8 +1197,13 @@ pub fn android_main(app: AndroidApp) {
                                 executor.clear_pipelines();
                             }
                         }
-                        if let Err(error) = result {
-                            eprintln!("Peanuts Vulkan swapchain recreation failed: {error:?}");
+                        match result {
+                            Ok(_) => active.next_swapchain_retry_at = None,
+                            Err(error) => {
+                                active.next_swapchain_retry_at =
+                                    Some(Instant::now() + Duration::from_millis(250));
+                                eprintln!("Peanuts Vulkan swapchain recreation failed: {error:?}");
+                            }
                         }
                     }
                 }
