@@ -196,6 +196,11 @@ impl GuestGpuUploadCache {
         if bytes.is_empty() || bytes.len() as u64 > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
             return Err("guest GPU upload range is empty or exceeds the bounded upload budget".to_owned());
         }
+        // A replacement can retire both the previous revision and one cache
+        // eviction. Reserve both slots before allocating or publishing a native
+        // resource so retirement itself cannot fail after cache mutation.
+        self.retired.try_reserve(2)
+            .map_err(|_| "guest GPU upload retirement metadata allocation failed".to_owned())?;
         let byte_len = u64::try_from(bytes.len())
             .map_err(|_| "guest GPU upload length does not fit u64".to_owned())?;
         if session_handle == 0 {
@@ -249,7 +254,18 @@ impl GuestGpuUploadCache {
             return Err("new native guest buffer does not cover the exact guest upload".to_owned());
         }
 
-        if let Some(previous) = self.revisions.insert(key, content_revision, allocation) {
+        let previous = match self.revisions.try_insert(key, content_revision, allocation) {
+            Ok(previous) => previous,
+            Err((error, unpublished)) => {
+                // The revision map rejected publication. Release the fully
+                // initialized but unpublished native allocation transactionally.
+                if let Err(release_error) = manager.release(unpublished) {
+                    eprintln!("Peanuts unpublished native GPU buffer rollback failed: {release_error:?}");
+                }
+                return Err(format!("guest GPU upload cache publication failed: {error:?}"));
+            }
+        };
+        if let Some(previous) = previous {
             self.retired.push(previous);
         }
         if self.revisions.len() > MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES {
@@ -260,16 +276,25 @@ impl GuestGpuUploadCache {
         Ok(allocation)
     }
 
-    fn retire_other_sessions(&mut self, session_handle: u64) {
-        self.retired.extend(self.revisions.remove_other_sessions(session_handle));
+    fn retire_other_sessions(&mut self, session_handle: u64) -> Result<(), String> {
+        // Reserve all possible returned allocations before mutating the
+        // revision cache. The map method also reserves its temporary vectors
+        // before removal, so failure leaves both structures unchanged.
+        self.retired.try_reserve(self.revisions.len())
+            .map_err(|_| "guest GPU session-retirement metadata allocation failed".to_owned())?;
+        let stale = self.revisions.try_remove_other_sessions(session_handle)
+            .map_err(|error| format!("guest GPU session retirement failed: {error:?}"))?;
+        self.retired.extend(stale);
+        Ok(())
     }
 
     fn collect_retired(
         &mut self,
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
     ) {
-        let retired = core::mem::take(&mut self.retired);
-        for allocation in retired {
+        // Pop and requeue in the same Vec so the existing capacity is retained;
+        // no allocation is needed when a fence still pins a retired resource.
+        while let Some(allocation) = self.retired.pop() {
             match manager.release(allocation) {
                 Ok(()) | Err(GpuMemoryError::StaleAllocation) => {}
                 Err(GpuMemoryError::AllocationInUse) => self.retired.push(allocation),
@@ -383,7 +408,7 @@ fn prepare_native_gpu_submission(
         }
     }
 
-    active.guest_buffer_upload_cache.retire_other_sessions(session_handle);
+    active.guest_buffer_upload_cache.retire_other_sessions(session_handle)?;
     if batch.draws.is_empty() {
         active.guest_buffer_upload_cache.collect_retired(manager);
         return Ok(Vec::new());
@@ -482,7 +507,9 @@ fn reconcile_guest_gpu_cache_session(
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-        active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0));
+        if let Err(error) = active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0)) {
+            eprintln!("Peanuts stale native GPU cache session retirement deferred: {error}");
+        }
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
 }
