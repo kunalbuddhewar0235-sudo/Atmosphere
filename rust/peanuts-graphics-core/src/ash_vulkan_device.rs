@@ -139,6 +139,8 @@ pub struct SwapchainPresentOutcome {
 pub struct SwapchainPresentError {
     pub error: vk::Result,
     pub submitted: bool,
+    /// The caller must recreate the swapchain before acquiring another image.
+    pub recreate_swapchain: bool,
 }
 
 pub fn abi_self_check() -> bool {
@@ -401,6 +403,9 @@ mod android {
         command_buffer: vk::CommandBuffer,
         image_available: vk::Semaphore,
         in_flight_fence: vk::Fence,
+        /// A successful acquire was not followed by a successful present.
+        /// Do not acquire more images until this swapchain is replaced.
+        swapchain_recreation_required: bool,
     }
 
     impl AndroidFrameSync {
@@ -444,9 +449,21 @@ mod android {
             })
         }
 
-        /// Recover after a successful acquire that could not be submitted.
-        /// The acquire semaphore may remain signaled and the fence may already
-        /// have been reset, so both objects are replaced only after device idle.
+        /// Mark an acquired image as abandoned by a pre-submit failure.
+        /// The swapchain must be destroyed/recreated before another acquire, or
+        /// repeated failures can consume every image and stall the acquire path.
+        fn acquired_image_failure(&mut self, error: vk::Result) -> super::SwapchainPresentError {
+            self.swapchain_recreation_required = true;
+            super::SwapchainPresentError {
+                error,
+                submitted: false,
+                recreate_swapchain: true,
+            }
+        }
+
+        /// Recover synchronization objects after an acquired image could not
+        /// be submitted. Replacing semaphores does not release the image; the
+        /// caller must also recreate the old swapchain before the next acquire.
         fn recover_after_acquire_failure(&mut self) -> Result<(), vk::Result> {
             unsafe { self.device.device_wait_idle()?; }
 
@@ -1040,6 +1057,9 @@ mod android {
                 info,
             };
             self.swapchain = Some(replacement);
+            if let Some(frame_sync) = self.frame_sync.as_mut() {
+                frame_sync.swapchain_recreation_required = false;
+            }
             Ok(info)
         }
 
@@ -1152,6 +1172,7 @@ mod android {
             let unsubmitted = |error: vk::Result| super::SwapchainPresentError {
                 error,
                 submitted: false,
+                recreate_swapchain: false,
             };
             if clear_color.iter().any(|component| !component.is_finite()) {
                 return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
@@ -1160,6 +1181,12 @@ mod android {
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
             if frame_sync.in_flight_fence == vk::Fence::null() {
                 return Err(unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED));
+            }
+            if frame_sync.swapchain_recreation_required {
+                return Ok(super::SwapchainPresentOutcome {
+                    status: super::SwapchainPresentStatus::OutOfDate,
+                    submitted: false,
+                });
             }
             let swapchain = self.swapchain.as_ref()
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
@@ -1192,7 +1219,7 @@ mod android {
                 Some(framebuffer) => framebuffer,
                 None => {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(
+                    return Err(frame_sync.acquired_image_failure(
                         recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT),
                     ));
                 }
@@ -1216,7 +1243,7 @@ mod android {
                 )
             } {
                 let recovery = frame_sync.recover_after_acquire_failure();
-                return Err(unsubmitted(recovery.err().unwrap_or(error)));
+                return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(error)));
             }
             if let Err(error) = unsafe {
                 self.device.begin_command_buffer(
@@ -1225,7 +1252,7 @@ mod android {
                 )
             } {
                 let recovery = frame_sync.recover_after_acquire_failure();
-                return Err(unsubmitted(recovery.err().unwrap_or(error)));
+                return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(error)));
             }
 
             unsafe {
@@ -1255,15 +1282,15 @@ mod android {
                 if let Err(record_error) = record_result {
                     let _ = self.device.end_command_buffer(frame_sync.command_buffer);
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(record_error)));
+                    return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(record_error)));
                 }
                 if let Err(error) = self.device.end_command_buffer(frame_sync.command_buffer) {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(error)));
+                    return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(error)));
                 }
                 if let Err(error) = self.device.reset_fences(&[frame_sync.in_flight_fence]) {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(error)));
+                    return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(error)));
                 }
 
                 let wait_semaphores = [frame_sync.image_available];
@@ -1281,7 +1308,7 @@ mod android {
                     frame_sync.in_flight_fence,
                 ) {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(submit_error)));
+                    return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(submit_error)));
                 }
 
                 // From this point on, `in_flight_fence` tracks live GPU work.
@@ -1298,15 +1325,18 @@ mod android {
                 ) {
                     Ok(suboptimal) => suboptimal,
                     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                        frame_sync.swapchain_recreation_required = true;
                         return Ok(super::SwapchainPresentOutcome {
                             status: super::SwapchainPresentStatus::OutOfDate,
                             submitted: true,
                         });
                     }
                     Err(error) => {
+                        frame_sync.swapchain_recreation_required = true;
                         return Err(super::SwapchainPresentError {
                             error,
                             submitted: true,
+                            recreate_swapchain: true,
                         });
                     }
                 };
