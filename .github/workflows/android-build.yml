@@ -54,6 +54,22 @@ jobs:
         run: cargo check --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
       - name: Build host Rust static library
         run: cargo build --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked
+      - name: Build and run native Meta-NCA CNMT regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          c++ -std=c++17 -O2 -Wall -Wextra \
+            -Iapp/src/main/cpp \
+            -Irust/peanuts-graphics-core/include \
+            app/src/test/cpp/switch_nca_meta_reader_test.cpp \
+            app/src/main/cpp/switch_nca_meta_reader.cpp \
+            app/src/main/cpp/switch_pfs0_reader.cpp \
+            app/src/main/cpp/switch_cnmt_reader.cpp \
+            app/src/main/cpp/switch_cnmt_extended_header.cpp \
+            rust/peanuts-graphics-core/target/debug/libpeanuts_graphics_core.a \
+            -ldl -lpthread -lm \
+            -o /tmp/switch_nca_meta_reader_test
+          /tmp/switch_nca_meta_reader_test
       - name: Build Rust shader compiler production binary
         run: cargo build --manifest-path rust/peanuts-shader-tool/Cargo.toml
       - name: Cross-build Rust core for Android ARM64
