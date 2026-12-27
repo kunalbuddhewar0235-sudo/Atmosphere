@@ -81,9 +81,11 @@ mod tests {
     }
 
     #[test]
-    fn captured_hierarchical_hash_region_vector_matches_sha256() {
-        // Deterministic regression for 32-byte NCA hash-layer inputs.
+    fn known_answer_32_byte_integrity_leaf_input() {
         let bytes: [u8; 32] = core::array::from_fn(|index| (index * 7 + 3) as u8);
-        assert_eq!(digest(&bytes), RustCryptoSha256::digest(bytes));
+        assert_eq!(
+            hex(&digest(&bytes)),
+            "ab5f8b5cb9435354c7b58603592d5faf081e17ceb05f7a7c67f4b666f12ca457"
+        );
     }
 }
