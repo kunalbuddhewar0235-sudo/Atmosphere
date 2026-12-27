@@ -315,7 +315,9 @@ void testRejectsInvalidPatchNestedDataBeforePublishingCnmt() {
     cnmt[0x38] = 0x11;
     cnmt[0x39] = 0x22;
     cnmt[0x3A] = 0x33;
-    finalizeCnmtDigest(cnmt);
+    // The retail trailer is opaque; nested-layout validation must not depend
+    // on a development-form self-hash being recomputed.
+    std::fill(cnmt.end() - CnmtReader::kDigestSize, cnmt.end(), 0xA5u);
 
     const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
     MemorySource ncaEntry(sectionBytes);
