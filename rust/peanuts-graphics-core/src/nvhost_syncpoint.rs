@@ -256,9 +256,16 @@ impl NvHostSyncpointTable {
     pub fn cancel_submission(&mut self, submission_id: u64) -> usize {
         let before = self.pending.len();
         let mut affected_ids = [false; MAX_NVHOST_SYNCPOINTS];
+        let mut removed_max_values = [None; MAX_NVHOST_SYNCPOINTS];
         self.pending.retain(|entry| {
             if entry.submission_id == submission_id {
-                affected_ids[entry.fence.id as usize] = true;
+                let index = entry.fence.id as usize;
+                affected_ids[index] = true;
+                // Preserve the exact removed value; only a removed tail value
+                // may rewind max_value.
+                if entry.fence.value == self.slots[index].max_value {
+                    removed_max_values[index] = Some(entry.fence.value);
+                }
                 false
             } else {
                 true
@@ -268,12 +275,19 @@ impl NvHostSyncpointTable {
             if !affected {
                 continue;
             }
-            let syncpt_id = index as u32;
-            let has_pending = self.pending.iter().any(|entry| entry.fence.id == syncpt_id);
-            if !has_pending {
-                self.slots[index].max_value = self.slots[index].min_value;
+            if let Some(removed_max) = removed_max_values[index] {
+                if self.slots[index].max_value == removed_max {
+                    let newest_pending = self.pending.iter()
+                        .rev()
+                        .find(|entry| entry.fence.id == index as u32)
+                        .map(|entry| entry.fence.value);
+                    self.slots[index].max_value =
+                        newest_pending.unwrap_or(self.slots[index].min_value);
+                }
             }
         }
+        // A missing ID is a no-op; NvDrv's pending-ID ledger is authoritative
+        // and validates membership before invoking cancellation.
         before - self.pending.len()
     }
 
