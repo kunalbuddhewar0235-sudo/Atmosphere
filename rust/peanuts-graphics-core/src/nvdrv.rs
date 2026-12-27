@@ -1009,6 +1009,7 @@ impl NvHostGpuDevice {
         syncpoints: &mut NvHostSyncpointTable,
         pending_submissions: &mut Vec<u64>,
         outstanding_submissions: &mut Vec<u64>,
+        fenced_submissions: &mut Vec<u64>,
     ) -> Result<NvDrvReply, NvDrvError> {
         require_len(input, 24)?;
         if !channel_is_bound || self.nvmap_fd.is_none() || self.gpfifo_capacity == 0 {
@@ -1106,6 +1107,7 @@ impl NvHostGpuDevice {
             || outstanding_submissions.len() >= submission_limit
             || pending_submissions.try_reserve(1).is_err()
             || outstanding_submissions.try_reserve(1).is_err()
+            || (wants_fence_get && fenced_submissions.try_reserve(1).is_err())
         {
             return Err(NvDrvError::AllocationFailure);
         }
@@ -1167,6 +1169,9 @@ impl NvHostGpuDevice {
         // fence completion or explicit cancellation.
         pending_submissions.push(submission_id);
         outstanding_submissions.push(submission_id);
+        if wants_fence_get {
+            fenced_submissions.push(submission_id);
+        }
         self.last_decode_report = Some(report);
         self.decoded_submission_count = next_submission_count;
 
@@ -1213,6 +1218,10 @@ pub struct NvDrvManager {
     /// All decoded IDs not yet fence-completed/cancelled. This outlives
     /// take_pending_gpu_submission_ids() so a staged frame remains finishable.
     outstanding_submissions: Vec<u64>,
+    /// Outstanding IDs that specifically reserved a syncpoint increment.
+    /// This prevents a missing fence record from being misclassified as an
+    /// intentionally unfenced submission during batch completion.
+    fenced_submissions: Vec<u64>,
 }
 
 impl Default for NvDrvManager {
@@ -1225,6 +1234,7 @@ impl Default for NvDrvManager {
             syncpoints: NvHostSyncpointTable::new(),
             pending_submissions: Vec::new(),
             outstanding_submissions: Vec::new(),
+            fenced_submissions: Vec::new(),
         }
     }
 }
@@ -1461,6 +1471,7 @@ impl NvDrvManager {
         debug_assert!(self.nvmap.objects.is_empty());
         self.pending_submissions.clear();
         self.outstanding_submissions.clear();
+        self.fenced_submissions.clear();
         self.syncpoints.clear();
         self.initialization = None;
         Ok(())
@@ -1627,11 +1638,12 @@ impl NvDrvManager {
         if !nvmap_fd_is_open {
             return NvDrvReply::failure(NvResultCode::InvalidState);
         }
-        let (files, syncpoints, pending_submissions, outstanding_submissions) = (
+        let (files, syncpoints, pending_submissions, outstanding_submissions, fenced_submissions) = (
             &mut self.files,
             &mut self.syncpoints,
             &mut self.pending_submissions,
             &mut self.outstanding_submissions,
+            &mut self.fenced_submissions,
         );
         let NvDrvOpenFile::NvHostGpu { device, .. } = &mut files[index] else {
             return NvDrvReply::failure(NvResultCode::InvalidState);
@@ -1644,6 +1656,7 @@ impl NvDrvManager {
             syncpoints,
             pending_submissions,
             outstanding_submissions,
+            fenced_submissions,
         ) {
             Ok(reply) => reply,
             Err(error) => NvDrvReply::failure(error.result()),
@@ -1672,6 +1685,10 @@ impl NvDrvManager {
 
     pub fn outstanding_gpu_submission_ids(&self) -> &[u64] {
         &self.outstanding_submissions
+    }
+
+    pub fn fenced_gpu_submission_ids(&self) -> &[u64] {
+        &self.fenced_submissions
     }
 
     /// Transfer not-yet-staged IDs while retaining their lifetime ownership in
@@ -1718,9 +1735,22 @@ impl NvDrvManager {
                 return Err(NvHostSyncpointError::SubmissionNotFound);
             }
         }
-        let completed = self.syncpoints.complete_submissions(submission_ids)?;
+        let mut fenced_ids = Vec::new();
+        fenced_ids.try_reserve_exact(
+            self.fenced_submissions.len().min(submission_ids.len()),
+        ).map_err(|_| NvHostSyncpointError::LimitExceeded)?;
+        for &id in submission_ids {
+            if self.fenced_submissions.contains(&id) {
+                fenced_ids.push(id);
+            }
+        }
+
+        // The syncpoint layer requires a pending record for every ID in this
+        // filtered list; missing records cannot be silently treated as unfenced.
+        let completed = self.syncpoints.complete_fenced_submissions(&fenced_ids)?;
         self.pending_submissions.retain(|id| !submission_ids.contains(id));
         self.outstanding_submissions.retain(|id| !submission_ids.contains(id));
+        self.fenced_submissions.retain(|id| !submission_ids.contains(id));
         Ok(completed)
     }
 
@@ -1735,6 +1765,7 @@ impl NvDrvManager {
     pub fn fail_gpu_submission(&mut self, submission_id: u64) -> usize {
         self.pending_submissions.retain(|&id| id != submission_id);
         self.outstanding_submissions.retain(|&id| id != submission_id);
+        self.fenced_submissions.retain(|&id| id != submission_id);
         self.syncpoints.cancel_submission(submission_id)
     }
 
