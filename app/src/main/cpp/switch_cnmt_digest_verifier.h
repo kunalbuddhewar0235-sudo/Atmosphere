@@ -2,6 +2,7 @@
 
 #include "switch_cnmt_reader.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -18,6 +19,8 @@ enum class CnmtDigestError : uint8_t {
 struct CnmtDigestResult {
     CnmtDigestError error = CnmtDigestError::None;
     size_t hashedBytes = 0;
+    std::array<uint8_t, CnmtReader::kDigestSize> calculatedDigest{};
+    std::array<uint8_t, CnmtReader::kDigestSize> storedDigest{};
 
     bool ok() const { return error == CnmtDigestError::None; }
 };
