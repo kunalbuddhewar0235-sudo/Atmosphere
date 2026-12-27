@@ -132,7 +132,10 @@ pub enum VulkanGraphicsPlanError {
 /// Vulkan staging buffer before command recording.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestBufferUploadSpec {
+    /// Vertex input binding id. None for index and constant-buffer uploads.
     pub binding_id: Option<u8>,
+    /// SPIR-V descriptor binding for a shader constant-buffer upload.
+    pub descriptor_binding: Option<u32>,
     pub gpu_address: u64,
     pub byte_len: u64,
     pub staging_offset: u64,
@@ -153,6 +156,8 @@ pub struct VulkanDrawCommandPlan {
     pub attributes: Vec<vk::VertexInputAttributeDescription>,
     pub vertex_uploads: Vec<GuestBufferUploadSpec>,
     pub index_upload: Option<GuestBufferUploadSpec>,
+    /// Generation/revision-checked UBO payloads, one per reflected shader binding.
+    pub constant_buffer_uploads: Vec<GuestBufferUploadSpec>,
     pub total_staging_bytes: u64,
 }
 
@@ -398,6 +403,7 @@ pub fn build_vulkan_draw_command_plan(
         });
         vertex_uploads.push(GuestBufferUploadSpec {
             binding_id: Some(binding.buffer_id),
+            descriptor_binding: None,
             gpu_address: binding.gpu_address,
             byte_len: binding.required_bytes,
             staging_offset: aligned,
@@ -460,6 +466,7 @@ pub fn build_vulkan_draw_command_plan(
                 Some(vk_index_type),
                 Some(GuestBufferUploadSpec {
                     binding_id: None,
+                    descriptor_binding: None,
                     gpu_address: idx.gpu_address,
                     byte_len: idx.required_bytes,
                     staging_offset: aligned,
@@ -484,6 +491,7 @@ pub fn build_vulkan_draw_command_plan(
         attributes,
         vertex_uploads,
         index_upload,
+        constant_buffer_uploads: Vec::new(),
         total_staging_bytes: cursor,
     })
 }
@@ -690,6 +698,12 @@ pub fn stage_draw_buffers<R: GuestGpuMemoryReader>(
     }
     if let Some(index_spec) = &plan.index_upload {
         copy_checked_slice(index_spec, reader, staging)?;
+    }
+    for spec in &plan.constant_buffer_uploads {
+        if spec.descriptor_binding.is_none() || spec.binding_id.is_some() {
+            return Err(VulkanGraphicsPlanError::UnsupportedDescriptorBindings);
+        }
+        copy_checked_slice(spec, reader, staging)?;
     }
     Ok(())
 }
@@ -1428,6 +1442,12 @@ impl VulkanGraphicsDrawExecutor {
                 let _ = Self::native_binding_for_upload(spec, bindings)?;
             }
             if let Some(spec) = &draw.plan.index_upload {
+                let _ = Self::native_binding_for_upload(spec, bindings)?;
+            }
+            for spec in &draw.plan.constant_buffer_uploads {
+                if spec.descriptor_binding.is_none() || spec.binding_id.is_some() {
+                    return Err(VulkanGraphicsExecutorError::InvalidNativeResourceBinding);
+                }
                 let _ = Self::native_binding_for_upload(spec, bindings)?;
             }
         }
