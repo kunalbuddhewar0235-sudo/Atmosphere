@@ -632,7 +632,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn unwraps_aes_ctr_key_using_atmosphere_generate_aes_key_sequence() {
         // OpenSSL AES-128-ECB reference fixture. Atmosphere's SPL operation
         // first decrypts KeyGenerationSource under the key-area access key,
