@@ -12,6 +12,7 @@
 #include "json_escape.h"
 #include "peanuts_rust_core_ffi.h"
 #include <unistd.h>
+#include <vapours/crypto/crypto_sha256_generator.hpp>
 
 #include <jni.h>
 #include <algorithm>
@@ -316,6 +317,14 @@ struct NcaAesCtrReadContext {
     const uint8_t* key = nullptr;
     uint64_t upperIv = 0;
     bool decryptPerformed = false;
+    uint64_t readAttempts = 0;
+    uint64_t sourceReadFailures = 0;
+    uint64_t decryptFailures = 0;
+    uint64_t bytesDecrypted = 0;
+    bool firstReadCaptured = false;
+    uint64_t firstReadOffset = 0;
+    uint64_t firstReadSize = 0;
+    std::array<uint8_t, 32> firstReadSha256{};
 };
 
 bool readNcaEntryAesCtrPlaintext(void* context, uint64_t offset,
@@ -326,18 +335,43 @@ bool readNcaEntryAesCtrPlaintext(void* context, uint64_t offset,
         !readContext->source->isStable()) {
         return false;
     }
+
+    ++readContext->readAttempts;
     if (!readContext->source->readAt(offset, destination, size) ||
         !readContext->source->isStable()) {
+        ++readContext->sourceReadFailures;
         return false;
     }
+
     const auto decrypted =
         peanuts::content::NcaAesCtrSectionDecryptor::decryptAtOffset(
             destination, size, readContext->key,
             peanuts::content::NcaAesCtrSectionDecryptor::kKeyBytes,
             readContext->upperIv, offset);
-    if (!decrypted.ok() || !readContext->source->isStable())
+    if (!decrypted.ok()) {
+        ++readContext->decryptFailures;
         return false;
-    readContext->decryptPerformed = readContext->decryptPerformed || size != 0;
+    }
+    if (!readContext->source->isStable()) {
+        ++readContext->sourceReadFailures;
+        return false;
+    }
+
+    if (size != 0) {
+        readContext->decryptPerformed = true;
+        readContext->bytesDecrypted += static_cast<uint64_t>(size);
+        if (!readContext->firstReadCaptured) {
+            ams::crypto::Sha256Generator generator{};
+            generator.Initialize();
+            generator.Update(destination, size);
+            generator.GetHash(
+                readContext->firstReadSha256.data(),
+                readContext->firstReadSha256.size());
+            readContext->firstReadOffset = offset;
+            readContext->firstReadSize = static_cast<uint64_t>(size);
+            readContext->firstReadCaptured = true;
+        }
+    }
     return readContext->source->isStable();
 }
 }
@@ -718,18 +752,23 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             metadata.rightsId.begin(), metadata.rightsId.end(),
             [](uint8_t value) { return value != 0; });
         const char* ncaAesCtrKeyStatus = "notResolved";
+        const char* keyAreaKeyClassName =
+            metadata.keyIndex == 0 ? "application" :
+            metadata.keyIndex == 1 ? "ocean" :
+            metadata.keyIndex == 2 ? "system" : "unsupported";
+        std::int32_t keyAreaAccessKeyParseStatus = -1;
         bool ncaAesCtrKeyUnwrapCompleted = false;
         if (hasRightsId) {
             ncaAesCtrKeyStatus = "rightsIdRequiresTitleKey";
         } else if (metadata.keyIndex == 0xFFu) {
             ncaAesCtrKeyStatus = "zeroKeyIndexUnsupported";
         } else {
-            const std::int32_t accessKeyStatus = peanuts_nca_key_area_key_parse_prod_keys(
+            keyAreaAccessKeyParseStatus = peanuts_nca_key_area_key_parse_prod_keys(
                 keysText.data(), keysText.size(),
                 metadata.keyIndex, metadata.properKeyGeneration,
                 keyAreaAccessKey.data(), keyAreaAccessKey.size());
-            if (accessKeyStatus != 0) {
-                ncaAesCtrKeyStatus = rustKeyAreaKeyErrorName(accessKeyStatus);
+            if (keyAreaAccessKeyParseStatus != 0) {
+                ncaAesCtrKeyStatus = rustKeyAreaKeyErrorName(keyAreaAccessKeyParseStatus);
             } else {
                 const auto unwrapResult = NcaKeyAreaDecryptor::decryptAesCtrKey(
                     plaintext.data() + 0x300u,
@@ -793,22 +832,22 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             const bool aesCtrSection =
                 fsHeader[4] == NcaSectionIntegrityVerifier::kEncryptionAesCtr;
             bool aesCtrDecryptUsed = false;
+            NcaAesCtrReadContext aesCtrReadContext{};
             if (aesCtrSection) {
                 if (sign1Status != NcaSign1VerificationStatus::Verified) {
                     result.error = NcaSectionIntegrityError::HeaderSignatureUnverified;
                 } else if (!ncaAesCtrKeyUnwrapCompleted) {
                     result.error = NcaSectionIntegrityError::AesCtrKeyUnavailable;
                 } else {
-                    NcaAesCtrReadContext readContext{};
-                    readContext.source = ncaSource;
-                    readContext.key = ncaAesCtrKey.data();
-                    readContext.upperIv = readLittleEndianU64(
+                    aesCtrReadContext.source = ncaSource;
+                    aesCtrReadContext.key = ncaAesCtrKey.data();
+                    aesCtrReadContext.upperIv = readLittleEndianU64(
                         fsHeader + NcaAesCtrSectionDecryptor::kUpperIvOffset);
                     result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
                         fsHeader, NcaSectionIntegrityVerifier::kFsHeaderSize,
                         fsInfo, ncaSource->size(),
-                        readNcaEntryAesCtrPlaintext, &readContext, true);
-                    aesCtrDecryptUsed = readContext.decryptPerformed;
+                        readNcaEntryAesCtrPlaintext, &aesCtrReadContext, true);
+                    aesCtrDecryptUsed = aesCtrReadContext.decryptPerformed;
                 }
             } else {
                 result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
@@ -884,6 +923,34 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                 sectionIntegrityReport
                     << ",\"mismatchBlockIndex\":"
                     << result.mismatchBlockIndex;
+            }
+            if (aesCtrSection && aesCtrReadContext.source != nullptr) {
+                sectionIntegrityReport
+                    << ",\"aesCtrUpperIv\":"
+                    << jsonQuoteUtf8(hexU64(aesCtrReadContext.upperIv))
+                    << ",\"aesCtrReadAttempts\":"
+                    << aesCtrReadContext.readAttempts
+                    << ",\"aesCtrSourceReadFailures\":"
+                    << aesCtrReadContext.sourceReadFailures
+                    << ",\"aesCtrDecryptFailures\":"
+                    << aesCtrReadContext.decryptFailures
+                    << ",\"aesCtrBytesDecrypted\":"
+                    << aesCtrReadContext.bytesDecrypted
+                    << ",\"firstDecryptedReadCaptured\":"
+                    << (aesCtrReadContext.firstReadCaptured ? "true" : "false");
+                if (aesCtrReadContext.firstReadCaptured) {
+                    sectionIntegrityReport
+                        << ",\"masterHashRegionReadOffset\":"
+                        << aesCtrReadContext.firstReadOffset
+                        << ",\"masterHashRegionReadBytes\":"
+                        << aesCtrReadContext.firstReadSize
+                        << ",\"masterHashRegionPlaintextSha256\":"
+                        << jsonQuoteUtf8(hexBytes(
+                            aesCtrReadContext.firstReadSha256.data(),
+                            aesCtrReadContext.firstReadSha256.size()))
+                        << ",\"masterHashExpectedSha256\":"
+                        << jsonQuoteUtf8(hexBytes(fsHeader + 0x08u, 32u));
+                }
             }
             sectionIntegrityReport << '}';
         }
@@ -1035,6 +1102,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"keyGeneration2\":" << static_cast<unsigned>(metadata.keyGeneration2)
                << ",\"properKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
                << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
+               << ",\"keyAreaKeyClass\":" << jsonQuoteUtf8(keyAreaKeyClassName)
+               << ",\"keyAreaKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
+               << ",\"keyAreaKeyParseStatus\":" << keyAreaAccessKeyParseStatus
                << ",\"rightsId\":" << jsonQuoteUtf8(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
                << ",\"ncaAesCtrKeyStatus\":" << jsonQuoteUtf8(ncaAesCtrKeyStatus)
                 << ",\"ncaAesCtrKeyUnwrapCompleted\":" << (ncaAesCtrKeyUnwrapCompleted ? "true" : "false")
