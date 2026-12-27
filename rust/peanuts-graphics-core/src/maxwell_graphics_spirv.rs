@@ -119,12 +119,23 @@ const GLSL_STD_450_WORDS: [u32; 4] = [
     0,
 ];
 
-fn emit(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) -> Result<(), SpirvEmitError> {
+fn emit_with_reservation(
+    words: &mut Vec<u32>,
+    opcode: u16,
+    operands: &[u32],
+    reserve: impl FnOnce(&mut Vec<u32>, usize) -> Result<(), ()>,
+) -> Result<(), SpirvEmitError> {
     let word_count = operands.len().checked_add(1).ok_or(SpirvEmitError::AllocationFailure)?;
-    words.try_reserve(word_count).map_err(|_| SpirvEmitError::AllocationFailure)?;
+    reserve(words, word_count).map_err(|_| SpirvEmitError::AllocationFailure)?;
     words.push((((operands.len() + 1) as u32) << 16) | u32::from(opcode));
     words.extend_from_slice(operands);
     Ok(())
+}
+
+fn emit(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) -> Result<(), SpirvEmitError> {
+    emit_with_reservation(words, opcode, operands, |words, additional| {
+        words.try_reserve(additional).map_err(|_| ())
+    })
 }
 
 fn finalize_module(bound: u32, body: Vec<u32>) -> Result<SpirvShaderModule, SpirvEmitError> {
