@@ -14,7 +14,7 @@ use crate::{
     nca_filesystem::AuthenticatedNcaVerifiedDataSource,
     package::{
         pfs0::{Pfs0Archive, Pfs0Error},
-        SourceReadError,
+        ReadAt, SourceReadError,
     },
 };
 
