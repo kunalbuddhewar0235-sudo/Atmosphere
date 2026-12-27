@@ -1424,11 +1424,13 @@ mod android {
                     Err(super::SwapchainPresentError {
                         error,
                         submitted: false,
+                        recreate_swapchain: true,
                     })
                 }
                 (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
                     error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
                     submitted: false,
+                    recreate_swapchain: true,
                 }),
             }
         }
@@ -1463,11 +1465,12 @@ mod android {
                 (Ok(outcome), None) => Ok(outcome),
                 (Err(err), _) => Err(err),
                 (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
-                    Err(super::SwapchainPresentError { error, submitted: false })
+                    Err(super::SwapchainPresentError { error, submitted: false, recreate_swapchain: true })
                 }
                 (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
                     error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
                     submitted: false,
+                    recreate_swapchain: true,
                 }),
             }
         }
