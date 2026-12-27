@@ -729,6 +729,7 @@ struct ActiveVulkanWindow {
     /// Backoff prevents an 8 ms event-loop retry storm when surface creation
     /// fails transiently or the platform is still resizing the native window.
     next_swapchain_retry_at: Option<Instant>,
+    swapchain_recreation_pending: bool,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -948,6 +949,7 @@ pub fn android_main(app: AndroidApp) {
                                     } else {
                                         Some(Instant::now() + Duration::from_millis(250))
                                     },
+                                    swapchain_recreation_pending: !swapchain_ready,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -981,6 +983,10 @@ pub fn android_main(app: AndroidApp) {
                             .create_or_resize_swapchain(width, height)
                             .err()
                             .map(|error| format!("{error:?}"));
+                        active.swapchain_recreation_pending = err.is_some();
+                        active.next_swapchain_retry_at = err.as_ref().map(|_| {
+                            Instant::now() + Duration::from_millis(250)
+                        });
                         // create_or_resize_swapchain calls device_wait_idle before replacing
                         // or dropping the old render pass; clear stale pipelines only once idle.
                         if err.is_none() || active._gpu.swapchain_info().is_none() {
@@ -1022,7 +1028,7 @@ pub fn android_main(app: AndroidApp) {
             // Swapchain construction may fail after the old swapchain is
             // retired. Keep the window/device alive and retry with backoff
             // instead of waiting forever for another Android resize event.
-            if active._gpu.swapchain_info().is_none()
+            if (active.swapchain_recreation_pending || active._gpu.swapchain_info().is_none())
                 && active.next_swapchain_retry_at
                     .map_or(true, |deadline| Instant::now() >= deadline)
             {
@@ -1038,6 +1044,7 @@ pub fn android_main(app: AndroidApp) {
                                 info.extent.width, info.extent.height, info.image_count
                             );
                             active.next_swapchain_retry_at = None;
+                            active.swapchain_recreation_pending = false;
                             if let Some(executor) = active.graphics_executor.as_mut() {
                                 executor.clear_pipelines();
                             }
@@ -1048,7 +1055,7 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
             }
-            if active._gpu.swapchain_info().is_some() {
+            if active._gpu.swapchain_info().is_some() && !active.swapchain_recreation_pending {
                 let clear = [0.012, 0.020, 0.035, 1.0];
                 let mut backend = AndroidTitleSessionDrawBackend;
                         log_retire_outcome(retire_active_frame(active, &mut backend));
@@ -1190,6 +1197,7 @@ pub fn android_main(app: AndroidApp) {
                     let width = active._window.width().max(0) as u32;
                     let height = active._window.height().max(0) as u32;
                     if width > 0 && height > 0 {
+                        active.swapchain_recreation_pending = true;
                         log_retire_outcome(retire_active_frame(active, &mut backend));
                         let result = active._gpu.create_or_resize_swapchain(width, height);
                         if result.is_ok() || active._gpu.swapchain_info().is_none() {
@@ -1198,8 +1206,12 @@ pub fn android_main(app: AndroidApp) {
                             }
                         }
                         match result {
-                            Ok(_) => active.next_swapchain_retry_at = None,
+                            Ok(_) => {
+                                active.next_swapchain_retry_at = None;
+                                active.swapchain_recreation_pending = false;
+                            }
                             Err(error) => {
+                                active.swapchain_recreation_pending = true;
                                 active.next_swapchain_retry_at =
                                     Some(Instant::now() + Duration::from_millis(250));
                                 eprintln!("Peanuts Vulkan swapchain recreation failed: {error:?}");
