@@ -202,10 +202,11 @@ fn verify_catalog(
     result
 }
 
-/// Errors produced when reconciling a digest-verified CNMT against a parsed
+/// Errors produced when reconciling an NCA-authenticated CNMT against a parsed
 /// package archive. Record-index variants identify the first invalid CNMT row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogValidationError {
+    /// The required final 0x20-byte CNMT trailer is absent.
     UnverifiedCnmt,
     MetadataRecordCountMismatch,
     TooManyPackageEntries,
@@ -236,7 +237,7 @@ pub struct VerifiedPackageContentEntry {
     pub size: u64,
 }
 
-/// Fully reconciled content metadata for one digest-verified CNMT and one
+/// Fully reconciled content metadata for one NCA-authenticated CNMT and one
 /// PFS0 package. Entries are emitted in CNMT order, not package order.
 /// Actual NCA payload hashes are checked separately by verify_nca_content_hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,7 +405,7 @@ pub enum NcaContentHashError {
 }
 
 /// An NCA entry whose complete bytes matched the SHA-256 stored in its
-/// digest-verified CNMT record. This proves hash consistency only: it does not
+/// NCA-authenticated CNMT record. This proves hash consistency only: it does not
 /// establish the authenticity of the CNMT/NCA signatures or decrypt content.
 #[derive(Clone, Copy)]
 pub struct CnmtHashMatchedNcaEntry<'source> {
@@ -1008,7 +1009,7 @@ mod tests {
             crate::cnmt::CnmtSummaryFfi {
                 content_count: 1,
                 trailing_digest_present: 1,
-                trailing_digest_verified: 1,
+                trailing_digest_verified: 0,
                 ..crate::cnmt::CnmtSummaryFfi::default()
             },
             Vec::new(),
