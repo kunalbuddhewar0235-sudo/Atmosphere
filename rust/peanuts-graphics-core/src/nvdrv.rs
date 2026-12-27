@@ -1819,6 +1819,7 @@ mod nvdrv_submission_completion_tests {
         let fence = manager.syncpoints.reserve_increment(17, fenced).unwrap();
         manager.pending_submissions.extend([fenced, unfenced]);
         manager.outstanding_submissions.extend([fenced, unfenced]);
+        manager.fenced_submissions.push(fenced);
 
         let staged = manager.take_pending_gpu_submission_ids();
         assert_eq!(staged, vec![fenced, unfenced]);
@@ -1851,6 +1852,7 @@ mod nvdrv_submission_completion_tests {
         let fence = manager.syncpoints.reserve_increment(23, submission).unwrap();
         manager.pending_submissions.push(submission);
         manager.outstanding_submissions.push(submission);
+        manager.fenced_submissions.push(submission);
 
         assert_eq!(manager.take_pending_gpu_submission_ids(), vec![submission]);
         assert_eq!(manager.fail_gpu_submission(submission), 1);
