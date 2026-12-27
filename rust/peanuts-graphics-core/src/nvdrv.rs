@@ -1113,16 +1113,22 @@ impl NvHostGpuDevice {
         }
         let next_submission_count = self.decoded_submission_count
             .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
-        let report = memory.process_maxwell_pushbuffer_segments(&segments)?;
+
+        // Allocate the ioctl response before the command processor publishes
+        // any draw events. Once processing succeeds, no host allocation or
+        // fallible metadata operation may still reject this submission.
+        let mut output = Vec::new();
+        output.try_reserve_exact(input.len())
+            .map_err(|_| NvDrvError::AllocationFailure)?;
+        output.extend_from_slice(input);
+
+        // Reserve the monotonic submission ID and optional syncpoint fence
+        // before decoding. If decoding fails, cancel the provisional fence;
+        // cancellation is allocation-free and rewinds a tail reservation.
         let submission_id = syncpoints
             .allocate_submission_id()
             .map_err(|_| NvDrvError::CounterExhausted)?;
-
-        let mut output = input.to_vec();
         if wants_fence_get {
-            // Only `max_value` advances here. `min_value` stays at the last
-            // real GPU-completed threshold until `complete_gpu_submission`
-            // runs after the Vulkan backend finishes this submission.
             let fence = syncpoints
                 .reserve_increment(requested_fence_id, submission_id)
                 .map_err(|error| match error {
@@ -1131,9 +1137,26 @@ impl NvHostGpuDevice {
                     NvHostSyncpointError::Busy | NvHostSyncpointError::Timeout => NvDrvError::Busy,
                     NvHostSyncpointError::SubmissionNotFound => NvDrvError::InvalidState,
                 })?;
-            write_u32(&mut output, 16, fence.id)?;
-            write_u32(&mut output, 20, fence.value)?;
+            // The input length is already validated as exactly 24 bytes, so
+            // these fixed-width writes cannot fail after the fence reservation.
+            output[16..20].copy_from_slice(&fence.id.to_le_bytes());
+            output[20..24].copy_from_slice(&fence.value.to_le_bytes());
         }
+
+        let report = match memory.process_maxwell_pushbuffer_segments(&segments) {
+            Ok(report) => report,
+            Err(error) => {
+                if wants_fence_get {
+                    let cancelled = syncpoints.cancel_submission(submission_id);
+                    if cancelled == 0 {
+                        // The syncpoint/fence ledger is inconsistent. Fail closed;
+                        // do not publish a pending NvDrv ID with no matching work.
+                        return Err(NvDrvError::InvalidState);
+                    }
+                }
+                return Err(error);
+            }
+        };
         pending_submissions.push(submission_id);
         self.last_decode_report = Some(report);
         self.decoded_submission_count = next_submission_count;
