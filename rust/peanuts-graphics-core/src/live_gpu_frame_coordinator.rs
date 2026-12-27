@@ -143,11 +143,18 @@ impl LiveTitleFrameCoordinator {
                 },
             },
             Err(fence_error) => {
-                let _ = backend
-                    .fail_submissions(in_flight.session_handle, &in_flight.submission_ids);
+                // A failed wait does not prove that the GPU stopped using the
+                // submitted resources. In particular, timeouts and transient
+                // driver errors must not cancel guest submissions or release
+                // their resource pins. Keep the exact submission IDs in flight
+                // so the caller can retry the wait or explicitly abandon them
+                // only after a confirmed device-loss teardown.
+                let session_handle = in_flight.session_handle;
+                let submission_count = in_flight.submission_ids.len();
+                self.in_flight = Some(in_flight);
                 FrameRetireOutcome::FenceFailed {
-                    session_handle: in_flight.session_handle,
-                    submission_count: in_flight.submission_ids.len(),
+                    session_handle,
+                    submission_count,
                     error: format!("{fence_error:?}"),
                 }
             }
