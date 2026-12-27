@@ -470,7 +470,8 @@ std::int32_t peanuts_nca_key_area_key_parse_prod_keys(
     const std::uint8_t* contents,
     std::size_t size,
     std::uint8_t key_index,
-    std::uint8_t generation,
+    std::uint8_t key_generation,
+    std::uint8_t key_generation_2,
     std::uint8_t* output,
     std::size_t output_capacity) noexcept;
 void peanuts_nca_secure_clear_key(
