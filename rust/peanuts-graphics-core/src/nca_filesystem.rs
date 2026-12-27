@@ -198,6 +198,49 @@ pub(crate) fn inspect_nca_content_type(
 
 pub const NCA_CONTENT_TYPE_META: u8 = 1;
 
+/// Read-only data view carrying the stronger trust guarantee required for
+/// title metadata: the containing NCA passed production Sign1 and its selected
+/// filesystem passed the HierarchicalSha256 integrity tree. This wrapper can
+/// only be created by the authenticated metadata-NCA opener in production;
+/// section-only verification deliberately returns the weaker base view.
+pub struct AuthenticatedNcaVerifiedDataSource<'view, 'source> {
+    inner: &'view NcaVerifiedDataSource<'source>,
+}
+
+impl ReadAt for AuthenticatedNcaVerifiedDataSource<'_, '_> {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn is_stable(&self) -> bool {
+        self.inner.is_stable()
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        self.inner.read_at(offset, output)
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        self.inner.read_exact_at(offset, output, expected_source_len)
+    }
+}
+
+#[cfg(test)]
+impl<'view, 'source> AuthenticatedNcaVerifiedDataSource<'view, 'source> {
+    /// Allows unit tests to exercise CNMT parsing with a hash-tree-verified
+    /// synthetic section. Production code cannot call this constructor.
+    pub(crate) fn from_section_verified_for_test(
+        inner: &'view NcaVerifiedDataSource<'source>,
+    ) -> Self {
+        Self { inner }
+    }
+}
+
 /// Opens a package-sourced NCA only when its decrypted header marks it as a
 /// Meta NCA, then verifies production Sign1 and the selected filesystem's
 /// hierarchical integrity tree. This path deliberately does not require a
@@ -208,7 +251,7 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
     title_keys_contents: Option<&[u8]>,
     filesystem_index: usize,
     consume: impl FnOnce(
-        &NcaVerifiedDataSource<'_>,
+        &AuthenticatedNcaVerifiedDataSource<'_, '_>,
         NcaMainHeaderMetadataFfi,
         NcaFsHeaderMetadata,
     ) -> R,
@@ -223,7 +266,11 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
         Some(NCA_CONTENT_TYPE_META),
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
-            consume(verified, metadata, fs_metadata)
+            // This is the only production constructor for the stronger view.
+            // The inner opener has already required production Sign1 and
+            // completed the selected section's HierarchicalSha256 checks.
+            let authenticated = AuthenticatedNcaVerifiedDataSource { inner: verified };
+            consume(&authenticated, metadata, fs_metadata)
         },
     )
 }
