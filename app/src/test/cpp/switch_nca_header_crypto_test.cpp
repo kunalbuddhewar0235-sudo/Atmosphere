@@ -175,7 +175,7 @@ void testNcaKeyAreaAccessKeyParsing() {
     output.fill(0xA5);
     assert(NcaKeyAreaKeyParser::parseProdKeys(
         reinterpret_cast<const uint8_t*>(valid.data()), valid.size(),
-        0, 9, output.data(), output.size()).error ==
+        0, 10, output.data(), output.size()).error ==
         NcaKeyAreaKeyParseError::MissingKey);
 
     output.fill(0xA5);
