@@ -31,23 +31,6 @@ pub(crate) const VULKAN_ALLOC_FAILPOINT_BIND_BUFFER_MEMORY: u32 = 5;
 pub(crate) const VULKAN_ALLOC_FAILPOINT_FLUSH_UPLOAD: u32 = 6;
 pub(crate) const VULKAN_ALLOC_FAILPOINT_MAX: u32 = VULKAN_ALLOC_FAILPOINT_FLUSH_UPLOAD;
 
-static NEXT_VULKAN_ALLOC_FAILPOINT: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn arm_next_vulkan_allocation_failure(stage: u32) -> bool {
-    if !cfg!(debug_assertions) || stage == 0 || stage > VULKAN_ALLOC_FAILPOINT_MAX {
-        return false;
-    }
-    NEXT_VULKAN_ALLOC_FAILPOINT.compare_exchange(
-        0, stage as usize, Ordering::AcqRel, Ordering::Acquire,
-    ).is_ok()
-}
-
-fn take_vulkan_allocation_failpoint(stage: u32) -> bool {
-    NEXT_VULKAN_ALLOC_FAILPOINT.compare_exchange(
-        stage as usize, 0, Ordering::AcqRel, Ordering::Acquire,
-    ).is_ok()
-}
-
 fn injected_device_memory_error() -> AshVulkanMemoryError {
     AshVulkanMemoryError::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
 }
@@ -675,6 +658,8 @@ pub struct AshVulkanBufferMemoryBackend {
     config: VulkanBufferMemoryConfig,
     pool_max_bytes: u64,
     pool_blocks: Mutex<Vec<FallibleArc<VulkanMemoryBlock>>>,
+    // Failure injection is scoped to this allocator/device, never process-global.
+    next_allocation_failpoint: AtomicUsize,
 }
 
 fn trim_idle_pool_entry<T>(
@@ -694,6 +679,21 @@ fn trim_idle_pool_entry<T>(
 
 
 impl AshVulkanBufferMemoryBackend {
+    fn arm_allocation_failpoint(&self, stage: u32) -> bool {
+        if !cfg!(debug_assertions) || stage == 0 || stage > VULKAN_ALLOC_FAILPOINT_MAX {
+            return false;
+        }
+        self.next_allocation_failpoint.compare_exchange(
+            0, stage as usize, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok()
+    }
+
+    fn take_allocation_failpoint(&self, stage: u32) -> bool {
+        self.next_allocation_failpoint.compare_exchange(
+            stage as usize, 0, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok()
+    }
+
     fn create_memory_block(
         &self,
         choice: MemoryTypeChoice,
@@ -721,7 +721,7 @@ impl AshVulkanBufferMemoryBackend {
         }).map_err(|_| AshVulkanMemoryError::MetadataAllocationFailure)?;
 
         let _device = lock_recover(&self.device_gate);
-        if take_vulkan_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_ALLOCATE_MEMORY) {
+        if self.take_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_ALLOCATE_MEMORY) {
             return Err(injected_device_memory_error());
         }
         let memory = match dedicated_buffer {
@@ -748,7 +748,7 @@ impl AshVulkanBufferMemoryBackend {
             }
         };
 
-        if take_vulkan_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_MAP_MEMORY) {
+        if self.take_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_MAP_MEMORY) {
             unsafe { self.device.free_memory(memory, None); }
             return Err(injected_device_memory_error());
         }
@@ -773,7 +773,7 @@ impl AshVulkanBufferMemoryBackend {
             }
         };
 
-        if take_vulkan_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_MAPPED_BLOCK_READY) {
+        if self.take_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_MAPPED_BLOCK_READY) {
             unsafe {
                 self.device.unmap_memory(memory);
                 self.device.free_memory(memory, None);
@@ -884,6 +884,7 @@ impl AshVulkanBufferMemoryBackend {
             // a separate pool allowance from the caller's total GPU budget.
             pool_max_bytes: 0,
             pool_blocks: Mutex::new(Vec::new()),
+            next_allocation_failpoint: AtomicUsize::new(0),
         })
     }
 
@@ -977,7 +978,7 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         // before reserve_memory_range because pool-block creation takes it too.
         let (buffer, requirements, choice, requires_dedicated_allocation) = {
             let _device = lock_recover(&self.device_gate);
-            if take_vulkan_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_CREATE_BUFFER) {
+            if self.take_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_CREATE_BUFFER) {
                 return Err(injected_device_memory_error());
             }
             let create_info = vk::BufferCreateInfo::default()
@@ -1084,7 +1085,7 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
 
         let bind_result = {
             let _device = lock_recover(&self.device_gate);
-            if take_vulkan_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_BIND_BUFFER_MEMORY) {
+            if self.take_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_BIND_BUFFER_MEMORY) {
                 Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
             } else {
                 unsafe { self.device.bind_buffer_memory(buffer, block.memory, memory_offset) }
@@ -1127,6 +1128,10 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         // expose the atom/alignment-padded reserved range, not just Vulkan's
         // raw buffer requirement size.
         Some((backing.buffer.as_raw(), backing.reserved_size))
+    }
+
+    fn inject_allocation_failure_for_testing(&self, stage: u32) -> bool {
+        self.arm_allocation_failpoint(stage)
     }
 
     fn backing_pool_stats(&self) -> Option<GpuBackingPoolStats> {
@@ -1220,7 +1225,7 @@ impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
         size: u64,
     ) -> Result<(), Self::Error> {
         backing.validate_range(offset, size)?;
-        if take_vulkan_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_FLUSH_UPLOAD) {
+        if self.take_allocation_failpoint(VULKAN_ALLOC_FAILPOINT_FLUSH_UPLOAD) {
             return Err(injected_device_memory_error());
         }
         if backing.is_host_coherent() {

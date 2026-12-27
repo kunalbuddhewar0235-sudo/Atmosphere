@@ -91,8 +91,8 @@ mod android {
         RUST_GPU_MEMORY_ABI_VERSION, RUST_GPU_MEMORY_RECLAMATION_ABI_VERSION,
     };
     use crate::ash_vulkan_memory::{
-        arm_next_vulkan_allocation_failure, AshVulkanBufferMemoryBackend,
-        AshVulkanMemoryError, FallibleArc, VULKAN_ALLOC_FAILPOINT_MAX,
+        AshVulkanBufferMemoryBackend, AshVulkanMemoryError, FallibleArc,
+        VULKAN_ALLOC_FAILPOINT_MAX,
         create_ash_vulkan_tegra_gpu_memory_manager,
     };
     use crate::android_title_session::{
@@ -275,8 +275,7 @@ mod android {
             return STATUS_INVALID_ARGUMENT;
         }
         let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
-        let _ = context.manager.stats();
-        if arm_next_vulkan_allocation_failure(failpoint) {
+        if context.manager.inject_allocation_failure_for_testing(failpoint) {
             STATUS_OK
         } else {
             STATUS_INVALID_ARGUMENT

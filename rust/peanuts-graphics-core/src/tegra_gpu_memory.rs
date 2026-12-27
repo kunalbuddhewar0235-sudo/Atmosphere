@@ -80,6 +80,12 @@ pub trait GpuMemoryBackend: Send + Sync {
     fn backing_pool_stats(&self) -> Option<GpuBackingPoolStats> {
         None
     }
+
+    /// Debug-only, one-shot backend-local allocation failure injection.
+    /// Ordinary backends default to rejecting this test-only operation.
+    fn inject_allocation_failure_for_testing(&self, _stage: u32) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -191,6 +197,12 @@ pub struct TegraGpuMemoryManager<B: GpuMemoryBackend> {
     state: Mutex<ManagerState<B::Backing>>,
 }
 impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
+    /// Arm a backend-local, one-shot failure for a serialized device diagnostic.
+    /// Returns false when the concrete backend does not support failpoints.
+    pub fn inject_allocation_failure_for_testing(&self, stage: u32) -> bool {
+        self.backend.inject_allocation_failure_for_testing(stage)
+    }
+
     pub fn new(backend: B, address_space: TegraGpuAddressSpace, page_size: u32, budget_bytes: u64) -> Option<Self> {
         if page_size == 0 || budget_bytes == 0 { return None; }
         Some(Self {

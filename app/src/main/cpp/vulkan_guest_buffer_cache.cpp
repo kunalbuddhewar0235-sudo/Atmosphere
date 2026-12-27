@@ -255,6 +255,7 @@ bool GuestBufferCache::preflightUploadAllocation(
 bool GuestBufferCache::injectRustAllocationFailureForTesting(
     uint32_t failpoint, std::string& error) {
     error.clear();
+    std::lock_guard<std::mutex> cacheLock(mutex_);
     std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
     if (!deviceLifetime_->alive || deviceLifetime_->rustMemoryContext == nullptr) {
         error = "guestBufferCacheRustMemoryContextUnavailableForFailureInjection";
