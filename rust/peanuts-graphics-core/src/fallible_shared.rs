@@ -109,6 +109,7 @@ mod tests {
 
     #[test]
     fn clones_share_value_and_release_exactly_once() {
+        #[derive(Debug)]
         struct DropProbe<'a>(&'a AtomicUsize);
         impl Drop for DropProbe<'_> {
             fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }

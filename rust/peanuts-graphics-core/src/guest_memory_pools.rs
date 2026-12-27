@@ -847,6 +847,15 @@ mod tests {
     }
 
     #[test]
+    fn pool_ledger_constructor_reports_host_oom_without_publishing_state() {
+        let result = GuestMemoryPools::try_new_with(
+            plan(4 * GIB),
+            |_layout| core::ptr::null_mut(),
+        );
+        assert_eq!(result.err(), Some(GuestMemoryPoolError::AllocationFailure));
+    }
+
+    #[test]
     fn application_gameplay_page_reservations_are_bounded_and_released() {
         let pools = GuestMemoryPools::new(plan(4 * GIB));
         {
