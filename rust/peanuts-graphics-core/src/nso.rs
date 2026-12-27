@@ -356,13 +356,15 @@ impl<'a> NsoArchive<'a> {
             } else {
                 memory_size
             };
-            let end = file_offset.checked_add(stored_size);
-            let memory_end = memory_offset.checked_add(memory_size);
-            if memory_end.is_none()
-                || memory_end.unwrap() > (u64::from(u32::MAX) + 1)
-                || end.is_none()
+            let Some(end) = file_offset.checked_add(stored_size) else {
+                return Err(NsoError::InvalidSegmentRange(kind));
+            };
+            let Some(memory_end) = memory_offset.checked_add(memory_size) else {
+                return Err(NsoError::InvalidSegmentRange(kind));
+            };
+            if memory_end > (u64::from(u32::MAX) + 1)
                 || (stored_size != 0
-                    && (file_offset < NSO_HEADER_SIZE as u64 || end.unwrap() > source_len))
+                    && (file_offset < NSO_HEADER_SIZE as u64 || end > source_len))
                 || (memory_size == 0 && stored_size != 0)
                 || (memory_size != 0 && stored_size == 0)
             {
