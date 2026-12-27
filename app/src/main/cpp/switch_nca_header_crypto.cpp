@@ -252,10 +252,11 @@ NcaHeaderKeyParseResult NcaHeaderKeyParser::parseProdKeys(
 
 NcaKeyAreaKeyParseResult NcaKeyAreaKeyParser::parseProdKeys(
     const uint8_t* contents, size_t size,
-    uint8_t keyIndex, uint8_t keyGeneration,
+    uint8_t keyIndex, uint8_t keyGeneration, uint8_t keyGeneration2,
     uint8_t* keyDestination, size_t keyCapacity) {
     const std::int32_t status = peanuts_nca_key_area_key_parse_prod_keys(
-        contents, size, keyIndex, keyGeneration, keyDestination, keyCapacity);
+        contents, size, keyIndex, keyGeneration, keyGeneration2,
+        keyDestination, keyCapacity);
     if (status >= static_cast<std::int32_t>(NcaKeyAreaKeyParseError::None) &&
         status <= static_cast<std::int32_t>(NcaKeyAreaKeyParseError::InvalidKeyHex)) {
         return {static_cast<NcaKeyAreaKeyParseError>(status)};
