@@ -38,8 +38,9 @@ struct NcaKeyAreaKeyParseResult {
 };
 
 // Reads only the application/ocean/system key-area access key selected by
-// the NCA key index and proper key generation. The destination is cleared on
-// entry and on every failure; unrelated prod.keys values are ignored.
+// the NCA key index and both raw NCA key-generation fields. NCA generation is
+// 1-based; header values 0 and 1 both map to prod.keys revision 00. The
+// destination is cleared on entry and on every failure.
 class NcaKeyAreaKeyParser {
 public:
     static constexpr size_t kKeyBytes = 16;
@@ -48,7 +49,7 @@ public:
 
     static NcaKeyAreaKeyParseResult parseProdKeys(
         const uint8_t* contents, size_t size,
-        uint8_t keyIndex, uint8_t keyGeneration,
+        uint8_t keyIndex, uint8_t keyGeneration, uint8_t keyGeneration2,
         uint8_t* keyDestination, size_t keyCapacity);
 };
 
