@@ -263,22 +263,30 @@ impl<'a> ParsedTicket<'a> {
 
     /// Returns the 16-byte encrypted title key for a common ticket only.
     /// The returned bytes remain untrusted until the ticket signature is verified.
-    pub fn encrypted_common_title_key(&self) -> Option<&'a [u8; TICKET_COMMON_TITLE_KEY_SIZE]> {
+    pub fn encrypted_common_title_key(
+        &self,
+    ) -> Option<&[u8; TICKET_COMMON_TITLE_KEY_SIZE]> {
         if self.title_key_type() != TicketTitleKeyType::Aes128Cbc {
             return None;
         }
-        self.encrypted_title_key_block()[..TICKET_COMMON_TITLE_KEY_SIZE]
+        let key: &[u8; TICKET_COMMON_TITLE_KEY_SIZE] = self
+            .encrypted_title_key_block
+            .get(..TICKET_COMMON_TITLE_KEY_SIZE)?
             .try_into()
-            .ok()
+            .ok()?;
+        Some(key)
     }
 
     /// Returns the complete RSA-OAEP-SHA256 encrypted title-key block for an
     /// RSA2048 ticket. It cannot be unwrapped by this parser.
     pub fn personalized_title_key_ciphertext(
         &self,
-    ) -> Option<&'a [u8; TICKET_TITLE_KEY_BLOCK_SIZE]> {
-        (self.title_key_type() == TicketTitleKeyType::Rsa2048)
-            .then(|| self.encrypted_title_key_block())
+    ) -> Option<&[u8; TICKET_TITLE_KEY_BLOCK_SIZE]> {
+        if self.title_key_type() == TicketTitleKeyType::Rsa2048 {
+            Some(&self.encrypted_title_key_block)
+        } else {
+            None
+        }
     }
 }
 
