@@ -847,6 +847,30 @@ std::int32_t peanuts_graphics_validate_submission_batch(
     const std::uint8_t* data,
     std::size_t data_bytes,
     PeanutsGraphicsBatchValidation* output) noexcept;
+
+// Direct diagnostic report emitted by Rust's GuestMemoryPools ledger.
+struct PeanutsGuestMemoryPoolDeviceDiagnosticReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t checks_requested;
+    std::uint32_t checks_passed;
+    std::uint32_t application_exhaustion_verified;
+    std::uint32_t applet_exhaustion_verified;
+    std::uint32_t system_core_exhaustion_verified;
+    std::uint32_t system_mod_asset_exhaustion_verified;
+    std::uint32_t emergency_limit_verified;
+    std::uint32_t overflow_rejected;
+    std::uint32_t allocation_failure_rollback_verified;
+    std::uint32_t concurrent_accounting_verified;
+    std::uint32_t low_memory_lease_preserved;
+    std::uint32_t reclamation_verified;
+    std::uint32_t cloned_ledger_shared;
+    std::uint32_t final_accounting_zero;
+};
+static_assert(sizeof(PeanutsGuestMemoryPoolDeviceDiagnosticReport) == 64,
+              "Rust guest-memory pool diagnostic ABI size mismatch");
+std::int32_t peanuts_guest_memory_pool_run_device_diagnostics(
+    PeanutsGuestMemoryPoolDeviceDiagnosticReport* output) noexcept;
 }
 
 static_assert(sizeof(PeanutsStaticElfLoadPlan) == 48, "Rust static ELF plan ABI mismatch");
