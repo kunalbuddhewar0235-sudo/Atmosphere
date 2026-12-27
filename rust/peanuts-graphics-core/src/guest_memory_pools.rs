@@ -551,6 +551,29 @@ mod tests {
     }
 
     #[test]
+    fn explicit_six_and_eight_gb_modes_use_distinct_application_partitions() {
+        let six = GuestMemoryPoolPlan::calculate(
+            GuestMemoryMode::SixGb,
+            Some(6 * GIB),
+            6 * GIB,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        assert_eq!(six.resolved_mode, ResolvedGuestMemoryMode::SixGb);
+        assert_eq!(six.guest_physical_limit_bytes, 6 * GIB);
+        assert_eq!(six.application_pool_bytes, APPLICATION_POOL_6GB_BYTES);
+
+        let eight = GuestMemoryPoolPlan::calculate(
+            GuestMemoryMode::EightGb,
+            Some(8 * GIB),
+            8 * GIB,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        assert_eq!(eight.resolved_mode, ResolvedGuestMemoryMode::EightGb);
+        assert_eq!(eight.guest_physical_limit_bytes, 8 * GIB);
+        assert_eq!(eight.application_pool_bytes, APPLICATION_POOL_8GB_BYTES);
+    }
+
+    #[test]
     fn host_budget_scales_application_without_exceeding_guest_mode_partition() {
         let full = plan(4 * GIB);
         let constrained = plan(512 * MIB);
