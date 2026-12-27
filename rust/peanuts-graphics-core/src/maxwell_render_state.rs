@@ -62,6 +62,15 @@ pub struct RawWindowClipState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawSurfaceClipState {
+    /// x in bits 0..16, width in bits 16..32.
+    pub horizontal: RawMethodValue,
+    /// y in bits 0..16, height in bits 16..32.
+    pub vertical: RawMethodValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RawScissorState {
     pub enable: RawMethodValue,
     pub horizontal: RawMethodValue,
@@ -82,6 +91,8 @@ pub struct MaxwellRenderStateSnapshot {
     pub viewport_pixel: RawMethodValue,
     pub viewport_scale_offset: RawMethodValue,
     pub viewport_clip_control: RawMethodValue,
+    pub surface_clip: RawSurfaceClipState,
+    pub window_origin: RawMethodValue,
 }
 
 #[repr(C)]
@@ -217,7 +228,18 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
         return true;
     }
 
+    if (0x0ff4..0x0ffc).contains(&method) {
+        let field = match method {
+            0x0ff4 => &mut state.surface_clip.horizontal,
+            0x0ff8 => &mut state.surface_clip.vertical,
+            _ => return false,
+        };
+        assign(field, value);
+        return true;
+    }
+
     let field = match method {
+        0x13ac => &mut state.window_origin,
         0x0d7c => &mut state.viewport_z_clip,
         0x1924 => &mut state.viewport_pixel,
         0x192c => &mut state.viewport_scale_offset,
