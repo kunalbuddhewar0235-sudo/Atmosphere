@@ -631,11 +631,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
        val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener))
-       val fullyVerified=parsed.optBoolean("cnmtParsed")&&
+       val fullyVerified=parsed.optBoolean("headerSignatureVerified")&&
+        parsed.optBoolean("sectionHeaderHashesVerified")&&
+        parsed.optBoolean("sectionIntegrityVerified")&&
+        parsed.optInt("sectionIntegrityFailedCount")==0&&
+        parsed.optInt("sectionIntegrityUnsupportedCount")==0&&
+        parsed.optBoolean("cnmtParsed")&&
         parsed.optBoolean("cnmtTrailingDigestVerified")&&
         parsed.optBoolean("cnmtContentCatalogVerified")&&
-        parsed.optBoolean("cnmtContentHashVerificationPassed")&&
-        parsed.optInt("sectionIntegrityFailedCount")==0
+        parsed.optBoolean("cnmtContentHashVerificationPassed")
        if(!fullyVerified){
         parsed.put("ok",false)
          .put("failureStage","cnmtVerification")
