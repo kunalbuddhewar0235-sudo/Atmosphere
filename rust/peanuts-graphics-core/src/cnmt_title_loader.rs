@@ -1,16 +1,17 @@
 //! Integrity-verified CNMT loading from an NCA-contained PFS0 archive.
 //!
-//! This path accepts only an NCA data source whose section integrity has
-//! already been verified. It bounds and reads the selected CNMT entry, checks
-//! its structural layout and retains the embedded trailer. Retail CNMT carries
-//! the development counterpart's digest, so that trailer is not self-hashed.
+//! This path accepts only a metadata-NCA data view whose production Sign1 and
+//! section integrity tree have both passed. It bounds and reads the selected
+//! CNMT entry, checks its structural layout and retains the embedded trailer.
+//! Retail CNMT carries the development counterpart's digest, so that trailer
+//! is not self-hashed.
 
 use crate::{
     cnmt::{
         parse_cnmt, CnmtContentMetaRecordFfi, CnmtContentRecordFfi, CnmtSummaryFfi,
         ParsedCnmt, CNMT_MAXIMUM_FILE_SIZE,
     },
-    nca_fs_header::NcaVerifiedDataSource,
+    nca_filesystem::AuthenticatedNcaVerifiedDataSource,
     package::{
         pfs0::{Pfs0Archive, Pfs0Error},
         ReadAt, SourceReadError,
@@ -30,10 +31,11 @@ pub enum VerifiedCnmtLoadError {
     Parse(i32),
 }
 
-/// CNMT data exposed after the containing NCA section's integrity tree and
-/// the CNMT structure have passed validation. The embedded retail digest is
-/// retained as opaque metadata: Switch production CNMT carries the value from
-/// its development counterpart, so it is not recomputed over retail bytes.
+/// CNMT data exposed only after its containing Meta NCA passed production
+/// Sign1 and its selected section passed the HierarchicalSha256 integrity tree.
+/// The embedded retail digest is retained as opaque metadata: Switch production
+/// CNMT carries the value from its development counterpart, so it is not
+/// recomputed over retail bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedCnmt {
     summary: CnmtSummaryFfi,
@@ -76,22 +78,22 @@ impl From<Pfs0Error> for VerifiedCnmtLoadError {
     }
 }
 
-/// Resolve and load a named CNMT entry from an internally verified NCA PFS0
-/// data view. The entry is capped at the parser's 16 MiB maximum, copied with
-/// fallible allocation, read through a bounded stable source, and structurally
-/// parsed. Its production trailer is retained but not self-hashed; callers must
-/// authenticate the containing NCA and verify referenced content hashes separately.
+/// Resolve and load a named CNMT entry only from a Sign1-authenticated Meta NCA
+/// view whose section integrity tree has passed. The entry is capped at the
+/// parser's 16 MiB maximum, copied with fallible allocation, read through a
+/// bounded stable source, and structurally parsed. Its production trailer is
+/// retained but not self-hashed; referenced content hashes are checked separately.
 pub fn load_verified_cnmt_from_nca_pfs0(
-    verified_data: &NcaVerifiedDataSource<'_>,
+    verified_data: &AuthenticatedNcaVerifiedDataSource<'_, '_>,
     entry_name: &str,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let pfs0 = Pfs0Archive::parse(verified_data)?;
     load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name)
 }
 
-/// Discover the unique CNMT file in a section-integrity-verified metadata-NCA
-/// PFS0 view. Retail metadata NCAs commonly name the CNMT after their title ID;
-/// callers must not assume a fixed `meta.cnmt` filename.
+/// Discover the unique CNMT file in a Sign1-authenticated, section-integrity-
+/// verified metadata-NCA PFS0 view. Retail metadata NCAs commonly name the CNMT
+/// after their title ID; callers must not assume a fixed `meta.cnmt` filename.
 pub fn load_verified_cnmt_from_nca_pfs0_auto(
     verified_data: &NcaVerifiedDataSource<'_>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
@@ -342,7 +344,9 @@ mod tests {
             false,
         )
         .unwrap();
-        load_verified_cnmt_from_nca_pfs0(&verified, entry_name)
+        let authenticated =
+            AuthenticatedNcaVerifiedDataSource::from_section_verified_for_test(&verified);
+        load_verified_cnmt_from_nca_pfs0(&authenticated, entry_name)
     }
 
     #[test]
@@ -402,8 +406,10 @@ mod tests {
         )
         .unwrap();
 
+        let authenticated =
+            AuthenticatedNcaVerifiedDataSource::from_section_verified_for_test(&verified);
         assert_eq!(
-            load_verified_cnmt_from_nca_pfs0_auto(&verified),
+            load_verified_cnmt_from_nca_pfs0_auto(&authenticated),
             Err(VerifiedCnmtLoadError::NoCnmtEntry)
         );
     }
@@ -425,8 +431,10 @@ mod tests {
         )
         .unwrap();
 
+        let authenticated =
+            AuthenticatedNcaVerifiedDataSource::from_section_verified_for_test(&verified);
         assert_eq!(
-            load_verified_cnmt_from_nca_pfs0_auto(&verified),
+            load_verified_cnmt_from_nca_pfs0_auto(&authenticated),
             Err(VerifiedCnmtLoadError::MultipleCnmtEntries)
         );
     }
@@ -448,7 +456,9 @@ mod tests {
         )
         .unwrap();
 
-        let parsed = load_verified_cnmt_from_nca_pfs0_auto(&verified).unwrap();
+        let authenticated =
+            AuthenticatedNcaVerifiedDataSource::from_section_verified_for_test(&verified);
+        let parsed = load_verified_cnmt_from_nca_pfs0_auto(&authenticated).unwrap();
         assert_eq!(parsed.summary.title_id, 0x0100_abcd_1234_0000);
         assert_eq!(parsed.summary.trailing_digest_verified, 0);
     }
