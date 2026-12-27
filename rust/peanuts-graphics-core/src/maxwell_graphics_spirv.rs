@@ -1195,7 +1195,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|decoration| {
                     (decoration.len() == 3 && decoration[1] == DECORATION_BINDING)
-                        .then_some(decoration[2])
+                        .then(|| decoration[2])
                 })
                 .collect::<Vec<_>>()
         };
