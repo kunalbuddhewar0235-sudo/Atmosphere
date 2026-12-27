@@ -1449,12 +1449,15 @@ mod android {
                     drop(self.swapchain.take());
                     drop(self.buffer_memory_backend.take());
                     drop(self.frame_sync.take());
+                    self.surface_loader.destroy_surface(self.surface, None);
+                    self.device.destroy_device(None);
                 } else {
                     // A failed wait is not proof that queue work has stopped. Do
                     // not run child Drop implementations that destroy Vulkan
                     // objects still potentially referenced by submitted commands.
                     // The manager forgets live backing wrappers and idle pool
-                    // owners; vkDestroyDevice below performs final native cleanup.
+                    // owners. Destroy VkDevice first so its children (including
+                    // the forgotten swapchain) are reclaimed before the surface.
                     if let Some(manager) = self.gpu_memory_manager.as_mut() {
                         manager.forget_backings_after_device_loss();
                     }
@@ -1468,15 +1471,13 @@ mod android {
                     if let Some(frame_sync) = self.frame_sync.take() {
                         core::mem::forget(frame_sync);
                     }
+                    self.device.destroy_device(None);
+                    self.surface_loader.destroy_surface(self.surface, None);
                 }
-
-                self.surface_loader.destroy_surface(self.surface, None);
-                self.device.destroy_device(None);
                 self.instance.destroy_instance(None);
             }
         }
-    }
-}
+    }}
 
 #[cfg(target_os = "android")]
 pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager};
