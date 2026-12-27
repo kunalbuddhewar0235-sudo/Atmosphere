@@ -7,7 +7,7 @@ This phase follows the existing Atmosphère NCA reader contract:
 - The NCA effective key generation is the maximum of the two header generation fields.
 - The NCA key-area index is limited to application (0), ocean (1), and system (2); key-area type selection is generation-major with three types per generation.
 - The corresponding user-supplied prod.keys entry is selected as `key_area_key_application_XX`, `key_area_key_ocean_XX`, or `key_area_key_system_XX`, where `XX` is the two-digit effective generation.
-- Atmosphère's NcaReader selects the AES-CTR entry at encrypted-key-area offset `2 * 16` and calls its configured GenerateAesKey callback with that 16-byte source and the selected key-area access-key type. This phase mirrors the selected source block and performs a single AES-128 block decrypt with the user-provided key-area access key.
+- Atmosphère's NcaReader selects the AES-CTR entry at encrypted-key-area offset `2 * 16` and calls `GenerateAesKey` with that 16-byte source and the selected key-area access key. Atmosphère SPL's `GenerateAesKey` first loads the access key using the fixed `KeyGenerationSource` (`89615ee05c31b6805fe58f3da24f7aa8`), then decrypts the selected NCA key-area block. The implementation therefore performs two AES-128-ECB decryptions: `derived_aes_key = AES-DEC(key_area_access_key, KeyGenerationSource)`, followed by `nca_aes_ctr_key = AES-DEC(derived_aes_key, encrypted_key_area[2])`.
 
 The parser only reads the matching key line. It rejects unsupported key indices and generations, missing/duplicate entries and malformed hex. Output buffers are cleared on entry and failure. It ignores unrelated prod.keys entries.
 
