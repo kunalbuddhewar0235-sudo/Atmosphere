@@ -9,7 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include <vapours/crypto/crypto_sha256_generator.hpp>
 
 using namespace peanuts::content;
 
@@ -92,15 +91,6 @@ std::vector<uint8_t> makePfs0(const std::vector<PfsFile>& files) {
     return output;
 }
 
-void finalizeCnmtDigest(std::vector<uint8_t>& bytes) {
-    assert(bytes.size() >= CnmtReader::kDigestSize);
-    const size_t payloadSize = bytes.size() - CnmtReader::kDigestSize;
-    ams::crypto::Sha256Generator generator{};
-    generator.Initialize();
-    generator.Update(bytes.data(), payloadSize);
-    generator.GetHash(bytes.data() + payloadSize, CnmtReader::kDigestSize);
-}
-
 std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
     // Minimal Application CNMT with its source-defined 0x10-byte extended header.
     std::vector<uint8_t> bytes(
@@ -115,7 +105,9 @@ std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
     put32(bytes, 0x08, 7);
     bytes[0x0C] = 0x80; // Application content-meta type.
     bytes[0x0D] = 1;    // Platform marker.
-    finalizeCnmtDigest(bytes);
+    // Retail CNMT carries the development counterpart's digest; use an opaque
+    // sentinel so this fixture does not accidentally self-hash retail bytes.
+    std::fill(bytes.end() - CnmtReader::kDigestSize, bytes.end(), 0xA5u);
     return bytes;
 }
 
@@ -286,9 +278,9 @@ void testAcceptsRetailCnmtWithOpaqueDevelopmentDigest() {
 void testRejectsInvalidKnownExtendedHeaderBeforePublishingCnmt() {
     auto cnmt = makeCnmt();
     // The packaged header declares an unsupported Application extended-header
-    // size; recompute the trailing digest so this reaches the extended parser.
+    // size. The retail trailer remains opaque while the structural parser
+    // forwards this header to the dedicated extended-header validator.
     put16(cnmt, 0x0E, 0x08);
-    finalizeCnmtDigest(cnmt);
     const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
     MemorySource ncaEntry(sectionBytes);
     std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
