@@ -1070,7 +1070,25 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtStatus\":" << jsonQuoteUtf8(ncaMetaNcaErrorName(cnmtExtractionResult.error))
                << ",\"cnmtEntryName\":" << jsonQuoteUtf8(cnmtExtractionResult.cnmtEntryName)
                << ",\"cnmtEntrySize\":" << cnmtExtractionResult.cnmtEntrySize
-               << ",\"cnmtTitleId\":" << jsonQuoteUtf8(hexU64(cnmtSummary.titleId))
+               << ",\"cnmtSectionDataOffsetBytes\":"
+                << cnmtExtractionResult.ncaSectionDataOffsetBytes
+                << ",\"cnmtSectionDataSizeBytes\":"
+                << cnmtExtractionResult.ncaSectionDataSizeBytes
+                << ",\"cnmtPfs0DataRegionOffsetBytes\":"
+                << cnmtExtractionResult.pfs0DataRegionOffsetBytes
+                << ",\"cnmtPfs0EntryOffsetBytes\":"
+                << cnmtExtractionResult.cnmtEntryOffsetBytes
+                << ",\"cnmtHashedPrefixBytes\":"
+                << cnmtExtractionResult.cnmtHashedPrefixBytes
+                << ",\"cnmtCalculatedSha256\":"
+                << jsonQuoteUtf8(hexBytes(
+                    cnmtExtractionResult.cnmtCalculatedDigest.data(),
+                    cnmtExtractionResult.cnmtCalculatedDigest.size()))
+                << ",\"cnmtStoredSha256\":"
+                << jsonQuoteUtf8(hexBytes(
+                    cnmtExtractionResult.cnmtStoredDigest.data(),
+                    cnmtExtractionResult.cnmtStoredDigest.size()))
+                << ",\"cnmtTitleId\":" << jsonQuoteUtf8(hexU64(cnmtSummary.titleId))
                << ",\"cnmtVersion\":" << cnmtSummary.version
                << ",\"cnmtType\":" << static_cast<unsigned>(cnmtSummary.contentMetaType)
                << ",\"cnmtContentCount\":" << cnmtSummary.contentCount
