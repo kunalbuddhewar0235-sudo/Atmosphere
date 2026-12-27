@@ -185,11 +185,13 @@ pub const NCA_CRYPTO_FFI_DECRYPTION_FAILED: i32 = -5;
 pub const MAX_NCA_CTR_FFI_READ_BYTES: usize = 1024 * 1024;
 
 fn clear_nca_ctr_key_output(output: *mut u8, output_capacity: usize) {
-    if !output.is_null() && output_capacity >= AES_BLOCK_SIZE {
-        // SAFETY: the C ABI contract requires output to be writable for the
-        // declared capacity; only the 16-byte key prefix is touched here.
+    if !output.is_null() && output_capacity != 0 {
+        // Clear any writable prefix the caller actually declared, including
+        // short buffers. The safety contract guarantees at least 16 writable
+        // bytes for a non-null output pointer, but never clear beyond the key.
+        let clear_len = output_capacity.min(AES_BLOCK_SIZE);
         unsafe {
-            core::slice::from_raw_parts_mut(output, AES_BLOCK_SIZE).zeroize();
+            core::slice::from_raw_parts_mut(output, clear_len).zeroize();
         }
     }
 }
