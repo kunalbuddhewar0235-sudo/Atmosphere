@@ -1477,7 +1477,8 @@ mod android {
                 self.instance.destroy_instance(None);
             }
         }
-    }}
+    }
+}
 
 #[cfg(target_os = "android")]
 pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager};
