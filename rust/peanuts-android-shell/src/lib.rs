@@ -145,7 +145,12 @@ fn smoke_test_sm53_fadd_batched_compute(
     // 255 FADDs: first R3=R1+R2, then 254 dependent R3+=R4..R254.
     // The executor records two command buffers once and resubmits eight batches
     // through a two-slot fence ring using persistent mapped guest state.
-    let mut program_words = Vec::with_capacity((SM53_BATCH_FADD_INSTRUCTION_COUNT / 3) * 4);
+    let word_capacity = (SM53_BATCH_FADD_INSTRUCTION_COUNT / 3)
+        .checked_mul(4)
+        .ok_or_else(|| "batched SM53 program word count overflow".to_owned())?;
+    let mut program_words = Vec::new();
+    program_words.try_reserve_exact(word_capacity)
+        .map_err(|_| "batched SM53 program word allocation failed".to_owned())?;
     for scheduler_group in 0..(SM53_BATCH_FADD_INSTRUCTION_COUNT / 3) {
         program_words.push(0xaaaa_0000_0000_0000u64);
         for slot in 0..3 {
@@ -163,10 +168,15 @@ fn smoke_test_sm53_fadd_batched_compute(
             program_words.push(raw);
         }
     }
-    let program_image: Vec<u8> = program_words
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
+    let image_bytes = program_words.len()
+        .checked_mul(core::mem::size_of::<u64>())
+        .ok_or_else(|| "batched SM53 program image size overflow".to_owned())?;
+    let mut program_image = Vec::new();
+    program_image.try_reserve_exact(image_bytes)
+        .map_err(|_| "batched SM53 program image allocation failed".to_owned())?;
+    for word in &program_words {
+        program_image.extend_from_slice(&word.to_le_bytes());
+    }
     let semantic_ir = lower_sm53_fadd_compute_program(
         &program_image,
         MaxwellSm53FAddOptions::default(),
@@ -460,9 +470,10 @@ fn prepare_native_gpu_submission(
         return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
     }
     if pending_gpu_memory_submission_serial.is_none() {
-        let mut resource_ids: Vec<u64> = bindings.iter()
-            .map(|binding| binding.allocation.resource_id)
-            .collect();
+        let mut resource_ids = Vec::new();
+        resource_ids.try_reserve_exact(bindings.len())
+            .map_err(|_| "native GPU resource-ID list allocation failed".to_owned())?;
+        resource_ids.extend(bindings.iter().map(|binding| binding.allocation.resource_id));
         resource_ids.sort_unstable();
         resource_ids.dedup();
         let serial = *next_gpu_memory_submission_serial;
