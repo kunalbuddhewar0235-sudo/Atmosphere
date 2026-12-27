@@ -6,6 +6,7 @@
 #include "switch_nca_section_integrity.h"
 #include "switch_pfs0_reader.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -41,6 +42,13 @@ struct NcaMetaNcaResult {
     CnmtExtendedMetadataSummary extendedMetadata{};
     std::string cnmtEntryName;
     uint64_t cnmtEntrySize = 0;
+    uint64_t ncaSectionDataOffsetBytes = 0;
+    uint64_t ncaSectionDataSizeBytes = 0;
+    uint64_t pfs0DataRegionOffsetBytes = 0;
+    uint64_t cnmtEntryOffsetBytes = 0;
+    size_t cnmtHashedPrefixBytes = 0;
+    std::array<uint8_t, CnmtReader::kDigestSize> cnmtCalculatedDigest{};
+    std::array<uint8_t, CnmtReader::kDigestSize> cnmtStoredDigest{};
 
     NcaMetaNcaResult() = default;
     NcaMetaNcaResult(
