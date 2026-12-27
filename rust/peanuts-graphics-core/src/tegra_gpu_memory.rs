@@ -665,6 +665,9 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         // first flush, pin, or tracker mutation. Subsequent inserts are allocation-free.
         for id in &resource_ids {
             let record = state.allocations.get_mut(id).ok_or(GpuMemoryError::StaleAllocation)?;
+            if record.release_started || !record.mapped {
+                return Err(GpuMemoryError::AllocationInUse);
+            }
             if !record.invalid_cpu_ranges.is_empty() {
                 return Err(GpuMemoryError::IncompleteUpload);
             }
@@ -1473,6 +1476,49 @@ mod tests {
         manager.complete_submission(1).unwrap();
         manager.write_cpu(allocation, 0, &[5, 4, 3, 2]).unwrap();
         manager.release(allocation).unwrap();
+    }
+
+    #[test]
+    fn release_resumes_after_cleanup_failure_without_replaying_unmap() {
+        let mut manager = manager(TestBackend::default());
+        let identity = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+
+        // Inject a stale mapping-pin count. Release unmaps successfully, then
+        // receives an error from the registry. The per-step ownership ledger
+        // must retain the backing and remember that the mapping is already gone.
+        assert_eq!(
+            manager.resource_registry.unpin_many(
+                &[identity.resource_id],
+                PIN_KIND_GPU_MAPPING,
+            ),
+            crate::resource_registry::STATUS_OK,
+        );
+        assert_eq!(
+            manager.release(identity),
+            Err(GpuMemoryError::ResourceRegistry(
+                crate::resource_registry::STATUS_PIN_NOT_HELD,
+            )),
+        );
+        assert_eq!(manager.address_space.mapping_count(), 0);
+        assert_eq!(
+            manager.native_resource_info(identity),
+            Err(GpuMemoryError::AllocationInUse),
+        );
+
+        // Restore the injected pin and retry. Teardown must continue at unpin,
+        // not call unmap a second time and strand the allocation.
+        assert_eq!(
+            manager.resource_registry.pin_many(
+                &[identity.resource_id],
+                PIN_KIND_GPU_MAPPING,
+            ),
+            crate::resource_registry::STATUS_OK,
+        );
+        manager.release(identity).unwrap();
+        assert_eq!(manager.stats().allocation_count, 0);
+        assert_eq!(manager.address_space.mapping_count(), 0);
+        assert_eq!(manager.address_space.reservation_count(), 0);
+        assert_eq!(manager.backend.allocation_count(), 0);
     }
 
     #[test]
