@@ -818,21 +818,6 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         Ok(watermark)
     }
 
-    /// Destroy all native backings during device teardown after the owner has
-    /// successfully waited for vkDeviceWaitIdle. This must run before
-    /// vkDestroyDevice; it is intentionally separate from ordinary release,
-    /// which still checks mapping and submission pins.
-    pub fn destroy_backings_after_quiescence(&mut self) {
-        let state = self.state.get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let allocations = core::mem::take(&mut state.allocations);
-        for (_, allocation) in allocations {
-            let _ = self.vram.forget(allocation.accounting_id);
-            self.backend.release(allocation.backing);
-        }
-        state.submissions.clear();
-    }
-
     /// Retire every manager-owned backing after vkDeviceWaitIdle succeeds or
     /// returns VK_ERROR_DEVICE_LOST. Both outcomes prove that submitted work no
     /// longer references these buffers; Vulkan child objects must still be
