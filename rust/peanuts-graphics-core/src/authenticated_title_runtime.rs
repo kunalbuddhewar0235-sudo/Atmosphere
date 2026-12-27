@@ -194,7 +194,7 @@ pub struct AuthenticatedTitleRuntime {
     dispatcher: GuestSvcDispatcher,
     /// Bounded per-title cache keyed by exact guest shader allocation identity
     /// and region revision. A mapping reuse or content write cannot hit stale SPIR-V.
-    guest_graphics_shader_cache: std::collections::BTreeMap<
+    guest_graphics_shader_cache: std::collections::HashMap<
         GuestGraphicsShaderCacheKey,
         std::sync::Arc<CompiledGuestGraphicsShaderPair>,
     >,
@@ -325,7 +325,7 @@ impl AuthenticatedTitleRuntime {
             loaded_program,
             thread_policy,
             dispatcher,
-            guest_graphics_shader_cache: std::collections::BTreeMap::new(),
+            guest_graphics_shader_cache: std::collections::HashMap::new(),
             released: false,
         })
     }
@@ -1103,13 +1103,19 @@ impl AuthenticatedTitleRuntime {
             });
         }
 
+        // Reserve every possible new cache entry before publishing any pair.
+        // HashMap insertion is then allocation-free and the batch remains
+        // all-or-nothing if host metadata allocation fails.
+        self.guest_graphics_shader_cache.try_reserve(shader_cache_updates.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+
         // Cache publication happens only after every draw image and staging
         // range in this batch has been validated. Entries are capped per title.
         for (key, pair) in shader_cache_updates {
             if self.guest_graphics_shader_cache.len() >= MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES
                 && !self.guest_graphics_shader_cache.contains_key(&key)
             {
-                if let Some(oldest) = self.guest_graphics_shader_cache.keys().next().copied() {
+                if let Some(oldest) = self.guest_graphics_shader_cache.keys().min().copied() {
                     self.guest_graphics_shader_cache.remove(&oldest);
                 }
             }
