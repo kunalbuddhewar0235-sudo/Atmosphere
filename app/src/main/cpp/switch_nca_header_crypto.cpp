@@ -7,6 +7,8 @@
 #include <limits>
 
 #include <vapours/crypto/crypto_sha256_generator.hpp>
+#include <vapours/crypto/crypto_aes_decryptor.hpp>
+#include <vapours/crypto/crypto_aes_ctr_encryptor_decryptor.hpp>
 
 namespace peanuts::content {
 namespace {
@@ -277,12 +279,15 @@ NcaKeyAreaDecryptResult NcaKeyAreaDecryptor::decryptAesCtrKey(
     if (keyCapacity < NcaKeyAreaKeyParser::kKeyBytes)
         return {NcaKeyAreaDecryptError::DestinationTooSmall};
 
-    // NcaReader passes encrypted_key_area + DecryptionKey_AesCtr * 16,
-    // where DecryptionKey_AesCtr is 2, to GenerateAesKey.
+    // Match Atmosphère NcaReader: GenerateAesKey receives the software
+    // AES-CTR key at encrypted_key_area + DecryptionKey_AesCtr * 16
+    // (slot 2) and unwraps that AES-128 block with the selected key-area key.
     std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> candidate{};
-    Aes128 cipher(keyAreaAccessKey);
-    cipher.decryptBlock(
-        encryptedKeyArea + kAesCtrKeyOffset, candidate.data());
+    ams::crypto::AesDecryptor128 decryptor{};
+    decryptor.Initialize(keyAreaAccessKey, keyAreaAccessKeySize);
+    decryptor.DecryptBlock(
+        candidate.data(), candidate.size(),
+        encryptedKeyArea + kAesCtrKeyOffset, candidate.size());
     std::memcpy(keyDestination, candidate.data(), candidate.size());
     secureClear(candidate.data(), candidate.size());
     return {NcaKeyAreaDecryptError::None};
@@ -302,41 +307,26 @@ NcaAesCtrDecryptResult NcaAesCtrSectionDecryptor::decryptAtOffset(
     }
     if (size == 0) return {NcaAesCtrDecryptError::None};
 
-    Aes128 cipher(key);
-    uint8_t counter[kBlockBytes]{};
-    uint8_t streamBlock[kBlockBytes]{};
-    for (size_t i = 0; i < 8; ++i) {
-        counter[i] = static_cast<uint8_t>(
-            upperIv >> ((7u - i) * 8u));
-    }
-    const uint64_t initialBlock = absoluteNcaOffset / kBlockBytes;
-    for (size_t i = 0; i < 8; ++i) {
-        counter[8u + i] = static_cast<uint8_t>(
-            initialBlock >> ((7u - i) * 8u));
+    // Atmosphère's AES-CTR implementation owns the counter arithmetic and
+    // partial-block handling. Seed the IV with [upperIv][0] and pass the
+    // absolute NCA-entry byte offset as its byte offset. This is equivalent
+    // to NcaFileSystemDriver::MakeIv(sectionOffset) followed by a section-
+    // relative read offset, while avoiding a second handwritten CTR engine.
+    std::array<uint8_t, kBlockBytes> iv{};
+    for (size_t i = 0; i < sizeof(upperIv); ++i) {
+        iv[i] = static_cast<uint8_t>(
+            upperIv >> ((sizeof(upperIv) - 1u - i) * 8u));
     }
 
-    size_t position = 0;
-    size_t streamOffset = static_cast<size_t>(
-        absoluteNcaOffset % kBlockBytes);
-    while (position < size) {
-        cipher.encryptBlock(counter, streamBlock);
-        const size_t available = kBlockBytes - streamOffset;
-        const size_t count = std::min(available, size - position);
-        for (size_t i = 0; i < count; ++i) {
-            bytes[position + i] ^= streamBlock[streamOffset + i];
-        }
-        position += count;
-        streamOffset = 0;
-
-        // Atmosphère's CTR storage adds the block number to the entire
-        // 128-bit counter in big-endian order.
-        for (size_t i = kBlockBytes; i > 0; --i) {
-            if (++counter[i - 1u] != 0) break;
-        }
-    }
-
-    secureClear(counter, sizeof(counter));
-    secureClear(streamBlock, sizeof(streamBlock));
+    ams::crypto::Aes128CtrDecryptor decryptor{};
+    decryptor.Initialize(
+        key, keySize, iv.data(), iv.size(),
+        static_cast<int64_t>(absoluteNcaOffset));
+    const size_t decryptedSize =
+        decryptor.Update(bytes, size, bytes, size);
+    secureClear(iv.data(), iv.size());
+    if (decryptedSize != size)
+        return {NcaAesCtrDecryptError::InvalidInput};
     return {NcaAesCtrDecryptError::None};
 }
 
