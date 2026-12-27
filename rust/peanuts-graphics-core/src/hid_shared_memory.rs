@@ -373,7 +373,8 @@ impl HidSharedMemory {
 
                 for npad_index in output_indices[..output_count].iter().flatten().copied() {
                     for ring in Self::npad_rings_for_index(npad_index) {
-                        let target = read_u64(&self.bytes, ring + 16) as usize;
+                        let target = read_u64(&self.bytes, ring + 16)
+                            .ok_or(HidSharedMemoryError::InvalidMapping)? as usize;
                         let entry = ring + RING_HEADER_SIZE + target * NPAD_STORAGE_SIZE;
                         memory.initialize(
                             base + entry as u64,
@@ -606,9 +607,9 @@ mod tests {
 
         assert_eq!(read_u64(&shared.bytes, ring + 8), Some(16));
         for sample in 1..=20u64 {
-            shared.write_touch_sample(&snapshot, sample);
-            assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
-            assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(15));
+            shared.write_touch_sample(&snapshot, sample).unwrap();
+            assert_eq!(read_u64(&shared.bytes, ring + 16), Some(sample % 16));
+            assert_eq!(read_u64(&shared.bytes, ring + 24), Some(sample.min(15)));
         }
 
         let storage = ring + RING_HEADER_SIZE;
@@ -625,7 +626,7 @@ mod tests {
 
         assert_eq!(read_u64(&shared.bytes, ring + 8), Some(16));
         for sample in 1..=20u64 {
-            shared.write_npad_ring(ring, &snapshot, 0, sample, true);
+            shared.write_npad_ring(ring, &snapshot, 0, sample, true).unwrap();
             assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
             assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(15));
         }
