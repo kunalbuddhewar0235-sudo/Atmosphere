@@ -709,7 +709,8 @@ fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnostic
         allocated
             && snapshot.applet_used_bytes == 1024 * 1024
             && snapshot.system_mod_asset_used_bytes == 512 * 1024
-            && snapshot.system_core_used_bytes == 256 * 1024 + 64 * 1024
+            && snapshot.system_core_used_bytes == 256 * 1024
+            && snapshot.fatal_crash_buffer_bytes == 64 * 1024
             && snapshot.application_emergency_borrowed_bytes == 8 * 1024
             && final_snapshot.application_gameplay_used_bytes == 0
             && final_snapshot.application_emergency_borrowed_bytes == 0
