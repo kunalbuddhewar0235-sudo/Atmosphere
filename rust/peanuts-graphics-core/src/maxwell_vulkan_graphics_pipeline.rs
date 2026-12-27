@@ -52,6 +52,10 @@ pub const DRAW_STAGING_ALIGNMENT_BYTES: u64 = 16;
 pub const MAX_CACHED_GRAPHICS_PIPELINES: usize = 64;
 /// Upper bound on cached translated guest `VkShaderModule`s per device.
 pub const MAX_CACHED_GUEST_SHADER_MODULES: usize = 128;
+/// Descriptor sets allocated for one recorded frame before the pool is reset.
+pub const MAX_GUEST_DESCRIPTOR_SETS_PER_FRAME: usize = 256;
+pub const MAX_GUEST_UBO_BINDINGS_PER_PIPELINE: usize =
+    crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS as usize * 2;
 
 const PIPELINE_CACHE_KEY_SCHEMA: u32 = 1;
 
@@ -63,6 +67,10 @@ pub struct GraphicsDeviceLimits {
     pub max_vertex_input_attribute_offset: u32,
     pub max_framebuffer_width: u32,
     pub max_framebuffer_height: u32,
+    pub max_per_stage_descriptor_uniform_buffers: u32,
+    pub max_descriptor_set_uniform_buffers: u32,
+    pub max_uniform_buffer_range: u32,
+    pub min_uniform_buffer_offset_alignment: u64,
     pub non_coherent_atom_size: u64,
     pub supports_uint8_index: bool,
     pub supports_triangle_fan: bool,
@@ -79,6 +87,10 @@ impl GraphicsDeviceLimits {
             max_vertex_input_attribute_offset: 2047,
             max_framebuffer_width: 4096,
             max_framebuffer_height: 4096,
+            max_per_stage_descriptor_uniform_buffers: 12,
+            max_descriptor_set_uniform_buffers: 72,
+            max_uniform_buffer_range: 65_536,
+            min_uniform_buffer_offset_alignment: 256,
             non_coherent_atom_size: 256,
             supports_uint8_index: false,
             supports_triangle_fan: true,
@@ -98,6 +110,10 @@ impl GraphicsDeviceLimits {
             max_vertex_input_attribute_offset: limits.max_vertex_input_attribute_offset,
             max_framebuffer_width: limits.max_framebuffer_width,
             max_framebuffer_height: limits.max_framebuffer_height,
+            max_per_stage_descriptor_uniform_buffers: limits.max_per_stage_descriptor_uniform_buffers,
+            max_descriptor_set_uniform_buffers: limits.max_descriptor_set_uniform_buffers,
+            max_uniform_buffer_range: limits.max_uniform_buffer_range,
+            min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment.max(1),
             non_coherent_atom_size: limits.non_coherent_atom_size.max(1),
             supports_uint8_index,
             supports_triangle_fan,
@@ -963,6 +979,8 @@ pub enum VulkanGraphicsExecutorError {
     MissingGuestShaderForDraw,
     MissingNativeResourceBinding,
     InvalidNativeResourceBinding,
+    DescriptorSetCacheFull,
+    InvalidUniformBufferDescriptor,
 }
 
 impl From<vk::Result> for VulkanGraphicsExecutorError {
@@ -1002,6 +1020,7 @@ impl Drop for OwnedCachedShaderModule {
 struct OwnedGraphicsPipeline {
     device: Arc<Device>,
     layout: vk::PipelineLayout,
+    descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline: vk::Pipeline,
 }
 
@@ -1013,6 +1032,9 @@ impl Drop for OwnedGraphicsPipeline {
             }
             if self.layout != vk::PipelineLayout::null() {
                 self.device.destroy_pipeline_layout(self.layout, None);
+            }
+            if self.descriptor_set_layout != vk::DescriptorSetLayout::null() {
+                self.device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             }
         }
     }
@@ -1169,6 +1191,8 @@ pub struct VulkanGraphicsDrawExecutor {
     device: Arc<Device>,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     non_coherent_atom_size: u64,
+    graphics_limits: GraphicsDeviceLimits,
+    descriptor_pool: vk::DescriptorPool,
     vertex_module: vk::ShaderModule,
     fragment_module: vk::ShaderModule,
     vertex_digest: [u8; 32],
@@ -1184,6 +1208,7 @@ impl VulkanGraphicsDrawExecutor {
         memory_properties: vk::PhysicalDeviceMemoryProperties,
         non_coherent_atom_size: u64,
         initial_upload_capacity: u64,
+        graphics_limits: GraphicsDeviceLimits,
     ) -> Result<Self, VulkanGraphicsExecutorError> {
         let pair = emit_bootstrap_graphics_shader_pair()?;
         let vertex_digest = spirv_digest(&pair.vertex);
@@ -1217,10 +1242,24 @@ impl VulkanGraphicsDrawExecutor {
             }
         };
 
+        let descriptor_pool = match create_guest_descriptor_pool(&device) {
+            Ok(pool) => pool,
+            Err(error) => {
+                drop(upload_buffer);
+                unsafe {
+                    device.destroy_shader_module(fragment_module, None);
+                    device.destroy_shader_module(vertex_module, None);
+                }
+                return Err(error);
+            }
+        };
+
         Ok(Self {
             device,
             memory_properties,
             non_coherent_atom_size: non_coherent_atom_size.max(1),
+            graphics_limits,
+            descriptor_pool,
             vertex_module,
             fragment_module,
             vertex_digest,
@@ -1288,13 +1327,14 @@ impl VulkanGraphicsDrawExecutor {
     fn ensure_pipeline(
         &mut self,
         plan: &VulkanDrawCommandPlan,
+        constant_buffers: Option<&BTreeMap<u32, u64>>,
         color_format: vk::Format,
         render_pass: vk::RenderPass,
         vertex_module: vk::ShaderModule,
         vertex_digest: [u8; 32],
         fragment_module: vk::ShaderModule,
         fragment_digest: [u8; 32],
-    ) -> Result<(vk::PipelineLayout, vk::Pipeline), VulkanGraphicsExecutorError> {
+    ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::DescriptorSetLayout), VulkanGraphicsExecutorError> {
         let key = compute_pipeline_cache_key(
             plan.compatibility_key,
             color_format,
@@ -1302,7 +1342,7 @@ impl VulkanGraphicsDrawExecutor {
             fragment_digest,
         );
         if let Some(existing) = self.pipelines.get(&key) {
-            return Ok((existing.layout, existing.pipeline));
+            return Ok((existing.layout, existing.pipeline, existing.descriptor_set_layout));
         }
         if self.pipelines.len() >= MAX_CACHED_GRAPHICS_PIPELINES {
             return Err(VulkanGraphicsExecutorError::PipelineCacheFull);
@@ -1345,9 +1385,59 @@ impl VulkanGraphicsDrawExecutor {
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
-        let layout = unsafe {
-            self.device
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)?
+        let descriptor_set_layout = if let Some(bindings) = constant_buffers.filter(|map| !map.is_empty()) {
+            if bindings.len() > self.graphics_limits.max_descriptor_set_uniform_buffers as usize {
+                return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+            }
+            let mut stage_counts = [0u32; 2];
+            let mut layout_bindings = Vec::new();
+            layout_bindings.try_reserve_exact(bindings.len())
+                .map_err(|_| VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+            for (&binding, &range) in bindings {
+                let (stage_index, stage_flags) = if binding < u32::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS) {
+                    (0usize, vk::ShaderStageFlags::VERTEX)
+                } else if binding < (u32::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS) * 2) {
+                    (1usize, vk::ShaderStageFlags::FRAGMENT)
+                } else {
+                    return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+                };
+                stage_counts[stage_index] = stage_counts[stage_index].checked_add(1)
+                    .ok_or(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+                if stage_counts[stage_index] > self.graphics_limits.max_per_stage_descriptor_uniform_buffers
+                    || range == 0
+                    || range > u64::from(self.graphics_limits.max_uniform_buffer_range)
+                {
+                    return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+                }
+                layout_bindings.push(
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(binding)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(stage_flags),
+                );
+            }
+            let info = vk::DescriptorSetLayoutCreateInfo::default()
+                .bindings(&layout_bindings);
+            unsafe { self.device.create_descriptor_set_layout(&info, None)? }
+        } else {
+            vk::DescriptorSetLayout::null()
+        };
+
+        let set_layouts = [descriptor_set_layout];
+        let layout_info = if descriptor_set_layout == vk::DescriptorSetLayout::null() {
+            vk::PipelineLayoutCreateInfo::default()
+        } else {
+            vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts)
+        };
+        let layout = match unsafe { self.device.create_pipeline_layout(&layout_info, None) } {
+            Ok(layout) => layout,
+            Err(error) => {
+                if descriptor_set_layout != vk::DescriptorSetLayout::null() {
+                    unsafe { self.device.destroy_descriptor_set_layout(descriptor_set_layout, None); }
+                }
+                return Err(error.into());
+            }
         };
         let pipeline_info = [vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
@@ -1367,7 +1457,12 @@ impl VulkanGraphicsDrawExecutor {
         } {
             Ok(mut created) => created.remove(0),
             Err((_, error)) => {
-                unsafe { self.device.destroy_pipeline_layout(layout, None); }
+                unsafe {
+                    self.device.destroy_pipeline_layout(layout, None);
+                    if descriptor_set_layout != vk::DescriptorSetLayout::null() {
+                        self.device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                    }
+                }
                 return Err(error.into());
             }
         };
@@ -1376,10 +1471,11 @@ impl VulkanGraphicsDrawExecutor {
             OwnedGraphicsPipeline {
                 device: Arc::clone(&self.device),
                 layout,
+                descriptor_set_layout,
                 pipeline,
             },
         );
-        Ok((layout, pipeline))
+        Ok((layout, pipeline, descriptor_set_layout))
     }
 
     fn ensure_upload_capacity(&mut self, required: u64) -> Result<(), VulkanGraphicsExecutorError> {
