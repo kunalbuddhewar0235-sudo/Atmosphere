@@ -7,7 +7,10 @@
 //! Maxwell's IOVA command helpers.
 
 pub const MAXWELL_SHADER_STAGE_SLOTS: usize = 6;
+/// B197 exposes five independent graphics shader stages with constant buffers.
 pub const MAXWELL_SHADER_CONSTANT_BUFFER_STAGES: usize = 5;
+/// GM20B exposes eighteen addressable constant-buffer banks per shader stage.
+pub const MAXWELL_CONSTANT_BUFFER_BANKS: usize = 18;
 pub const MAXWELL_SHADER_CONSTANT_BUFFER_DATA_WORDS: usize = 16;
 
 pub const APPLY_UNHANDLED: i32 = 0;
@@ -16,6 +19,7 @@ pub const APPLY_INVALID_POINTER: i32 = -1;
 pub const APPLY_INVALID_METHOD_WRITE: i32 = -2;
 pub const APPLY_INVALID_ADDRESS: i32 = -3;
 pub const APPLY_INVALID_STAGE_ID: i32 = -4;
+pub const APPLY_INVALID_CONSTANT_BUFFER_INDEX: i32 = -5;
 
 const SET_PROGRAM_REGION: u16 = 0x1608;
 const SET_PROGRAM: u16 = 0x2000;
@@ -91,6 +95,31 @@ impl MaxwellConstantBufferBinding {
     }
 }
 
+/// Snapshot of one shader-stage constant-buffer bank after a BIND_GROUP write.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaxwellShaderConstantBuffer {
+    pub address: u64,
+    pub size: u32,
+    pub enabled: bool,
+    pub address_valid: bool,
+    pub size_valid: bool,
+}
+
+impl MaxwellShaderConstantBuffer {
+    /// A bank is usable only when both address halves and its size were written
+    /// before the bind and the complete range fits the 40-bit GM20B GPU VA.
+    pub const fn usable(&self) -> bool {
+        self.enabled
+            && self.address_valid
+            && self.size_valid
+            && self.address != 0
+            && self.size != 0
+            && self.address <= MAX_GUEST_GPU_VA
+            && self.address + self.size as u64 <= MAX_GUEST_GPU_VA + 1
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellConstbufUploadState {
@@ -110,7 +139,12 @@ pub struct MaxwellConstbufUploadState {
 pub struct MaxwellShaderSubchannelState {
     pub program_region: MaxwellShaderProgramRegion,
     pub stages: [MaxwellShaderStageBinding; MAXWELL_SHADER_STAGE_SLOTS],
+    /// Current BIND_GROUP selector registers, one per graphics shader stage.
     pub constant_buffers: [MaxwellConstantBufferBinding; MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
+    /// Address/size snapshots indexed by [shader stage][shader c-buffer bank].
+    /// Later selector writes do not retroactively alter an existing binding.
+    pub bound_constant_buffers: [[MaxwellShaderConstantBuffer; MAXWELL_CONSTANT_BUFFER_BANKS];
+        MAXWELL_SHADER_CONSTANT_BUFFER_STAGES],
     pub constbuf_upload: MaxwellConstbufUploadState,
 }
 
@@ -208,9 +242,28 @@ pub(crate) fn apply_one(
         let slot = usize::from(relative / BIND_STRIDE);
         let field = relative % BIND_STRIDE;
         if field != 0x10 { return APPLY_UNHANDLED; }
+        if slot >= MAXWELL_SHADER_CONSTANT_BUFFER_STAGES {
+            return APPLY_UNHANDLED;
+        }
+        let index = ((value >> 4) & 0x1f) as usize;
+        if index >= MAXWELL_CONSTANT_BUFFER_BANKS {
+            return APPLY_INVALID_CONSTANT_BUFFER_INDEX;
+        }
         let Some(binding) = s.constant_buffers.get_mut(slot) else { return APPLY_UNHANDLED; };
         binding.raw_config = value;
         binding.valid = true;
+        let enabled = binding.enabled();
+
+        // BIND_GROUP_CONSTANT_BUFFER snapshots the current CB_ADDRESS/CB_SIZE
+        // into the specified stage's shader-visible constant-buffer bank.
+        let upload = s.constbuf_upload;
+        s.bound_constant_buffers[slot][index] = MaxwellShaderConstantBuffer {
+            address: upload.selector_address,
+            size: upload.selector_size,
+            enabled,
+            address_valid: upload.selector_upper_valid && upload.selector_lower_valid,
+            size_valid: upload.selector_size_valid,
+        };
         return APPLY_RECOGNIZED;
     }
 
@@ -254,10 +307,12 @@ pub(crate) fn apply_one(
 pub const fn abi_self_check() -> bool {
     MAXWELL_SHADER_STAGE_SLOTS == 6
         && MAXWELL_SHADER_CONSTANT_BUFFER_STAGES == 5
+        && MAXWELL_CONSTANT_BUFFER_BANKS == 18
         && MAXWELL_SHADER_CONSTANT_BUFFER_DATA_WORDS == 16
         && core::mem::size_of::<MaxwellShaderProgramRegion>() == 16
         && core::mem::size_of::<MaxwellShaderStageBinding>() == 16
         && core::mem::size_of::<MaxwellConstantBufferBinding>() == 8
+        && core::mem::size_of::<MaxwellShaderConstantBuffer>() == 16
         && core::mem::size_of::<MaxwellConstbufUploadState>() == 96
 }
 
@@ -301,22 +356,82 @@ mod tests {
     }
 
     #[test]
-    fn captures_constant_buffer_stage_binding_and_upload_words() {
+    fn binds_constant_buffer_address_and_size_into_stage_specific_bank() {
         let mut state = MaxwellShaderStateCapture::default();
-        let binding_method = BIND + 4 * BIND_STRIDE + 0x10;
-        assert_eq!(apply_one(&mut state, 0, binding_method, 1 | (17 << 4)), APPLY_RECOGNIZED);
-        assert!(state.subchannels[0].constant_buffers[4].enabled());
-        assert_eq!(state.subchannels[0].constant_buffers[4].index(), 17);
-        apply_one(&mut state, 0, CONSTBUF_SELECTOR_SIZE, 64);
-        apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS, 0x1);
-        apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS + 4, 0x2000);
+        // The selector is set first; BIND snapshots it into the bank.
+        assert_eq!(apply_one(&mut state, 0, CONSTBUF_SELECTOR_SIZE, 0x100), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS, 0x1), APPLY_RECOGNIZED);
+        assert_eq!(apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS + 4, 0x2000), APPLY_RECOGNIZED);
+
+        let fragment_bind_method = BIND + 4 * BIND_STRIDE + 0x10;
+        assert_eq!(
+            apply_one(&mut state, 0, fragment_bind_method, 1 | (17 << 4)),
+            APPLY_RECOGNIZED
+        );
+        let subchannel = &state.subchannels[0];
+        assert!(subchannel.constant_buffers[4].enabled());
+        assert_eq!(subchannel.constant_buffers[4].index(), 17);
+        let fragment_bank = subchannel.bound_constant_buffers[4][17];
+        assert!(fragment_bank.usable());
+        assert_eq!(fragment_bank.address, 0x1_0000_2000);
+        assert_eq!(fragment_bank.size, 0x100);
+
+        // The same bank index is maintained independently for the vertex stage.
+        assert_eq!(
+            apply_one(&mut state, 0, BIND + 0x10, 1 | (17 << 4)),
+            APPLY_RECOGNIZED
+        );
+        assert_eq!(state.subchannels[0].bound_constant_buffers[0][17], fragment_bank);
+
+        // Changing the selector later must not alter the already-bound snapshot.
+        assert_eq!(
+            apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS + 4, 0x9000),
+            APPLY_RECOGNIZED
+        );
+        assert_eq!(
+            state.subchannels[0].bound_constant_buffers[4][17].address,
+            0x1_0000_2000
+        );
+
         apply_one(&mut state, 0, LOAD_CONSTBUF_OFFSET, 16);
         apply_one(&mut state, 0, LOAD_CONSTBUF_DATA + 4, 0xdead_beef);
         let upload = state.subchannels[0].constbuf_upload;
-        assert_eq!(upload.selector_size, 64);
-        assert_eq!(upload.selector_address, 0x1_0000_2000);
+        assert_eq!(upload.selector_size, 0x100);
+        assert_eq!(upload.selector_address, 0x1_0000_9000);
         assert_eq!(upload.load_offset, 16);
         assert_eq!(upload.data[1], 0xdead_beef);
         assert_eq!(upload.data_valid_mask, 2);
+    }
+
+    #[test]
+    fn rejects_constant_buffer_bank_out_of_range_without_publishing_binding() {
+        let mut state = MaxwellShaderStateCapture::default();
+        apply_one(&mut state, 0, CONSTBUF_SELECTOR_SIZE, 64);
+        apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS, 0x1);
+        apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS + 4, 0x2000);
+
+        let method = BIND + 2 * BIND_STRIDE + 0x10;
+        assert_eq!(
+            apply_one(&mut state, 0, method, 1 | (18 << 4)),
+            APPLY_INVALID_CONSTANT_BUFFER_INDEX
+        );
+        assert!(!state.subchannels[0].constant_buffers[2].valid);
+        assert!(!state.subchannels[0].bound_constant_buffers[2][0].enabled);
+    }
+
+    #[test]
+    fn disabling_constant_buffer_bank_marks_its_snapshot_unusable() {
+        let mut state = MaxwellShaderStateCapture::default();
+        apply_one(&mut state, 0, CONSTBUF_SELECTOR_SIZE, 64);
+        apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS, 0x1);
+        apply_one(&mut state, 0, CONSTBUF_SELECTOR_ADDRESS + 4, 0x2000);
+
+        let method = BIND + BIND_STRIDE + 0x10;
+        assert_eq!(apply_one(&mut state, 0, method, 1 | (3 << 4)), APPLY_RECOGNIZED);
+        assert!(state.subchannels[0].bound_constant_buffers[1][3].usable());
+        assert_eq!(apply_one(&mut state, 0, method, 3 << 4), APPLY_RECOGNIZED);
+        let disabled = state.subchannels[0].bound_constant_buffers[1][3];
+        assert!(!disabled.enabled);
+        assert!(!disabled.usable());
     }
 }
