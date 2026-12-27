@@ -3,7 +3,7 @@
 use peanuts_memory::{GuestMemory, MemoryError, Permissions};
 
 /// Architectural integer and control state for one AArch64 guest thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct A64State {
     /// X0..X30 general-purpose registers.
     pub x: [u64; 31],
@@ -13,12 +13,6 @@ pub struct A64State {
     pub pc: u64,
     /// NZCV and modeled PSTATE bits.
     pub pstate: u32,
-}
-
-impl Default for A64State {
-    fn default() -> Self {
-        Self { x: [0; 31], sp: 0, pc: 0, pstate: 0 }
-    }
 }
 
 /// CPU execution termination reason.
