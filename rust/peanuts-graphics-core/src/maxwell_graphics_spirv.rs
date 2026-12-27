@@ -17,7 +17,7 @@
 
 use crate::maxwell_gm20b_graphics::{
     Gm20bAttrTarget, Gm20bFloatSrc, Gm20bGraphicsIr, Gm20bGraphicsOp, Gm20bIpaMode, Gm20bOperand,
-    MAXWELL_RZ,
+    MAXWELL_CBUF_BANKS, MAXWELL_RZ,
 };
 use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
@@ -428,7 +428,12 @@ impl Gm20bSpirvBuilder {
         Ok(id)
     }
 
-    fn declare_cbuf(&mut self, index: u8, vec4_len: u32) -> Result<(), SpirvEmitError> {
+    fn declare_cbuf(
+        &mut self,
+        index: u8,
+        descriptor_binding: u32,
+        vec4_len: u32,
+    ) -> Result<(), SpirvEmitError> {
         let struct_ty = if let Some(&existing) = self.cbuf_struct_types.get(&vec4_len) {
             existing
         } else {
@@ -452,7 +457,7 @@ impl Gm20bSpirvBuilder {
         let var = self.alloc()?;
         emit(&mut self.globals, OP_VARIABLE, &[ptr_struct, var, STORAGE_CLASS_UNIFORM]);
         emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_DESCRIPTOR_SET, 0]);
-        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_BINDING, u32::from(index)]);
+        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_BINDING, descriptor_binding]);
         self.cbuf_vars.insert(index, var);
         Ok(())
     }
@@ -559,9 +564,18 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     let main_fn = b.alloc()?;
     let entry_label = b.alloc()?;
 
-    // Pre-declare constant buffer uniform blocks (set = 0, binding = bank).
+    // Vertex and fragment shaders use separate descriptor binding ranges.
+    // A guest c1 in the fragment stage is not the vertex stage's c1.
+    let descriptor_binding_base = match ir.stage {
+        ShaderStage::Vertex => 0,
+        ShaderStage::Fragment => u32::from(MAXWELL_CBUF_BANKS),
+        _ => return Err(SpirvEmitError::UnsupportedStage(ir.stage)),
+    };
     for (&cb_idx, cb_info) in &ir.constant_buffers {
-        b.declare_cbuf(cb_idx, cb_info.min_vec4_len)?;
+        let descriptor_binding = descriptor_binding_base
+            .checked_add(u32::from(cb_idx))
+            .ok_or(SpirvEmitError::TooManyIds)?;
+        b.declare_cbuf(cb_idx, descriptor_binding, cb_info.min_vec4_len)?;
     }
 
     // Declare stage inputs/outputs and pre-load vector inputs once.
