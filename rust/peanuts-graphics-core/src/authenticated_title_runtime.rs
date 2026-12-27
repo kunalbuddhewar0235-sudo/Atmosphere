@@ -1109,8 +1109,15 @@ impl AuthenticatedTitleRuntime {
         self.guest_graphics_shader_cache.try_reserve(shader_cache_updates.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
-        // Cache publication happens only after every draw image and staging
-        // range in this batch has been validated. Entries are capped per title.
+        // Both queues are transferred with one process-record lookup and one
+        // exclusive coordinator borrow. If token validation fails, neither
+        // queue has been consumed and no shader-cache update is published.
+        let (_drained_events, submission_ids) = self.coordinator
+            .take_pending_maxwell_gpu_work(&self.token)
+            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
+
+        // No fallible operation remains after queue transfer. Cache publication
+        // is now allocation-free because capacity was reserved above.
         for (key, pair) in shader_cache_updates {
             if self.guest_graphics_shader_cache.len() >= MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES
                 && !self.guest_graphics_shader_cache.contains_key(&key)
@@ -1121,17 +1128,6 @@ impl AuthenticatedTitleRuntime {
             }
             self.guest_graphics_shader_cache.insert(key, pair);
         }
-
-        // All descriptions, plans, and generation/revision-checked copies
-        // succeeded — now drain both queues atomically.
-        let _ = self
-            .coordinator
-            .take_maxwell_draw_events(&self.token)
-            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
-        let submission_ids = self
-            .coordinator
-            .take_pending_gpu_submission_ids(&self.token)
-            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
 
         Ok(Some(PendingGpuDrawBatch {
             batch: StagedGraphicsDrawBatch {
