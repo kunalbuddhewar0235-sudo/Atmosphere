@@ -479,6 +479,12 @@ fn record_diagnostic(report: &mut GuestMemoryPoolDeviceDiagnosticReport, passed:
     }
 }
 
+/// Validate the stable diagnostic report layout used by the Android C ABI.
+pub fn abi_self_check() -> bool {
+    core::mem::size_of::<GuestMemoryPoolDeviceDiagnosticReport>() == 64
+        && core::mem::align_of::<GuestMemoryPoolDeviceDiagnosticReport>() == 4
+}
+
 fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnosticReport {
     const ABI_VERSION: u32 = 1;
     const APPLICATION_TEST_BYTES: u64 = 112 * 1024;
@@ -489,10 +495,6 @@ fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnostic
     let pools = GuestMemoryPools::new(diagnostic_plan(APPLICATION_TEST_BYTES));
 
     let application = pools.reserve_application_page(APPLICATION_TEST_BYTES);
-    let applet = pools.allocate_applet_buffer(APPLET_GAMEPLAY_DEFAULT_BYTES);
-    let system_core = pools.borrow_system_temporary(SYSTEM_CORE_DISCIPLINE_BYTES);
-    let system_mod = pools.allocate_system_mod_asset_buffer(SYSTEM_MOD_ASSET_HEAP_BYTES);
-    let emergency = pools.borrow_application_emergency(16 * 1024);
 
     let application_ok = match application {
         Ok(lease) => {
@@ -509,7 +511,7 @@ fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnostic
     report.application_exhaustion_verified =
         record_diagnostic(&mut report, application_ok);
 
-    let applet_ok = match applet {
+    let applet_ok = match pools.allocate_applet_buffer(APPLET_GAMEPLAY_DEFAULT_BYTES) {
         Ok(buffer) => {
             let exhausted = matches!(
                 pools.allocate_applet_buffer(1),
@@ -524,7 +526,7 @@ fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnostic
     };
     report.applet_exhaustion_verified = record_diagnostic(&mut report, applet_ok);
 
-    let system_core_ok = match system_core {
+    let system_core_ok = match pools.borrow_system_temporary(SYSTEM_CORE_DISCIPLINE_BYTES) {
         Ok(buffer) => {
             let exhausted = matches!(
                 pools.borrow_system_temporary(1),
@@ -540,7 +542,7 @@ fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnostic
     report.system_core_exhaustion_verified =
         record_diagnostic(&mut report, system_core_ok);
 
-    let system_mod_ok = match system_mod {
+    let system_mod_ok = match pools.allocate_system_mod_asset_buffer(SYSTEM_MOD_ASSET_HEAP_BYTES) {
         Ok(buffer) => {
             let exhausted = matches!(
                 pools.allocate_system_mod_asset_buffer(1),
@@ -556,7 +558,7 @@ fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnostic
     report.system_mod_asset_exhaustion_verified =
         record_diagnostic(&mut report, system_mod_ok);
 
-    let emergency_ok = match emergency {
+    let emergency_ok = match pools.borrow_application_emergency(16 * 1024) {
         Ok(buffer) => {
             let rejected = matches!(
                 pools.borrow_application_emergency(1),
@@ -963,5 +965,28 @@ mod tests {
         );
         drop(crash);
         assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn injected_host_allocation_failure_rolls_back_pool_reservation() {
+        let pools = GuestMemoryPools::new(plan(4 * GIB));
+        let before = pools.snapshot();
+        let result = PoolBuffer::try_new_with(
+            &pools.ledger,
+            AllocationClass::ApplicationGameplay,
+            4096,
+            |_size| Err(GuestMemoryPoolError::AllocationFailure),
+        );
+        assert_eq!(result.err(), Some(GuestMemoryPoolError::AllocationFailure));
+        assert_eq!(pools.snapshot(), before);
+    }
+
+    #[test]
+    fn guest_memory_pool_device_diagnostics_cover_every_required_invariant() {
+        let report = run_guest_memory_pool_device_diagnostics();
+        assert_eq!(report.status, 0);
+        assert_eq!(report.checks_requested, 12);
+        assert_eq!(report.checks_passed, 12);
+        assert!(abi_self_check());
     }
 }
