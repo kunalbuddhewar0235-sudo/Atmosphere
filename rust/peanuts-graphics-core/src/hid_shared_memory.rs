@@ -310,9 +310,9 @@ impl HidSharedMemory {
         let publish_touch = self.touch_active || self.touch_clear_pending;
         if publish_touch {
             if self.touch_clear_pending && !self.touch_active {
-                self.write_touch_sample(&HidInputSnapshot::default(), sample_number);
+                self.write_touch_sample(&HidInputSnapshot::default(), sample_number)?;
             } else {
-                self.write_touch_sample(snapshot, sample_number);
+                self.write_touch_sample(snapshot, sample_number)?;
             }
         }
         let publish_npad = self.npad_active || self.dirty;
@@ -330,7 +330,7 @@ impl HidSharedMemory {
                     &HidInputSnapshot::default(),
                     sample_number,
                     false,
-                );
+                )?;
             }
             if publish_current_npad {
                 self.write_npad_sample_for_index(
@@ -338,14 +338,15 @@ impl HidSharedMemory {
                     snapshot,
                     sample_number,
                     self.npad_active,
-                );
+                )?;
             }
         }
 
         for &base in &self.mapped_bases[..self.mapped_count] {
             if publish_touch {
                 let ring = HID_TOUCH_RING_OFFSET;
-                let target = read_u64(&self.bytes, ring + 16) as usize;
+                let target = read_u64(&self.bytes, ring + 16)
+                    .ok_or(HidSharedMemoryError::InvalidMapping)? as usize;
                 let entry = ring + RING_HEADER_SIZE + target * TOUCH_STORAGE_SIZE;
                 memory.initialize(
                     base + entry as u64,
@@ -402,10 +403,16 @@ impl HidSharedMemory {
         Ok(true)
     }
 
-    fn write_touch_sample(&mut self, snapshot: &HidInputSnapshot, sample_number: u64) {
+    fn write_touch_sample(
+        &mut self,
+        snapshot: &HidInputSnapshot,
+        sample_number: u64,
+    ) -> Result<(), HidSharedMemoryError> {
         let ring = HID_TOUCH_RING_OFFSET;
-        let index = read_u64(&self.bytes, ring + 16);
-        let count = read_u64(&self.bytes, ring + 24);
+        let index = read_u64(&self.bytes, ring + 16)
+            .ok_or(HidSharedMemoryError::InvalidMapping)?;
+        let count = read_u64(&self.bytes, ring + 24)
+            .ok_or(HidSharedMemoryError::InvalidMapping)?;
         let target = (index + 1) % RING_CAPACITY;
         let storage = ring + RING_HEADER_SIZE + target as usize * TOUCH_STORAGE_SIZE;
 
@@ -448,6 +455,7 @@ impl HidSharedMemory {
 
         write_u64(&mut self.bytes, ring + 16, target);
         write_u64(&mut self.bytes, ring + 24, count.saturating_add(1).min(RING_CAPACITY - 1));
+        Ok(())
     }
 
     fn write_npad_sample_for_index(
@@ -456,7 +464,7 @@ impl HidSharedMemory {
         snapshot: &HidInputSnapshot,
         sample_number: u64,
         connected: bool,
-    ) {
+    ) -> Result<(), HidSharedMemoryError> {
         let mut buttons = snapshot.buttons;
         if snapshot.left_trigger > 16383 {
             buttons |= BUTTON_ZL;
@@ -476,14 +484,15 @@ impl HidSharedMemory {
         let full_key_ring = Self::npad_full_key_ring_for_index(npad_index);
         let system_ext_ring = Self::npad_system_ext_ring_for_index(npad_index);
         let npad_base = Self::npad_base_for_index(npad_index);
-        self.write_npad_ring(full_key_ring, snapshot, buttons, sample_number, connected);
-        self.write_npad_ring(system_ext_ring, snapshot, buttons, sample_number, connected);
+        self.write_npad_ring(full_key_ring, snapshot, buttons, sample_number, connected)?;
+        self.write_npad_ring(system_ext_ring, snapshot, buttons, sample_number, connected)?;
 
         write_u32(
             &mut self.bytes,
             npad_base,
             if connected { NPAD_STYLE_FULL_KEY } else { 0 },
         );
+        Ok(())
     }
 
     fn write_npad_ring(
@@ -493,9 +502,11 @@ impl HidSharedMemory {
         buttons: u64,
         sample_number: u64,
         connected: bool,
-    ) {
-        let index = read_u64(&self.bytes, ring + 16);
-        let count = read_u64(&self.bytes, ring + 24);
+    ) -> Result<(), HidSharedMemoryError> {
+        let index = read_u64(&self.bytes, ring + 16)
+            .ok_or(HidSharedMemoryError::InvalidMapping)?;
+        let count = read_u64(&self.bytes, ring + 24)
+            .ok_or(HidSharedMemoryError::InvalidMapping)?;
         let target = (index + 1) % RING_CAPACITY;
         let storage = ring + RING_HEADER_SIZE + target as usize * NPAD_STORAGE_SIZE;
         let state = storage + 8;
@@ -516,6 +527,7 @@ impl HidSharedMemory {
 
         write_u64(&mut self.bytes, ring + 16, target);
         write_u64(&mut self.bytes, ring + 24, count.saturating_add(1).min(RING_CAPACITY - 1));
+        Ok(())
     }
 
     pub fn reset(&mut self) {
@@ -560,8 +572,12 @@ impl HidSharedMemory {
     }
 }
 
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let source = bytes.get(offset..end)?;
+    let mut value = [0u8; 8];
+    value.copy_from_slice(source);
+    Some(u64::from_le_bytes(value))
 }
 
 fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
@@ -588,7 +604,7 @@ mod tests {
         let ring = HID_TOUCH_RING_OFFSET;
         let snapshot = HidInputSnapshot::default();
 
-        assert_eq!(read_u64(&shared.bytes, ring + 8), 16);
+        assert_eq!(read_u64(&shared.bytes, ring + 8), Some(16));
         for sample in 1..=20u64 {
             shared.write_touch_sample(&snapshot, sample);
             assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
@@ -596,9 +612,9 @@ mod tests {
         }
 
         let storage = ring + RING_HEADER_SIZE;
-        assert_eq!(read_u64(&shared.bytes, storage), 16);
-        assert_eq!(read_u64(&shared.bytes, storage + 4 * TOUCH_STORAGE_SIZE), 20);
-        assert_eq!(read_u64(&shared.bytes, storage + 16 * TOUCH_STORAGE_SIZE), 0);
+        assert_eq!(read_u64(&shared.bytes, storage), Some(16));
+        assert_eq!(read_u64(&shared.bytes, storage + 4 * TOUCH_STORAGE_SIZE), Some(20));
+        assert_eq!(read_u64(&shared.bytes, storage + 16 * TOUCH_STORAGE_SIZE), Some(0));
     }
 
     #[test]
@@ -607,7 +623,7 @@ mod tests {
         let ring = HID_NPAD_FULL_KEY_RING_OFFSET;
         let snapshot = HidInputSnapshot::default();
 
-        assert_eq!(read_u64(&shared.bytes, ring + 8), 16);
+        assert_eq!(read_u64(&shared.bytes, ring + 8), Some(16));
         for sample in 1..=20u64 {
             shared.write_npad_ring(ring, &snapshot, 0, sample, true);
             assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
@@ -615,9 +631,9 @@ mod tests {
         }
 
         let storage = ring + RING_HEADER_SIZE;
-        assert_eq!(read_u64(&shared.bytes, storage), 16);
-        assert_eq!(read_u64(&shared.bytes, storage + 4 * NPAD_STORAGE_SIZE), 20);
-        assert_eq!(read_u64(&shared.bytes, storage + 16 * NPAD_STORAGE_SIZE), 0);
+        assert_eq!(read_u64(&shared.bytes, storage), Some(16));
+        assert_eq!(read_u64(&shared.bytes, storage + 4 * NPAD_STORAGE_SIZE), Some(20));
+        assert_eq!(read_u64(&shared.bytes, storage + 16 * NPAD_STORAGE_SIZE), Some(0));
     }
 
     #[test]
