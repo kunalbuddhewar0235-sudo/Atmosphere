@@ -245,11 +245,12 @@ mod tests {
     };
 
     fn test_key() -> SecretKey16 {
-        // FIPS-197 AES-128 vector: decrypting this block under key 00..0f
-        // yields the 16-byte test section key 00 11 22 ... ff.
+        // OpenSSL reference for Atmosphère GenerateAesKey using access
+        // key 00..0f: the key-generation source is first unwrapped, then this
+        // encrypted AES-CTR slot yields section key 00 11 22 ... ff.
         const ENCRYPTED_BLOCK: [u8; 16] = [
-            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
-            0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a,
+            0xf0, 0x82, 0x7b, 0x20, 0x5a, 0xe9, 0xcc, 0xf0,
+            0x1b, 0x82, 0xca, 0xdd, 0xf2, 0x18, 0x69, 0x48,
         ];
         let access_key: [u8; 16] = core::array::from_fn(|index| index as u8);
         let mut encrypted_key_area = [0u8; ENCRYPTED_KEY_AREA_SIZE];
