@@ -85,6 +85,7 @@ jobs:
             app/src/test/cpp/switch_cnmt_digest_verifier_test.cpp \
             app/src/main/cpp/switch_cnmt_digest_verifier.cpp \
             libraries/libvapours/source/crypto/impl/crypto_sha256_impl.arch.generic.cpp \
+            libraries/libvapours/source/crypto/crypto_memory_clear.cpp \
             rust/peanuts-graphics-core/target/debug/libpeanuts_graphics_core.a \
             -ldl -lpthread -lm \
             -o /tmp/switch_cnmt_digest_verifier_test
