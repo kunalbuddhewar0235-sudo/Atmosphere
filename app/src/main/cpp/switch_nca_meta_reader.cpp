@@ -83,7 +83,8 @@ NcaMetaNcaResult NcaMetaNcaReader::extractCnmt(
     NcaSectionReadAt plaintextReadAt, void* readContext,
     CnmtSummary& summary,
     std::vector<CnmtContentRecord>& contents,
-    std::vector<CnmtContentMetaRecord>& contentMeta) {
+    std::vector<CnmtContentMetaRecord>& contentMeta,
+    CnmtDigestPolicy digestPolicy) {
     summary = {};
     contents.clear();
     contentMeta.clear();
@@ -183,11 +184,28 @@ NcaMetaNcaResult NcaMetaNcaReader::extractCnmt(
     result.cnmtHashedPrefixBytes = digestResult.hashedBytes;
     result.cnmtCalculatedDigest = digestResult.calculatedDigest;
     result.cnmtStoredDigest = digestResult.storedDigest;
-    if (!digestResult.ok()) {
-        result.error = NcaMetaNcaError::CnmtDigestMismatch;
+    if (digestResult.ok()) {
+        result.cnmtDigestStatus = CnmtDigestStatus::Verified;
+        parsedSummary.trailingDigestVerified = true;
+    } else if (digestResult.error == CnmtDigestError::DigestMismatch) {
+        if (digestPolicy ==
+            CnmtDigestPolicy::AllowProductionInheritedDevelopmentDigest) {
+            // Switch production CNMT retains the digest from its development
+            // counterpart. The enclosing production NCA Sign1 and verified
+            // HierarchicalSha256 section authenticate these exact CNMT bytes.
+            // Keep trailingDigestVerified false: no local digest match occurred.
+            result.cnmtDigestStatus =
+                CnmtDigestStatus::InheritedDevelopmentDigest;
+        } else {
+            result.cnmtDigestStatus = CnmtDigestStatus::Mismatch;
+            result.error = NcaMetaNcaError::CnmtDigestMismatch;
+            return result;
+        }
+    } else {
+        result.cnmtDigestStatus = CnmtDigestStatus::Invalid;
+        result.error = NcaMetaNcaError::CnmtDigestInvalid;
         return result;
     }
-    parsedSummary.trailingDigestVerified = true;
 
     CnmtExtendedMetadataSummary parsedExtendedMetadata{};
     const auto extendedHeaderResult = CnmtExtendedHeaderReader::parse(
