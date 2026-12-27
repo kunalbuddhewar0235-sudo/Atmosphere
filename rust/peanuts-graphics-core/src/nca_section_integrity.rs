@@ -501,10 +501,17 @@ pub fn abi_self_check() -> bool {
         && mem::offset_of!(NcaFileSystemInfoFfi, hash_sectors) == 8
         && mem::offset_of!(NcaFileSystemInfoFfi, reserved) == 12
         && mem::size_of::<NcaSectionIntegrityResultFfi>() == 136
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, error) == 0
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, blocks_verified) == 8
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, mismatch_block_index) == 16
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, section_offset_bytes) == 24
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, data_offset_bytes) == 32
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, data_size_bytes) == 40
         && mem::offset_of!(NcaSectionIntegrityResultFfi, hash_region_offset_bytes) == 48
         && mem::offset_of!(NcaSectionIntegrityResultFfi, expected_master_hash) == 64
         && mem::offset_of!(NcaSectionIntegrityResultFfi, calculated_master_hash) == 96
         && mem::offset_of!(NcaSectionIntegrityResultFfi, diagnostic_flags) == 128
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, reserved_diagnostics) == 132
         && HASH_SIZE == 32
 }
 
@@ -804,7 +811,7 @@ mod tests {
 
     #[test]
     fn matches_independent_openssl_aes_ctr_vector_at_absolute_nca_offset() {
-        const KEY: [u8; 16] = core::array::from_fn(|index| index as u8);
+        let key: [u8; 16] = core::array::from_fn(|index| index as u8);
         const UPPER_IV: u64 = 0x5566_7788_1122_3344;
         const ABSOLUTE_OFFSET: u64 = 0xC00;
         const PLAINTEXT: [u8; 64] = [
@@ -832,25 +839,25 @@ mod tests {
 
         let mut atmosphere_reference = CIPHERTEXT;
         atmosphere_reference_ctr_at_offset(
-            &mut atmosphere_reference, &KEY, UPPER_IV, ABSOLUTE_OFFSET,
+            &mut atmosphere_reference, &key, UPPER_IV, ABSOLUTE_OFFSET,
         );
         assert_eq!(atmosphere_reference, PLAINTEXT);
 
         let mut production = CIPHERTEXT;
         crate::nca_crypto::decrypt_aes_ctr_at_offset(
-            &mut production, &KEY, UPPER_IV, ABSOLUTE_OFFSET,
+            &mut production, &key, UPPER_IV, ABSOLUTE_OFFSET,
         ).expect("valid reference vector");
         assert_eq!(production, atmosphere_reference);
 
         let mut partial_reference = CIPHERTEXT[7..31].to_vec();
         atmosphere_reference_ctr_at_offset(
-            &mut partial_reference, &KEY, UPPER_IV, ABSOLUTE_OFFSET + 7,
+            &mut partial_reference, &key, UPPER_IV, ABSOLUTE_OFFSET + 7,
         );
         assert_eq!(&partial_reference, &PLAINTEXT[7..31]);
 
         let mut partial_production = CIPHERTEXT[7..31].to_vec();
         crate::nca_crypto::decrypt_aes_ctr_at_offset(
-            &mut partial_production, &KEY, UPPER_IV, ABSOLUTE_OFFSET + 7,
+            &mut partial_production, &key, UPPER_IV, ABSOLUTE_OFFSET + 7,
         ).expect("valid partial reference vector");
         assert_eq!(partial_production, partial_reference);
     }
