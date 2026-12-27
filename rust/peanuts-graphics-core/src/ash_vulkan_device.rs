@@ -1411,23 +1411,38 @@ mod android {
         fn drop(&mut self) {
             unsafe {
                 let device_idle = self.device.device_wait_idle().is_ok();
-                // Retire the device-owned native guest resources before destroying
-                // their VkDevice. On device loss, abandon wrappers without issuing
-                // further dispatch calls; VkDevice teardown reclaims native memory.
-                if let Some(manager) = self.gpu_memory_manager.as_mut() {
-                    if device_idle {
+                if device_idle {
+                    // A successful device-idle wait is the quiescence proof that
+                    // allows normal child destruction and native backing release.
+                    if let Some(manager) = self.gpu_memory_manager.as_mut() {
                         let _ = manager.complete_all_after_device_idle();
                         manager.abandon_backings_for_device_teardown();
-                    } else {
+                    }
+                    drop(self.gpu_memory_manager.take());
+                    drop(self.swapchain.take());
+                    drop(self.buffer_memory_backend.take());
+                    drop(self.frame_sync.take());
+                } else {
+                    // A failed wait is not proof that queue work has stopped. Do
+                    // not run child Drop implementations that destroy Vulkan
+                    // objects still potentially referenced by submitted commands.
+                    // The manager forgets live backing wrappers and idle pool
+                    // owners; vkDestroyDevice below performs final native cleanup.
+                    if let Some(manager) = self.gpu_memory_manager.as_mut() {
                         manager.forget_backings_after_device_loss();
                     }
+                    drop(self.gpu_memory_manager.take());
+                    if let Some(swapchain) = self.swapchain.take() {
+                        core::mem::forget(swapchain);
+                    }
+                    if let Some(backend) = self.buffer_memory_backend.take() {
+                        core::mem::forget(backend);
+                    }
+                    if let Some(frame_sync) = self.frame_sync.take() {
+                        core::mem::forget(frame_sync);
+                    }
                 }
-                drop(self.gpu_memory_manager.take());
-                // Swapchain views and the swapchain itself are device children.
-                drop(self.swapchain.take());
-                // All Vulkan children must be destroyed before VkDevice.
-                drop(self.buffer_memory_backend.take());
-                drop(self.frame_sync.take());
+
                 self.surface_loader.destroy_surface(self.surface, None);
                 self.device.destroy_device(None);
                 self.instance.destroy_instance(None);
