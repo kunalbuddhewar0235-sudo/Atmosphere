@@ -14,7 +14,7 @@ use crate::{
     nca_filesystem::AuthenticatedNcaVerifiedDataSource,
     package::{
         pfs0::{Pfs0Archive, Pfs0Error},
-        ReadAt, SourceReadError,
+        SourceReadError,
     },
 };
 
@@ -95,7 +95,7 @@ pub fn load_verified_cnmt_from_nca_pfs0(
 /// verified metadata-NCA PFS0 view. Retail metadata NCAs commonly name the CNMT
 /// after their title ID; callers must not assume a fixed `meta.cnmt` filename.
 pub fn load_verified_cnmt_from_nca_pfs0_auto(
-    verified_data: &NcaVerifiedDataSource<'_>,
+    verified_data: &AuthenticatedNcaVerifiedDataSource<'_, '_>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let pfs0 = Pfs0Archive::parse(verified_data)?;
     let mut selected: Option<&str> = None;
