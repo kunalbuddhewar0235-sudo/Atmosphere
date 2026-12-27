@@ -260,6 +260,16 @@ void testRejectsCnmtTrailingDigestMismatch() {
     auto cnmt = makeCnmt();
     // Change a record byte without updating the trailing SHA-256.
     cnmt[0x06] ^= 0x01u; // Change the title ID but preserve structural bounds.
+    auto independentlyHashedCnmt = cnmt;
+    finalizeCnmtDigest(independentlyHashedCnmt);
+    std::array<uint8_t, CnmtReader::kDigestSize> expectedCalculatedDigest{};
+    std::array<uint8_t, CnmtReader::kDigestSize> expectedStoredDigest{};
+    std::copy_n(
+        independentlyHashedCnmt.end() - CnmtReader::kDigestSize,
+        CnmtReader::kDigestSize, expectedCalculatedDigest.begin());
+    std::copy_n(
+        cnmt.end() - CnmtReader::kDigestSize,
+        CnmtReader::kDigestSize, expectedStoredDigest.begin());
     const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
     MemorySource ncaEntry(sectionBytes);
     std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
@@ -282,6 +292,8 @@ void testRejectsCnmtTrailingDigestMismatch() {
     assert(result.ncaSectionDataSizeBytes == sectionBytes.size());
     assert(result.cnmtHashedPrefixBytes ==
            cnmt.size() - CnmtReader::kDigestSize);
+    assert(result.cnmtCalculatedDigest == expectedCalculatedDigest);
+    assert(result.cnmtStoredDigest == expectedStoredDigest);
     assert(result.cnmtCalculatedDigest != result.cnmtStoredDigest);
     assert(summary.titleId == 0 && !summary.trailingDigestVerified);
     assert(contents.empty() && contentMeta.empty());
