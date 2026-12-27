@@ -50,6 +50,16 @@ std::int32_t peanuts_cnmt_digest_verify(
     std::size_t size,
     std::size_t* hashed_bytes) noexcept;
 
+// Extended diagnostic form. Optional digest outputs receive the calculated
+// SHA-256 and stored trailing SHA-256 respectively. Each non-null output must
+// point to 32 writable bytes and must not overlap the input or another output.
+std::int32_t peanuts_cnmt_digest_verify_ex(
+    const std::uint8_t* bytes,
+    std::size_t size,
+    std::size_t* hashed_bytes,
+    std::uint8_t* calculated_digest,
+    std::uint8_t* stored_digest) noexcept;
+
 std::int32_t peanuts_cnmt_parse(
     const std::uint8_t* bytes,
     std::size_t size,
