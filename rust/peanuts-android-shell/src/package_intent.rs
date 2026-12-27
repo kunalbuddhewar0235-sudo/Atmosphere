@@ -37,7 +37,7 @@ fn detach_launch_content_fd(app: &AndroidApp) -> Result<Option<OwnedFd>, String>
 
         let intent = env
             .call_method(
-                activity,
+                &activity,
                 jni_str!("getIntent"),
                 jni_sig!(() -> android.content.Intent),
                 &[],
@@ -62,7 +62,7 @@ fn detach_launch_content_fd(app: &AndroidApp) -> Result<Option<OwnedFd>, String>
 
         let resolver = env
             .call_method(
-                activity,
+                &activity,
                 jni_str!("getContentResolver"),
                 jni_sig!(() -> android.content.ContentResolver),
                 &[],
