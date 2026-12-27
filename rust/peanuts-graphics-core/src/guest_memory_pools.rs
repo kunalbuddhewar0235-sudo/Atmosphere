@@ -679,6 +679,46 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_applet_allocations_never_exceed_the_aggregate_pool_limit() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let pools = GuestMemoryPools::new(plan(4 * GIB));
+        let thread_count = 10;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut workers = Vec::new();
+        for _ in 0..thread_count {
+            let pools = pools.clone();
+            let barrier = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                let allocation = pools.allocate_applet_buffer(8 * MIB);
+                barrier.wait();
+                allocation.is_ok()
+            }));
+        }
+        let successes = workers.into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|success| *success)
+            .count();
+        assert_eq!(successes, 5);
+        assert_eq!(pools.snapshot().applet_used_bytes, 0);
+    }
+
+    #[test]
+    fn applet_pressure_failure_preserves_the_previous_limit_and_live_lease() {
+        let pools = GuestMemoryPools::new(plan(4 * GIB));
+        let applet = pools.allocate_applet_buffer(17 * MIB).unwrap();
+        assert_eq!(
+            pools.apply_low_memory_pressure(),
+            Err(GuestMemoryPoolError::PoolExhausted),
+        );
+        assert_eq!(pools.snapshot().applet_limit_bytes, 40 * MIB);
+        assert_eq!(pools.snapshot().applet_used_bytes, 17 * MIB);
+        drop(applet);
+        assert_eq!(pools.snapshot().applet_used_bytes, 0);
+    }
+
+    #[test]
     fn fatal_buffer_and_temporary_system_borrows_share_core_limit() {
         let pools = GuestMemoryPools::new(plan(4 * GIB));
         let crash = pools.allocate_fatal_crash_buffer(8 * MIB).unwrap();
