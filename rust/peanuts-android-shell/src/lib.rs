@@ -62,6 +62,21 @@ pub extern "C" fn peanuts_android_shell_abi_version() -> u32 {
     ANDROID_SHELL_ABI_VERSION
 }
 
+/// Retry a resource-manager retirement only after the Vulkan fence has already
+/// proved that the GPU no longer uses the submission. Keep the serial on every
+/// error so a transient accounting/metadata failure cannot strand its pins.
+fn retry_confirmed_gpu_memory_retirement<E>(
+    serial: &mut Option<u64>,
+    complete: impl FnOnce(u64) -> Result<(), E>,
+) -> Result<(), E> {
+    let Some(value) = *serial else {
+        return Ok(());
+    };
+    complete(value)?;
+    *serial = None;
+    Ok(())
+}
+
 #[cfg(target_os = "android")]
 fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<(), String> {
     let manager = gpu
@@ -497,6 +512,31 @@ fn reconcile_guest_gpu_cache_session(
 }
 
 #[cfg(target_os = "android")]
+fn retry_fence_confirmed_gpu_memory_submission(
+    active: &mut ActiveVulkanWindow,
+    fence_signaled_now: bool,
+    context: &str,
+) {
+    if fence_signaled_now && active.fence_completed_gpu_memory_submission_serial.is_none() {
+        active.fence_completed_gpu_memory_submission_serial =
+            active.in_flight_gpu_memory_submission_serial.take();
+    }
+    let Some(serial) = active.fence_completed_gpu_memory_submission_serial else {
+        return;
+    };
+    let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
+        eprintln!("Native GPU manager disappeared while retiring fence-confirmed submission {serial}");
+        return;
+    };
+    if let Err(error) = retry_confirmed_gpu_memory_retirement(
+        &mut active.fence_completed_gpu_memory_submission_serial,
+        |value| manager.complete_submission(value).map(|_| ()),
+    ) {
+        eprintln!("Native GPU submission {serial} {context} retirement failed; pin retained for retry: {error:?}");
+    }
+}
+
+#[cfg(target_os = "android")]
 fn retire_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend,
@@ -505,24 +545,11 @@ fn retire_active_frame(
         || active._gpu.wait_for_in_flight_frame(),
         backend,
     );
-    if matches!(
+    let fence_signaled = matches!(
         &outcome,
         FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. }
-    ) {
-        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} fence retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
-                    }
-                }
-            } else {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
-            }
-        }
-    }
+    );
+    retry_fence_confirmed_gpu_memory_submission(active, fence_signaled, "frame");
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
@@ -538,24 +565,11 @@ fn finish_active_frame(
         || active._gpu.wait_for_in_flight_frame(),
         backend,
     );
-    if matches!(
+    let fence_signaled = matches!(
         &outcome,
         FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. }
-    ) {
-        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} shutdown retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
-                    }
-                }
-            } else {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
-            }
-        }
-    }
+    );
+    retry_fence_confirmed_gpu_memory_submission(active, fence_signaled, "shutdown");
     if let Some(serial) = active.pending_gpu_memory_submission_serial.take() {
         active.pending_gpu_memory_session_handle = None;
         if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
@@ -582,6 +596,8 @@ struct ActiveVulkanWindow {
     pending_gpu_memory_submission_serial: Option<u64>,
     pending_gpu_memory_session_handle: Option<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
+    /// Queue fence has signaled, but manager-side pin retirement must be retried.
+    fence_completed_gpu_memory_submission_serial: Option<u64>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -748,6 +764,7 @@ pub fn android_main(app: AndroidApp) {
                                     pending_gpu_memory_submission_serial: None,
                                     pending_gpu_memory_session_handle: None,
                                     in_flight_gpu_memory_submission_serial: None,
+                                    fence_completed_gpu_memory_submission_serial: None,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -836,6 +853,7 @@ pub fn android_main(app: AndroidApp) {
                         // the shell can safely update native GPU pins/cache state.
                         let live_batch = live_batch.clone();
                         if active.in_flight_gpu_memory_submission_serial.is_some()
+                            || active.fence_completed_gpu_memory_submission_serial.is_some()
                             || active.frame_coordinator.has_in_flight()
                         {
                             eprintln!("Peanuts guest GPU submission remains pinned after an unretired fence; live draws are paused");
@@ -971,6 +989,33 @@ pub fn android_main(app: AndroidApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_fence_confirmed_memory_retirement_preserves_serial_for_retry() {
+        let mut serial = Some(17_u64);
+        let failed = retry_confirmed_gpu_memory_retirement(&mut serial, |_| {
+            Err("injected retirement metadata failure")
+        });
+        assert_eq!(failed, Err("injected retirement metadata failure"));
+        assert_eq!(serial, Some(17));
+
+        let retried = retry_confirmed_gpu_memory_retirement(&mut serial, |value| {
+            assert_eq!(value, 17);
+            Ok::<(), &str>(())
+        });
+        assert_eq!(retried, Ok(()));
+        assert_eq!(serial, None);
+    }
+
+    #[test]
+    fn empty_fence_confirmed_memory_retirement_is_a_noop() {
+        let mut serial = None;
+        let result = retry_confirmed_gpu_memory_retirement(&mut serial, |_| {
+            Err("must not be called")
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(serial, None);
+    }
 
     #[test]
     fn shell_abi_version_is_stable() {
