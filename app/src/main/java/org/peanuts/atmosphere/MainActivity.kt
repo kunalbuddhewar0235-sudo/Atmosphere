@@ -526,6 +526,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "Phase 0.75 · guest memory fault diagnostics" to {NativeVulkanProbe.runGuestMemoryFaultDiagnostics()},
    "Phase 0.76 · cross-region memory atomicity" to {NativeVulkanProbe.runGuestMemoryTransferAtomicity()},
    "Phase 0.77 · memory allocation recovery" to {NativeVulkanProbe.runGuestMemoryAllocationRecovery()},
+   "Phase 0.78 · Rust guest-memory pool exhaustion, rollback, concurrency, pressure and reclamation" to {NativeVulkanProbe.runGuestMemoryPoolDiagnostics()},
    "Guest memory isolation · 64 cycles" to {NativeVulkanProbe.runGuestMemoryIsolation()},
    "ELF guest-process memory integration" to {NativeVulkanProbe.runGuestProcessMemoryIntegration()},
    "Phase 1.03 · cooperative round-robin guest threads" to {NativeVulkanProbe.runCooperativeGuestThreads()},
