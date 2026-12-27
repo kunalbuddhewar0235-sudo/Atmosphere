@@ -234,6 +234,38 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_planGuestMemory(
 }
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestMemoryPoolDiagnostics(
+    JNIEnv* env, jobject) {
+    try {
+        PeanutsGuestMemoryPoolDeviceDiagnosticReport report{};
+        const std::int32_t status = peanuts_guest_memory_pool_run_device_diagnostics(&report);
+        std::ostringstream json;
+        json << "{\\"ok\\":" << (status == 0 ? "true" : "false")
+             << ",\\"stage\\":\\"guestMemoryPools\\","
+             << "\\"status\\":" << status
+             << ",\\"checksRequested\\":" << report.checks_requested
+             << ",\\"checksPassed\\":" << report.checks_passed
+             << ",\\"applicationExhaustionVerified\\":" << (report.application_exhaustion_verified ? "true" : "false")
+             << ",\\"appletExhaustionVerified\\":" << (report.applet_exhaustion_verified ? "true" : "false")
+             << ",\\"systemCoreExhaustionVerified\\":" << (report.system_core_exhaustion_verified ? "true" : "false")
+             << ",\\"systemModAssetExhaustionVerified\\":" << (report.system_mod_asset_exhaustion_verified ? "true" : "false")
+             << ",\\"emergencyLimitVerified\\":" << (report.emergency_limit_verified ? "true" : "false")
+             << ",\\"overflowRejected\\":" << (report.overflow_rejected ? "true" : "false")
+             << ",\\"allocationFailureRollbackVerified\\":" << (report.allocation_failure_rollback_verified ? "true" : "false")
+             << ",\\"concurrentAccountingVerified\\":" << (report.concurrent_accounting_verified ? "true" : "false")
+             << ",\\"lowMemoryLeasePreserved\\":" << (report.low_memory_lease_preserved ? "true" : "false")
+             << ",\\"reclamationVerified\\":" << (report.reclamation_verified ? "true" : "false")
+             << ",\\"clonedLedgerShared\\":" << (report.cloned_ledger_shared ? "true" : "false")
+             << ",\\"finalAccountingZero\\":" << (report.final_accounting_zero ? "true" : "false")
+             << '}';
+        return makeJsonString(env, json.str());
+    } catch (...) {
+        return makeJsonString(env,
+            R"({"ok":false,"stage":"guestMemoryPools","error":"nativeException"})");
+    }
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleSessionFromPfs0(
     JNIEnv* env, jobject, jint fileDescriptor, jbyteArray prodKeysArray,
     jbyteArray titleKeysArray, jlong totalMemoryBytes, jlong availableMemoryBytes,
