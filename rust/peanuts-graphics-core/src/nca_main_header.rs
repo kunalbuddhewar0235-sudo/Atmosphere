@@ -72,6 +72,18 @@ pub struct NcaMainHeaderMetadataFfi {
     pub file_systems: [NcaFileSystemInfoFfi; 4],
 }
 
+const _: () = {
+    assert!(mem::size_of::<NcaMainHeaderMetadataFfi>() == 120);
+    assert!(mem::offset_of!(NcaMainHeaderMetadataFfi, content_size) == 8);
+    assert!(mem::offset_of!(NcaMainHeaderMetadataFfi, program_id) == 16);
+    assert!(mem::offset_of!(NcaMainHeaderMetadataFfi, content_index) == 24);
+    assert!(mem::offset_of!(NcaMainHeaderMetadataFfi, sdk_addon_version) == 28);
+    assert!(mem::offset_of!(NcaMainHeaderMetadataFfi, has_rights_id) == 32);
+    assert!(mem::offset_of!(NcaMainHeaderMetadataFfi, section_count) == 36);
+    assert!(mem::offset_of!(NcaMainHeaderMetadataFfi, rights_id) == 40);
+    assert!(mem::offset_of!(NcaMainHeaderMetadataFfi, file_systems) == 56);
+};
+
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
 }

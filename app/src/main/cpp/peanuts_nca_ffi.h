@@ -111,3 +111,11 @@ static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, diagnostic_flags) ==
 static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, reserved_diagnostics) == 132);
 static_assert(sizeof(PeanutsNcaMainHeaderMetadataFfi) == 120,
               "Rust NCA main-header metadata ABI mismatch");
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, content_size) == 8);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, program_id) == 16);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, content_index) == 24);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, sdk_addon_version) == 28);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, has_rights_id) == 32);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, section_count) == 36);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, rights_id) == 40);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, file_systems) == 56);
