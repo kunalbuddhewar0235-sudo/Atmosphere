@@ -252,6 +252,24 @@ bool GuestBufferCache::preflightUploadAllocation(
     return true;
 }
 
+bool GuestBufferCache::injectRustAllocationFailureForTesting(
+    uint32_t failpoint, std::string& error) {
+    error.clear();
+    std::lock_guard<std::mutex> lifetimeLock(deviceLifetime_->mutex);
+    if (!deviceLifetime_->alive || deviceLifetime_->rustMemoryContext == nullptr) {
+        error = "guestBufferCacheRustMemoryContextUnavailableForFailureInjection";
+        return false;
+    }
+    const int32_t status = peanuts_rust_gpu_memory_inject_next_allocation_failure(
+        deviceLifetime_->rustMemoryContext, failpoint);
+    if (status != 0) {
+        error = "guestBufferCacheRustAllocationFailureInjectionRejected:" +
+                std::to_string(status);
+        return false;
+    }
+    return true;
+}
+
 bool GuestBufferCache::ensureRustMemoryContextLocked() {
     if (instance_ == VK_NULL_HANDLE || physicalDevice_ == VK_NULL_HANDLE ||
         device_ == VK_NULL_HANDLE) return false;

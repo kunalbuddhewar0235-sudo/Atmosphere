@@ -64,6 +64,16 @@ static_assert(offsetof(PeanutsTitleGuestGpuBufferIdentity, content_revision) == 
 // Keep the C++ renderer-wide VRAM budget aware of Rust Vulkan pool slack.
 std::uint64_t peanuts_rust_gpu_memory_pool_reserve_for_budget(
     std::uint64_t total_budget_bytes) noexcept;
+enum PeanutsRustGpuAllocationFailurePoint : std::uint32_t {
+    PEANUTS_RUST_GPU_FAIL_CREATE_BUFFER = 1,
+    PEANUTS_RUST_GPU_FAIL_ALLOCATE_MEMORY = 2,
+    PEANUTS_RUST_GPU_FAIL_MAP_MEMORY = 3,
+    PEANUTS_RUST_GPU_FAIL_MAPPED_BLOCK_READY = 4,
+    PEANUTS_RUST_GPU_FAIL_BIND_BUFFER_MEMORY = 5,
+    PEANUTS_RUST_GPU_FAIL_UPLOAD_FLUSH = 6,
+};
+std::int32_t peanuts_rust_gpu_memory_inject_next_allocation_failure(
+    void* context, std::uint32_t failpoint) noexcept;
 std::int32_t peanuts_rust_gpu_memory_run_reclamation_test(
     void* context,
     PeanutsRustGpuMemoryReclamationReport* output) noexcept;

@@ -91,7 +91,8 @@ mod android {
         RUST_GPU_MEMORY_ABI_VERSION, RUST_GPU_MEMORY_RECLAMATION_ABI_VERSION,
     };
     use crate::ash_vulkan_memory::{
-        AshVulkanBufferMemoryBackend, AshVulkanMemoryError, FallibleArc,
+        arm_next_vulkan_allocation_failure, AshVulkanBufferMemoryBackend,
+        AshVulkanMemoryError, FallibleArc, VULKAN_ALLOC_FAILPOINT_MAX,
         create_ash_vulkan_tegra_gpu_memory_manager,
     };
     use crate::android_title_session::{
@@ -261,6 +262,27 @@ mod android {
     /// Exercise real VkBuffer allocation, mapped writes/flush/readback, fragmented
     /// suballocation reuse and pool reclamation on the VkDevice borrowed by this context.
     /// The probe refuses to run while a prepared or submitted GPU workload exists.
+    /// Arm one debug-build-only, one-shot failure in the production Ash Vulkan
+    /// allocation path. The caller must use this only for a serialized device probe.
+    #[no_mangle]
+    pub unsafe extern "C" fn peanuts_rust_gpu_memory_inject_next_allocation_failure(
+        raw_context: *mut c_void,
+        failpoint: u32,
+    ) -> i32 {
+        if raw_context.is_null() || !cfg!(debug_assertions)
+            || failpoint == 0 || failpoint > VULKAN_ALLOC_FAILPOINT_MAX
+        {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let context = unsafe { &*raw_context.cast::<RustGpuMemoryContext>() };
+        let _ = context.manager.stats();
+        if arm_next_vulkan_allocation_failure(failpoint) {
+            STATUS_OK
+        } else {
+            STATUS_INVALID_ARGUMENT
+        }
+    }
+
     #[no_mangle]
     pub unsafe extern "C" fn peanuts_rust_gpu_memory_run_reclamation_test(
         raw_context: *mut c_void,
@@ -1025,6 +1047,7 @@ pub use android::{
     peanuts_rust_gpu_memory_context_abandon_after_device_loss,
     peanuts_rust_gpu_memory_context_create,
     peanuts_rust_gpu_memory_context_destroy,
+    peanuts_rust_gpu_memory_inject_next_allocation_failure,
     peanuts_rust_gpu_memory_prepare_submission,
     peanuts_rust_gpu_memory_read,
     peanuts_rust_gpu_memory_release,
