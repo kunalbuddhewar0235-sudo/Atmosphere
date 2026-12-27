@@ -77,9 +77,18 @@ pub(crate) fn aes128_decrypt_block(key: &[u8; AES_BLOCK_SIZE], input: &[u8; AES_
     output
 }
 
-/// Decrypt the software AES-CTR key from encrypted_key_area + 2 * 16.
-/// This is a single AES-128-ECB block unwrap; it does not derive key-area
-/// access keys, resolve title keys, or handle rights-ID tickets.
+/// Atmosphère SPL's AES key-generation source used by GenerateAesKey.
+const KEY_GENERATION_SOURCE: [u8; AES_BLOCK_SIZE] = [
+    0x89, 0x61, 0x5e, 0xe0, 0x5c, 0x31, 0xb6, 0x80,
+    0x5f, 0xe5, 0x8f, 0x3d, 0xa2, 0x4f, 0x7a, 0xa8,
+];
+
+/// Reproduce Atmosphère's GenerateAesKey operation for the NCA AES-CTR slot.
+///
+/// GenerateAesKey first loads the supplied key-area access key with
+/// KeyGenerationSource, then decrypts the selected encrypted key-area block.
+/// This is two AES-128-ECB decryptions; treating the prod.keys access key as
+/// the final AES key (one direct decrypt) is incorrect.
 pub fn decrypt_aes_ctr_key(
     encrypted_key_area: &[u8],
     key_area_access_key: &[u8],
@@ -91,7 +100,7 @@ pub fn decrypt_aes_ctr_key(
         return Err(NcaCryptoError::InvalidKeySize);
     }
 
-    let key: &[u8; AES_BLOCK_SIZE] = key_area_access_key
+    let access_key: &[u8; AES_BLOCK_SIZE] = key_area_access_key
         .try_into()
         .map_err(|_| NcaCryptoError::InvalidKeySize)?;
     let encrypted_key: &[u8; AES_BLOCK_SIZE] = encrypted_key_area
@@ -100,7 +109,12 @@ pub fn decrypt_aes_ctr_key(
         .try_into()
         .map_err(|_| NcaCryptoError::EncryptedKeyAreaTooSmall)?;
 
-    Ok(SecretKey16(aes128_decrypt_block(key, encrypted_key)))
+    // SPL LoadAesKey(access_key, KeyGenerationSource) derives the actual
+    // AES key; SPL DecryptAes then decrypts the NCA's AES-CTR key slot.
+    let mut derived_key = aes128_decrypt_block(access_key, &KEY_GENERATION_SOURCE);
+    let result = aes128_decrypt_block(&derived_key, encrypted_key);
+    derived_key.zeroize();
+    Ok(SecretKey16(result))
 }
 
 /// Decrypt an arbitrary byte range of an NCA AES-CTR section in place.
@@ -618,22 +632,30 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_aes_ctr_key_with_fips_197_known_answer() {
+    #[test]
+    fn unwraps_aes_ctr_key_using_atmosphere_generate_aes_key_sequence() {
+        // OpenSSL AES-128-ECB reference fixture. Atmosphere's SPL operation
+        // first decrypts KeyGenerationSource under the key-area access key,
+        // then decrypts the NCA AES-CTR slot under that derived AES key.
+        const ACCESS_KEY: [u8; 16] = [
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+            0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+        ];
         const CIPHERTEXT: [u8; 16] = [
-            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
-            0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a,
+            0xf0,0x82,0x7b,0x20,0x5a,0xe9,0xcc,0xf0,
+            0x1b,0x82,0xca,0xdd,0xf2,0x18,0x69,0x48,
         ];
         const EXPECTED: [u8; 16] = [
-            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+            0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+            0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,
         ];
         let mut encrypted = [0u8; ENCRYPTED_KEY_AREA_SIZE];
         encrypted[AES_CTR_KEY_OFFSET..AES_CTR_KEY_OFFSET + AES_BLOCK_SIZE]
             .copy_from_slice(&CIPHERTEXT);
-        let output = decrypt_aes_ctr_key(&encrypted, &aes_key()).unwrap();
+        let output = decrypt_aes_ctr_key(&encrypted, &ACCESS_KEY).unwrap();
         assert_eq!(output.as_bytes(), &EXPECTED);
         assert_eq!(
-            decrypt_aes_ctr_key(&encrypted[..ENCRYPTED_KEY_AREA_SIZE - 1], &aes_key())
+            decrypt_aes_ctr_key(&encrypted[..ENCRYPTED_KEY_AREA_SIZE - 1], &ACCESS_KEY)
                 .err(),
             Some(NcaCryptoError::EncryptedKeyAreaTooSmall)
         );
