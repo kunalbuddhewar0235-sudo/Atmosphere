@@ -553,9 +553,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "Phase 0.90 · real graphics draw lease lifecycle" to {NativeVulkanProbe.runGuestBufferRendererLifecycleTest()}
   )
   val inputSkipped=mutableListOf<Pair<String,String>>()
+  val invalidInputSkipped=mutableListOf<Pair<String,String>>()
   val packageUri=if(skipSavedPackageForUnifiedRun)null else selectedPackageUri
   val keysUri=if(skipSavedKeysForUnifiedRun)null else selectedHeaderKeysUri
   val elfBytes=lastSelectedElfBytes
+  // Run the same Rust-owned ELF planner used by both loaders before scheduling
+  // any execution test. Arbitrary SAF documents must not become four failures.
+  val elfValidation=if(elfBytes!=null&&NativeVulkanProbe.isLoaded){
+   try{JSONObject(NativeVulkanProbe.validateStaticElfInput(elfBytes))}
+   catch(error:Throwable){
+    JSONObject().put("ok",false).put("stage","input-validation")
+     .put("detail",error.message?: "Rust ELF preflight failed unexpectedly.")
+   }
+  }else null
   if(packageUri!=null){
    checks.add("NSP/XCI · PFS0/HFS0 package inspection" to {
     contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
@@ -628,11 +638,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    inputSkipped.add("Phase 2.06 · NCA header decryption" to "Select an NSP/XCI package and your own prod.keys document.")
    inputSkipped.add("CNMT · complete referenced-content SHA-256 verification" to "Select an NSP/XCI package and your own prod.keys document.")
   }
-  if(elfBytes!=null){
+  if(elfBytes!=null&&(elfValidation==null||elfValidation.optBoolean("ok"))){
    checks.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to {NativeVulkanProbe.runGuestElf(elfBytes)})
    checks.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to {NativeVulkanProbe.runGuestElfLifecycle(elfBytes)})
    checks.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to {NativeVulkanProbe.runRustGuestElf(elfBytes)})
    checks.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to {NativeVulkanProbe.runRustGuestElfLifecycle(elfBytes)})
+  }else if(elfBytes!=null){
+   val reason=elfValidation?.optString("detail")?.takeIf{it.isNotBlank()}
+    ?: "The selected document could not be validated as a static ELF64 little-endian AArch64 ET_EXEC image."
+   invalidInputSkipped.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to reason)
+   invalidInputSkipped.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to reason)
+   invalidInputSkipped.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to reason)
+   invalidInputSkipped.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to reason)
   }else{
    inputSkipped.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
    inputSkipped.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
@@ -648,7 +665,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   exportButton.isEnabled=false
   unifiedCancelButton.visibility=android.view.View.VISIBLE
   unifiedCancelButton.isEnabled=true
-  status.text="Starting unified suite · "+checks.size+" executable checks. Missing-input checks will be recorded as skipped."
+  status.text="Starting unified suite · "+checks.size+" executable checks. Missing or invalid optional inputs will be recorded as skipped."
 
   thread(name="Peanuts-Unified-Diagnostic-Suite"){
    val startedAt=System.currentTimeMillis()
@@ -726,6 +743,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      .put("report",JSONObject().put("ok",false).put("detail",reason)))
     skippedForInput++
    }
+   invalidInputSkipped.forEach{(name,reason)->
+    results.put(JSONObject().put("name",name).put("status","SKIPPED_INVALID_INPUT").put("elapsedMs",0)
+     .put("report",JSONObject().put("ok",false).put("stage","input-validation").put("detail",reason)))
+    skippedForInput++
+   }
    val finishedAt=System.currentTimeMillis()
    val manualOnly=JSONArray()
     .put("Sustained live SurfaceView rendering and presentation timing require an attached live screen surface; they are intentionally not simulated by this compact test console.")
@@ -754,6 +776,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     .put("nativeLibraryLoadFailure",NativeVulkanProbe.loadFailure?:JSONObject.NULL)
     .put("packageSelected",packageUri!=null).put("prodKeysSelected",keysUri!=null)
     .put("prodKeysSkippedForThisRun",skipSavedKeysForUnifiedRun).put("externalElfSelected",elfBytes!=null)
+    .put("externalElfValidation",elfValidation?:JSONObject.NULL)
+    .put("externalElfValidated",elfValidation?.optBoolean("ok")?:false)
     .put("totalChecks",results.length()).put("checksAttempted",passed+failed)
     .put("passed",passed).put("failed",failed).put("blocked",blocked)
     .put("skippedForThermal",skippedForThermal).put("skippedForInput",skippedForInput)
