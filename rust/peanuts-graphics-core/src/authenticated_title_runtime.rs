@@ -168,7 +168,7 @@ impl AuthenticatedTitleRuntimeConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 struct GuestGraphicsShaderCacheKey {
     vertex_slot: u8,
     vertex_memory_handle: u32,
