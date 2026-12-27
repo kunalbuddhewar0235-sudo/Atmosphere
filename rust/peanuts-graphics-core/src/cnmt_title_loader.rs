@@ -1,9 +1,9 @@
 //! Integrity-verified CNMT loading from an NCA-contained PFS0 archive.
 //!
 //! This path accepts only an NCA data source whose section integrity has
-//! already been verified. It then bounds and reads the selected CNMT entry,
-//! verifies its own trailing SHA-256 digest, and only then exposes parsed
-//! metadata through fully owned Rust values.
+//! already been verified. It bounds and reads the selected CNMT entry, checks
+//! its structural layout and retains the embedded trailer. Retail CNMT carries
+//! the development counterpart's digest, so that trailer is not self-hashed.
 
 use crate::{
     cnmt::{
