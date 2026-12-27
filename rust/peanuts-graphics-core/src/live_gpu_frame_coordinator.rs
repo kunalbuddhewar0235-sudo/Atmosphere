@@ -56,6 +56,10 @@ pub enum FrameRetireOutcome {
         session_handle: u64,
         error: String,
     },
+    CancellationFailed {
+        session_handle: u64,
+        error: String,
+    },
 }
 
 /// Narrow port implemented by the global Android title session registry in
@@ -259,7 +263,7 @@ impl LiveTitleFrameCoordinator {
         let retired = self.retire_in_flight(wait_for_fence, backend);
         if let Some(queued) = self.queued.as_ref() {
             if let Err(error) = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids) {
-                return FrameRetireOutcome::BackendError {
+                return FrameRetireOutcome::CancellationFailed {
                     session_handle: queued.session_handle,
                     error: format!("queued submission cancellation failed: {error:?}"),
                 };
