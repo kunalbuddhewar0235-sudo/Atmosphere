@@ -801,12 +801,16 @@ pub fn android_main(app: AndroidApp) {
                                     }
                                 }
                                 let graphics_limits = gpu.graphics_device_limits();
-                                let bringup_batch = match MaxwellBringupTriangleFixture::new()
-                                    .decode_and_stage(&graphics_limits)
-                                {
-                                    Ok(batch) => Some(batch),
+                                let bringup_batch = match MaxwellBringupTriangleFixture::try_new() {
+                                    Ok(fixture) => match fixture.decode_and_stage(&graphics_limits) {
+                                        Ok(batch) => Some(batch),
+                                        Err(error) => {
+                                            eprintln!("Peanuts Maxwell bring-up draw decode failed: {error}");
+                                            None
+                                        }
+                                    },
                                     Err(error) => {
-                                        eprintln!("Peanuts Maxwell bring-up draw decode failed: {error}");
+                                        eprintln!("Peanuts Maxwell bring-up fixture allocation failed: {error:?}");
                                         None
                                     }
                                 };
