@@ -1375,6 +1375,17 @@ impl NvDrvManager {
         )) {
             return Err(NvDrvError::Busy);
         }
+        // Do not close the graphics channel or its address-space owner while
+        // any decoded submission still references them. NvMap/control FDs are
+        // handled by their existing dependency checks above.
+        if !self.outstanding_submissions.is_empty()
+            && matches!(
+                self.files[index],
+                NvDrvOpenFile::NvHostAsGpu { .. } | NvDrvOpenFile::NvHostGpu { .. }
+            )
+        {
+            return Err(NvDrvError::Busy);
+        }
         let (nvmap, files) = (&mut self.nvmap, &mut self.files);
         match &mut files[index] {
             // NvMap is a shared device object table; closing one FD does
@@ -1671,13 +1682,26 @@ impl NvDrvManager {
 
     /// Restore IDs to the staging queue without changing their outstanding
     /// ownership. Only known, not-yet-staged IDs may be restored.
-    pub fn restore_pending_gpu_submission_ids(&mut self, mut ids: Vec<u64>) {
-        ids.retain(|id| {
-            self.outstanding_submissions.contains(id)
-                && !self.pending_submissions.contains(id)
-        });
-        ids.extend(self.pending_submissions.drain(..));
+    pub fn restore_pending_gpu_submission_ids(
+        &mut self,
+        mut ids: Vec<u64>,
+    ) -> Result<(), NvDrvError> {
+        // Validate the complete restored set before publishing it. A caller may
+        // only requeue known outstanding IDs and cannot duplicate an ID already
+        // waiting in the staging queue.
+        for (index, &id) in ids.iter().enumerate() {
+            if ids[..index].contains(&id)
+                || !self.outstanding_submissions.contains(&id)
+                || self.pending_submissions.contains(&id)
+            {
+                return Err(NvDrvError::InvalidState);
+            }
+        }
+        ids.try_reserve(self.pending_submissions.len())
+            .map_err(|_| NvDrvError::AllocationFailure)?;
+        ids.extend_from_slice(&self.pending_submissions);
         self.pending_submissions = ids;
+        Ok(())
     }
 
     /// Atomically acknowledge a complete frame. Validation uses the stable
