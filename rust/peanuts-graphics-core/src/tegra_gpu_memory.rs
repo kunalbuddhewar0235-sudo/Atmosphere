@@ -839,21 +839,6 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         self.destroy_backings_after_quiescence();
     }
 
-    /// Detach backing wrappers after VK_ERROR_DEVICE_LOST without dispatching
-    /// Vulkan destruction calls through a lost device. The device destruction
-    /// path reclaims the native allocations; forgetting each wrapper prevents
-    /// its Drop implementation from calling Vulkan during teardown.
-    pub fn forget_backings_after_device_loss(&mut self) {
-        let state = self.state.get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let allocations = core::mem::take(&mut state.allocations);
-        for (_, allocation) in allocations {
-            let _ = self.vram.forget(allocation.accounting_id);
-            core::mem::forget(allocation.backing);
-        }
-        state.submissions.clear();
-    }
-
     fn retire_completed_submissions(
         &self,
         state: &mut ManagerState<B::Backing>,
