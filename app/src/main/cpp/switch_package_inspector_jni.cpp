@@ -901,7 +901,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         if (cnmtExtractionResult.ok() &&
             (!cnmtSummary.trailingDigestPresent ||
              !cnmtSummary.trailingDigestVerified)) {
+            const bool trailingDigestPresent = cnmtSummary.trailingDigestPresent;
             cnmtExtractionResult.error = NcaMetaNcaError::CnmtDigestMismatch;
+            cnmtSummary = {};
+            cnmtSummary.trailingDigestPresent = trailingDigestPresent;
             cnmtContents.clear();
             cnmtContentMeta.clear();
         }
