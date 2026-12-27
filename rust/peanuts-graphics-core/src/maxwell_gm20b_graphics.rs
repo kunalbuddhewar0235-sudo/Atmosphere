@@ -483,7 +483,12 @@ pub fn decode_and_lower_gm20b_graphics_program(
         }
     }
 
-    let instruction_capacity = view.words().count();
+    let instruction_capacity = view.words()
+        .filter(|word| word.kind != ShaderProgramWordKind::Scheduler)
+        .count();
+    if instruction_capacity > MAX_GM20B_GRAPHICS_INSTRUCTIONS {
+        return Err(Gm20bDecodeError::TooManyInstructions);
+    }
     let mut ops = Vec::new();
     ops.try_reserve_exact(instruction_capacity).map_err(|_| Gm20bDecodeError::AllocationFailure)?;
     let mut vertex_inputs: HashMap<u8, [bool; 4]> = HashMap::new();

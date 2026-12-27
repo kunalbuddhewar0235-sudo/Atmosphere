@@ -292,9 +292,12 @@ impl GuestGpuUploadCache {
         &mut self,
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
     ) {
-        // Pop and requeue in the same Vec so the existing capacity is retained;
-        // no allocation is needed when a fence still pins a retired resource.
-        while let Some(allocation) = self.retired.pop() {
+        // Pop and requeue in the same Vec so the existing capacity is retained.
+        // Process only the entries present at entry: a still-pinned allocation
+        // is requeued for the next fence collection, not retried in a busy loop.
+        let pending_count = self.retired.len();
+        for _ in 0..pending_count {
+            let Some(allocation) = self.retired.pop() else { break; };
             match manager.release(allocation) {
                 Ok(()) | Err(GpuMemoryError::StaleAllocation) => {}
                 Err(GpuMemoryError::AllocationInUse) => self.retired.push(allocation),
