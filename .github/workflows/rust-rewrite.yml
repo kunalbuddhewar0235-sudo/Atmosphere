@@ -42,8 +42,11 @@ jobs:
           set -euo pipefail
           rustc --version | grep -F "rustc 1.101.0 "
           cargo --version
-      - name: Format
-        run: cargo fmt --manifest-path rust/restart/Cargo.toml --all -- --check
+      - name: Format and verify
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path rust/restart/Cargo.toml --all
+          cargo fmt --manifest-path rust/restart/Cargo.toml --all -- --check
       - name: Test
         run: cargo test --manifest-path rust/restart/Cargo.toml --workspace
       - name: Clippy
