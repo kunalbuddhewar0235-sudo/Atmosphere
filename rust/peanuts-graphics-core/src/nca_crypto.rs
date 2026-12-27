@@ -124,6 +124,7 @@ pub fn decrypt_aes_ctr_key(
 /// The IV is [big-endian upper_iv][big-endian absolute_nca_offset / 16].
 /// The absolute offset is relative to the beginning of the containing NCA
 /// entry, not the section. Unaligned byte ranges are supported.
+#[optimize(speed)]
 pub fn decrypt_aes_ctr_at_offset(
     bytes: &mut [u8],
     key: &[u8],
