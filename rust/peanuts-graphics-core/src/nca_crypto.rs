@@ -9,6 +9,10 @@ use aes::{
     cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit},
     Aes128,
 };
+use ctr::{
+    cipher::{KeyIvInit, StreamCipher, StreamCipherSeek},
+    Ctr128BE,
+};
 use zeroize::Zeroize;
 
 use crate::{
@@ -148,41 +152,25 @@ pub fn decrypt_aes_ctr_at_offset(
     let key_array: &[u8; AES_BLOCK_SIZE] = key
         .try_into()
         .map_err(|_| NcaCryptoError::InvalidKeySize)?;
-    let mut key_array = Array::from(*key_array);
-    let cipher = Aes128::new(&key_array);
-    key_array.as_mut_slice().zeroize();
 
-    let mut counter = [0u8; AES_BLOCK_SIZE];
-    counter[..8].copy_from_slice(&upper_iv.to_be_bytes());
-    counter[8..].copy_from_slice(&(absolute_nca_offset / AES_BLOCK_SIZE as u64).to_be_bytes());
+    // Atmosphère's AES-CTR storage seeds the 128-bit big-endian counter with
+    // [upper IV][absolute NCA block index]. RustCrypto's maintained ctr crate
+    // owns the counter increment and stream buffering. Seek handles the
+    // byte-within-block offset for random-access reads.
+    let mut initial_counter = [0u8; AES_BLOCK_SIZE];
+    initial_counter[..8].copy_from_slice(&upper_iv.to_be_bytes());
+    initial_counter[8..].copy_from_slice(
+        &(absolute_nca_offset / AES_BLOCK_SIZE as u64).to_be_bytes(),
+    );
+    let mut key_block = Array::from(*key_array);
+    let mut counter_block = Array::from(initial_counter);
+    let mut cipher = Ctr128BE::<Aes128>::new(&key_block, &counter_block);
+    key_block.as_mut_slice().zeroize();
+    counter_block.as_mut_slice().zeroize();
+    initial_counter.zeroize();
 
-    let mut stream_offset = (absolute_nca_offset % AES_BLOCK_SIZE as u64) as usize;
-    let mut consumed = 0usize;
-    let mut stream_block = Array::from([0u8; AES_BLOCK_SIZE]);
-
-    while consumed < bytes.len() {
-        stream_block.copy_from_slice(&counter);
-        cipher.encrypt_block(&mut stream_block);
-        let amount = core::cmp::min(AES_BLOCK_SIZE - stream_offset, bytes.len() - consumed);
-        for index in 0..amount {
-            bytes[consumed + index] ^= stream_block[stream_offset + index];
-        }
-        consumed += amount;
-        stream_offset = 0;
-
-        // Atmosphère adds the next block number to the complete 128-bit
-        // counter in big-endian order.
-        for counter_index in (0..AES_BLOCK_SIZE).rev() {
-            let (next, carry) = counter[counter_index].overflowing_add(1);
-            counter[counter_index] = next;
-            if !carry {
-                break;
-            }
-        }
-    }
-
-    counter.zeroize();
-    stream_block.as_mut_slice().zeroize();
+    cipher.seek((absolute_nca_offset % AES_BLOCK_SIZE as u64) as u32);
+    cipher.apply_keystream(bytes);
     Ok(())
 }
 
