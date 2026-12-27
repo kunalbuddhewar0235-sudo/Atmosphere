@@ -109,14 +109,20 @@ pub struct MaxwellShaderConstantBuffer {
 impl MaxwellShaderConstantBuffer {
     /// A bank is usable only when both address halves and its size were written
     /// before the bind and the complete range fits the 40-bit GM20B GPU VA.
-    pub const fn usable(&self) -> bool {
-        self.enabled
-            && self.address_valid
-            && self.size_valid
-            && self.address != 0
-            && self.size != 0
-            && self.address <= MAX_GUEST_GPU_VA
-            && self.address + self.size as u64 <= MAX_GUEST_GPU_VA + 1
+    pub fn usable(&self) -> bool {
+        if !self.enabled
+            || !self.address_valid
+            || !self.size_valid
+            || self.address == 0
+            || self.size == 0
+            || self.address > MAX_GUEST_GPU_VA
+        {
+            return false;
+        }
+        matches!(
+            self.address.checked_add(u64::from(self.size)),
+            Some(end) if end <= MAX_GUEST_GPU_VA + 1
+        )
     }
 }
 
