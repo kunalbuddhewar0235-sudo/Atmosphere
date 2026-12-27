@@ -200,6 +200,9 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
     /// Arm a backend-local, one-shot failure for a serialized device diagnostic.
     /// Returns false when the concrete backend does not support failpoints.
     pub fn inject_allocation_failure_for_testing(&self, stage: u32) -> bool {
+        // Serialize against allocate/write/flush/release operations on this
+        // manager so an unrelated allocation cannot consume the one-shot hook.
+        let _state = self.lock();
         self.backend.inject_allocation_failure_for_testing(stage)
     }
 
