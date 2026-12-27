@@ -893,7 +893,7 @@ mod tests {
 
         let layout = parse_layout(&header, info, entry_size, false).unwrap();
         assert_eq!(layout.section_offset, 0xC00);
-        assert_eq!(layout.section_offset + layout.hash_region.offset, 0xC00);
+        assert_eq!(layout.hash_offset, 0xC00);
         assert_eq!(layout.hash_size, HASH_SIZE);
         assert_eq!(layout.data_offset, 0xC20);
         assert_eq!(layout.data_size, 0x1E0);
