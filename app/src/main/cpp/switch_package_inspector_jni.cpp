@@ -1092,6 +1092,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"ncaAesCtrKeyStatus\":" << jsonQuoteUtf8(ncaAesCtrKeyStatus)
                 << ",\"ncaAesCtrKeyUnwrapCompleted\":" << (ncaAesCtrKeyUnwrapCompleted ? "true" : "false")
                 << ",\"ncaAesCtrSectionDecryptionPerformed\":" << (ncaAesCtrSectionDecryptionPerformed ? "true" : "false")
+                << ",\"ncaAesCtrKeyUnwrapBackend\":\"RustCrypto AES-128 / Atmosphere SPL GenerateAesKey\""
+                << ",\"ncaAesCtrSectionCryptoBackend\":\"RustCrypto ctr::Ctr128BE / AES-128\""
                 << ",\"fileSystemTable\":[";
         for (size_t i = 0; i < metadata.fileSystems.size(); ++i) {
             if (i != 0) report << ',';
