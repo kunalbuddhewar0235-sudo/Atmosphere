@@ -4854,8 +4854,8 @@ private fun saveActivityLifecycleReport(){
     if(titleKeysUri!=null){
      titleKeys=readBoundedKeyDocument(titleKeysUri,1024*1024)
     }
+    val memorySample=AndroidHostProfile.collect(applicationContext)
     val created=contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     val memorySample=AndroidHostProfile.collect(applicationContext)
      JSONObject(createAuthenticatedSessionForFormat(
       descriptor.fd,normFmt,prodKeys!!,titleKeys,memorySample))
     }?:throw IllegalStateException("Could not open the selected NSP package descriptor.")
@@ -4871,6 +4871,9 @@ private fun saveActivityLifecycleReport(){
     createdHandle=created.optString("sessionHandle","0").toLongOrNull()
      ?:created.optLong("sessionHandle",0L)
     if(createdHandle<=0L)throw IllegalStateException("Rust returned an invalid session handle ($createdHandle).")
+    NativeVulkanProbe.setRustShellMemoryPoolSample(
+     memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
+     memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice)
     NativeVulkanProbe.handOffTitleSessionToRustShell(createdHandle)
     authenticatedTitleSessionHandle=createdHandle
     ""
@@ -6992,10 +6995,15 @@ if(presentationRunning&&phase091mActive&&phase091mStage=="RECOVERY_RUNNING"){
   // serializes the trim with guest CPU slices and session teardown.
   val titleHandle=authenticatedTitleSessionHandle
   thread(name="Peanuts-Memory-Pressure-Trim",isDaemon=true){
+   val sample=AndroidHostProfile.collect(applicationContext)
+   try{
+    NativeVulkanProbe.setRustShellMemoryPoolSample(
+     sample.totalMemoryBytes,sample.availableMemoryBytes,sample.memoryThresholdBytes,
+     sample.lowMemory,sample.lowRamDevice)
+   }catch(_:Throwable){}
    try{NativeVulkanProbe.trimMemory(level)}catch(_:Throwable){}
    if(titleHandle>0L){
     try{
-     val sample=AndroidHostProfile.collect(applicationContext)
      NativeVulkanProbe.applyAuthenticatedTitleSessionMemoryPressure(
       titleHandle,sample.totalMemoryBytes,sample.availableMemoryBytes,
       sample.memoryThresholdBytes,sample.lowMemory,sample.lowRamDevice)
