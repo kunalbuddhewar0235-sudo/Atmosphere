@@ -7,9 +7,11 @@
 
 use crate::android_title_session::{AndroidTitleSessionDrawBackend, TitleDrawSessionError};
 use crate::ash_vulkan_device::{
-    FrameRetireOutcome, LiveFrameCoordinatorError, LiveTitleFrameCoordinator,
     SwapchainInfo, SwapchainPresentOutcome, SwapchainPresentStatus,
     VulkanAndroidBootstrapError, VulkanAndroidDevice,
+};
+use crate::live_gpu_frame_coordinator::{
+    FrameRetireOutcome, LiveFrameCoordinatorError, LiveTitleFrameCoordinator,
 };
 use crate::maxwell_vulkan_graphics_pipeline::{
     VulkanGraphicsDrawExecutor, VulkanGraphicsExecutorError,
