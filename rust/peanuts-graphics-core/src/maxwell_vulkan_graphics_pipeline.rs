@@ -1040,6 +1040,50 @@ impl Drop for OwnedGraphicsPipeline {
     }
 }
 
+fn build_guest_uniform_descriptor_layout_bindings(
+    constant_buffers: &BTreeMap<u32, u64>,
+    limits: &GraphicsDeviceLimits,
+) -> Result<Vec<vk::DescriptorSetLayoutBinding>, VulkanGraphicsExecutorError> {
+    if constant_buffers.len() > MAX_GUEST_UBO_BINDINGS_PER_PIPELINE
+        || constant_buffers.len() > limits.max_descriptor_set_uniform_buffers as usize
+    {
+        return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+    }
+    let vertex_bank_count = u32::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS);
+    let maximum_binding = vertex_bank_count.checked_mul(2)
+        .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+    let mut stage_counts = [0u32; 2];
+    let mut layout_bindings = Vec::new();
+    layout_bindings.try_reserve_exact(constant_buffers.len())
+        .map_err(|_| VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+
+    for (&binding, &range) in constant_buffers {
+        let (stage_index, stage_flags) = if binding < vertex_bank_count {
+            (0usize, vk::ShaderStageFlags::VERTEX)
+        } else if binding < maximum_binding {
+            (1usize, vk::ShaderStageFlags::FRAGMENT)
+        } else {
+            return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+        };
+        stage_counts[stage_index] = stage_counts[stage_index].checked_add(1)
+            .ok_or(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+        if stage_counts[stage_index] > limits.max_per_stage_descriptor_uniform_buffers
+            || range == 0
+            || range > u64::from(limits.max_uniform_buffer_range)
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+        }
+        layout_bindings.push(
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(stage_flags),
+        );
+    }
+    Ok(layout_bindings)
+}
+
 fn create_guest_descriptor_pool(
     device: &Arc<Device>,
 ) -> Result<vk::DescriptorPool, VulkanGraphicsExecutorError> {
@@ -1407,37 +1451,8 @@ impl VulkanGraphicsDrawExecutor {
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
         let descriptor_set_layout = if let Some(bindings) = constant_buffers.filter(|map| !map.is_empty()) {
-            if bindings.len() > self.graphics_limits.max_descriptor_set_uniform_buffers as usize {
-                return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
-            }
-            let mut stage_counts = [0u32; 2];
-            let mut layout_bindings = Vec::new();
-            layout_bindings.try_reserve_exact(bindings.len())
-                .map_err(|_| VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
-            for (&binding, &range) in bindings {
-                let (stage_index, stage_flags) = if binding < u32::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS) {
-                    (0usize, vk::ShaderStageFlags::VERTEX)
-                } else if binding < (u32::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS) * 2) {
-                    (1usize, vk::ShaderStageFlags::FRAGMENT)
-                } else {
-                    return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
-                };
-                stage_counts[stage_index] = stage_counts[stage_index].checked_add(1)
-                    .ok_or(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
-                if stage_counts[stage_index] > self.graphics_limits.max_per_stage_descriptor_uniform_buffers
-                    || range == 0
-                    || range > u64::from(self.graphics_limits.max_uniform_buffer_range)
-                {
-                    return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
-                }
-                layout_bindings.push(
-                    vk::DescriptorSetLayoutBinding::default()
-                        .binding(binding)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                        .descriptor_count(1)
-                        .stage_flags(stage_flags),
-                );
-            }
+            let layout_bindings =
+                build_guest_uniform_descriptor_layout_bindings(bindings, &self.graphics_limits)?;
             let info = vk::DescriptorSetLayoutCreateInfo::default()
                 .bindings(&layout_bindings);
             unsafe { self.device.create_descriptor_set_layout(&info, None)? }
@@ -1890,8 +1905,8 @@ impl VulkanGraphicsDrawExecutor {
     /// Uploads staged vertex/index bytes and records all draws using translated
     /// Switch GM20B guest shaders cached on this device.
     ///
-    /// Fails closed on incompatible vertex formats, non-empty descriptor
-    /// requirements (UBO descriptor-set binding lands in Step 4b), or cache
+    /// Fails closed on incompatible vertex formats, missing guest native
+    /// constant-buffer resources, device descriptor-limit violations, or cache
     /// exhaustion — never silently falls back to bootstrap shaders.
     pub fn record_draws_with_guest_shaders(
         &mut self,
