@@ -627,8 +627,8 @@ mod tests {
         assert_eq!(read_u64(&shared.bytes, ring + 8), Some(16));
         for sample in 1..=20u64 {
             shared.write_npad_ring(ring, &snapshot, 0, sample, true).unwrap();
-            assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
-            assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(15));
+            assert_eq!(read_u64(&shared.bytes, ring + 16), Some(sample % 16));
+            assert_eq!(read_u64(&shared.bytes, ring + 24), Some(sample.min(15)));
         }
 
         let storage = ring + RING_HEADER_SIZE;
