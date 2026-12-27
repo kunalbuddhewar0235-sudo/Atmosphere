@@ -53,24 +53,82 @@ pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
 }
 
 /// # Safety
-/// bytes must point to size readable bytes; hashed_bytes must be aligned and writable.
+/// `bytes` must point to `size` readable bytes.
+/// `hashed_bytes` must be aligned and writable. Each non-null digest output
+/// must point to 32 writable bytes. Output buffers must not overlap the input
+/// or each other.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_cnmt_digest_verify_ex(
+    bytes: *const u8,
+    size: usize,
+    hashed_bytes: *mut usize,
+    calculated_digest: *mut u8,
+    stored_digest: *mut u8,
+) -> i32 {
+    if !hashed_bytes.is_null() {
+        unsafe { ptr::write(hashed_bytes, 0); }
+    }
+    if !calculated_digest.is_null() {
+        unsafe { ptr::write_bytes(calculated_digest, 0, CNMT_DIGEST_SIZE); }
+    }
+    if !stored_digest.is_null() {
+        unsafe { ptr::write_bytes(stored_digest, 0, CNMT_DIGEST_SIZE); }
+    }
+    if hashed_bytes.is_null() {
+        return CNMT_DIGEST_INVALID_INPUT;
+    }
+
+    let prefix = match validate_span(bytes, size) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+
+    // Only bytes before the final 0x20-byte digest are hashed.
+    let payload = unsafe { slice::from_raw_parts(bytes, prefix) };
+    let mut calculated = digest(payload);
+    let stored = unsafe { slice::from_raw_parts(bytes.add(prefix), CNMT_DIGEST_SIZE) };
+    let matches = constant_time_equal(&calculated, stored);
+
+    if !calculated_digest.is_null() {
+        unsafe {
+            ptr::copy_nonoverlapping(
+                calculated.as_ptr(),
+                calculated_digest,
+                CNMT_DIGEST_SIZE,
+            );
+        }
+    }
+    if !stored_digest.is_null() {
+        unsafe {
+            ptr::copy_nonoverlapping(stored.as_ptr(), stored_digest, CNMT_DIGEST_SIZE);
+        }
+    }
+
+    for byte in calculated.iter_mut() {
+        unsafe { ptr::write_volatile(byte, 0); }
+    }
+    unsafe { ptr::write(hashed_bytes, prefix); }
+
+    if matches { CNMT_DIGEST_OK } else { CNMT_DIGEST_MISMATCH }
+}
+
+/// Compatibility entry point for callers that only need pass/fail and the
+/// number of hashed prefix bytes.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_cnmt_digest_verify(
-    bytes:*const u8,size:usize,hashed_bytes:*mut usize
-)->i32{
-    if hashed_bytes.is_null(){return CNMT_DIGEST_INVALID_INPUT;}
-    unsafe{ptr::write(hashed_bytes,0);}
-    let prefix=match validate_span(bytes,size){Ok(v)=>v,Err(e)=>return e};
-
-    // The caller's span is validated above and by this function's safety
-    // contract. SHA-256 consumes only the CNMT payload before its trailing hash.
-    let payload=unsafe{slice::from_raw_parts(bytes,prefix)};
-    let mut calculated=digest(payload);
-    let stored=unsafe{slice::from_raw_parts(bytes.add(prefix),CNMT_DIGEST_SIZE)};
-    let matches=constant_time_equal(&calculated,stored);
-    for byte in calculated.iter_mut(){unsafe{ptr::write_volatile(byte,0);}}
-    unsafe{ptr::write(hashed_bytes,prefix);}
-    if matches{CNMT_DIGEST_OK}else{CNMT_DIGEST_MISMATCH}
+    bytes: *const u8,
+    size: usize,
+    hashed_bytes: *mut usize,
+) -> i32 {
+    unsafe {
+        peanuts_cnmt_digest_verify_ex(
+            bytes,
+            size,
+            hashed_bytes,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    }
 }
 
 pub fn abi_self_check()->bool{mem::size_of::<usize>()==8&&CNMT_DIGEST_SIZE==32}
