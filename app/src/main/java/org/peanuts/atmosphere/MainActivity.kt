@@ -545,7 +545,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "Maxwell method-dispatch validation" to {NativeVulkanProbe.validateMaxwellMethodDispatch()},
    "Vulkan resource lifetime stress" to {NativeVulkanProbe.runDeviceResourceLifetimeStressTest()},
    "Concurrent Vulkan resource stress" to {NativeVulkanProbe.runConcurrentResourceLifetimeStressTest()},
-   "Phase 0.83 · guest buffer-cache lifecycle" to {NativeVulkanProbe.runGuestBufferCacheDeviceTest()},
+   "Phase 0.83 · guest buffer-cache lifecycle and six Vulkan allocation-failure rollback stages" to {NativeVulkanProbe.runGuestBufferCacheDeviceTest()},
    "Phase 0.84 · multi-submission cache stress" to {NativeVulkanProbe.runGuestBufferCacheStressTest()},
    "Phase 0.85 · cache capacity and cleanup" to {NativeVulkanProbe.runGuestBufferCacheCapacityTest()},
    "Phase 0.86 · cache concurrency" to {NativeVulkanProbe.runGuestBufferCacheConcurrencyTest()},
@@ -2258,7 +2258,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        val poolSummary=if(pool!=null&&pool.optBoolean("ok"))
         " · Vulkan pool blocks "+pool.optInt("poolBlocksBefore")+"/"+pool.optInt("peakPoolBlocks")+"/"+pool.optInt("poolBlocksAfter")+" (before/peak/after), bytes "+pool.optLong("poolBytesBefore")+"/"+pool.optLong("peakPoolBytes")+"/"+pool.optLong("poolBytesAfter")
        else " · Vulkan pool reclamation report missing"
-       "PASS · "+result.optString("deviceName")+" · upload/cache hit/revision replacement verified · old buffer retained before fence and released after fence"+poolSummary
+       val failures=result.optJSONObject("vulkanAllocationFailureInjection")
+       val failureSummary=if(failures!=null&&failures.optInt("stagesPassed")==failures.optInt("stagesRequested")&&failures.optBoolean("rollbackVerified")&&failures.optBoolean("cacheAccountingUnchanged"))
+        " · Vulkan OOM rollback "+failures.optInt("stagesPassed")+"/"+failures.optInt("stagesRequested")+" stages verified"
+       else " · Vulkan OOM rollback report missing or incomplete"
+       "PASS · "+result.optString("deviceName")+" · upload/cache hit/revision replacement verified · old buffer retained before fence and released after fence"+failureSummary+poolSummary
       }else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
       button.isEnabled=true
      }
@@ -2266,7 +2270,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   root.addView(guestBufferCacheStatus)
-  root.addView(label("Uses a real Vulkan transfer submission against the old cached buffer. The old resource must remain retired until its submission fence completes; the updated revision must upload independently.",12f))
+  root.addView(label("Runs six one-shot failures through the production Rust/Ash Vulkan path: VkBuffer creation, VkDeviceMemory allocation, map, mapped-block initialization, buffer bind and upload flush. Every failure must publish no cache entry, preserve accounting and be followed by successful pool reclamation and upload. Also verifies fence-gated revision replacement.",12f))
   root.addView(label("PHASE 0.84 · MULTI-SUBMISSION CACHE STRESS",18f,true))
   val cacheStressStatus=label("Multi-allocation stress and serial-ordered retirement test not run yet.",13f)
   root.addView(Button(this).apply {
