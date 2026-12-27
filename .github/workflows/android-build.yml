@@ -48,15 +48,6 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
       - name: Install pinned cargo-ndk
         run: cargo install cargo-ndk --version 3.3.0 --locked
-      - name: Regenerate Cargo.lock with the pinned Cargo resolver
-        run: cargo generate-lockfile --manifest-path rust/peanuts-graphics-core/Cargo.toml
-      - name: Export Cargo-resolved lockfile for repository reconciliation
-        uses: actions/upload-artifact@v4
-        with:
-          name: peanuts-graphics-core-cargo-lock
-          path: rust/peanuts-graphics-core/Cargo.lock
-          if-no-files-found: error
-          retention-days: 7
       - name: Run deterministic Rust host regression suite
         run: cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
       - name: Compile Rust core production library
