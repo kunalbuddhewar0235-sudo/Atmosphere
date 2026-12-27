@@ -21,11 +21,11 @@ codegen-units = 1
 
 [dependencies]
 aes = { version = "0.9.4", features = ["zeroize"] }
-ctr = { version = "0.10.1", default-features = false }
 ash = { version = "0.38.0", default-features = false, features = ["debug", "std"] }
+ctr = { version = "0.10.1", default-features = false }
 rsa = { version = "0.10.0", default-features = false, features = ["getrandom"] }
-zeroize = "1.9.2"
 sha2 = { version = "0.11.3", default-features = false }
+zeroize = "1.9.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 ash = { version = "0.38.0", default-features = false, features = ["linked"] }
