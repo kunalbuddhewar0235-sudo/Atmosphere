@@ -557,6 +557,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val packageUri=if(skipSavedPackageForUnifiedRun)null else selectedPackageUri
   val keysUri=if(skipSavedKeysForUnifiedRun)null else selectedHeaderKeysUri
   val elfBytes=lastSelectedElfBytes
+  // CNMT verification depends on successful section authentication in Phase 2.06.
+  // Keep the dependency result explicit instead of reporting the same integrity
+  // failure twice as two independent test failures.
+  val ncaSectionIntegrityVerifiedForCnmt=AtomicBoolean(false)
   // Run the same Rust-owned ELF planner used by both loaders before scheduling
   // any execution test. Arbitrary SAF documents must not become four failures.
   val elfValidation=if(elfBytes!=null&&NativeVulkanProbe.isLoaded){
@@ -587,16 +591,29 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
        val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,false,null))
-       if(parsed.optInt("sectionIntegrityFailedCount")>0||parsed.optString("sectionIntegrityStatus")=="failed"){
+       val sectionIntegrityVerified=
+        parsed.optBoolean("headerSignatureVerified")&&
+        parsed.optBoolean("sectionHeaderHashesVerified")&&
+        parsed.optBoolean("sectionIntegrityVerified")&&
+        parsed.optInt("sectionIntegrityFailedCount")==0&&
+        parsed.optInt("sectionIntegrityUnsupportedCount")==0
+       ncaSectionIntegrityVerifiedForCnmt.set(sectionIntegrityVerified)
+       if(!sectionIntegrityVerified){
         parsed.put("ok",false)
          .put("failureStage","ncaSectionIntegrity")
-         .put("failureDetail","NCA main-header parsing completed, but one or more decrypted filesystem sections failed hierarchical integrity verification.")
+         .put("failureDetail","NCA section integrity is not fully verified. CNMT content parsing and content-hash verification are blocked until every supported section passes.")
        }
        parsed.toString()
       }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
      }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
     })
     checks.add("CNMT · complete referenced-content SHA-256 verification" to {
+     if(!ncaSectionIntegrityVerifiedForCnmt.get()){
+      JSONObject().put("ok",false).put("blocked",true)
+       .put("stage","dependencyNotVerified")
+       .put("detail","Blocked because Phase 2.06 did not authenticate every NCA filesystem section. This is a dependency block, not a second independent integrity failure.")
+       .toString()
+     }else{
      val progressBytes=AtomicLong(0L)
      val progressRecord=AtomicInteger(0)
      val listener=object:NativeVulkanProbe.ContentVerificationListener{
@@ -627,6 +644,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        parsed.toString()
       }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
      }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
+     }
     })
    }else{
     inputSkipped.add("Phase 2.06 · NCA header decryption" to "Select your own prod.keys document to run this check.")
@@ -720,12 +738,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      ).any{it.contains("cancel",ignoreCase=true)}
      val itemStatus=when{
       ok->"PASS"
+      result.optBoolean("blocked")->"BLOCKED_DEPENDENCY"
       unifiedSuiteCancelRequested&&cancellationReported->"CANCELLED"
       else->"FAIL"
      }
      results.put(JSONObject().put("name",check.first).put("status",itemStatus)
       .put("elapsedMs",System.currentTimeMillis()-testStartedAt).put("report",result))
-     when(itemStatus){"PASS"->passed++;"CANCELLED"->skippedForCancel++;else->failed++}
+     when(itemStatus){
+      "PASS"->passed++
+      "CANCELLED"->skippedForCancel++
+      "BLOCKED_DEPENDENCY"->blocked++
+      else->failed++
+     }
      val pm=getSystemService(POWER_SERVICE) as? PowerManager
      val thermal=if(android.os.Build.VERSION.SDK_INT>=29)pm?.currentThermalStatus?:PowerManager.THERMAL_STATUS_NONE else PowerManager.THERMAL_STATUS_NONE
      peakThermalStatus=maxOf(peakThermalStatus,thermal)
