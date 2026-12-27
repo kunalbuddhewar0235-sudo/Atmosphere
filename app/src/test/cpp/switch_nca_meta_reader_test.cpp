@@ -276,6 +276,13 @@ void testRejectsCnmtTrailingDigestMismatch() {
         verifiedRange(sectionBytes.size()), ncaEntry,
         readPlaintext, &ncaEntry, summary, contents, contentMeta);
     assert(result.error == NcaMetaNcaError::CnmtDigestMismatch);
+    assert(result.cnmtEntryName == "metadata.cnmt");
+    assert(result.cnmtEntrySize == cnmt.size());
+    assert(result.ncaSectionDataOffsetBytes == 0);
+    assert(result.ncaSectionDataSizeBytes == sectionBytes.size());
+    assert(result.cnmtHashedPrefixBytes ==
+           cnmt.size() - CnmtReader::kDigestSize);
+    assert(result.cnmtCalculatedDigest != result.cnmtStoredDigest);
     assert(summary.titleId == 0 && !summary.trailingDigestVerified);
     assert(contents.empty() && contentMeta.empty());
 }
