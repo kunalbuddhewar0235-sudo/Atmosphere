@@ -1043,7 +1043,7 @@ impl Drop for OwnedGraphicsPipeline {
 fn build_guest_uniform_descriptor_layout_bindings(
     constant_buffers: &BTreeMap<u32, u64>,
     limits: &GraphicsDeviceLimits,
-) -> Result<Vec<vk::DescriptorSetLayoutBinding>, VulkanGraphicsExecutorError> {
+) -> Result<Vec<vk::DescriptorSetLayoutBinding<'static>>, VulkanGraphicsExecutorError> {
     if constant_buffers.len() > MAX_GUEST_UBO_BINDINGS_PER_PIPELINE
         || constant_buffers.len() > limits.max_descriptor_set_uniform_buffers as usize
     {
