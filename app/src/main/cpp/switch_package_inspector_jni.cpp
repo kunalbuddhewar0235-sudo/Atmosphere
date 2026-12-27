@@ -1177,7 +1177,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtTrailingDigestPresent\":" << (cnmtSummary.trailingDigestPresent ? "true" : "false")
                << ",\"cnmtTrailingDigestVerified\":"
                << (cnmtSummary.trailingDigestVerified ? "true" : "false")
-const char* cnmtTrailingDigestVerificationStatusName(
+               << ",\"cnmtTrailingDigestVerificationStatus\":"
                 << jsonQuoteUtf8(cnmtSummary.trailingDigestPresent
                     ? "opaqueRetailDigest; authenticatedByNcaSign1AndSectionTree"
                     : "missingOrNotParsed")
