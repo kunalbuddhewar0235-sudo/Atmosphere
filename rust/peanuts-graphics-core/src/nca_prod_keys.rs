@@ -154,12 +154,12 @@ pub fn parse_header_key_safe(contents: &[u8]) -> Result<NcaHeaderKey, i32> {
 pub fn parse_key_area_access_key_safe(
     contents: &[u8],
     key_index: u8,
-    generation: u8,
+    effective_generation: u8,
 ) -> Result<KeyAreaAccessKey, i32> {
     if contents.len() > MAXIMUM_PROD_KEYS_BYTES {
         return Err(KEY_AREA_INPUT_TOO_LARGE);
     }
-    parse_key_area_key(contents, key_index, generation).map(KeyAreaAccessKey)
+    parse_key_area_key(contents, key_index, effective_generation).map(KeyAreaAccessKey)
 }
 
 fn parse_header_key(contents: &[u8]) -> Result<[u8; HEADER_KEY_BYTES], i32> {
@@ -259,13 +259,13 @@ fn expected_key_area_name(key_index: u8, master_key_revision: u8) -> ([u8; 40], 
 fn parse_key_area_key(
     contents: &[u8],
     key_index: u8,
-    generation: u8,
+    effective_generation: u8,
 ) -> Result<[u8; KEY_AREA_KEY_BYTES], i32> {
     if key_index >= 3 {
         return Err(KEY_AREA_INVALID_INDEX);
     }
     let Some(master_key_revision) =
-        nca_key_area_master_key_revision(generation)
+        nca_key_area_master_key_revision(effective_generation)
     else {
         return Err(KEY_AREA_UNSUPPORTED_GENERATION);
     };
@@ -360,7 +360,7 @@ pub unsafe extern "C" fn peanuts_nca_key_area_key_parse_prod_keys(
     contents: *const u8,
     size: usize,
     key_index: u8,
-    generation: u8,
+    effective_generation: u8,
     output: *mut u8,
     output_capacity: usize,
 ) -> i32 {
@@ -373,7 +373,7 @@ pub unsafe extern "C" fn peanuts_nca_key_area_key_parse_prod_keys(
     }
 
     let input = unsafe { core::slice::from_raw_parts(contents, size) };
-    match parse_key_area_key(input, key_index, generation) {
+    match parse_key_area_key(input, key_index, effective_generation) {
         Ok(mut key) => {
             unsafe { ptr::copy_nonoverlapping(key.as_ptr(), output, key.len()) };
             secure_zero(&mut key);
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn parses_all_key_area_classes_case_insensitively() {
-        let input = b"master_key_03 = ignored\nkey_area_key_application_02 = 000102030405060708090a0b0c0d0e0f\nkey_area_key_ocean_02 = 101112131415161718191a1b1c1d1e1f\nKEY_AREA_KEY_SYSTEM_03 = 202122232425262728292a2b2c2d2e2f\n";
+        let input = b"master_key_03 = ignored\nkey_area_key_application_02 = 000102030405060708090a0b0c0d0e0f\nkey_area_key_ocean_02 = 101112131415161718191a1b1c1d1e1f\nKEY_AREA_KEY_SYSTEM_02 = 202122232425262728292a2b2c2d2e2f\n";
         for index in 0..3 {
             let key = parse_key_area_key(input, index, 3).unwrap();
             let expected: [u8; KEY_AREA_KEY_BYTES] =
@@ -488,6 +488,13 @@ mod tests {
         let expected: [u8; KEY_AREA_KEY_BYTES] =
             core::array::from_fn(|index| index as u8);
         assert_eq!(selected, expected);
+
+        // Generations zero and one both use the original master-key revision.
+        let legacy = b"key_area_key_application_00 = 101112131415161718191a1b1c1d1e1f\n";
+        let legacy_expected: [u8; KEY_AREA_KEY_BYTES] =
+            core::array::from_fn(|index| 0x10 + index as u8);
+        assert_eq!(parse_key_area_key(legacy, 0, 0).unwrap(), legacy_expected);
+        assert_eq!(parse_key_area_key(legacy, 0, 1).unwrap(), legacy_expected);
     }
 
     #[test]
