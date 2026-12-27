@@ -188,17 +188,30 @@ impl NvHostSyncpointTable {
         self.complete_submissions(&[submission_id])
     }
 
-    /// Atomically retire a group of submissions whose Vulkan fences have all
-    /// signaled. All allocation and ID validation occurs before any pending
-    /// fence or syncpoint min_value is changed. This makes a retry of a failed
-    /// frame retirement safe: the caller never receives a partially retired
-    /// batch.
-    ///
-    /// Submission IDs with no syncpoint fence are allowed; NvDrv tracks those
-    /// separately and uses this method for the complete mixed batch.
+    /// Atomically retire IDs from a mixed frame. Unfenced IDs are allowed;
+    /// only matching fence records are removed from this table.
     pub fn complete_submissions(
         &mut self,
         submission_ids: &[u64],
+    ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
+        self.complete_submissions_inner(submission_ids, false)
+    }
+
+    /// Atomically retire a set of submissions that are known to have reserved
+    /// syncpoint fences. Every supplied ID must have a pending fence; a missing
+    /// entry indicates ledger corruption and must not be mistaken for unfenced
+    /// work.
+    pub fn complete_fenced_submissions(
+        &mut self,
+        submission_ids: &[u64],
+    ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
+        self.complete_submissions_inner(submission_ids, true)
+    }
+
+    fn complete_submissions_inner(
+        &mut self,
+        submission_ids: &[u64],
+        require_every_id_fenced: bool,
     ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
         if submission_ids.is_empty() {
             return Ok(Vec::new());
@@ -212,8 +225,9 @@ impl NvHostSyncpointTable {
         let matching_count = self.pending.iter()
             .filter(|entry| submission_ids.contains(&entry.submission_id))
             .count();
-        // A batch containing only unfenced submissions has nothing to retire
-        // from this table. Leave unrelated pending fence storage untouched.
+        if require_every_id_fenced && matching_count != submission_ids.len() {
+            return Err(NvHostSyncpointError::SubmissionNotFound);
+        }
         if matching_count == 0 {
             return Ok(Vec::new());
         }
@@ -234,8 +248,6 @@ impl NvHostSyncpointTable {
             }
         }
 
-        // The pre-reserved remaining queue is now complete. Publish it before
-        // advancing min_value; no fallible operation follows this point.
         self.pending = remaining;
         for (index, &affected) in affected_ids.iter().enumerate() {
             if !affected {
