@@ -52,7 +52,8 @@ std::int32_t peanuts_cnmt_digest_verify(
 
 // Extended diagnostic form. Optional digest outputs receive the calculated
 // SHA-256 and stored trailing SHA-256 respectively. Each non-null output must
-// point to 32 writable bytes and must not overlap the input or another output.
+// point to 32 writable bytes. No output buffer may overlap the input or
+// another output buffer.
 std::int32_t peanuts_cnmt_digest_verify_ex(
     const std::uint8_t* bytes,
     std::size_t size,
