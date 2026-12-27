@@ -105,10 +105,12 @@ static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, section_offset_bytes
 static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, data_offset_bytes) == 32);
 static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, data_size_bytes) == 40);
 static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, hash_region_offset_bytes) == 48);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, hash_region_size_bytes) == 56);
 static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, expected_master_hash) == 64);
 static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, calculated_master_hash) == 96);
 static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, diagnostic_flags) == 128);
 static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, reserved_diagnostics) == 132);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, reserved) == 4);
 static_assert(sizeof(PeanutsNcaMainHeaderMetadataFfi) == 120,
               "Rust NCA main-header metadata ABI mismatch");
 static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, content_size) == 8);
