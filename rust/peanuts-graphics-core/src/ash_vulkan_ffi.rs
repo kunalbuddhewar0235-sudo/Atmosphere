@@ -938,8 +938,9 @@ mod android {
         STATUS_OK
     }
 
-    /// Detach without issuing Vulkan calls after the device is lost. Native
-    /// allocations are left for vkDestroyDevice to reclaim.
+    /// Device loss proves queued work is no longer using resources, but Vulkan
+    /// child handles are still valid and must be explicitly destroyed before
+    /// vkDestroyDevice. Run the same backing teardown as the successful-idle path.
     #[no_mangle]
     pub unsafe extern "C" fn peanuts_rust_gpu_memory_context_abandon_after_device_loss(
         raw_context: *mut c_void,
@@ -948,7 +949,7 @@ mod android {
             return STATUS_INVALID_ARGUMENT;
         }
         let mut context = unsafe { Box::from_raw(raw_context.cast::<RustGpuMemoryContext>()) };
-        context.manager.forget_backings_after_device_loss();
+        context.manager.destroy_backings_after_quiescence();
         drop(context);
         STATUS_OK
     }
