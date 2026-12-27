@@ -1055,6 +1055,7 @@ mod android {
                 self.memory_properties,
                 self.non_coherent_atom_size,
                 initial_upload_capacity,
+                self.graphics_limits,
             )
         }
 
