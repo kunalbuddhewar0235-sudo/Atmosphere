@@ -767,7 +767,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
         } else {
             keyAreaAccessKeyParseStatus = peanuts_nca_key_area_key_parse_prod_keys(
                 keysText.data(), keysText.size(),
-                metadata.keyIndex, metadata.properKeyGeneration,
+                metadata.keyIndex, metadata.keyGeneration, metadata.keyGeneration2,
                 keyAreaAccessKey.data(), keyAreaAccessKey.size());
             if (keyAreaAccessKeyParseStatus != 0) {
                 ncaAesCtrKeyStatus = rustKeyAreaKeyErrorName(keyAreaAccessKeyParseStatus);
@@ -1106,6 +1106,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
                << ",\"keyAreaKeyClass\":" << jsonQuoteUtf8(keyAreaKeyClassName)
                << ",\"keyAreaKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
+               << ",\"prodKeysKeyAreaIndex\":"
+               << static_cast<unsigned>(metadata.properKeyGeneration == 0
+                    ? 0 : metadata.properKeyGeneration - 1u)
                << ",\"keyAreaKeyParseStatus\":" << keyAreaAccessKeyParseStatus
                << ",\"contentKeyRoute\":" << jsonQuoteUtf8(ncaContentKeyRoute)
                << ",\"rightsIdPresent\":" << (hasRightsId ? "true" : "false")
