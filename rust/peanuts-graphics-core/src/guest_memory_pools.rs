@@ -7,7 +7,7 @@
 
 use std::alloc::Layout;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use crate::fallible_shared::FallibleShared;
 use std::sync::atomic::Ordering;
 
@@ -637,13 +637,29 @@ fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnostic
     };
     let mut workers = Vec::new();
     let worker_capacity_ok = workers.try_reserve_exact(4).is_ok();
-    let concurrent_good = Arc::new(std::sync::atomic::AtomicBool::new(worker_capacity_ok));
-    let concurrent_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let concurrent_good = match FallibleShared::try_new(
+        std::sync::atomic::AtomicBool::new(worker_capacity_ok),
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            report.status = -1;
+            return report;
+        }
+    };
+    let concurrent_count = match FallibleShared::try_new(
+        std::sync::atomic::AtomicU32::new(0),
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            report.status = -1;
+            return report;
+        }
+    };
     if worker_capacity_ok {
         for _ in 0..4 {
             let worker_pools = concurrent_pools.clone();
-            let good = Arc::clone(&concurrent_good);
-            let count = Arc::clone(&concurrent_count);
+            let good = concurrent_good.clone();
+            let count = concurrent_count.clone();
             let spawn = std::thread::Builder::new().spawn(move || {
                 for _ in 0..64 {
                     match worker_pools.reserve_application_page(8 * 1024) {
