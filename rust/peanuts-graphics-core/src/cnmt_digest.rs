@@ -1,5 +1,7 @@
-//! Rust-owned CNMT trailing-digest policy and constant-time comparison.
-//! SHA-256 is computed by the pure Rust streaming implementation.
+//! Development-form CNMT trailing-digest verification helper.
+//! Retail production CNMT carries this value from its development counterpart,
+//! so do not use this self-hash check to authenticate retail CNMT bytes. Retail
+//! bytes are authenticated by the containing NCA Sign1 and section hash tree.
 
 use core::{mem, ptr, slice};
 use crate::cnmt::{CNMT_DIGEST_SIZE, CNMT_HEADER_SIZE, CNMT_MAXIMUM_FILE_SIZE};
@@ -26,8 +28,9 @@ fn constant_time_equal(lhs:&[u8;CNMT_DIGEST_SIZE],rhs:&[u8])->bool{
     difference==0
 }
 
-/// Verifies the trailing CNMT SHA-256 digest from a safe Rust slice.
-/// Returns the number of authenticated payload bytes before the digest.
+/// Verifies a development-form CNMT self-digest from a safe Rust slice.
+/// This is not valid as a retail CNMT authenticity check: production carries
+/// the development counterpart's digest. Returns the hashed prefix length.
 pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
     if bytes.len() > CNMT_MAXIMUM_FILE_SIZE {
         return Err(CNMT_DIGEST_FILE_TOO_LARGE);
