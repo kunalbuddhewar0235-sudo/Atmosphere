@@ -1194,10 +1194,10 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 if need_recreate {
+                    active.swapchain_recreation_pending = true;
                     let width = active._window.width().max(0) as u32;
                     let height = active._window.height().max(0) as u32;
                     if width > 0 && height > 0 {
-                        active.swapchain_recreation_pending = true;
                         log_retire_outcome(retire_active_frame(active, &mut backend));
                         let result = active._gpu.create_or_resize_swapchain(width, height);
                         if result.is_ok() || active._gpu.swapchain_info().is_none() {
@@ -1217,6 +1217,12 @@ pub fn android_main(app: AndroidApp) {
                                 eprintln!("Peanuts Vulkan swapchain recreation failed: {error:?}");
                             }
                         }
+                    } else {
+                        // The window is currently minimized; do not present to
+                        // the retired/out-of-date swapchain. Retry after backoff
+                        // until Android reports a nonzero extent.
+                        active.next_swapchain_retry_at =
+                            Some(Instant::now() + Duration::from_millis(250));
                     }
                 }
             }
