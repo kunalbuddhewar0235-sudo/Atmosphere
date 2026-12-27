@@ -445,7 +445,12 @@ mod android {
                 }
             };
             Ok(Self {
-                device, command_pool, command_buffer, image_available, in_flight_fence,
+                device,
+                command_pool,
+                command_buffer,
+                image_available,
+                in_flight_fence,
+                swapchain_recreation_required: false,
             })
         }
 
