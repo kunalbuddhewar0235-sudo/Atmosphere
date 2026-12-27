@@ -1998,6 +1998,56 @@ mod tests {
     use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 
     #[test]
+    fn builds_stage_qualified_uniform_descriptor_layouts_with_device_limits() {
+        let constant_buffers = BTreeMap::from([(1u32, 48u64), (19u32, 80u64)]);
+        let bindings = build_guest_uniform_descriptor_layout_bindings(
+            &constant_buffers,
+            &GraphicsDeviceLimits::vulkan_1_1_minimum(),
+        )
+        .unwrap();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].binding, 1);
+        assert_eq!(bindings[0].descriptor_type, vk::DescriptorType::UNIFORM_BUFFER);
+        assert_eq!(bindings[0].descriptor_count, 1);
+        assert_eq!(bindings[0].stage_flags, vk::ShaderStageFlags::VERTEX);
+        assert_eq!(bindings[1].binding, 19);
+        assert_eq!(bindings[1].stage_flags, vk::ShaderStageFlags::FRAGMENT);
+    }
+
+    #[test]
+    fn rejects_uniform_descriptor_bank_range_and_stage_count_overflow() {
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+
+        let invalid_bank = BTreeMap::from([(36u32, 16u64)]);
+        assert!(matches!(
+            build_guest_uniform_descriptor_layout_bindings(&invalid_bank, &limits),
+            Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
+        ));
+
+        let oversized_range = BTreeMap::from([(0u32, u64::from(limits.max_uniform_buffer_range) + 1)]);
+        assert!(matches!(
+            build_guest_uniform_descriptor_layout_bindings(&oversized_range, &limits),
+            Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
+        ));
+
+        let too_many_vertex_banks = (0u32..=limits.max_per_stage_descriptor_uniform_buffers)
+            .map(|binding| (binding, 16u64))
+            .collect::<BTreeMap<_, _>>();
+        assert!(matches!(
+            build_guest_uniform_descriptor_layout_bindings(&too_many_vertex_banks, &limits),
+            Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
+        ));
+
+        let mut tight_set_limit = limits;
+        tight_set_limit.max_descriptor_set_uniform_buffers = 1;
+        let two_bindings = BTreeMap::from([(1u32, 16u64), (19u32, 16u64)]);
+        assert!(matches!(
+            build_guest_uniform_descriptor_layout_bindings(&two_bindings, &tight_set_limit),
+            Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
+        ));
+    }
+
+    #[test]
     fn maps_every_supported_vertex_format_and_rejects_unsupported() {
         assert_eq!(
             map_backend_vertex_format_to_vk(BackendVertexFormat::R32G32B32A32_SFLOAT),
