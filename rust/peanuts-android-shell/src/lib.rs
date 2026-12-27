@@ -375,7 +375,13 @@ fn native_bindings_for_batch(
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
     let upload_count = batch.draws.iter().try_fold(0usize, |total, draw| {
         total.checked_add(draw.plan.vertex_uploads.len())
-            .and_then(|count| count.checked_add(usize::from(draw.plan.index_upload.is_some())))
+            .and_then(|count| {
+                if draw.plan.index_upload.is_some() {
+                    count.checked_add(1)
+                } else {
+                    Some(count)
+                }
+            })
     }).ok_or_else(|| "native GPU binding count overflow".to_owned())?;
     let mut bindings = Vec::new();
     bindings.try_reserve_exact(upload_count)
