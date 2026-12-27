@@ -1212,6 +1212,7 @@ pub struct VulkanGraphicsDrawExecutor {
     non_coherent_atom_size: u64,
     graphics_limits: GraphicsDeviceLimits,
     descriptor_pool: vk::DescriptorPool,
+    descriptor_sets_allocated_this_frame: usize,
     vertex_module: vk::ShaderModule,
     fragment_module: vk::ShaderModule,
     vertex_digest: [u8; 32],
@@ -1279,6 +1280,7 @@ impl VulkanGraphicsDrawExecutor {
             non_coherent_atom_size: non_coherent_atom_size.max(1),
             graphics_limits,
             descriptor_pool,
+            descriptor_sets_allocated_this_frame: 0,
             vertex_module,
             fragment_module,
             vertex_digest,
@@ -1605,6 +1607,16 @@ impl VulkanGraphicsDrawExecutor {
             }
         }
 
+        // The caller waits for the previous frame fence before invoking this
+        // recorder, so resetting this pool cannot invalidate in-flight sets.
+        unsafe {
+            self.device.reset_descriptor_pool(
+                self.descriptor_pool,
+                vk::DescriptorPoolResetFlags::empty(),
+            )?;
+        }
+        self.descriptor_sets_allocated_this_frame = 0;
+
         let viewport = [vk::Viewport {
             x: 0.0,
             y: 0.0,
@@ -1627,9 +1639,6 @@ impl VulkanGraphicsDrawExecutor {
             let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
             let (vertex_module, vertex_digest, fragment_module, fragment_digest) =
                 if let Some(pair) = guest_pair {
-                    if !pair.constant_buffers.is_empty() {
-                        return Err(VulkanGraphicsPlanError::UnsupportedDescriptorBindings.into());
-                    }
                     validate_draw_inputs_for_guest_shaders(&draw.plan, pair)?;
                     let (vertex_module, vertex_digest) = self.get_or_create_guest_shader_module(
                         &pair.vertex_spirv,
@@ -1649,8 +1658,9 @@ impl VulkanGraphicsDrawExecutor {
                         self.fragment_digest,
                     )
                 };
-            let (_, pipeline) = self.ensure_pipeline(
+            let (pipeline_layout, pipeline, descriptor_set_layout) = self.ensure_pipeline(
                 &draw.plan,
+                guest_pair.map(|pair| &pair.constant_buffers),
                 color_format,
                 render_pass,
                 vertex_module,
@@ -1664,6 +1674,18 @@ impl VulkanGraphicsDrawExecutor {
                     vk::PipelineBindPoint::GRAPHICS,
                     pipeline,
                 );
+            }
+            if let Some(pair) = guest_pair {
+                self.bind_guest_constant_buffers(
+                    command_buffer,
+                    pipeline_layout,
+                    descriptor_set_layout,
+                    pair,
+                    &draw.plan,
+                    native_buffers,
+                )?;
+            } else if !draw.plan.constant_buffer_uploads.is_empty() {
+                return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
             }
             for upload in &draw.plan.vertex_uploads {
                 let binding = u32::from(upload.binding_id.unwrap_or(0));
