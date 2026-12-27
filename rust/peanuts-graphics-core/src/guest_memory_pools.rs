@@ -273,17 +273,30 @@ impl PoolBuffer {
         class: AllocationClass,
         bytes: u64,
     ) -> Result<Self, GuestMemoryPoolError> {
+        Self::try_new_with(ledger, class, bytes, |size| {
+            let mut storage = Vec::new();
+            storage.try_reserve_exact(size)
+                .map_err(|_| GuestMemoryPoolError::AllocationFailure)?;
+            storage.resize(size, 0);
+            Ok(storage)
+        })
+    }
+
+    /// Injectable allocator boundary used to prove that a failed host allocation
+    /// drops its already-acquired quota lease before returning to the caller.
+    fn try_new_with(
+        ledger: &Arc<Mutex<PoolLedger>>,
+        class: AllocationClass,
+        bytes: u64,
+        allocate: impl FnOnce(usize) -> Result<Vec<u8>, GuestMemoryPoolError>,
+    ) -> Result<Self, GuestMemoryPoolError> {
         let size = usize::try_from(bytes).map_err(|_| GuestMemoryPoolError::AllocationFailure)?;
-        {
-            lock_ledger(ledger).reserve(class, bytes)?;
-        }
+        lock_ledger(ledger).reserve(class, bytes)?;
         let lease = PoolLease { ledger: Arc::clone(ledger), class, bytes };
-        let mut storage = Vec::new();
-        if storage.try_reserve_exact(size).is_err() {
-            drop(lease);
+        let storage = allocate(size)?;
+        if storage.len() != size {
             return Err(GuestMemoryPoolError::AllocationFailure);
         }
-        storage.resize(size, 0);
         Ok(Self { bytes: storage, _lease: lease })
     }
 
@@ -418,6 +431,326 @@ impl GuestMemoryPools {
     ) -> Result<PoolBuffer, GuestMemoryPoolError> {
         PoolBuffer::try_new(&self.ledger, AllocationClass::FatalCrash, bytes)
     }
+}
+
+/// Stable report for the real Rust guest-memory pool diagnostic invoked by Android JNI.
+/// Every flag describes an operation against a fresh GuestMemoryPools ledger.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestMemoryPoolDeviceDiagnosticReport {
+    pub abi_version: u32,
+    pub status: i32,
+    pub checks_requested: u32,
+    pub checks_passed: u32,
+    pub application_exhaustion_verified: u32,
+    pub applet_exhaustion_verified: u32,
+    pub system_core_exhaustion_verified: u32,
+    pub system_mod_asset_exhaustion_verified: u32,
+    pub emergency_limit_verified: u32,
+    pub overflow_rejected: u32,
+    pub allocation_failure_rollback_verified: u32,
+    pub concurrent_accounting_verified: u32,
+    pub low_memory_lease_preserved: u32,
+    pub reclamation_verified: u32,
+    pub cloned_ledger_shared: u32,
+    pub final_accounting_zero: u32,
+}
+
+fn diagnostic_plan(application_gameplay_bytes: u64) -> GuestMemoryPoolPlan {
+    GuestMemoryPoolPlan {
+        guest_physical_limit_bytes: MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        host_constrained_budget_bytes: 256 * MIB,
+        application_pool_bytes: application_gameplay_bytes + 16 * 1024,
+        application_emergency_borrow_bytes: 16 * 1024,
+        application_gameplay_bytes,
+        applet_gameplay_bytes: APPLET_GAMEPLAY_DEFAULT_BYTES,
+        system_core_bytes: SYSTEM_CORE_DISCIPLINE_BYTES,
+        system_mod_asset_heap_bytes: SYSTEM_MOD_ASSET_HEAP_BYTES,
+    }
+}
+
+fn record_diagnostic(report: &mut GuestMemoryPoolDeviceDiagnosticReport, passed: bool) -> u32 {
+    report.checks_requested = report.checks_requested.saturating_add(1);
+    if passed {
+        report.checks_passed = report.checks_passed.saturating_add(1);
+        1
+    } else {
+        0
+    }
+}
+
+fn run_guest_memory_pool_device_diagnostics() -> GuestMemoryPoolDeviceDiagnosticReport {
+    const ABI_VERSION: u32 = 1;
+    const APPLICATION_TEST_BYTES: u64 = 112 * 1024;
+    let mut report = GuestMemoryPoolDeviceDiagnosticReport {
+        abi_version: ABI_VERSION,
+        ..GuestMemoryPoolDeviceDiagnosticReport::default()
+    };
+    let pools = GuestMemoryPools::new(diagnostic_plan(APPLICATION_TEST_BYTES));
+
+    let application = pools.reserve_application_page(APPLICATION_TEST_BYTES);
+    let applet = pools.allocate_applet_buffer(APPLET_GAMEPLAY_DEFAULT_BYTES);
+    let system_core = pools.borrow_system_temporary(SYSTEM_CORE_DISCIPLINE_BYTES);
+    let system_mod = pools.allocate_system_mod_asset_buffer(SYSTEM_MOD_ASSET_HEAP_BYTES);
+    let emergency = pools.borrow_application_emergency(16 * 1024);
+
+    let application_ok = match application {
+        Ok(lease) => {
+            let exhausted = matches!(
+                pools.reserve_application_page(1),
+                Err(GuestMemoryPoolError::PoolExhausted)
+            );
+            let exact = pools.snapshot().application_gameplay_used_bytes == APPLICATION_TEST_BYTES;
+            drop(lease);
+            exhausted && exact && pools.snapshot().application_gameplay_used_bytes == 0
+        }
+        Err(_) => false,
+    };
+    report.application_exhaustion_verified =
+        record_diagnostic(&mut report, application_ok);
+
+    let applet_ok = match applet {
+        Ok(buffer) => {
+            let exhausted = matches!(
+                pools.allocate_applet_buffer(1),
+                Err(GuestMemoryPoolError::PoolExhausted)
+            );
+            let exact = buffer.len() as u64 == APPLET_GAMEPLAY_DEFAULT_BYTES
+                && pools.snapshot().applet_used_bytes == APPLET_GAMEPLAY_DEFAULT_BYTES;
+            drop(buffer);
+            exhausted && exact && pools.snapshot().applet_used_bytes == 0
+        }
+        Err(_) => false,
+    };
+    report.applet_exhaustion_verified = record_diagnostic(&mut report, applet_ok);
+
+    let system_core_ok = match system_core {
+        Ok(buffer) => {
+            let exhausted = matches!(
+                pools.borrow_system_temporary(1),
+                Err(GuestMemoryPoolError::PoolExhausted)
+            );
+            let exact = buffer.len() as u64 == SYSTEM_CORE_DISCIPLINE_BYTES
+                && pools.snapshot().system_core_used_bytes == SYSTEM_CORE_DISCIPLINE_BYTES;
+            drop(buffer);
+            exhausted && exact && pools.snapshot().system_core_used_bytes == 0
+        }
+        Err(_) => false,
+    };
+    report.system_core_exhaustion_verified =
+        record_diagnostic(&mut report, system_core_ok);
+
+    let system_mod_ok = match system_mod {
+        Ok(buffer) => {
+            let exhausted = matches!(
+                pools.allocate_system_mod_asset_buffer(1),
+                Err(GuestMemoryPoolError::PoolExhausted)
+            );
+            let exact = buffer.len() as u64 == SYSTEM_MOD_ASSET_HEAP_BYTES
+                && pools.snapshot().system_mod_asset_used_bytes == SYSTEM_MOD_ASSET_HEAP_BYTES;
+            drop(buffer);
+            exhausted && exact && pools.snapshot().system_mod_asset_used_bytes == 0
+        }
+        Err(_) => false,
+    };
+    report.system_mod_asset_exhaustion_verified =
+        record_diagnostic(&mut report, system_mod_ok);
+
+    let emergency_ok = match emergency {
+        Ok(buffer) => {
+            let rejected = matches!(
+                pools.borrow_application_emergency(1),
+                Err(GuestMemoryPoolError::EmergencyBorrowLimitExceeded)
+            );
+            let exact = buffer.len() as u64 == 16 * 1024
+                && pools.snapshot().application_emergency_borrowed_bytes == 16 * 1024;
+            drop(buffer);
+            rejected && exact
+                && pools.snapshot().application_emergency_borrowed_bytes == 0
+        }
+        Err(_) => false,
+    };
+    report.emergency_limit_verified = record_diagnostic(&mut report, emergency_ok);
+
+    // Force only the ledger's checked-add boundary in this isolated fixture.
+    // Restore the local ledger immediately after observing the expected error.
+    let overflow_ok = {
+        let mut ledger = lock_ledger(&pools.ledger);
+        ledger.application_gameplay_used_bytes = u64::MAX - 7;
+        let before = ledger.application_gameplay_used_bytes;
+        let rejected = matches!(
+            ledger.reserve(AllocationClass::ApplicationGameplay, 8),
+            Err(GuestMemoryPoolError::ArithmeticOverflow)
+        );
+        let unchanged = ledger.application_gameplay_used_bytes == before;
+        ledger.application_gameplay_used_bytes = 0;
+        rejected && unchanged
+    };
+    report.overflow_rejected = record_diagnostic(&mut report, overflow_ok);
+
+    let before_failure = pools.snapshot();
+    let failed_allocation = PoolBuffer::try_new_with(
+        &pools.ledger,
+        AllocationClass::ApplicationGameplay,
+        4096,
+        |_size| Err(GuestMemoryPoolError::AllocationFailure),
+    );
+    let rollback_ok = matches!(failed_allocation, Err(GuestMemoryPoolError::AllocationFailure))
+        && pools.snapshot() == before_failure;
+    report.allocation_failure_rollback_verified =
+        record_diagnostic(&mut report, rollback_ok);
+
+    // Four host threads share one ledger. Their 8 KiB reservations fit exactly
+    // in the 32 KiB test quota, and every lease must retire to zero.
+    let concurrent_pools = GuestMemoryPools::new(diagnostic_plan(32 * 1024));
+    let mut workers = Vec::new();
+    let worker_capacity_ok = workers.try_reserve_exact(4).is_ok();
+    let concurrent_good = Arc::new(std::sync::atomic::AtomicBool::new(worker_capacity_ok));
+    let concurrent_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    if worker_capacity_ok {
+        for _ in 0..4 {
+            let worker_pools = concurrent_pools.clone();
+            let good = Arc::clone(&concurrent_good);
+            let count = Arc::clone(&concurrent_count);
+            let spawn = std::thread::Builder::new().spawn(move || {
+                for _ in 0..64 {
+                    match worker_pools.reserve_application_page(8 * 1024) {
+                        Ok(lease) => {
+                            let used = worker_pools.snapshot().application_gameplay_used_bytes;
+                            if used > worker_pools.plan().application_gameplay_bytes {
+                                good.store(false, Ordering::Release);
+                            }
+                            count.fetch_add(1, Ordering::Relaxed);
+                            std::thread::yield_now();
+                            drop(lease);
+                        }
+                        Err(_) => good.store(false, Ordering::Release),
+                    }
+                }
+            });
+            match spawn {
+                Ok(worker) => workers.push(worker),
+                Err(_) => concurrent_good.store(false, Ordering::Release),
+            }
+        }
+    }
+    for worker in workers {
+        if worker.join().is_err() {
+            concurrent_good.store(false, Ordering::Release);
+        }
+    }
+    let concurrent_ok = concurrent_good.load(Ordering::Acquire)
+        && concurrent_count.load(Ordering::Relaxed) == 4 * 64
+        && concurrent_pools.snapshot().application_gameplay_used_bytes == 0;
+    report.concurrent_accounting_verified =
+        record_diagnostic(&mut report, concurrent_ok);
+
+    // A low-memory clamp must not invalidate a live lease, but it must reject
+    // new allocations until usage drains below the policy limit.
+    let pressure_buffer = pools.allocate_applet_buffer(17 * MIB);
+    let pressure_ok = match pressure_buffer {
+        Ok(mut buffer) => {
+            buffer[0] = 0xA5;
+            let pressure = pools.apply_low_memory_pressure();
+            let snapshot = pools.snapshot();
+            let still_live = buffer.len() == (17 * MIB) as usize
+                && buffer[0] == 0xA5
+                && snapshot.applet_used_bytes == 17 * MIB
+                && snapshot.applet_limit_bytes == APPLET_GAMEPLAY_MIN_BYTES;
+            let future_rejected = matches!(
+                pools.allocate_applet_buffer(1),
+                Err(GuestMemoryPoolError::PoolExhausted)
+            );
+            drop(buffer);
+            let reclaimed = pools.snapshot().applet_used_bytes == 0;
+            pools.restore_applet_gameplay_limit();
+            still_live
+                && matches!(pressure, Err(GuestMemoryPoolError::PoolExhausted))
+                && future_rejected
+                && reclaimed
+                && pools.snapshot().applet_limit_bytes == APPLET_GAMEPLAY_DEFAULT_BYTES
+        }
+        Err(_) => false,
+    };
+    report.low_memory_lease_preserved =
+        record_diagnostic(&mut report, pressure_ok);
+
+    let clone_ok = {
+        let clone = pools.clone();
+        match clone.allocate_applet_buffer(4096) {
+            Ok(buffer) => {
+                let visible = pools.snapshot().applet_used_bytes == 4096;
+                drop(buffer);
+                visible && pools.snapshot().applet_used_bytes == 0
+            }
+            Err(_) => false,
+        }
+    };
+    report.cloned_ledger_shared = record_diagnostic(&mut report, clone_ok);
+
+    let reclaim_ok = {
+        let applet = pools.allocate_applet_buffer(1024 * 1024);
+        let mod_asset = pools.allocate_system_mod_asset_buffer(512 * 1024);
+        let core = pools.borrow_system_temporary(256 * 1024);
+        let emergency = pools.borrow_application_emergency(8 * 1024);
+        let fatal = pools.allocate_fatal_crash_buffer(64 * 1024);
+        let allocated = applet.is_ok() && mod_asset.is_ok() && core.is_ok()
+            && emergency.is_ok() && fatal.is_ok();
+        let snapshot = pools.snapshot();
+        drop(applet);
+        drop(mod_asset);
+        drop(core);
+        drop(emergency);
+        drop(fatal);
+        let final_snapshot = pools.snapshot();
+        allocated
+            && snapshot.applet_used_bytes == 1024 * 1024
+            && snapshot.system_mod_asset_used_bytes == 512 * 1024
+            && snapshot.system_core_used_bytes == 256 * 1024 + 64 * 1024
+            && snapshot.application_emergency_borrowed_bytes == 8 * 1024
+            && final_snapshot.application_gameplay_used_bytes == 0
+            && final_snapshot.application_emergency_borrowed_bytes == 0
+            && final_snapshot.applet_used_bytes == 0
+            && final_snapshot.system_core_used_bytes == 0
+            && final_snapshot.system_mod_asset_used_bytes == 0
+            && final_snapshot.fatal_crash_buffer_bytes == 0
+    };
+    report.reclamation_verified = record_diagnostic(&mut report, reclaim_ok);
+
+    let final_snapshot = pools.snapshot();
+    let zero = final_snapshot.application_gameplay_used_bytes == 0
+        && final_snapshot.application_emergency_borrowed_bytes == 0
+        && final_snapshot.applet_used_bytes == 0
+        && final_snapshot.system_core_used_bytes == 0
+        && final_snapshot.system_mod_asset_used_bytes == 0
+        && final_snapshot.fatal_crash_buffer_bytes == 0;
+    report.final_accounting_zero = record_diagnostic(&mut report, zero);
+
+    report.status = if report.checks_requested == 12
+        && report.checks_passed == report.checks_requested
+    {
+        0
+    } else {
+        -1
+    };
+    report
+}
+
+/// Execute bounded diagnostics against the production Rust pool ledger and RAII
+/// allocation types. This is a diagnostic fixture with deliberately small
+/// Application quotas; the Applet/System sizes exercise their configured limits.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_guest_memory_pool_run_device_diagnostics(
+    output: *mut GuestMemoryPoolDeviceDiagnosticReport,
+) -> i32 {
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return -1;
+    };
+    *output = GuestMemoryPoolDeviceDiagnosticReport::default();
+    let report = run_guest_memory_pool_device_diagnostics();
+    let status = report.status;
+    *output = report;
+    status
 }
 
 #[cfg(test)]
