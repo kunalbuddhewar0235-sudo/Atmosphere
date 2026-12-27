@@ -603,15 +603,24 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Submit succeeds, then fence wait fails -> cancels without advancing min_value.
+        // A transient fence timeout does not prove GPU completion. Keep the
+        // submission in flight and preserve max_value until a later wait succeeds.
         coord.record_present_result(true, false, &mut backend).unwrap();
-        let failed = coord.retire_in_flight(|| Err("ERROR_DEVICE_LOST"), &mut backend);
+        let failed = coord.retire_in_flight(|| Err("TIMEOUT"), &mut backend);
         assert!(matches!(failed, FrameRetireOutcome::FenceFailed { submission_count: 1, .. }));
+        assert!(coord.has_in_flight());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // Retry the same fence; only confirmed completion retires the submission.
+        let completed = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(completed, FrameRetireOutcome::Completed { .. }));
+        assert!(!coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
         // Unrecoverable record error cancels queued batch without wedging the loop.
-        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
         assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
         coord.record_present_result(false, false, &mut backend).unwrap();
         assert!(!coord.has_queued());
