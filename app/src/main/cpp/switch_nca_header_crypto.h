@@ -38,8 +38,10 @@ struct NcaKeyAreaKeyParseResult {
 };
 
 // Reads only the application/ocean/system key-area access key selected by
-// the NCA key index and proper key generation. The destination is cleared on
-// entry and on every failure; unrelated prod.keys values are ignored.
+// the NCA key index and effective key generation. The Rust parser maps that
+// generation to the zero-based master-key revision (max(generation - 1, 0))
+// before selecting the prod.keys suffix. The destination is cleared on entry
+// and every failure; unrelated prod.keys values are ignored.
 class NcaKeyAreaKeyParser {
 public:
     static constexpr size_t kKeyBytes = 16;
@@ -48,7 +50,7 @@ public:
 
     static NcaKeyAreaKeyParseResult parseProdKeys(
         const uint8_t* contents, size_t size,
-        uint8_t keyIndex, uint8_t keyGeneration,
+        uint8_t keyIndex, uint8_t effectiveKeyGeneration,
         uint8_t* keyDestination, size_t keyCapacity);
 };
 
