@@ -444,7 +444,11 @@ fn prepare_native_gpu_submission(
         }
     }
 
-    guest_buffer_upload_cache.retire_other_sessions(session_handle);
+    if let Err(error) = guest_buffer_upload_cache.retire_other_sessions(session_handle) {
+        // Session-scoped keys cannot alias the current title. Keep old cache
+        // entries and retry retirement rather than aborting this guest batch.
+        eprintln!("Peanuts stale-session GPU cache retirement deferred: {error}");
+    }
     if batch.draws.is_empty() {
         guest_buffer_upload_cache.collect_retired(manager);
         return Ok(Vec::new());
@@ -543,7 +547,9 @@ fn reconcile_guest_gpu_cache_session(
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-        active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0));
+        if let Err(error) = active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0)) {
+            eprintln!("Peanuts stale-session GPU cache retirement deferred: {error}");
+        }
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
 }
