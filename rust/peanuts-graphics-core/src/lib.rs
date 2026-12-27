@@ -156,6 +156,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && diagnostic_input::abi_self_check()
             && guest_memory::thread_local_abi_self_check()
             && guest_memory_budget::abi_self_check()
+            && guest_memory_pools::abi_self_check()
             && guest_gpu_memory_map::abi_self_check()
             && nvdrv::abi_self_check()
             && nvhost_syncpoint::abi_self_check()
