@@ -752,6 +752,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             metadata.rightsId.begin(), metadata.rightsId.end(),
             [](uint8_t value) { return value != 0; });
         const char* ncaAesCtrKeyStatus = "notResolved";
+        const char* ncaContentKeyRoute =
+            hasRightsId ? "externalTitleKeyRequired" : "internalKeyArea";
         const char* keyAreaKeyClassName =
             metadata.keyIndex == 0 ? "application" :
             metadata.keyIndex == 1 ? "ocean" :
@@ -1105,6 +1107,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"keyAreaKeyClass\":" << jsonQuoteUtf8(keyAreaKeyClassName)
                << ",\"keyAreaKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
                << ",\"keyAreaKeyParseStatus\":" << keyAreaAccessKeyParseStatus
+               << ",\"contentKeyRoute\":" << jsonQuoteUtf8(ncaContentKeyRoute)
+               << ",\"rightsIdPresent\":" << (hasRightsId ? "true" : "false")
                << ",\"rightsId\":" << jsonQuoteUtf8(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
                << ",\"ncaAesCtrKeyStatus\":" << jsonQuoteUtf8(ncaAesCtrKeyStatus)
                 << ",\"ncaAesCtrKeyUnwrapCompleted\":" << (ncaAesCtrKeyUnwrapCompleted ? "true" : "false")
