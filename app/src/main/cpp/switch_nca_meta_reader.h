@@ -108,9 +108,11 @@ private:
 };
 
 // Extracts and structurally parses the single .cnmt file from a verified
-// Meta NCA PartitionFS section. It verifies the trailing CNMT SHA-256 digest
-// before publishing parsed records. It does not interpret patch/delta extended
-// data, resolve tickets or launch content. NCA section integrity must pass first.
+// Meta NCA PartitionFS section. Digest policy is explicit: strict mode requires
+// a local trailing SHA-256 match; production mode reports a mismatch as the
+// inherited development digest, relying on production NCA Sign1 and verified
+// section integrity for byte authenticity. Structural and extended metadata
+// validation remain mandatory in both modes.
 class NcaMetaNcaReader {
 public:
     static constexpr uint8_t kMetaContentType = 1;
