@@ -7,6 +7,16 @@
 
 use ash::vk;
 
+/// Result of a device-wide and queue-wide quiescence check.
+/// Device loss is distinguished from an ordinary Vulkan error because Vulkan
+/// guarantees that submitted work is no longer using resources after loss.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VulkanDeviceIdleError {
+    DeviceLost,
+    Vulkan(vk::Result),
+}
+
+
 pub fn queue_supports_graphics_compute_present(
     flags: vk::QueueFlags,
     supports_present: bool,
@@ -1076,33 +1086,31 @@ mod android {
         /// returned unchanged; Vulkan defines it as equivalent to success when
         /// deciding whether resources remain in use, but child objects still
         /// require explicit destruction before vkDestroyDevice.
-        pub fn wait_for_device_idle(&self) -> Result<(), vk::Result> {
+        pub fn wait_for_device_idle(&self) -> Result<(), super::VulkanDeviceIdleError> {
             match unsafe { self.device.device_wait_idle() } {
                 Ok(()) => Ok(()),
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    Err(super::VulkanDeviceIdleError::DeviceLost)
+                }
                 Err(device_error) => {
                     // A device-wide wait may fail for reasons other than device
-                    // loss. Queue-idle waits provide an independent quiescence
-                    // proof for both queues used by this presentation adapter.
+                    // loss. Queue-idle waits independently prove quiescence for
+                    // every queue this adapter created.
                     let graphics = unsafe { self.device.queue_wait_idle(self.graphics_queue) };
                     let present = if self.present_queue == self.graphics_queue {
                         Ok(())
                     } else {
                         unsafe { self.device.queue_wait_idle(self.present_queue) }
                     };
-                    match (graphics, present) {
-                        (Ok(()), Ok(())) => Ok(()),
-                        (Err(error), _) => Err(error),
-                        (_, Err(error)) => Err(error),
+                    if graphics == Err(vk::Result::ERROR_DEVICE_LOST)
+                        || present == Err(vk::Result::ERROR_DEVICE_LOST)
+                    {
+                        return Err(super::VulkanDeviceIdleError::DeviceLost);
                     }
-                    .map_err(|queue_error| {
-                        if queue_error == vk::Result::ERROR_DEVICE_LOST {
-                            queue_error
-                        } else {
-                            // Preserve the device-wide failure when queue waits
-                            // do not independently prove that all work is idle.
-                            device_error
-                        }
-                    })
+                    if graphics.is_ok() && present.is_ok() {
+                        return Ok(());
+                    }
+                    Err(super::VulkanDeviceIdleError::Vulkan(device_error))
                 }
             }
         }
@@ -1459,7 +1467,7 @@ mod android {
                 };
                 let quiescent = matches!(
                     wait,
-                    Some(Ok(())) | Some(Err(vk::Result::ERROR_DEVICE_LOST))
+                    Some(Ok(())) | Some(Err(super::VulkanDeviceIdleError::DeviceLost))
                 );
 
                 if !quiescent {
