@@ -1068,7 +1068,34 @@ mod android {
         /// buffers, or other children. On ERROR_DEVICE_LOST, execution has
         /// terminated and the device teardown path abandons native wrappers.
         pub fn wait_for_device_idle(&self) -> Result<(), vk::Result> {
-            unsafe { self.device.device_wait_idle() }
+            match unsafe { self.device.device_wait_idle() } {
+                Ok(()) => Ok(()),
+                Err(device_error) => {
+                    // A device-wide wait may fail for reasons other than device
+                    // loss. Queue-idle waits provide an independent quiescence
+                    // proof for both queues used by this presentation adapter.
+                    let graphics = unsafe { self.device.queue_wait_idle(self.graphics_queue) };
+                    let present = if self.present_queue == self.graphics_queue {
+                        Ok(())
+                    } else {
+                        unsafe { self.device.queue_wait_idle(self.present_queue) }
+                    };
+                    match (graphics, present) {
+                        (Ok(()), Ok(())) => Ok(()),
+                        (Err(error), _) => Err(error),
+                        (_, Err(error)) => Err(error),
+                    }
+                    .map_err(|queue_error| {
+                        if queue_error == vk::Result::ERROR_DEVICE_LOST {
+                            queue_error
+                        } else {
+                            // Preserve the device-wide failure when queue waits
+                            // do not independently prove that all work is idle.
+                            device_error
+                        }
+                    })
+                }
+            }
         }
 
         pub fn wait_for_in_flight_frame(&self) -> Result<(), vk::Result> {
@@ -1410,7 +1437,7 @@ mod android {
     impl Drop for VulkanAndroidDevice {
         fn drop(&mut self) {
             unsafe {
-                let device_idle = self.device.device_wait_idle().is_ok();
+                let device_idle = self.wait_for_device_idle().is_ok();
                 if device_idle {
                     // A successful device-idle wait is the quiescence proof that
                     // allows normal child destruction and native backing release.
