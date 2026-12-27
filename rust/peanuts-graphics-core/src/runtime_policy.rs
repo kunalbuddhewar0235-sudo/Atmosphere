@@ -222,12 +222,12 @@ mod tests {
     }
 
     #[test]
-    fn guest_budget_scales_to_eight_gib_and_preserves_host_reserve() {
+    fn guest_budget_respects_four_gib_cap_and_preserves_host_reserve() {
         let p = calculate_guest_memory_budget(8 * 1024 * 1024 * 1024, u64::MAX, 256 * 1024 * 1024, false);
         assert_eq!(p.sample_valid, 1);
         assert_eq!(p.available_bytes, 8 * 1024 * 1024 * 1024);
         assert_eq!(p.host_reserve_bytes, 2 * 1024 * 1024 * 1024);
-        assert_eq!(p.recommended_maximum_guest_resident_bytes, 6 * 1024 * 1024 * 1024);
+        assert_eq!(p.recommended_maximum_guest_resident_bytes, 4 * 1024 * 1024 * 1024);
     }
 
     #[test]

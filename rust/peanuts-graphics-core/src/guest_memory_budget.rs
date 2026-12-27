@@ -8,7 +8,7 @@
 pub const GUEST_MEMORY_PAGE_SIZE: u64 = 4096;
 pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 160 * 1024 * 1024;
 pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = 768 * 1024 * 1024;
-pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 
 pub const MEMORY_PLAN_FLAG_LOW_MEMORY: u32 = 1 << 0;
@@ -54,33 +54,17 @@ pub struct GuestMemoryBudgetPlan {
 }
 
 pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMemoryBudgetPlan {
-    calculate_guest_memory_budget_for_mode(sample, crate::guest_memory_pools::GuestMemoryMode::Auto, None)
-}
-
-/// Calculate the Android-constrained resident budget for an explicit guest
-/// memory mode. Guest physical-memory metadata is not inferred from Android RAM.
-pub fn calculate_guest_memory_budget_for_mode(
-    sample: GuestMemoryBudgetSample,
-    requested_mode: crate::guest_memory_pools::GuestMemoryMode,
-    guest_physical_memory_bytes: Option<u64>,
-) -> GuestMemoryBudgetPlan {
-    let resolved_mode = crate::guest_memory_pools::resolve_guest_memory_mode(
-        requested_mode,
-        guest_physical_memory_bytes,
-    );
     let flags = (if sample.low_memory { MEMORY_PLAN_FLAG_LOW_MEMORY } else { 0 })
         | (if sample.low_ram_device { MEMORY_PLAN_FLAG_LOW_RAM_DEVICE } else { 0 });
     let reserve_divisor = if sample.low_ram_device { 3 } else { 4 };
-    let guest_mode_cap = resolved_mode.physical_limit_bytes();
     let effective_cap = if sample.low_ram_device {
-        guest_mode_cap.min(MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES)
+        MAXIMUM_GUEST_MEMORY_BUDGET_BYTES.min(MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES)
     } else {
-        guest_mode_cap
+        MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
     };
     let host_reserve = MINIMUM_HOST_HEADROOM_BYTES
         .max(sample.memory_threshold_bytes)
         .max(sample.total_memory_bytes / reserve_divisor);
-
     let mut plan = GuestMemoryBudgetPlan {
         status: GuestMemoryBudgetStatus::InvalidSample.code(),
         total_memory_bytes: sample.total_memory_bytes,
@@ -91,21 +75,16 @@ pub fn calculate_guest_memory_budget_for_mode(
         absolute_cap_bytes: MAXIMUM_GUEST_MEMORY_BUDGET_BYTES,
         flags,
     };
-
-    // Reject inconsistent readings instead of allowing an invalid OS sample to
-    // create an unbounded or underflowed budget.
     if sample.total_memory_bytes == 0
         || sample.available_memory_bytes > sample.total_memory_bytes
         || sample.memory_threshold_bytes > sample.total_memory_bytes
     {
         return plan;
     }
-
     if sample.low_memory {
         plan.status = GuestMemoryBudgetStatus::AndroidLowMemory.code();
         return plan;
     }
-
     let remaining = sample.available_memory_bytes.saturating_sub(host_reserve);
     let bounded = remaining.min(effective_cap);
     let page_aligned = bounded - (bounded % GUEST_MEMORY_PAGE_SIZE);
@@ -113,7 +92,6 @@ pub fn calculate_guest_memory_budget_for_mode(
         plan.status = GuestMemoryBudgetStatus::InsufficientAvailableMemory.code();
         return plan;
     }
-
     plan.status = GuestMemoryBudgetStatus::Ready.code();
     plan.guest_memory_budget_bytes = page_aligned;
     plan
@@ -123,11 +101,8 @@ pub fn abi_self_check() -> bool {
     GUEST_MEMORY_PAGE_SIZE == 0x1000
         && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 160 * 1024 * 1024
         && MINIMUM_HOST_HEADROOM_BYTES == 768 * 1024 * 1024
-        && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 8 * 1024 * 1024 * 1024
+        && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
         && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES == 512 * 1024 * 1024
-        && crate::guest_memory_pools::resolve_guest_memory_mode(
-            crate::guest_memory_pools::GuestMemoryMode::Auto, None,
-        ).physical_limit_bytes() == 4 * 1024 * 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES % GUEST_MEMORY_PAGE_SIZE == 0
         && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES % GUEST_MEMORY_PAGE_SIZE == 0
 }
@@ -168,22 +143,6 @@ mod tests {
         assert_eq!(plan.status, 0);
         assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
-    }
-
-    #[test]
-    fn explicit_eight_gib_guest_mode_removes_the_global_four_gib_cap() {
-        let plan = calculate_guest_memory_budget_for_mode(
-            sample(
-                16 * 1024 * 1024 * 1024,
-                15 * 1024 * 1024 * 1024,
-                512 * 1024 * 1024,
-            ),
-            crate::guest_memory_pools::GuestMemoryMode::EightGb,
-            Some(8 * 1024 * 1024 * 1024),
-        );
-        assert_eq!(plan.status, GuestMemoryBudgetStatus::Ready.code());
-        assert_eq!(plan.effective_cap_bytes, 8 * 1024 * 1024 * 1024);
-        assert_eq!(plan.guest_memory_budget_bytes, 8 * 1024 * 1024 * 1024);
     }
 
     #[test]

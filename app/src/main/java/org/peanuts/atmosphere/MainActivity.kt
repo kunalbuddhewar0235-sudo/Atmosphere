@@ -1003,26 +1003,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(label(
    "RAM: "+host.totalMemoryBytes/mib+" MiB total · "+host.availableMemoryBytes/mib+" MiB available · "+guestMemorySummary+" · Android low-memory: "+host.lowMemory+" · low-RAM device: "+host.lowRamDevice+" · low-memory threshold: "+host.memoryThresholdBytes/mib+" MiB. Rust policy only; no memory preallocated.",
    13f))
-   val guestMemoryPreferences=getSharedPreferences("peanuts_memory_settings",MODE_PRIVATE)
-   val guestMemoryModeLabels=arrayOf(
-    "Auto · exosphere enable_mem_mode=1",
-    "4 GB · retail mode",
-    "6 GB · explicit guest profile",
-    "8 GB · explicit guest profile")
-   val guestMemoryModeButton=Button(this).apply{
-    fun refreshModeLabel(){
-     val mode=guestMemoryPreferences.getInt("guest_memory_mode",0).coerceIn(0,3)
-     text="GUEST MEMORY MODE: "+guestMemoryModeLabels[mode]
-    }
-    refreshModeLabel()
-    setOnClickListener{
-     val current=guestMemoryPreferences.getInt("guest_memory_mode",0).coerceIn(0,3)
-     val next=(current+1)%guestMemoryModeLabels.size
-     guestMemoryPreferences.edit().putInt("guest_memory_mode",next).apply()
-     refreshModeLabel()
-    }
-   }
-   root.addView(guestMemoryModeButton)
 
 
   root.addView(label("ONE-TAP CPU + MEMORY + HORIZON REGRESSION",18f,true))
@@ -4302,8 +4282,7 @@ private fun saveActivityLifecycleReport(){
      JSONObject(NativeVulkanProbe.createAuthenticatedTitleSessionFromPfs0(
       descriptor.fd,keyBytes!!,null,
       memorySample.totalMemoryBytes,memorySample.availableMemoryBytes,
-      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice,
-       getSharedPreferences("peanuts_memory_settings",MODE_PRIVATE).getInt("guest_memory_mode",0).coerceIn(0,3),0L))
+      memorySample.memoryThresholdBytes,memorySample.lowMemory,memorySample.lowRamDevice))
     }?:throw IllegalStateException("Could not open the selected NSP package")
     if(!created.optBoolean("ok")){
      throw IllegalStateException("Rust title load failed · "+created.optString("error","unknown")+

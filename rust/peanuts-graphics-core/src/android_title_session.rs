@@ -14,8 +14,7 @@ use crate::{
         DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
     },
     guest_process::GuestProcessState,
-    guest_memory_budget::{calculate_guest_memory_budget, calculate_guest_memory_budget_for_mode, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
-    guest_memory_pools::GuestMemoryMode,
+    guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
     guest_scheduler::GuestSchedulerDisposition,
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
@@ -243,15 +242,9 @@ pub fn apply_title_memory_pressure_sample(
         .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
     let session = sessions.get_mut(&session_handle)
         .ok_or(TITLE_SESSION_NOT_FOUND)?;
-    // Reuse the selected guest mode for pressure recalculation. Android totalMem
-    // is host capacity, never a substitute for Switch guest physical-memory mode.
-    let pool_plan = session.runtime.memory_pool_plan()
-        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-    let plan = calculate_guest_memory_budget_for_mode(
-        sample,
-        pool_plan.requested_mode,
-        Some(pool_plan.guest_physical_limit_bytes),
-    );
+    // The guest physical ceiling is fixed at 4 GiB; host pressure only lowers
+    // the resident backing budget.
+    let plan = calculate_guest_memory_budget(sample);
     let requested = if plan.status == 0 {
         plan.guest_memory_budget_bytes
     } else {
@@ -971,11 +964,11 @@ pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
     }
 }
 
-/// Adaptive title creation. The same Rust-computed plan is passed directly to
-/// process-owned GuestMemory creation. A rejected plan closes the transferred
+/// Create a title using the fixed 4 GiB guest-memory ceiling and the current
+/// Android host-headroom sample. A rejected plan closes the transferred
 /// descriptor and returns before NSP parsing or guest-memory construction.
 #[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample_and_mode(
+pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     owned_fd: i32,
     prod_keys: *const u8,
     prod_keys_size: usize,
@@ -986,8 +979,6 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
     memory_threshold_bytes: u64,
     low_memory: u32,
     low_ram_device: u32,
-    guest_memory_mode: u32,
-    guest_physical_memory_bytes: u64,
     output: *mut PeanutsTitleSessionCreateReport,
     plan_output: *mut PeanutsGuestMemoryBudgetReport,
 ) -> i32 {
@@ -1030,35 +1021,13 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
         return TITLE_SESSION_INVALID_ARGUMENT;
     }
 
-    let requested_mode = match guest_memory_mode {
-        0 => GuestMemoryMode::Auto,
-        1 => GuestMemoryMode::FourGb,
-        2 => GuestMemoryMode::SixGb,
-        3 => GuestMemoryMode::EightGb,
-        _ => {
-            unsafe { drop(File::from_raw_fd(owned_fd)); }
-            unsafe { write_create_report(&mut *output, TITLE_SESSION_INVALID_ARGUMENT); }
-            if let Some(plan) = unsafe { plan_output.as_mut() } {
-                *plan = PeanutsGuestMemoryBudgetReport {
-                    abi_version: TITLE_SESSION_ABI_VERSION,
-                    status: TITLE_SESSION_INVALID_ARGUMENT,
-                    ..PeanutsGuestMemoryBudgetReport::default()
-                };
-            }
-            return TITLE_SESSION_INVALID_ARGUMENT;
-        }
-    };
-    let plan = calculate_guest_memory_budget_for_mode(
-        GuestMemoryBudgetSample {
-            total_memory_bytes,
-            available_memory_bytes,
-            memory_threshold_bytes,
-            low_memory: low_memory != 0,
-            low_ram_device: low_ram_device != 0,
-        },
-        requested_mode,
-        (guest_physical_memory_bytes != 0).then_some(guest_physical_memory_bytes),
-    );
+    let plan = calculate_guest_memory_budget(GuestMemoryBudgetSample {
+        total_memory_bytes,
+        available_memory_bytes,
+        memory_threshold_bytes,
+        low_memory: low_memory != 0,
+        low_ram_device: low_ram_device != 0,
+    });
     let plan_status = plan.status;
     let plan = guest_memory_budget_report(plan);
     if let Some(plan_output) = unsafe { plan_output.as_mut() } {
@@ -1071,15 +1040,13 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
     }
 
     unsafe {
-        create_title_session_with_memory_mode(
+        create_title_session(
             owned_fd,
             prod_keys,
             prod_keys_size,
             title_keys,
             title_keys_size,
             plan.guest_memory_budget_bytes,
-            requested_mode,
-            (guest_physical_memory_bytes != 0).then_some(guest_physical_memory_bytes),
             output,
         )
     }
@@ -1091,15 +1058,13 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
 /// owned_fd must be an open descriptor transferred to this function; it is
 /// closed on all return paths. Key pointers must reference their declared
 /// readable byte ranges. output must point to one writable report structure.
-unsafe fn create_title_session_with_memory_mode(
+unsafe fn create_title_session(
     owned_fd: i32,
     prod_keys: *const u8,
     prod_keys_size: usize,
     title_keys: *const u8,
     title_keys_size: usize,
     guest_memory_budget_bytes: u64,
-    guest_memory_mode: GuestMemoryMode,
-    guest_physical_memory_bytes: Option<u64>,
     output: *mut PeanutsTitleSessionCreateReport,
 ) -> i32 {
     if owned_fd < 0 {
@@ -1163,8 +1128,6 @@ unsafe fn create_title_session_with_memory_mode(
     }
     let config = AuthenticatedTitleRuntimeConfig {
         guest_memory_budget_bytes: memory_budget,
-        guest_memory_mode,
-        guest_physical_memory_bytes,
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
@@ -1278,32 +1241,7 @@ unsafe fn create_title_session_with_memory_mode(
     TITLE_SESSION_OK
 }
 
-/// Backward-compatible adaptive title creation defaults to Auto guest mode.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
-    owned_fd: i32,
-    prod_keys: *const u8,
-    prod_keys_size: usize,
-    title_keys: *const u8,
-    title_keys_size: usize,
-    total_memory_bytes: u64,
-    available_memory_bytes: u64,
-    memory_threshold_bytes: u64,
-    low_memory: u32,
-    low_ram_device: u32,
-    output: *mut PeanutsTitleSessionCreateReport,
-    plan_output: *mut PeanutsGuestMemoryBudgetReport,
-) -> i32 {
-    unsafe {
-        peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample_and_mode(
-            owned_fd, prod_keys, prod_keys_size, title_keys, title_keys_size,
-            total_memory_bytes, available_memory_bytes, memory_threshold_bytes,
-            low_memory, low_ram_device, 0, 0, output, plan_output,
-        )
-    }
-}
-
-/// Backward-compatible direct title creation uses conservative Auto/4 GB mode.
+/// Direct title creation is also bounded by the fixed 4 GiB ceiling.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
     owned_fd: i32,
@@ -1315,9 +1253,9 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
     output: *mut PeanutsTitleSessionCreateReport,
 ) -> i32 {
     unsafe {
-        create_title_session_with_memory_mode(
+        create_title_session(
             owned_fd, prod_keys, prod_keys_size, title_keys, title_keys_size,
-            guest_memory_budget_bytes, GuestMemoryMode::Auto, None, output,
+            guest_memory_budget_bytes, output,
         )
     }
 }
@@ -1994,7 +1932,7 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
-        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 8 * 1024 * 1024 * 1024
+        && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
         && core::mem::size_of::<PeanutsGuestMemoryBudgetReport>() == 64
         && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 56
         && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40
@@ -2063,7 +2001,7 @@ mod tests {
 
     #[test]
     fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
-        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 8 * 1024 * 1024 * 1024);
+        assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 4 * 1024 * 1024 * 1024);
         assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
     }
 
@@ -2098,13 +2036,13 @@ mod tests {
     }
 
     #[test]
-    fn explicit_eight_gib_mode_reaches_the_real_title_loader_budget() {
+    fn fixed_four_gib_ceiling_reaches_the_real_title_loader_and_ignores_host_surplus() {
         let (path, fd) = create_temporary_file(b"not a package");
         let keys = [b'k'];
         let mut report = PeanutsTitleSessionCreateReport::default();
         let mut plan = PeanutsGuestMemoryBudgetReport::default();
         let status = unsafe {
-            peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample_and_mode(
+            peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
                 fd,
                 keys.as_ptr(),
                 keys.len(),
@@ -2115,47 +2053,16 @@ mod tests {
                 512 * 1024 * 1024,
                 0,
                 0,
-                3,
-                8 * 1024 * 1024 * 1024,
                 &mut report,
                 &mut plan,
             )
         };
-        // The deliberately invalid fixture fails package authentication only
-        // after the mode-aware RAM planner has accepted the 8 GiB guest mode.
+        // The bad package is reached only after the host planner accepts the
+        // fixed 4 GiB ceiling; abundant host RAM cannot increase that ceiling.
         assert_eq!(status, TITLE_SESSION_LOAD_FAILED);
         assert_eq!(plan.status, TITLE_SESSION_OK);
-        assert_eq!(plan.effective_cap_bytes, 8 * 1024 * 1024 * 1024);
-        assert_eq!(plan.guest_memory_budget_bytes, 8 * 1024 * 1024 * 1024);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn invalid_guest_memory_mode_is_rejected_before_package_parsing() {
-        let (path, fd) = create_temporary_file(b"not a package");
-        let mut report = PeanutsTitleSessionCreateReport::default();
-        let mut plan = PeanutsGuestMemoryBudgetReport::default();
-        let status = unsafe {
-            peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample_and_mode(
-                fd,
-                core::ptr::null(),
-                0,
-                core::ptr::null(),
-                0,
-                8 * 1024 * 1024 * 1024,
-                6 * 1024 * 1024 * 1024,
-                512 * 1024 * 1024,
-                0,
-                0,
-                99,
-                0,
-                &mut report,
-                &mut plan,
-            )
-        };
-        assert_eq!(status, TITLE_SESSION_INVALID_ARGUMENT);
-        assert_eq!(report.status, TITLE_SESSION_INVALID_ARGUMENT);
-        assert_eq!(plan.status, TITLE_SESSION_INVALID_ARGUMENT);
+        assert_eq!(plan.effective_cap_bytes, 4 * 1024 * 1024 * 1024);
+        assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
         std::fs::remove_file(path).unwrap();
     }
 

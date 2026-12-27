@@ -17,7 +17,7 @@ use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
 use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 use crate::guest_memory_pools::{
-    GuestMemoryMode, GuestMemoryPoolError, GuestMemoryPoolPlan, GuestMemoryPoolSnapshot,
+    GuestMemoryPoolError, GuestMemoryPoolPlan, GuestMemoryPoolSnapshot,
     GuestMemoryPools, PoolBuffer, APPLET_GAMEPLAY_DEFAULT_BYTES,
     APPLET_GAMEPLAY_MAX_BYTES, APPLET_GAMEPLAY_MIN_BYTES,
 };
@@ -131,9 +131,6 @@ impl From<NvDrvError> for AuthenticatedTitleRuntimeError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedTitleRuntimeConfig {
     pub guest_memory_budget_bytes: u64,
-    /// Switch guest memory mode; Auto uses guest boot metadata, not Android RAM.
-    pub guest_memory_mode: GuestMemoryMode,
-    pub guest_physical_memory_bytes: Option<u64>,
     /// Gameplay applet working-set cap, constrained to 16–40 MiB.
     pub applet_gameplay_limit_bytes: u64,
     pub program_id_offset: u8,
@@ -149,8 +146,6 @@ impl Default for AuthenticatedTitleRuntimeConfig {
     fn default() -> Self {
         Self {
             guest_memory_budget_bytes: DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
-            guest_memory_mode: GuestMemoryMode::Auto,
-            guest_physical_memory_bytes: None,
             applet_gameplay_limit_bytes: APPLET_GAMEPLAY_DEFAULT_BYTES,
             program_id_offset: 0,
             filesystem_index: 0,
@@ -280,8 +275,6 @@ impl AuthenticatedTitleRuntime {
             reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
 
         let pool_plan = GuestMemoryPoolPlan::calculate(
-            config.guest_memory_mode,
-            config.guest_physical_memory_bytes,
             config.guest_memory_budget_bytes,
             config.applet_gameplay_limit_bytes,
         )?;

@@ -1,9 +1,9 @@
 //! Guest memory-pool policy inspired by Atmosphère's Mesosphere/Stratosphere split.
 //!
 //! This is an Android userspace policy, not a replacement for the Switch kernel's
-//! physical memory manager. Guest memory mode is selected from guest firmware
-//! metadata when available; Android host RAM is used only to constrain resident
-//! backing. The pool limits are logical ceilings and are never eagerly reserved.
+//! physical memory manager. This build uses a fixed 4 GiB guest ceiling;
+//! Android host RAM is used only to constrain resident backing. The pool limits
+//! are logical ceilings and are never eagerly reserved.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,105 +22,7 @@ pub const DEFAULT_FATAL_CRASH_BUFFER_BYTES: u64 = 1024 * 1024;
 
 pub const APPLICATION_POOL_4GB_BYTES: u64 = 3285 * MIB;
 pub const APPLET_POOL_4GB_BYTES: u64 = 507 * MIB;
-pub const APPLICATION_POOL_6GB_BYTES: u64 = 4916 * MIB;
-pub const APPLET_POOL_6GB_BYTES: u64 = 562 * MIB;
-pub const APPLICATION_POOL_8GB_BYTES: u64 = 6964 * MIB;
-pub const APPLET_POOL_8GB_BYTES: u64 = 562 * MIB;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GuestMemoryMode {
-    /// Resolve from guest firmware/boot metadata. If unavailable, use retail 4 GB mode.
-    Auto,
-    FourGb,
-    SixGb,
-    EightGb,
-}
-
-/// Read Atmosphère's [exosphere] enable_mem_mode key. A missing key or
-/// missing section keeps retail 4 GB behavior; value 1 opts into boot-config
-/// memory-mode selection, whose default is Auto.
-pub fn exosphere_enable_mem_mode_enabled(contents: &str) -> bool {
-    let mut in_exosphere_section = false;
-    for line in contents.lines() {
-        let line = line.split(|ch| ch == '#' || ch == ';').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_exosphere_section = line[1..line.len() - 1].trim().eq_ignore_ascii_case("exosphere");
-            continue;
-        }
-        if !in_exosphere_section {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            if key.trim().eq_ignore_ascii_case("enable_mem_mode") {
-                return matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
-            }
-        }
-    }
-    false
-}
-
-/// Mirror exosphere.ini: disabled selects the 4 GB retail cap; enabled selects
-/// the guest boot-config mode and therefore resolves Auto from guest metadata.
-pub fn guest_memory_mode_from_exosphere_ini(contents: &str) -> GuestMemoryMode {
-    if exosphere_enable_mem_mode_enabled(contents) {
-        GuestMemoryMode::Auto
-    } else {
-        GuestMemoryMode::FourGb
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ResolvedGuestMemoryMode {
-    FourGb,
-    SixGb,
-    EightGb,
-}
-
-impl ResolvedGuestMemoryMode {
-    pub const fn physical_limit_bytes(self) -> u64 {
-        match self {
-            Self::FourGb => 4 * GIB,
-            Self::SixGb => 6 * GIB,
-            Self::EightGb => 8 * GIB,
-        }
-    }
-
-    pub const fn application_pool_bytes(self) -> u64 {
-        match self {
-            Self::FourGb => APPLICATION_POOL_4GB_BYTES,
-            Self::SixGb => APPLICATION_POOL_6GB_BYTES,
-            Self::EightGb => APPLICATION_POOL_8GB_BYTES,
-        }
-    }
-
-    pub const fn applet_partition_bytes(self) -> u64 {
-        match self {
-            Self::FourGb => APPLET_POOL_4GB_BYTES,
-            Self::SixGb | Self::EightGb => APPLET_POOL_6GB_BYTES,
-        }
-    }
-}
-
-/// Resolve only from guest-console memory metadata, never Android totalMem.
-/// Auto uses the same conservative retail 4 GB default when guest metadata is absent.
-pub fn resolve_guest_memory_mode(
-    requested: GuestMemoryMode,
-    guest_physical_memory_bytes: Option<u64>,
-) -> ResolvedGuestMemoryMode {
-    match requested {
-        GuestMemoryMode::FourGb => ResolvedGuestMemoryMode::FourGb,
-        GuestMemoryMode::SixGb => ResolvedGuestMemoryMode::SixGb,
-        GuestMemoryMode::EightGb => ResolvedGuestMemoryMode::EightGb,
-        GuestMemoryMode::Auto => match guest_physical_memory_bytes.unwrap_or(4 * GIB) {
-            bytes if bytes >= 7 * GIB => ResolvedGuestMemoryMode::EightGb,
-            bytes if bytes >= 5 * GIB => ResolvedGuestMemoryMode::SixGb,
-            _ => ResolvedGuestMemoryMode::FourGb,
-        },
-    }
-}
+pub const MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES: u64 = 4 * GIB;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GuestMemoryPoolError {
@@ -136,8 +38,7 @@ pub enum GuestMemoryPoolError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestMemoryPoolPlan {
-    pub requested_mode: GuestMemoryMode,
-    pub resolved_mode: ResolvedGuestMemoryMode,
+    /// Fixed Switch retail guest physical-memory ceiling for this Android build.
     pub guest_physical_limit_bytes: u64,
     /// Android's dynamic guest-resident budget after host reserve and low-memory checks.
     pub host_constrained_budget_bytes: u64,
@@ -156,8 +57,6 @@ pub struct GuestMemoryPoolPlan {
 
 impl GuestMemoryPoolPlan {
     pub fn calculate(
-        requested_mode: GuestMemoryMode,
-        guest_physical_memory_bytes: Option<u64>,
         host_constrained_budget_bytes: u64,
         applet_gameplay_bytes: u64,
     ) -> Result<Self, GuestMemoryPoolError> {
@@ -170,11 +69,7 @@ impl GuestMemoryPoolPlan {
             return Err(GuestMemoryPoolError::InvalidAppletLimit);
         }
 
-        let resolved_mode = resolve_guest_memory_mode(
-            requested_mode,
-            guest_physical_memory_bytes,
-        );
-        let guest_physical_limit_bytes = resolved_mode.physical_limit_bytes();
+        let guest_physical_limit_bytes = MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES;
         let effective_budget = host_constrained_budget_bytes.min(guest_physical_limit_bytes);
         let system_bytes = SYSTEM_CORE_DISCIPLINE_BYTES
             .checked_add(SYSTEM_MOD_ASSET_HEAP_BYTES)
@@ -186,7 +81,7 @@ impl GuestMemoryPoolPlan {
             .checked_sub(non_application_reserve)
             .ok_or(GuestMemoryPoolError::BudgetTooSmall)?;
         let application_pool_bytes = remaining_for_application
-            .min(resolved_mode.application_pool_bytes());
+            .min(APPLICATION_POOL_4GB_BYTES);
         let application_emergency_borrow_bytes =
             application_pool_bytes.min(APPLICATION_EMERGENCY_BORROW_LIMIT_BYTES);
         let application_gameplay_bytes = application_pool_bytes
@@ -198,8 +93,6 @@ impl GuestMemoryPoolPlan {
         }
 
         Ok(Self {
-            requested_mode,
-            resolved_mode,
             guest_physical_limit_bytes,
             host_constrained_budget_bytes: effective_budget,
             application_pool_bytes,
@@ -489,53 +382,21 @@ mod tests {
 
     fn plan(budget: u64) -> GuestMemoryPoolPlan {
         GuestMemoryPoolPlan::calculate(
-            GuestMemoryMode::FourGb,
-            None,
             budget,
             APPLET_GAMEPLAY_DEFAULT_BYTES,
         ).unwrap()
     }
 
     #[test]
-    fn exosphere_mem_mode_config_is_scoped_and_defaults_to_retail_four_gb() {
-        assert_eq!(
-            guest_memory_mode_from_exosphere_ini("[exosphere]\nenable_mem_mode=0"),
-            GuestMemoryMode::FourGb,
-        );
-        assert_eq!(
-            guest_memory_mode_from_exosphere_ini("[exosphere]\nenable_mem_mode=1"),
-            GuestMemoryMode::Auto,
-        );
-        assert_eq!(
-            guest_memory_mode_from_exosphere_ini("[other]\nenable_mem_mode=1\n[exosphere]\nenable_mem_mode=0"),
-            GuestMemoryMode::FourGb,
-        );
-        assert_eq!(
-            guest_memory_mode_from_exosphere_ini("# comment\n[exosphere]\nenable_mem_mode = true ; enabled"),
-            GuestMemoryMode::Auto,
-        );
-    }
-
-    #[test]
-    fn auto_mode_uses_guest_physical_profile_not_android_host_ram() {
-        assert_eq!(
-            resolve_guest_memory_mode(GuestMemoryMode::Auto, None),
-            ResolvedGuestMemoryMode::FourGb,
-        );
-        assert_eq!(
-            resolve_guest_memory_mode(GuestMemoryMode::Auto, Some(6 * GIB)),
-            ResolvedGuestMemoryMode::SixGb,
-        );
-        assert_eq!(
-            resolve_guest_memory_mode(GuestMemoryMode::Auto, Some(8 * GIB)),
-            ResolvedGuestMemoryMode::EightGb,
-        );
+    fn guest_memory_ceiling_is_fixed_at_four_gibibytes() {
+        assert_eq!(MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, 4 * GIB);
+        assert_eq!(plan(8 * GIB).guest_physical_limit_bytes, 4 * GIB);
     }
 
     #[test]
     fn four_gb_pool_layout_respects_application_applet_and_system_discipline() {
         let plan = plan(4 * GIB);
-        assert_eq!(plan.resolved_mode, ResolvedGuestMemoryMode::FourGb);
+        assert_eq!(plan.guest_physical_limit_bytes, 4 * GIB);
         assert_eq!(plan.application_pool_bytes, APPLICATION_POOL_4GB_BYTES);
         assert_eq!(plan.applet_gameplay_bytes, 40 * MIB);
         assert_eq!(plan.system_core_bytes, SYSTEM_CORE_DISCIPLINE_BYTES);
@@ -551,29 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_six_and_eight_gb_modes_use_distinct_application_partitions() {
-        let six = GuestMemoryPoolPlan::calculate(
-            GuestMemoryMode::SixGb,
-            Some(6 * GIB),
-            6 * GIB,
-            APPLET_GAMEPLAY_DEFAULT_BYTES,
-        ).unwrap();
-        assert_eq!(six.resolved_mode, ResolvedGuestMemoryMode::SixGb);
-        assert_eq!(six.guest_physical_limit_bytes, 6 * GIB);
-        assert_eq!(six.application_pool_bytes, APPLICATION_POOL_6GB_BYTES);
-
-        let eight = GuestMemoryPoolPlan::calculate(
-            GuestMemoryMode::EightGb,
-            Some(8 * GIB),
-            8 * GIB,
-            APPLET_GAMEPLAY_DEFAULT_BYTES,
-        ).unwrap();
-        assert_eq!(eight.resolved_mode, ResolvedGuestMemoryMode::EightGb);
-        assert_eq!(eight.guest_physical_limit_bytes, 8 * GIB);
-        assert_eq!(eight.application_pool_bytes, APPLICATION_POOL_8GB_BYTES);
-    }
-
-    #[test]
     fn host_budget_scales_application_without_exceeding_guest_mode_partition() {
         let full = plan(4 * GIB);
         let constrained = plan(512 * MIB);
@@ -585,15 +423,15 @@ mod tests {
     #[test]
     fn invalid_and_too_small_budgets_fail_closed() {
         assert_eq!(
-            GuestMemoryPoolPlan::calculate(GuestMemoryMode::Auto, None, 0, 40 * MIB),
+            GuestMemoryPoolPlan::calculate(0, 40 * MIB),
             Err(GuestMemoryPoolError::InvalidBudget),
         );
         assert_eq!(
-            GuestMemoryPoolPlan::calculate(GuestMemoryMode::FourGb, None, 128 * MIB, 40 * MIB),
+            GuestMemoryPoolPlan::calculate(128 * MIB, 40 * MIB),
             Err(GuestMemoryPoolError::BudgetTooSmall),
         );
         assert_eq!(
-            GuestMemoryPoolPlan::calculate(GuestMemoryMode::FourGb, None, 4 * GIB, 15 * MIB),
+            GuestMemoryPoolPlan::calculate(4 * GIB, 15 * MIB),
             Err(GuestMemoryPoolError::InvalidAppletLimit),
         );
     }
