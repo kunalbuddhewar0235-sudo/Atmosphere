@@ -1344,6 +1344,22 @@ impl GuestProcessSessionCoordinator {
         Ok(record.ipc_runtime.nvdrv_take_pending_gpu_submission_ids())
     }
 
+    /// Atomically transfer the command processor's pending Maxwell draw events
+    /// and NvDrv GPU submission IDs from one process record. The single mutable
+    /// coordinator borrow prevents either queue from being consumed separately
+    /// if the process token becomes invalid between two independent lookups.
+    pub fn take_pending_maxwell_gpu_work(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<(Vec<MaxwellDrawEvent>, Vec<u64>), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let draw_events = record.maxwell_command_processor.take_draw_events();
+        let submission_ids = record.ipc_runtime.nvdrv_take_pending_gpu_submission_ids();
+        Ok((draw_events, submission_ids))
+    }
+
     pub fn complete_gpu_submission(
         &mut self,
         token: &GuestProcessToken,
