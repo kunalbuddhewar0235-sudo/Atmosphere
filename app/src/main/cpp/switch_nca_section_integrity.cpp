@@ -72,12 +72,10 @@ NcaSectionIntegrityResult NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
     result.hashRegionSizeBytes = ffiResult.hash_region_size_bytes;
     result.dataOffsetBytes = ffiResult.data_offset_bytes;
     result.dataSizeBytes = ffiResult.data_size_bytes;
-    std::copy(std::begin(ffiResult.expected_master_hash),
-              std::end(ffiResult.expected_master_hash),
-              result.expectedMasterHash.begin());
-    std::copy(std::begin(ffiResult.calculated_master_hash),
-              std::end(ffiResult.calculated_master_hash),
-              result.calculatedMasterHash.begin());
+    std::copy_n(ffiResult.expected_master_hash, result.expectedMasterHash.size(),
+                result.expectedMasterHash.begin());
+    std::copy_n(ffiResult.calculated_master_hash, result.calculatedMasterHash.size(),
+                result.calculatedMasterHash.begin());
     result.diagnosticFlags = ffiResult.diagnostic_flags;
     return result;
 }
