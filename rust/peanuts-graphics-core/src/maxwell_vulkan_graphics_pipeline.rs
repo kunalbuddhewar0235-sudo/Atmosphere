@@ -560,6 +560,7 @@ pub enum Gm20bShaderCompileError {
     Linkage(Gm20bDecodeError),
     VertexSpirv(SpirvEmitError),
     FragmentSpirv(SpirvEmitError),
+    AllocationFailure,
 }
 
 /// Validated, linked, SPIR-V 1.3 vertex/fragment shader pair translated from raw
@@ -570,8 +571,8 @@ pub struct CompiledGuestGraphicsShaderPair {
     pub fragment_spirv: SpirvShaderModule,
     pub vertex_digest: [u8; 32],
     pub fragment_digest: [u8; 32],
-    pub vertex_inputs: BTreeMap<u8, [bool; 4]>,
-    pub constant_buffers: BTreeMap<u8, u64>,
+    pub vertex_inputs: HashMap<u8, [bool; 4]>,
+    pub constant_buffers: HashMap<u8, u64>,
 }
 
 impl CompiledGuestGraphicsShaderPair {
@@ -596,7 +597,9 @@ impl CompiledGuestGraphicsShaderPair {
         let vertex_digest = spirv_digest(&vertex_spirv);
         let fragment_digest = spirv_digest(&fragment_spirv);
 
-        let mut constant_buffers: BTreeMap<u8, u64> = BTreeMap::new();
+        let mut constant_buffers: HashMap<u8, u64> = HashMap::new();
+        constant_buffers.try_reserve(usize::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS))
+            .map_err(|_| Gm20bShaderCompileError::AllocationFailure)?;
         for (&idx, &info) in vs_ir
             .constant_buffers
             .iter()
