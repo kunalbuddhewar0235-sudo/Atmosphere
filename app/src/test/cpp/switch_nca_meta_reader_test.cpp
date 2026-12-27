@@ -157,7 +157,9 @@ void testExtractsCnmtOnlyFromVerifiedMetaPartitionFs() {
     assert(summary.version == 7);
     assert(summary.contentCount == 0 && summary.contentMetaCount == 0);
     assert(summary.trailingDigestPresent);
-    assert(summary.trailingDigestVerified);
+    // Retail CNMT's trailer is copied from its development counterpart and
+    // is not independently self-hash-verified.
+    assert(!summary.trailingDigestVerified);
     assert(result.extendedMetadata.recognizedType);
     assert(result.extendedMetadata.extendedHeaderValidated);
     assert(result.extendedMetadata.nestedExtendedDataValidated);
