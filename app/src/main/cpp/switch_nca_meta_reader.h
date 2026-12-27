@@ -14,6 +14,22 @@
 
 namespace peanuts::content {
 
+enum class CnmtDigestPolicy : uint8_t {
+    // Require a byte-for-byte SHA-256 match. Use for development CNMT inputs.
+    RequireMatch,
+    // Production-signed NCA sections may contain the digest inherited from
+    // their development CNMT counterpart. The mismatch is reported, not hidden.
+    AllowProductionInheritedDevelopmentDigest,
+};
+
+enum class CnmtDigestStatus : uint8_t {
+    NotChecked,
+    Verified,
+    Mismatch,
+    InheritedDevelopmentDigest,
+    Invalid,
+};
+
 enum class NcaMetaNcaError : uint8_t {
     None,
     InvalidInput,
@@ -49,6 +65,7 @@ struct NcaMetaNcaResult {
     size_t cnmtHashedPrefixBytes = 0;
     std::array<uint8_t, CnmtReader::kDigestSize> cnmtCalculatedDigest{};
     std::array<uint8_t, CnmtReader::kDigestSize> cnmtStoredDigest{};
+    CnmtDigestStatus cnmtDigestStatus = CnmtDigestStatus::NotChecked;
 
     NcaMetaNcaResult() = default;
     NcaMetaNcaResult(
@@ -111,7 +128,8 @@ public:
         NcaSectionReadAt plaintextReadAt, void* readContext,
         CnmtSummary& summary,
         std::vector<CnmtContentRecord>& contents,
-        std::vector<CnmtContentMetaRecord>& contentMeta);
+        std::vector<CnmtContentMetaRecord>& contentMeta,
+        CnmtDigestPolicy digestPolicy = CnmtDigestPolicy::RequireMatch);
 };
 
 } // namespace peanuts::content
