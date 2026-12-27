@@ -2669,7 +2669,11 @@ mod tests {
     #[test]
     fn map_rolls_back_all_prior_pages_when_later_page_quota_is_exhausted() {
         let page_bytes = PAGE_SIZE as u64;
-        let pools = test_pools(page_bytes);
+        let pools = test_pools(page_bytes * 2);
+        // Another title already owns one Application page. The mapping has
+        // enough logical budget, but only one page of shared physical quota
+        // remains, so the second staged page must fail and roll back the first.
+        let other_title_page = pools.reserve_application_page(page_bytes).unwrap();
         let mut memory = GuestMemory::new_with_pools(page_bytes * 2, pools.clone()).unwrap();
         let initial = vec![0xA5; PAGE_SIZE * 2];
 
@@ -2681,6 +2685,8 @@ mod tests {
         assert_eq!(memory.mapped_bytes(), 0);
         assert_eq!(memory.committed_bytes(), 0);
         assert_eq!(memory.cached_backing_bytes(), 0);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+        drop(other_title_page);
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
     }
 
@@ -2688,24 +2694,25 @@ mod tests {
     fn cached_page_quota_is_retained_until_eviction_then_reused_by_another_region() {
         let page_bytes = PAGE_SIZE as u64;
         let pools = test_pools(page_bytes);
-        let mut memory = GuestMemory::new_with_pools(page_bytes * 2, pools.clone()).unwrap();
-        memory.map(0x10_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
-        memory.map(0x30_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut first_title = GuestMemory::new_with_pools(page_bytes, pools.clone()).unwrap();
+        let mut second_title = GuestMemory::new_with_pools(page_bytes, pools.clone()).unwrap();
+        first_title.map(0x10_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        second_title.map(0x30_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
 
-        memory.write(0x10_000, &[0x11]).unwrap();
+        first_title.write(0x10_000, &[0x11]).unwrap();
         assert_eq!(
-            memory.write(0x30_000, &[0x33]),
+            second_title.write(0x30_000, &[0x33]),
             Err(MemoryError::BackingBudgetExceeded),
         );
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
 
-        memory.unmap(0x10_000).unwrap();
-        assert_eq!(memory.cached_backing_bytes(), page_bytes);
+        first_title.unmap(0x10_000).unwrap();
+        assert_eq!(first_title.cached_backing_bytes(), page_bytes);
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
 
-        assert_eq!(memory.trim_cached_backing_pages(), page_bytes);
+        assert_eq!(first_title.trim_cached_backing_pages(), page_bytes);
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
-        memory.write(0x30_000, &[0x33]).unwrap();
+        second_title.write(0x30_000, &[0x33]).unwrap();
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
     }
 
@@ -2724,6 +2731,22 @@ mod tests {
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
         drop(source);
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn failed_snapshot_clone_drops_every_page_already_cloned_and_releases_quota() {
+        let page_bytes = PAGE_SIZE as u64;
+        let pools = test_pools(page_bytes * 3);
+        let mut source = GuestMemory::new_with_pools(page_bytes * 2, pools.clone()).unwrap();
+        source.map(0x10_000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        source.write(0x10_000, &[0x11]).unwrap();
+        source.write(0x11_000, &[0x22]).unwrap();
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes * 2);
+
+        // One clone page fits; the next one exhausts the shared pool. The
+        // incomplete snapshot must be dropped without leaking its first lease.
+        assert!(matches!(source.try_clone(), Err(MemoryError::BackingBudgetExceeded)));
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes * 2);
     }
 
     #[test]
