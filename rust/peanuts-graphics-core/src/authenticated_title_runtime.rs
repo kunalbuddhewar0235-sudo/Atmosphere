@@ -1,9 +1,10 @@
 //! Authenticated, process-owned title execution orchestration.
 //!
 //! One Rust launch-session boundary for a program whose CNMT has already been
-//! loaded from an integrity-verified metadata NCA. The constructor reconciles
-//! the complete outer PFS0 catalog, verifies the selected Program NCA content
-//! hash, authenticates NCA Sign1 / NPDM ACID / NCA Sign2, maps the NSO and
+//! loaded from a production-Sign1-authenticated Meta NCA with a verified section
+//! hash tree. The constructor reconciles the complete outer PFS0 catalog,
+//! verifies the selected Program NCA content hash, authenticates NCA Sign1 /
+//! NPDM ACID / NCA Sign2, maps the NSO and
 //! supported MOD0 relative relocations, creates the owned process stack, and
 //! publishes the authenticated main thread.
 //!
@@ -224,9 +225,9 @@ impl AuthenticatedTitleRuntime {
     /// process-owned title-loading path used by explicit verified callers.
     ///
     /// The package is streamed through ReadAt; it is not copied into memory.
-    /// Meta NCA Sign1, section integrity, CNMT trailing digest, full package
-    /// catalog reconciliation, Program NCA hash, NPDM ACID, NCA Sign2, and NSO
-    /// loading remain mandatory. The XCI metadata discovery API is separate
+    /// Meta NCA Sign1, section integrity, CNMT trailer presence and structural
+    /// validation, full package catalog reconciliation, Program NCA hash, NPDM
+    /// ACID, NCA Sign2, and NSO loading remain mandatory. The XCI metadata API is separate
     /// until the runtime's PFS0 catalog loader is generalized to HFS0.
     pub fn load_from_pfs0_source(
         source: &dyn ReadAt,
