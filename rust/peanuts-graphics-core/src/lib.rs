@@ -89,7 +89,6 @@ pub mod nvdrv;
 pub mod nvhost_syncpoint;
 pub mod live_gpu_frame_coordinator;
 #[cfg(target_os = "android")]
-pub mod android_title_vulkan_frame;
 pub mod process_nvdrv_memory;
 pub mod hid_input;
 pub mod hid_shared_memory;
