@@ -107,6 +107,7 @@ impl GuestMemoryPoolPlan {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestMemoryPoolSnapshot {
+    pub application_gameplay_used_bytes: u64,
     pub application_emergency_borrowed_bytes: u64,
     pub applet_used_bytes: u64,
     pub system_core_used_bytes: u64,
@@ -120,6 +121,7 @@ pub struct GuestMemoryPoolSnapshot {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AllocationClass {
+    ApplicationGameplay,
     ApplicationEmergency,
     Applet,
     SystemCoreTemporary,
@@ -130,6 +132,7 @@ enum AllocationClass {
 #[derive(Debug)]
 struct PoolLedger {
     plan: GuestMemoryPoolPlan,
+    application_gameplay_used_bytes: u64,
     applet_limit_bytes: u64,
     application_emergency_borrowed_bytes: u64,
     applet_used_bytes: u64,
@@ -141,6 +144,7 @@ struct PoolLedger {
 impl PoolLedger {
     fn snapshot(&self) -> GuestMemoryPoolSnapshot {
         GuestMemoryPoolSnapshot {
+            application_gameplay_used_bytes: self.application_gameplay_used_bytes,
             application_emergency_borrowed_bytes: self.application_emergency_borrowed_bytes,
             applet_used_bytes: self.applet_used_bytes,
             system_core_used_bytes: self.system_core_used_bytes,
@@ -167,6 +171,10 @@ impl PoolLedger {
             }
         }
         let (used, limit) = match class {
+            AllocationClass::ApplicationGameplay => (
+                &mut self.application_gameplay_used_bytes,
+                self.plan.application_gameplay_bytes,
+            ),
             AllocationClass::ApplicationEmergency => (
                 &mut self.application_emergency_borrowed_bytes,
                 self.plan.application_emergency_borrow_bytes,
@@ -198,6 +206,7 @@ impl PoolLedger {
 
     fn release(&mut self, class: AllocationClass, bytes: u64) {
         let used = match class {
+            AllocationClass::ApplicationGameplay => &mut self.application_gameplay_used_bytes,
             AllocationClass::ApplicationEmergency => &mut self.application_emergency_borrowed_bytes,
             AllocationClass::Applet => &mut self.applet_used_bytes,
             AllocationClass::SystemCoreTemporary => &mut self.system_core_used_bytes,
@@ -229,8 +238,26 @@ impl Drop for PoolLease {
 
 /// Quota-only reservation for temporary workspaces whose data is allocated by
 /// an existing subsystem. Dropping it returns the reserved bytes on all paths.
+#[derive(Debug)]
 pub struct PoolReservation {
     _lease: PoolLease,
+}
+
+impl PoolLease {
+    fn try_clone(&self) -> Result<Self, GuestMemoryPoolError> {
+        lock_ledger(&self.ledger).reserve(self.class, self.bytes)?;
+        Ok(Self {
+            ledger: Arc::clone(&self.ledger),
+            class: self.class,
+            bytes: self.bytes,
+        })
+    }
+}
+
+impl PoolReservation {
+    pub(crate) fn try_clone(&self) -> Result<Self, GuestMemoryPoolError> {
+        Ok(Self { _lease: self._lease.try_clone()? })
+    }
 }
 
 /// Owned host buffer whose quota is returned automatically when dropped.
@@ -275,7 +302,7 @@ impl DerefMut for PoolBuffer {
 
 /// Runtime-owned, bounded allocation pools. Clones share accounting, so every
 /// live buffer has one ledger and its lease releases exactly once.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct GuestMemoryPools {
     ledger: Arc<Mutex<PoolLedger>>,
 }
@@ -285,6 +312,7 @@ impl GuestMemoryPools {
         Self {
             ledger: Arc::new(Mutex::new(PoolLedger {
                 plan,
+                application_gameplay_used_bytes: 0,
                 applet_limit_bytes: plan.applet_gameplay_bytes,
                 application_emergency_borrowed_bytes: 0,
                 applet_used_bytes: 0,
@@ -318,6 +346,22 @@ impl GuestMemoryPools {
     pub fn restore_applet_gameplay_limit(&self) {
         let mut ledger = lock_ledger(&self.ledger);
         ledger.applet_limit_bytes = ledger.plan.applet_gameplay_bytes;
+    }
+
+    /// Charge a lazily committed guest physical page to the Application pool.
+    /// The returned lease must live as long as the page, including while cached.
+    pub(crate) fn reserve_application_page(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolReservation, GuestMemoryPoolError> {
+        lock_ledger(&self.ledger).reserve(AllocationClass::ApplicationGameplay, bytes)?;
+        Ok(PoolReservation {
+            _lease: PoolLease {
+                ledger: Arc::clone(&self.ledger),
+                class: AllocationClass::ApplicationGameplay,
+                bytes,
+            },
+        })
     }
 
     pub fn allocate_applet_buffer(&self, bytes: u64) -> Result<PoolBuffer, GuestMemoryPoolError> {
@@ -434,6 +478,21 @@ mod tests {
             GuestMemoryPoolPlan::calculate(4 * GIB, 15 * MIB),
             Err(GuestMemoryPoolError::InvalidAppletLimit),
         );
+    }
+
+    #[test]
+    fn application_gameplay_page_reservations_are_bounded_and_released() {
+        let pools = GuestMemoryPools::new(plan(4 * GIB));
+        {
+            let first = pools.reserve_application_page(2 * MIB).unwrap();
+            assert_eq!(pools.snapshot().application_gameplay_used_bytes, 2 * MIB);
+            let second = pools.reserve_application_page(3 * MIB).unwrap();
+            assert_eq!(pools.snapshot().application_gameplay_used_bytes, 5 * MIB);
+            drop(second);
+            assert_eq!(pools.snapshot().application_gameplay_used_bytes, 2 * MIB);
+            drop(first);
+        }
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
     }
 
     #[test]
