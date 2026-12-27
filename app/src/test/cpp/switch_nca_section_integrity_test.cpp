@@ -109,9 +109,14 @@ void testVerifiesValidSectionAndPartialFinalBlock() {
     assert(result.ok());
     assert(result.blocksVerified == 3);
     assert(result.mismatchBlockIndex == std::numeric_limits<uint64_t>::max());
+    assert(result.hasLayoutDiagnostics());
+    assert(result.hasMasterHashDiagnostics());
     assert(result.sectionOffsetBytes == kSectionOffset);
+    assert(result.hashRegionOffsetBytes == kSectionOffset + kHashOffset);
+    assert(result.hashRegionSizeBytes == kHashBytes);
     assert(result.dataOffsetBytes == kSectionOffset + kDataOffset);
     assert(result.dataSizeBytes == kDataSize);
+    assert(result.expectedMasterHash == result.calculatedMasterHash);
 }
 
 void testVerifiesAesCtrSectionFromPlaintextReadCallback() {
@@ -151,6 +156,8 @@ void testRejectsCorruptDataAndIdentifiesBlock() {
     assert(result.error == NcaSectionIntegrityError::DataHashMismatch);
     assert(result.blocksVerified == 1);
     assert(result.mismatchBlockIndex == 1);
+    assert(result.hasMasterHashDiagnostics());
+    assert(result.expectedMasterHash == result.calculatedMasterHash);
 }
 
 void testRejectsCorruptMasterHashLayer() {
@@ -161,6 +168,14 @@ void testRejectsCorruptMasterHashLayer() {
         fixture.nca.size(), readAt, &fixture.nca);
     assert(result.error == NcaSectionIntegrityError::MasterHashMismatch);
     assert(result.blocksVerified == 0);
+    assert(result.hasLayoutDiagnostics());
+    assert(result.hasMasterHashDiagnostics());
+    assert(result.sectionOffsetBytes == kSectionOffset);
+    assert(result.hashRegionOffsetBytes == kSectionOffset + kHashOffset);
+    assert(result.hashRegionSizeBytes == kHashBytes);
+    assert(result.dataOffsetBytes == kSectionOffset + kDataOffset);
+    assert(result.dataSizeBytes == kDataSize);
+    assert(result.expectedMasterHash != result.calculatedMasterHash);
 }
 
 void testRejectsUnsupportedOrMalformedHeaders() {
