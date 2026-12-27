@@ -410,15 +410,15 @@ impl GuestMemoryPools {
         lock_ledger(&self.ledger).snapshot()
     }
 
-    /// Fast low-memory policy shrinks the applet working-set ceiling to 16 MiB.
-    /// It never invalidates existing buffers; the caller must release/evict
-    /// applet cache entries first if current use exceeds the requested ceiling.
+    /// Fast low-memory policy immediately shrinks the future Applet allocation
+    /// ceiling to 16 MiB. Existing leases remain valid; if live usage is already
+    /// above 16 MiB, no further Applet allocation succeeds until leases drain.
     pub fn apply_low_memory_pressure(&self) -> Result<(), GuestMemoryPoolError> {
         let mut ledger = lock_ledger(&self.ledger);
+        ledger.applet_limit_bytes = APPLET_GAMEPLAY_MIN_BYTES;
         if ledger.applet_used_bytes > APPLET_GAMEPLAY_MIN_BYTES {
             return Err(GuestMemoryPoolError::PoolExhausted);
         }
-        ledger.applet_limit_bytes = APPLET_GAMEPLAY_MIN_BYTES;
         Ok(())
     }
 
@@ -705,17 +705,22 @@ mod tests {
     }
 
     #[test]
-    fn applet_pressure_failure_preserves_the_previous_limit_and_live_lease() {
+    fn applet_pressure_clamps_future_allocations_without_invalidating_live_leases() {
         let pools = GuestMemoryPools::new(plan(4 * GIB));
         let applet = pools.allocate_applet_buffer(17 * MIB).unwrap();
         assert_eq!(
             pools.apply_low_memory_pressure(),
             Err(GuestMemoryPoolError::PoolExhausted),
         );
-        assert_eq!(pools.snapshot().applet_limit_bytes, 40 * MIB);
+        assert_eq!(pools.snapshot().applet_limit_bytes, APPLET_GAMEPLAY_MIN_BYTES);
         assert_eq!(pools.snapshot().applet_used_bytes, 17 * MIB);
+        assert_eq!(
+            pools.allocate_applet_buffer(1).unwrap_err(),
+            GuestMemoryPoolError::PoolExhausted,
+        );
         drop(applet);
         assert_eq!(pools.snapshot().applet_used_bytes, 0);
+        assert_eq!(pools.snapshot().applet_limit_bytes, APPLET_GAMEPLAY_MIN_BYTES);
     }
 
     #[test]
