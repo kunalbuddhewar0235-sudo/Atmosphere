@@ -134,11 +134,24 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
         !hit || titleBHitLease.get() != titleBLease.get()) {
         return finish(leaseReport(false, "titleNamespaceInvalidationIsolation", error.c_str()));
     }
+    // Title B was deliberately retained above to prove that invalidating A
+    // cannot evict another title's cache entry. Retire B explicitly before
+    // asserting that the test has no remaining live or retired allocations.
+    size_t secondNamespaceInvalidated = 0;
+    if (!cache->invalidateAllocation(
+            secondTitleIdentity, secondNamespaceInvalidated, error) ||
+        secondNamespaceInvalidated != 1 || cache->liveCount() != 0 ||
+        cache->retiredCount() != 2) {
+        return finish(leaseReport(
+            false, "titleNamespaceInvalidationBTeardown", error.c_str()));
+    }
+
     titleALease.reset();
     titleBHitLease.reset();
     titleBLease.reset();
     cache->collect(0);
-    if (cache->liveCount() != 0 || cache->retiredCount() != 0) {
+    if (cache->liveCount() != 0 || cache->retiredCount() != 0 ||
+        cache->allocatedBytes() != 0) {
         return finish(leaseReport(false, "titleNamespaceInvalidationCleanup"));
     }
 
