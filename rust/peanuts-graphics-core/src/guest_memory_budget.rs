@@ -228,17 +228,19 @@ mod tests {
 
     #[test]
     fn guest_memory_budget_requires_enough_room_for_all_three_pool_minimums() {
+        let total = 2 * 1024 * 1024 * 1024;
+        let host_reserve = MINIMUM_HOST_HEADROOM_BYTES;
         let too_small = calculate_guest_memory_budget(sample(
-            8 * 1024 * 1024 * 1024,
-            160 * 1024 * 1024,
+            total,
+            host_reserve + MINIMUM_GUEST_MEMORY_BUDGET_BYTES - GUEST_MEMORY_PAGE_SIZE,
             0,
         ));
         assert_eq!(too_small.status, GuestMemoryBudgetStatus::InsufficientAvailableMemory.code());
         assert_eq!(too_small.guest_memory_budget_bytes, 0);
 
         let viable = calculate_guest_memory_budget(sample(
-            8 * 1024 * 1024 * 1024,
-            161 * 1024 * 1024,
+            total,
+            host_reserve + MINIMUM_GUEST_MEMORY_BUDGET_BYTES,
             0,
         ));
         assert_eq!(viable.status, GuestMemoryBudgetStatus::Ready.code());
