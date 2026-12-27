@@ -286,6 +286,7 @@ void testRejectsCnmtTrailingDigestMismatch() {
         verifiedRange(sectionBytes.size()), ncaEntry,
         readPlaintext, &ncaEntry, summary, contents, contentMeta);
     assert(result.error == NcaMetaNcaError::CnmtDigestMismatch);
+    assert(result.cnmtDigestStatus == CnmtDigestStatus::Mismatch);
     assert(result.cnmtEntryName == "metadata.cnmt");
     assert(result.cnmtEntrySize == cnmt.size());
     assert(result.ncaSectionDataOffsetBytes == 0);
@@ -296,6 +297,43 @@ void testRejectsCnmtTrailingDigestMismatch() {
     assert(result.cnmtStoredDigest == expectedStoredDigest);
     assert(result.cnmtCalculatedDigest != result.cnmtStoredDigest);
     assert(summary.titleId == 0 && !summary.trailingDigestVerified);
+    assert(contents.empty() && contentMeta.empty());
+}
+
+void testAcceptsInheritedDevelopmentDigestOnlyForProductionSignedNca() {
+    auto cnmt = makeCnmt();
+    // A production CNMT can retain the digest calculated for its development
+    // counterpart. Mutate a valid header field without rewriting the digest.
+    cnmt[0x06] ^= 0x01u;
+    const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
+    MemorySource ncaEntry(sectionBytes);
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
+    fsHeader[2] = NcaMetaNcaReader::kPartitionFsType;
+    fsHeader[3] = NcaMetaNcaReader::kHierarchicalSha256HashType;
+    fsHeader[4] = NcaMetaNcaReader::kEncryptionNone;
+
+    CnmtSummary summary{};
+    std::vector<CnmtContentRecord> contents;
+    std::vector<CnmtContentMetaRecord> contentMeta;
+    const auto result = NcaMetaNcaReader::extractCnmt(
+        NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
+        verifiedRange(sectionBytes.size()), ncaEntry,
+        readPlaintext, &ncaEntry, summary, contents, contentMeta,
+        CnmtDigestPolicy::AllowProductionInheritedDevelopmentDigest);
+
+    assert(result.ok());
+    assert(result.cnmtDigestStatus ==
+           CnmtDigestStatus::InheritedDevelopmentDigest);
+    assert(result.cnmtEntryName == "metadata.cnmt");
+    assert(result.cnmtEntrySize == cnmt.size());
+    assert(result.cnmtHashedPrefixBytes ==
+           cnmt.size() - CnmtReader::kDigestSize);
+    assert(result.cnmtCalculatedDigest != result.cnmtStoredDigest);
+    assert(summary.titleId == 0x0100ABCD12340001ull);
+    assert(summary.trailingDigestPresent);
+    // The inherited digest is authenticated by the enclosing signed NCA,
+    // but it did not match a recomputation over this production CNMT.
+    assert(!summary.trailingDigestVerified);
     assert(contents.empty() && contentMeta.empty());
 }
 
@@ -424,6 +462,7 @@ int main() {
     testAesCtrPartitionFsUsesPlaintextCallback();
     testRejectsUnverifiedOrWrongNcaSection();
     testRejectsCnmtTrailingDigestMismatch();
+    testAcceptsInheritedDevelopmentDigestOnlyForProductionSignedNca();
     testRejectsInvalidKnownExtendedHeaderBeforePublishingCnmt();
     testRejectsInvalidPatchNestedDataBeforePublishingCnmt();
     testRejectsMissingDuplicateAndMalformedCnmtEntries();
