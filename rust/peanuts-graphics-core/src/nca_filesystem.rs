@@ -858,7 +858,7 @@ mod tests {
             crate::cnmt::CnmtSummaryFfi {
                 content_count: 1,
                 trailing_digest_present: 1,
-                trailing_digest_verified: 1,
+                trailing_digest_verified: 0,
                 ..crate::cnmt::CnmtSummaryFfi::default()
             },
             vec![record],
