@@ -36,6 +36,42 @@ pub enum GuestMemoryMode {
     EightGb,
 }
 
+/// Read Atmosphère's [exosphere] enable_mem_mode key. A missing key or
+/// missing section keeps retail 4 GB behavior; value 1 opts into boot-config
+/// memory-mode selection, whose default is Auto.
+pub fn exosphere_enable_mem_mode_enabled(contents: &str) -> bool {
+    let mut in_exosphere_section = false;
+    for line in contents.lines() {
+        let line = line.split(|ch| ch == '#' || ch == ';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_exosphere_section = line[1..line.len() - 1].trim().eq_ignore_ascii_case("exosphere");
+            continue;
+        }
+        if !in_exosphere_section {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("enable_mem_mode") {
+                return matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            }
+        }
+    }
+    false
+}
+
+/// Mirror exosphere.ini: disabled selects the 4 GB retail cap; enabled selects
+/// the guest boot-config mode and therefore resolves Auto from guest metadata.
+pub fn guest_memory_mode_from_exosphere_ini(contents: &str) -> GuestMemoryMode {
+    if exosphere_enable_mem_mode_enabled(contents) {
+        GuestMemoryMode::Auto
+    } else {
+        GuestMemoryMode::FourGb
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResolvedGuestMemoryMode {
     FourGb,
@@ -458,6 +494,26 @@ mod tests {
             budget,
             APPLET_GAMEPLAY_DEFAULT_BYTES,
         ).unwrap()
+    }
+
+    #[test]
+    fn exosphere_mem_mode_config_is_scoped_and_defaults_to_retail_four_gb() {
+        assert_eq!(
+            guest_memory_mode_from_exosphere_ini("[exosphere]\\nenable_mem_mode=0"),
+            GuestMemoryMode::FourGb,
+        );
+        assert_eq!(
+            guest_memory_mode_from_exosphere_ini("[exosphere]\\nenable_mem_mode=1"),
+            GuestMemoryMode::Auto,
+        );
+        assert_eq!(
+            guest_memory_mode_from_exosphere_ini("[other]\\nenable_mem_mode=1\\n[exosphere]\\nenable_mem_mode=0"),
+            GuestMemoryMode::FourGb,
+        );
+        assert_eq!(
+            guest_memory_mode_from_exosphere_ini("# comment\\n[exosphere]\\nenable_mem_mode = true ; enabled"),
+            GuestMemoryMode::Auto,
+        );
     }
 
     #[test]
