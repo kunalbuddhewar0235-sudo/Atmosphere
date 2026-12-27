@@ -62,6 +62,7 @@ const char* titleSessionErrorName(std::int32_t status) {
     case -11: return "sessionRuntimeFailed";
     case -12: return "invalidInstructionBudget";
     case -13: return "insufficientGuestMemory";
+    case -14: return "sessionRegistryAllocationFailed";
     default: return "unknownTitleSessionError";
     }
 }
@@ -165,6 +166,23 @@ std::string stepReportJson(
     return json.str();
 }
 
+std::string memoryPoolUsageJson(const PeanutsTitleSessionMemoryPoolUsage& usage) {
+    std::ostringstream json;
+    json << "{"
+         << "\"applicationGameplayUsedBytes\":" << usage.application_gameplay_used_bytes
+         << ",\"applicationEmergencyBorrowedBytes\":" << usage.application_emergency_borrowed_bytes
+         << ",\"appletUsedBytes\":" << usage.applet_used_bytes
+         << ",\"systemCoreUsedBytes\":" << usage.system_core_used_bytes
+         << ",\"systemModAssetUsedBytes\":" << usage.system_mod_asset_used_bytes
+         << ",\"fatalCrashBufferBytes\":" << usage.fatal_crash_buffer_bytes
+         << ",\"appletLimitBytes\":" << usage.applet_limit_bytes
+         << ",\"systemCoreLimitBytes\":" << usage.system_core_limit_bytes
+         << ",\"systemModAssetLimitBytes\":" << usage.system_mod_asset_limit_bytes
+         << ",\"applicationEmergencyBorrowLimitBytes\":" << usage.application_emergency_borrow_limit_bytes
+         << '}';
+    return json.str();
+}
+
 std::string guestMemoryPlanJson(
     std::int32_t status,
     const PeanutsGuestMemoryBudgetReport& report) {
@@ -264,14 +282,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
             &memoryPlan);
 
         createdHandle = report.session_handle;
-        if (status != 0 || report.abi_version != 1 || report.status != 0 ||
+        if (status != 0 || report.abi_version != 2 || report.status != 0 ||
             report.session_handle == 0) {
             if (createdHandle != 0) {
                 (void)peanuts_title_session_stop_and_release(createdHandle);
                 createdHandle = 0;
             }
             std::string failure = createFailureJson(status != 0 ? status : -11);
-            if (memoryPlan.abi_version == 1) {
+            if (memoryPlan.abi_version == 2) {
                 failure.pop_back();
                 failure += ",\"memoryBudgetPlan\":" +
                     guestMemoryPlanJson(memoryPlan.status, memoryPlan) + "}";
@@ -293,6 +311,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_createAuthenticatedTitleS
               << ",\"appletGameplayBytes\":" << report.applet_gameplay_bytes
               << ",\"systemCoreBytes\":" << report.system_core_bytes
               << ",\"systemModAssetHeapBytes\":" << report.system_mod_asset_heap_bytes
+             << ",\"memoryPoolUsage\":" << memoryPoolUsageJson(report.memory_pool_usage)
              << ",\"memoryBudgetPlan\":" << guestMemoryPlanJson(0, memoryPlan)
              << ",\"launchState\":\"readyForBoundedCpuSlices\""
              << ",\"graphicsSubmissionConnected\":false}";
@@ -672,7 +691,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_applyAuthenticatedTitleSe
                << ",\"previousBudgetBytes\":" << report.previous_budget_bytes
                << ",\"requestedBudgetBytes\":" << report.requested_budget_bytes
                << ",\"appliedBudgetBytes\":" << report.applied_budget_bytes
-               << ",\"committedBytes\":" << report.committed_bytes;
+               << ",\"committedBytes\":" << report.committed_bytes
+               << ",\"memoryPoolUsage\":" << memoryPoolUsageJson(report.memory_pool_usage);
         return makeJsonString(env, gpuMemoryOperationJson(
             status, "guestMemoryPressure", status == 0 ? fields.str() : ""));
     } catch (...) {

@@ -4304,11 +4304,17 @@ private fun saveActivityLifecycleReport(){
        val appletGameplayMiB=created.optLong("appletGameplayBytes")/(1024L*1024L)
        val systemCoreMiB=created.optLong("systemCoreBytes")/(1024L*1024L)
        val systemModHeapMiB=created.optLong("systemModAssetHeapBytes")/(1024L*1024L)
+       val poolUsage=created.optJSONObject("memoryPoolUsage")
+       val applicationUsedMiB=(poolUsage?.optLong("applicationGameplayUsedBytes",0L)?:0L)/(1024L*1024L)
+       val emergencyUsedMiB=(poolUsage?.optLong("applicationEmergencyBorrowedBytes",0L)?:0L)/(1024L*1024L)
+       val appletUsedMiB=(poolUsage?.optLong("appletUsedBytes",0L)?:0L)/(1024L*1024L)
+       val systemCoreUsedMiB=(poolUsage?.optLong("systemCoreUsedBytes",0L)?:0L)/(1024L*1024L)
+       val systemModUsedMiB=(poolUsage?.optLong("systemModAssetUsedBytes",0L)?:0L)/(1024L*1024L)
        authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
         " · entry "+created.optString("entryPoint")+
         " · guest resident ceiling "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB"+
-        " · Application "+applicationPoolMiB+" MiB ("+applicationGameplayMiB+" MiB gameplay + "+emergencyBorrowMiB+" MiB emergency)"+
-        " · Applet "+appletGameplayMiB+" MiB · System "+systemCoreMiB+" MiB + "+systemModHeapMiB+" MiB mod heap"+
+        " · Application "+applicationPoolMiB+" MiB ("+applicationGameplayMiB+" MiB gameplay + "+emergencyBorrowMiB+" MiB emergency; "+applicationUsedMiB+" MiB used + "+emergencyUsedMiB+" MiB emergency used)"+
+        " · Applet "+appletGameplayMiB+" MiB ("+appletUsedMiB+" MiB used) · System "+systemCoreMiB+" MiB ("+systemCoreUsedMiB+" MiB used) + "+systemModHeapMiB+" MiB mod heap ("+systemModUsedMiB+" MiB used)"+
         " · running bounded CPU slices (graphics not connected)"
        " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
      }

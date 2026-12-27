@@ -7,6 +7,7 @@
 
 use crate::{
     guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity},
+    guest_memory_pools::GuestMemoryPoolSnapshot,
     parallel_runtime_contracts::ResourceAccess,
     authenticated_title_runtime::{
         AuthenticatedTitleRuntime, AuthenticatedTitleRuntimeConfig,
@@ -37,7 +38,7 @@ use std::{
     sync::{Mutex, MutexGuard, OnceLock},
 };
 
-pub const TITLE_SESSION_ABI_VERSION: u32 = 1;
+pub const TITLE_SESSION_ABI_VERSION: u32 = 2;
 pub const TITLE_SESSION_OK: i32 = 0;
 pub const TITLE_SESSION_INVALID_ARGUMENT: i32 = -1;
 pub const TITLE_SESSION_INVALID_FD: i32 = -2;
@@ -52,11 +53,45 @@ pub const TITLE_SESSION_NOT_FOUND: i32 = -10;
 pub const TITLE_SESSION_RUNTIME_FAILED: i32 = -11;
 pub const TITLE_SESSION_INVALID_BUDGET: i32 = -12;
 pub const TITLE_SESSION_INSUFFICIENT_MEMORY: i32 = -13;
+pub const TITLE_SESSION_REGISTRY_ALLOCATION_FAILED: i32 = -14;
 
 pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
 pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 pub const MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Current live and retained bytes in the guest title's three logical pools.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsTitleSessionMemoryPoolUsage {
+    pub application_gameplay_used_bytes: u64,
+    pub application_emergency_borrowed_bytes: u64,
+    pub applet_used_bytes: u64,
+    pub system_core_used_bytes: u64,
+    pub system_mod_asset_used_bytes: u64,
+    pub fatal_crash_buffer_bytes: u64,
+    pub applet_limit_bytes: u64,
+    pub system_core_limit_bytes: u64,
+    pub system_mod_asset_limit_bytes: u64,
+    pub application_emergency_borrow_limit_bytes: u64,
+}
+
+impl From<GuestMemoryPoolSnapshot> for PeanutsTitleSessionMemoryPoolUsage {
+    fn from(snapshot: GuestMemoryPoolSnapshot) -> Self {
+        Self {
+            application_gameplay_used_bytes: snapshot.application_gameplay_used_bytes,
+            application_emergency_borrowed_bytes: snapshot.application_emergency_borrowed_bytes,
+            applet_used_bytes: snapshot.applet_used_bytes,
+            system_core_used_bytes: snapshot.system_core_used_bytes,
+            system_mod_asset_used_bytes: snapshot.system_mod_asset_used_bytes,
+            fatal_crash_buffer_bytes: snapshot.fatal_crash_buffer_bytes,
+            applet_limit_bytes: snapshot.applet_limit_bytes,
+            system_core_limit_bytes: snapshot.system_core_limit_bytes,
+            system_mod_asset_limit_bytes: snapshot.system_mod_asset_limit_bytes,
+            application_emergency_borrow_limit_bytes: snapshot.application_emergency_borrow_limit_bytes,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +108,7 @@ pub struct PeanutsTitleSessionCreateReport {
     pub applet_gameplay_bytes: u64,
     pub system_core_bytes: u64,
     pub system_mod_asset_heap_bytes: u64,
+    pub memory_pool_usage: PeanutsTitleSessionMemoryPoolUsage,
 }
 
 /// Rust-computed guest-memory plan. Android passes only raw ActivityManager
@@ -202,6 +238,14 @@ impl Drop for SessionCreationReservation {
     }
 }
 
+fn try_reserve_registry_entries<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    additional: usize,
+) -> Result<(), i32> {
+    map.try_reserve(additional)
+        .map_err(|_| TITLE_SESSION_REGISTRY_ALLOCATION_FAILED)
+}
+
 fn registry() -> &'static Mutex<HashMap<u64, ActiveTitleSession>> {
     SESSION_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -262,7 +306,10 @@ pub fn apply_title_memory_pressure_sample(
     let (previous, applied, committed) = session.runtime
         .set_guest_memory_backing_budget(requested)
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-    Ok((plan.status, released, previous, requested, applied, committed))
+    let memory_pool_usage = session.runtime.memory_pool_snapshot()
+        .map(PeanutsTitleSessionMemoryPoolUsage::from)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    Ok((plan.status, released, previous, requested, applied, committed, memory_pool_usage))
 }
 
 /// Release the title's bounded pool of currently unused guest backing pages.
@@ -892,6 +939,7 @@ pub struct PeanutsTitleSessionMemoryPressureReport {
     pub requested_budget_bytes: u64,
     pub applied_budget_bytes: u64,
     pub committed_bytes: u64,
+    pub memory_pool_usage: PeanutsTitleSessionMemoryPoolUsage,
 }
 
 /// Rebudget a live title from the latest Android ActivityManager sample.
@@ -925,7 +973,7 @@ pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
         low_ram_device: low_ram_device != 0,
     };
     match apply_title_memory_pressure_sample(session_handle, sample) {
-        Ok((budget_status, released, previous, requested, applied, committed)) => {
+        Ok((budget_status, released, previous, requested, applied, committed, memory_pool_usage)) => {
             *output = PeanutsTitleSessionMemoryPressureReport {
                 abi_version: TITLE_SESSION_ABI_VERSION,
                 status: TITLE_SESSION_OK,
@@ -936,6 +984,7 @@ pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
                 requested_budget_bytes: requested,
                 applied_budget_bytes: applied,
                 committed_bytes: committed,
+                memory_pool_usage,
             };
             TITLE_SESSION_OK
         }
@@ -1154,6 +1203,15 @@ unsafe fn create_title_session(
             return TITLE_SESSION_RUNTIME_FAILED;
         }
     };
+    let memory_pool_usage = match runtime.memory_pool_snapshot() {
+        Ok(snapshot) => PeanutsTitleSessionMemoryPoolUsage::from(snapshot),
+        Err(_) => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_RUNTIME_FAILED;
+            return TITLE_SESSION_RUNTIME_FAILED;
+        }
+    };
 
     let entropy = match OsSecureEntropy::open() {
         Ok(entropy) => entropy,
@@ -1198,6 +1256,13 @@ unsafe fn create_title_session(
         output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
         return TITLE_SESSION_HANDLE_EXHAUSTED;
     }
+    if let Err(status) = try_reserve_registry_entries(&mut sessions, 1) {
+        drop(sessions);
+        let mut runtime = runtime;
+        let _ = runtime.stop_and_release();
+        output_ref.status = status;
+        return status;
+    }
 
     let mut input_state = match hid_input_state().lock() {
         Ok(state) => state,
@@ -1237,6 +1302,7 @@ unsafe fn create_title_session(
         applet_gameplay_bytes: memory_pool_plan.applet_gameplay_bytes,
         system_core_bytes: memory_pool_plan.system_core_bytes,
         system_mod_asset_heap_bytes: memory_pool_plan.system_mod_asset_heap_bytes,
+        memory_pool_usage,
     };
     TITLE_SESSION_OK
 }
@@ -1928,14 +1994,17 @@ pub unsafe extern "C" fn peanuts_title_session_stop_and_release(
 
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<usize>() == 8
-        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 88
+        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 168
+        && core::mem::size_of::<PeanutsTitleSessionMemoryPoolUsage>() == 80
+        && core::mem::offset_of!(PeanutsTitleSessionCreateReport, memory_pool_usage) == 88
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
         && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
         && core::mem::size_of::<PeanutsGuestMemoryBudgetReport>() == 64
-        && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 56
+        && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 136
         && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40
+        && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, memory_pool_usage) == 56
         && crate::guest_memory_budget::abi_self_check()
         && MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES == 64 * 1024 * 1024
         && core::mem::size_of::<PeanutsTitleGpuMemoryObjectIdentity>() == 16
@@ -2217,6 +2286,45 @@ mod tests {
             unsafe { peanuts_title_session_stop_and_release(0) },
             TITLE_SESSION_NOT_FOUND
         );
+    }
+
+    #[test]
+    fn memory_pool_usage_ffi_snapshot_preserves_all_counters_and_limits() {
+        let snapshot = GuestMemoryPoolSnapshot {
+            application_gameplay_used_bytes: 0x1000,
+            application_emergency_borrowed_bytes: 0x2000,
+            applet_used_bytes: 0x3000,
+            system_core_used_bytes: 0x4000,
+            system_mod_asset_used_bytes: 0x5000,
+            fatal_crash_buffer_bytes: 0x6000,
+            applet_limit_bytes: 0x7000,
+            system_core_limit_bytes: 0x8000,
+            system_mod_asset_limit_bytes: 0x9000,
+            application_emergency_borrow_limit_bytes: 0xA000,
+        };
+        let report = PeanutsTitleSessionMemoryPoolUsage::from(snapshot);
+        assert_eq!(report.application_gameplay_used_bytes, 0x1000);
+        assert_eq!(report.application_emergency_borrowed_bytes, 0x2000);
+        assert_eq!(report.applet_used_bytes, 0x3000);
+        assert_eq!(report.system_core_used_bytes, 0x4000);
+        assert_eq!(report.system_mod_asset_used_bytes, 0x5000);
+        assert_eq!(report.fatal_crash_buffer_bytes, 0x6000);
+        assert_eq!(report.applet_limit_bytes, 0x7000);
+        assert_eq!(report.system_core_limit_bytes, 0x8000);
+        assert_eq!(report.system_mod_asset_limit_bytes, 0x9000);
+        assert_eq!(report.application_emergency_borrow_limit_bytes, 0xA000);
+    }
+
+    #[test]
+    fn registry_capacity_overflow_returns_allocation_error_without_mutation() {
+        let mut map = HashMap::<u64, u64>::new();
+        assert_eq!(
+            try_reserve_registry_entries(&mut map, usize::MAX),
+            Err(TITLE_SESSION_REGISTRY_ALLOCATION_FAILED),
+        );
+        assert!(map.is_empty());
+        assert_eq!(try_reserve_registry_entries(&mut map, 1), Ok(()));
+        assert!(map.is_empty());
     }
 
     #[test]

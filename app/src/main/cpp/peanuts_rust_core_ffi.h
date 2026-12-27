@@ -172,6 +172,21 @@ std::int32_t peanuts_package_inspect_owned_fd(
 
 // Persistent Rust-owned authenticated NSP title sessions. The package
 // descriptor is transferred to Rust; key byte arrays are borrowed synchronously.
+struct PeanutsTitleSessionMemoryPoolUsage {
+    std::uint64_t application_gameplay_used_bytes;
+    std::uint64_t application_emergency_borrowed_bytes;
+    std::uint64_t applet_used_bytes;
+    std::uint64_t system_core_used_bytes;
+    std::uint64_t system_mod_asset_used_bytes;
+    std::uint64_t fatal_crash_buffer_bytes;
+    std::uint64_t applet_limit_bytes;
+    std::uint64_t system_core_limit_bytes;
+    std::uint64_t system_mod_asset_limit_bytes;
+    std::uint64_t application_emergency_borrow_limit_bytes;
+};
+static_assert(sizeof(PeanutsTitleSessionMemoryPoolUsage) == 80,
+              "Rust title memory-pool usage ABI size mismatch");
+
 struct PeanutsTitleSessionCreateReport {
     std::uint32_t abi_version;
     std::int32_t status;
@@ -185,9 +200,12 @@ struct PeanutsTitleSessionCreateReport {
     std::uint64_t applet_gameplay_bytes;
     std::uint64_t system_core_bytes;
     std::uint64_t system_mod_asset_heap_bytes;
+    PeanutsTitleSessionMemoryPoolUsage memory_pool_usage;
 };
-static_assert(sizeof(PeanutsTitleSessionCreateReport) == 88,
+static_assert(sizeof(PeanutsTitleSessionCreateReport) == 168,
               "Rust title-session create report ABI layout mismatch");
+static_assert(offsetof(PeanutsTitleSessionCreateReport, memory_pool_usage) == 88,
+              "Rust title-session create report usage offset mismatch");
 
 struct PeanutsTitleSessionMemoryPressureReport {
     std::uint32_t abi_version;
@@ -199,9 +217,12 @@ struct PeanutsTitleSessionMemoryPressureReport {
     std::uint64_t requested_budget_bytes;
     std::uint64_t applied_budget_bytes;
     std::uint64_t committed_bytes;
+    PeanutsTitleSessionMemoryPoolUsage memory_pool_usage;
 };
-static_assert(sizeof(PeanutsTitleSessionMemoryPressureReport) == 56,
+static_assert(sizeof(PeanutsTitleSessionMemoryPressureReport) == 136,
               "Rust title memory-pressure report ABI size mismatch");
+static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, memory_pool_usage) == 56,
+              "Rust title memory-pressure usage offset mismatch");
 static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40,
               "Rust title memory-pressure report offset mismatch");
 
