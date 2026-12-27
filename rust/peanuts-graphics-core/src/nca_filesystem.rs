@@ -414,7 +414,8 @@ fn with_verified_nca_filesystem_inner<R>(
                 let key_area_access_key = parse_key_area_access_key_safe(
                     prod_keys_contents,
                     metadata.key_index,
-                    metadata.proper_key_generation,
+                    metadata.key_generation,
+                    metadata.key_generation2,
                 )
                 .map_err(NcaFilesystemOpenError::KeyAreaAccessKeyParse)?;
 
