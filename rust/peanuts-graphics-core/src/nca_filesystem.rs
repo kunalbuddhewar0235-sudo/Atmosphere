@@ -411,6 +411,8 @@ fn with_verified_nca_filesystem_inner<R>(
                         .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
                 }
             } else {
+                // The parser converts this effective NCA generation to
+                // the master-key revision used in the prod.keys suffix.
                 let key_area_access_key = parse_key_area_access_key_safe(
                     prod_keys_contents,
                     metadata.key_index,
