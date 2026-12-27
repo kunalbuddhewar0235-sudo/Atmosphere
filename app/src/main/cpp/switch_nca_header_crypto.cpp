@@ -11,6 +11,11 @@
 namespace peanuts::content {
 namespace {
 
+constexpr uint8_t kAtmosphereKeyGenerationSource[16] = {
+    0x89, 0x61, 0x5e, 0xe0, 0x5c, 0x31, 0xb6, 0x80,
+    0x5f, 0xe5, 0x8f, 0x3d, 0xa2, 0x4f, 0x7a, 0xa8
+};
+
 constexpr uint8_t kSbox[256] = {
     0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
     0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
@@ -277,13 +282,24 @@ NcaKeyAreaDecryptResult NcaKeyAreaDecryptor::decryptAesCtrKey(
     if (keyCapacity < NcaKeyAreaKeyParser::kKeyBytes)
         return {NcaKeyAreaDecryptError::DestinationTooSmall};
 
-    // NcaReader passes encrypted_key_area + DecryptionKey_AesCtr * 16,
-    // where DecryptionKey_AesCtr is 2, to GenerateAesKey.
+    // Match Atmosphere SPL GenerateAesKey exactly. Its LoadAesKey step
+    // unwraps KeyGenerationSource with the supplied access key; DecryptAes
+    // then unwraps the NCA key-area AES-CTR slot with that derived AES key.
+    // NcaReader selects encrypted_key_area + DecryptionKey_AesCtr * 16,
+    // where DecryptionKey_AesCtr is 2.
+    std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> derivedKey{};
     std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> candidate{};
-    Aes128 cipher(keyAreaAccessKey);
-    cipher.decryptBlock(
-        encryptedKeyArea + kAesCtrKeyOffset, candidate.data());
+    {
+        Aes128 accessCipher(keyAreaAccessKey);
+        accessCipher.decryptBlock(kAtmosphereKeyGenerationSource, derivedKey.data());
+    }
+    {
+        Aes128 contentCipher(derivedKey.data());
+        contentCipher.decryptBlock(
+            encryptedKeyArea + kAesCtrKeyOffset, candidate.data());
+    }
     std::memcpy(keyDestination, candidate.data(), candidate.size());
+    secureClear(derivedKey.data(), derivedKey.size());
     secureClear(candidate.data(), candidate.size());
     return {NcaKeyAreaDecryptError::None};
 }
