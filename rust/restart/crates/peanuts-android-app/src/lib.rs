@@ -300,7 +300,8 @@ mod tests {
         let stride = width + 8;
         let mut pixels = vec![0u8; stride * height * 4];
         draw_launcher_rgba8888(&mut pixels, width, height, stride);
-        assert_eq!(&pixels[0..4], &[5, 8, 16, 255]);
+        let bottom_left = ((height - 1) * stride) * 4;
+        assert_eq!(&pixels[bottom_left..bottom_left + 4], &[12, 19, 32, 255]);
         let middle = (height / 2 * stride + width / 2) * 4;
         assert_ne!(&pixels[middle..middle + 4], &[5, 8, 16, 255]);
     }
