@@ -10,6 +10,7 @@ pub const fn android_app_abi_version() -> u32 {
     ANDROID_APP_ABI_VERSION
 }
 
+#[cfg(any(target_os = "android", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Viewport16x9 {
     left: usize,
@@ -18,6 +19,7 @@ struct Viewport16x9 {
     height: usize,
 }
 
+#[cfg(any(target_os = "android", test))]
 fn viewport_16_9(width: usize, height: usize) -> Viewport16x9 {
     if width == 0 || height == 0 {
         return Viewport16x9 { left: 0, top: 0, width: 0, height: 0 };
@@ -41,6 +43,7 @@ fn viewport_16_9(width: usize, height: usize) -> Viewport16x9 {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
 #[derive(Clone, Copy)]
 struct Rect {
     x: usize,
@@ -49,6 +52,7 @@ struct Rect {
     height: usize,
 }
 
+#[cfg(any(target_os = "android", test))]
 struct Canvas<'a> {
     pixels: &'a mut [u8],
     width: usize,
@@ -56,6 +60,7 @@ struct Canvas<'a> {
     stride: usize,
 }
 
+#[cfg(any(target_os = "android", test))]
 impl<'a> Canvas<'a> {
     fn new(pixels: &'a mut [u8], width: usize, height: usize, stride: usize) -> Option<Self> {
         if width == 0 || height == 0 || stride < width {
@@ -172,6 +177,7 @@ impl<'a> Canvas<'a> {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
 fn draw_launcher_rgba8888(pixels: &mut [u8], width: usize, height: usize, stride: usize) {
     let Some(mut canvas) = Canvas::new(pixels, width, height, stride) else {
         return;
