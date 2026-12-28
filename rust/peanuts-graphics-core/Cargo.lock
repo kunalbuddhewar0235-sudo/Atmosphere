@@ -409,6 +409,7 @@ dependencies = [
  "aes",
  "android-activity",
  "ash",
+ "jni",
  "rsa",
  "zeroize",
 ]
