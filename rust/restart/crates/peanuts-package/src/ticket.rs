@@ -192,9 +192,10 @@ impl<'a> Ticket<'a> {
             .map_err(|_| TicketError::Truncated)?;
         let raw_signature_type_be = u32::from_be_bytes(signature_header);
         let raw_signature_type_le = u32::from_le_bytes(signature_header);
-        let signature_type = TicketSignatureType::from_raw(raw_signature_type_be)
-            .or_else(|| TicketSignatureType::from_raw(raw_signature_type_le))
-            .ok_or(TicketError::UnsupportedSignatureType)?;
+        let signature_type = match TicketSignatureType::from_raw(raw_signature_type_be) {
+            Ok(signature_type) => signature_type,
+            Err(_) => TicketSignatureType::from_raw(raw_signature_type_le)?,
+        };
         let signature_end = 4usize
             .checked_add(signature_type.signature_len())
             .ok_or(TicketError::Truncated)?;
