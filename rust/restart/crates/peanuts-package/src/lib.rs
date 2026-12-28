@@ -15,6 +15,12 @@ pub use nca::{
     NcaVersion,
 };
 
+mod ticket;
+pub use ticket::{
+    MAX_TICKET_BYTES, TICKET_FIXED_BODY_BYTES, Ticket, TicketError, TicketSignatureType,
+    TicketTitleKeyType,
+};
+
 use sha2::{Digest, Sha256};
 
 /// Maximum number of directory records accepted from one PFS0 container.
