@@ -392,24 +392,32 @@ impl GuestIpcRuntime {
         memory: &mut M,
     ) -> Result<(), NvDrvError> {
         self.nvdrv.close_all(memory)?;
-        self.release_nvdrv_gpu_error_event(process, sync_runtime);
-        Ok(())
+        self.nvdrv_release_gpu_error_event_handles(process, sync_runtime)
+            .map_err(|_| NvDrvError::InvalidHandle)
     }
 
-    fn release_nvdrv_gpu_error_event(
+    pub(crate) fn nvdrv_release_gpu_error_event_handles(
         &mut self,
         process: &mut GuestProcessSession,
         sync_runtime: &mut GuestSyncRuntime,
-    ) {
+    ) -> Result<(), HorizonIpcError> {
         if let Some((write_handle, read_handle)) = self.nvdrv_gpu_error_event_handles {
             let write_result = sync_runtime.close_handle(process, write_handle);
             let read_result = sync_runtime.close_handle(process, read_handle);
-            if write_result == GuestSyncSvcResult::Success
-                && read_result == GuestSyncSvcResult::Success
-            {
-                self.nvdrv_gpu_error_event_handles = None;
+            let write_closed = matches!(
+                write_result,
+                GuestSyncSvcResult::Success | GuestSyncSvcResult::InvalidHandle
+            );
+            let read_closed = matches!(
+                read_result,
+                GuestSyncSvcResult::Success | GuestSyncSvcResult::InvalidHandle
+            );
+            if !write_closed || !read_closed {
+                return Err(HorizonIpcError::InvalidHandle);
             }
+            self.nvdrv_gpu_error_event_handles = None;
         }
+        Ok(())
     }
 
     pub fn nvdrv_open_file_count(&self) -> usize {
@@ -1405,7 +1413,7 @@ impl GuestIpcRuntime {
                     && was_gpu_channel
                     && self.nvdrv.open_nvhost_gpu_fd_count() == 0
                 {
-                    self.release_nvdrv_gpu_error_event(process, sync_runtime);
+                    self.nvdrv_release_gpu_error_event_handles(process, sync_runtime)?;
                 }
                 let code = result.map_or_else(|error| error.result(), |_| NvResultCode::Success);
                 write_u32(body, 0, code as u32);
