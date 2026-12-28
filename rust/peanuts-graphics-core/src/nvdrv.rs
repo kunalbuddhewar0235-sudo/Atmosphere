@@ -1927,9 +1927,13 @@ mod transfer_memory_initialization_tests {
         assert_eq!(
             decode_gpfifo_entry(
                 entry0,
-                common | NVGPU_GPFIFO_ENTRY_NOT_MAIN | NVGPU_GPFIFO_ENTRY_NO_PREFETCH,
+                common | NVGPU_GPFIFO_ENTRY_NO_PREFETCH,
             ),
             Ok((address, words as usize)),
+        );
+        assert_eq!(
+            decode_gpfifo_entry(entry0, common | NVGPU_GPFIFO_ENTRY_NOT_MAIN),
+            Err(NvDrvError::NotSupported),
         );
         assert_eq!(decode_gpfifo_entry(entry0, common | (1 << 8)), Err(NvDrvError::InvalidArgument));
     }
@@ -2022,14 +2026,19 @@ fn try_copy_ioctl_reply(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
 fn decode_gpfifo_entry(entry0: u32, entry1: u32) -> Result<(u64, usize), NvDrvError> {
     // Bits 0..7 carry the high GPU address, bit 9 is NOT_MAIN, bits 10..30
     // carry the word count and bit 31 is NO_PREFETCH. Bit 8 is reserved.
-    // NOT_MAIN is a descriptor attribute, not a required pushbuffer bit.
+    // This decoder handles the main FIFO only. Until non-main/chained entry
+    // semantics are implemented, reject NOT_MAIN rather than interpreting a
+    // secondary descriptor as an independent main pushbuffer.
     if entry1 & (1 << 8) != 0 {
         return Err(NvDrvError::InvalidArgument);
+    }
+    if entry1 & NVGPU_GPFIFO_ENTRY_NOT_MAIN != 0 {
+        return Err(NvDrvError::NotSupported);
     }
     let gpu_va = (u64::from(entry1 & 0xff) << 32) | u64::from(entry0);
     let words = ((entry1 >> NVGPU_GPFIFO_ENTRY_SIZE_SHIFT)
         & NVGPU_GPFIFO_ENTRY_SIZE_MASK) as usize;
-    let _descriptor_flags = entry1 & (NVGPU_GPFIFO_ENTRY_NOT_MAIN | NVGPU_GPFIFO_ENTRY_NO_PREFETCH);
+    let _no_prefetch = entry1 & NVGPU_GPFIFO_ENTRY_NO_PREFETCH != 0;
     if gpu_va == 0 || gpu_va & 3 != 0 || words == 0 {
         return Err(NvDrvError::InvalidArgument);
     }
