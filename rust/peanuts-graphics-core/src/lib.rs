@@ -122,7 +122,6 @@ pub mod android_title_session;
 pub mod package_fd;
 pub mod android_hid;
 pub mod android_app_ui;
-#[cfg(target_os = "android")]
 pub mod android_saf;
 mod sha256;
 mod sha1;
