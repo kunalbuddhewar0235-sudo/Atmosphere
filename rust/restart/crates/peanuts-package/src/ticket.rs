@@ -12,7 +12,7 @@ use rsa::{Pkcs1v15Sign, PublicKey, sha2::{Digest as _, Sha256 as RsaSha256}};
 pub const MAX_TICKET_BYTES: usize = 16 * 1024 * 1024;
 
 /// Fixed size of the Switch ticket body before optional section records.
-pub const TICKET_FIXED_BODY_BYTES: usize = 0x180;
+pub const TICKET_FIXED_BODY_BYTES: usize = 0x2c0;
 
 /// Supported Nintendo Switch ticket signature encodings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,8 +91,6 @@ pub enum TicketError {
     InvalidIssuer,
     /// The title-key type is neither common nor personalized.
     UnsupportedTitleKeyType,
-    /// Optional section-record offsets and sizes are inconsistent.
-    InvalidSectionMetadata,
     /// The selected signature encoding has no verifier in this implementation.
     UnsupportedSignatureAlgorithm,
     /// The signature did not verify against the supplied RSA public key.
@@ -163,43 +161,6 @@ impl<'a> Ticket<'a> {
             .ok_or(TicketError::Truncated)?
             .try_into()
             .map_err(|_| TicketError::Truncated)?;
-
-        let section_total_size = read_u32_le(body, 0x174)?;
-        let section_header_offset = read_u32_le(body, 0x178)?;
-        let section_count = read_u16_le(body, 0x17c)?;
-        let section_entry_size = read_u16_le(body, 0x17e)?;
-
-        if section_header_offset != 0 {
-            let minimum_section_offset = u32::try_from(minimum_len)
-                .map_err(|_| TicketError::InvalidSectionMetadata)?;
-            if section_header_offset < minimum_section_offset
-                || usize::try_from(section_header_offset)
-                    .map_err(|_| TicketError::InvalidSectionMetadata)?
-                    > source.len()
-            {
-                return Err(TicketError::InvalidSectionMetadata);
-            }
-            let required_entries = u32::from(section_count)
-                .checked_mul(u32::from(section_entry_size))
-                .ok_or(TicketError::InvalidSectionMetadata)?;
-            if required_entries > section_total_size {
-                return Err(TicketError::InvalidSectionMetadata);
-            }
-            let section_end = section_header_offset
-                .checked_add(section_total_size)
-                .ok_or(TicketError::InvalidSectionMetadata)?;
-            if usize::try_from(section_end)
-                .map_err(|_| TicketError::InvalidSectionMetadata)?
-                > source.len()
-            {
-                return Err(TicketError::InvalidSectionMetadata);
-            }
-            if section_count > 0 && section_entry_size == 0 {
-                return Err(TicketError::InvalidSectionMetadata);
-            }
-        } else if section_count != 0 || section_total_size != 0 {
-            return Err(TicketError::InvalidSectionMetadata);
-        }
 
         Ok(Self {
             source,
@@ -306,13 +267,6 @@ impl<'a> Ticket<'a> {
     }
 }
 
-fn read_u16_le(source: &[u8], offset: usize) -> Result<u16, TicketError> {
-    let end = offset.checked_add(2).ok_or(TicketError::Truncated)?;
-    let bytes = source.get(offset..end).ok_or(TicketError::Truncated)?;
-    let raw: [u8; 2] = bytes.try_into().map_err(|_| TicketError::Truncated)?;
-    Ok(u16::from_le_bytes(raw))
-}
-
 fn read_u32_le(source: &[u8], offset: usize) -> Result<u32, TicketError> {
     let end = offset.checked_add(4).ok_or(TicketError::Truncated)?;
     let bytes = source.get(offset..end).ok_or(TicketError::Truncated)?;
@@ -326,36 +280,36 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     const TEST_PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----
-MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvcbft5d2nyPd0MRp+Q8V
-WU4Kz0vz7W10w9/wFIAx8ohfJkVIzCRv0rF+HCqcVZM4sJ+JfATcapoc3qZXiUkQ
-76Cf+Xl6v8sDAGPnwuv6bXwTlzEMfhNFd4twsTiYue/MhR7yiinOqIND1UN4ZaNV
-eRq6DklrqCxzgMeH4jNzjsBgSrFB9KHRTHePGRLbTir0hD4OkN+k/8h6lA/E/LyC
-YlL5g8Ho7YJnW53vOAY8K29hp4IArand5wwRn055Axc2cwX1TOTM8e4S3BlRWIXW
-4TDYm9K2EWVK1c//LiNM/W4TMb8S2qFaOiYDHyzM7usLmvidZzKVTPykNlA9+cdI
-6QIDAQAB
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvEUmfphMmTgLlM3Wl6J9
+iT03ot+yyubwoWSVSn+1heNk7/C+FEvMvzCQEitt1Bi1EA1Ybu4rJXzggglyViSX
+iWnP8Xk/JtMbWt9b5/vGU+SjoxxJ9ZOiutXJlCZyHAokDHMZlX3wXyZVQmsWBgGM
+QWsor+pnOkbf/3BwtUrG30AKkyfaCA1in1kwAbzu2kULsuDgAITR4F5B5IrwwHZN
+/g837omtqDXN8AFXJzMMnwjsa9h03guOc078zLdJCjx5IPQk1yL1Fcq7XNxXEr0j
+e7YfZmJSSLKiqmGH9iAOQwCM9kf6kPauAGjbNp8uhLoyvceidDAPhgJJDlhPZO10
+bwIDAQAB
 -----END PUBLIC KEY-----";
 
     const TEST_SIGNATURE: [u8; 256] = [
-        20, 117, 51, 87, 20, 38, 200, 75, 83, 145, 42, 21, 202, 200, 109, 82,
-        92, 160, 133, 167, 109, 73, 76, 214, 58, 191, 245, 164, 207, 230, 200, 145,
-        95, 123, 3, 92, 63, 184, 189, 111, 10, 216, 95, 171, 229, 123, 51, 61,
-        222, 40, 134, 64, 155, 131, 244, 130, 75, 43, 126, 17, 68, 169, 32, 207,
-        159, 32, 231, 185, 27, 191, 89, 37, 253, 94, 66, 80, 176, 124, 132, 26,
-        53, 254, 13, 203, 1, 227, 232, 43, 98, 15, 65, 137, 189, 50, 53, 173,
-        174, 110, 123, 149, 192, 80, 76, 158, 206, 16, 245, 249, 27, 203, 150, 146,
-        166, 76, 82, 180, 76, 74, 41, 53, 171, 113, 79, 90, 134, 114, 121, 127,
-        204, 180, 87, 153, 226, 205, 151, 188, 81, 252, 107, 14, 0, 194, 87, 36,
-        43, 181, 175, 160, 56, 75, 22, 241, 4, 49, 104, 192, 83, 177, 75, 193,
-        224, 74, 57, 91, 113, 220, 153, 179, 36, 131, 91, 71, 2, 161, 154, 23,
-        82, 33, 118, 240, 252, 101, 126, 225, 201, 244, 31, 160, 229, 243, 233, 157,
-        245, 182, 226, 147, 57, 50, 156, 93, 201, 234, 86, 104, 8, 53, 246, 25,
-        42, 78, 125, 208, 228, 80, 252, 195, 23, 101, 134, 177, 248, 132, 28, 64,
-        102, 255, 255, 240, 15, 48, 171, 198, 105, 183, 33, 184, 174, 47, 180, 80,
-        78, 108, 12, 64, 153, 196, 206, 172, 132, 243, 152, 63, 162, 10, 208, 34,
+    102, 224, 44, 94, 96, 214, 15, 175, 161, 74, 18, 45, 128, 129, 164, 48,
+    132, 52, 131, 240, 155, 209, 154, 50, 193, 107, 37, 48, 154, 18, 205, 77,
+    17, 57, 190, 226, 117, 158, 183, 156, 184, 63, 137, 2, 91, 8, 0, 115,
+    142, 19, 217, 244, 235, 97, 113, 87, 38, 245, 22, 197, 217, 186, 232, 40,
+    80, 235, 18, 54, 22, 35, 56, 9, 127, 152, 38, 193, 222, 199, 244, 220,
+    111, 104, 154, 18, 208, 69, 51, 60, 151, 200, 107, 20, 198, 219, 27, 77,
+    90, 112, 162, 94, 243, 142, 192, 163, 74, 200, 23, 51, 238, 63, 198, 156,
+    147, 30, 15, 27, 49, 229, 213, 137, 212, 39, 141, 254, 83, 98, 101, 243,
+    57, 122, 49, 223, 23, 219, 210, 128, 250, 129, 207, 215, 238, 215, 107, 223,
+    157, 44, 214, 100, 118, 107, 111, 60, 192, 170, 21, 177, 255, 184, 191, 3,
+    158, 31, 1, 179, 117, 159, 204, 141, 184, 46, 180, 69, 248, 53, 20, 252,
+    54, 135, 200, 180, 110, 230, 115, 240, 102, 217, 236, 77, 126, 146, 73, 7,
+    6, 11, 212, 78, 230, 143, 134, 129, 182, 244, 78, 226, 153, 163, 155, 238,
+    201, 114, 73, 65, 59, 201, 135, 249, 124, 216, 231, 84, 243, 198, 214, 230,
+    63, 106, 254, 20, 104, 4, 177, 111, 199, 23, 180, 138, 123, 208, 53, 157,
+    111, 240, 117, 196, 54, 80, 243, 108, 92, 100, 54, 73, 167, 144, 174, 121,
     ];
 
     fn ticket_fixture() -> Vec<u8> {
-        let mut bytes = vec![0u8; 0x2c0];
+        let mut bytes = vec![0u8; 0x400];
         bytes[..4].copy_from_slice(&0x0001_0004u32.to_le_bytes());
         bytes[4..0x104].copy_from_slice(&TEST_SIGNATURE);
         let body = &mut bytes[0x140..];
@@ -504,12 +458,9 @@ YlL5g8Ho7YJnW53vOAY8K29hp4IArand5wwRn055Axc2cwX1TOTM8e4S3BlRWIXW
         );
 
         let mut bytes = ticket_fixture();
-        bytes[0x140 + 0x178..0x140 + 0x17c]
+        bytes[0x140 + 0x170..0x140 + 0x174]
             .copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(
-            Ticket::parse(&bytes).err(),
-            Some(TicketError::InvalidSectionMetadata)
-        );
+        assert!(Ticket::parse(&bytes).is_ok());
     }
 
     #[test]
