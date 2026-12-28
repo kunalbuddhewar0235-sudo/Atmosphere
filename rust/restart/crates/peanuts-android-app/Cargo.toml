@@ -17,6 +17,8 @@ peanuts-runtime = { path = "../peanuts-runtime" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "=0.6.2", features = ["native-activity"] }
+ndk = { version = "=0.9.0", default-features = false }
+ndk-sys = "=0.6.0"
 
 [lints]
 workspace = true
