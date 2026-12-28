@@ -39,6 +39,30 @@ NCA/CNMT, guest memory, title sessions, Horizon IPC/SVC, NvDrv, Maxwell state,
 shader IR/SPIR-V, Vulkan resources and guest scheduling. That does not make
 the old Android launcher or native build graph dispensable yet.
 
+## Rust implementation added on the atomic branch
+
+The following platform paths are now implemented in Rust on the cutover branch:
+
+- `android_package_intent.rs` reads a provider `content://` URI delivered to
+  NativeActivity, opens it with Android `ContentResolver`, detaches an owned
+  file descriptor, and inspects NSP/PFS0 or XCI on a dedicated Rust worker.
+  Package parsing is performed through the safe `inspect_owned_file(File)`
+  API; the package is not copied into a whole-file vector and no URI/path or
+  key material is written to logs.
+- `android_hid.rs` forwards Android keyboard/gamepad/D-pad and multi-touch
+  events to the active Rust title HID state. The NativeActivity event loop
+  clears window-relative touches on focus/window loss and resets per-device
+  hat-axis transition state when the title session changes.
+- The NativeActivity manifest accepts the standard octet-stream and Nintendo
+  NSP/XCI content MIME types. The Kotlin `MainActivity` remains the installed
+  launcher while the atomic cutover is incomplete.
+
+These changes are bounded ingress/input building blocks, not the completed
+application migration. They do **not** yet provide the Rust-rendered library
+UI, persisted SAF Games/Updates/DLC tree picker, authenticated key import,
+title launch controls, or replacement of the active CMake/C++ application
+build. No game launch or physical package-provider verification is claimed.
+
 ## Atomic cutover acceptance
 
 The final change is blocked until all of the following are true in the same
