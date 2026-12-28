@@ -177,8 +177,9 @@ pub fn valid_document_id(document_id: &str) -> bool {
 mod android {
     use super::{
         package_extension_is_supported, persistable_read_flags, sanitize_display_name,
-        valid_document_id, SafError, SafPackageDocument, SafTreeGrant, SafTreeRole,
-        SAF_MAX_CHILDREN, SAF_TREE_ROLE_EXTRA, PREFS_NAME,
+        valid_document_id, SafError, SafFolderLibrary, SafLibrarySnapshot,
+        SafPackageDocument, SafTreeGrant, SafTreeRole, SAF_MAX_CHILDREN,
+        SAF_TREE_ROLE_EXTRA, PREFS_NAME,
     };
     use android_activity::AndroidApp;
     use jni::{
