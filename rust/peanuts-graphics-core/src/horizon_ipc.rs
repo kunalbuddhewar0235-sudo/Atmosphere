@@ -1847,6 +1847,89 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
+    fn guest_send_sync_request_svc_clones_nvdrv_and_sets_client_aruid() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+        use crate::guest_process::GuestThreadState;
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x66).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let tls_address = process.address_space_mut().unwrap()
+            .allocate_thread_local_region().unwrap();
+        process.add_thread(1, Default::default(), GuestThreadState::Ready, 20, 0).unwrap();
+        process.set_thread_resource_lease(1, Some(0), Some(tls_address)).unwrap();
+        let ipc_buffer = tls_address.checked_add(TLS_IPC_BUFFER_OFFSET).unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, root_handle) = runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut context = GuestSvcContext {
+            thread_id: 1,
+            x: [u64::from(root_handle), 0, 0, 0, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+
+        // Guest TLS HIPC control request: CloneCurrentObjectEx(tag=1).
+        let mut clone_request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut clone_request, 0, HIPC_CMIF_CONTROL as u32);
+        // TLS-relative alignment adds eight bytes before the CMIF header.
+        write_u32(&mut clone_request, 4, 7);
+        write_u32(&mut clone_request, 16, CMIF_SFCI);
+        write_u32(&mut clone_request, 24, 4);
+        write_u32(&mut clone_request, 32, 1);
+        process.address_space_mut().unwrap().write(ipc_buffer, &clone_request).unwrap();
+
+        let dispatch = runtime.dispatch_svc(
+            &mut process, 1, SVC_SEND_SYNC_REQUEST, &mut context,
+            &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+        );
+        assert_eq!(dispatch.map(|result| result.disposition), Some(GuestSvcDisposition::Handled));
+        assert_eq!(context.x[0], GuestSyncSvcResult::Success as u32 as u64);
+
+        let mut response = [0u8; HIPC_MESSAGE_SIZE];
+        process.address_space().unwrap().read(ipc_buffer, &mut response).unwrap();
+        assert_eq!(read_u32(&response, 0), Some(HIPC_CMIF_RESPONSE as u32));
+        assert_eq!(read_u32(&response, 8), Some(1 << 5), "clone must return one HIPC move handle");
+        let cloned_handle = read_u32(&response, 12).unwrap();
+        let cloned_index = runtime.session_index_for_handle(&process, cloned_handle).unwrap();
+        assert_eq!(
+            runtime.session_object_service(cloned_index, 0),
+            Ok(IpcServiceKind::NvDrv),
+        );
+
+        // libnx SetClientPID request: PID handle descriptor plus ARUID payload.
+        let aruid = 0x1122_3344_5566_7788u64;
+        let mut set_pid_request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut set_pid_request, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut set_pid_request, 4, (1 << 31) | 9);
+        write_u32(&mut set_pid_request, 8, 1); // has PID descriptor
+        write_u64(&mut set_pid_request, 12, 0x66); // guest process ID
+        // Twelve bytes of descriptor/alignment padding place CMIF at offset 32.
+        write_u32(&mut set_pid_request, 32, CMIF_SFCI);
+        write_u32(&mut set_pid_request, 40, 8);
+        write_u64(&mut set_pid_request, 48, aruid);
+        process.address_space_mut().unwrap().write(ipc_buffer, &set_pid_request).unwrap();
+        context.x[0] = u64::from(cloned_handle);
+
+        let dispatch = runtime.dispatch_svc(
+            &mut process, 1, SVC_SEND_SYNC_REQUEST, &mut context,
+            &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+        );
+        assert_eq!(dispatch.map(|result| result.disposition), Some(GuestSvcDisposition::Handled));
+        assert_eq!(context.x[0], GuestSyncSvcResult::Success as u32 as u64);
+        process.address_space().unwrap().read(ipc_buffer, &mut response).unwrap();
+        assert_eq!(read_u32(&response, 16), Some(CMIF_SFCO));
+        assert_eq!(read_u32(&response, 32), Some(NvResultCode::Success as u32));
+        assert_eq!(runtime.nvdrv.client_aruid(), Some(aruid));
+    }
+
+    #[test]
     fn parser_reads_two_copy_handles_for_nvdrv_initialize() {
         let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
         write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
