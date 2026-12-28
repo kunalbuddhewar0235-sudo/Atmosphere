@@ -98,6 +98,8 @@ pub struct GraphicsDeviceLimits {
     pub non_coherent_atom_size: u64,
     pub supports_uint8_index: bool,
     pub supports_triangle_fan: bool,
+    pub min_uniform_buffer_offset_alignment: u64,
+    pub max_uniform_buffer_range: u64,
 }
 
 impl GraphicsDeviceLimits {
@@ -114,6 +116,8 @@ impl GraphicsDeviceLimits {
             non_coherent_atom_size: 256,
             supports_uint8_index: false,
             supports_triangle_fan: true,
+            min_uniform_buffer_offset_alignment: 256,
+            max_uniform_buffer_range: 16 * 1024,
         }
     }
 
@@ -133,6 +137,8 @@ impl GraphicsDeviceLimits {
             non_coherent_atom_size: limits.non_coherent_atom_size.max(1),
             supports_uint8_index,
             supports_triangle_fan,
+            min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment.max(1),
+            max_uniform_buffer_range: u64::from(limits.max_uniform_buffer_range),
         }
     }
 }
@@ -189,6 +195,15 @@ pub struct VulkanDrawCommandPlan {
     pub total_staging_bytes: u64,
 }
 
+/// One reflected guest constant-buffer range packed into the draw's shared
+/// staging buffer and bound at a stage-local Vulkan descriptor set/binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestConstantBufferUpload {
+    pub descriptor_set: u32,
+    pub binding: u32,
+    pub upload: GuestBufferUploadSpec,
+}
+
 /// Staging plan paired with the exact uploaded bytes for one draw.
 #[derive(Clone, Debug)]
 pub struct StagedGraphicsDraw {
@@ -197,6 +212,7 @@ pub struct StagedGraphicsDraw {
     /// Exact guest shader pair captured for this draw. None is reserved for
     /// explicit bootstrap/bring-up draws with no guest shaders attached.
     pub guest_shaders: Option<Arc<CompiledGuestGraphicsShaderPair>>,
+    pub guest_constant_buffer_uploads: Vec<GuestConstantBufferUpload>,
 }
 
 #[derive(Clone, Debug)]
@@ -749,6 +765,19 @@ pub fn stage_draw_buffers<R: GuestGpuMemoryReader>(
     Ok(())
 }
 
+/// Copies every reflected constant-buffer range into the draw staging bytes,
+/// verifying generation and content revision before/during/after the copy.
+pub fn stage_guest_constant_buffer_uploads<R: GuestGpuMemoryReader>(
+    uploads: &[GuestConstantBufferUpload],
+    reader: &R,
+    staging: &mut [u8],
+) -> Result<(), VulkanGraphicsPlanError> {
+    for upload in uploads {
+        copy_checked_slice(&upload.upload, reader, staging)?;
+    }
+    Ok(())
+}
+
 /// Builds a deterministic pipeline cache key binding draw input layout,
 /// swapchain color-attachment format, and exact SPIR-V shader digests.
 pub fn compute_pipeline_cache_key(
@@ -918,6 +947,7 @@ impl MaxwellBringupTriangleFixture {
                 plan,
                 upload_offset: 0,
                 guest_shaders: None,
+                guest_constant_buffer_uploads: Vec::new(),
             }],
             staging_bytes,
         })
