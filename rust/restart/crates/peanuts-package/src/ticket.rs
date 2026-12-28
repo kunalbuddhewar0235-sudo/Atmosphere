@@ -563,7 +563,7 @@ bwIDAQAB
     #[test]
     fn rejects_non_switch_ticket_version_and_out_of_range_key_revision() {
         let mut bytes = ticket_fixture();
-        bytes[0x140] = 1;
+        bytes[0x140 + 0x140] = 1;
         assert_eq!(Ticket::parse(&bytes).err(), Some(TicketError::UnsupportedTicketVersion));
 
         let mut bytes = ticket_fixture();
