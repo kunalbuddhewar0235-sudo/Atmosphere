@@ -6,12 +6,6 @@ pub use nca::{
     NcaArchive, NcaError, NcaFsHeader, NcaHeader, NcaSection, NcaSectionEntry, NcaVersion,
 };
 
-//! Bounded, zero-copy package container metadata parsing.
-//!
-//! PFS0 is used by NSP containers. HFS0 is used by XCI game-card partitions.
-//! This crate validates container structure and SHA-256 metadata hashes; it does
-//! not decrypt NCA content or authenticate the XCI RSA card-header signature.
-
 use sha2::{Digest, Sha256};
 
 /// Maximum number of directory records accepted from one PFS0 container.
