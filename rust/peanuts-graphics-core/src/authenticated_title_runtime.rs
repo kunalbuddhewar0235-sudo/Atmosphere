@@ -1527,15 +1527,120 @@ pub(crate) mod tests {
             NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX, NVHOST_IOCTL_CTRL_SYNCPT_WAIT,
         };
 
+        use crate::maxwell_gm20b_graphics::encode;
+        use crate::maxwell_pushbuffer::{PACKET_IMMEDIATE, PACKET_INCREMENTING};
+        use crate::maxwell_sph::{
+            MaxwellSphHeader, SphInterpMode, ATTR_OFFSET_GENERIC_BASE,
+            ATTR_OFFSET_POSITION_BASE, MAXWELL_COLOR_TARGET_COUNT,
+            MAXWELL_GENERIC_ATTR_COUNT,
+        };
+
+        fn push_incrementing(words: &mut Vec<u32>, method: u16, values: &[u32]) {
+            let header = (PACKET_INCREMENTING << 29)
+                | ((values.len() as u32) << 16)
+                | u32::from(method >> 2);
+            words.push(header);
+            words.extend_from_slice(values);
+        }
+
+        fn push_immediate(words: &mut Vec<u32>, method: u16, value: u32) {
+            assert!(value <= 0x1fff);
+            words.push(
+                (PACKET_IMMEDIATE << 29)
+                    | (value << 16)
+                    | u32::from(method >> 2),
+            );
+        }
+
         let fixture = MaxwellBringupTriangleFixture::new();
         let push_cpu_va = 0x12_000u64;
         let vertex_cpu_va = 0x10_000u64;
         let index_cpu_va = 0x11_000u64;
+        let ubo_cpu_va = 0x13_000u64;
+        let shader_cpu_va = 0x14_000u64;
         let push_gpu_va = 0x22_0000u64;
-        let push_bytes: Vec<u8> = fixture
-            .pushbuffer_words
+        let ubo_gpu_va = 0x23_0000u64;
+        let shader_gpu_va = 0x24_0000u64;
+
+        // Build a real guest vertex/fragment pair whose reflected requirements
+        // deliberately use the same Maxwell c1 bank with different byte ranges.
+        let mut vertex_inputs = [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        vertex_inputs[0] = [true; 4];
+        let vertex_header = MaxwellSphHeader::vertex_with_io(
+            vertex_inputs,
+            [true; 4],
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+        );
+        let vertex_program = encode::pack_program(
+            &vertex_header,
+            &[
+                encode::ald(0, ATTR_OFFSET_GENERIC_BASE, 4),
+                encode::fmul_cbuf(0, 0, 1, 0x20),
+                encode::ast(0, ATTR_OFFSET_POSITION_BASE, 4),
+                encode::exit_al(),
+            ],
+        );
+
+        let mut fragment_outputs = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        fragment_outputs[0] = [true; 4];
+        let fragment_header = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            fragment_outputs,
+            false,
+        );
+        let fragment_program = encode::pack_program(
+            &fragment_header,
+            &[
+                encode::mov_cbuf(0, 1, 0x40),
+                encode::mov32i(1, 0.0_f32.to_bits()),
+                encode::mov32i(2, 0.0_f32.to_bits()),
+                encode::mov32i(3, 1.0_f32.to_bits()),
+                encode::exit_al(),
+            ],
+        );
+
+        let mut shader_page = vec![0u8; PAGE_SIZE];
+        assert!(vertex_program.len() < 0x400);
+        assert!(0x400 + fragment_program.len() <= shader_page.len());
+        shader_page[..vertex_program.len()].copy_from_slice(&vertex_program);
+        shader_page[0x400..0x400 + fragment_program.len()]
+            .copy_from_slice(&fragment_program);
+
+        let mut ubo_page = vec![0u8; PAGE_SIZE];
+        for (index, byte) in ubo_page.iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_mul(13).wrapping_add(7);
+        }
+
+        // Insert the B197 shader and constant-buffer methods immediately before
+        // the fixture's final draw trigger, preserving its validated vertex/index state.
+        let mut pushbuffer_words = fixture.pushbuffer_words.clone();
+        let draw_trigger_start = pushbuffer_words.len().checked_sub(3).unwrap();
+        let draw_trigger = pushbuffer_words.split_off(draw_trigger_start);
+
+        // Program region plus one vertex and one fragment program.
+        push_incrementing(&mut pushbuffer_words, 0x1608, &[0, shader_gpu_va as u32]);
+        push_immediate(&mut pushbuffer_words, 0x2000, 1);
+        push_immediate(&mut pushbuffer_words, 0x2004, 0);
+        push_immediate(&mut pushbuffer_words, 0x200c, 32);
+        push_immediate(&mut pushbuffer_words, 0x2040, 1 | (5 << 4));
+        push_immediate(&mut pushbuffer_words, 0x2044, 0x400);
+        push_immediate(&mut pushbuffer_words, 0x204c, 32);
+
+        // Vertex c1: 48 bytes at binding 1.
+        push_immediate(&mut pushbuffer_words, 0x2380, 48);
+        push_incrementing(&mut pushbuffer_words, 0x2384, &[0, ubo_gpu_va as u32]);
+        push_immediate(&mut pushbuffer_words, 0x2410, 1 | (1 << 4));
+
+        // Fragment c1: 80 bytes at stage-qualified binding 19.
+        push_immediate(&mut pushbuffer_words, 0x2380, 80);
+        push_incrementing(&mut pushbuffer_words, 0x2384, &[0, (ubo_gpu_va + 0x100) as u32]);
+        push_immediate(&mut pushbuffer_words, 0x2490, 1 | (1 << 4));
+
+        pushbuffer_words.extend_from_slice(&draw_trigger);
+        let push_bytes: Vec<u8> = pushbuffer_words
             .iter()
-            .flat_map(|w| w.to_le_bytes())
+            .flat_map(|word| word.to_le_bytes())
             .collect();
 
         let mut memory = GuestMemory::new(8 * 1024 * 1024).unwrap();
@@ -1552,6 +1657,9 @@ pub(crate) mod tests {
         i_page[..fixture.index_bytes.len()].copy_from_slice(&fixture.index_bytes);
         memory.map(index_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&i_page)).unwrap();
         memory.set_memory_attribute(index_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED).unwrap();
+
+        memory.map(ubo_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&ubo_page)).unwrap();
+        memory.map(shader_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&shader_page)).unwrap();
 
         let mut p_page = vec![0u8; PAGE_SIZE];
         p_page[..push_bytes.len()].copy_from_slice(&push_bytes);
@@ -1622,6 +1730,8 @@ pub(crate) mod tests {
         };
         map_page(vertex_cpu_va, fixture.vertex_gpu_va);
         map_page(index_cpu_va, fixture.index_gpu_va);
+        map_page(ubo_cpu_va, ubo_gpu_va);
+        map_page(shader_cpu_va, shader_gpu_va);
         map_page(push_cpu_va, push_gpu_va);
 
         assert_eq!(
@@ -1642,7 +1752,7 @@ pub(crate) mod tests {
         let entry0 = push_gpu_va as u32;
         let entry1 = ((push_gpu_va >> 32) as u32 & 0xff)
             | NVGPU_GPFIFO_ENTRY_PUSHBUFFER
-            | ((fixture.pushbuffer_words.len() as u32) << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
+            | ((pushbuffer_words.len() as u32) << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
         let mut inline_entry = [0u8; 8];
         inline_entry[0..4].copy_from_slice(&entry0.to_le_bytes());
         inline_entry[4..8].copy_from_slice(&entry1.to_le_bytes());
@@ -1703,6 +1813,37 @@ pub(crate) mod tests {
             &staged.batch.staging_bytes[v_start..v_start + fixture.vertex_bytes.len()],
             fixture.vertex_bytes.as_slice()
         );
+
+        // Both independently stage-qualified c1 ranges must resolve against the
+        // authenticated process mapping and contain the exact captured guest bytes.
+        assert!(draw.guest_shaders.is_some());
+        let shader_pair = draw.guest_shaders.as_ref().unwrap();
+        assert_eq!(shader_pair.constant_buffers.get(&1), Some(&48));
+        assert_eq!(shader_pair.constant_buffers.get(&19), Some(&80));
+        assert_eq!(draw.plan.constant_buffer_uploads.len(), 2);
+
+        let vertex_ubo = draw.plan.constant_buffer_uploads.iter()
+            .find(|upload| upload.descriptor_binding == Some(1))
+            .unwrap();
+        assert_eq!(vertex_ubo.byte_len, 48);
+        let vertex_ubo_start = (draw.upload_offset + vertex_ubo.staging_offset) as usize;
+        assert_eq!(
+            &staged.batch.staging_bytes[vertex_ubo_start..vertex_ubo_start + 48],
+            &ubo_page[..48],
+        );
+
+        let fragment_ubo = draw.plan.constant_buffer_uploads.iter()
+            .find(|upload| upload.descriptor_binding == Some(19))
+            .unwrap();
+        assert_eq!(fragment_ubo.byte_len, 80);
+        let fragment_ubo_start = (draw.upload_offset + fragment_ubo.staging_offset) as usize;
+        assert_eq!(
+            &staged.batch.staging_bytes[fragment_ubo_start..fragment_ubo_start + 80],
+            &ubo_page[0x100..0x100 + 80],
+        );
+
+        // Staging transfers the real pending submission ID but does not retire it:
+        // its guest syncpoint and native resource ownership remain fence-gated.
         // Draining alone does NOT advance min_value either.
         assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
