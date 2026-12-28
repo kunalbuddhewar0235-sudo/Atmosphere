@@ -454,11 +454,16 @@ fn draw_package_folder(
     use egui::{RichText, ScrollArea};
 
     ui.heading(title);
+    if let Some(path) = folder.storage_path.as_deref() {
+        ui.label(format!("Package folder: {path}"));
+        ui.label("Copy NSP/XCI files into this app-specific directory.");
+    }
     if !folder.connected {
-        ui.label("No persisted folder access for this category.");
-        ui.label(
-            "The SAF backend accepts a provider folder URI with a persistable read grant.              The in-app folder-picker result bridge is not yet available in NativeActivity.",
-        );
+        ui.label("App-specific package storage is unavailable.");
+        if let Some(error) = folder.error.as_deref() {
+            ui.colored_label(egui::Color32::from_rgb(220, 160, 120), error);
+        }
+        ui.label("Android SAF / ContentResolver import is not enabled in this no-JNI build.");
         return;
     }
 
