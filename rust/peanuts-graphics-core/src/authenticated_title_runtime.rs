@@ -1184,7 +1184,9 @@ impl AuthenticatedTitleRuntime {
                 )?,
                 None => (Vec::new(), plan.total_staging_bytes),
             };
-            let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
+            let draw_alignment = limits.min_uniform_buffer_offset_alignment
+                .max(DRAW_STAGING_ALIGNMENT_BYTES);
+            let aligned_offset = align_up_u64(total_bytes, draw_alignment)
                 .ok_or(PendingDrawStageError::Plan(
                     VulkanGraphicsPlanError::ArithmeticOverflow,
                 ))?;

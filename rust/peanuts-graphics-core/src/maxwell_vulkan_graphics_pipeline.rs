@@ -1352,12 +1352,14 @@ impl VulkanGraphicsDrawExecutor {
     /// Destroys cached pipelines before swapchain/render-pass teardown if the
     /// render-pass compatibility contract changes.
     pub fn clear_pipelines(&mut self) {
+        unsafe { let _ = self.device.reset_descriptor_pool(self.descriptor_pool, vk::DescriptorPoolResetFlags::empty()); }
         self.pipelines.clear();
     }
 
     /// Destroys cached pipelines and then cached guest shader modules while the
     /// originating `VkDevice` is still live.
     pub fn clear_guest_caches(&mut self) {
+        unsafe { let _ = self.device.reset_descriptor_pool(self.descriptor_pool, vk::DescriptorPoolResetFlags::empty()); }
         self.pipelines.clear();
         self.guest_shader_modules.clear();
     }
@@ -1713,7 +1715,7 @@ impl VulkanGraphicsDrawExecutor {
                         self.fragment_digest,
                     )
                 };
-            let (pipeline_layout, pipeline, _) = self.ensure_pipeline(
+            let (pipeline_layout, pipeline, descriptor_set_layouts) = self.ensure_pipeline(
                 &draw.plan,
                 color_format,
                 render_pass,
@@ -1731,14 +1733,11 @@ impl VulkanGraphicsDrawExecutor {
                 );
             }
             if !draw.guest_constant_buffer_uploads.is_empty() {
-                let layouts = self.pipelines.values().find(|entry| entry.pipeline == pipeline)
-                    .map(|entry| entry.descriptor_set_layouts)
-                    .ok_or(VulkanGraphicsExecutorError::InvalidConstantBufferDescriptor)?;
                 let allocated = unsafe {
                     self.device.allocate_descriptor_sets(
                         &vk::DescriptorSetAllocateInfo::default()
                             .descriptor_pool(self.descriptor_pool)
-                            .set_layouts(&layouts),
+                            .set_layouts(&descriptor_set_layouts),
                     )
                 }.map_err(|error| {
                     if error == vk::Result::ERROR_OUT_OF_POOL_MEMORY
@@ -1789,7 +1788,7 @@ impl VulkanGraphicsDrawExecutor {
                     .map_err(|_| VulkanGraphicsExecutorError::MetadataAllocationFailure)?;
                 for (upload, info) in draw.guest_constant_buffer_uploads.iter().zip(buffer_infos.iter()) {
                     descriptor_writes.push(vk::WriteDescriptorSet::default()
-                        .dst_set(allocated[usize::try_from(upload.descriptor_set).unwrap_or(usize::MAX)])
+                        .dst_set(allocated[upload.descriptor_set as usize])
                         .dst_binding(upload.binding)
                         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                         .buffer_info(std::slice::from_ref(info)));
@@ -1962,12 +1961,14 @@ impl VulkanGraphicsDrawExecutor {
 
 impl Drop for VulkanGraphicsDrawExecutor {
     fn drop(&mut self) {
-        self.pipelines.clear();
-        self.guest_shader_modules.clear();
         unsafe {
             if self.descriptor_pool != vk::DescriptorPool::null() {
                 self.device.destroy_descriptor_pool(self.descriptor_pool, None);
             }
+        }
+        self.pipelines.clear();
+        self.guest_shader_modules.clear();
+        unsafe {
             if self.fragment_module != vk::ShaderModule::null() {
                 self.device.destroy_shader_module(self.fragment_module, None);
             }
