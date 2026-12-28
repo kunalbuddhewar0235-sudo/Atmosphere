@@ -6,9 +6,9 @@ import re
 
 # Keep these patterns compiled in one module so the acceptance gate and its
 # regression tests exercise exactly the same expressions.
-DIRECT_JNI_DEPENDENCY = re.compile(r"^\\s*jni\\s*=", re.MULTILINE)
+DIRECT_JNI_DEPENDENCY = re.compile(r"^\s*jni\s*=", re.MULTILINE)
 RUST_JNI_USAGE = re.compile(
-    r"^\\s*(?:use\\s+jni::|extern\\s+crate\\s+jni\\b)|\\bjni::[A-Za-z_]|\\bJavaVM\\b",
+    r"^\s*(?:use\s+jni::|extern\s+crate\s+jni\b)|\bjni::[A-Za-z_]|\bJavaVM\b",
     re.MULTILINE,
 )
 
