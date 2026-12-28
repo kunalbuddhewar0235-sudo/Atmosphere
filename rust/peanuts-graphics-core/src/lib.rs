@@ -120,6 +120,7 @@ pub mod metadata_nca_loader;
 pub mod android_title_session;
 #[cfg(unix)]
 pub mod package_fd;
+pub mod android_hid;
 mod sha256;
 mod sha1;
 
