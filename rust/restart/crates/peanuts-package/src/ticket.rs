@@ -6,8 +6,7 @@
 //! No Nintendo root or ticket certificate is embedded here.
 
 use crate::nca::{NcaContentKey, NcaError, NcaHeader};
-use rsa::{Pkcs1v15Sign, PublicKey, sha2::Sha256 as RsaSha256};
-use sha2::Digest;
+use rsa::{Pkcs1v15Sign, PublicKey, sha2::{Digest as _, Sha256 as RsaSha256}};
 
 /// Maximum ticket size accepted by the bounded parser (16 MiB).
 pub const MAX_TICKET_BYTES: usize = 16 * 1024 * 1024;

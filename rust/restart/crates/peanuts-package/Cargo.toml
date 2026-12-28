@@ -12,7 +12,7 @@ path = "src/lib.rs"
 aes = "0.9.4"
 sha2 = "0.10.9"
 zeroize = "1.8.2"
-rsa = { version = "0.10.0", features = ["encoding"] }
+rsa = { version = "0.10.0", features = ["encoding", "pkcs1v15"] }
 xts-mode = "0.6.0"
 ctr = "=0.10.1"
 
