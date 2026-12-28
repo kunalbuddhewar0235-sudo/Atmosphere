@@ -468,17 +468,24 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateSwitchPackageFile
         }
         std::array<std::uint8_t, 4> packageMagic{};
         std::array<std::uint8_t, 4> xciCardHeaderMagic{};
+        const std::uint64_t documentBytes = source.size();
+        const bool packageMagicRead =
+            documentBytes >= packageMagic.size() &&
+            source.readAt(0, packageMagic.data(), packageMagic.size());
+        const bool xciCardHeaderMagicRead =
+            documentBytes >= 0x1104u &&
+            source.readAt(0x1100u, xciCardHeaderMagic.data(), xciCardHeaderMagic.size());
         const std::size_t packageBytes =
-            source.size() >= packageMagic.size() &&
-            source.readAt(0, packageMagic.data(), packageMagic.size())
-                ? packageMagic.size() : 0u;
+            packageMagicRead ? packageMagic.size() : 0u;
         const std::size_t xciBytes =
-            source.size() >= 0x1104u &&
-            source.readAt(0x1100u, xciCardHeaderMagic.data(), xciCardHeaderMagic.size())
-                ? xciCardHeaderMagic.size() : 0u;
+            xciCardHeaderMagicRead ? xciCardHeaderMagic.size() : 0u;
 
+        // Keep the Rust format decision authoritative, but report the exact
+        // four-byte signatures that were read. This distinguishes an
+        // unsupported document from a provider/read/offset problem without
+        // exposing document names, paths, keys, or package contents.
         const std::int32_t format = peanuts_diagnostic_detect_package_format(
-            source.size(), packageMagic.data(), packageBytes,
+            documentBytes, packageMagic.data(), packageBytes,
             xciCardHeaderMagic.data(), xciBytes);
         if (format == 0 || format == 1) {
             const char* name = format == 0 ? "NSP" : "XCI";
@@ -492,8 +499,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateSwitchPackageFile
         }
 
         const char* error = "unsupportedPackageFormat";
-        const char* detail =
-            "Select an NSP with PFS0 at offset 0 or an XCI with CardHeader HEAD at offset 0x1100.";
+        std::string detail =
+            "Expected PFS0 at byte offset 0 (NSP) or CardHeader HEAD at byte offset 0x1100 (XCI).";
         if (format == -2) {
             error = "packageTooSmall";
             detail = "The selected document is too small to be an NSP or XCI.";
@@ -502,12 +509,27 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateSwitchPackageFile
             detail = "The selected file starts with PFS0 but its archive header is truncated.";
         } else if (format == -1) {
             error = "packageHeaderReadFailed";
-            detail = "The package signature could not be read from the selected regular file.";
+            detail = "The package signature could not be read from the selected document descriptor.";
         }
+
+        const std::string packageMagicObservation = packageMagicRead
+            ? hexBytes(packageMagic.data(), packageMagic.size()) : "unreadable";
+        const std::string xciMagicObservation = xciCardHeaderMagicRead
+            ? hexBytes(xciCardHeaderMagic.data(), xciCardHeaderMagic.size()) : "unreadable";
+        std::ostringstream observedDetail;
+        observedDetail << detail
+                       << " Observed bytes: offset 0 = " << packageMagicObservation
+                       << "; offset 0x1100 = " << xciMagicObservation
+                       << "; document size = " << documentBytes << " bytes.";
+
         std::ostringstream failure;
         failure << "{\"ok\":false,\"stage\":\"packageInputValidation\",\"error\":"
-                << jsonQuoteUtf8(error) << ",\"documentBytes\":" << source.size()
-                << ",\"detail\":" << jsonQuoteUtf8(detail)
+                << jsonQuoteUtf8(error) << ",\"documentBytes\":" << documentBytes
+                << ",\"packagePrefixRead\":" << (packageMagicRead ? "true" : "false")
+                << ",\"packagePrefixHex\":" << jsonQuoteUtf8(packageMagicObservation)
+                << ",\"xciCardHeaderRead\":" << (xciCardHeaderMagicRead ? "true" : "false")
+                << ",\"xciCardHeaderMagicHex\":" << jsonQuoteUtf8(xciMagicObservation)
+                << ",\"detail\":" << jsonQuoteUtf8(observedDetail.str())
                 << ",\"validatedBy\":\"Rust\"}";
         return makeString(env, failure.str());
     } catch (...) {
