@@ -166,7 +166,7 @@ mod android {
     macro_rules! read_java_string {
         ($env:expr, $object:expr) => {{
             let java_string = JString::from($object);
-            $env.get_string(&java_string)?.to_string_lossy().into_owned()
+            java_string.try_to_string($env)?
         }};
     }
 
