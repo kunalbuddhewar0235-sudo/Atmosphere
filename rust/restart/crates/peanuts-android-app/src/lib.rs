@@ -292,12 +292,12 @@ struct VulkanSurfaceContext {
     command_pool: Option<ash::vk::CommandPool>,
     command_buffer: Option<ash::vk::CommandBuffer>,
     image_available: Option<ash::vk::Semaphore>,
-    render_finished: Option<ash::vk::Semaphore>,
+    render_finished: Vec<ash::vk::Semaphore>,
     in_flight_fence: Option<ash::vk::Fence>,
     staging_buffer: Option<ash::vk::Buffer>,
     staging_memory: Option<ash::vk::DeviceMemory>,
     staging_size: u64,
-    staging_coherent: bool,
+    frame_pixels: Vec<u8>,
     bgra_surface: bool,
 }
 
@@ -365,12 +365,12 @@ impl VulkanSurfaceContext {
             command_pool: None,
             command_buffer: None,
             image_available: None,
-            render_finished: None,
+            render_finished: Vec::new(),
             in_flight_fence: None,
             staging_buffer: None,
             staging_memory: None,
             staging_size: 0,
-            staging_coherent: false,
+            frame_pixels: Vec::new(),
             bgra_surface: false,
         };
 
@@ -565,7 +565,6 @@ impl VulkanSurfaceContext {
         .into_iter()
         .find(|flag| supported_alpha.contains(*flag))
         .ok_or_else(|| "No compatible Vulkan composite-alpha mode".to_owned())?;
-        let families = [queue_family_index];
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
             .min_image_count(image_count)
@@ -575,7 +574,6 @@ impl VulkanSurfaceContext {
             .image_array_layers(1)
             .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .queue_family_indices(&families)
             .pre_transform(capabilities.current_transform)
             .composite_alpha(composite_alpha)
             .present_mode(present_mode)
@@ -612,8 +610,13 @@ impl VulkanSurfaceContext {
         let semaphore_info = vk::SemaphoreCreateInfo::default();
         self.image_available = Some(unsafe { device.create_semaphore(&semaphore_info, None) }
             .map_err(|error| format!("Vulkan acquire semaphore failed: {error:?}"))?);
-        self.render_finished = Some(unsafe { device.create_semaphore(&semaphore_info, None) }
-            .map_err(|error| format!("Vulkan present semaphore failed: {error:?}"))?);
+        self.render_finished.try_reserve_exact(self.swapchain_images.len())
+            .map_err(|_| "Vulkan present-semaphore metadata allocation failed".to_owned())?;
+        for _ in 0..self.swapchain_images.len() {
+            let semaphore = unsafe { device.create_semaphore(&semaphore_info, None) }
+                .map_err(|error| format!("Vulkan per-image present semaphore failed: {error:?}"))?;
+            self.render_finished.push(semaphore);
+        }
         let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
         self.in_flight_fence = Some(unsafe { device.create_fence(&fence_info, None) }
             .map_err(|error| format!("Vulkan frame fence failed: {error:?}"))?);
@@ -655,7 +658,11 @@ impl VulkanSurfaceContext {
         unsafe { device.bind_buffer_memory(buffer, memory, 0) }
             .map_err(|error| format!("Vulkan staging memory bind failed: {error:?}"))?;
         self.staging_size = byte_count;
-        self.staging_coherent = true;
+        let frame_len = usize::try_from(byte_count)
+            .map_err(|_| "Vulkan CPU frame size exceeds host address space".to_owned())?;
+        self.frame_pixels.try_reserve_exact(frame_len)
+            .map_err(|_| "Vulkan CPU frame buffer allocation failed".to_owned())?;
+        self.frame_pixels.resize(frame_len, 0);
         self.bgra_surface = matches!(
             surface_format.format,
             vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
@@ -671,7 +678,6 @@ impl VulkanSurfaceContext {
         let queue = self.queue.ok_or_else(|| "Vulkan queue is missing".to_owned())?;
         let command_buffer = self.command_buffer.ok_or_else(|| "Vulkan command buffer is missing".to_owned())?;
         let acquire_semaphore = self.image_available.ok_or_else(|| "Vulkan acquire semaphore is missing".to_owned())?;
-        let present_semaphore = self.render_finished.ok_or_else(|| "Vulkan present semaphore is missing".to_owned())?;
         let fence = self.in_flight_fence.ok_or_else(|| "Vulkan frame fence is missing".to_owned())?;
         let buffer = self.staging_buffer.ok_or_else(|| "Vulkan staging buffer is missing".to_owned())?;
         let memory = self.staging_memory.ok_or_else(|| "Vulkan staging memory is missing".to_owned())?;
@@ -686,13 +692,13 @@ impl VulkanSurfaceContext {
         let stride = width;
         let byte_count = width.checked_mul(height).and_then(|pixels| pixels.checked_mul(4))
             .ok_or_else(|| "CPU launcher frame size overflow".to_owned())?;
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(byte_count)
-            .map_err(|_| "CPU launcher frame allocation failed".to_owned())?;
-        pixels.resize(byte_count, 0);
-        draw_launcher_rgba8888(&mut pixels, width, height, stride, panel, true);
+        if self.frame_pixels.len() != byte_count {
+            return Err("Vulkan CPU frame buffer size does not match the swapchain".to_owned());
+        }
+        self.frame_pixels.fill(0);
+        draw_launcher_rgba8888(&mut self.frame_pixels, width, height, stride, panel, true);
         if self.bgra_surface {
-            for pixel in pixels.chunks_exact_mut(4) {
+            for pixel in self.frame_pixels.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
             }
         }
@@ -700,7 +706,7 @@ impl VulkanSurfaceContext {
         let mapped = unsafe { device.map_memory(memory, 0, self.staging_size, vk::MemoryMapFlags::empty()) }
             .map_err(|error| format!("Vulkan staging map failed: {error:?}"))?;
         unsafe {
-            core::ptr::copy_nonoverlapping(pixels.as_ptr(), mapped.cast::<u8>(), pixels.len());
+            core::ptr::copy_nonoverlapping(self.frame_pixels.as_ptr(), mapped.cast::<u8>(), self.frame_pixels.len());
             device.unmap_memory(memory);
         }
 
@@ -710,6 +716,9 @@ impl VulkanSurfaceContext {
         .map_err(|error| format!("Vulkan swapchain image acquisition failed: {error:?}"))?;
         let image = *self.swapchain_images.get(image_index as usize)
             .ok_or_else(|| "Vulkan returned an invalid swapchain image index".to_owned())?;
+        let present_semaphore = *self.render_finished.get(image_index as usize)
+            .ok_or_else(|| "Vulkan per-image present semaphore is missing".to_owned())?;
+
         let old_layout = if *self.image_initialized.get(image_index as usize)
             .ok_or_else(|| "Vulkan image-layout metadata is missing".to_owned())?
         {
@@ -824,8 +833,6 @@ impl VulkanSurfaceContext {
             .image_indices(&image_indices);
         unsafe { loader.queue_present(queue, &present) }
             .map_err(|error| format!("Vulkan frame presentation failed: {error:?}"))?;
-        unsafe { device.queue_wait_idle(queue) }
-            .map_err(|error| format!("Vulkan presentation queue wait failed: {error:?}"))?;
         self.image_initialized[image_index as usize] = true;
         Ok(())
     }
@@ -843,7 +850,7 @@ impl Drop for VulkanSurfaceContext {
                 if let Some(semaphore) = self.image_available.take() {
                     device.destroy_semaphore(semaphore, None);
                 }
-                if let Some(semaphore) = self.render_finished.take() {
+                for semaphore in self.render_finished.drain(..) {
                     device.destroy_semaphore(semaphore, None);
                 }
                 if let Some(pool) = self.command_pool.take() {
@@ -957,8 +964,31 @@ pub fn android_main(app: android_activity::AndroidApp) {
                     }
                 }
             }
+            PollEvent::Main(MainEvent::WindowResized { .. }) => {
+                // Android may change the native buffer extent while retaining the Activity.
+                // Tear down the old surface/device/swapchain before creating replacements.
+                vulkan_renderer = None;
+                if let Some(window) = app.native_window() {
+                    match VulkanSurfaceContext::create(&window) {
+                        Ok(renderer) => {
+                            vulkan_renderer = Some(renderer);
+                        }
+                        Err(error) => {
+                            eprintln!("Vulkan resize recreation failed; using NativeWindow fallback: {error}");
+                        }
+                    }
+                    if let Some(renderer) = vulkan_renderer.as_mut() {
+                        if let Err(error) = renderer.render(active_panel) {
+                            eprintln!("Vulkan resized frame failed; using NativeWindow fallback: {error}");
+                            vulkan_renderer = None;
+                        }
+                    }
+                    if vulkan_renderer.is_none() {
+                        render_native_window(&window, active_panel, false);
+                    }
+                }
+            }
             PollEvent::Main(MainEvent::InitWindow { .. })
-            | PollEvent::Main(MainEvent::WindowResized { .. })
             | PollEvent::Main(MainEvent::RedrawNeeded { .. })
             | PollEvent::Main(MainEvent::GainedFocus) => {
                 if let Some(window) = app.native_window() {
