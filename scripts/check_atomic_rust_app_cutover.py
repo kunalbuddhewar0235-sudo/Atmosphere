@@ -102,7 +102,7 @@ for candidate in ROOT.rglob("*"):
         fail(f"legacy native build script remains: {candidate.relative_to(ROOT)}")
 
 # 7. Application Rust code must not call JNI or depend on the JNI crate directly.
-if re.search(r"^\\s*jni\\s*=", manifest_text, re.MULTILINE):
+if re.search(r"^\s*jni\s*=", manifest_text, re.MULTILINE):
     fail("graphics-core still declares a direct jni crate dependency")
 for source in (ROOT / "rust").rglob("*.rs"):
     try:
@@ -111,7 +111,7 @@ for source in (ROOT / "rust").rglob("*.rs"):
         fail(f"cannot inspect Rust source {source.relative_to(ROOT)}: {error}")
         continue
     if re.search(
-        r"^\\s*(?:use\\s+jni::|extern\\s+crate\\s+jni\\b)|\\bjni::[A-Za-z_]|\\bJavaVM\\b",
+        r"^\s*(?:use\s+jni::|extern\s+crate\s+jni\b)|\bjni::[A-Za-z_]|\bJavaVM\b",
         source_text,
         re.MULTILINE,
     ):
