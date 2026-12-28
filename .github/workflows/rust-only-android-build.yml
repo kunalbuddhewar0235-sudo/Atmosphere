@@ -1,0 +1,107 @@
+name: Rust-only Android application build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: peanuts-rust-only-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-rust-only-apk:
+    name: Build Rust-only Android APK (ARM64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.101.0 and Android ARM64 target
+        uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          targets: aarch64-linux-android
+          components: rustfmt, clippy
+
+      - name: Format-check and test Rust packages
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path rust/peanuts-graphics-core/Cargo.toml -- --check
+          cargo fmt --manifest-path rust/peanuts-android-app/Cargo.toml -- --check
+          cargo test --manifest-path rust/peanuts-graphics-core/Cargo.toml --locked --lib
+          cargo test --manifest-path rust/peanuts-android-app/Cargo.toml --locked
+
+      - name: Install Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -f "$source" ] || continue
+            if grep -q "packages.microsoft.com" "$source"; then
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
+          sudo apt-get update
+          sudo apt-get install --yes unzip
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          set -o pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          test -x "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+
+      - name: Install Rust-native APK packager
+        run: cargo install cargo-apk --locked
+
+      - name: Build Rust-only ARM64 APK
+        working-directory: rust/peanuts-android-app
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
+        run: cargo apk build --release --locked
+
+      - name: Verify Rust NativeActivity ELF and APK manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find rust/peanuts-android-app -type f -name '*.apk' -print -quit)"
+          test -n "$APK" && test -s "$APK"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          unzip -Z1 "$APK" > "$TMP/entries.txt"
+          grep -F 'lib/arm64-v8a/libpeanuts_android_app.so' "$TMP/entries.txt"
+          unzip -p "$APK" lib/arm64-v8a/libpeanuts_android_app.so > "$TMP/libpeanuts_android_app.so"
+          test -s "$TMP/libpeanuts_android_app.so"
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "$READELF" -h "$TMP/libpeanuts_android_app.so" | grep -F 'AArch64'
+          "$NM" --dynamic --defined-only "$TMP/libpeanuts_android_app.so" > "$TMP/symbols.txt"
+          grep -F 'android_main' "$TMP/symbols.txt"
+          grep -F 'ANativeActivity_onCreate' "$TMP/symbols.txt"
+          grep -F 'peanuts_android_native_activity_abi_version' "$TMP/symbols.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | grep -F "package: name='org.peanuts.atmosphere'" >/dev/null
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump xmltree "$APK" AndroidManifest.xml > "$TMP/manifest.txt"
+          grep -F 'android.app.NativeActivity' "$TMP/manifest.txt"
+          grep -F 'peanuts_android_app' "$TMP/manifest.txt"
+          if unzip -Z1 "$APK" | grep -E '(^|/)([^/]+\.kt|[^/]+\.java|libpeanuts_vulkan\.so|libpeanuts_android_shell\.so)$'; then
+            echo "Legacy Kotlin/Java application sources or native application DSOs found in APK"
+            exit 1
+          fi
+          sha256sum "$APK" "$TMP/libpeanuts_android_app.so"
+
+      - name: Upload Rust-only ARM64 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-atmosphere-rust-only-arm64
+          path: rust/peanuts-android-app/**/*.apk
+          if-no-files-found: error
+          retention-days: 7
