@@ -89,7 +89,35 @@ for filename in ("triangle.vert", "triangle.frag", "texture_sample.vert", "textu
     if not (shader_root / filename).is_file():
         fail(f"Rust-owned shader fixture is missing: rust/shaders/{filename}")
 
-# 6. CI must build the Rust Android APK with the pinned toolchain.
+# 6. No upstream C/C++ implementation or native build entrypoint may remain.
+native_suffixes = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
+for candidate in ROOT.rglob("*"):
+    if not candidate.is_file() or ".git" in candidate.parts or "target" in candidate.parts:
+        continue
+    if candidate.suffix.lower() in native_suffixes:
+        fail(f"non-Rust C/C++ source remains: {candidate.relative_to(ROOT)}")
+    if candidate.name in {"CMakeLists.txt", "Makefile", "makefile", "GNUmakefile"}:
+        fail(f"legacy native build entrypoint remains: {candidate.relative_to(ROOT)}")
+    if candidate.suffix.lower() in {".cmake", ".mk"}:
+        fail(f"legacy native build script remains: {candidate.relative_to(ROOT)}")
+
+# 7. Application Rust code must not call JNI or depend on the JNI crate directly.
+if re.search(r"^\\s*jni\\s*=", manifest_text, re.MULTILINE):
+    fail("graphics-core still declares a direct jni crate dependency")
+for source in (ROOT / "rust").rglob("*.rs"):
+    try:
+        source_text = source.read_text(encoding="utf-8")
+    except OSError as error:
+        fail(f"cannot inspect Rust source {source.relative_to(ROOT)}: {error}")
+        continue
+    if re.search(
+        r"^\\s*(?:use\\s+jni::|extern\\s+crate\\s+jni\\b)|\\bjni::[A-Za-z_]|\\bJavaVM\\b",
+        source_text,
+        re.MULTILINE,
+    ):
+        fail(f"application Rust source still calls JNI: {source.relative_to(ROOT)}")
+
+# 8. CI must build the Rust Android APK with the pinned toolchain.
 workflow = ROOT / ".github" / "workflows" / "rust-only-android-build.yml"
 workflow_text = read_text(workflow)
 if "1.101.0" not in workflow_text and not (ROOT / "rust-toolchain.toml").is_file():
