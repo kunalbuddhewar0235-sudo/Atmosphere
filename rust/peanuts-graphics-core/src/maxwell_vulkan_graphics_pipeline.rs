@@ -572,6 +572,10 @@ pub struct CompiledGuestGraphicsShaderPair {
     pub vertex_digest: [u8; 32],
     pub fragment_digest: [u8; 32],
     pub vertex_inputs: HashMap<u8, [bool; 4]>,
+    /// Required uniform-buffer bytes keyed by guest CBUF bank for each stage.
+    pub vertex_constant_buffers: HashMap<u8, u64>,
+    pub fragment_constant_buffers: HashMap<u8, u64>,
+    /// Union retained for diagnostics and compatibility with existing callers.
     pub constant_buffers: HashMap<u8, u64>,
 }
 
@@ -597,16 +601,24 @@ impl CompiledGuestGraphicsShaderPair {
         let vertex_digest = spirv_digest(&vertex_spirv);
         let fragment_digest = spirv_digest(&fragment_spirv);
 
+        let mut vertex_constant_buffers: HashMap<u8, u64> = HashMap::new();
+        vertex_constant_buffers.try_reserve(vs_ir.constant_buffers.len())
+            .map_err(|_| Gm20bShaderCompileError::AllocationFailure)?;
+        for (&idx, &info) in &vs_ir.constant_buffers {
+            vertex_constant_buffers.insert(idx, info.min_bytes());
+        }
+        let mut fragment_constant_buffers: HashMap<u8, u64> = HashMap::new();
+        fragment_constant_buffers.try_reserve(fs_ir.constant_buffers.len())
+            .map_err(|_| Gm20bShaderCompileError::AllocationFailure)?;
+        for (&idx, &info) in &fs_ir.constant_buffers {
+            fragment_constant_buffers.insert(idx, info.min_bytes());
+        }
         let mut constant_buffers: HashMap<u8, u64> = HashMap::new();
         constant_buffers.try_reserve(usize::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS))
             .map_err(|_| Gm20bShaderCompileError::AllocationFailure)?;
-        for (&idx, &info) in vs_ir
-            .constant_buffers
-            .iter()
-            .chain(fs_ir.constant_buffers.iter())
-        {
+        for (&idx, &required_bytes) in vertex_constant_buffers.iter().chain(fragment_constant_buffers.iter()) {
             let entry = constant_buffers.entry(idx).or_insert(0);
-            *entry = (*entry).max(info.min_bytes());
+            *entry = (*entry).max(required_bytes);
         }
 
         Ok(Self {
@@ -615,6 +627,8 @@ impl CompiledGuestGraphicsShaderPair {
             vertex_digest,
             fragment_digest,
             vertex_inputs: vs_ir.vertex_inputs,
+            vertex_constant_buffers,
+            fragment_constant_buffers,
             constant_buffers,
         })
     }

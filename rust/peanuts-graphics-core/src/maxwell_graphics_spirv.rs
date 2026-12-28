@@ -332,6 +332,7 @@ struct Gm20bSpirvBuilder {
     f32_ty: u32,
     vec4_ty: u32,
     fn_ty: u32,
+    descriptor_set: u32,
     ptr_in_vec4: Option<u32>,
     ptr_out_vec4: Option<u32>,
     ptr_out_f32: Option<u32>,
@@ -346,7 +347,7 @@ struct Gm20bSpirvBuilder {
 }
 
 impl Gm20bSpirvBuilder {
-    fn new(needs_glsl: bool, operation_count: usize) -> Result<Self, SpirvEmitError> {
+    fn new(needs_glsl: bool, operation_count: usize, descriptor_set: u32) -> Result<Self, SpirvEmitError> {
         let mut next_id = 1u32;
         let mut alloc = || -> Result<u32, SpirvEmitError> {
             let id = next_id;
@@ -398,6 +399,7 @@ impl Gm20bSpirvBuilder {
             f32_ty,
             vec4_ty,
             fn_ty,
+            descriptor_set,
             ptr_in_vec4: None,
             ptr_out_vec4: None,
             ptr_out_f32: None,
@@ -501,7 +503,7 @@ impl Gm20bSpirvBuilder {
         )?;
         let var = self.alloc()?;
         emit(&mut self.globals, OP_VARIABLE, &[ptr_struct, var, STORAGE_CLASS_UNIFORM])?;
-        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_DESCRIPTOR_SET, 0])?;
+        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_DESCRIPTOR_SET, self.descriptor_set])?;
         emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_BINDING, u32::from(index)])?;
         self.cbuf_vars.insert(index, var);
         Ok(())
@@ -605,11 +607,12 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
         _ => false,
     });
 
-    let mut b = Gm20bSpirvBuilder::new(needs_glsl, ir.ops.len())?;
+    let descriptor_set = match ir.stage { ShaderStage::Vertex => 0, ShaderStage::Fragment => 1, _ => return Err(SpirvEmitError::UnsupportedStage(ir.stage)) };
+    let mut b = Gm20bSpirvBuilder::new(needs_glsl, ir.ops.len(), descriptor_set)?;
     let main_fn = b.alloc()?;
     let entry_label = b.alloc()?;
 
-    // Pre-declare constant buffer uniform blocks (set = 0, binding = bank).
+    // Stage-local uniform blocks: vertex set 0, fragment set 1; binding is guest bank.
     for cb_idx in sorted_keys(ir.constant_buffers.keys().copied(), ir.constant_buffers.len())? {
         let cb_info = ir.constant_buffers.get(&cb_idx).ok_or(SpirvEmitError::UnsupportedOperation)?;
         b.declare_cbuf(cb_idx, cb_info.min_vec4_len)?;
