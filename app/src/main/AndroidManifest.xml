@@ -21,13 +21,34 @@
              title-session registry ownership singular across both entry points. -->
         <activity
             android:name="android.app.NativeActivity"
-            android:label="Peanuts Atmosphere Vulkan"
+            android:label="Peanuts Atmosphere Rust package import"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:screenOrientation="landscape"
-            android:exported="false">
+            android:exported="true">
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="peanuts_vulkan" />
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data
+                    android:scheme="content"
+                    android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data
+                    android:scheme="content"
+                    android:mimeType="application/x-nintendo-switch-nsp" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data
+                    android:scheme="content"
+                    android:mimeType="application/x-nintendo-switch-xci" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>
