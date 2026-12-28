@@ -159,3 +159,23 @@ directly by a compatible provider as launch data; it does not claim to provide
 a complete in-app folder picker. The remaining picker bridge requires a
 supported Activity result callback owner, which must be resolved without
 reintroducing an application Kotlin/Java implementation into the final cutover.
+
+
+## SAF library snapshot in the Rust launcher
+
+The Rust NativeActivity startup worker now restores the Games/Updates/DLC
+folder grants, enumerates bounded NSP/XCI candidates off the Vulkan/UI thread,
+and sends an immutable shared snapshot to egui. The three tabs display their
+own connected/read-only states, package names and provider-reported sizes.
+Provider errors stay scoped to the corresponding folder. Enumeration is
+bounded to 1,024 immediate children per folder and the snapshot is shared by
+`Arc` so swapchain/UI recreation does not duplicate the provider listing.
+
+This exposes the SAF library listing in the rendered Rust UI. It does not add a
+working in-app folder picker: Android platform NativeActivity has no
+`onActivityResult` override/native callback, so a returned
+`ACTION_OPEN_DOCUMENT_TREE` URI cannot be consumed by the NDK event loop.
+The Rust code persists only tree URIs already delivered as launch data with a
+persistable read grant. Package rows are currently metadata listings; the UI
+does not claim package installation, update/DLC mounting or authenticated game
+launch.

@@ -10,7 +10,7 @@ use core::fmt;
 
 pub const SAF_TREE_ROLE_EXTRA: &str = "org.peanuts.atmosphere.saf.role";
 pub const SAF_DIRECTORY_MIME_TYPE: &str = "vnd.android.document/directory";
-pub const SAF_MAX_CHILDREN: usize = 4096;
+pub const SAF_MAX_CHILDREN: usize = 1024;
 pub const SAF_MAX_DOCUMENT_ID_BYTES: usize = 1024;
 pub const SAF_MAX_DISPLAY_NAME_CHARS: usize = 512;
 
@@ -43,6 +43,14 @@ impl SafTreeRole {
             Self::Games => "games",
             Self::Updates => "updates",
             Self::Dlc => "dlc",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Games => 0,
+            Self::Updates => 1,
+            Self::Dlc => 2,
         }
     }
 
@@ -87,6 +95,28 @@ pub struct SafPackageDocument {
     pub document_id: String,
     pub mime_type: String,
     pub size_bytes: Option<u64>,
+}
+
+/// Bounded package listing for one persisted folder role.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SafFolderLibrary {
+    pub connected: bool,
+    pub write_granted: bool,
+    pub package_documents: Vec<SafPackageDocument>,
+    /// Provider errors are display-safe; never include opaque URIs or paths.
+    pub error: Option<String>,
+}
+
+/// Snapshot shared from a Rust provider worker to the Vulkan launcher UI.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SafLibrarySnapshot {
+    pub folders: [SafFolderLibrary; 3],
+}
+
+impl SafLibrarySnapshot {
+    pub fn folder(&self, role: SafTreeRole) -> &SafFolderLibrary {
+        &self.folders[role.index()]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -589,6 +619,29 @@ mod android {
         .map_err(|error| format!("SAF persisted grant restore failed: {error:?}"))
     }
 
+    /// Build one bounded snapshot for the launcher without blocking its
+    /// NativeActivity/Vulkan thread. Revoked grants are already removed by
+    /// saved_tree_grants; each role retains an independent provider error.
+    pub fn snapshot_package_library(
+        app: &AndroidApp,
+    ) -> Result<SafLibrarySnapshot, String> {
+        let grants = saved_tree_grants(app)?;
+        let mut snapshot = SafLibrarySnapshot::default();
+        for role in SafTreeRole::ALL {
+            let Some(grant) = grants.iter().find(|grant| grant.role == role) else {
+                continue;
+            };
+            let folder = &mut snapshot.folders[role.index()];
+            folder.connected = true;
+            folder.write_granted = grant.write_granted;
+            match list_package_documents(app, role) {
+                Ok(documents) => folder.package_documents = documents,
+                Err(error) => folder.error = Some(error),
+            }
+        }
+        Ok(snapshot)
+    }
+
     /// Enumerate direct children of the selected Games/Updates/DLC folder.
     /// Provider traversal is capped and only package files are returned.
     pub fn list_package_documents(
@@ -856,7 +909,7 @@ mod android {
 #[cfg(target_os = "android")]
 pub use android::{
     ingest_launch_tree_intent, is_tree_launch_intent, list_package_documents,
-    open_package_document, saved_tree_grants,
+    open_package_document, saved_tree_grants, snapshot_package_library,
 };
 
 #[cfg(test)]
@@ -871,6 +924,22 @@ mod tests {
         assert_eq!(SafTreeRole::from_intent_extra(Some("dlc")), Some(SafTreeRole::Dlc));
         assert_eq!(SafTreeRole::from_intent_extra(Some("other")), None);
         assert_eq!(SafTreeRole::ALL.len(), 3);
+    }
+
+    #[test]
+    fn role_indexes_and_empty_library_snapshot_are_stable() {
+        assert_eq!(SafTreeRole::Games.index(), 0);
+        assert_eq!(SafTreeRole::Updates.index(), 1);
+        assert_eq!(SafTreeRole::Dlc.index(), 2);
+        let snapshot = SafLibrarySnapshot::default();
+        for role in SafTreeRole::ALL {
+            let folder = snapshot.folder(role);
+            assert!(!folder.connected);
+            assert!(!folder.write_granted);
+            assert!(folder.package_documents.is_empty());
+            assert!(folder.error.is_none());
+        }
+        assert_eq!(SAF_MAX_CHILDREN, 1024);
     }
 
     #[test]

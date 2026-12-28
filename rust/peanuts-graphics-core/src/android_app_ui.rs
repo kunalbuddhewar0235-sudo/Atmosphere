@@ -12,6 +12,8 @@ use ash::{vk, Device};
 use egui_ash_renderer::{Options, Renderer};
 #[cfg(target_os = "android")]
 use std::sync::Arc;
+#[cfg(target_os = "android")]
+use crate::android_saf::{SafLibrarySnapshot, SafTreeRole};
 
 #[cfg(target_os = "android")]
 use crate::ash_vulkan_device::{
@@ -36,6 +38,7 @@ pub struct AndroidLauncherUi {
     pending_texture_free: Vec<egui::TextureId>,
     page: LauncherPage,
     pending_events: Vec<egui::Event>,
+    library_snapshot: Arc<SafLibrarySnapshot>,
 }
 
 #[cfg(target_os = "android")]
@@ -78,11 +81,16 @@ impl AndroidLauncherUi {
             pending_texture_free: Vec::new(),
             page: LauncherPage::Library,
             pending_events: Vec::new(),
+            library_snapshot: Arc::new(SafLibrarySnapshot::default()),
         })
     }
 
     pub fn page(&self) -> LauncherPage {
         self.page
+    }
+
+    pub fn set_library_snapshot(&mut self, snapshot: Arc<SafLibrarySnapshot>) {
+        self.library_snapshot = snapshot;
     }
 
     /// Convert Android pointer and navigation-key input to egui events.
@@ -229,7 +237,10 @@ impl AndroidLauncherUi {
         };
         let context = &self.context;
         let page = &mut self.page;
-        let output = context.run(raw_input, |ctx| draw_launcher(ctx, page));
+        let library_snapshot = &self.library_snapshot;
+        let output = context.run(raw_input, |ctx| {
+            draw_launcher(ctx, page, library_snapshot)
+        });
         self.pending_texture_free
             .extend(output.textures_delta.free.iter().copied());
 
@@ -326,8 +337,12 @@ fn letterbox_16_9(width: u32, height: u32) -> egui::Rect {
 }
 
 #[cfg(target_os = "android")]
-fn draw_launcher(ctx: &egui::Context, page: &mut LauncherPage) {
-    use egui::{Align, Color32, Frame, Layout, RichText, Stroke};
+fn draw_launcher(
+    ctx: &egui::Context,
+    page: &mut LauncherPage,
+    library: &SafLibrarySnapshot,
+) {
+    use egui::{Align, Color32, Frame, Layout, RichText};
 
     ctx.set_visuals(egui::Visuals::dark());
     egui::CentralPanel::default()
@@ -367,37 +382,13 @@ fn draw_launcher(ctx: &egui::Context, page: &mut LauncherPage) {
 
             match page {
                 LauncherPage::Library => {
-                    ui.heading("Game library");
-                    ui.add_space(5.0);
-                    ui.group(|ui| {
-                        ui.set_min_height(112.0);
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(10.0);
-                            ui.label(
-                                RichText::new("No installed titles")
-                                    .size(20.0)
-                                    .strong(),
-                            );
-                            ui.label(
-                                "Open a supported NSP or XCI from Android Files to inspect its container metadata.",
-                            );
-                            ui.label(
-                                RichText::new(
-                                    "Package inspection is available; authenticated installation and title launch are not connected yet.",
-                                )
-                                .small()
-                                .color(Color32::from_rgb(190, 166, 120)),
-                            );
-                        });
-                    });
+                    draw_package_folder(ui, "Games folder", library.folder(SafTreeRole::Games));
                 }
                 LauncherPage::Updates => {
-                    ui.heading("Game updates");
-                    ui.label("Update folder grants and title-version mounting are not connected yet.");
+                    draw_package_folder(ui, "Updates folder", library.folder(SafTreeRole::Updates));
                 }
                 LauncherPage::Dlc => {
-                    ui.heading("Downloadable content");
-                    ui.label("DLC discovery, rights validation and content mounting are not connected yet.");
+                    draw_package_folder(ui, "DLC folder", library.folder(SafTreeRole::Dlc));
                 }
                 LauncherPage::Settings => {
                     ui.heading("Runtime settings");
@@ -430,6 +421,64 @@ fn draw_launcher(ctx: &egui::Context, page: &mut LauncherPage) {
                 });
             });
         });
+}
+
+#[cfg(target_os = "android")]
+fn draw_package_folder(
+    ui: &mut egui::Ui,
+    title: &str,
+    folder: &crate::android_saf::SafFolderLibrary,
+) {
+    use egui::{RichText, ScrollArea};
+
+    ui.heading(title);
+    if !folder.connected {
+        ui.label("No persisted folder access for this category.");
+        ui.label(
+            "The SAF backend accepts a provider folder URI with a persistable read grant.              The in-app folder-picker result bridge is not yet available in NativeActivity.",
+        );
+        return;
+    }
+
+    let access = if folder.write_granted { "read/write" } else { "read-only" };
+    ui.label(format!(
+        "{} package candidates · {access} permission",
+        folder.package_documents.len()
+    ));
+    if let Some(error) = folder.error.as_deref() {
+        ui.colored_label(
+            egui::Color32::from_rgb(220, 160, 120),
+            format!("Folder listing error: {error}"),
+        );
+    }
+    if folder.package_documents.is_empty() {
+        ui.label("No NSP/XCI files found in this folder.");
+    } else {
+        ScrollArea::vertical()
+            .max_height(250.0)
+            .show_rows(ui, 24.0, folder.package_documents.len(), |ui, rows| {
+                for index in rows {
+                    let document = &folder.package_documents[index];
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&document.display_name).strong());
+                        if let Some(size) = document.size_bytes {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| ui.label(format!("{:.1} MiB", size as f64 / 1_048_576.0)),
+                            );
+                        }
+                    });
+                }
+            });
+    }
+    ui.add_space(5.0);
+    ui.label(
+        RichText::new(
+            "Listing only: package installation, update/DLC mounting and authenticated title launch are not connected yet.",
+        )
+        .small()
+        .color(egui::Color32::from_rgb(190, 166, 120)),
+    );
 }
 
 #[cfg(test)]

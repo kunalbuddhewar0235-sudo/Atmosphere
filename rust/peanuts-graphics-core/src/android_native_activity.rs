@@ -8,7 +8,10 @@
 #[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
-fn inspect_external_package_on_worker(app: &AndroidApp) {
+fn inspect_external_package_on_worker(
+    app: &AndroidApp,
+    saf_snapshot_tx: mpsc::SyncSender<Arc<SafLibrarySnapshot>>,
+) {
     let worker_app = app.clone();
     let spawned = std::thread::Builder::new()
         .name("rust-package-intent".to_owned())
@@ -28,6 +31,21 @@ fn inspect_external_package_on_worker(app: &AndroidApp) {
                 ),
                 Ok(_) => {}
                 Err(error) => eprintln!("Rust SAF persisted folder restore failed: {error}"),
+            }
+            match crate::android_saf::snapshot_package_library(&worker_app) {
+                Ok(snapshot) => {
+                    let package_count = snapshot
+                        .folders
+                        .iter()
+                        .map(|folder| folder.package_documents.len())
+                        .sum::<usize>();
+                    eprintln!(
+                        "Rust SAF library snapshot ready: {} package candidates across Games/Updates/DLC",
+                        package_count
+                    );
+                    let _ = saf_snapshot_tx.send(Arc::new(snapshot));
+                }
+                Err(error) => eprintln!("Rust SAF library snapshot failed: {error}"),
             }
             match crate::android_package_intent::inspect_launch_package(&worker_app) {
                 Ok(Some(result)) => crate::android_package_intent::log_launch_package_result(result),
@@ -87,7 +105,9 @@ use crate::tegra_gpu_memory::{
 #[cfg(target_os = "android")]
 use std::time::Duration;
 #[cfg(target_os = "android")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
+#[cfg(target_os = "android")]
+use crate::android_saf::SafLibrarySnapshot;
 
 #[cfg(target_os = "android")]
 static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
@@ -781,7 +801,9 @@ fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>)
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
-    inspect_external_package_on_worker(&app);
+    let (saf_snapshot_tx, saf_snapshot_rx) = mpsc::sync_channel(1);
+    inspect_external_package_on_worker(&app, saf_snapshot_tx);
+    let mut latest_saf_snapshot = Arc::new(SafLibrarySnapshot::default());
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
@@ -858,7 +880,8 @@ pub fn android_main(app: AndroidApp) {
                                     }
                                 }
                                 let launcher_ui = match AndroidLauncherUi::new(&gpu) {
-                                    Ok(ui) => {
+                                    Ok(mut ui) => {
+                                        ui.set_library_snapshot(Arc::clone(&latest_saf_snapshot));
                                         eprintln!("Peanuts Rust egui/Vulkan launcher initialized");
                                         Some(ui)
                                     }
@@ -944,7 +967,10 @@ pub fn android_main(app: AndroidApp) {
                             .map(|error| format!("{error:?}"));
                         if err.is_none() {
                             active.launcher_ui = match AndroidLauncherUi::new(&active._gpu) {
-                                Ok(ui) => Some(ui),
+                                Ok(mut ui) => {
+                                    ui.set_library_snapshot(Arc::clone(&latest_saf_snapshot));
+                                    Some(ui)
+                                }
                                 Err(error) => {
                                     eprintln!("Peanuts launcher UI recreation failed: {error}");
                                     None
@@ -1022,6 +1048,16 @@ pub fn android_main(app: AndroidApp) {
                 _ => {}
             }
         });
+
+        while let Ok(snapshot) = saf_snapshot_rx.try_recv() {
+            latest_saf_snapshot = snapshot;
+            if let Some(ui) = active_vulkan_window
+                .as_mut()
+                .and_then(|active| active.launcher_ui.as_mut())
+            {
+                ui.set_library_snapshot(Arc::clone(&latest_saf_snapshot));
+            }
+        }
 
         // FIFO presentation remains controlled by the Android surface; the
         // short event-pump wait is only input/lifecycle responsiveness, not a
@@ -1189,7 +1225,10 @@ pub fn android_main(app: AndroidApp) {
                         let result = active._gpu.create_or_resize_swapchain(width, height);
                         if result.is_ok() {
                             active.launcher_ui = match AndroidLauncherUi::new(&active._gpu) {
-                                Ok(ui) => Some(ui),
+                                Ok(mut ui) => {
+                                    ui.set_library_snapshot(Arc::clone(&latest_saf_snapshot));
+                                    Some(ui)
+                                }
                                 Err(error) => {
                                     eprintln!("Peanuts launcher UI recreation failed: {error}");
                                     None
