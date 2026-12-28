@@ -1,0 +1,76 @@
+# Atomic Rust-only Android application cutover
+
+## Rule
+
+This branch is the single integration workspace for the all-at-once Android
+application migration. It must produce one final cutover PR; it must not be
+split into intermediate language-migration PRs. The existing implementation
+is retained untouched as a rollback baseline until the new Rust application
+is complete and validated.
+
+Pinned compiler: **Rust 1.101.0**.
+
+## Starting point
+
+- Parent branch: `rust/phase-3.40-single-dso-title-session`
+- Current verified parent commit: `efbbf7b835d910368c5c10d7498db79f5f0e7bb1`
+- Current upstream integration PR: #477
+- The parent contains a shared Rust NativeActivity/JNI DSO, guest title-session
+  plumbing, and the corrected libnx KickoffPB counted-fence regression test,
+  but it is not an atomic Rust-only application cutover.
+
+## Verified baseline gaps
+
+The parent tree still contains:
+
+- A Kotlin `MainActivity.kt` of approximately 6,600 lines. It owns the current
+  launcher, custom views, SAF pickers, persisted URI permissions, diagnostics,
+  lifecycle orchestration, and controller/touch forwarding.
+- A Kotlin `NativeVulkanProbe.kt` wrapper exposing a large JNI surface.
+- Additional Kotlin runtime/presentation helpers.
+- An active `app/src/main/cpp` CMake target containing the application Vulkan,
+  package, guest runtime, shader and JNI implementation sources.
+- CMake/Dynarmic/Boost dependencies in the active Android native build.
+- A manifest where Kotlin `MainActivity`, not NativeActivity, is the
+  `MAIN/LAUNCHER` component.
+
+The Rust core already contains substantial equivalents for package parsing,
+NCA/CNMT, guest memory, title sessions, Horizon IPC/SVC, NvDrv, Maxwell state,
+shader IR/SPIR-V, Vulkan resources and guest scheduling. That does not make
+the old Android launcher or native build graph dispensable yet.
+
+## Atomic cutover acceptance
+
+The final change is blocked until all of the following are true in the same
+branch head:
+
+1. Rust NativeActivity is the only shipped `MAIN/LAUNCHER` entry point.
+2. Rust owns a functional rendered launcher/game-library UI and all visible
+   app state; no Kotlin or Java implementation is packaged.
+3. Rust owns document selection, persisted SAF access, file-descriptor
+   lifetimes, package/key ingress, cancellation and background parsing.
+4. Rust owns controller, keyboard, D-pad, pointer and multi-touch forwarding.
+5. Rust calls the guest runtime directly in-process. No Java JNI wrappers,
+   application JNI exports, cross-language FFI adapters or duplicate DSO
+   runtime/session registries remain.
+6. The active Android build no longer invokes CMake, the NDK C/C++ compiler,
+   Dynarmic's C++ build, or Boost. The pinned Rust toolchain builds and packages
+   the application.
+7. The existing Vulkan/guest GPU submission and fence-retirement path remains
+   connected to presentation, and 16:9/native-resolution behavior is preserved.
+8. The complete host suite, strict formatting/Clippy, Rust 1.101.0 Android
+   ARM64 build, APK inspection and physical Nothing Phone 3a launch checks pass.
+9. Only after all gates pass may the final manifest/build cutover disable the
+   legacy application. The legacy rollback snapshot must remain unmodified.
+
+## Gate
+
+Run:
+
+```sh
+python3 scripts/check_atomic_rust_app_cutover.py
+```
+
+The gate is intentionally expected to fail on the starting commit. It must be
+made a required CI check only as part of the final atomic cutover, when the
+Rust replacement has reached feature/build parity.

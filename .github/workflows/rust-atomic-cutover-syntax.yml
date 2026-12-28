@@ -1,0 +1,19 @@
+name: Atomic Rust Android cutover gate syntax
+on:
+  push:
+    branches:
+      - rust/atomic-android-app-cutover
+    paths:
+      - scripts/check_atomic_rust_app_cutover.py
+      - .github/workflows/rust-atomic-cutover-syntax.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate-cutover-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile acceptance gate
+        run: python3 -m py_compile scripts/check_atomic_rust_app_cutover.py
