@@ -9,7 +9,8 @@ pub use cnmt::{
 mod nca;
 pub use nca::{
     NCA_ENCRYPTED_HEADER_BYTES, NCA_HEADER_BYTES, NCA_SECTOR_BYTES, NCA_SECTION_COUNT,
-    NcaArchive, NcaError, NcaFsHeader, NcaHeader, NcaKeyArea, NcaKeyAreaEncryptionKey, NcaSection,
+    NcaArchive, NcaContentKey, NcaError, NcaFsHeader, NcaHeader, NcaKeyArea,
+    NcaKeyAreaEncryptionKey, NcaSection,
     NcaSectionEntry,
     NcaVersion,
 };

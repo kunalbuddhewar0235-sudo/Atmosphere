@@ -75,6 +75,8 @@ pub enum NcaError {
     MissingNpdmSignatureKey,
     /// A rights-ID NCA requires its title key instead of the encrypted key area.
     RightsIdRequiresTitleKey,
+    /// The NCA has no rights ID, so it cannot use a ticket title key.
+    RightsIdNotPresent,
     /// The NCA key-area index is not application, ocean, or system.
     InvalidKeyAreaIndex,
     /// The NCA master-key generation is outside the supported 0..=31 range.
@@ -161,6 +163,27 @@ impl Drop for NcaKeyAreaEncryptionKey {
     }
 }
 
+/// A decrypted 128-bit content key, including ticket title keys.
+///
+/// Key bytes are zeroized when this value is dropped. The type intentionally
+/// does not implement Debug to prevent accidental key disclosure in logs.
+pub struct NcaContentKey {
+    key: [u8; 16],
+}
+
+impl NcaContentKey {
+    /// Returns the content key by shared reference.
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.key
+    }
+}
+
+impl Drop for NcaContentKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
 /// Four content-encryption keys decrypted from an NCA key area.
 ///
 /// Key material is zeroized when the value is dropped. Do not log or persist
@@ -241,6 +264,30 @@ impl NcaHeader {
             return Err(NcaError::UnsupportedMasterKeyGeneration);
         }
         Ok(revision)
+    }
+
+    /// Decrypts the encrypted title key from a rights-ID ticket.
+    ///
+    /// The titlekek is derived by AES-128-ECB decrypting the caller-supplied
+    /// titlekek_source with the selected firmware master key. The encrypted
+    /// ticket title key is then AES-128-ECB decrypted with that titlekek.
+    ///
+    /// The caller must ensure that the ticket's rights ID matches this NCA's
+    /// rights ID and supply the master key for master_key_revision().
+    /// Neither titlekek sources nor secret key material are embedded here.
+    pub fn decrypt_rights_id_title_key(
+        &self,
+        master_key: &[u8; 16],
+        titlekek_source: &[u8; 16],
+        encrypted_title_key: &[u8; 16],
+    ) -> Result<NcaContentKey, NcaError> {
+        if !self.has_rights_id() {
+            return Err(NcaError::RightsIdNotPresent);
+        }
+        let mut titlekek = aes128_ecb_decrypt_block(master_key, titlekek_source);
+        let key = aes128_ecb_decrypt_block(&titlekek, encrypted_title_key);
+        titlekek.zeroize();
+        Ok(NcaContentKey { key })
     }
 
     /// Decrypts an NCA header using the supplied 32-byte header XTS key.
@@ -504,6 +551,22 @@ impl NcaHeader {
         Ok(())
     }
 
+    /// Decrypts an ordinary AES-CTR section using a zeroizing content-key value.
+    pub fn decrypt_section_ctr_with_content_key(
+        &self,
+        section_index: usize,
+        content_key: &NcaContentKey,
+        section_offset: u64,
+        data: &mut [u8],
+    ) -> Result<(), NcaError> {
+        self.decrypt_section_ctr_in_place(
+            section_index,
+            content_key.as_bytes(),
+            section_offset,
+            data,
+        )
+    }
+
     /// Decrypts an ordinary AES-CTR section with standard NCA key-area slot 2.
     pub fn decrypt_section_ctr_with_key_area(
         &self,
@@ -661,6 +724,20 @@ impl<'a> NcaArchive<'a> {
         &self.header
     }
 
+    /// Decrypts a rights-ID ticket title key with caller-owned key material.
+    pub fn decrypt_rights_id_title_key(
+        &self,
+        master_key: &[u8; 16],
+        titlekek_source: &[u8; 16],
+        encrypted_title_key: &[u8; 16],
+    ) -> Result<NcaContentKey, NcaError> {
+        self.header.decrypt_rights_id_title_key(
+            master_key,
+            titlekek_source,
+            encrypted_title_key,
+        )
+    }
+
     /// Decrypts this archive's key area with a caller-derived KAEK.
     pub fn decrypt_key_area(
         &self,
@@ -694,6 +771,22 @@ impl<'a> NcaArchive<'a> {
         data: &mut [u8],
     ) -> Result<(), NcaError> {
         self.header.decrypt_section_ctr_in_place(
+            section_index,
+            content_key,
+            section_offset,
+            data,
+        )
+    }
+
+    /// Decrypts an ordinary AES-CTR section using a zeroizing content key.
+    pub fn decrypt_section_ctr_with_content_key(
+        &self,
+        section_index: usize,
+        content_key: &NcaContentKey,
+        section_offset: u64,
+        data: &mut [u8],
+    ) -> Result<(), NcaError> {
+        self.header.decrypt_section_ctr_with_content_key(
             section_index,
             content_key,
             section_offset,
@@ -1060,6 +1153,66 @@ mod tests {
             Err(error) => panic!("generation one fixture rejected: {error:?}"),
         };
         assert_eq!(second.master_key_revision(), Ok(0));
+    }
+
+
+    #[test]
+    fn decrypts_rights_id_ticket_title_key_with_selected_master_key() {
+        let mut plaintext_header = build_decrypted_header(NcaVersion::Nca3);
+        plaintext_header[RIGHTS_ID_OFFSET..RIGHTS_ID_OFFSET + 16]
+            .copy_from_slice(&[
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+            ]);
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("rights-ID NCA fixture rejected: {error:?}"),
+        };
+
+        let master_key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+        ];
+        let titlekek_source = [
+            0x8d, 0xf4, 0xe9, 0xaa, 0xc5, 0xc7, 0x57, 0x3a,
+            0x27, 0xd8, 0xd0, 0x55, 0xd6, 0xe4, 0xd6, 0x4b,
+        ];
+        let encrypted_title_key = [
+            0x72, 0x21, 0x39, 0x39, 0x18, 0xa2, 0x4d, 0x7d,
+            0x0e, 0xe3, 0xf2, 0x22, 0x3b, 0xfa, 0x5b, 0x35,
+        ];
+        let title_key = match header.decrypt_rights_id_title_key(
+            &master_key,
+            &titlekek_source,
+            &encrypted_title_key,
+        ) {
+            Ok(key) => key,
+            Err(error) => panic!("ticket title key decryption failed: {error:?}"),
+        };
+        assert_eq!(
+            title_key.as_bytes(),
+            &[
+                0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88,
+                0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_ticket_title_key_path_without_rights_id() {
+        let plaintext_header = build_decrypted_header(NcaVersion::Nca3);
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("valid NCA fixture rejected: {error:?}"),
+        };
+        assert_eq!(
+            header.decrypt_rights_id_title_key(
+                &[0x11; 16],
+                &[0x22; 16],
+                &[0x33; 16],
+            ).err(),
+            Some(NcaError::RightsIdNotPresent)
+        );
     }
 
     #[test]
