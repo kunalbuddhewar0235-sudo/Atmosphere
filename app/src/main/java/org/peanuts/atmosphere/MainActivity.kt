@@ -4338,7 +4338,7 @@ private fun saveActivityLifecycleReport(){
        // Both entry points therefore see the same Rust title-session registry.
        startActivity(Intent(this@MainActivity, android.app.NativeActivity::class.java))
       } catch (launchError: Exception) {
-       authenticatedTitleSessionStatus.text += " · renderer launch failed: "+(launchError.message ?: launchError.javaClass.simpleName)
+       authenticatedTitleSessionStatus.text = authenticatedTitleSessionStatus.text.toString() + " · renderer launch failed: "+(launchError.message ?: launchError.javaClass.simpleName)
       }
      }
     }
