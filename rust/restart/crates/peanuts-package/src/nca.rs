@@ -482,7 +482,7 @@ mod tests {
         bytes[KEY_GENERATION_OLD_OFFSET] = 2;
         bytes[KEY_AREA_INDEX_OFFSET] = 0;
         bytes[CONTENT_SIZE_OFFSET..CONTENT_SIZE_OFFSET + 8]
-            .copy_from_slice(&0x3000u64.to_le_bytes());
+            .copy_from_slice(&0x2000u64.to_le_bytes());
         bytes[PROGRAM_ID_OFFSET..PROGRAM_ID_OFFSET + 8]
             .copy_from_slice(&0x0100_0000_0000_1000u64.to_le_bytes());
         bytes[CONTENT_INDEX_OFFSET..CONTENT_INDEX_OFFSET + 4]
