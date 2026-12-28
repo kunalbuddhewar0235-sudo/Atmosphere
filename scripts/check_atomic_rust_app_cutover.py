@@ -93,19 +93,25 @@ if "android_main" not in rust_text and "ANativeActivity_onCreate" not in rust_te
     fail("Rust Android entrypoint android_main/ANativeActivity_onCreate is missing")
 core_src = ROOT / "rust" / "peanuts-graphics-core" / "src"
 required_modules = {
-    "android_app_ui.rs": "Rust-owned rendered launcher/game-library UI",
-    "android_saf.rs": "Rust-owned SAF document selection and descriptor ingress",
-    "android_hid.rs": "Rust-owned keyboard/gamepad/touch forwarding",
-    "android_host_profile.rs": "Rust-owned Android host/thermal/memory observations",
+    "android_app_ui.rs": ("Rust-owned rendered launcher/game-library UI", "pub"),
+    "android_saf.rs": ("Rust-owned SAF picker, persisted folder grants and library", "pub"),
+    "android_package_intent.rs": ("Rust-owned external content-URI package ingress", "private"),
+    "android_hid.rs": ("Rust-owned keyboard/gamepad/touch forwarding", "pub"),
+    "android_host_profile.rs": ("Rust-owned Android host/thermal/memory observations", "pub"),
 }
 core_lib = core_src / "lib.rs"
 core_lib_text = core_lib.read_text(encoding="utf-8") if core_lib.is_file() else ""
-for filename, description in required_modules.items():
+for filename, (description, visibility) in required_modules.items():
     module_path = core_src / filename
     module_name = filename.removesuffix(".rs")
     if not module_path.is_file():
         fail(f"{description} is missing: rust/peanuts-graphics-core/src/{filename}")
-    if f"pub mod {module_name};" not in core_lib_text:
+    declaration = (
+        rf"(?m)^\\s*mod {re.escape(module_name)};\\s*$"
+        if visibility == "private"
+        else rf"(?m)^\\s*pub mod {re.escape(module_name)};\\s*$"
+    )
+    if not re.search(declaration, core_lib_text):
         fail(f"{description} exists but is not part of the compiled Rust core")
 if not re.search(r"egui|vulkan.*ui|ui.*vulkan", rust_text, re.IGNORECASE):
     fail("Rust-rendered application UI is missing (egui or a Vulkan UI renderer)")
