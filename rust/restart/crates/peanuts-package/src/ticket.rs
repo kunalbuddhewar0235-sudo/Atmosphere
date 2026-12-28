@@ -8,7 +8,7 @@
 use crate::certificate::{EsCertificateChain, EsCertificateError, EsRootTrustAnchor};
 use crate::nca::{NcaContentKey, NcaError, NcaHeader};
 use hmac::{Hmac, KeyInit, Mac};
-use rsa::{Pkcs1v15Sign, PublicKey, sha2::{Digest as _, Sha256 as RsaSha256}};
+use rsa::{Oaep, Pkcs1v15Sign, PrivateKey, PublicKey, sha2::{Digest as _, Sha256 as RsaSha256}, traits::PublicKeyParts};
 use zeroize::Zeroize;
 
 /// Maximum ticket size accepted by the bounded parser (16 MiB).
@@ -114,6 +114,12 @@ pub enum TicketError {
     CertificateChainVerificationFailed(EsCertificateError),
     /// The caller supplied an empty or over-limit HMAC secret.
     InvalidHmacKey,
+    /// The personalized ticket private key is not a valid RSA-2048 key.
+    InvalidPersonalizedRsaKey,
+    /// The personalized title-key block failed RSA-OAEP/SHA-256 decryption.
+    PersonalizedTitleKeyDecryptionFailed,
+    /// The decrypted personalized title-key message was not exactly 16 bytes.
+    InvalidPersonalizedTitleKeyLength,
     /// The NCA header rejected the title-key decryption request.
     NcaKeyDecryptionFailed(NcaError),
 }
@@ -193,6 +199,25 @@ impl TicketHmacKey {
 impl Drop for TicketHmacKey {
     fn drop(&mut self) {
         self.key.zeroize();
+    }
+}
+
+/// A console-specific RSA-2048 private key for personalized tickets.
+///
+/// The key must be supplied by the caller from the target console's own
+/// eTicket key material. It is not derivable from retail/development firmware
+/// trust anchors. The RSA crate zeroizes private components when dropped.
+pub struct TicketPersonalizedKey {
+    private_key: PrivateKey,
+}
+
+impl TicketPersonalizedKey {
+    /// Creates a personalized-ticket key from a validated RSA-2048 private key.
+    pub fn new(private_key: PrivateKey) -> Result<Self, TicketError> {
+        if private_key.size() != 0x100 || private_key.validate().is_err() {
+            return Err(TicketError::InvalidPersonalizedRsaKey);
+        }
+        Ok(Self { private_key })
     }
 }
 
@@ -427,6 +452,47 @@ impl<'a> Ticket<'a> {
         mac.update(body);
         mac.verify_slice(signature)
             .map_err(|_| TicketError::SignatureVerificationFailed)
+    }
+
+    /// Decrypts a personalized RSA-2048/OAEP-SHA-256 title key for this ticket's NCA.
+    ///
+    /// OAEP uses SHA-256 for both the message digest and MGF1, with an empty
+    /// label. The decrypted OAEP message must be exactly 16 bytes; short or
+    /// padded/ambiguous results are rejected. The ticket Rights ID is checked
+    /// before private-key work begins.
+    pub fn decrypt_personalized_title_key(
+        &self,
+        nca: &NcaHeader,
+        key_material: &TicketPersonalizedKey,
+    ) -> Result<NcaContentKey, TicketError> {
+        if self.title_key_type != TicketTitleKeyType::Personalized {
+            return Err(TicketError::PersonalizedTitleKeyUnsupported);
+        }
+        if self.rights_id != nca.rights_id {
+            return Err(TicketError::RightsIdMismatch);
+        }
+
+        let ciphertext: &[u8; 0x100] = self
+            .encrypted_title_key_block()
+            .try_into()
+            .map_err(|_| TicketError::Truncated)?;
+        let mut plaintext = key_material
+            .private_key
+            .decrypt(Oaep::<rsa::sha2::Sha256>::new(), ciphertext)
+            .map_err(|_| TicketError::PersonalizedTitleKeyDecryptionFailed)?;
+
+        if plaintext.len() != 16 {
+            plaintext.zeroize();
+            return Err(TicketError::InvalidPersonalizedTitleKeyLength);
+        }
+
+        let mut title_key = [0u8; 16];
+        title_key.copy_from_slice(&plaintext);
+        plaintext.zeroize();
+
+        let content_key = NcaContentKey::from_decrypted_key(title_key);
+        title_key.zeroize();
+        Ok(content_key)
     }
 
     /// Decrypts a common ticket title key after checking both the NCA Rights ID
@@ -836,6 +902,116 @@ DwIDAQAB
         let mut bytes = ticket_fixture();
         bytes[0x140 + 0x174..0x140 + 0x180].fill(0xff);
         assert!(Ticket::parse(&bytes).is_ok());
+    }
+
+    fn decode_hex_bytes(value: &str) -> Vec<u8> {
+        let value = value.trim();
+        let bytes = value.as_bytes();
+        if bytes.len() % 2 != 0 {
+            panic!("fixture hex has an odd number of characters");
+        }
+        let mut decoded = Vec::new();
+        if decoded.try_reserve_exact(bytes.len() / 2).is_err() {
+            panic!("fixture hex allocation failed");
+        }
+        for pair in bytes.chunks_exact(2) {
+            let high = match hex_digit(pair[0]) {
+                Some(value) => value,
+                None => panic!("fixture hex contains an invalid digit"),
+            };
+            let low = match hex_digit(pair[1]) {
+                Some(value) => value,
+                None => panic!("fixture hex contains an invalid digit"),
+            };
+            decoded.push((high << 4) | low);
+        }
+        decoded
+    }
+
+    fn hex_digit(value: u8) -> Option<u8> {
+        match value {
+            b'0'..=b'9' => Some(value - b'0'),
+            b'a'..=b'f' => Some(value - b'a' + 10),
+            b'A'..=b'F' => Some(value - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn personalized_ticket_fixture(ciphertext: &[u8]) -> Vec<u8> {
+        assert_eq!(ciphertext.len(), 0x100);
+        let mut bytes = ticket_fixture();
+        let body_start = 0x140usize;
+        let title_key_start = body_start + 0x40;
+        bytes[title_key_start..title_key_start + 0x100].copy_from_slice(ciphertext);
+        bytes[body_start + 0x141] = 1;
+        bytes
+    }
+
+    #[test]
+    fn decrypts_personalized_ticket_title_key_with_console_rsa_key() {
+        use rsa::pkcs8::DecodePrivateKey;
+
+        let private_pem =
+            include_str!("../tests/fixtures/personalized_test_private.pem");
+        let private_key = match PrivateKey::from_pkcs8_pem(private_pem) {
+            Ok(key) => key,
+            Err(error) => panic!("personalized test RSA key failed to parse: {error:?}"),
+        };
+        let key_material = match TicketPersonalizedKey::new(private_key) {
+            Ok(key) => key,
+            Err(error) => panic!("valid personalized RSA-2048 key was rejected: {error:?}"),
+        };
+        let ciphertext = decode_hex_bytes(include_str!(
+            "../tests/fixtures/personalized_test_ciphertext.hex"
+        ));
+        let bytes = personalized_ticket_fixture(&ciphertext);
+        let ticket = match Ticket::parse(&bytes) {
+            Ok(ticket) => ticket,
+            Err(error) => panic!("personalized ticket failed to parse: {error:?}"),
+        };
+        let nca = nca_fixture(*ticket.rights_id());
+
+        let title_key = match ticket.decrypt_personalized_title_key(&nca, &key_material) {
+            Ok(key) => key,
+            Err(error) => panic!("personalized title-key decryption failed: {error:?}"),
+        };
+        assert_eq!(
+            title_key.as_bytes(),
+            &[
+                0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88,
+                0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_empty_oaep_message_in_personalized_ticket() {
+        use rsa::pkcs8::DecodePrivateKey;
+
+        let private_pem =
+            include_str!("../tests/fixtures/personalized_test_private.pem");
+        let private_key = match PrivateKey::from_pkcs8_pem(private_pem) {
+            Ok(key) => key,
+            Err(error) => panic!("personalized test RSA key failed to parse: {error:?}"),
+        };
+        let key_material = match TicketPersonalizedKey::new(private_key) {
+            Ok(key) => key,
+            Err(error) => panic!("valid personalized RSA-2048 key was rejected: {error:?}"),
+        };
+        let ciphertext = decode_hex_bytes(include_str!(
+            "../tests/fixtures/personalized_empty_ciphertext.hex"
+        ));
+        let bytes = personalized_ticket_fixture(&ciphertext);
+        let ticket = match Ticket::parse(&bytes) {
+            Ok(ticket) => ticket,
+            Err(error) => panic!("empty-message personalized ticket failed to parse: {error:?}"),
+        };
+        let nca = nca_fixture(*ticket.rights_id());
+
+        assert_eq!(
+            ticket.decrypt_personalized_title_key(&nca, &key_material).err(),
+            Some(TicketError::InvalidPersonalizedTitleKeyLength)
+        );
     }
 
     #[test]

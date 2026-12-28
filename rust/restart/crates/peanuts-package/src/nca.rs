@@ -172,6 +172,13 @@ pub struct NcaContentKey {
 }
 
 impl NcaContentKey {
+    /// Constructs a zeroizing content-key wrapper from authenticated/decrypted bytes.
+    pub(crate) fn from_decrypted_key(mut key: [u8; 16]) -> Self {
+        let result = Self { key };
+        key.zeroize();
+        result
+    }
+
     /// Returns the content key by shared reference.
     pub const fn as_bytes(&self) -> &[u8; 16] {
         &self.key
