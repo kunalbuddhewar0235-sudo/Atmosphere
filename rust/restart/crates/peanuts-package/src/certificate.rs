@@ -130,6 +130,97 @@ pub enum EsCertificateError {
     AllocationFailed,
 }
 
+
+/// ES trust-anchor kind for the built-in public Root moduli.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EsRootTrustAnchorKind {
+    /// Retail ES Root public key.
+    Retail,
+    /// Development/debug ES Root public key.
+    Development,
+    /// An explicitly supplied 4096-bit RSA modulus.
+    Custom,
+}
+
+/// An explicit ES Root public key used to anchor certificate-chain validation.
+///
+/// The built-in retail and development moduli are public verification keys
+/// documented by the nstool key table. No private key material is embedded.
+pub struct EsRootTrustAnchor {
+    kind: EsRootTrustAnchorKind,
+    public_key: PublicKey,
+}
+
+impl EsRootTrustAnchor {
+    /// Builds the retail ES Root trust anchor.
+    pub fn retail() -> Result<Self, EsCertificateError> {
+        Self::from_hex_modulus(EsRootTrustAnchorKind::Retail, RETAIL_ES_ROOT_MODULUS_HEX)
+    }
+
+    /// Builds the development/debug ES Root trust anchor.
+    pub fn development() -> Result<Self, EsCertificateError> {
+        Self::from_hex_modulus(EsRootTrustAnchorKind::Development, DEVELOPMENT_ES_ROOT_MODULUS_HEX)
+    }
+
+    /// Builds a caller-provided custom 4096-bit RSA Root key.
+    ///
+    /// The modulus is public key material. The public exponent is ES RSA exponent 65537.
+    /// Callers remain responsible for choosing a trusted key.
+    pub fn from_modulus(modulus: &[u8]) -> Result<Self, EsCertificateError> {
+        let public_key = rsa_public_key_from_modulus(modulus)?;
+        Ok(Self {
+            kind: EsRootTrustAnchorKind::Custom,
+            public_key,
+        })
+    }
+
+    fn from_hex_modulus(
+        kind: EsRootTrustAnchorKind,
+        hex_modulus: &str,
+    ) -> Result<Self, EsCertificateError> {
+        let modulus = BoxedUint::from_str_radix_vartime(hex_modulus, 16)
+            .map_err(|_| EsCertificateError::InvalidRsaPublicKey)?;
+        let exponent = BoxedUint::from_be_slice(&[0x01, 0x00, 0x01], 24)
+            .map_err(|_| EsCertificateError::InvalidRsaPublicKey)?;
+        let public_key = PublicKey::new(modulus, exponent)
+            .map_err(|_| EsCertificateError::InvalidRsaPublicKey)?;
+        Ok(Self { kind, public_key })
+    }
+
+    /// Returns which trust-anchor profile was selected.
+    pub const fn kind(&self) -> EsRootTrustAnchorKind {
+        self.kind
+    }
+
+    /// Borrows the RSA Root key for ES certificate verification.
+    pub const fn public_key(&self) -> &PublicKey {
+        &self.public_key
+    }
+}
+
+fn rsa_public_key_from_modulus(modulus: &[u8]) -> Result<PublicKey, EsCertificateError> {
+    if modulus.len() != RSA4096_MODULUS_BYTES
+        || modulus.first().is_none_or(|byte| byte & 0x80 == 0)
+        || modulus.last().is_none_or(|byte| byte & 1 == 0)
+    {
+        return Err(EsCertificateError::InvalidRsaPublicKey);
+    }
+
+    let n = BoxedUint::from_be_slice(modulus, 4096)
+        .map_err(|_| EsCertificateError::InvalidRsaPublicKey)?;
+    let e = BoxedUint::from_be_slice(&[0x01, 0x00, 0x01], 24)
+        .map_err(|_| EsCertificateError::InvalidRsaPublicKey)?;
+    PublicKey::new(n, e).map_err(|_| EsCertificateError::InvalidRsaPublicKey)
+}
+
+/// Retail ES Root modulus (RSA-4096, public exponent 65537).
+/// Sourced from nstool's kProdBroadOnRsaKeyAndCert table.
+const RETAIL_ES_ROOT_MODULUS_HEX: &str = "F8246C58BAE7500301FBB7C2EBE0010571DA922378F0514EC0031DD0D21ED3D07EFC852069B5DE9BB951A8BC90A244926D379295AE9436AAA6A302510C7B1DEDD5FB20869D7F3016F6BE65D383A16DB3321B95351890B17002937EE193F57E99A2474E9D3824C7AEE38541F567E7518C7A0E38E7EBAF41191BCFF17B42A6B4EDE6CE8DE7318F7F5204B3990E226745AFD485B24493008B08C7F6B7E56B02B3E8FE0C9D859CB8B68223B8AB27EE5F6538078B2DB91E2A153E85818072A23B6DD93281054F6FB0F6F5AD283ECA0B7AF35455E03DA7B68326F3EC834AF314048AC6DF20D28508673CAB62A2C7BC131A533E0B66806B1C30664B372331BDC4B0CAD8D11EE7BBD9285548AAEC1F66E821B3C8A0476900C5E688E80CCE3C61D69CBBA137C6604F7A72DD8C7B3E3D51290DAA6A597B081F9D3633A3467A356109ACA7DD7D2E2FB2C1AEB8E20F4892D8B9F8B46F4E3C11F4F47D8B757DFEFEA3899C33595C5EFDEBCBABE8413E3A9A803C69356EB2B2AD5CC4C858455EF5F7B30644B47C64068CDF809F76025A2DB446E03D7CF62F34E702457B02A4CF5D9DD53CA53A7CA629788C67CA08BFECCA43A957AD16C94E1CD875CA107DCE7E0118F0DF6BFEE51DDBD991C26E60CD4858AA592C820075F29F526C917C6FE5403EA7D4A50CEC3B7384DE886E82D2EB4D4E42B5F2B149A81EA7CE7144DC2994CFC44E1F91CBD495";
+
+/// Development ES Root modulus (RSA-4096, public exponent 65537).
+/// Sourced from nstool's kDevBroadOnRsaKeyAndCert table.
+const DEVELOPMENT_ES_ROOT_MODULUS_HEX: &str = "D01FE100D43556B24B56DAE971B5A5D384B93003BE1BBF28A2305B060645467D5B0251D2561A274F9E9F9CEC646150AB3D2AE3366866ACA4BAE81AE3D79AA6B04A8BCBA7E6FB648945EBDFDB85BA091FD7D114B5A3A780E3A22E6ECD87B5A4C6F910E4032208814B0CEEA1A17DF739695F617EF63528DB949637A056037F7B32413895C0A8F1982E1565E38EEDC22E590EE2677B8609F48C2E303FBC405CAC18042F822084E4936803DA7F41349248562B8EE12F78F803246330BC7BE7EE724AF458A472E7AB46A1A7C10C2F18FA07C3DDD89806A11C9CC130B247A33C8D47DE67F29E5577B11C43493D5BBA7634A7E4E71531B7DF5981FE24A114554CBD8F005CE1DB35085CCFC77806B6DE254068A26CB5492D4580438FE1E5A9ED75C5ED451DCE789439CCC3BA28A2312A1B8719EF0F73B713950C02591A7462A607F37C0AA7A18FA943A36D752A5F4192F0136100AA9CB41BBE14BEB1F9FC692FDFA09446DE5A9DDE2CA5F68C1C0C21429287CB2DAAA3D263752F73E09FAF4479D2817429F69800AFDE6B592DC19882BDF581CCABF2CB91029EF35C4CFDBBFF49C1FA1B2FE31DE7A560ECB47EBCFE32425B956F81B69917487E3B789151DB2E78B1FD2EBE7E626B3EA165B4FB00CCB751AF507329C4A3939EA6DD9C50A0E7386B0145796B41AF61F78555944F3BC22DC3BD0D00F8798A42B1AAA08320659AC7395AB4F329";
+
 /// Parsed ES certificate with its signed body retained as a borrowed slice.
 pub struct EsCertificate<'a> {
     issuer: &'a str,
@@ -414,6 +505,14 @@ impl<'a> EsCertificateChain<'a> {
         Ok(())
     }
 
+    /// Verifies the chain against an explicit built-in or caller-provided ES Root anchor.
+    pub fn verify_with_trust_anchor(
+        &self,
+        trust_anchor: &EsRootTrustAnchor,
+    ) -> Result<(), EsCertificateError> {
+        self.verify(trust_anchor.public_key())
+    }
+
     /// Resolves a ticket issuer identity to its RSA signing key.
     ///
     /// Call verify successfully first. Ticket issuer names are the ES
@@ -548,6 +647,37 @@ mod tests {
         assert_eq!(
             chain.verify(&root_key),
             Err(EsCertificateError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn builds_retail_and_development_es_root_public_keys() {
+        let retail = EsRootTrustAnchor::retail();
+        assert!(retail.is_ok());
+        let retail = match retail {
+            Ok(anchor) => anchor,
+            Err(error) => panic!("retail ES Root rejected: {error:?}"),
+        };
+        assert_eq!(retail.kind(), EsRootTrustAnchorKind::Retail);
+
+        let development = EsRootTrustAnchor::development();
+        assert!(development.is_ok());
+        let development = match development {
+            Ok(anchor) => anchor,
+            Err(error) => panic!("development ES Root rejected: {error:?}"),
+        };
+        assert_eq!(development.kind(), EsRootTrustAnchorKind::Development);
+    }
+
+    #[test]
+    fn rejects_invalid_custom_es_root_modulus_lengths_and_values() {
+        assert_eq!(
+            EsRootTrustAnchor::from_modulus(&[0xff; 511]).err(),
+            Some(EsCertificateError::InvalidRsaPublicKey)
+        );
+        assert_eq!(
+            EsRootTrustAnchor::from_modulus(&[0u8; 512]).err(),
+            Some(EsCertificateError::InvalidRsaPublicKey)
         );
     }
 
