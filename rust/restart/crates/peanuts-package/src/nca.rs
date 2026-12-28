@@ -6,8 +6,8 @@
 
 use aes::cipher::{consts::{U16, U32}, Array, KeyInit};
 use aes::Aes128;
-use rsa::{PublicKey, sha2::Sha256};
-use sha2::Digest;
+use rsa::{PublicKey, sha2::Sha256 as RsaSha256};
+use sha2::{Digest, Sha256};
 use xts_mode::Xts128;
 
 /// NCA metadata header size, excluding the two 0x100-byte RSA signatures.
@@ -393,7 +393,7 @@ impl NcaHeader {
     /// Verifies the fixed-key RSA-PSS signature using an externally supplied
     /// trust key. The key is not embedded in this crate.
     pub fn verify_fixed_key_signature(&self, key: &PublicKey) -> Result<(), NcaError> {
-        key.pss_verify::<Sha256>(&self.signed_header_bytes, &self.fixed_key_signature)
+        key.pss_verify::<RsaSha256>(&self.signed_header_bytes, &self.fixed_key_signature)
             .map_err(|_| NcaError::SignatureVerificationFailed)
     }
 
@@ -407,7 +407,7 @@ impl NcaHeader {
             return Ok(());
         }
         let key = key.ok_or(NcaError::MissingNpdmSignatureKey)?;
-        key.pss_verify::<Sha256>(&self.signed_header_bytes, &self.npdm_key_signature)
+        key.pss_verify::<RsaSha256>(&self.signed_header_bytes, &self.npdm_key_signature)
             .map_err(|_| NcaError::SignatureVerificationFailed)
     }
 
