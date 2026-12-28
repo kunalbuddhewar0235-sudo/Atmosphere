@@ -687,6 +687,22 @@ mod android {
             &self.physical_device_name
         }
 
+        /// Vulkan instance used by Rust-owned UI/renderer pipelines.
+        pub fn instance(&self) -> &Instance {
+            &self.instance
+        }
+
+        /// Physical device selected for this Android surface.
+        pub fn physical_device(&self) -> vk::PhysicalDevice {
+            self.physical_device
+        }
+
+        /// Current swapchain render pass; renderer pipelines must be dropped
+        /// before swapchain recreation replaces this handle.
+        pub fn swapchain_render_pass(&self) -> Option<vk::RenderPass> {
+            self.swapchain.as_ref().map(|swapchain| swapchain.render_pass)
+        }
+
         pub fn graphics_queue(&self) -> vk::Queue {
             self.graphics_queue
         }

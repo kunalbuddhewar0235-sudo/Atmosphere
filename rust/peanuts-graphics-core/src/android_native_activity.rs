@@ -34,6 +34,7 @@ use crate::android_title_session::{
     active_title_session_handle, AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
+use crate::android_app_ui::AndroidLauncherUi;
 use crate::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
 #[cfg(target_os = "android")]
 use crate::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
@@ -717,6 +718,8 @@ struct ActiveVulkanWindow {
     in_flight_gpu_memory_submission_committed: bool,
     in_flight_gpu_memory_fence_signaled: bool,
     pending_gpu_memory_cancel_serial: Option<u64>,
+    // Drop renderer resources before the Vulkan device and render pass owner.
+    launcher_ui: Option<AndroidLauncherUi>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -838,6 +841,16 @@ pub fn android_main(app: AndroidApp) {
                                         eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}");
                                     }
                                 }
+                                let launcher_ui = match AndroidLauncherUi::new(&gpu) {
+                                    Ok(ui) => {
+                                        eprintln!("Peanuts Rust egui/Vulkan launcher initialized");
+                                        Some(ui)
+                                    }
+                                    Err(error) => {
+                                        eprintln!("Peanuts Rust launcher UI unavailable: {error}");
+                                        None
+                                    }
+                                };
                                 let graphics_limits = gpu.graphics_device_limits();
                                 let bringup_batch = match MaxwellBringupTriangleFixture::new()
                                     .decode_and_stage(&graphics_limits)
@@ -872,6 +885,7 @@ pub fn android_main(app: AndroidApp) {
                                     in_flight_gpu_memory_submission_committed: false,
                                     in_flight_gpu_memory_fence_signaled: false,
                                     pending_gpu_memory_cancel_serial: None,
+                                    launcher_ui,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -906,11 +920,21 @@ pub fn android_main(app: AndroidApp) {
                         }
                         let mut backend = AndroidTitleSessionDrawBackend;
                         log_retire_outcome(retire_active_frame(active, &mut backend));
+                        active.launcher_ui.take();
                         let err = active
                             ._gpu
                             .create_or_resize_swapchain(width, height)
                             .err()
                             .map(|error| format!("{error:?}"));
+                        if err.is_none() {
+                            active.launcher_ui = match AndroidLauncherUi::new(&active._gpu) {
+                                Ok(ui) => Some(ui),
+                                Err(error) => {
+                                    eprintln!("Peanuts launcher UI recreation failed: {error}");
+                                    None
+                                }
+                            };
+                        }
                         // create_or_resize_swapchain calls device_wait_idle before replacing
                         // or dropping the old render pass; clear stale pipelines only once idle.
                         if err.is_none() || active._gpu.swapchain_info().is_none() {
@@ -940,16 +964,31 @@ pub fn android_main(app: AndroidApp) {
                     if let Ok(mut input_events) = app.input_events_iter() {
                         while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
-                            crate::android_hid::forward_android_input_event(
+                            let launcher_handled = session_handle.is_none()
+                                && active_vulkan_window
+                                    .as_mut()
+                                    .and_then(|active| active.launcher_ui.as_mut())
+                                    .is_some_and(|ui| ui.handle_android_input(input, surface_size));
+                            let title_status = crate::android_hid::forward_android_input_event(
                                 input,
                                 session_handle,
                                 surface_size,
                                 &mut input_hat_tracker,
-                            )
+                            );
+                            if launcher_handled {
+                                InputStatus::Handled
+                            } else {
+                                title_status
+                            }
                         }) {}
                     }
                 }
                 PollEvent::Main(MainEvent::LostFocus) => {
+                    if let Some(active) = active_vulkan_window.as_mut() {
+                        if let Some(ui) = active.launcher_ui.as_mut() {
+                            ui.reset_input();
+                        }
+                    }
                     if let Some(session) = input_session_handle {
                         let _ = crate::android_title_session::clear_title_hid_touches(session);
                     }
@@ -1100,14 +1139,20 @@ pub fn android_main(app: AndroidApp) {
                 } else if !live_stage_failed {
                     // The bootstrap triangle is only an idle bring-up visual.
                     // Never draw it over a live guest batch that failed staging.
-                    let present_result = match (
-                        active.graphics_executor.as_mut(),
-                        active.bringup_batch.as_ref(),
-                    ) {
-                        (Some(executor), Some(batch)) => {
-                            active._gpu.present_graphics_draws(clear, executor, batch)
+                    let present_result = if let Some(ui) = active.launcher_ui.as_mut() {
+                        ui.present(&mut active._gpu, clear)
+                            .map(|outcome| outcome.status)
+                            .map_err(|error| error.error)
+                    } else {
+                        match (
+                            active.graphics_executor.as_mut(),
+                            active.bringup_batch.as_ref(),
+                        ) {
+                            (Some(executor), Some(batch)) => {
+                                active._gpu.present_graphics_draws(clear, executor, batch)
+                            }
+                            _ => active._gpu.present_clear_frame(clear),
                         }
-                        _ => active._gpu.present_clear_frame(clear),
                     };
                     match present_result {
                         Ok(SwapchainPresentStatus::Presented) => {}
@@ -1124,7 +1169,17 @@ pub fn android_main(app: AndroidApp) {
                     let height = active._window.height().max(0) as u32;
                     if width > 0 && height > 0 {
                         log_retire_outcome(retire_active_frame(active, &mut backend));
+                        active.launcher_ui.take();
                         let result = active._gpu.create_or_resize_swapchain(width, height);
+                        if result.is_ok() {
+                            active.launcher_ui = match AndroidLauncherUi::new(&active._gpu) {
+                                Ok(ui) => Some(ui),
+                                Err(error) => {
+                                    eprintln!("Peanuts launcher UI recreation failed: {error}");
+                                    None
+                                }
+                            };
+                        }
                         if result.is_ok() || active._gpu.swapchain_info().is_none() {
                             if let Some(executor) = active.graphics_executor.as_mut() {
                                 executor.clear_pipelines();
