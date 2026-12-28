@@ -18,7 +18,7 @@ pub use nca::{
 mod ticket;
 pub use ticket::{
     MAX_TICKET_BYTES, TICKET_FIXED_BODY_BYTES, Ticket, TicketError, TicketSignatureType,
-    TicketTitleKeyType,
+    TicketTitleKeyType, TicketCommonKeyMaterial,
 };
 
 use sha2::{Digest, Sha256};
