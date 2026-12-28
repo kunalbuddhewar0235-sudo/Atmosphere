@@ -1735,6 +1735,7 @@ mod copy_handle_descriptor_tests {
     use super::*;
 
     fn ready_test_process() -> GuestProcessSession {
+        use crate::guest_memory::{GuestMemory, Permissions};
         let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
         memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
         let mut process = GuestProcessSession::new();
