@@ -69,7 +69,7 @@ jobs:
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
           ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
-        run: cargo apk build --release
+        run: cargo apk build
 
       - name: Verify Rust NativeActivity ELF and APK manifest
         shell: bash
