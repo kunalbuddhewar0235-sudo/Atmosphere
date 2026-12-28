@@ -150,6 +150,17 @@ fn inspect_source(
     Ok(report)
 }
 
+/// Inspect an owned file without crossing a C ABI boundary.
+///
+/// The file is consumed by this function and is closed on every return path.
+/// Reads remain bounded and positional through FileSource; the package is
+/// never materialized as a whole-file byte vector.
+pub fn inspect_owned_file(file: File) -> Result<PeanutsPackageInspectionReport, i32> {
+    let source = FileSource::from_file(file)
+        .map_err(|_| PACKAGE_INSPECTION_SOURCE_OPEN_FAILED)?;
+    inspect_source(&source)
+}
+
 /// Inspect a duplicated Android SAF file descriptor using Rust package readers.
 ///
 /// # Safety
@@ -176,12 +187,7 @@ pub unsafe extern "C" fn peanuts_package_inspect_owned_fd(
     };
     *output_ref = PeanutsPackageInspectionReport::new(PACKAGE_INSPECTION_SOURCE_OPEN_FAILED);
 
-    let source = match FileSource::from_file(file) {
-        Ok(source) => source,
-        Err(_) => return PACKAGE_INSPECTION_SOURCE_OPEN_FAILED,
-    };
-
-    match inspect_source(&source) {
+    match inspect_owned_file(file) {
         Ok(report) => {
             *output_ref = report;
             PACKAGE_INSPECTION_OK
@@ -230,6 +236,25 @@ mod tests {
         bytes[40..46].copy_from_slice(b"a.nca\0");
         bytes[46..50].copy_from_slice(b"NCA!");
         bytes
+    }
+
+    #[test]
+    fn inspects_owned_file_through_safe_rust_api() {
+        let path = temporary_package_path();
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&one_entry_pfs0()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let file = File::open(&path).unwrap();
+        let report = inspect_owned_file(file).unwrap();
+        assert_eq!(report.abi_version, PACKAGE_INSPECTION_ABI_VERSION);
+        assert_eq!(report.status, PACKAGE_INSPECTION_OK);
+        assert_eq!(report.format, PACKAGE_FORMAT_PFS0);
+        assert_eq!(report.source_size_bytes, 50);
+        assert_eq!(report.entry_count, 1);
+        assert_eq!(report.nca_count, 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
