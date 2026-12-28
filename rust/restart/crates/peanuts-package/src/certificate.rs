@@ -29,8 +29,8 @@ pub enum EsCertificatePublicKeyType {
     Rsa4096,
     /// 2048-bit RSA public key.
     Rsa2048,
-    /// 233-bit ECDSA public key (parsing only; verification is not implemented).
-    Ecdsa233(BinaryPublicKey),
+    /// 233-bit ECDSA public key.
+    Ecdsa233,
 }
 
 /// Supported ES certificate signature encodings.
@@ -252,7 +252,7 @@ pub struct EsCertificate<'a> {
 enum CertificatePublicKey {
     Rsa4096(PublicKey),
     Rsa2048(PublicKey),
-    Ecdsa233,
+    Ecdsa233(BinaryPublicKey),
 }
 
 impl EsCertificate<'_> {
