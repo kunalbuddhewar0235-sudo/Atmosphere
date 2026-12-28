@@ -181,8 +181,8 @@ mod android {
         // SAFETY: AndroidApp owns this global Activity reference for the
         // duration of the operation. Borrow it as a typed reference, then
         // create a local reference in this thread's current JNI frame.
-        let activity = unsafe { env.as_cast_raw::<JObject>(&activity_raw) };
-        env.new_local_ref(&*activity)
+        let activity = unsafe { env.as_cast_raw::<JObject>(&activity_raw)? };
+        env.new_local_ref(&activity)
     }
 
     fn resolver_for_activity<'local>(
@@ -435,9 +435,9 @@ mod android {
         }
     }
 
-    fn saved_uri_text(
-        env: &mut jni::Env<'_>,
-        activity: &JObject<'_>,
+    fn saved_uri_text<'local>(
+        env: &mut jni::Env<'local>,
+        activity: &JObject<'local>,
         role: SafTreeRole,
     ) -> jni::errors::Result<Option<String>> {
         let preferences = preferences_for_activity(env, activity)?;
