@@ -5,7 +5,8 @@
 //! The Root public key is supplied by the caller; no console trust anchor is
 //! embedded in this crate.
 
-use rsa::{BoxedUint, Pkcs1v15Sign, PublicKey, sha1::Sha1, sha2::{Digest as _, Sha256}};
+use rsa::{BoxedUint, Pkcs1v15Sign, PublicKey, sha2::{Digest as _, Sha256}};
+use sha1::Sha1;
 
 /// Maximum serialized ES certificate-chain size accepted by the parser.
 pub const MAX_ES_CERTIFICATE_CHAIN_BYTES: usize = 1024 * 1024;
