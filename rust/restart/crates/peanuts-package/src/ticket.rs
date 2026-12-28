@@ -5,13 +5,16 @@
 //! the certificate chain and then supply the selected ticket signing public key.
 //! No Nintendo root or ticket certificate is embedded here.
 
-use crate::certificate::{EsCertificateChain, EsCertificateError};
+use crate::certificate::{EsCertificateChain, EsCertificateError, EsRootTrustAnchor};
 use crate::nca::{NcaContentKey, NcaError, NcaHeader};
+use hmac::{Hmac, Mac};
 use rsa::{Pkcs1v15Sign, PublicKey, sha2::{Digest as _, Sha256 as RsaSha256}};
 use zeroize::Zeroize;
 
 /// Maximum ticket size accepted by the bounded parser (16 MiB).
 pub const MAX_TICKET_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum caller-supplied HMAC-SHA1 secret size (1 KiB).
+pub const MAX_TICKET_HMAC_KEY_BYTES: usize = 1024;
 
 /// Fixed signed data-area size for a Switch ES ticket (including opaque trailing bytes).
 pub const TICKET_FIXED_BODY_BYTES: usize = 0x2c0;
@@ -107,8 +110,10 @@ pub enum TicketError {
     RightsIdMismatch,
     /// This ticket uses a personalized title-key block, not a common key.
     PersonalizedTitleKeyUnsupported,
-    /// The certificate chain did not validate to the caller-supplied Root key.
+    /// The certificate chain did not validate to the selected ES Root key.
     CertificateChainVerificationFailed(EsCertificateError),
+    /// The caller supplied an empty or over-limit HMAC secret.
+    InvalidHmacKey,
     /// The NCA header rejected the title-key decryption request.
     NcaKeyDecryptionFailed(NcaError),
 }
@@ -160,6 +165,34 @@ impl Drop for TicketCommonKeyMaterial {
     fn drop(&mut self) {
         self.master_key.zeroize();
         self.titlekek_source.zeroize();
+    }
+}
+
+/// A caller-supplied HMAC-SHA1 secret for the legacy ticket signature type.
+///
+/// The secret is bounded, never formatted for debugging, and zeroized on drop.
+/// A real HMAC key must come from the caller's trusted platform/key source.
+pub struct TicketHmacKey {
+    key: Vec<u8>,
+}
+
+impl TicketHmacKey {
+    /// Creates an HMAC key from 1 to 1024 bytes.
+    pub fn new(secret: &[u8]) -> Result<Self, TicketError> {
+        if secret.is_empty() || secret.len() > MAX_TICKET_HMAC_KEY_BYTES {
+            return Err(TicketError::InvalidHmacKey);
+        }
+        let mut key = Vec::new();
+        key.try_reserve_exact(secret.len())
+            .map_err(|_| TicketError::InvalidHmacKey)?;
+        key.extend_from_slice(secret);
+        Ok(Self { key })
+    }
+}
+
+impl Drop for TicketHmacKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
     }
 }
 
@@ -342,6 +375,58 @@ impl<'a> Ticket<'a> {
             .ticket_signing_key(self.issuer())
             .map_err(TicketError::CertificateChainVerificationFailed)?;
         self.verify_signature(signing_key)
+    }
+
+    /// Verifies an RSA ticket through a validated certificate chain and explicit ES Root.
+    ///
+    /// This is the preferred entry point when using the built-in retail/development
+    /// trust anchors or a caller-supplied firmware Root modulus.
+    pub fn verify_signature_with_root_anchor(
+        &self,
+        certificate_chain: &EsCertificateChain<'_>,
+        root_trust_anchor: &EsRootTrustAnchor,
+    ) -> Result<(), TicketError> {
+        certificate_chain
+            .verify_with_trust_anchor(root_trust_anchor)
+            .map_err(TicketError::CertificateChainVerificationFailed)?;
+        let signing_key = certificate_chain
+            .ticket_signing_key(self.issuer())
+            .map_err(TicketError::CertificateChainVerificationFailed)?;
+        self.verify_signature(signing_key)
+    }
+
+    /// Verifies an HMAC-SHA1-160 ticket signature using a caller-supplied secret.
+    ///
+    /// HMAC signatures are not certificate-authenticated. The key must be
+    /// obtained from a trusted source appropriate to the platform and ticket.
+    pub fn verify_hmac_signature(
+        &self,
+        hmac_key: &TicketHmacKey,
+    ) -> Result<(), TicketError> {
+        if self.signature_type != TicketSignatureType::HmacSha1 {
+            return Err(TicketError::UnsupportedSignatureAlgorithm);
+        }
+        let signature_end = 4usize
+            .checked_add(self.signature_type.signature_len())
+            .ok_or(TicketError::Truncated)?;
+        let signature = self
+            .source
+            .get(4..signature_end)
+            .ok_or(TicketError::Truncated)?;
+        let body_end = self
+            .body_offset
+            .checked_add(TICKET_FIXED_BODY_BYTES)
+            .ok_or(TicketError::Truncated)?;
+        let body = self
+            .source
+            .get(self.body_offset..body_end)
+            .ok_or(TicketError::Truncated)?;
+
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&hmac_key.key)
+            .map_err(|_| TicketError::InvalidHmacKey)?;
+        mac.update(body);
+        mac.verify_slice(signature)
+            .map_err(|_| TicketError::SignatureVerificationFailed)
     }
 
     /// Decrypts a common ticket title key after checking both the NCA Rights ID
@@ -605,6 +690,66 @@ DwIDAQAB
         };
         assert_eq!(ticket.signature_type(), TicketSignatureType::Rsa2048Sha256);
         assert!(ticket.verify_signature(&public_key).is_ok());
+    }
+
+    fn hmac_ticket_fixture(secret: &[u8]) -> Vec<u8> {
+        let common_ticket = ticket_fixture();
+        let body_start = 0x140usize;
+        let body_end = body_start + TICKET_FIXED_BODY_BYTES;
+        let body = &common_ticket[body_start..body_end];
+
+        let signature_start = 4usize;
+        let signature_end = signature_start + 0x14;
+        let ticket_body_start = signature_start + 0x14 + 0x28;
+        let mut ticket = vec![0u8; ticket_body_start + TICKET_FIXED_BODY_BYTES];
+        ticket[..4].copy_from_slice(&0x0001_0006u32.to_be_bytes());
+        ticket[ticket_body_start..].copy_from_slice(body);
+
+        let mut mac = match Hmac::<sha1::Sha1>::new_from_slice(secret) {
+            Ok(mac) => mac,
+            Err(error) => panic!("test HMAC key rejected: {error:?}"),
+        };
+        mac.update(&ticket[ticket_body_start..]);
+        let signature = mac.finalize().into_bytes();
+        ticket[signature_start..signature_end].copy_from_slice(&signature);
+        ticket
+    }
+
+    #[test]
+    fn verifies_hmac_sha1_ticket_with_caller_supplied_secret() {
+        let secret = [0x5a; 32];
+        let bytes = hmac_ticket_fixture(&secret);
+        let ticket = match Ticket::parse(&bytes) {
+            Ok(ticket) => ticket,
+            Err(error) => panic!("valid HMAC ticket failed to parse: {error:?}"),
+        };
+        let key = match TicketHmacKey::new(&secret) {
+            Ok(key) => key,
+            Err(error) => panic!("valid HMAC key rejected: {error:?}"),
+        };
+
+        assert_eq!(ticket.signature_type(), TicketSignatureType::HmacSha1);
+        assert!(ticket.verify_hmac_signature(&key).is_ok());
+
+        let mut altered = hmac_ticket_fixture(&secret);
+        altered[0x40 + 0x200] ^= 1;
+        let altered_ticket = match Ticket::parse(&altered) {
+            Ok(ticket) => ticket,
+            Err(error) => panic!("altered HMAC ticket failed to parse: {error:?}"),
+        };
+        assert_eq!(
+            altered_ticket.verify_hmac_signature(&key),
+            Err(TicketError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn rejects_empty_or_oversized_hmac_key() {
+        assert_eq!(TicketHmacKey::new(&[]).err(), Some(TicketError::InvalidHmacKey));
+        assert_eq!(
+            TicketHmacKey::new(&[0u8; MAX_TICKET_HMAC_KEY_BYTES + 1]).err(),
+            Some(TicketError::InvalidHmacKey)
+        );
     }
 
     #[test]

@@ -24,8 +24,8 @@ pub use certificate::{
 
 mod ticket;
 pub use ticket::{
-    MAX_TICKET_BYTES, TICKET_FIXED_BODY_BYTES, Ticket, TicketError, TicketSignatureType,
-    TicketTitleKeyType, TicketCommonKeyMaterial,
+    MAX_TICKET_BYTES, MAX_TICKET_HMAC_KEY_BYTES, TICKET_FIXED_BODY_BYTES, Ticket, TicketError,
+    TicketHmacKey, TicketSignatureType, TicketTitleKeyType, TicketCommonKeyMaterial,
 };
 
 use sha2::{Digest, Sha256};
