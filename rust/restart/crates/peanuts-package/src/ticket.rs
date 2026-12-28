@@ -230,7 +230,14 @@ impl<'a> Ticket<'a> {
             .source
             .get(4..signature_end)
             .ok_or(TicketError::Truncated)?;
-        let body = self.source.get(self.body_offset..).ok_or(TicketError::Truncated)?;
+        let body_end = self
+            .body_offset
+            .checked_add(TICKET_FIXED_BODY_BYTES)
+            .ok_or(TicketError::Truncated)?;
+        let body = self
+            .source
+            .get(self.body_offset..body_end)
+            .ok_or(TicketError::Truncated)?;
         let digest = RsaSha256::digest(body);
         trusted_ticket_key
             .verify(Pkcs1v15Sign::new::<RsaSha256>(), &digest, signature)
@@ -444,7 +451,7 @@ bwIDAQAB
     }
 
     #[test]
-    fn rejects_unknown_signature_and_bad_section_ranges() {
+    fn rejects_unknown_signature_and_preserves_opaque_ticket_fields() {
         let mut bytes = ticket_fixture();
         bytes[..4].copy_from_slice(&0xfeed_beefu32.to_le_bytes());
         assert_eq!(
@@ -453,8 +460,7 @@ bwIDAQAB
         );
 
         let mut bytes = ticket_fixture();
-        bytes[0x140 + 0x170..0x140 + 0x174]
-            .copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[0x140 + 0x174..0x140 + 0x180].fill(0xff);
         assert!(Ticket::parse(&bytes).is_ok());
     }
 
