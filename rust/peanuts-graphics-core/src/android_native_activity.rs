@@ -1,9 +1,8 @@
-//! Rust NativeActivity runtime integrated into the single JNI/Vulkan DSO.
+//! Rust NativeActivity runtime integrated into the single Rust/Vulkan DSO.
 //!
 //! Activity lifecycle, title registry access, Vulkan device, guest draw
 //! coordination and presentation are linked into the same shared object.
-//! JNI title creation and NativeActivity therefore share one process-local
-//! Rust title-session registry.
+//! Guest title sessions and presentation share one process-local Rust registry.
 
 #[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
@@ -14,24 +13,8 @@ fn inspect_external_package_on_worker(
 ) {
     let worker_app = app.clone();
     let spawned = std::thread::Builder::new()
-        .name("rust-package-intent".to_owned())
+        .name("rust-package-storage".to_owned())
         .spawn(move || {
-            match crate::android_saf::ingest_launch_tree_intent(&worker_app) {
-                Ok(Some(grant)) => eprintln!(
-                    "Rust SAF persisted a {} folder grant (read={}, write={})",
-                    grant.role.key(), grant.read_granted, grant.write_granted
-                ),
-                Ok(None) => {}
-                Err(error) => eprintln!("Rust SAF tree grant could not be persisted: {error}"),
-            }
-            match crate::android_saf::saved_tree_grants(&worker_app) {
-                Ok(grants) if !grants.is_empty() => eprintln!(
-                    "Rust SAF restored {} persisted folder grants",
-                    grants.len()
-                ),
-                Ok(_) => {}
-                Err(error) => eprintln!("Rust SAF persisted folder restore failed: {error}"),
-            }
             match crate::android_saf::snapshot_package_library(&worker_app) {
                 Ok(snapshot) => {
                     let package_count = snapshot
@@ -40,24 +23,18 @@ fn inspect_external_package_on_worker(
                         .map(|folder| folder.package_documents.len())
                         .sum::<usize>();
                     eprintln!(
-                        "Rust SAF library snapshot ready: {} package candidates across Games/Updates/DLC",
+                        "Rust app-specific package storage ready: {} NSP/XCI candidates across Games/Updates/DLC",
                         package_count
                     );
                     let _ = saf_snapshot_tx.send(Arc::new(snapshot));
                 }
-                Err(error) => eprintln!("Rust SAF library snapshot failed: {error}"),
+                Err(error) => eprintln!("Rust package storage scan failed: {error}"),
             }
-            match crate::android_package_intent::inspect_launch_package(&worker_app) {
-                Ok(Some(result)) => crate::android_package_intent::log_launch_package_result(result),
-                Ok(None) => {}
-                Err(error) => {
-                    // Never include provider URIs or filesystem paths in logs.
-                    eprintln!("Rust package ingress could not open supplied content: {error}");
-                }
-            }
+            // Direct content:// Intent inspection needs ContentResolver/JNI and
+            // is intentionally disabled in this no-JNI Android app build.
         });
     if let Err(error) = spawned {
-        eprintln!("Rust package ingress worker could not start: {error}");
+        eprintln!("Rust package storage worker could not start: {error}");
     }
 }
 #[cfg(target_os = "android")]
