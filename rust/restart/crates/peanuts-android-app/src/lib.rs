@@ -11,6 +11,15 @@ pub const fn android_app_abi_version() -> u32 {
 }
 
 #[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LauncherPanel {
+    #[default]
+    Overview,
+    Package,
+    System,
+}
+
+#[cfg(any(target_os = "android", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Viewport16x9 {
     left: usize,
@@ -40,6 +49,37 @@ fn viewport_16_9(width: usize, height: usize) -> Viewport16x9 {
             width,
             height: content_height,
         }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn launcher_panel_at(x: f32, y: f32, width: usize, height: usize) -> Option<LauncherPanel> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+        return None;
+    }
+    let viewport = viewport_16_9(width, height);
+    if viewport.width == 0 || viewport.height == 0 {
+        return None;
+    }
+    let scale = (viewport.width as f32 / 1600.0)
+        .min(viewport.height as f32 / 900.0);
+    if scale <= 0.0 {
+        return None;
+    }
+    let local_x = (x - viewport.left as f32) / scale;
+    let local_y = (y - viewport.top as f32) / scale;
+    if local_y < 155.0 && (80.0..940.0).contains(&local_x) {
+        return Some(LauncherPanel::Overview);
+    }
+    if !(190.0..=660.0).contains(&local_y) {
+        return None;
+    }
+    if (80.0..940.0).contains(&local_x) {
+        Some(LauncherPanel::Package)
+    } else if (968.0..1520.0).contains(&local_x) {
+        Some(LauncherPanel::System)
+    } else {
+        None
     }
 }
 
@@ -178,7 +218,7 @@ impl<'a> Canvas<'a> {
 }
 
 #[cfg(any(target_os = "android", test))]
-fn draw_launcher_rgba8888(pixels: &mut [u8], width: usize, height: usize, stride: usize) {
+fn draw_launcher_rgba8888(pixels: &mut [u8], width: usize, height: usize, stride: usize, panel: LauncherPanel) {
     let Some(mut canvas) = Canvas::new(pixels, width, height, stride) else {
         return;
     };
@@ -220,10 +260,16 @@ fn draw_launcher_rgba8888(pixels: &mut [u8], width: usize, height: usize, stride
     canvas.draw_text(viewport, "VULKAN PENDING", 980 * scale, 360 * scale, 3 * scale, [255, 195, 111, 255]);
     canvas.draw_text(viewport, "HORIZON IPC PENDING", 980 * scale, 415 * scale, 3 * scale, [255, 195, 111, 255]);
     canvas.draw_text(viewport, "16 9 LAUNCHER PREVIEW", 80 * scale, 825 * scale, 2 * scale, [139, 165, 194, 255]);
+    let selected_label = match panel {
+        LauncherPanel::Overview => "OVERVIEW",
+        LauncherPanel::Package => "PACKAGE",
+        LauncherPanel::System => "SYSTEM",
+    };
+    canvas.draw_text(viewport, selected_label, 650 * scale, 825 * scale, 2 * scale, [104, 235, 188, 255]);
 }
 
 #[cfg(target_os = "android")]
-fn render_native_window(window: &ndk::native_window::NativeWindow) {
+fn render_native_window(window: &ndk::native_window::NativeWindow, panel: LauncherPanel) {
     let native_window = window.ptr().as_ptr() as *mut ndk_sys::ANativeWindow;
     unsafe {
         let geometry_status = ndk_sys::ANativeWindow_setBuffersGeometry(native_window, 0, 0, 1);
@@ -241,7 +287,7 @@ fn render_native_window(window: &ndk::native_window::NativeWindow) {
             let stride = usize::try_from(buffer.stride).unwrap_or(0);
             if let Some(byte_count) = stride.checked_mul(height).and_then(|count| count.checked_mul(4)) {
                 let pixel_bytes = core::slice::from_raw_parts_mut(buffer.bits.cast::<u8>(), byte_count);
-                draw_launcher_rgba8888(pixel_bytes, width, height, stride);
+                draw_launcher_rgba8888(pixel_bytes, width, height, stride, panel);
             }
         }
         let _ = ndk_sys::ANativeWindow_unlockAndPost(native_window);
@@ -251,18 +297,61 @@ fn render_native_window(window: &ndk::native_window::NativeWindow) {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: android_activity::AndroidApp) {
-    use android_activity::{MainEvent, PollEvent};
+    use android_activity::input::{InputEvent, MotionAction};
+    use android_activity::{InputStatus, MainEvent, PollEvent};
     use std::time::Duration;
+
     let mut destroy_requested = false;
+    let mut active_panel = LauncherPanel::Overview;
     while !destroy_requested {
         app.poll_events(Some(Duration::from_millis(16)), |event| match event {
             PollEvent::Main(MainEvent::Destroy) => destroy_requested = true,
+            PollEvent::Main(MainEvent::InputAvailable) => {
+                let dimensions = app.native_window().map(|window| (
+                    usize::try_from(window.width()).unwrap_or(0),
+                    usize::try_from(window.height()).unwrap_or(0),
+                ));
+                let mut selection = None;
+                if let Ok(mut iterator) = app.input_events_iter() {
+                    loop {
+                        let has_event = iterator.next(|input_event| {
+                            let InputEvent::MotionEvent(motion) = input_event else {
+                                return InputStatus::Unhandled;
+                            };
+                            if motion.action() != MotionAction::Up {
+                                return InputStatus::Unhandled;
+                            }
+                            let Some(pointer) = motion.pointers().next() else {
+                                return InputStatus::Unhandled;
+                            };
+                            let Some((width, height)) = dimensions else {
+                                return InputStatus::Unhandled;
+                            };
+                            if let Some(panel) = launcher_panel_at(pointer.x(), pointer.y(), width, height) {
+                                selection = Some(panel);
+                                InputStatus::Handled
+                            } else {
+                                InputStatus::Unhandled
+                            }
+                        });
+                        if !has_event {
+                            break;
+                        }
+                    }
+                }
+                if let Some(panel) = selection {
+                    active_panel = panel;
+                    if let Some(window) = app.native_window() {
+                        render_native_window(&window, active_panel);
+                    }
+                }
+            }
             PollEvent::Main(MainEvent::InitWindow { .. })
             | PollEvent::Main(MainEvent::WindowResized { .. })
             | PollEvent::Main(MainEvent::RedrawNeeded { .. })
             | PollEvent::Main(MainEvent::GainedFocus) => {
                 if let Some(window) = app.native_window() {
-                    render_native_window(&window);
+                    render_native_window(&window, active_panel);
                 }
             }
             PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
@@ -300,12 +389,21 @@ mod tests {
     }
 
     #[test]
+    fn launcher_touch_selects_panels_without_leaving_the_viewport() {
+        assert_eq!(launcher_panel_at(200.0, 250.0, 1600, 900), Some(LauncherPanel::Package));
+        assert_eq!(launcher_panel_at(1100.0, 250.0, 1600, 900), Some(LauncherPanel::System));
+        assert_eq!(launcher_panel_at(200.0, 80.0, 1600, 900), Some(LauncherPanel::Overview));
+        assert_eq!(launcher_panel_at(850.0, 800.0, 1600, 900), None);
+        assert_eq!(launcher_panel_at(f32::NAN, 200.0, 1600, 900), None);
+    }
+
+    #[test]
     fn launcher_draws_pixels_and_preserves_stride() {
         let width = 1200usize;
         let height = 675usize;
         let stride = width + 8;
         let mut pixels = vec![0u8; stride * height * 4];
-        draw_launcher_rgba8888(&mut pixels, width, height, stride);
+        draw_launcher_rgba8888(&mut pixels, width, height, stride, LauncherPanel::Overview);
         let bottom_left = ((height - 1) * stride) * 4;
         assert_eq!(&pixels[bottom_left..bottom_left + 4], &[12, 19, 32, 255]);
         let middle = (height / 2 * stride + width / 2) * 4;
