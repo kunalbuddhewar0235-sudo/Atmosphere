@@ -1659,7 +1659,19 @@ pub(crate) mod tests {
         memory.set_memory_attribute(index_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED).unwrap();
 
         memory.map(ubo_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&ubo_page)).unwrap();
+        memory.set_memory_attribute(
+            ubo_cpu_va,
+            PAGE_SIZE,
+            MEMORY_ATTRIBUTE_UNCACHED,
+            MEMORY_ATTRIBUTE_UNCACHED,
+        ).unwrap();
         memory.map(shader_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&shader_page)).unwrap();
+        memory.set_memory_attribute(
+            shader_cpu_va,
+            PAGE_SIZE,
+            MEMORY_ATTRIBUTE_UNCACHED,
+            MEMORY_ATTRIBUTE_UNCACHED,
+        ).unwrap();
 
         let mut p_page = vec![0u8; PAGE_SIZE];
         p_page[..push_bytes.len()].copy_from_slice(&push_bytes);
