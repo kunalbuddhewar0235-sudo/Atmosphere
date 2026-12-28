@@ -4340,7 +4340,6 @@ private fun saveActivityLifecycleReport(){
       } catch (launchError: Exception) {
        authenticatedTitleSessionStatus.text += " · renderer launch failed: "+(launchError.message ?: launchError.javaClass.simpleName)
       }
-       " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
      }
     }
 
