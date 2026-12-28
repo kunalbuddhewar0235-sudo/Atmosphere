@@ -322,7 +322,7 @@ impl NcaHeader {
 
         let mut rights_id = [0u8; 16];
         rights_id.copy_from_slice(
-            &decrypted[RIGHTS_ID_OFFSET..RIGHTS_ID_OFFSET + rights_id.len()]
+            &decrypted[RIGHTS_ID_OFFSET..RIGHTS_ID_OFFSET + 16]
         );
 
         let mut encrypted_key_area = [0u8; 0x40];
