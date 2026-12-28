@@ -7,9 +7,13 @@ modules are gone and that the Rust NativeActivity package remains configured.
 """
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
+
+from atomic_rust_app_cutover_rules import (
+    has_direct_jni_dependency,
+    has_jni_rust_usage,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 failures: list[str] = []
@@ -53,6 +57,7 @@ for required in (app_manifest, app_source, core_manifest, core_src / "android_na
         fail(f"required Rust application file is missing: {required.relative_to(ROOT)}")
 
 manifest_text = read_text(app_manifest)
+core_manifest_text = read_text(core_manifest)
 for expected in (
     'crate-type = ["cdylib"]',
     'package = "org.peanuts.atmosphere"',
@@ -102,7 +107,7 @@ for candidate in ROOT.rglob("*"):
         fail(f"legacy native build script remains: {candidate.relative_to(ROOT)}")
 
 # 7. Application Rust code must not call JNI or depend on the JNI crate directly.
-if re.search(r"^\s*jni\s*=", manifest_text, re.MULTILINE):
+if has_direct_jni_dependency(core_manifest_text):
     fail("graphics-core still declares a direct jni crate dependency")
 for source in (ROOT / "rust").rglob("*.rs"):
     try:
@@ -110,11 +115,7 @@ for source in (ROOT / "rust").rglob("*.rs"):
     except OSError as error:
         fail(f"cannot inspect Rust source {source.relative_to(ROOT)}: {error}")
         continue
-    if re.search(
-        r"^\s*(?:use\s+jni::|extern\s+crate\s+jni\b)|\bjni::[A-Za-z_]|\bJavaVM\b",
-        source_text,
-        re.MULTILINE,
-    ):
+    if has_jni_rust_usage(source_text):
         fail(f"application Rust source still calls JNI: {source.relative_to(ROOT)}")
 
 # 8. CI must build the Rust Android APK with the pinned toolchain.
