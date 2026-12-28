@@ -168,7 +168,7 @@ impl AuthenticatedTitleRuntimeConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 struct GuestGraphicsShaderCacheKey {
     vertex_slot: u8,
     vertex_memory_handle: u32,
@@ -194,7 +194,7 @@ pub struct AuthenticatedTitleRuntime {
     dispatcher: GuestSvcDispatcher,
     /// Bounded per-title cache keyed by exact guest shader allocation identity
     /// and region revision. A mapping reuse or content write cannot hit stale SPIR-V.
-    guest_graphics_shader_cache: std::collections::BTreeMap<
+    guest_graphics_shader_cache: std::collections::HashMap<
         GuestGraphicsShaderCacheKey,
         std::sync::Arc<CompiledGuestGraphicsShaderPair>,
     >,
@@ -325,7 +325,7 @@ impl AuthenticatedTitleRuntime {
             loaded_program,
             thread_policy,
             dispatcher,
-            guest_graphics_shader_cache: std::collections::BTreeMap::new(),
+            guest_graphics_shader_cache: std::collections::HashMap::new(),
             released: false,
         })
     }
@@ -839,6 +839,95 @@ impl AuthenticatedTitleRuntime {
         Ok(candidate)
     }
 
+    fn append_guest_constant_buffer_uploads(
+        &self,
+        plan: &mut crate::maxwell_vulkan_graphics_pipeline::VulkanDrawCommandPlan,
+        shader_state: &crate::maxwell_shader_state::MaxwellShaderSubchannelState,
+        pair: &CompiledGuestGraphicsShaderPair,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<(), PendingDrawStageError> {
+        if pair.constant_buffers.is_empty() {
+            return Ok(());
+        }
+
+        plan.constant_buffer_uploads
+            .try_reserve_exact(pair.constant_buffers.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+
+        let bank_count = u32::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS);
+        let fragment_base = bank_count;
+        let maximum_binding = bank_count
+            .checked_mul(2)
+            .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+        if pair.constant_buffers.len() > limits.max_descriptor_set_uniform_buffers as usize {
+            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+        }
+        let mut stage_counts = [0u32; 2];
+
+        for (&descriptor_binding, &minimum_bytes) in &pair.constant_buffers {
+            let (stage_index, bank_index) = if descriptor_binding < fragment_base {
+                (0usize, descriptor_binding)
+            } else if descriptor_binding < maximum_binding {
+                (4usize, descriptor_binding - fragment_base)
+            } else {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            };
+            stage_counts[if stage_index == 0 { 0 } else { 1 }] = stage_counts[if stage_index == 0 { 0 } else { 1 }]
+                .checked_add(1)
+                .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            if stage_counts[if stage_index == 0 { 0 } else { 1 }]
+                > limits.max_per_stage_descriptor_uniform_buffers
+            {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
+            let bank = shader_state.bound_constant_buffers[stage_index]
+                .get(usize::try_from(bank_index).map_err(|_| PendingDrawStageError::UnsupportedGuestShaderResources)?)
+                .copied()
+                .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+
+            if !bank.usable()
+                || minimum_bytes == 0
+                || u64::from(bank.size) < minimum_bytes
+                || minimum_bytes > u64::from(limits.max_uniform_buffer_range)
+                || minimum_bytes > MAX_GRAPHICS_DRAW_UPLOAD_BYTES
+            {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
+
+            let byte_len = usize::try_from(minimum_bytes)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let (identity, content_revision) = self
+                .guest_gpu_memory_identity_and_revision(bank.address, byte_len)
+                .map_err(PendingDrawStageError::Runtime)?;
+
+            let staging_offset = align_up_u64(
+                plan.total_staging_bytes,
+                DRAW_STAGING_ALIGNMENT_BYTES,
+            )
+            .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let next_total = staging_offset
+                .checked_add(minimum_bytes)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            if next_total > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
+                return Err(PendingDrawStageError::Plan(VulkanGraphicsPlanError::UploadBudgetExceeded));
+            }
+
+            plan.constant_buffer_uploads.push(
+                crate::maxwell_vulkan_graphics_pipeline::GuestBufferUploadSpec {
+                    binding_id: None,
+                    descriptor_binding: Some(descriptor_binding),
+                    gpu_address: bank.address,
+                    byte_len: minimum_bytes,
+                    staging_offset,
+                    identity,
+                    content_revision,
+                },
+            );
+            plan.total_staging_bytes = next_total;
+        }
+        Ok(())
+    }
+
     fn guest_graphics_shader_pair_for_draw(
         &self,
         event: &MaxwellDrawEvent,
@@ -892,9 +981,6 @@ impl AuthenticatedTitleRuntime {
             &vertex.image,
             &fragment.image,
         ).map_err(PendingDrawStageError::GuestShaderTranslation)?;
-        if !compiled.constant_buffers.is_empty() {
-            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
-        }
         Ok(Some((key, std::sync::Arc::new(compiled))))
     }
 
@@ -931,17 +1017,38 @@ impl AuthenticatedTitleRuntime {
         plans
             .try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-        let mut total_bytes = 0u64;
+        let mut shader_pairs = Vec::new();
+        shader_pairs
+            .try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut offsets = Vec::new();
         offsets
             .try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut shader_cache_updates = Vec::new();
+        shader_cache_updates
+            .try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut total_bytes = 0u64;
 
         for event in events {
             let description = build_maxwell_vulkan_draw_description(event, self)
                 .map_err(PendingDrawStageError::DrawDescription)?;
-            let plan = build_vulkan_draw_command_plan(&description, limits)
+            let mut plan = build_vulkan_draw_command_plan(&description, limits)
                 .map_err(PendingDrawStageError::Plan)?;
+
+            let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
+            if let Some((key, pair)) = guest_shaders.as_ref() {
+                self.append_guest_constant_buffer_uploads(
+                    &mut plan,
+                    &description.shader_state,
+                    pair,
+                    limits,
+                )?;
+                shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
+            }
+            shader_pairs.push(guest_shaders.map(|(_, pair)| pair));
+
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
                 .ok_or(PendingDrawStageError::Plan(
                     VulkanGraphicsPlanError::ArithmeticOverflow,
@@ -973,55 +1080,56 @@ impl AuthenticatedTitleRuntime {
         staged_draws
             .try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-        let mut shader_cache_updates = Vec::new();
-        shader_cache_updates
-            .try_reserve_exact(plans.len())
-            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
-        for ((plan, upload_offset), event) in plans
+        for ((plan, upload_offset), guest_shaders) in plans
             .into_iter()
             .zip(offsets.into_iter())
-            .zip(events.iter())
+            .zip(shader_pairs.into_iter())
         {
-            let start = upload_offset as usize;
-            let len = plan.total_staging_bytes as usize;
-            let end = start + len;
-            stage_draw_buffers(&plan, self, &mut staging_bytes[start..end])
+            let start = usize::try_from(upload_offset)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let len = usize::try_from(plan.total_staging_bytes)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let end = start.checked_add(len)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let destination = staging_bytes.get_mut(start..end)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::StagingBufferTooSmall))?;
+            stage_draw_buffers(&plan, self, destination)
                 .map_err(PendingDrawStageError::Plan)?;
-            let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
-            if let Some((key, pair)) = guest_shaders.as_ref() {
-                shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
-            }
             staged_draws.push(StagedGraphicsDraw {
                 plan,
                 upload_offset,
-                guest_shaders: guest_shaders.map(|(_, pair)| pair),
+                guest_shaders,
             });
         }
 
-        // Cache publication happens only after every draw image and staging
-        // range in this batch has been validated. Entries are capped per title.
+        // Reserve every possible new cache entry before publishing any pair.
+        // HashMap insertion is then allocation-free and the batch remains
+        // all-or-nothing if host metadata allocation fails.
+        self.guest_graphics_shader_cache.try_reserve(shader_cache_updates.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+
+        // All descriptions, shader programs, staging ranges and guest-memory
+        // revisions have been validated before either pending queue is consumed.
+        let _ = self.coordinator
+            .take_maxwell_draw_events(&self.token)
+            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
+        let submission_ids = self.coordinator
+            .take_pending_gpu_submission_ids(&self.token)
+            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
+
+        // No fallible operation remains after queue transfer. Cache publication
+        // is now allocation-free because capacity was reserved above.
         for (key, pair) in shader_cache_updates {
             if self.guest_graphics_shader_cache.len() >= MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES
                 && !self.guest_graphics_shader_cache.contains_key(&key)
             {
-                if let Some(oldest) = self.guest_graphics_shader_cache.keys().next().copied() {
+                if let Some(oldest) = self.guest_graphics_shader_cache.keys().min().copied() {
                     self.guest_graphics_shader_cache.remove(&oldest);
                 }
             }
             self.guest_graphics_shader_cache.insert(key, pair);
         }
-
-        // All descriptions, plans, and generation/revision-checked copies
-        // succeeded — now drain both queues atomically.
-        let _ = self
-            .coordinator
-            .take_maxwell_draw_events(&self.token)
-            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
-        let submission_ids = self
-            .coordinator
-            .take_pending_gpu_submission_ids(&self.token)
-            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
 
         Ok(Some(PendingGpuDrawBatch {
             batch: StagedGraphicsDrawBatch {
