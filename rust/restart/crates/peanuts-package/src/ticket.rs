@@ -7,6 +7,7 @@
 
 use crate::nca::{NcaContentKey, NcaError, NcaHeader};
 use rsa::{Pkcs1v15Sign, PublicKey, sha2::{Digest as _, Sha256 as RsaSha256}};
+use zeroize::Zeroize;
 
 /// Maximum ticket size accepted by the bounded parser (16 MiB).
 pub const MAX_TICKET_BYTES: usize = 16 * 1024 * 1024;
@@ -89,8 +90,14 @@ pub enum TicketError {
     UnsupportedSignatureType,
     /// The issuer field is not NUL terminated within its fixed-width field.
     InvalidIssuer,
+    /// The ticket format version is not the Switch ES ticket version 2.
+    UnsupportedTicketVersion,
     /// The title-key type is neither common nor personalized.
     UnsupportedTitleKeyType,
+    /// The ticket's master-key revision exceeds the supported keyset range.
+    UnsupportedMasterKeyRevision,
+    /// The supplied master-key revision does not match the ticket's revision.
+    KeyGenerationMismatch { ticket: u8, supplied: u8 },
     /// The selected signature encoding has no verifier in this implementation.
     UnsupportedSignatureAlgorithm,
     /// The signature did not verify against the supplied RSA public key.
@@ -106,6 +113,50 @@ pub enum TicketError {
 impl From<NcaError> for TicketError {
     fn from(value: NcaError) -> Self {
         Self::NcaKeyDecryptionFailed(value)
+    }
+}
+
+/// Caller-supplied master-key material for decrypting a common ticket title key.
+///
+/// The revision is the ticket's explicit master-key revision (0..=31), not the
+/// generation encoding used by NCA headers. Key bytes are zeroized on drop.
+pub struct TicketCommonKeyMaterial {
+    master_key_revision: u8,
+    master_key: [u8; 16],
+    titlekek_source: [u8; 16],
+}
+
+impl TicketCommonKeyMaterial {
+    /// Creates key material for one explicitly selected firmware revision.
+    pub fn new(
+        master_key_revision: u8,
+        master_key: [u8; 16],
+        titlekek_source: [u8; 16],
+    ) -> Result<Self, TicketError> {
+        let mut master_key = master_key;
+        let mut titlekek_source = titlekek_source;
+        if master_key_revision > 0x1f {
+            master_key.zeroize();
+            titlekek_source.zeroize();
+            return Err(TicketError::UnsupportedMasterKeyRevision);
+        }
+        Ok(Self {
+            master_key_revision,
+            master_key,
+            titlekek_source,
+        })
+    }
+
+    /// Returns the selected master-key revision without exposing key bytes.
+    pub const fn master_key_revision(&self) -> u8 {
+        self.master_key_revision
+    }
+}
+
+impl Drop for TicketCommonKeyMaterial {
+    fn drop(&mut self) {
+        self.master_key.zeroize();
+        self.titlekek_source.zeroize();
     }
 }
 
@@ -150,6 +201,15 @@ impl<'a> Ticket<'a> {
             return Err(TicketError::InvalidIssuer);
         }
 
+        let ticket_format_version = *body.get(0x140).ok_or(TicketError::Truncated)?;
+        if ticket_format_version != 2 {
+            return Err(TicketError::UnsupportedTicketVersion);
+        }
+        let master_key_revision = *body.get(0x145).ok_or(TicketError::Truncated)?;
+        if master_key_revision > 0x1f {
+            return Err(TicketError::UnsupportedMasterKeyRevision);
+        }
+
         let title_key_type = match *body.get(0x141).ok_or(TicketError::Truncated)? {
             0 => TicketTitleKeyType::Common,
             1 => TicketTitleKeyType::Personalized,
@@ -186,7 +246,7 @@ impl<'a> Ticket<'a> {
         self.source[self.body_offset + 0x140]
     }
 
-    /// Returns the key-generation byte used to select titlekek material.
+    /// Returns the ticket's explicit master-key revision (0..=31).
     pub fn key_generation(&self) -> u8 {
         self.source[self.body_offset + 0x145]
     }
@@ -244,22 +304,27 @@ impl<'a> Ticket<'a> {
             .map_err(|_| TicketError::SignatureVerificationFailed)
     }
 
-    /// Decrypts a common ticket title key only after checking its exact NCA Rights ID.
+    /// Decrypts a common ticket title key after checking both the NCA Rights ID
+    /// and the ticket's explicit master-key revision.
     ///
-    /// The master key must correspond to this ticket's key-generation byte, and
-    /// titlekek_source must be the matching firmware source. Certificate
-    /// authenticity is a separate prerequisite: call verify_signature first.
+    /// Certificate authenticity is separate: verify the certificate chain and
+    /// call verify_signature before using this result for title execution.
     pub fn decrypt_common_title_key(
         &self,
         nca: &NcaHeader,
-        master_key: &[u8; 16],
-        titlekek_source: &[u8; 16],
+        key_material: &TicketCommonKeyMaterial,
     ) -> Result<NcaContentKey, TicketError> {
         if self.title_key_type != TicketTitleKeyType::Common {
             return Err(TicketError::PersonalizedTitleKeyUnsupported);
         }
         if self.rights_id != nca.rights_id {
             return Err(TicketError::RightsIdMismatch);
+        }
+        if self.key_generation() != key_material.master_key_revision {
+            return Err(TicketError::KeyGenerationMismatch {
+                ticket: self.key_generation(),
+                supplied: key_material.master_key_revision,
+            });
         }
 
         let title_key_block = self.encrypted_title_key_block();
@@ -269,8 +334,12 @@ impl<'a> Ticket<'a> {
             .try_into()
             .map_err(|_| TicketError::Truncated)?;
 
-        nca.decrypt_rights_id_title_key(master_key, titlekek_source, encrypted_title_key)
-            .map_err(TicketError::from)
+        nca.decrypt_rights_id_title_key(
+            &key_material.master_key,
+            &key_material.titlekek_source,
+            encrypted_title_key,
+        )
+        .map_err(TicketError::from)
     }
 }
 
@@ -403,11 +472,15 @@ bwIDAQAB
             0x27, 0xd8, 0xd0, 0x55, 0xd6, 0xe4, 0xd6, 0x4b,
         ];
 
-        let key = match ticket.decrypt_common_title_key(
-            &matching_nca,
-            &master_key,
-            &titlekek_source,
+        let key_material = match TicketCommonKeyMaterial::new(
+            0,
+            master_key,
+            titlekek_source,
         ) {
+            Ok(material) => material,
+            Err(error) => panic!("valid ticket key material rejected: {error:?}"),
+        };
+        let key = match ticket.decrypt_common_title_key(&matching_nca, &key_material) {
             Ok(key) => key,
             Err(error) => panic!("matching ticket title key failed: {error:?}"),
         };
@@ -421,12 +494,16 @@ bwIDAQAB
 
         let mismatching_nca = nca_fixture([0x99; 16]);
         assert_eq!(
-            ticket.decrypt_common_title_key(
-                &mismatching_nca,
-                &master_key,
-                &titlekek_source,
-            ).err(),
+            ticket.decrypt_common_title_key(&mismatching_nca, &key_material).err(),
             Some(TicketError::RightsIdMismatch)
+        );
+        let wrong_revision = match TicketCommonKeyMaterial::new(1, master_key, titlekek_source) {
+            Ok(material) => material,
+            Err(error) => panic!("valid alternate ticket key material rejected: {error:?}"),
+        };
+        assert_eq!(
+            ticket.decrypt_common_title_key(&matching_nca, &wrong_revision).err(),
+            Some(TicketError::KeyGenerationMismatch { ticket: 0, supplied: 1 })
         );
     }
 
@@ -473,10 +550,25 @@ bwIDAQAB
             Err(error) => panic!("personalized ticket structure was rejected: {error:?}"),
         };
         let nca = nca_fixture(*ticket.rights_id());
+        let material = match TicketCommonKeyMaterial::new(0, [0x11; 16], [0x22; 16]) {
+            Ok(material) => material,
+            Err(error) => panic!("valid test key material rejected: {error:?}"),
+        };
         assert_eq!(
-            ticket.decrypt_common_title_key(&nca, &[0x11; 16], &[0x22; 16]).err(),
+            ticket.decrypt_common_title_key(&nca, &material).err(),
             Some(TicketError::PersonalizedTitleKeyUnsupported)
         );
+    }
+
+    #[test]
+    fn rejects_non_switch_ticket_version_and_out_of_range_key_revision() {
+        let mut bytes = ticket_fixture();
+        bytes[0x140] = 1;
+        assert_eq!(Ticket::parse(&bytes).err(), Some(TicketError::UnsupportedTicketVersion));
+
+        let mut bytes = ticket_fixture();
+        bytes[0x140 + 0x145] = 0x20;
+        assert_eq!(Ticket::parse(&bytes).err(), Some(TicketError::UnsupportedMasterKeyRevision));
     }
 
     #[test]
