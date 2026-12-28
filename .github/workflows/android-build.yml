@@ -29,7 +29,7 @@ jobs:
           done
           sudo apt-get update
           sudo apt-get install --yes glslang-tools spirv-tools
-      - name: Install Rust stable toolchain for Android ARM64
+      - name: Install pinned Rust 1.101.0 toolchain for Android ARM64
         uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: aarch64-linux-android
@@ -119,7 +119,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Install Rust stable toolchain for Android ARM64
+      - name: Install pinned Rust 1.101.0 toolchain for Android ARM64
         uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: aarch64-linux-android
