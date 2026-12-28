@@ -1058,6 +1058,17 @@ impl AuthenticatedTitleRuntime {
         limits: &GraphicsDeviceLimits,
         initial_offset: u64,
     ) -> Result<(Vec<GuestConstantBufferUpload>, u64), PendingDrawStageError> {
+        let total_descriptors = shaders.vertex_constant_buffers.len()
+            .checked_add(shaders.fragment_constant_buffers.len())
+            .ok_or(PendingDrawStageError::AllocationFailure)?;
+        if shaders.vertex_constant_buffers.len() as u32 > limits.max_per_stage_descriptor_uniform_buffers
+            || shaders.fragment_constant_buffers.len() as u32 > limits.max_per_stage_descriptor_uniform_buffers
+            || total_descriptors as u32 > limits.max_descriptor_set_uniform_buffers
+        {
+            return Err(PendingDrawStageError::Plan(
+                VulkanGraphicsPlanError::DeviceLimitExceeded("maxDescriptorSetUniformBuffers"),
+            ));
+        }
         let mut uploads = Vec::new();
         let total_required = shaders.vertex_constant_buffers.len()
             .checked_add(shaders.fragment_constant_buffers.len())
