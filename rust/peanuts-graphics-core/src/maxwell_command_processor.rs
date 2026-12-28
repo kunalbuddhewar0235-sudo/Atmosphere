@@ -17,7 +17,8 @@ use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
 use crate::maxwell_vertex_format::{map_topology, BackendTopology};
 use crate::maxwell_shader_state::{
     apply_one as apply_shader_state_write, MaxwellShaderStateCapture,
-    MaxwellShaderSubchannelState,
+    MaxwellShaderSubchannelState, MaxwellConstantBufferWrite,
+    prepare_constbuf_data_write, advance_constbuf_data_cursor,
     APPLY_RECOGNIZED as SHADER_RECOGNIZED, APPLY_UNHANDLED as SHADER_UNHANDLED,
 };
 use crate::maxwell_pushbuffer::{
@@ -51,6 +52,7 @@ pub enum MaxwellCommandProcessorError {
     DrawEventAllocationFailure,
     UnsupportedTopology(u32),
     InvalidShaderState(i32),
+    ConstantBufferUploadFailed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,12 +179,14 @@ pub struct MaxwellCommandProcessorReport {
 pub struct MaxwellCommandBatch<'a> {
     writes: &'a [MaxwellMethodWrite],
     draws: &'a [MaxwellDrawEvent],
+    constbuf_writes: &'a [MaxwellConstantBufferWrite],
     report: MaxwellCommandProcessorReport,
 }
 
 impl MaxwellCommandBatch<'_> {
     pub fn writes(&self) -> &[MaxwellMethodWrite] { self.writes }
     pub fn draws(&self) -> &[MaxwellDrawEvent] { self.draws }
+    pub fn constbuf_writes(&self) -> &[MaxwellConstantBufferWrite] { self.constbuf_writes }
     pub const fn report(&self) -> MaxwellCommandProcessorReport { self.report }
 }
 
@@ -195,6 +199,7 @@ pub struct MaxwellCommandProcessorState {
     render_state: MaxwellRenderStateCaptureState,
     scratch_writes: Vec<MaxwellMethodWrite>,
     draw_events: Vec<MaxwellDrawEvent>,
+    constbuf_writes: Vec<MaxwellConstantBufferWrite>,
     shader_state: MaxwellShaderStateCapture,
     committed_batches: u64,
     total_packets: u64,
@@ -220,6 +225,18 @@ impl MaxwellCommandProcessorState {
     pub fn process_pushbuffer_segments<'a>(
         &'a mut self,
         segments: &[&[u32]],
+    ) -> Result<MaxwellCommandBatch<'a>, MaxwellCommandProcessorError> {
+        self.process_pushbuffer_segments_with_constbuf_writer(segments, |writes| writes.is_empty())
+    }
+
+    /// Decode and validate a complete FIFO submission, then atomically commit
+    /// any CB_DATA guest-memory effects through the supplied writer before the
+    /// corresponding Maxwell register/draw state is published. Returning false
+    /// rolls back all command-state candidates and emits no draw events.
+    pub fn process_pushbuffer_segments_with_constbuf_writer<'a>(
+        &'a mut self,
+        segments: &[&[u32]],
+        mut write_constbuf_words: impl FnMut(&[MaxwellConstantBufferWrite]) -> bool,
     ) -> Result<MaxwellCommandBatch<'a>, MaxwellCommandProcessorError> {
         let mut total_words = 0usize;
         for segment in segments {
@@ -270,10 +287,11 @@ impl MaxwellCommandProcessorState {
 
         self.scratch_writes.truncate(writes);
         let draw_start = self.draw_events.len();
-        let report = self.commit_decoded_writes(packets)?;
+        let report = self.commit_decoded_writes_with_writer(packets, &mut write_constbuf_words)?;
         Ok(MaxwellCommandBatch {
             writes: &self.scratch_writes,
             draws: &self.draw_events[draw_start..],
+            constbuf_writes: &self.constbuf_writes,
             report,
         })
     }
@@ -281,6 +299,14 @@ impl MaxwellCommandProcessorState {
     fn commit_decoded_writes(
         &mut self,
         packets: usize,
+    ) -> Result<MaxwellCommandProcessorReport, MaxwellCommandProcessorError> {
+        self.commit_decoded_writes_with_writer(packets, |writes| writes.is_empty())
+    }
+
+    fn commit_decoded_writes_with_writer(
+        &mut self,
+        packets: usize,
+        mut write_constbuf_words: impl FnMut(&[MaxwellConstantBufferWrite]) -> bool,
     ) -> Result<MaxwellCommandProcessorReport, MaxwellCommandProcessorError> {
         let writes = self.scratch_writes.as_slice();
         if writes.len() > MAXIMUM_COMMAND_WRITES_PER_SUBMISSION
@@ -312,6 +338,9 @@ impl MaxwellCommandProcessorState {
         let potential_draws = writes.iter().filter(|write| {
             matches!(write.method, METHOD_DRAW_ARRAYS_COUNT | METHOD_DRAW_ELEMENTS_COUNT)
         }).count().min(MAXIMUM_DRAW_EVENTS_PER_SUBMISSION);
+        let mut next_constbuf_writes = Vec::new();
+        next_constbuf_writes.try_reserve_exact(writes.len())
+            .map_err(|_| MaxwellCommandProcessorError::AllocationFailure)?;
         let mut next_draw_events = Vec::new();
         let pending_capacity = self.draw_events.len()
             .checked_add(potential_draws)
@@ -337,6 +366,9 @@ impl MaxwellCommandProcessorState {
             if next_b_state.subchannels[usize::from(write.subchannel)].objectClass
                 == crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID
             {
+                let constbuf_write = prepare_constbuf_data_write(
+                    &next_shader_state, write.subchannel, write.method, write.value,
+                ).map_err(MaxwellCommandProcessorError::InvalidShaderState)?;
                 match apply_shader_state_write(
                     &mut next_shader_state,
                     write.subchannel,
@@ -345,6 +377,13 @@ impl MaxwellCommandProcessorState {
                 ) {
                     SHADER_RECOGNIZED | SHADER_UNHANDLED => {}
                     value => return Err(MaxwellCommandProcessorError::InvalidShaderState(value)),
+                }
+                if let Some(upload) = constbuf_write {
+                    next_constbuf_writes.push(upload);
+                    match advance_constbuf_data_cursor(&mut next_shader_state, write.subchannel) {
+                        SHADER_RECOGNIZED => {}
+                        value => return Err(MaxwellCommandProcessorError::InvalidShaderState(value)),
+                    }
                 }
             }
 
@@ -372,6 +411,13 @@ impl MaxwellCommandProcessorState {
         }
         render_report.ok = 1;
 
+        // Guest memory validates every target and stages every missing page
+        // before committing the complete write set. Do this before publishing
+        // the candidate Maxwell state so failure leaves both sides unchanged.
+        if !write_constbuf_words(&next_constbuf_writes) {
+            return Err(MaxwellCommandProcessorError::ConstantBufferUploadFailed);
+        }
+
         let report = MaxwellCommandProcessorReport {
             packets: packets as u64,
             method_writes: writes.len() as u64,
@@ -387,6 +433,7 @@ impl MaxwellCommandProcessorState {
         self.render_state = next_render_state;
         self.shader_state = next_shader_state;
         self.draw_events = next_draw_events;
+        self.constbuf_writes = next_constbuf_writes;
         self.committed_batches = next_batches;
         self.total_packets = next_packets;
         self.total_method_writes = next_writes;
@@ -415,6 +462,7 @@ impl MaxwellCommandProcessorState {
         self.render_state = MaxwellRenderStateCaptureState::default();
         self.scratch_writes.clear();
         self.draw_events.clear();
+        self.constbuf_writes.clear();
         self.shader_state = MaxwellShaderStateCapture::default();
         self.committed_batches = 0;
         self.total_packets = 0;
@@ -468,6 +516,58 @@ mod draw_event_tests {
         assert_eq!(first.shader_state.stages[0].num_registers, 32);
         assert_eq!(processor.shader_state.subchannels[0].stages[0].offset, 0x2000);
         assert_eq!(processor.render_state.subchannels[0].color_targets[0].width.raw, 800);
+    }
+
+    #[test]
+    fn constant_buffer_data_methods_emit_sequential_guest_memory_writes() {
+        let mut processor = MaxwellCommandProcessorState::new();
+        processor.scratch_writes = vec![
+            write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(0x2380, 16),
+            write(0x2384, 1),
+            write(0x2388, 0x2000),
+            write(0x238c, 4),
+            write(0x2390, 0x1122_3344),
+            write(0x2394, 0x5566_7788),
+        ];
+        let mut captured = Vec::new();
+        processor.commit_decoded_writes_with_writer(7, |writes| {
+            captured.extend_from_slice(writes);
+            true
+        }).unwrap();
+        assert_eq!(captured, vec![
+            MaxwellConstantBufferWrite { gpu_address: 0x1_0000_2004, value: 0x1122_3344 },
+            MaxwellConstantBufferWrite { gpu_address: 0x1_0000_2008, value: 0x5566_7788 },
+        ]);
+        assert_eq!(processor.constbuf_writes, captured);
+        let upload = processor.shader_state.subchannels[0].constbuf_upload;
+        assert_eq!(upload.load_offset, 12);
+        assert_eq!(upload.data[0], 0x1122_3344);
+        assert_eq!(upload.data[1], 0x5566_7788);
+    }
+
+    #[test]
+    fn constant_buffer_upload_failure_rolls_back_register_and_draw_state() {
+        let mut processor = MaxwellCommandProcessorState::new();
+        let prior_shader = processor.shader_state;
+        let prior_b = processor.b_state;
+        processor.scratch_writes = vec![
+            write(0x0000, crate::maxwell_b_state_core::MAXWELL_B197_CLASS_ID as u32),
+            write(0x2380, 16),
+            write(0x2384, 1),
+            write(0x2388, 0x2000),
+            write(0x238c, 0),
+            write(0x2390, 0xaabb_ccdd),
+        ];
+        assert_eq!(
+            processor.commit_decoded_writes_with_writer(6, |_| false),
+            Err(MaxwellCommandProcessorError::ConstantBufferUploadFailed),
+        );
+        assert_eq!(processor.shader_state, prior_shader);
+        assert_eq!(processor.b_state, prior_b);
+        assert!(processor.constbuf_writes.is_empty());
+        assert!(processor.draw_events.is_empty());
+        assert_eq!(processor.committed_batches, 0);
     }
 
     #[test]
