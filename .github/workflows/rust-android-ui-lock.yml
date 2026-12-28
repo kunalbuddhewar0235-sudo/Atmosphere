@@ -1,0 +1,37 @@
+name: Refresh pinned Rust Android UI lockfile
+on:
+  push:
+    branches:
+      - rust/atomic-android-app-cutover
+    paths:
+      - rust/peanuts-graphics-core/Cargo.toml
+      - .github/workflows/rust-android-ui-lock.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  refresh-lockfile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install pinned Rust 1.101.0
+        uses: dtolnay/rust-toolchain@1.101.0
+      - name: Regenerate graphics-core lockfile
+        run: cargo generate-lockfile --manifest-path rust/peanuts-graphics-core/Cargo.toml
+      - name: Commit lockfile when changed
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- rust/peanuts-graphics-core/Cargo.lock; then
+            echo "Cargo.lock is already current."
+            exit 0
+          fi
+          git add rust/peanuts-graphics-core/Cargo.lock
+          git commit -m "build(ui): lock pinned egui Vulkan renderer dependencies"
+          git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
