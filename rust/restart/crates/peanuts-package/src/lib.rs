@@ -15,6 +15,12 @@ pub use nca::{
     NcaVersion,
 };
 
+mod certificate;
+pub use certificate::{
+    MAX_ES_CERTIFICATE_CHAIN_BYTES, MAX_ES_CERTIFICATES, EsCertificate, EsCertificateChain,
+    EsCertificateError, EsCertificatePublicKeyType, EsCertificateSignatureType,
+};
+
 mod ticket;
 pub use ticket::{
     MAX_TICKET_BYTES, TICKET_FIXED_BODY_BYTES, Ticket, TicketError, TicketSignatureType,
