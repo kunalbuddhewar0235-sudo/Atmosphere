@@ -9,7 +9,7 @@ license.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
-aes = "0.8.4"
+aes = "0.9.4"
 sha2 = "0.10.9"
 xts-mode = "0.6.0"
 

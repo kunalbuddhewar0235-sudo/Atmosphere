@@ -4,10 +4,10 @@
 //! authenticity. AES-XTS decrypts the metadata but does not authenticate it;
 //! RSA signature verification and section-data decryption are separate stages.
 
-use aes::cipher::{consts::{U16, U32}, KeyInit};
+use aes::cipher::{consts::{U16, U32}, Array, KeyInit};
 use aes::Aes128;
 use sha2::{Digest, Sha256};
-use xts_mode::{Array, Xts128};
+use xts_mode::Xts128;
 
 /// NCA metadata header size, excluding the two 0x100-byte RSA signatures.
 pub const NCA_HEADER_BYTES: usize = 0x400;
@@ -482,7 +482,7 @@ mod tests {
         bytes[KEY_GENERATION_OLD_OFFSET] = 2;
         bytes[KEY_AREA_INDEX_OFFSET] = 0;
         bytes[CONTENT_SIZE_OFFSET..CONTENT_SIZE_OFFSET + 8]
-            .copy_from_slice(&0x2000u64.to_le_bytes());
+            .copy_from_slice(&0x3000u64.to_le_bytes());
         bytes[PROGRAM_ID_OFFSET..PROGRAM_ID_OFFSET + 8]
             .copy_from_slice(&0x0100_0000_0000_1000u64.to_le_bytes());
         bytes[CONTENT_INDEX_OFFSET..CONTENT_INDEX_OFFSET + 4]
@@ -628,7 +628,7 @@ mod tests {
         let hash_start = SECTION_HASHES_OFFSET + 0x20;
         header[hash_start..hash_start + 0x20].copy_from_slice(&hash);
         assert_eq!(
-            NcaHeader::parse_decrypted(0x2000, &header),
+            NcaHeader::parse_decrypted(0x3000, &header),
             Err(NcaError::InvalidSectionRange)
         );
     }
