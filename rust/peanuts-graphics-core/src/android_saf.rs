@@ -143,7 +143,7 @@ pub fn valid_document_id(document_id: &str) -> bool {
 }
 
 fn valid_local_package_filename(document_id: &str) -> bool {
-    if !valid_document_id(document_id) || document_id.contains(['/', '\\']) {
+    if !valid_document_id(document_id) || document_id.contains('/') || document_id.contains('\\\\') {
         return false;
     }
     let mut components = Path::new(document_id).components();
