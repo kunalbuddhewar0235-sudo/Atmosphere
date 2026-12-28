@@ -7,7 +7,7 @@
 
 use crate::certificate::{EsCertificateChain, EsCertificateError, EsRootTrustAnchor};
 use crate::nca::{NcaContentKey, NcaError, NcaHeader};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rsa::{Pkcs1v15Sign, PublicKey, sha2::{Digest as _, Sha256 as RsaSha256}};
 use zeroize::Zeroize;
 
