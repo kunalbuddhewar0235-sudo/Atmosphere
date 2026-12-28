@@ -165,7 +165,7 @@ mod android {
 
     macro_rules! read_java_string {
         ($env:expr, $object:expr) => {{
-            let java_string = JString::from($object);
+            let java_string = JString::cast_local($env, $object)?;
             java_string.try_to_string($env)?
         }};
     }
@@ -178,9 +178,11 @@ mod android {
         if activity_raw.is_null() {
             return Err(jni::errors::Error::NullPtr("NativeActivity"));
         }
-        // SAFETY: AndroidApp owns this unowned global Activity reference for
-        // at least the duration of the JNI operation.
-        unsafe { env.as_cast_raw::<JObject>(&activity_raw) }
+        // SAFETY: AndroidApp owns this global Activity reference for the
+        // duration of the operation. Borrow it as a typed reference, then
+        // create a local reference in this thread's current JNI frame.
+        let activity = unsafe { env.as_cast_raw::<JObject>(&activity_raw) };
+        env.new_local_ref(&*activity)
     }
 
     fn resolver_for_activity<'local>(
@@ -357,9 +359,9 @@ mod android {
         Ok(())
     }
 
-    fn persist_grant_metadata(
-        env: &mut jni::Env<'_>,
-        activity: &JObject<'_>,
+    fn persist_grant_metadata<'local>(
+        env: &mut jni::Env<'local>,
+        activity: &JObject<'local>,
         role: SafTreeRole,
         uri_text: &str,
         flags: i32,
@@ -397,9 +399,9 @@ mod android {
         env.call_method(&editor, jni_str!("commit"), jni_sig!(() -> boolean), &[])?.z()
     }
 
-    fn remove_grant_metadata(
-        env: &mut jni::Env<'_>,
-        activity: &JObject<'_>,
+    fn remove_grant_metadata<'local>(
+        env: &mut jni::Env<'local>,
+        activity: &JObject<'local>,
         role: SafTreeRole,
     ) -> jni::errors::Result<()> {
         let preferences = preferences_for_activity(env, activity)?;
