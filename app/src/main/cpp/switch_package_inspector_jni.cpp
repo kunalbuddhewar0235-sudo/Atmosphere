@@ -541,7 +541,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateSwitchPackageFile
             report << "{\"ok\":true,\"stage\":\"packageInputValidation\",\"format\":"
                    << jsonQuoteUtf8(name) << ",\"signature\":"
                    << jsonQuoteUtf8(signature) << ",\"documentBytes\":"
-                   << source.size() << ",\"validatedBy\":\"Rust\"}";
+                   << source.size()
+                   << ",\"prefixRead\":" << (prefixRead ? "true" : "false")
+                   << ",\"xciHeaderRead\":" << (xciHeaderRead ? "true" : "false")
+                   << ",\"prefixHex\":" << jsonQuoteUtf8(hexBytes(packageMagic.data(), packageMagic.size()))
+                   << ",\"xciHeaderHex\":" << jsonQuoteUtf8(hexBytes(xciCardHeaderMagic.data(), xciCardHeaderMagic.size()))
+                   << ",\"assetStartOffset\":" << startOffset
+                   << ",\"assetDeclaredLength\":" << rangeLength
+                   << ",\"validatedBy\":\"Rust\"}";
             return makeString(env, report.str());
         }
 
@@ -566,6 +573,12 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateSwitchPackageFile
         std::ostringstream failure;
         failure << "{\"ok\":false,\"stage\":\"packageInputValidation\",\"error\":"
                 << jsonQuoteUtf8(error) << ",\"documentBytes\":" << source.size()
+                << ",\"prefixRead\":" << (prefixRead ? "true" : "false")
+                << ",\"xciHeaderRead\":" << (xciHeaderRead ? "true" : "false")
+                << ",\"prefixHex\":" << jsonQuoteUtf8(prefixRead ? hexBytes(packageMagic.data(), packageMagic.size()) : "unreadable")
+                << ",\"xciHeaderHex\":" << jsonQuoteUtf8(xciHeaderRead ? hexBytes(xciCardHeaderMagic.data(), xciCardHeaderMagic.size()) : "unreadable")
+                << ",\"assetStartOffset\":" << startOffset
+                << ",\"assetDeclaredLength\":" << rangeLength
                 << ",\"detail\":" << jsonQuoteUtf8(detail)
                 << ",\"validatedBy\":\"Rust\"}";
         return makeString(env, failure.str());

@@ -77,6 +77,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  @Volatile private var latestBuiltInElfLifecycleJson: String = ""
  @Volatile private var selectedPackageUri: Uri? = null
  @Volatile private var selectedPackageFormat: String = "unknown"
+ @Volatile private var latestPackageSelectionDiagnostic: JSONObject? = null
  private val packageSelectionGeneration=OperationGeneration()
  private val ncaDecryptRequestGeneration=OperationGeneration()
  @Volatile private var contentVerificationCancelFlag:AtomicBoolean?=null
@@ -557,6 +558,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val packageUri=if(skipSavedPackageForUnifiedRun)null else selectedPackageUri
   val keysUri=if(skipSavedKeysForUnifiedRun)null else selectedHeaderKeysUri
   val elfBytes=lastSelectedElfBytes
+  val packageSelectionDiagnostic=latestPackageSelectionDiagnostic?.let{JSONObject(it.toString())}
+   ?:JSONObject().put("attempted",false).put("validationAccepted",packageUri!=null)
+  val packageSelectionWasRejected=packageUri==null&&
+   packageSelectionDiagnostic.optBoolean("attempted")&&
+   packageSelectionDiagnostic.optBoolean("documentSelected")&&
+   !packageSelectionDiagnostic.optBoolean("validationAccepted")
+  if(packageSelectionWasRejected){
+   checks.add("NSP/XCI · selected document validation" to {
+    JSONObject(packageSelectionDiagnostic.toString()).put("ok",false).toString()
+   })
+  }
   if(packageUri!=null){
    checks.add("NSP/XCI · PFS0/HFS0 package inspection" to {
     contentResolver.openAssetFileDescriptor(packageUri,"r")?.use{descriptor->
@@ -771,7 +783,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     .put("appLargeMemoryClassMb",hostProfile.largeMemoryClassMb)
     .put("nativeLibraryLoaded",NativeVulkanProbe.isLoaded)
     .put("nativeLibraryLoadFailure",NativeVulkanProbe.loadFailure?:JSONObject.NULL)
-    .put("packageSelected",packageUri!=null).put("prodKeysSelected",keysUri!=null)
+    .put("packageSelected",packageUri!=null)
+    .put("packageSelectionAttempted",packageSelectionDiagnostic.optBoolean("attempted"))
+    .put("packageSelectionDiagnostic",packageSelectionDiagnostic)
+    .put("prodKeysSelected",keysUri!=null)
     .put("prodKeysSkippedForThisRun",skipSavedKeysForUnifiedRun).put("externalElfSelected",elfBytes!=null)
     .put("totalChecks",results.length()).put("checksAttempted",passed+failed)
     .put("passed",passed).put("failed",failed).put("blocked",blocked)
@@ -811,6 +826,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   skipSavedKeysForUnifiedRun=false
   skipSavedPackageForUnifiedRun=false
   lastSelectedElfBytes=null
+  latestPackageSelectionDiagnostic=JSONObject()
+   .put("attempted",false).put("pickerOpened",true).put("stage","packagePicker")
   unifiedInputStatus.text="Choose an NSP/XCI package first. Next you can select your own prod.keys and an optional homebrew ARM64 ELF."
   val picker=Intent(Intent.ACTION_OPEN_DOCUMENT).apply{
    addCategory(Intent.CATEGORY_OPENABLE)
@@ -4544,36 +4561,57 @@ private fun saveActivityLifecycleReport(){
  @Deprecated("Deprecated in Android API 30; retained for compatibility with the app's current Activity structure")
  override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
   super.onActivityResult(requestCode,resultCode,data)
-  if(requestCode==9061&&collectingUnifiedTestInputs&&resultCode!=RESULT_OK){
-   // Older app versions may have persisted a document without checking its
-   // NSP/XCI signature. Never reuse that URI when this run's picker is cancelled.
-   skipSavedPackageForUnifiedRun=true
-   collectingUnifiedTestInputs=false
-   unifiedInputStatus.text=if(selectedPackageUri!=null)
-    "Package selection cancelled · the previously saved package is not used for this run. Reselect it to validate the NSP/XCI signature with Rust."
-    else "Package selection cancelled · package-dependent checks will be skipped for this run."
+  if(requestCode==9061&&(resultCode!=RESULT_OK||data?.data==null)){
+   val cancelled=resultCode!=RESULT_OK
+   latestPackageSelectionDiagnostic=JSONObject()
+    .put("attempted",true).put("documentSelected",false).put("validationAccepted",false)
+    .put("cancelled",cancelled).put("stage","packagePicker")
+    .put("error",if(cancelled)"selectionCancelled" else "missingDocumentUri")
+    .put("detail",if(cancelled)"The Android document picker was cancelled before a package URI was returned."
+     else "The picker returned RESULT_OK without a document URI.")
+   if(collectingUnifiedTestInputs){
+    skipSavedPackageForUnifiedRun=true
+    skipSavedKeysForUnifiedRun=true
+    collectingUnifiedTestInputs=false
+    unifiedInputStatus.text=if(cancelled)
+     "Package selection cancelled · previous selection not reused; diagnostic saved for JSON export."
+     else "Package picker returned no document · package checks will be skipped."
+   }
    return
   }
   if(requestCode==9061&&resultCode==RESULT_OK&&data?.data!=null){
    val uri=data.data!!
    selectedPackageFormat="unknown"
+   var assetStartOffset:Long?=null
+   var assetDeclaredLength:Long?=null
+   val documentMimeType=try{contentResolver.getType(uri)}catch(_:Exception){null}
    val validation=try{
     contentResolver.openAssetFileDescriptor(uri,"r")?.use{descriptor->
+     assetStartOffset=descriptor.startOffset
+     assetDeclaredLength=descriptor.length
      JSONObject(NativeVulkanProbe.validateSwitchPackageFileDescriptor(
       descriptor.parcelFileDescriptor.fd, descriptor.startOffset, descriptor.length))
     }?:JSONObject().put("ok",false).put("stage","packageOpen").put("error","documentCouldNotBeOpened")
    }catch(error:Exception){
     JSONObject().put("ok",false).put("stage","packageInputValidation")
-     .put("error",error.message?:error.javaClass.simpleName)
+     .put("error","documentOpenException")
+     .put("exceptionClass",error.javaClass.name)
+     .put("detail","Android ContentResolver failed while opening the selected document.")
    }
+   latestPackageSelectionDiagnostic=JSONObject(validation.toString())
+    .put("attempted",true).put("documentSelected",true)
+    .put("validationAccepted",validation.optBoolean("ok"))
+    .put("documentMimeType",documentMimeType?:JSONObject.NULL)
+    .put("assetStartOffset",assetStartOffset?:JSONObject.NULL)
+    .put("assetDeclaredLength",assetDeclaredLength?:JSONObject.NULL)
    if(!validation.optBoolean("ok")){
     val detail=validation.optString("detail",validation.optString("error","unsupportedPackageFormat"))
     if(collectingUnifiedTestInputs){
      skipSavedPackageForUnifiedRun=true
      skipSavedKeysForUnifiedRun=true
      collectingUnifiedTestInputs=false
-     unifiedInputStatus.text="NSP/XCI selection rejected by Rust · "+detail+
-      ". No document was saved and package-dependent checks will be skipped for this run. Select a real .nsp or .xci before retrying."
+     unifiedInputStatus.text="NSP/XCI selection rejected · "+detail+
+      ". The rejection and observed signature bytes will be included in the exported JSON report; package checks will be skipped for this run."
     }else{
      packageSelectionStatus.text="Package selection rejected by Rust · "+detail+". No document was saved."
     }
@@ -4598,7 +4636,7 @@ private fun saveActivityLifecycleReport(){
    else prefs.edit().remove(PACKAGE_SELECTION_URI_KEY).apply()
    if(!persistentGrant)packageSelectionStatus.text="Package selected for this Activity session only. "
    if(collectingUnifiedTestInputs){
-    unifiedInputStatus.text="Package selected · "+selectedPackageFormat+" signature verified by Rust. Choose your own prod.keys next; cancel to skip header-decryption checks."
+    unifiedInputStatus.text="Package selected · "+selectedPackageFormat+" signature verified by Rust. The exported JSON will include the observed signature probes. Choose your own prod.keys next; cancel to skip header-decryption checks."
     launchUnifiedKeysPicker()
    }else{
     inspectSwitchPackageDocument(uri)
