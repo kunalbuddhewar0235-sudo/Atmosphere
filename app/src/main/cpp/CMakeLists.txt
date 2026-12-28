@@ -138,7 +138,8 @@ set_source_files_properties(exclusive_reservation_audit_jni.cpp a64_barrier_audi
 add_dependencies(peanuts_vulkan peanuts_rust_core_build)
 target_link_options(peanuts_vulkan PRIVATE
     "-Wl,-u,android_main"
-    "-Wl,-u,ANativeActivity_onCreate")
+    "-Wl,-u,ANativeActivity_onCreate"
+    "-Wl,-u,peanuts_android_native_activity_abi_version")
 target_link_libraries(peanuts_vulkan PRIVATE
     # The ELF adapter lives in this static archive and calls the Rust planner;
     # keep the Rust static library after it for deterministic archive resolution.
