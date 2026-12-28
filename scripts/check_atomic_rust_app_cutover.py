@@ -77,7 +77,7 @@ required_modules = (
     "android_saf.rs",
     "android_package_intent.rs",
     "android_hid.rs",
-    "android_host_profile.rs",
+    "android_title_session.rs",
 )
 for filename in required_modules:
     if not (core_src / filename).is_file():
