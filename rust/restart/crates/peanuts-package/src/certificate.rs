@@ -501,6 +501,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verifies_out_of_order_root_ca_xs_chain_and_resolves_ticket_issuer() {
+        use rsa::pkcs8::DecodePublicKey;
+
+        let chain_bytes = include_bytes!("../tests/fixtures/es_test_certificate_chain.bin");
+        let root_pem = include_str!("../tests/fixtures/es_test_root_public.pem");
+        let root_key = match PublicKey::from_public_key_pem(root_pem) {
+            Ok(key) => key,
+            Err(error) => panic!("test ES Root key failed to parse: {error:?}"),
+        };
+        let chain = match EsCertificateChain::parse(chain_bytes) {
+            Ok(chain) => chain,
+            Err(error) => panic!("valid out-of-order ES chain failed to parse: {error:?}"),
+        };
+
+        assert_eq!(chain.certificates().len(), 2);
+        assert_eq!(chain.certificates()[0].issuer(), "Root-CA00000003");
+        assert_eq!(chain.certificates()[0].subject(), "XS00000020");
+        assert_eq!(chain.certificates()[0].identity(), "Root-CA00000003-XS00000020");
+        assert_eq!(chain.certificates()[1].issuer(), "Root");
+        assert_eq!(chain.certificates()[1].subject(), "CA00000003");
+        assert!(chain.verify(&root_key).is_ok());
+        assert!(chain.ticket_signing_key(b"Root-CA00000003-XS00000020").is_ok());
+    }
+
+    #[test]
+    fn rejects_es_chain_when_a_signed_certificate_body_is_modified() {
+        use rsa::pkcs8::DecodePublicKey;
+
+        let mut chain_bytes =
+            include_bytes!("../tests/fixtures/es_test_certificate_chain.bin").to_vec();
+        // The XS certificate is first in this deliberately out-of-order chain.
+        let xs_body_start = 0x140usize;
+        chain_bytes[xs_body_start + 0x44] ^= 1;
+
+        let root_pem = include_str!("../tests/fixtures/es_test_root_public.pem");
+        let root_key = match PublicKey::from_public_key_pem(root_pem) {
+            Ok(key) => key,
+            Err(error) => panic!("test ES Root key failed to parse: {error:?}"),
+        };
+        let chain = match EsCertificateChain::parse(&chain_bytes) {
+            Ok(chain) => chain,
+            Err(error) => panic!("tampered chain should remain structurally parseable: {error:?}"),
+        };
+
+        assert_eq!(
+            chain.verify(&root_key),
+            Err(EsCertificateError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
     fn rejects_empty_and_truncated_certificate_chains() {
         assert_eq!(
             EsCertificateChain::parse(&[]).err(),

@@ -13,7 +13,7 @@ use zeroize::Zeroize;
 /// Maximum ticket size accepted by the bounded parser (16 MiB).
 pub const MAX_TICKET_BYTES: usize = 16 * 1024 * 1024;
 
-/// Fixed size of the Switch ticket body before optional section records.
+/// Fixed signed data-area size for a Switch ES ticket (including opaque trailing bytes).
 pub const TICKET_FIXED_BODY_BYTES: usize = 0x2c0;
 
 /// Supported Nintendo Switch ticket signature encodings.
@@ -185,8 +185,16 @@ impl<'a> Ticket<'a> {
             return Err(TicketError::Truncated);
         }
 
-        let raw_signature_type = read_u32_le(source, 0)?;
-        let signature_type = TicketSignatureType::from_raw(raw_signature_type)?;
+        let signature_header: [u8; 4] = source
+            .get(..4)
+            .ok_or(TicketError::Truncated)?
+            .try_into()
+            .map_err(|_| TicketError::Truncated)?;
+        let raw_signature_type_be = u32::from_be_bytes(signature_header);
+        let raw_signature_type_le = u32::from_le_bytes(signature_header);
+        let signature_type = TicketSignatureType::from_raw(raw_signature_type_be)
+            .or_else(|| TicketSignatureType::from_raw(raw_signature_type_le))
+            .ok_or(TicketError::UnsupportedSignatureType)?;
         let signature_end = 4usize
             .checked_add(signature_type.signature_len())
             .ok_or(TicketError::Truncated)?;
@@ -374,13 +382,6 @@ impl<'a> Ticket<'a> {
     }
 }
 
-fn read_u32_le(source: &[u8], offset: usize) -> Result<u32, TicketError> {
-    let end = offset.checked_add(4).ok_or(TicketError::Truncated)?;
-    let bytes = source.get(offset..end).ok_or(TicketError::Truncated)?;
-    let raw: [u8; 4] = bytes.try_into().map_err(|_| TicketError::Truncated)?;
-    Ok(u32::from_le_bytes(raw))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,6 +550,60 @@ DwIDAQAB
             altered_ticket.verify_signature(&public_key),
             Err(TicketError::SignatureVerificationFailed)
         );
+    }
+
+    #[test]
+    fn verifies_ticket_through_root_anchored_out_of_order_es_chain() {
+        use rsa::pkcs8::DecodePublicKey;
+
+        let chain_bytes = include_bytes!("../tests/fixtures/es_test_certificate_chain.bin");
+        let root_pem = include_str!("../tests/fixtures/es_test_root_public.pem");
+        let ticket_bytes = include_bytes!("../tests/fixtures/es_test_ticket.tik");
+
+        let root_key = match PublicKey::from_public_key_pem(root_pem) {
+            Ok(key) => key,
+            Err(error) => panic!("test ES Root key failed to parse: {error:?}"),
+        };
+        let chain = match EsCertificateChain::parse(chain_bytes) {
+            Ok(chain) => chain,
+            Err(error) => panic!("test ES chain failed to parse: {error:?}"),
+        };
+        let ticket = match Ticket::parse(ticket_bytes) {
+            Ok(ticket) => ticket,
+            Err(error) => panic!("test signed ticket failed to parse: {error:?}"),
+        };
+
+        assert_eq!(ticket.issuer(), b"Root-CA00000003-XS00000020");
+        assert!(ticket.verify_signature_with_certificate_chain(&chain, &root_key).is_ok());
+
+        let mut altered_ticket = ticket_bytes.to_vec();
+        altered_ticket[0x140 + 0x200] ^= 1;
+        let altered = match Ticket::parse(&altered_ticket) {
+            Ok(ticket) => ticket,
+            Err(error) => panic!("altered ticket should remain structurally valid: {error:?}"),
+        };
+        assert_eq!(
+            altered.verify_signature_with_certificate_chain(&chain, &root_key),
+            Err(TicketError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn accepts_both_big_and_little_endian_ticket_signature_identifiers() {
+        use rsa::pkcs8::DecodePublicKey;
+
+        let mut bytes = ticket_fixture();
+        bytes[..4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
+        let ticket = match Ticket::parse(&bytes) {
+            Ok(ticket) => ticket,
+            Err(error) => panic!("big-endian ticket signature identifier rejected: {error:?}"),
+        };
+        let public_key = match PublicKey::from_public_key_pem(TEST_PUBLIC_KEY_PEM) {
+            Ok(key) => key,
+            Err(error) => panic!("test ticket key failed to parse: {error:?}"),
+        };
+        assert_eq!(ticket.signature_type(), TicketSignatureType::Rsa2048Sha256);
+        assert!(ticket.verify_signature(&public_key).is_ok());
     }
 
     #[test]
