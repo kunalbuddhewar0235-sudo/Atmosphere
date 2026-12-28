@@ -81,7 +81,7 @@ jobs:
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/cmdline-tools/bin/sdkmanager"
           printf 'y\n%.0s' {1..100} > "$RUNNER_TEMP/android-sdk-licenses.txt"
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses < "$RUNNER_TEMP/android-sdk-licenses.txt" >/dev/null
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "ndk;27.2.12479018"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
@@ -89,3 +89,69 @@ jobs:
           cargo install cargo-ndk --version 3.3.0 --locked
       - name: Build Rust NativeActivity
         run: cargo ndk -t arm64-v8a --platform 28 build --release -p peanuts-restart-android-app
+      - name: Package and sign installable debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="$ANDROID_SDK_ROOT"
+          BUILD_TOOLS="$SDK_ROOT/build-tools/35.0.0"
+          ANDROID_JAR="$SDK_ROOT/platforms/android-35/android.jar"
+          NATIVE_LIB="$GITHUB_WORKSPACE/rust/restart/target/aarch64-linux-android/release/libpeanuts_restart_android.so"
+          APK_STAGE="$RUNNER_TEMP/peanuts-apk-stage"
+          APK_UNSIGNED="$RUNNER_TEMP/peanuts-atmosphere-unsigned.apk"
+          APK_ALIGNED="$RUNNER_TEMP/peanuts-atmosphere-aligned.apk"
+          APK_SIGNED="$RUNNER_TEMP/PeanutsAtmosphere-Rust-Dev.apk"
+          KEYSTORE="$RUNNER_TEMP/peanuts-debug.keystore"
+
+          test -f "$NATIVE_LIB"
+          test -f "$ANDROID_JAR"
+          test -x "$BUILD_TOOLS/aapt2"
+          test -x "$BUILD_TOOLS/zipalign"
+          test -x "$BUILD_TOOLS/apksigner"
+
+          "$BUILD_TOOLS/aapt2" link \
+            --manifest "$GITHUB_WORKSPACE/rust/restart/android/AndroidManifest.xml" \
+            -I "$ANDROID_JAR" \
+            --min-sdk-version 28 \
+            --target-sdk-version 35 \
+            --version-code 1 \
+            --version-name "0.1.0-rust-rewrite" \
+            -o "$APK_UNSIGNED"
+
+          mkdir -p "$APK_STAGE/lib/arm64-v8a"
+          cp "$NATIVE_LIB" "$APK_STAGE/lib/arm64-v8a/libpeanuts_restart_android.so"
+          cp "$APK_UNSIGNED" "$APK_STAGE/base.apk"
+          (
+            cd "$APK_STAGE"
+            zip -0 -q base.apk lib/arm64-v8a/libpeanuts_restart_android.so
+          )
+
+          "$BUILD_TOOLS/zipalign" -f -v 4 "$APK_STAGE/base.apk" "$APK_ALIGNED"
+
+          keytool -genkeypair -noprompt \
+            -keystore "$KEYSTORE" \
+            -storepass android \
+            -keypass android \
+            -alias androiddebugkey \
+            -dname "CN=Android Debug,O=Android,C=US" \
+            -keyalg RSA -keysize 2048 -validity 10000
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$APK_SIGNED" \
+            "$APK_ALIGNED"
+
+          "$BUILD_TOOLS/apksigner" verify --verbose "$APK_SIGNED"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK_SIGNED" | grep -F "package: name='com.peanuts.atmosphere'"
+          echo "Built signed debug APK: $APK_SIGNED"
+      - name: Upload installable debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-atmosphere-rust-rewrite-debug-apk
+          path: ${{ runner.temp }}/PeanutsAtmosphere-Rust-Dev.apk
+          if-no-files-found: error
+          retention-days: 14
