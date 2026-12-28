@@ -13,7 +13,7 @@ material only.
 
 - \`peanuts-memory\`: bounded guest mappings and lazy zero-filled pages.
 - \`peanuts-package\`: bounded, zero-copy PFS0/HFS0/XCI parsing and NCA2/NCA3
-  metadata decryption/validation.
+  metadata decryption/validation and CNMT parsing/content checks.
 - \`peanuts-cpu\`: fail-closed AArch64 interpreter foundation.
 - \`peanuts-runtime\`: explicit title-session lifecycle and memory ownership.
 - \`peanuts-restart-android-app\`: Rust NativeActivity entry point.
@@ -27,10 +27,17 @@ keeps section data borrowed from the source image. The Android target now
 cross-compiles the memory, package, CPU, and runtime crates as direct app
 dependencies, not just the NativeActivity shell.
 
-It does not yet verify either RSA header signature, decrypt the encrypted key
-area, decrypt AES-CTR/AES-CTR-Ex section payloads, implement BKTR/sparse section
-mapping, or parse CNMT. XTS itself does not authenticate data. Key files and
-firmware material are supplied by the user/runtime and are not checked in.
+It verifies the NCA fixed-key RSA-PSS header signature and the optional NPDM
+signature when the caller supplies the relevant public trust keys. The CNMT
+parser supports legacy and firmware-15+ PackagedContentInfo layouts and can
+verify its trailing SHA-256 digest and referenced-file hashes. These hashes are
+integrity checks, not publisher authentication by themselves.
+
+The encrypted NCA key area and AES-CTR/AES-CTR-Ex section payloads are not yet
+decrypted; BKTR/sparse section mapping and CNMT type-specific extended-data
+interpretation also remain unfinished. Header and NPDM trust keys, firmware
+keys, and all other user key material are supplied by the runtime and are not
+checked in.
 
 ## Build
 

@@ -6,7 +6,8 @@
 
 use aes::cipher::{consts::{U16, U32}, Array, KeyInit};
 use aes::Aes128;
-use sha2::{Digest, Sha256};
+use rsa::{PublicKey, sha2::Sha256};
+use sha2::Digest;
 use xts_mode::Xts128;
 
 /// NCA metadata header size, excluding the two 0x100-byte RSA signatures.
@@ -65,6 +66,10 @@ pub enum NcaError {
     InvalidHeaderKey,
     /// Integer conversion or offset arithmetic overflowed.
     ArithmeticOverflow,
+    /// A non-zero NPDM signature was present but no NPDM trust key was supplied.
+    MissingNpdmSignatureKey,
+    /// An NCA RSA-PSS header signature did not verify against the supplied trust key.
+    SignatureVerificationFailed,
 }
 
 /// Recognized NCA metadata generations.
@@ -154,6 +159,7 @@ pub struct NcaHeader {
     pub fixed_key_signature: [u8; 0x100],
     /// The NPDM-key signature, still requiring an NPDM trust/key path.
     pub npdm_key_signature: [u8; 0x100],
+    signed_header_bytes: [u8; 0x200],
     sections: [Option<NcaSection>; NCA_SECTION_COUNT],
     fs_headers: [[u8; NCA_SECTOR_BYTES]; NCA_SECTION_COUNT],
 }
@@ -334,6 +340,8 @@ impl NcaHeader {
         fixed_key_signature.copy_from_slice(&decrypted[..0x100]);
         let mut npdm_key_signature = [0u8; 0x100];
         npdm_key_signature.copy_from_slice(&decrypted[0x100..0x200]);
+        let mut signed_header_bytes = [0u8; 0x200];
+        signed_header_bytes.copy_from_slice(&decrypted[MAGIC_OFFSET..MAGIC_OFFSET + 0x200]);
 
         Ok(Self {
             version,
@@ -351,6 +359,7 @@ impl NcaHeader {
             encrypted_key_area,
             fixed_key_signature,
             npdm_key_signature,
+            signed_header_bytes,
             sections,
             fs_headers,
         })
@@ -374,6 +383,42 @@ impl NcaHeader {
     /// Returns true when the NCA carries a non-zero rights ID.
     pub fn has_rights_id(&self) -> bool {
         self.rights_id.iter().any(|byte| *byte != 0)
+    }
+
+    /// Returns true when the optional NPDM-key signature is present.
+    pub fn has_npdm_signature(&self) -> bool {
+        self.npdm_key_signature.iter().any(|byte| *byte != 0)
+    }
+
+    /// Verifies the fixed-key RSA-PSS signature using an externally supplied
+    /// trust key. The key is not embedded in this crate.
+    pub fn verify_fixed_key_signature(&self, key: &PublicKey) -> Result<(), NcaError> {
+        key.pss_verify::<Sha256>(&self.signed_header_bytes, &self.fixed_key_signature)
+            .map_err(|_| NcaError::SignatureVerificationFailed)
+    }
+
+    /// Verifies the optional NPDM-key RSA-PSS signature.
+    ///
+    /// A zero signature is valid for content that does not carry an NPDM
+    /// signature. A non-zero signature requires the ACID public key supplied
+    /// by the caller after parsing and validating the corresponding NPDM.
+    pub fn verify_npdm_signature(&self, key: Option<&PublicKey>) -> Result<(), NcaError> {
+        if !self.has_npdm_signature() {
+            return Ok(());
+        }
+        let key = key.ok_or(NcaError::MissingNpdmSignatureKey)?;
+        key.pss_verify::<Sha256>(&self.signed_header_bytes, &self.npdm_key_signature)
+            .map_err(|_| NcaError::SignatureVerificationFailed)
+    }
+
+    /// Verifies both available header signatures against caller-owned trust keys.
+    pub fn verify_signatures(
+        &self,
+        fixed_key: &PublicKey,
+        npdm_key: Option<&PublicKey>,
+    ) -> Result<(), NcaError> {
+        self.verify_fixed_key_signature(fixed_key)?;
+        self.verify_npdm_signature(npdm_key)
     }
 }
 
@@ -470,6 +515,66 @@ mod tests {
     use super::*;
 
     const TEST_KEY: [u8; 32] = [0x4d; 32];
+
+
+    const TEST_FIXED_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoMNP4NoyvFx1S3NA8i8K\nPz2G3ogrGLF91njIePjF/Y2Hlb+9KOtZ5IIgKu3Er9OGPgNaeuuY1nOramKFukdj\nH0kkLr81Q4EqXaP8SQ9y9IkmoR8quomjFE/pk8HDexOJE5uakK4wmFPM81PKpao7\nnkUxtQxsbXTyHetYIYAHE/WGy8UJM7SY0/dRaqntOoPDFlAahumiJ6evH+fqQUdf\nhTXlq8Vzdplh3QhC+9xKvG2IDnOIgQwSK7HF39v1V4Eb//Dunpn/tDhKmLiONN+I\nVkzHS92pl8fpSkY+Ez+Iy1LuItrJv0VEr4WPGkvJ0YUH8jelLI3/hFeGrz+UpIl7\nKwIDAQAB\n-----END PUBLIC KEY-----";
+    const TEST_FIXED_SIGNATURE: [u8; 256] = [128, 234, 59, 113, 232, 159, 21, 150, 110, 13, 180, 193, 11, 142, 117, 179, 241, 185, 90, 167, 16, 52, 221, 125, 68, 148, 107, 8, 88, 209, 116, 12, 37, 230, 252, 75, 33, 147, 191, 122, 99, 139, 3, 199, 189, 204, 105, 25, 117, 47, 63, 12, 153, 229, 80, 205, 216, 199, 21, 4, 182, 160, 248, 60, 100, 252, 186, 136, 119, 216, 224, 234, 164, 170, 94, 133, 6, 154, 18, 123, 73, 133, 36, 231, 209, 135, 155, 201, 79, 122, 38, 30, 14, 60, 46, 115, 248, 106, 182, 102, 50, 34, 251, 106, 197, 230, 120, 122, 131, 145, 75, 48, 122, 157, 182, 138, 32, 203, 62, 161, 254, 134, 219, 240, 239, 109, 238, 188, 242, 3, 123, 19, 145, 197, 188, 196, 192, 59, 117, 223, 197, 222, 42, 84, 235, 197, 72, 2, 30, 195, 165, 152, 33, 192, 197, 73, 134, 205, 119, 221, 114, 155, 57, 106, 220, 161, 230, 63, 177, 131, 165, 230, 37, 8, 38, 132, 100, 229, 119, 253, 51, 60, 100, 72, 66, 106, 157, 156, 91, 182, 186, 241, 132, 252, 241, 53, 153, 69, 20, 208, 105, 160, 229, 196, 49, 221, 155, 170, 9, 16, 110, 119, 42, 89, 138, 66, 99, 225, 63, 166, 113, 212, 113, 48, 212, 169, 23, 228, 36, 48, 235, 84, 201, 167, 32, 40, 129, 208, 110, 208, 48, 73, 21, 164, 20, 247, 148, 191, 21, 186, 143, 94, 30, 116, 22, 92];
+
+    #[test]
+    fn verifies_fixed_header_rsa_pss_signature_with_external_key() {
+        use rsa::pkcs8::DecodePublicKey;
+
+        let public_key = match rsa::PublicKey::from_public_key_pem(TEST_FIXED_KEY_PEM) {
+            Ok(key) => key,
+            Err(error) => panic!("test public key is invalid: {error:?}"),
+        };
+        let mut plaintext = build_decrypted_header(NcaVersion::Nca3);
+        plaintext[..0x100].copy_from_slice(&TEST_FIXED_SIGNATURE);
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext) {
+            Ok(header) => header,
+            Err(error) => panic!("signed NCA header fixture rejected: {error:?}"),
+        };
+        assert!(header.verify_fixed_key_signature(&public_key).is_ok());
+        assert!(header.verify_signatures(&public_key, None).is_ok());
+        assert!(!header.has_npdm_signature());
+    }
+
+    #[test]
+    fn rejects_modified_header_under_valid_rsa_pss_signature() {
+        use rsa::pkcs8::DecodePublicKey;
+
+        let public_key = match rsa::PublicKey::from_public_key_pem(TEST_FIXED_KEY_PEM) {
+            Ok(key) => key,
+            Err(error) => panic!("test public key is invalid: {error:?}"),
+        };
+        let mut plaintext = build_decrypted_header(NcaVersion::Nca3);
+        plaintext[..0x100].copy_from_slice(&TEST_FIXED_SIGNATURE);
+        plaintext[PROGRAM_ID_OFFSET] ^= 1;
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext) {
+            Ok(header) => header,
+            Err(error) => panic!("modified NCA header fixture rejected structurally: {error:?}"),
+        };
+        assert_eq!(
+            header.verify_fixed_key_signature(&public_key),
+            Err(NcaError::SignatureVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn requires_npdm_key_when_npdm_signature_is_present() {
+        let mut plaintext = build_decrypted_header(NcaVersion::Nca3);
+        plaintext[0x100] = 1;
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext) {
+            Ok(header) => header,
+            Err(error) => panic!("NPDM signature fixture rejected: {error:?}"),
+        };
+        assert!(header.has_npdm_signature());
+        assert_eq!(
+            header.verify_npdm_signature(None),
+            Err(NcaError::MissingNpdmSignatureKey)
+        );
+    }
+
 
     fn build_decrypted_header(version: NcaVersion) -> [u8; NCA_ENCRYPTED_HEADER_BYTES] {
         let mut bytes = [0u8; NCA_ENCRYPTED_HEADER_BYTES];
