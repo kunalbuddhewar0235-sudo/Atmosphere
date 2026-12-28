@@ -326,8 +326,8 @@ impl VulkanSurfaceContext {
 
         let instance = unsafe { entry.create_instance(&instance_info, None) }
             .map_err(|error| format!("Vulkan instance creation failed: {error:?}"))?;
-        let surface_loader = ash::khr::surface::Instance::load(&entry, &instance);
-        let android_surface_loader = ash::khr::android_surface::Instance::load(&entry, &instance);
+        let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
+        let android_surface_loader = ash::khr::android_surface::Instance::new(&entry, &instance);
         let mut context = Self {
             _entry: entry,
             instance,
@@ -562,8 +562,9 @@ pub fn android_main(app: android_activity::AndroidApp) {
                                     context.physical_device,
                                 ) {
                                     eprintln!(
-                                        "Vulkan presentation capability: device={device:?}, queue={queue}, format={:?}, mode={mode:?}",
-                                        format.format
+                                        "Vulkan presentation capability: device={device:?}, queue={queue}, format={}, mode={}",
+                                        format.format.as_raw(),
+                                        mode.as_raw()
                                     );
                                 }
                                 vulkan_surface = Some(context);
