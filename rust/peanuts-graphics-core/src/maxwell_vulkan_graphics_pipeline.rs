@@ -52,6 +52,10 @@ pub const DRAW_STAGING_ALIGNMENT_BYTES: u64 = 16;
 pub const MAX_CACHED_GRAPHICS_PIPELINES: usize = 64;
 /// Upper bound on cached translated guest `VkShaderModule`s per device.
 pub const MAX_CACHED_GUEST_SHADER_MODULES: usize = 128;
+/// Bounded descriptor-set capacity for at most 1,024 UBO-using guest draws per frame.
+pub const MAX_GUEST_CBUF_DESCRIPTOR_SETS_PER_FRAME: u32 = 2_048;
+pub const MAX_GUEST_CBUF_DESCRIPTORS_PER_FRAME: u32 =
+    MAX_GUEST_CBUF_DESCRIPTOR_SETS_PER_FRAME * 18;
 
 fn try_reserve_cache_slot_with<K: Eq + Hash, V>(
     cache: &mut HashMap<K, V>,
@@ -100,6 +104,8 @@ pub struct GraphicsDeviceLimits {
     pub supports_triangle_fan: bool,
     pub min_uniform_buffer_offset_alignment: u64,
     pub max_uniform_buffer_range: u64,
+    pub max_per_stage_descriptor_uniform_buffers: u32,
+    pub max_descriptor_set_uniform_buffers: u32,
 }
 
 impl GraphicsDeviceLimits {
@@ -118,6 +124,8 @@ impl GraphicsDeviceLimits {
             supports_triangle_fan: true,
             min_uniform_buffer_offset_alignment: 256,
             max_uniform_buffer_range: 16 * 1024,
+            max_per_stage_descriptor_uniform_buffers: 12,
+            max_descriptor_set_uniform_buffers: 16,
         }
     }
 
@@ -139,6 +147,8 @@ impl GraphicsDeviceLimits {
             supports_triangle_fan,
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment.max(1),
             max_uniform_buffer_range: u64::from(limits.max_uniform_buffer_range),
+            max_per_stage_descriptor_uniform_buffers: limits.max_per_stage_descriptor_uniform_buffers,
+            max_descriptor_set_uniform_buffers: limits.max_descriptor_set_uniform_buffers,
         }
     }
 }
