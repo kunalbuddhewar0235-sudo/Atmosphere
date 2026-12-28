@@ -420,9 +420,12 @@ impl<'a> Ticket<'a> {
             .verify_with_trust_anchor(root_trust_anchor)
             .map_err(TicketError::CertificateChainVerificationFailed)?;
         let signing_key = certificate_chain
-            .ticket_signing_key(self.issuer())
+            .ticket_verification_key(self.issuer())
             .map_err(TicketError::CertificateChainVerificationFailed)?;
-        self.verify_signature(signing_key)
+        match signing_key {
+            EsTicketSigningKey::Rsa(key) => self.verify_signature(key),
+            EsTicketSigningKey::Ecdsa233(key) => self.verify_ecdsa_signature(key),
+        }
     }
 
     /// Verifies ECDSA-233/SHA-1 or ECDSA-233/SHA-256 ticket signatures.
@@ -744,6 +747,129 @@ DwIDAQAB
             altered_ticket.verify_signature(&public_key),
             Err(TicketError::SignatureVerificationFailed)
         );
+    }
+
+    fn make_ecdsa_es_certificate_chain(
+        root_private_key: &rsa::PrivateKey,
+        ticket_private_key: &purecrypto::ec::binary::BinaryPrivateKey,
+    ) -> Vec<u8> {
+        use rsa::{Pkcs1v15Sign, sha2::{Digest as _, Sha256}};
+        let public_key = ticket_private_key.public_key();
+        let sec1 = public_key.to_sec1(false);
+        assert_eq!(sec1.len(), 0x3d);
+
+        let mut body = vec![0u8; 0x100];
+        let issuer = b"Root";
+        body[..issuer.len()].copy_from_slice(issuer);
+        body[0x40..0x44].copy_from_slice(&2u32.to_be_bytes());
+        let subject = b"XS00000020";
+        body[0x44..0x44 + subject.len()].copy_from_slice(subject);
+        body[0x84..0x88].copy_from_slice(&1u32.to_be_bytes());
+        body[0x88..0x88 + 0x1e].copy_from_slice(&sec1[1..0x1f]);
+        body[0x88 + 0x1e..0x88 + 0x3c].copy_from_slice(&sec1[0x1f..]);
+
+        let digest = Sha256::digest(&body);
+        let signature = match root_private_key.sign(
+            Pkcs1v15Sign::new::<Sha256>(),
+            &digest,
+        ) {
+            Ok(signature) => signature,
+            Err(error) => panic!("test ES Root certificate signature failed: {error:?}"),
+        };
+        assert_eq!(signature.len(), 0x100);
+
+        let mut chain = vec![0u8; 0x140 + body.len()];
+        chain[..4].copy_from_slice(&0x0001_0004u32.to_be_bytes());
+        chain[4..4 + 0x100].copy_from_slice(&signature);
+        chain[0x140..].copy_from_slice(&body);
+        chain
+    }
+
+    fn ecdsa_ticket_fixture(
+        issuer: &[u8],
+        private_key: &purecrypto::ec::binary::BinaryPrivateKey,
+        signature_id: u32,
+        sha1: bool,
+    ) -> Vec<u8> {
+        let common = ticket_fixture();
+        let body_start = 0x140usize;
+        let body_end = body_start + TICKET_FIXED_BODY_BYTES;
+        let mut body = common[body_start..body_end].to_vec();
+        body[..0x40].fill(0);
+        body[..issuer.len()].copy_from_slice(issuer);
+
+        let signature = if sha1 {
+            match private_key.sign::<PureSha1>(&body) {
+                Ok(signature) => signature.to_bytes(),
+                Err(error) => panic!("test ECDSA/SHA-1 ticket signature failed: {error:?}"),
+            }
+        } else {
+            match private_key.sign::<PureSha256>(&body) {
+                Ok(signature) => signature.to_bytes(),
+                Err(error) => panic!("test ECDSA/SHA-256 ticket signature failed: {error:?}"),
+            }
+        };
+        assert_eq!(signature.len(), 0x3c);
+
+        let mut ticket = vec![0u8; 0x80 + TICKET_FIXED_BODY_BYTES];
+        ticket[..4].copy_from_slice(&signature_id.to_be_bytes());
+        ticket[4..4 + 0x3c].copy_from_slice(&signature);
+        ticket[0x80..].copy_from_slice(&body);
+        ticket
+    }
+
+    #[test]
+    fn verifies_root_signed_ecdsa_issuer_certificate_and_ecdsa_ticket() {
+        use purecrypto::ec::binary::{BinaryCurveId, BinaryPrivateKey};
+        use rsa::pkcs8::DecodePrivateKey;
+
+        let root_private_pem =
+            include_str!("../tests/fixtures/personalized_test_private.pem");
+        let root_private = match rsa::PrivateKey::from_pkcs8_pem(root_private_pem) {
+            Ok(key) => key,
+            Err(error) => panic!("test RSA Root private key failed to parse: {error:?}"),
+        };
+        let root_public = root_private.to_public_key();
+        let ticket_private = match BinaryPrivateKey::from_bytes(BinaryCurveId::Sect233r1, &[1]) {
+            Ok(key) => key,
+            Err(error) => panic!("test sect233r1 key failed to parse: {error:?}"),
+        };
+
+        let chain_bytes = make_ecdsa_es_certificate_chain(&root_private, &ticket_private);
+        let chain = match EsCertificateChain::parse(&chain_bytes) {
+            Ok(chain) => chain,
+            Err(error) => panic!("valid ECDSA ES certificate failed to parse: {error:?}"),
+        };
+        assert!(chain.verify(&root_public).is_ok());
+        assert!(matches!(
+            chain.ticket_verification_key(b"Root-XS00000020"),
+            Ok(EsTicketSigningKey::Ecdsa233(_))
+        ));
+
+        for (signature_id, sha1) in [(0x0001_0002u32, true), (0x0001_0005u32, false)] {
+            let ticket_bytes = ecdsa_ticket_fixture(
+                b"Root-XS00000020",
+                &ticket_private,
+                signature_id,
+                sha1,
+            );
+            let ticket = match Ticket::parse(&ticket_bytes) {
+                Ok(ticket) => ticket,
+                Err(error) => panic!("valid ECDSA ticket failed to parse: {error:?}"),
+            };
+            assert!(ticket.verify_signature_with_certificate_chain(&chain, &root_public).is_ok());
+
+            let mut altered = ticket_bytes;
+            altered[0x80 + 0x170] ^= 1;
+            let altered_ticket = match Ticket::parse(&altered) {
+                Ok(ticket) => ticket,
+                Err(error) => panic!("altered ECDSA ticket failed to parse: {error:?}"),
+            };
+            assert_eq!(
+                altered_ticket.verify_signature_with_certificate_chain(&chain, &root_public),
+                Err(TicketError::SignatureVerificationFailed)
+            );
+        }
     }
 
     #[test]

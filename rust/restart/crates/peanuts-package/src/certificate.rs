@@ -124,6 +124,8 @@ pub enum EsCertificateError {
     MissingIssuer,
     /// A certificate signature did not verify against its issuer key.
     SignatureVerificationFailed,
+    /// The issuer public-key type is incompatible with the signature algorithm.
+    IssuerKeyTypeMismatch,
     /// A signature uses ECDSA, which this verifier does not yet implement.
     UnsupportedSignatureAlgorithm,
     /// A ticket issuer did not exactly match a certificate identity.
@@ -679,6 +681,38 @@ fn read_u32_be(source: &[u8], offset: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifies_binary_sect233r1_ecdsa_sha1_and_sha256() {
+        use purecrypto::ec::binary::BinaryPrivateKey;
+
+        let private_key = match BinaryPrivateKey::from_bytes(BinaryCurveId::Sect233r1, &[1]) {
+            Ok(key) => key,
+            Err(error) => panic!("sect233r1 private test scalar rejected: {error:?}"),
+        };
+        let public_key = private_key.public_key();
+
+        let message = b"Switch ES sect233r1 ECDSA signature fixture";
+        let sha1_signature = match private_key.sign::<PureSha1>(message) {
+            Ok(signature) => signature,
+            Err(error) => panic!("sect233r1 SHA-1 signature failed: {error:?}"),
+        };
+        assert!(verify_ecdsa233_sha1(&public_key, message, &sha1_signature.to_bytes()).is_ok());
+
+        let sha256_signature = match private_key.sign::<PureSha256>(message) {
+            Ok(signature) => signature,
+            Err(error) => panic!("sect233r1 SHA-256 signature failed: {error:?}"),
+        };
+        let mut raw = sha256_signature.to_bytes();
+        assert!(verify_ecdsa233_sha256(&public_key, message, &raw).is_ok());
+        if let Some(last) = raw.last_mut() {
+            *last ^= 1;
+        }
+        assert_eq!(
+            verify_ecdsa233_sha256(&public_key, message, &raw),
+            Err(EsCertificateError::SignatureVerificationFailed)
+        );
+    }
 
     #[test]
     fn verifies_out_of_order_root_ca_xs_chain_and_resolves_ticket_issuer() {
