@@ -432,11 +432,14 @@ impl NcaHeader {
         }
 
         let cipher = Aes128::new(&Array::<u8, U16>(*key_area_encryption_key));
-        let mut keys = self.encrypted_key_area;
-        for slot in 0..4 {
-            let mut block = Array::<u8, U16>(keys[slot]);
+        let mut keys = [[0u8; 16]; 4];
+        for (slot, key) in keys.iter_mut().enumerate() {
+            let start = slot * 16;
+            let end = start + 16;
+            let mut block = Array::<u8, U16>([0u8; 16]);
+            block.copy_from_slice(&self.encrypted_key_area[start..end]);
             cipher.decrypt_block(&mut block);
-            keys[slot].copy_from_slice(&block);
+            key.copy_from_slice(&block);
         }
         Ok(NcaKeyArea { keys })
     }
