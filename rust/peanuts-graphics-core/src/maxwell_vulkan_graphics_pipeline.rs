@@ -200,12 +200,6 @@ pub struct StagedGraphicsDrawBatch {
 /// vertex, index, or constant-buffer range. The handle remains valid only while
 /// the owning GPU memory manager allocation is pinned by the associated submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[derive(Clone, Copy, Debug)]
-struct GuestUniformBufferDescriptorBinding {
-    binding: u32,
-    buffer_info: vk::DescriptorBufferInfo,
-}
-
 pub struct NativeGpuBufferBinding {
     /// Generation-safe native backing identity retained by the GPU memory manager.
     pub allocation: GpuAllocationIdentity,
@@ -215,6 +209,12 @@ pub struct NativeGpuBufferBinding {
     pub buffer: vk::Buffer,
     pub buffer_offset: u64,
     pub backing_byte_len: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GuestUniformBufferDescriptorBinding {
+    binding: u32,
+    buffer_info: vk::DescriptorBufferInfo,
 }
 
 impl NativeGpuBufferBinding {
