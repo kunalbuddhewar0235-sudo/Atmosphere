@@ -4,10 +4,11 @@
 //! authenticity. AES-XTS decrypts the metadata but does not authenticate it;
 //! RSA signature verification and section-data decryption are separate stages.
 
-use aes::cipher::{consts::{U16, U32}, Array, KeyInit};
+use aes::cipher::{BlockDecrypt, consts::{U16, U32}, Array, KeyInit};
 use aes::Aes128;
 use rsa::{PublicKey, sha2::Sha256 as RsaSha256};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 use xts_mode::Xts128;
 
 /// NCA metadata header size, excluding the two 0x100-byte RSA signatures.
@@ -68,6 +69,8 @@ pub enum NcaError {
     ArithmeticOverflow,
     /// A non-zero NPDM signature was present but no NPDM trust key was supplied.
     MissingNpdmSignatureKey,
+    /// A rights-ID NCA requires its title key instead of the encrypted key area.
+    RightsIdRequiresTitleKey,
     /// An NCA RSA-PSS header signature did not verify against the supplied trust key.
     SignatureVerificationFailed,
 }
@@ -124,6 +127,34 @@ pub struct NcaSection {
     pub entry: NcaSectionEntry,
     /// Decrypted filesystem metadata.
     pub fs_header: NcaFsHeader,
+}
+
+/// Four content-encryption keys decrypted from an NCA key area.
+///
+/// Key material is zeroized when the value is dropped. Do not log or persist
+/// this type. The caller remains responsible for supplying the correct
+/// firmware-derived key-area encryption key for this NCA's key generation
+/// and key-area index.
+pub struct NcaKeyArea {
+    keys: [[u8; 16]; 4],
+}
+
+impl NcaKeyArea {
+    /// Returns one of the four decrypted 128-bit key slots.
+    pub fn key(&self, index: usize) -> Option<&[u8; 16]> {
+        self.keys.get(index)
+    }
+
+    /// Returns all four decrypted key slots by shared reference.
+    pub const fn keys(&self) -> &[[u8; 16]; 4] {
+        &self.keys
+    }
+}
+
+impl Drop for NcaKeyArea {
+    fn drop(&mut self) {
+        self.keys.zeroize();
+    }
 }
 
 /// Decrypted, structurally validated NCA header metadata.
@@ -385,6 +416,31 @@ impl NcaHeader {
         self.rights_id.iter().any(|byte| *byte != 0)
     }
 
+    /// Decrypts the four 16-byte key slots using a caller-derived AES-128
+    /// key-area encryption key (KAEK).
+    ///
+    /// The NCA stores the 0x40-byte key area encrypted with AES-128-ECB,
+    /// without padding. KAEK selection/derivation depends on firmware key
+    /// generation and key-area index and must be performed by the caller.
+    /// Rights-ID NCAs use title-key crypto instead of this key-area path.
+    pub fn decrypt_key_area(
+        &self,
+        key_area_encryption_key: &[u8; 16],
+    ) -> Result<NcaKeyArea, NcaError> {
+        if self.has_rights_id() {
+            return Err(NcaError::RightsIdRequiresTitleKey);
+        }
+
+        let cipher = Aes128::new(&Array::<u8, U16>(*key_area_encryption_key));
+        let mut keys = self.encrypted_key_area;
+        for slot in 0..4 {
+            let mut block = Array::<u8, U16>(keys[slot]);
+            cipher.decrypt_block(&mut block);
+            keys[slot].copy_from_slice(&block);
+        }
+        Ok(NcaKeyArea { keys })
+    }
+
     /// Returns true when the optional NPDM-key signature is present.
     pub fn has_npdm_signature(&self) -> bool {
         self.npdm_key_signature.iter().any(|byte| *byte != 0)
@@ -448,6 +504,14 @@ impl<'a> NcaArchive<'a> {
     /// Returns validated NCA metadata.
     pub const fn header(&self) -> &NcaHeader {
         &self.header
+    }
+
+    /// Decrypts this archive's key area with a caller-derived KAEK.
+    pub fn decrypt_key_area(
+        &self,
+        key_area_encryption_key: &[u8; 16],
+    ) -> Result<NcaKeyArea, NcaError> {
+        self.header.decrypt_key_area(key_area_encryption_key)
     }
 
     /// Returns a borrowed byte view of a validated section.
@@ -658,6 +722,53 @@ mod tests {
         let mut file = vec![0u8; 0x2000];
         file[..NCA_ENCRYPTED_HEADER_BYTES].copy_from_slice(&encrypted);
         file
+    }
+
+
+    #[test]
+    fn decrypts_four_nca_key_area_blocks_with_aes128_ecb() {
+        let mut plaintext_header = build_decrypted_header(NcaVersion::Nca3);
+        let key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+        ];
+        let plaintext_block = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+            0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+        ];
+        let ciphertext_block = [
+            0x3a, 0xd7, 0x7b, 0xb4, 0x0d, 0x7a, 0x36, 0x60,
+            0xa8, 0x9e, 0xca, 0xf3, 0x24, 0x66, 0xef, 0x97,
+        ];
+        for slot in 0..4 {
+            let start = ENCRYPTED_KEY_AREA_OFFSET + slot * 16;
+            plaintext_header[start..start + 16].copy_from_slice(&ciphertext_block);
+        }
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("valid key-area fixture rejected: {error:?}"),
+        };
+        let keys = match header.decrypt_key_area(&key) {
+            Ok(keys) => keys,
+            Err(error) => panic!("valid key area could not be decrypted: {error:?}"),
+        };
+        for slot in 0..4 {
+            assert_eq!(keys.key(slot), Some(&plaintext_block));
+        }
+    }
+
+    #[test]
+    fn refuses_key_area_decryption_for_rights_id_ncas() {
+        let mut plaintext_header = build_decrypted_header(NcaVersion::Nca3);
+        plaintext_header[RIGHTS_ID_OFFSET] = 1;
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("rights-ID fixture rejected: {error:?}"),
+        };
+        assert_eq!(
+            header.decrypt_key_area(&[0x42; 16]).err(),
+            Some(NcaError::RightsIdRequiresTitleKey)
+        );
     }
 
     #[test]

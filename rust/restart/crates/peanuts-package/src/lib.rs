@@ -9,7 +9,8 @@ pub use cnmt::{
 mod nca;
 pub use nca::{
     NCA_ENCRYPTED_HEADER_BYTES, NCA_HEADER_BYTES, NCA_SECTOR_BYTES, NCA_SECTION_COUNT,
-    NcaArchive, NcaError, NcaFsHeader, NcaHeader, NcaSection, NcaSectionEntry, NcaVersion,
+    NcaArchive, NcaError, NcaFsHeader, NcaHeader, NcaKeyArea, NcaSection, NcaSectionEntry,
+    NcaVersion,
 };
 
 use sha2::{Digest, Sha256};

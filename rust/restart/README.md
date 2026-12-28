@@ -33,9 +33,11 @@ parser supports legacy and firmware-15+ PackagedContentInfo layouts and can
 verify its trailing SHA-256 digest and referenced-file hashes. These hashes are
 integrity checks, not publisher authentication by themselves.
 
-The encrypted NCA key area and AES-CTR/AES-CTR-Ex section payloads are not yet
-decrypted; BKTR/sparse section mapping and CNMT type-specific extended-data
-interpretation also remain unfinished. Header and NPDM trust keys, firmware
+The 0x40-byte NCA key area can now be decrypted with a caller-supplied,
+firmware-derived 16-byte KAEK using AES-128-ECB. KAEK selection/derivation and
+rights-ID title-key resolution remain caller responsibilities. AES-CTR/
+AES-CTR-Ex section payload decryption, BKTR/sparse section mapping, and CNMT
+type-specific extended-data interpretation remain unfinished. Header and NPDM trust keys, firmware
 keys, and all other user key material are supplied by the runtime and are not
 checked in.
 
