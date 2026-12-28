@@ -5,6 +5,7 @@
 //! the certificate chain and then supply the selected ticket signing public key.
 //! No Nintendo root or ticket certificate is embedded here.
 
+use crate::certificate::{EsCertificateChain, EsCertificateError};
 use crate::nca::{NcaContentKey, NcaError, NcaHeader};
 use rsa::{Pkcs1v15Sign, PublicKey, sha2::{Digest as _, Sha256 as RsaSha256}};
 use zeroize::Zeroize;
@@ -75,7 +76,7 @@ impl TicketSignatureType {
 pub enum TicketTitleKeyType {
     /// A common title key encrypted with the firmware titlekek.
     Common,
-    /// A console-personalized RSA-2048 title-key block requiring the device-specific private key.
+    /// A console-personalized RSA-2048 OAEP/SHA-256 title-key block requiring the device key.
     Personalized,
 }
 
@@ -106,6 +107,8 @@ pub enum TicketError {
     RightsIdMismatch,
     /// This ticket uses a personalized title-key block, not a common key.
     PersonalizedTitleKeyUnsupported,
+    /// The certificate chain did not validate to the caller-supplied Root key.
+    CertificateChainVerificationFailed(EsCertificateError),
     /// The NCA header rejected the title-key decryption request.
     NcaKeyDecryptionFailed(NcaError),
 }
@@ -312,6 +315,24 @@ impl<'a> Ticket<'a> {
             _ => return Err(TicketError::UnsupportedSignatureAlgorithm),
         };
         verification.map_err(|_| TicketError::SignatureVerificationFailed)
+    }
+
+    /// Verifies this ticket using an ES certificate chain anchored by a caller-supplied Root key.
+    ///
+    /// The chain is validated first, then the exact issuer identity in the ticket
+    /// is resolved to its certificate public key. No trust anchor is embedded.
+    pub fn verify_signature_with_certificate_chain(
+        &self,
+        certificate_chain: &EsCertificateChain<'_>,
+        root_public_key: &PublicKey,
+    ) -> Result<(), TicketError> {
+        certificate_chain
+            .verify(root_public_key)
+            .map_err(TicketError::CertificateChainVerificationFailed)?;
+        let signing_key = certificate_chain
+            .ticket_signing_key(self.issuer())
+            .map_err(TicketError::CertificateChainVerificationFailed)?;
+        self.verify_signature(signing_key)
     }
 
     /// Decrypts a common ticket title key after checking both the NCA Rights ID

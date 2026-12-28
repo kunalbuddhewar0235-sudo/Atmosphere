@@ -494,3 +494,28 @@ fn read_u32_be(source: &[u8], offset: usize) -> Option<u32> {
     let raw: [u8; 4] = bytes.try_into().ok()?;
     Some(u32::from_be_bytes(raw))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_and_truncated_certificate_chains() {
+        assert_eq!(
+            EsCertificateChain::parse(&[]).err(),
+            Some(EsCertificateError::EmptyChain)
+        );
+        assert_eq!(
+            EsCertificateChain::parse(&[0u8; 3]).err(),
+            Some(EsCertificateError::InvalidSignatureBlock)
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_signature_identifiers() {
+        assert_eq!(
+            EsCertificateChain::parse(&[0xff, 0xff, 0xff, 0xff]).err(),
+            Some(EsCertificateError::InvalidSignatureBlock)
+        );
+    }
+}
