@@ -5,6 +5,8 @@ on:
       - rust/atomic-android-app-cutover
     paths:
       - scripts/check_atomic_rust_app_cutover.py
+      - scripts/atomic_rust_app_cutover_rules.py
+      - scripts/tests/test_atomic_rust_app_cutover_rules.py
       - .github/workflows/rust-atomic-cutover-syntax.yml
   workflow_dispatch:
 permissions:
@@ -15,5 +17,15 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Compile acceptance gate
-        run: python3 -m py_compile scripts/check_atomic_rust_app_cutover.py
+      - name: Compile cutover validator and shared rules
+        run: |
+          python3 -m py_compile \
+            scripts/atomic_rust_app_cutover_rules.py \
+            scripts/check_atomic_rust_app_cutover.py \
+            scripts/tests/test_atomic_rust_app_cutover_rules.py
+
+      - name: Run no-JNI regex regression tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+
+      - name: Execute atomic Rust cutover acceptance gate
+        run: python3 scripts/check_atomic_rust_app_cutover.py
