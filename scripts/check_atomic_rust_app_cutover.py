@@ -107,9 +107,9 @@ for filename, (description, visibility) in required_modules.items():
     if not module_path.is_file():
         fail(f"{description} is missing: rust/peanuts-graphics-core/src/{filename}")
     declaration = (
-        rf"(?m)^\\s*mod {re.escape(module_name)};\\s*$"
+        rf"(?m)^\s*mod {re.escape(module_name)};\s*$"
         if visibility == "private"
-        else rf"(?m)^\\s*pub mod {re.escape(module_name)};\\s*$"
+        else rf"(?m)^\s*pub mod {re.escape(module_name)};\s*$"
     )
     if not re.search(declaration, core_lib_text):
         fail(f"{description} exists but is not part of the compiled Rust core")
