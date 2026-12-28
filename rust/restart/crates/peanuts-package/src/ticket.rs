@@ -914,7 +914,11 @@ DwIDAQAB
         if decoded.try_reserve_exact(bytes.len() / 2).is_err() {
             panic!("fixture hex allocation failed");
         }
-        for pair in bytes.chunks_exact(2) {
+        let (pairs, remainder) = bytes.as_chunks::<2>();
+        if !remainder.is_empty() {
+            panic!("fixture hex has an incomplete byte");
+        }
+        for pair in pairs {
             let high = match hex_digit(pair[0]) {
                 Some(value) => value,
                 None => panic!("fixture hex contains an invalid digit"),
