@@ -1570,12 +1570,13 @@ pub(crate) mod tests {
             NVGPU_AS_IOCTL_BIND_CHANNEL, NVGPU_AS_IOCTL_MAP_BUFFER_EX,
             NVGPU_GPFIFO_ENTRY_SIZE_SHIFT,
             NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
-            NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, NVMAP_ALLOC_FLAG_READ_WRITE,
+            NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, NVGPU_KICKOFF_PB_FLAGS_FENCE_INCR,
+            NVGPU_KICKOFF_PB_FLAGS_HW_FORMAT, NVMAP_ALLOC_FLAG_READ_WRITE,
             NVMAP_ALLOC_FLAG_WAS_UNCACHED, NVMAP_IOC_ALLOC, NVMAP_IOC_CREATE,
         };
         use crate::nvhost_syncpoint::{
             NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT,
-            NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT, NVHOST_IOCTL_CTRL_SYNCPT_READ,
+            NVHOST_IOCTL_CTRL_SYNCPT_READ,
             NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX, NVHOST_IOCTL_CTRL_SYNCPT_WAIT,
         };
 
@@ -1698,10 +1699,11 @@ pub(crate) mod tests {
         inline_entry[0..4].copy_from_slice(&entry0.to_le_bytes());
         inline_entry[4..8].copy_from_slice(&entry1.to_le_bytes());
 
-        // Unsupported HW_FORMAT flag must still fail closed.
+        // Unknown flags outside both libnx KickoffPB and SUBMIT_GPFIFO2
+        // flag sets must still fail closed without publishing a submission.
         let mut bad_hdr = [0u8; 24];
         bad_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-        bad_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT.to_le_bytes());
+        bad_hdr[12..16].copy_from_slice(&(1u32 << 5).to_le_bytes());
         assert_eq!(
             runtime.nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &bad_hdr, &inline_entry).unwrap().result,
             NvResultCode::NotSupported
@@ -1770,6 +1772,50 @@ pub(crate) mod tests {
         assert_eq!(waitex_reply.result, NvResultCode::Success);
         assert_eq!(u32::from_le_bytes(waitex_reply.output[12..16].try_into().unwrap()), 1);
         assert!(runtime.drain_and_stage_pending_maxwell_draws(&limits).unwrap().is_none());
+
+        // libnx KickoffPB encodes fence.value as an increment count, not an
+        // absolute threshold. Two increments must reserve thresholds 2 and 3
+        // for this one submission and retire together only after completion.
+        let mut kickoff_hdr = [0u8; 24];
+        kickoff_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        kickoff_hdr[12..16].copy_from_slice(&(
+            NVGPU_KICKOFF_PB_FLAGS_HW_FORMAT | NVGPU_KICKOFF_PB_FLAGS_FENCE_INCR
+        ).to_le_bytes());
+        kickoff_hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+        kickoff_hdr[20..24].copy_from_slice(&2u32.to_le_bytes());
+        let kickoff_reply = runtime
+            .nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &kickoff_hdr, &inline_entry)
+            .unwrap();
+        assert_eq!(kickoff_reply.result, NvResultCode::Success);
+        assert_eq!(
+            (
+                u32::from_le_bytes(kickoff_reply.output[16..20].try_into().unwrap()),
+                u32::from_le_bytes(kickoff_reply.output[20..24].try_into().unwrap()),
+            ),
+            (0, 3)
+        );
+        assert_eq!(runtime.nvdrv_syncpoint_read_max(0).unwrap(), 3);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        let kickoff_staged = runtime
+            .drain_and_stage_pending_maxwell_draws(&limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kickoff_staged.submission_ids.len(), 1);
+        assert_eq!(kickoff_staged.batch.draws.len(), 1);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        let retired = runtime.complete_gpu_submissions(&kickoff_staged.submission_ids).unwrap();
+        assert_eq!(retired, vec![
+            NvHostFence { id: 0, value: 2 },
+            NvHostFence { id: 0, value: 3 },
+        ]);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 3);
+        let mut kickoff_wait = [0u8; 12];
+        kickoff_wait[0..4].copy_from_slice(&0u32.to_le_bytes());
+        kickoff_wait[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            runtime.nvdrv_ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAIT, &kickoff_wait).unwrap().result,
+            NvResultCode::Success
+        );
 
         runtime.stop_and_release().unwrap();
     }
