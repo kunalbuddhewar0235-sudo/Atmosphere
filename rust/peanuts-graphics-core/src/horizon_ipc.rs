@@ -206,6 +206,9 @@ pub struct GuestIpcRuntime {
     nvdrv: NvDrvManager,
     /// Copy-handle alias retained by INvDrvServices::Initialize until NvDrv teardown.
     nvdrv_transfer_memory_handle: Option<u32>,
+    /// Hidden writable/readable endpoints for NvDrv's GPU error notifier event.
+    /// The readable endpoint is duplicated to the guest by QueryEvent.
+    nvdrv_gpu_error_event_handles: Option<(u32, u32)>,
     hid_shared_memory: Option<HidSharedMemory>,
     hid_shared_memory_object_id: u64,
     touch_active: bool,
@@ -229,6 +232,7 @@ impl GuestIpcRuntime {
             next_object_id: 1,
             nvdrv: NvDrvManager::new(),
             nvdrv_transfer_memory_handle: None,
+            nvdrv_gpu_error_event_handles: None,
             hid_shared_memory: None,
             hid_shared_memory_object_id: 0,
             touch_active: false,
@@ -376,6 +380,36 @@ impl GuestIpcRuntime {
         memory: &mut M,
     ) -> Result<(), NvDrvError> {
         self.nvdrv.close_all(memory)
+    }
+
+    /// Close NvDrv and its hidden GPU error-event endpoints before the process
+    /// handle table is destroyed. The plain close_all entry point remains for
+    /// callers that do not own the process synchronization runtime.
+    pub fn nvdrv_close_all_with_runtime<M: NvDrvMemoryApi>(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+        memory: &mut M,
+    ) -> Result<(), NvDrvError> {
+        self.nvdrv.close_all(memory)?;
+        self.release_nvdrv_gpu_error_event(process, sync_runtime);
+        Ok(())
+    }
+
+    fn release_nvdrv_gpu_error_event(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) {
+        if let Some((write_handle, read_handle)) = self.nvdrv_gpu_error_event_handles {
+            let write_result = sync_runtime.close_handle(process, write_handle);
+            let read_result = sync_runtime.close_handle(process, read_handle);
+            if write_result == GuestSyncSvcResult::Success
+                && read_result == GuestSyncSvcResult::Success
+            {
+                self.nvdrv_gpu_error_event_handles = None;
+            }
+        }
     }
 
     pub fn nvdrv_open_file_count(&self) -> usize {
@@ -1221,9 +1255,10 @@ impl GuestIpcRuntime {
                 }
             }
             IpcServiceKind::NvDrv => {
-                self.dispatch_nvdrv_cmif(
+                self.dispatch_nvdrv_cmif_with_runtime(
                     process, request, command_id, payload,
-                    gpu_memory_map, maxwell, &mut body, &mut body_len,
+                    gpu_memory_map, maxwell, sync_runtime, &mut output_handle,
+                    &mut body, &mut body_len,
                 )?;
             }
         }
@@ -1248,6 +1283,27 @@ impl GuestIpcRuntime {
         payload: &[u8],
         gpu_memory_map: &mut GuestGpuMemoryMap,
         maxwell: &mut MaxwellCommandProcessorState,
+        body: &mut [u8; 16],
+        body_len: &mut usize,
+    ) -> Result<(), HorizonIpcError> {
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut output_handle = None;
+        self.dispatch_nvdrv_cmif_with_runtime(
+            process, request, command_id, payload, gpu_memory_map, maxwell,
+            &mut sync_runtime, &mut output_handle, body, body_len,
+        )
+    }
+
+    fn dispatch_nvdrv_cmif_with_runtime(
+        &mut self,
+        process: &mut GuestProcessSession,
+        request: &ParsedHipcMessage,
+        command_id: u32,
+        payload: &[u8],
+        gpu_memory_map: &mut GuestGpuMemoryMap,
+        maxwell: &mut MaxwellCommandProcessorState,
+        sync_runtime: &mut GuestSyncRuntime,
+        output_handle: &mut Option<(u32, bool)>,
         body: &mut [u8; 16],
         body_len: &mut usize,
     ) -> Result<(), HorizonIpcError> {
@@ -1338,14 +1394,59 @@ impl GuestIpcRuntime {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
                 let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let was_gpu_channel = self.nvdrv.is_nvhost_gpu_fd(fd);
                 let result = {
                     let mut memory = ProcessNvDrvMemoryApi::new(
                         process, gpu_memory_map, maxwell,
                     );
                     self.nvdrv.close(fd, &mut memory)
                 };
+                if result.is_ok()
+                    && was_gpu_channel
+                    && self.nvdrv.open_nvhost_gpu_fd_count() == 0
+                {
+                    self.release_nvdrv_gpu_error_event(process, sync_runtime);
+                }
                 let code = result.map_or_else(|error| error.result(), |_| NvResultCode::Success);
                 write_u32(body, 0, code as u32);
+                *body_len = 4;
+            }
+            // INvDrvServices::QueryEvent(fd, event_id) -> copy event handle + nv_result.
+            // libnx requests NvEventId_Gpu_ErrorNotifier (3) during GPU channel creation.
+            4 => {
+                validate_nvdrv_payload(payload, 8)?;
+                if request.has_pid
+                    || request.send_count != 0
+                    || request.receive_count != 0
+                    || request.pointer_count != 0
+                    || request.copy_count != 0
+                    || request.move_count != 0
+                {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let event_id = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
+                let result = if event_id != 3 {
+                    NvResultCode::NotSupported
+                } else if !self.nvdrv.is_nvhost_gpu_fd(fd) {
+                    NvResultCode::InvalidState
+                } else {
+                    let read_handle = match self.nvdrv_gpu_error_event_handles {
+                        Some((_, read_handle)) => read_handle,
+                        None => {
+                            let (write_handle, read_handle) = sync_runtime
+                                .create_event_pair(process, false)
+                                .map_err(|_| HorizonIpcError::OutOfResource)?;
+                            self.nvdrv_gpu_error_event_handles = Some((write_handle, read_handle));
+                            read_handle
+                        }
+                    };
+                    let guest_handle = sync_runtime.duplicate_handle(process, read_handle)
+                        .map_err(|_| HorizonIpcError::OutOfResource)?;
+                    *output_handle = Some((guest_handle, true));
+                    NvResultCode::Success
+                };
+                write_u32(body, 0, result as u32);
                 *body_len = 4;
             }
             // INvDrvServices::Initialize(u32 size, copy process, copy transfer-memory).
@@ -1441,6 +1542,13 @@ impl GuestIpcRuntime {
                     );
                     self.nvdrv.ioctl2(fd, command, &header, &inline_input, &mut memory)
                 };
+                if reply.result != NvResultCode::Success
+                    && self.nvdrv.nvhost_gpu_error_notifier_enabled(fd)
+                {
+                    if let Some((write_handle, _)) = self.nvdrv_gpu_error_event_handles {
+                        let _ = sync_runtime.signal_event(process, write_handle);
+                    }
+                }
                 if !reply.output.is_empty() {
                     if reply.output.len() > 24 || reply.output.len() as u64 > output_buffer.size {
                         return Err(HorizonIpcError::InvalidMessage);
