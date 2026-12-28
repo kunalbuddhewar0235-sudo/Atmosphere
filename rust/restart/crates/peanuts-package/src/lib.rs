@@ -1,5 +1,11 @@
 //! Bounded, zero-copy package container metadata parsing.
 
+mod cnmt;
+pub use cnmt::{
+    CNMT_CONTENT_INFO_BYTES, CNMT_HEADER_BYTES, CNMT_META_INFO_BYTES, CnmtArchive, CnmtContentInfo,
+    CnmtContentMetaInfo, CnmtError, CnmtFormat, CnmtHeader,
+};
+
 mod nca;
 pub use nca::{
     NCA_ENCRYPTED_HEADER_BYTES, NCA_HEADER_BYTES, NCA_SECTOR_BYTES, NCA_SECTION_COUNT,
