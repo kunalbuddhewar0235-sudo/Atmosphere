@@ -17,14 +17,14 @@ use crate::nvdrv::{NvDrvError, NvDrvMemoryApi};
 use crate::parallel_runtime_contracts::ResourceAccess;
 
 pub struct ProcessNvDrvMemoryApi<'a> {
-    process: &'a GuestProcessSession,
+    process: &'a mut GuestProcessSession,
     gpu_memory_map: &'a mut GuestGpuMemoryMap,
     maxwell: &'a mut MaxwellCommandProcessorState,
 }
 
 impl<'a> ProcessNvDrvMemoryApi<'a> {
     pub fn new(
-        process: &'a GuestProcessSession,
+        process: &'a mut GuestProcessSession,
         gpu_memory_map: &'a mut GuestGpuMemoryMap,
         maxwell: &'a mut MaxwellCommandProcessorState,
     ) -> Self {
@@ -177,12 +177,35 @@ impl NvDrvMemoryApi for ProcessNvDrvMemoryApi<'_> {
         &mut self,
         segments: &[&[u32]],
     ) -> Result<MaxwellCommandProcessorReport, NvDrvError> {
-        let batch = self.maxwell.process_pushbuffer_segments(segments)
-            .map_err(|error| match error {
-                MaxwellCommandProcessorError::AllocationFailure => NvDrvError::AllocationFailure,
-                MaxwellCommandProcessorError::PushbufferDecode(_) => NvDrvError::InvalidArgument,
-                _ => NvDrvError::InvalidState,
-            })?;
+        let process = &mut *self.process;
+        let gpu_memory_map = &*self.gpu_memory_map;
+        let maxwell = &mut *self.maxwell;
+        let mut write_error = None;
+        let batch = maxwell.process_pushbuffer_segments_with_constbuf_writer(segments, |writes| {
+            let mut guest_writes = Vec::new();
+            if guest_writes.try_reserve_exact(writes.len()).is_err() {
+                write_error = Some(NvDrvError::AllocationFailure);
+                return false;
+            }
+            guest_writes.extend(writes.iter().map(|write| (write.gpu_address, write.value)));
+            let Some(memory) = process.address_space_mut() else {
+                write_error = Some(NvDrvError::AddressSpace);
+                return false;
+            };
+            match gpu_memory_map.write_u32_batch(memory, &guest_writes) {
+                Ok(()) => true,
+                Err(error) => {
+                    write_error = Some(Self::map_error(error));
+                    false
+                }
+            }
+        }).map_err(|error| match error {
+            MaxwellCommandProcessorError::AllocationFailure => NvDrvError::AllocationFailure,
+            MaxwellCommandProcessorError::PushbufferDecode(_) => NvDrvError::InvalidArgument,
+            MaxwellCommandProcessorError::ConstantBufferUploadFailed =>
+                write_error.unwrap_or(NvDrvError::AddressSpace),
+            _ => NvDrvError::InvalidState,
+        })?;
         let report = batch.report();
         drop(batch);
         Ok(report)
