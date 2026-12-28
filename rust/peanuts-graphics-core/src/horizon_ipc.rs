@@ -2044,6 +2044,251 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
+    fn guest_send_sync_request_svc_routes_nvdrv_ioctl2_gpfifo_submission_from_tls() {
+        use crate::guest_memory::{GuestMemory, MEMORY_ATTRIBUTE_UNCACHED, Permissions};
+        use crate::guest_process::GuestThreadState;
+        use crate::maxwell_vulkan_graphics_pipeline::MaxwellBringupTriangleFixture;
+        use crate::nvdrv::{
+            NVGPU_AS_FLAG_FIXED_OFFSET, NVGPU_AS_IOCTL_ALLOC_AS_EX,
+            NVGPU_AS_IOCTL_BIND_CHANNEL, NVGPU_AS_IOCTL_MAP_BUFFER_EX,
+            NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
+            NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, NVMAP_ALLOC_FLAG_READ_WRITE,
+            NVMAP_ALLOC_FLAG_WAS_UNCACHED, NVMAP_IOC_ALLOC, NVMAP_IOC_CREATE,
+        };
+        use crate::nvhost_syncpoint::NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET;
+
+        let fixture = MaxwellBringupTriangleFixture::new();
+        let vertex_cpu_va = 0x10_000u64;
+        let index_cpu_va = 0x11_000u64;
+        let push_cpu_va = 0x12_000u64;
+        let push_gpu_va = 0x22_0000u64;
+        let push_bytes: Vec<u8> = fixture.pushbuffer_words.iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+
+        let mut memory = GuestMemory::new(8 * 1024 * 1024).unwrap();
+        const NOP: u32 = 0xD503_201F;
+        let code: Vec<u8> = [NOP].into_iter().flat_map(u32::to_le_bytes).collect();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code)).unwrap();
+        for address in [0x40_000u64, 0x50_000, 0x51_000, 0x52_000] {
+            memory.map(address, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        }
+
+        let mut vertex_page = vec![0u8; PAGE_SIZE];
+        vertex_page[..fixture.vertex_bytes.len()].copy_from_slice(&fixture.vertex_bytes);
+        memory.map(vertex_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&vertex_page)).unwrap();
+        memory.set_memory_attribute(
+            vertex_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED,
+        ).unwrap();
+
+        let mut index_page = vec![0u8; PAGE_SIZE];
+        index_page[..fixture.index_bytes.len()].copy_from_slice(&fixture.index_bytes);
+        memory.map(index_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&index_page)).unwrap();
+        memory.set_memory_attribute(
+            index_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED,
+        ).unwrap();
+
+        let mut push_page = vec![0u8; PAGE_SIZE];
+        push_page[..push_bytes.len()].copy_from_slice(&push_bytes);
+        memory.map(push_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&push_page)).unwrap();
+        memory.set_memory_attribute(
+            push_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED,
+        ).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x77).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let tls_address = process.address_space_mut().unwrap()
+            .allocate_thread_local_region().unwrap();
+        process.add_thread(
+            1, Default::default(), GuestThreadState::Ready, 20, 0,
+        ).unwrap();
+        process.set_thread_resource_lease(1, Some(0), Some(tls_address)).unwrap();
+        let ipc_buffer = tls_address.checked_add(TLS_IPC_BUFFER_OFFSET).unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, session_handle) =
+            runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        let nvmap_fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
+        let as_fd = runtime.nvdrv_open(NvDrvDevice::NvHostAsGpu).unwrap();
+        let gpu_fd = runtime.nvdrv_open(NvDrvDevice::NvHostGpu).unwrap();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+
+        {
+            let mut memory_api = ProcessNvDrvMemoryApi::new(
+                &process, &mut gpu_memory_map, &mut maxwell,
+            );
+            // Configure the same guest address space and mapped pushbuffer,
+            // vertex and index resources used by the NvDrv decoder regression.
+            let mut as_ex = [0u8; 40];
+            write_u32(&mut as_ex, 0, 0x1_0000);
+            write_u64(&mut as_ex, 16, 0x10_0000);
+            write_u64(&mut as_ex, 24, 0x40_0000);
+            write_u64(&mut as_ex, 32, 0x30_0000);
+            assert_eq!(
+                runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_ALLOC_AS_EX, &as_ex, &mut memory_api).result,
+                NvResultCode::Success,
+            );
+
+            let mut map_page = |cpu_va: u64, gpu_va: u64| {
+                let mut create = [0u8; 8];
+                write_u32(&mut create, 0, PAGE_SIZE as u32);
+                let created = runtime.nvdrv_ioctl(nvmap_fd, NVMAP_IOC_CREATE, &create, &mut memory_api);
+                assert_eq!(created.result, NvResultCode::Success);
+                let handle = read_u32(&created.output, 4).unwrap();
+
+                let mut alloc = [0u8; 32];
+                write_u32(&mut alloc, 0, handle);
+                write_u32(
+                    &mut alloc, 8,
+                    NVMAP_ALLOC_FLAG_READ_WRITE | NVMAP_ALLOC_FLAG_WAS_UNCACHED,
+                );
+                write_u32(&mut alloc, 12, PAGE_SIZE as u32);
+                write_u64(&mut alloc, 24, cpu_va);
+                assert_eq!(
+                    runtime.nvdrv_ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc, &mut memory_api).result,
+                    NvResultCode::Success,
+                );
+
+                let mut map = [0u8; 40];
+                write_u32(&mut map, 0, NVGPU_AS_FLAG_FIXED_OFFSET);
+                write_u32(&mut map, 4, u32::MAX);
+                write_u32(&mut map, 8, handle);
+                write_u64(&mut map, 24, PAGE_SIZE as u64);
+                write_u64(&mut map, 32, gpu_va);
+                assert_eq!(
+                    runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map, &mut memory_api).result,
+                    NvResultCode::Success,
+                );
+            };
+            map_page(vertex_cpu_va, fixture.vertex_gpu_va);
+            map_page(index_cpu_va, fixture.index_gpu_va);
+            map_page(push_cpu_va, push_gpu_va);
+
+            assert_eq!(
+                runtime.nvdrv_ioctl(
+                    gpu_fd, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
+                    &nvmap_fd.to_le_bytes(), &mut memory_api,
+                ).result,
+                NvResultCode::Success,
+            );
+            assert_eq!(
+                runtime.nvdrv_ioctl(
+                    as_fd, NVGPU_AS_IOCTL_BIND_CHANNEL,
+                    &gpu_fd.to_le_bytes(), &mut memory_api,
+                ).result,
+                NvResultCode::Success,
+            );
+            let mut alloc_gpfifo = [0u8; 8];
+            write_u32(&mut alloc_gpfifo, 0, 16);
+            assert_eq!(
+                runtime.nvdrv_ioctl(
+                    gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO,
+                    &alloc_gpfifo, &mut memory_api,
+                ).result,
+                NvResultCode::Success,
+            );
+        }
+
+        let mut ioctl_header = [0u8; 24];
+        write_u32(&mut ioctl_header, 8, 1);
+        write_u32(&mut ioctl_header, 12, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET);
+        let mut gpfifo_entry = [0u8; 8];
+        write_u32(&mut gpfifo_entry, 0, push_gpu_va as u32);
+        write_u32(
+            &mut gpfifo_entry,
+            4,
+            (((push_gpu_va >> 32) as u32) & 0xff)
+                | ((fixture.pushbuffer_words.len() as u32) << crate::nvdrv::NVGPU_GPFIFO_ENTRY_SIZE_SHIFT),
+        );
+        process.address_space_mut().unwrap().write(0x50_000, &ioctl_header).unwrap();
+        process.address_space_mut().unwrap().write(0x51_000, &gpfifo_entry).unwrap();
+        process.address_space_mut().unwrap().write(0x52_000, &[0u8; 24]).unwrap();
+
+        // Build a real guest HIPC message: two send Map2 descriptors (ioctl
+        // header and inline GPFIFO entries), one receive Map2 descriptor, then
+        // the NvDrv CMIF Ioctl2(fd, 0xC018481B) request in the TLS payload.
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(
+            &mut request,
+            0,
+            HIPC_CMIF_REQUEST as u32 | (2 << 20) | (1 << 24),
+        );
+        let descriptor_end = 8 + 3 * 12;
+        let raw_start = (((ipc_buffer as usize) + descriptor_end + 15) & !15usize)
+            - ipc_buffer as usize;
+        let raw_padding = raw_start - descriptor_end;
+        let raw_size = raw_padding + CMIF_HEADER_SIZE + 8;
+        assert_eq!(raw_size % 4, 0);
+        write_u32(&mut request, 4, (raw_size / 4) as u32);
+
+        // Map2 entries are {size_low, address_low, attribute/address/size high}.
+        for (offset, address, size) in [
+            (8usize, 0x50_000u64, 24u32),
+            (20usize, 0x51_000u64, 8u32),
+            (32usize, 0x52_000u64, 24u32),
+        ] {
+            write_u32(&mut request, offset, size);
+            write_u32(&mut request, offset + 4, address as u32);
+            write_u32(&mut request, offset + 8, 0);
+        }
+        write_u32(&mut request, raw_start, CMIF_SFCI);
+        write_u32(&mut request, raw_start + 8, 11);
+        write_u32(&mut request, raw_start + CMIF_HEADER_SIZE, gpu_fd);
+        write_u32(
+            &mut request,
+            raw_start + CMIF_HEADER_SIZE + 4,
+            NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2,
+        );
+        process.address_space_mut().unwrap().write(ipc_buffer, &request).unwrap();
+
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut context = GuestSvcContext {
+            thread_id: 1,
+            x: [u64::from(session_handle), 0, 0, 0, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        let dispatch = runtime.dispatch_svc(
+            &mut process,
+            1,
+            SVC_SEND_SYNC_REQUEST,
+            &mut context,
+            &mut sync_runtime,
+            &mut gpu_memory_map,
+            &mut maxwell,
+        );
+        assert_eq!(
+            dispatch.map(|result| result.disposition),
+            Some(GuestSvcDisposition::Handled),
+        );
+        assert_eq!(context.x[0], GuestSyncSvcResult::Success as u32 as u64);
+
+        let mut response = [0u8; HIPC_MESSAGE_SIZE];
+        process.address_space().unwrap().read(ipc_buffer, &mut response).unwrap();
+        assert_eq!(read_u32(&response, 0), Some(HIPC_CMIF_RESPONSE as u32));
+        assert_eq!(read_u32(&response, 16), Some(CMIF_SFCO));
+        assert_eq!(read_u32(&response, 24), Some(0));
+        assert_eq!(read_u32(&response, 32), Some(NvResultCode::Success as u32));
+
+        let mut ioctl_output = [0u8; 24];
+        process.address_space().unwrap().read(0x52_000, &mut ioctl_output).unwrap();
+        assert_eq!(read_u32(&ioctl_output, 16), Some(0));
+        assert_eq!(read_u32(&ioctl_output, 20), Some(1));
+        assert_eq!(runtime.nvdrv_pending_gpu_submission_count(), 1);
+        assert_eq!(runtime.nvdrv_syncpoint_read_max(0), Ok(1));
+        assert_eq!(runtime.nvdrv_syncpoint_read(0), Ok(0));
+
+        let submission_ids = runtime.nvdrv_take_pending_gpu_submission_ids();
+        assert_eq!(submission_ids.len(), 1);
+        let retired = runtime.nvdrv_complete_gpu_submission(submission_ids[0]).unwrap();
+        assert_eq!(retired, vec![crate::nvhost_syncpoint::NvHostFence { id: 0, value: 1 }]);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0), Ok(1));
+    }
+
+    #[test]
     fn guest_send_sync_request_svc_clones_nvdrv_and_sets_client_aruid() {
         use crate::guest_memory::{GuestMemory, Permissions};
         use crate::guest_process::GuestThreadState;
