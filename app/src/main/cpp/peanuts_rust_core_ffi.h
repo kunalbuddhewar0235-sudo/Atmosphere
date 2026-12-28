@@ -179,6 +179,11 @@ static_assert(sizeof(PeanutsPackageInspectionReport) == 104,
 std::int32_t peanuts_package_inspect_owned_fd(
     std::int32_t owned_fd,
     PeanutsPackageInspectionReport* output) noexcept;
+std::int32_t peanuts_package_inspect_owned_fd_range(
+    std::int32_t owned_fd,
+    std::uint64_t start_offset,
+    std::uint64_t range_length,
+    PeanutsPackageInspectionReport* output) noexcept;
 
 // Persistent Rust-owned authenticated NSP title sessions. The package
 // descriptor is transferred to Rust; key byte arrays are borrowed synchronously.

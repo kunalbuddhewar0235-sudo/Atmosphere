@@ -559,25 +559,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   val elfBytes=lastSelectedElfBytes
   if(packageUri!=null){
    checks.add("NSP/XCI · PFS0/HFS0 package inspection" to {
-    contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd)
+    contentResolver.openAssetFileDescriptor(packageUri,"r")?.use{descriptor->
+     NativeVulkanProbe.inspectSwitchPackageFileDescriptor(
+      descriptor.parcelFileDescriptor.fd, descriptor.startOffset, descriptor.length)
     }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
    })
    checks.add("Rust · SAF descriptor PFS0/XCI parser" to {
-    contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     NativeVulkanProbe.inspectSwitchPackageFileDescriptorRust(descriptor.fd)
+    contentResolver.openAssetFileDescriptor(packageUri,"r")?.use{descriptor->
+     NativeVulkanProbe.inspectSwitchPackageFileDescriptorRust(
+      descriptor.parcelFileDescriptor.fd, descriptor.startOffset, descriptor.length)
     }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
    })
    checks.add("Phase 0.97 · encrypted NCA header-region read" to {
-    contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
-     NativeVulkanProbe.readFirstNcaEncryptedHeaderRegion(descriptor.fd)
+    contentResolver.openAssetFileDescriptor(packageUri,"r")?.use{descriptor->
+     NativeVulkanProbe.readFirstNcaEncryptedHeaderRegion(
+      descriptor.parcelFileDescriptor.fd, descriptor.startOffset, descriptor.length)
     }?:JSONObject().put("ok",false).put("stage","ncaPrefixOpen").put("detail","Package document could not be opened").toString()
    })
    if(keysUri!=null){
     checks.add("Phase 2.06 · NCA header and section-integrity validation" to {
-     contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
+     contentResolver.openAssetFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-       val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,false,null))
+       val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(
+        packageDescriptor.parcelFileDescriptor.fd, packageDescriptor.startOffset,
+        packageDescriptor.length, keysDescriptor.fd, false, null))
        if(parsed.optInt("sectionIntegrityFailedCount")>0||parsed.optString("sectionIntegrityStatus")=="failed"){
         parsed.put("ok",false)
          .put("failureStage","ncaSectionIntegrity")
@@ -602,9 +607,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        return !unifiedSuiteCancelRequested
       }
      }
-     contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
+     contentResolver.openAssetFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-       val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener))
+       val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(
+        packageDescriptor.parcelFileDescriptor.fd, packageDescriptor.startOffset,
+        packageDescriptor.length, keysDescriptor.fd, true, listener))
        val sectionCount=parsed.optInt("sectionIntegritySectionCount")
        val sectionIntegrityVerified=parsed.optBoolean("headerSignatureVerified")&&
         parsed.optBoolean("sectionIntegrityVerified")&&
@@ -4052,8 +4059,9 @@ private fun saveActivityLifecycleReport(){
    var permissionLost=false
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded: ${NativeVulkanProbe.loadFailure ?: "no loader error captured"}")
-    val raw=contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
-     NativeVulkanProbe.readFirstNcaEncryptedHeaderRegion(descriptor.fd)
+    val raw=contentResolver.openAssetFileDescriptor(uri,"r")?.use{descriptor->
+     NativeVulkanProbe.readFirstNcaEncryptedHeaderRegion(
+      descriptor.parcelFileDescriptor.fd, descriptor.startOffset, descriptor.length)
     }?:throw IllegalStateException("Document provider did not return a readable file descriptor")
     JSONObject(raw)
    }catch(error:SecurityException){
@@ -4122,9 +4130,11 @@ private fun saveActivityLifecycleReport(){
   thread(name=if(verifyAllContents)"Peanuts-CNMT-Content-Verification" else "Peanuts-Phase-2.06-NCA-Header-XTS"){
    val report=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded: ${NativeVulkanProbe.loadFailure ?: "no loader error captured"}")
-    val raw=contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
+    val raw=contentResolver.openAssetFileDescriptor(packageUri,"r")?.use{packageDescriptor->
      contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
-      NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,verifyAllContents,progressListener)
+      NativeVulkanProbe.decryptFirstNcaHeaderRegion(
+       packageDescriptor.parcelFileDescriptor.fd, packageDescriptor.startOffset,
+       packageDescriptor.length, keysDescriptor.fd, verifyAllContents, progressListener)
      }?:throw IllegalStateException("Could not open the selected prod.keys document")
     }?:throw IllegalStateException("Could not open the selected NSP/XCI document")
     JSONObject(raw)
@@ -4443,9 +4453,12 @@ private fun saveActivityLifecycleReport(){
    var permissionLost=false
    val rawReport=try{
     if(!NativeVulkanProbe.isLoaded)throw IllegalStateException("Native runtime library is not loaded: ${NativeVulkanProbe.loadFailure ?: "no loader error captured"}")
-    contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
-     val legacy=JSONObject(NativeVulkanProbe.inspectSwitchPackageFileDescriptor(descriptor.fd))
-     val rust=JSONObject(NativeVulkanProbe.inspectSwitchPackageFileDescriptorRust(descriptor.fd))
+    contentResolver.openAssetFileDescriptor(uri,"r")?.use{descriptor->
+     val fd=descriptor.parcelFileDescriptor.fd
+     val legacy=JSONObject(NativeVulkanProbe.inspectSwitchPackageFileDescriptor(
+      fd, descriptor.startOffset, descriptor.length))
+     val rust=JSONObject(NativeVulkanProbe.inspectSwitchPackageFileDescriptorRust(
+      fd, descriptor.startOffset, descriptor.length))
      val format=legacy.optString("format","unknown")
      val agreement=legacy.optBoolean("ok")&&rust.optBoolean("ok")&&format==rust.optString("format")&&
       when(format){
@@ -4545,8 +4558,9 @@ private fun saveActivityLifecycleReport(){
    val uri=data.data!!
    selectedPackageFormat="unknown"
    val validation=try{
-    contentResolver.openFileDescriptor(uri,"r")?.use{descriptor->
-     JSONObject(NativeVulkanProbe.validateSwitchPackageFileDescriptor(descriptor.fd))
+    contentResolver.openAssetFileDescriptor(uri,"r")?.use{descriptor->
+     JSONObject(NativeVulkanProbe.validateSwitchPackageFileDescriptor(
+      descriptor.parcelFileDescriptor.fd, descriptor.startOffset, descriptor.length))
     }?:JSONObject().put("ok",false).put("stage","packageOpen").put("error","documentCouldNotBeOpened")
    }catch(error:Exception){
     JSONObject().put("ok",false).put("stage","packageInputValidation")

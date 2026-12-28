@@ -66,7 +66,7 @@ fn is_nca_name(name: &str) -> bool {
 }
 
 fn inspect_source(
-    source: &FileSource,
+    source: &dyn ReadAt,
 ) -> Result<PeanutsPackageInspectionReport, i32> {
     if !source.is_stable() {
         return Err(PACKAGE_INSPECTION_SOURCE_CHANGED);
@@ -156,9 +156,59 @@ fn inspect_source(
 /// Reads remain bounded and positional through FileSource; the package is
 /// never materialized as a whole-file byte vector.
 pub fn inspect_owned_file(file: File) -> Result<PeanutsPackageInspectionReport, i32> {
+    inspect_owned_file_range(file, 0, None)
+}
+
+/// Inspect the logical range described by Android AssetFileDescriptor.
+/// The backing file remains seekable and the package is never fully copied.
+pub fn inspect_owned_file_range(
+    file: File,
+    start_offset: u64,
+    range_length: Option<u64>,
+) -> Result<PeanutsPackageInspectionReport, i32> {
     let source = FileSource::from_file(file)
         .map_err(|_| PACKAGE_INSPECTION_SOURCE_OPEN_FAILED)?;
-    inspect_source(&source)
+    let backing_len = source.len();
+    if start_offset > backing_len {
+        return Err(PACKAGE_INSPECTION_READ_FAILED);
+    }
+    let available = backing_len - start_offset;
+    let logical_len = range_length.unwrap_or(available);
+    if logical_len > available {
+        return Err(PACKAGE_INSPECTION_READ_FAILED);
+    }
+    let range = FileRangeSource {
+        source: &source,
+        start_offset,
+        logical_len,
+    };
+    inspect_source(&range)
+}
+
+struct FileRangeSource<'a> {
+    source: &'a FileSource,
+    start_offset: u64,
+    logical_len: u64,
+}
+
+impl ReadAt for FileRangeSource<'_> {
+    fn len(&self) -> u64 {
+        self.logical_len
+    }
+
+    fn is_stable(&self) -> bool {
+        self.source.is_stable()
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
+        if offset > self.logical_len || requested > self.logical_len - offset {
+            return Err(SourceReadError::OutOfBounds);
+        }
+        let absolute = self.start_offset.checked_add(offset)
+            .ok_or(SourceReadError::OutOfBounds)?;
+        self.source.read_exact_at(absolute, output, self.source.len())
+    }
 }
 
 /// Inspect a duplicated Android SAF file descriptor using Rust package readers.
@@ -172,6 +222,17 @@ pub unsafe extern "C" fn peanuts_package_inspect_owned_fd(
     owned_fd: i32,
     output: *mut PeanutsPackageInspectionReport,
 ) -> i32 {
+    unsafe { peanuts_package_inspect_owned_fd_range(owned_fd, 0, u64::MAX, output) }
+}
+
+/// Range-aware Android SAF entry point. u64::MAX means the range extends to EOF.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_package_inspect_owned_fd_range(
+    owned_fd: i32,
+    start_offset: u64,
+    range_length: u64,
+    output: *mut PeanutsPackageInspectionReport,
+) -> i32 {
     if owned_fd < 0 {
         if let Some(output) = unsafe { output.as_mut() } {
             *output = PeanutsPackageInspectionReport::new(PACKAGE_INSPECTION_INVALID_FD);
@@ -179,7 +240,6 @@ pub unsafe extern "C" fn peanuts_package_inspect_owned_fd(
         return PACKAGE_INSPECTION_INVALID_FD;
     }
 
-    // Take ownership immediately so even a null output pointer closes the FD.
     let file = unsafe { File::from_raw_fd(owned_fd) };
     let Some(output_ref) = (unsafe { output.as_mut() }) else {
         drop(file);
@@ -187,7 +247,8 @@ pub unsafe extern "C" fn peanuts_package_inspect_owned_fd(
     };
     *output_ref = PeanutsPackageInspectionReport::new(PACKAGE_INSPECTION_SOURCE_OPEN_FAILED);
 
-    match inspect_owned_file(file) {
+    let requested_len = if range_length == u64::MAX { None } else { Some(range_length) };
+    match inspect_owned_file_range(file, start_offset, requested_len) {
         Ok(report) => {
             *output_ref = report;
             PACKAGE_INSPECTION_OK

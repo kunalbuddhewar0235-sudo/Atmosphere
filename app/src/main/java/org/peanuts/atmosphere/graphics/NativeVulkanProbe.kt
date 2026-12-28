@@ -78,8 +78,8 @@ object NativeVulkanProbe {
     external fun runConcurrentResourceLifetimeStressTest(): String
     external fun decodeMaxwellPushbuffer(): String
     external fun inspectPfs0FileDescriptor(fileDescriptor: Int): String
-    external fun inspectSwitchPackageFileDescriptor(fileDescriptor: Int): String
-    external fun inspectSwitchPackageFileDescriptorRust(fileDescriptor: Int): String
+    external fun inspectSwitchPackageFileDescriptor(fileDescriptor: Int, startOffset: Long, rangeLength: Long): String
+    external fun inspectSwitchPackageFileDescriptorRust(fileDescriptor: Int, startOffset: Long, rangeLength: Long): String
     external fun planGuestMemory(totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
     external fun createAuthenticatedTitleSessionFromPfs0(fileDescriptor: Int, prodKeys: ByteArray, titleKeys: ByteArray?, totalMemoryBytes: Long, availableMemoryBytes: Long, memoryThresholdBytes: Long, lowMemory: Boolean, lowRamDevice: Boolean): String
     external fun runAuthenticatedTitleSessionSlice(sessionHandle: Long, instructionBudget: Long): String
@@ -103,10 +103,10 @@ object NativeVulkanProbe {
     external fun unmapAuthenticatedTitleGpuBuffer(sessionHandle: Long, gpuVa: Long): String
     external fun unregisterAuthenticatedTitleGpuMemory(sessionHandle: Long, memoryHandle: Long, generation: Long): String
     external fun queryAuthenticatedTitleGpuBufferIdentity(sessionHandle: Long, guestGpuVa: Long, byteLength: Long): String
-    external fun validateSwitchPackageFileDescriptor(fileDescriptor: Int): String
+    external fun validateSwitchPackageFileDescriptor(fileDescriptor: Int, startOffset: Long, rangeLength: Long): String
     external fun validateProdKeysFileDescriptor(fileDescriptor: Int): String
-    external fun readFirstNcaEncryptedHeaderRegion(fileDescriptor: Int): String
-    external fun decryptFirstNcaHeaderRegion(packageFileDescriptor: Int, prodKeysFileDescriptor: Int, verifyAllContents: Boolean, progressListener: ContentVerificationListener?): String
+    external fun readFirstNcaEncryptedHeaderRegion(fileDescriptor: Int, startOffset: Long, rangeLength: Long): String
+    external fun decryptFirstNcaHeaderRegion(packageFileDescriptor: Int, packageStartOffset: Long, packageRangeLength: Long, prodKeysFileDescriptor: Int, verifyAllContents: Boolean, progressListener: ContentVerificationListener?): String
     external fun validateMaxwellRegisterState(): String
     external fun validateMaxwellMethodDispatch(): String
     external fun validateMappedMaxwellCommandStream(): String

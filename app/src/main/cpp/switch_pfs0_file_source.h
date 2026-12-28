@@ -9,7 +9,11 @@ namespace peanuts::content {
 // The underlying file must remain immutable for the lifetime of this source.
 class FileDescriptorByteSource final : public ReadOnlyByteSource {
 public:
-    explicit FileDescriptorByteSource(int fileDescriptor);
+    // rangeLength == UINT64_MAX means "to end of the backing file".
+    explicit FileDescriptorByteSource(
+        int fileDescriptor,
+        uint64_t startOffset = 0,
+        uint64_t rangeLength = static_cast<uint64_t>(-1));
     ~FileDescriptorByteSource() override;
 
     FileDescriptorByteSource(const FileDescriptorByteSource&) = delete;
@@ -29,6 +33,8 @@ private:
     uint64_t device_ = 0;
     uint64_t inode_ = 0;
     int64_t originalSize_ = -1;
+    uint64_t startOffset_ = 0;
+    uint64_t logicalSize_ = 0;
     int64_t modificationSeconds_ = 0;
     int64_t modificationNanoseconds_ = 0;
     int64_t changeSeconds_ = 0;

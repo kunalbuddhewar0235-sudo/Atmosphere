@@ -9,7 +9,8 @@
 
 namespace peanuts::content {
 
-FileDescriptorByteSource::FileDescriptorByteSource(int fileDescriptor) {
+FileDescriptorByteSource::FileDescriptorByteSource(
+    int fileDescriptor, uint64_t startOffset, uint64_t rangeLength) {
     if (fileDescriptor < 0) return;
 
     const int duplicate = ::dup(fileDescriptor);
@@ -22,10 +23,25 @@ FileDescriptorByteSource::FileDescriptorByteSource(int fileDescriptor) {
         return;
     }
 
+    const uint64_t backingSize = static_cast<uint64_t>(metadata.st_size);
+    if (startOffset > backingSize) {
+        ::close(duplicate);
+        return;
+    }
+    const uint64_t available = backingSize - startOffset;
+    const uint64_t logicalSize =
+        rangeLength == static_cast<uint64_t>(-1) ? available : rangeLength;
+    if (logicalSize > available) {
+        ::close(duplicate);
+        return;
+    }
+
     fileDescriptor_ = duplicate;
     device_ = static_cast<uint64_t>(metadata.st_dev);
     inode_ = static_cast<uint64_t>(metadata.st_ino);
     originalSize_ = static_cast<int64_t>(metadata.st_size);
+    startOffset_ = startOffset;
+    logicalSize_ = logicalSize;
     modificationSeconds_ = static_cast<int64_t>(metadata.st_mtim.tv_sec);
     modificationNanoseconds_ = static_cast<int64_t>(metadata.st_mtim.tv_nsec);
     changeSeconds_ = static_cast<int64_t>(metadata.st_ctim.tv_sec);
@@ -37,12 +53,7 @@ FileDescriptorByteSource::~FileDescriptorByteSource() {
 }
 
 uint64_t FileDescriptorByteSource::size() const {
-    if (fileDescriptor_ < 0) return 0;
-    struct stat metadata {};
-    if (::fstat(fileDescriptor_, &metadata) != 0 || metadata.st_size < 0 ||
-        !S_ISREG(metadata.st_mode))
-        return 0;
-    return static_cast<uint64_t>(metadata.st_size);
+    return isStable() ? logicalSize_ : 0;
 }
 
 bool FileDescriptorByteSource::isStable() const {
@@ -51,9 +62,12 @@ bool FileDescriptorByteSource::isStable() const {
     if (::fstat(fileDescriptor_, &metadata) != 0 || metadata.st_size < 0 ||
         !S_ISREG(metadata.st_mode))
         return false;
+    const uint64_t backingSize = static_cast<uint64_t>(metadata.st_size);
     return static_cast<uint64_t>(metadata.st_dev) == device_ &&
            static_cast<uint64_t>(metadata.st_ino) == inode_ &&
            static_cast<int64_t>(metadata.st_size) == originalSize_ &&
+           startOffset_ <= backingSize &&
+           logicalSize_ <= backingSize - startOffset_ &&
            static_cast<int64_t>(metadata.st_mtim.tv_sec) == modificationSeconds_ &&
            static_cast<int64_t>(metadata.st_mtim.tv_nsec) == modificationNanoseconds_ &&
            static_cast<int64_t>(metadata.st_ctim.tv_sec) == changeSeconds_ &&
@@ -66,6 +80,8 @@ FileDescriptorByteSource::FileDescriptorByteSource(
       device_(other.device_),
       inode_(other.inode_),
       originalSize_(other.originalSize_),
+      startOffset_(other.startOffset_),
+      logicalSize_(other.logicalSize_),
       modificationSeconds_(other.modificationSeconds_),
       modificationNanoseconds_(other.modificationNanoseconds_),
       changeSeconds_(other.changeSeconds_),
@@ -82,6 +98,8 @@ FileDescriptorByteSource& FileDescriptorByteSource::operator=(
     device_ = other.device_;
     inode_ = other.inode_;
     originalSize_ = other.originalSize_;
+    startOffset_ = other.startOffset_;
+    logicalSize_ = other.logicalSize_;
     modificationSeconds_ = other.modificationSeconds_;
     modificationNanoseconds_ = other.modificationNanoseconds_;
     changeSeconds_ = other.changeSeconds_;
@@ -103,20 +121,23 @@ bool FileDescriptorByteSource::readAt(
     if (fileDescriptor_ < 0 || (size != 0 && destination == nullptr) ||
         !isStable())
         return false;
-    // The version check catches same-size in-place edits as well as truncation
-    // or replacement. PFS0 still checks stability between chunks so a writer
-    // cannot silently mix bytes from two versions of one NSP.
-    if (size == 0) return offset <= static_cast<uint64_t>(originalSize_) && isStable();
+    const uint64_t requested = static_cast<uint64_t>(size);
+    if (offset > logicalSize_ || requested > logicalSize_ - offset)
+        return false;
+    if (size == 0) return isStable();
 
+    // Android AssetFileDescriptor can expose a logical file slice inside a
+    // larger backing file. All parser offsets are relative to that slice.
+    const uint64_t absoluteOffset = startOffset_ + offset;
     constexpr uint64_t kMaximumOffset =
         static_cast<uint64_t>(std::numeric_limits<off_t>::max());
-    if (offset > kMaximumOffset ||
-        static_cast<uint64_t>(size - 1) > kMaximumOffset - offset)
+    if (absoluteOffset > kMaximumOffset ||
+        static_cast<uint64_t>(size - 1) > kMaximumOffset - absoluteOffset)
         return false;
 
     size_t completed = 0;
     while (completed < size) {
-        const uint64_t currentOffset = offset + completed;
+        const uint64_t currentOffset = absoluteOffset + completed;
         const ssize_t count = ::pread(
             fileDescriptor_, destination + completed, size - completed,
             static_cast<off_t>(currentOffset));

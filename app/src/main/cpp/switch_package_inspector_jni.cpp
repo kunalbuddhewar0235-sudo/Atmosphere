@@ -26,6 +26,17 @@
 namespace {
 using peanuts::util::jsonQuoteUtf8;
 
+constexpr uint64_t kUnknownAssetRangeLength = std::numeric_limits<uint64_t>::max();
+
+bool validAssetRange(jlong startOffset, jlong rangeLength) {
+    return startOffset >= 0 && rangeLength >= -1;
+}
+
+uint64_t assetRangeLength(jlong rangeLength) {
+    return rangeLength < 0 ? kUnknownAssetRangeLength
+                           : static_cast<uint64_t>(rangeLength);
+}
+
 constexpr std::size_t kRustNcaHeaderKeyBytes = 32u;
 constexpr std::size_t kRustKeyAreaKeyBytes = 16u;
 
@@ -378,9 +389,12 @@ bool readNcaEntryAesCtrPlaintext(void* context, uint64_t offset,
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectPfs0FileDescriptor(
-    JNIEnv* env, jobject, jint fileDescriptor) {
+    JNIEnv* env, jobject, jint fileDescriptor, jlong startOffset, jlong rangeLength) {
     try {
-        peanuts::content::FileDescriptorByteSource source(fileDescriptor);
+        if (!validAssetRange(startOffset, rangeLength))
+            return makeString(env, R"({"ok":false,"stage":"packageRange","error":"invalidAssetRange"})");
+        peanuts::content::FileDescriptorByteSource source(
+            fileDescriptor, static_cast<uint64_t>(startOffset), assetRangeLength(rangeLength));
         if (!source.isValid())
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"fdSource\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
@@ -431,10 +445,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectPfs0FileDescriptor
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHeaderRegion(
-    JNIEnv* env, jobject, jint fileDescriptor) {
+    JNIEnv* env, jobject, jint fileDescriptor, jlong startOffset, jlong rangeLength) {
     using namespace peanuts::content;
     try {
-        FileDescriptorByteSource packageSource(fileDescriptor);
+        if (!validAssetRange(startOffset, rangeLength))
+            return makeString(env, R"({"ok":false,"stage":"packageRange","error":"invalidAssetRange"})");
+        FileDescriptorByteSource packageSource(
+            fileDescriptor, static_cast<uint64_t>(startOffset), assetRangeLength(rangeLength));
         if (!packageSource.isValid())
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"fdSource\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
@@ -492,24 +509,27 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_readFirstNcaEncryptedHead
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateSwitchPackageFileDescriptor(
-    JNIEnv* env, jobject, jint fileDescriptor) {
+    JNIEnv* env, jobject, jint fileDescriptor, jlong startOffset, jlong rangeLength) {
     using namespace peanuts::content;
     try {
-        FileDescriptorByteSource source(fileDescriptor);
+        if (!validAssetRange(startOffset, rangeLength))
+            return makeString(env, R"({"ok":false,"stage":"packageRange","error":"invalidAssetRange"})");
+        FileDescriptorByteSource source(
+            fileDescriptor, static_cast<uint64_t>(startOffset), assetRangeLength(rangeLength));
         if (!source.isValid()) {
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"packageFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
         }
         std::array<std::uint8_t, 4> packageMagic{};
         std::array<std::uint8_t, 4> xciCardHeaderMagic{};
-        const std::size_t packageBytes =
+        const bool prefixRead =
             source.size() >= packageMagic.size() &&
-            source.readAt(0, packageMagic.data(), packageMagic.size())
-                ? packageMagic.size() : 0u;
-        const std::size_t xciBytes =
+            source.readAt(0, packageMagic.data(), packageMagic.size());
+        const bool xciHeaderRead =
             source.size() >= 0x1104u &&
-            source.readAt(0x1100u, xciCardHeaderMagic.data(), xciCardHeaderMagic.size())
-                ? xciCardHeaderMagic.size() : 0u;
+            source.readAt(0x1100u, xciCardHeaderMagic.data(), xciCardHeaderMagic.size());
+        const std::size_t packageBytes = prefixRead ? packageMagic.size() : 0u;
+        const std::size_t xciBytes = xciHeaderRead ? xciCardHeaderMagic.size() : 0u;
 
         const std::int32_t format = peanuts_diagnostic_detect_package_format(
             source.size(), packageMagic.data(), packageBytes,
@@ -526,17 +546,22 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateSwitchPackageFile
         }
 
         const char* error = "unsupportedPackageFormat";
-        const char* detail =
-            "Select an NSP with PFS0 at offset 0 or an XCI with CardHeader HEAD at offset 0x1100.";
+        std::ostringstream detailBuilder;
+        detailBuilder << "Logical document probes: offset 0 bytes="
+                       << (prefixRead ? hexBytes(packageMagic.data(), packageMagic.size()) : "unreadable")
+                       << "; offset 0x1100 bytes="
+                       << (xciHeaderRead ? hexBytes(xciCardHeaderMagic.data(), xciCardHeaderMagic.size()) : "unreadable")
+                       << "; asset start=" << startOffset << "; declared length=" << rangeLength << ".";
+        std::string detail = detailBuilder.str();
         if (format == -2) {
             error = "packageTooSmall";
-            detail = "The selected document is too small to be an NSP or XCI.";
+            detail = "The selected document range is too small to be an NSP or XCI.";
         } else if (format == -4) {
             error = "truncatedPfs0";
-            detail = "The selected file starts with PFS0 but its archive header is truncated.";
+            detail = "The selected document starts with PFS0 but its archive header is truncated.";
         } else if (format == -1) {
             error = "packageHeaderReadFailed";
-            detail = "The package signature could not be read from the selected regular file.";
+            detail = "The package signature could not be read from the selected seekable document range.";
         }
         std::ostringstream failure;
         failure << "{\"ok\":false,\"stage\":\"packageInputValidation\",\"error\":"
@@ -604,10 +629,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateProdKeysFileDescr
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegion(
-    JNIEnv* env, jobject, jint packageFileDescriptor, jint prodKeysFileDescriptor, jboolean verifyAllContents, jobject progressListener) {
+    JNIEnv* env, jobject, jint packageFileDescriptor, jlong packageStartOffset,
+    jlong packageRangeLength, jint prodKeysFileDescriptor,
+    jboolean verifyAllContents, jobject progressListener) {
     using namespace peanuts::content;
     try {
-        FileDescriptorByteSource packageSource(packageFileDescriptor);
+        if (!validAssetRange(packageStartOffset, packageRangeLength))
+            return makeString(env, R"({"ok":false,"stage":"packageRange","error":"invalidAssetRange"})");
+        FileDescriptorByteSource packageSource(
+            packageFileDescriptor, static_cast<uint64_t>(packageStartOffset),
+            assetRangeLength(packageRangeLength));
         if (!packageSource.isValid())
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"packageFd\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
@@ -1268,10 +1299,13 @@ const char* xciErrorName(peanuts::content::XciError error) {
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileDescriptor(
-    JNIEnv* env, jobject, jint fileDescriptor) {
+    JNIEnv* env, jobject, jint fileDescriptor, jlong startOffset, jlong rangeLength) {
     using namespace peanuts::content;
     try {
-        FileDescriptorByteSource source(fileDescriptor);
+        if (!validAssetRange(startOffset, rangeLength))
+            return makeString(env, R"({"ok":false,"stage":"packageRange","error":"invalidAssetRange"})");
+        FileDescriptorByteSource source(
+            fileDescriptor, static_cast<uint64_t>(startOffset), assetRangeLength(rangeLength));
         if (!source.isValid())
             return makeString(env,
                 "{\"ok\":false,\"stage\":\"fdSource\",\"error\":\"invalidOrNonRegularFileDescriptor\"}");
@@ -1286,7 +1320,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileD
         if (magic[0] == 'P' && magic[1] == 'F' &&
             magic[2] == 'S' && magic[3] == '0') {
             return Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectPfs0FileDescriptor(
-                env, nullptr, fileDescriptor);
+                env, nullptr, fileDescriptor, startOffset, rangeLength);
         }
 
         // Do not classify every non-PFS0 file as XCI. A valid retail XCI
@@ -1366,10 +1400,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileD
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileDescriptorRust(
-    JNIEnv* env, jobject, jint fileDescriptor) {
-    if (fileDescriptor < 0) {
+    JNIEnv* env, jobject, jint fileDescriptor, jlong startOffset, jlong rangeLength) {
+    if (fileDescriptor < 0 || !validAssetRange(startOffset, rangeLength)) {
         return makeString(env,
-            R"({"ok":false,"stage":"fdDuplicate","error":"invalidFileDescriptor"})");
+            R"({"ok":false,"stage":"fdDuplicate","error":"invalidFileDescriptorOrRange"})");
     }
 
     // SAFETY: dup creates an independent descriptor. Ownership of this copy is
@@ -1381,8 +1415,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_inspectSwitchPackageFileD
     }
 
     PeanutsPackageInspectionReport report{};
-    const std::int32_t status =
-        peanuts_package_inspect_owned_fd(ownedFd, &report);
+    const std::int32_t status = peanuts_package_inspect_owned_fd_range(
+        ownedFd, static_cast<uint64_t>(startOffset), assetRangeLength(rangeLength), &report);
     const bool ok = status == 0 &&
                     report.abi_version == 1 &&
                     report.status == 0 &&
