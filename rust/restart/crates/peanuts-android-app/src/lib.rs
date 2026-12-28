@@ -282,6 +282,23 @@ struct VulkanSurfaceContext {
     surface_format: Option<ash::vk::SurfaceFormatKHR>,
     present_mode: Option<ash::vk::PresentModeKHR>,
     device_name: Option<String>,
+    device: Option<ash::Device>,
+    queue: Option<ash::vk::Queue>,
+    swapchain_loader: Option<ash::khr::swapchain::Device>,
+    swapchain: Option<ash::vk::SwapchainKHR>,
+    swapchain_images: Vec<ash::vk::Image>,
+    image_initialized: Vec<bool>,
+    extent: ash::vk::Extent2D,
+    command_pool: Option<ash::vk::CommandPool>,
+    command_buffer: Option<ash::vk::CommandBuffer>,
+    image_available: Option<ash::vk::Semaphore>,
+    render_finished: Option<ash::vk::Semaphore>,
+    in_flight_fence: Option<ash::vk::Fence>,
+    staging_buffer: Option<ash::vk::Buffer>,
+    staging_memory: Option<ash::vk::DeviceMemory>,
+    staging_size: u64,
+    staging_coherent: bool,
+    bgra_surface: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -338,6 +355,23 @@ impl VulkanSurfaceContext {
             surface_format: None,
             present_mode: None,
             device_name: None,
+            device: None,
+            queue: None,
+            swapchain_loader: None,
+            swapchain: None,
+            swapchain_images: Vec::new(),
+            image_initialized: Vec::new(),
+            extent: vk::Extent2D::default(),
+            command_pool: None,
+            command_buffer: None,
+            image_available: None,
+            render_finished: None,
+            in_flight_fence: None,
+            staging_buffer: None,
+            staging_memory: None,
+            staging_size: 0,
+            staging_coherent: false,
+            bgra_surface: false,
         };
 
         let surface_info = vk::AndroidSurfaceCreateInfoKHR::default()
@@ -418,18 +452,26 @@ impl VulkanSurfaceContext {
                 )
             }
             .map_err(|error| format!("Vulkan surface-capability query failed: {error:?}"))?;
-            if surface_capabilities.min_image_count == 0 {
+            if surface_capabilities.min_image_count == 0
+                || !surface_capabilities.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST)
+            {
                 continue;
             }
 
             let selected_format = surface_formats
                 .iter()
                 .find(|format| {
-                    format.format == vk::Format::B8G8R8A8_SRGB
-                        && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+                    format.format == vk::Format::R8G8B8A8_UNORM
+                        || format.format == vk::Format::R8G8B8A8_SRGB
                 })
-                .copied()
-                .unwrap_or(surface_formats[0]);
+                .or_else(|| surface_formats.iter().find(|format| {
+                    format.format == vk::Format::B8G8R8A8_UNORM
+                        || format.format == vk::Format::B8G8R8A8_SRGB
+                }))
+                .copied();
+            let Some(selected_format) = selected_format else {
+                continue;
+            };
             let selected_present_mode = if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
                 vk::PresentModeKHR::MAILBOX
             } else if present_modes.contains(&vk::PresentModeKHR::FIFO) {
@@ -446,10 +488,346 @@ impl VulkanSurfaceContext {
             context.surface_format = Some(selected_format);
             context.present_mode = Some(selected_present_mode);
             context.device_name = Some(device_name);
-            return Ok(context);
+            break;
         }
 
-        Err("No Vulkan 1.1 graphics/present queue with VK_KHR_swapchain was found".to_owned())
+        let physical_device = context.physical_device
+            .ok_or_else(|| "No transfer-capable Vulkan graphics/present queue with VK_KHR_swapchain was found".to_owned())?;
+        let queue_family_index = context.queue_family_index
+            .ok_or_else(|| "No compatible Vulkan queue family".to_owned())?;
+        let surface_format = context.surface_format
+            .ok_or_else(|| "No supported RGBA/BGRA 8-bit swapchain format".to_owned())?;
+        let present_mode = context.present_mode
+            .ok_or_else(|| "No Vulkan present mode is available".to_owned())?;
+
+        let queue_priorities = [1.0f32];
+        let queue_info = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family_index)
+            .queue_priorities(&queue_priorities)];
+        let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
+        let device_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_info)
+            .enabled_extension_names(&device_extensions);
+        let device = unsafe {
+            context.instance.create_device(physical_device, &device_info, None)
+        }
+        .map_err(|error| format!("Vulkan logical-device creation failed: {error:?}"))?;
+        context.queue = Some(unsafe { device.get_device_queue(queue_family_index, 0) });
+        context.swapchain_loader = Some(ash::khr::swapchain::Device::new(&context.instance, &device));
+        context.device = Some(device);
+
+        context.create_swapchain(window, surface_format, present_mode)?;
+        Ok(context)
+    }
+
+    fn create_swapchain(
+        &mut self,
+        window: &ndk::native_window::NativeWindow,
+        surface_format: ash::vk::SurfaceFormatKHR,
+        present_mode: ash::vk::PresentModeKHR,
+    ) -> Result<(), String> {
+        use ash::vk;
+        let surface = self.surface.ok_or_else(|| "Vulkan surface is missing".to_owned())?;
+        let physical_device = self.physical_device.ok_or_else(|| "Vulkan physical device is missing".to_owned())?;
+        let queue_family_index = self.queue_family_index.ok_or_else(|| "Vulkan queue family is missing".to_owned())?;
+        let capabilities = unsafe {
+            self.surface_loader.get_physical_device_surface_capabilities(physical_device, surface)
+        }
+        .map_err(|error| format!("Vulkan surface capabilities failed: {error:?}"))?;
+
+        let requested_extent = if capabilities.current_extent.width != u32::MAX {
+            capabilities.current_extent
+        } else {
+            vk::Extent2D {
+                width: u32::try_from(window.width()).unwrap_or(1)
+                    .clamp(capabilities.min_image_extent.width, capabilities.max_image_extent.width),
+                height: u32::try_from(window.height()).unwrap_or(1)
+                    .clamp(capabilities.min_image_extent.height, capabilities.max_image_extent.height),
+            }
+        };
+        if requested_extent.width == 0 || requested_extent.height == 0 {
+            return Err("Android Vulkan surface has zero extent".to_owned());
+        }
+
+        let desired_images = capabilities.min_image_count.saturating_add(1);
+        let image_count = if capabilities.max_image_count > 0 {
+            desired_images.min(capabilities.max_image_count)
+        } else {
+            desired_images
+        };
+        let supported_alpha = capabilities.supported_composite_alpha;
+        let composite_alpha = [
+            vk::CompositeAlphaFlagsKHR::OPAQUE,
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+            vk::CompositeAlphaFlagsKHR::INHERIT,
+        ]
+        .into_iter()
+        .find(|flag| supported_alpha.contains(*flag))
+        .ok_or_else(|| "No compatible Vulkan composite-alpha mode".to_owned())?;
+        let families = [queue_family_index];
+        let info = vk::SwapchainCreateInfoKHR::default()
+            .surface(surface)
+            .min_image_count(image_count)
+            .image_format(surface_format.format)
+            .image_color_space(surface_format.color_space)
+            .image_extent(requested_extent)
+            .image_array_layers(1)
+            .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .queue_family_indices(&families)
+            .pre_transform(capabilities.current_transform)
+            .composite_alpha(composite_alpha)
+            .present_mode(present_mode)
+            .clipped(true);
+        let loader = self.swapchain_loader.as_ref()
+            .ok_or_else(|| "Vulkan swapchain loader is missing".to_owned())?;
+        let swapchain = unsafe { loader.create_swapchain(&info, None) }
+            .map_err(|error| format!("Vulkan swapchain creation failed: {error:?}"))?;
+        self.swapchain = Some(swapchain);
+        self.extent = requested_extent;
+        self.swapchain_images = unsafe { loader.get_swapchain_images(swapchain) }
+            .map_err(|error| format!("Vulkan swapchain image query failed: {error:?}"))?;
+        if self.swapchain_images.is_empty() {
+            return Err("Vulkan swapchain returned no images".to_owned());
+        }
+        self.image_initialized = vec![false; self.swapchain_images.len()];
+
+        let device = self.device.as_ref()
+            .ok_or_else(|| "Vulkan device is missing".to_owned())?;
+        let command_pool_info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(queue_family_index);
+        self.command_pool = Some(unsafe { device.create_command_pool(&command_pool_info, None) }
+            .map_err(|error| format!("Vulkan command-pool creation failed: {error:?}"))?);
+        let command_pool = self.command_pool.ok_or_else(|| "Vulkan command pool is missing".to_owned())?;
+        let command_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let command_buffers = unsafe { device.allocate_command_buffers(&command_info) }
+            .map_err(|error| format!("Vulkan command-buffer allocation failed: {error:?}"))?;
+        self.command_buffer = command_buffers.first().copied();
+
+        let semaphore_info = vk::SemaphoreCreateInfo::default();
+        self.image_available = Some(unsafe { device.create_semaphore(&semaphore_info, None) }
+            .map_err(|error| format!("Vulkan acquire semaphore failed: {error:?}"))?);
+        self.render_finished = Some(unsafe { device.create_semaphore(&semaphore_info, None) }
+            .map_err(|error| format!("Vulkan present semaphore failed: {error:?}"))?);
+        let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+        self.in_flight_fence = Some(unsafe { device.create_fence(&fence_info, None) }
+            .map_err(|error| format!("Vulkan frame fence failed: {error:?}"))?);
+
+        let byte_count = u64::from(requested_extent.width)
+            .checked_mul(u64::from(requested_extent.height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "Vulkan staging-buffer size overflow".to_owned())?;
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(byte_count)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { device.create_buffer(&buffer_info, None) }
+            .map_err(|error| format!("Vulkan staging buffer creation failed: {error:?}"))?;
+        self.staging_buffer = Some(buffer);
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let memory_properties = unsafe {
+            self.instance.get_physical_device_memory_properties(physical_device)
+        };
+        let mut selected_memory_type = None;
+        for index in 0..memory_properties.memory_type_count as usize {
+            if requirements.memory_type_bits & (1u32 << index) == 0 {
+                continue;
+            }
+            let flags = memory_properties.memory_types[index].property_flags;
+            if flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT) {
+                selected_memory_type = Some(index as u32);
+                break;
+            }
+        }
+        let memory_type_index = selected_memory_type
+            .ok_or_else(|| "No host-visible coherent Vulkan staging memory type".to_owned())?;
+        let allocation_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type_index);
+        let memory = unsafe { device.allocate_memory(&allocation_info, None) }
+            .map_err(|error| format!("Vulkan staging memory allocation failed: {error:?}"))?;
+        self.staging_memory = Some(memory);
+        unsafe { device.bind_buffer_memory(buffer, memory, 0) }
+            .map_err(|error| format!("Vulkan staging memory bind failed: {error:?}"))?;
+        self.staging_size = byte_count;
+        self.staging_coherent = true;
+        self.bgra_surface = matches!(
+            surface_format.format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        );
+        Ok(())
+    }
+
+    fn render(&mut self, panel: LauncherPanel) -> Result<(), String> {
+        use ash::vk;
+        let device = self.device.as_ref().ok_or_else(|| "Vulkan device is missing".to_owned())?;
+        let loader = self.swapchain_loader.as_ref().ok_or_else(|| "Vulkan swapchain loader is missing".to_owned())?;
+        let swapchain = self.swapchain.ok_or_else(|| "Vulkan swapchain is missing".to_owned())?;
+        let queue = self.queue.ok_or_else(|| "Vulkan queue is missing".to_owned())?;
+        let command_buffer = self.command_buffer.ok_or_else(|| "Vulkan command buffer is missing".to_owned())?;
+        let acquire_semaphore = self.image_available.ok_or_else(|| "Vulkan acquire semaphore is missing".to_owned())?;
+        let present_semaphore = self.render_finished.ok_or_else(|| "Vulkan present semaphore is missing".to_owned())?;
+        let fence = self.in_flight_fence.ok_or_else(|| "Vulkan frame fence is missing".to_owned())?;
+        let buffer = self.staging_buffer.ok_or_else(|| "Vulkan staging buffer is missing".to_owned())?;
+        let memory = self.staging_memory.ok_or_else(|| "Vulkan staging memory is missing".to_owned())?;
+
+        unsafe { device.wait_for_fences(&[fence], true, u64::MAX) }
+            .map_err(|error| format!("Vulkan frame fence wait failed: {error:?}"))?;
+
+        let width = usize::try_from(self.extent.width)
+            .map_err(|_| "Vulkan frame width overflow".to_owned())?;
+        let height = usize::try_from(self.extent.height)
+            .map_err(|_| "Vulkan frame height overflow".to_owned())?;
+        let stride = width;
+        let byte_count = width.checked_mul(height).and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "CPU launcher frame size overflow".to_owned())?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(byte_count)
+            .map_err(|_| "CPU launcher frame allocation failed".to_owned())?;
+        pixels.resize(byte_count, 0);
+        draw_launcher_rgba8888(&mut pixels, width, height, stride, panel, true);
+        if self.bgra_surface {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+
+        let mapped = unsafe { device.map_memory(memory, 0, self.staging_size, vk::MemoryMapFlags::empty()) }
+            .map_err(|error| format!("Vulkan staging map failed: {error:?}"))?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(pixels.as_ptr(), mapped.cast::<u8>(), pixels.len());
+            device.unmap_memory(memory);
+        }
+
+        let (image_index, _suboptimal) = unsafe {
+            loader.acquire_next_image(swapchain, u64::MAX, acquire_semaphore, vk::Fence::null())
+        }
+        .map_err(|error| format!("Vulkan swapchain image acquisition failed: {error:?}"))?;
+        let image = *self.swapchain_images.get(image_index as usize)
+            .ok_or_else(|| "Vulkan returned an invalid swapchain image index".to_owned())?;
+        let old_layout = if *self.image_initialized.get(image_index as usize)
+            .ok_or_else(|| "Vulkan image-layout metadata is missing".to_owned())?
+        {
+            vk::ImageLayout::PRESENT_SRC_KHR
+        } else {
+            vk::ImageLayout::UNDEFINED
+        };
+
+        unsafe { device.reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty()) }
+            .map_err(|error| format!("Vulkan command-buffer reset failed: {error:?}"))?;
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        unsafe { device.begin_command_buffer(command_buffer, &begin_info) }
+            .map_err(|error| format!("Vulkan command-buffer begin failed: {error:?}"))?;
+
+        let subresource = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+        let to_transfer = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .old_layout(old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(subresource);
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                if old_layout == vk::ImageLayout::UNDEFINED {
+                    vk::PipelineStageFlags::TOP_OF_PIPE
+                } else {
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE
+                },
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_transfer],
+            );
+        }
+
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .buffer_row_length(0)
+            .buffer_image_height(0)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            )
+            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+            .image_extent(vk::Extent3D { width: self.extent.width, height: self.extent.height, depth: 1 });
+        unsafe {
+            device.cmd_copy_buffer_to_image(
+                command_buffer,
+                buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+
+        let to_present = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(subresource);
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_present],
+            );
+            device.end_command_buffer(command_buffer)
+        }
+        .map_err(|error| format!("Vulkan command-buffer end failed: {error:?}"))?;
+
+        unsafe { device.reset_fences(&[fence]) }
+            .map_err(|error| format!("Vulkan frame-fence reset failed: {error:?}"))?;
+        let wait_semaphores = [acquire_semaphore];
+        let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+        let command_buffers = [command_buffer];
+        let signal_semaphores = [present_semaphore];
+        let submit = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_semaphores)
+            .wait_dst_stage_mask(&wait_stages)
+            .command_buffers(&command_buffers)
+            .signal_semaphores(&signal_semaphores);
+        unsafe { device.queue_submit(queue, &[submit], fence) }
+            .map_err(|error| format!("Vulkan frame submission failed: {error:?}"))?;
+
+        let swapchains = [swapchain];
+        let image_indices = [image_index];
+        let present = vk::PresentInfoKHR::default()
+            .wait_semaphores(&signal_semaphores)
+            .swapchains(&swapchains)
+            .image_indices(&image_indices);
+        unsafe { loader.queue_present(queue, &present) }
+            .map_err(|error| format!("Vulkan frame presentation failed: {error:?}"))?;
+        unsafe { device.queue_wait_idle(queue) }
+            .map_err(|error| format!("Vulkan presentation queue wait failed: {error:?}"))?;
+        self.image_initialized[image_index as usize] = true;
+        Ok(())
     }
 }
 
@@ -457,6 +835,33 @@ impl VulkanSurfaceContext {
 impl Drop for VulkanSurfaceContext {
     fn drop(&mut self) {
         unsafe {
+            if let Some(device) = self.device.as_ref() {
+                let _ = device.device_wait_idle();
+                if let Some(fence) = self.in_flight_fence.take() {
+                    device.destroy_fence(fence, None);
+                }
+                if let Some(semaphore) = self.image_available.take() {
+                    device.destroy_semaphore(semaphore, None);
+                }
+                if let Some(semaphore) = self.render_finished.take() {
+                    device.destroy_semaphore(semaphore, None);
+                }
+                if let Some(pool) = self.command_pool.take() {
+                    device.destroy_command_pool(pool, None);
+                }
+                if let Some(buffer) = self.staging_buffer.take() {
+                    device.destroy_buffer(buffer, None);
+                }
+                if let Some(memory) = self.staging_memory.take() {
+                    device.free_memory(memory, None);
+                }
+            }
+            if let (Some(loader), Some(swapchain)) = (self.swapchain_loader.as_ref(), self.swapchain.take()) {
+                loader.destroy_swapchain(swapchain, None);
+            }
+            if let Some(device) = self.device.take() {
+                device.destroy_device(None);
+            }
             if let Some(surface) = self.surface.take() {
                 self.surface_loader.destroy_surface(surface, None);
             }
@@ -500,7 +905,7 @@ pub fn android_main(app: android_activity::AndroidApp) {
 
     let mut destroy_requested = false;
     let mut active_panel = LauncherPanel::Overview;
-    let mut vulkan_surface: Option<VulkanSurfaceContext> = None;
+    let mut vulkan_renderer: Option<VulkanSurfaceContext> = None;
     while !destroy_requested {
         app.poll_events(Some(Duration::from_millis(16)), |event| match event {
             PollEvent::Main(MainEvent::Destroy) => destroy_requested = true,
@@ -539,8 +944,16 @@ pub fn android_main(app: android_activity::AndroidApp) {
                 }
                 if let Some(panel) = selection {
                     active_panel = panel;
-                    if let Some(window) = app.native_window() {
-                        render_native_window(&window, active_panel, vulkan_surface.is_some());
+                    if let Some(renderer) = vulkan_renderer.as_mut() {
+                        if let Err(error) = renderer.render(active_panel) {
+                            eprintln!("Vulkan presentation failed; falling back to NativeWindow: {error}");
+                            vulkan_renderer = None;
+                        }
+                    }
+                    if vulkan_renderer.is_none() {
+                        if let Some(window) = app.native_window() {
+                            render_native_window(&window, active_panel, false);
+                        }
                     }
                 }
             }
@@ -549,36 +962,32 @@ pub fn android_main(app: android_activity::AndroidApp) {
             | PollEvent::Main(MainEvent::RedrawNeeded { .. })
             | PollEvent::Main(MainEvent::GainedFocus) => {
                 if let Some(window) = app.native_window() {
-                    if vulkan_surface.is_none() {
+                    if vulkan_renderer.is_none() {
                         match VulkanSurfaceContext::create(&window) {
-                            Ok(context) => {
-                                if let Some(name) = context.device_name.as_deref() {
-                                    eprintln!("Vulkan surface ready on {name}");
+                            Ok(renderer) => {
+                                if let Some(name) = renderer.device_name.as_deref() {
+                                    eprintln!("Vulkan swapchain initialized on {name}");
                                 }
-                                if let (Some(queue), Some(format), Some(mode), Some(device)) = (
-                                    context.queue_family_index,
-                                    context.surface_format,
-                                    context.present_mode,
-                                    context.physical_device,
-                                ) {
-                                    eprintln!(
-                                        "Vulkan presentation capability: device={device:?}, queue={queue}, format={}, mode={}",
-                                        format.format.as_raw(),
-                                        mode.as_raw()
-                                    );
-                                }
-                                vulkan_surface = Some(context);
+                                vulkan_renderer = Some(renderer);
                             }
                             Err(error) => {
-                                eprintln!("Vulkan initialization pending: {error}");
+                                eprintln!("Vulkan swapchain unavailable; using NativeWindow fallback: {error}");
                             }
                         }
                     }
-                    render_native_window(&window, active_panel, vulkan_surface.is_some());
+                    if let Some(renderer) = vulkan_renderer.as_mut() {
+                        if let Err(error) = renderer.render(active_panel) {
+                            eprintln!("Vulkan frame failed; using NativeWindow fallback: {error}");
+                            vulkan_renderer = None;
+                        }
+                    }
+                    if vulkan_renderer.is_none() {
+                        render_native_window(&window, active_panel, false);
+                    }
                 }
             }
             PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
-                vulkan_surface = None;
+                vulkan_renderer = None;
                 eprintln!("Peanuts Rust rewrite surface detached");
             }
             _ => {}
