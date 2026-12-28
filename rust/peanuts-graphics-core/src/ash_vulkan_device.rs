@@ -72,6 +72,23 @@ pub fn select_surface_extent(
     Some(vk::Extent2D { width, height })
 }
 
+/// Selects compositor-managed surface rotation for the compatibility renderer.
+///
+/// The current launcher renders in the Android window's logical orientation but
+/// does not yet rotate its egui meshes, clip rectangles, viewport and touch
+/// coordinates for Vulkan pre-rotation. Requesting IDENTITY here deliberately
+/// leaves the currentTransform mismatch to Android's presentation engine, so
+/// the image is shown upright instead of being presented sideways. Once the
+/// renderer implements the complete pre-rotation path, it can select
+/// currentTransform and rotate all render/input geometry together.
+pub fn select_surface_pre_transform(
+    supported: vk::SurfaceTransformFlagsKHR,
+) -> Option<vk::SurfaceTransformFlagsKHR> {
+    supported
+        .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+        .then_some(vk::SurfaceTransformFlagsKHR::IDENTITY)
+}
+
 /// Uses minImageCount + 1 while respecting a nonzero surface maximum.
 pub fn choose_swapchain_image_count(minimum: u32, maximum: u32) -> Option<u32> {
     let preferred = minimum.checked_add(1)?;
@@ -168,6 +185,13 @@ pub fn abi_self_check() -> bool {
         && choose_composite_alpha(
             vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED | vk::CompositeAlphaFlagsKHR::INHERIT,
         ) == Some(vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED)
+        && select_surface_pre_transform(
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+                | vk::SurfaceTransformFlagsKHR::ROTATE_90,
+        ) == Some(vk::SurfaceTransformFlagsKHR::IDENTITY)
+        && select_surface_pre_transform(
+            vk::SurfaceTransformFlagsKHR::ROTATE_90,
+        ).is_none()
 }
 
 #[cfg(target_os = "android")]
@@ -175,7 +199,7 @@ mod android {
     use super::{
         choose_composite_alpha, choose_swapchain_image_count,
         queue_supports_graphics_compute_present, select_surface_extent,
-        select_surface_format, SwapchainInfo,
+        select_surface_format, select_surface_pre_transform, SwapchainInfo,
     };
     use crate::ash_vulkan_memory::{
         create_ash_vulkan_tegra_gpu_memory_manager,
@@ -206,6 +230,7 @@ mod android {
         NoColorAttachmentUsage,
         InvalidWindowExtent,
         NoCompositeAlphaMode,
+        NoIdentitySurfaceTransform,
     }
 
     impl From<vk::Result> for VulkanAndroidBootstrapError {
@@ -845,6 +870,19 @@ mod android {
             .ok_or(VulkanAndroidBootstrapError::InvalidWindowExtent)?;
             let composite_alpha = choose_composite_alpha(capabilities.supported_composite_alpha)
                 .ok_or(VulkanAndroidBootstrapError::NoCompositeAlphaMode)?;
+            // Keep the swapchain in the Activity's current logical orientation.
+            // The launcher has not yet implemented Vulkan pre-rotation for egui
+            // geometry, viewport/scissor and touch coordinates. On Android all
+            // presentation transforms are supported, so IDENTITY delegates this
+            // rotation to the compositor and avoids a 90-degree sideways UI.
+            let pre_transform = select_surface_pre_transform(capabilities.supported_transforms)
+                .ok_or(VulkanAndroidBootstrapError::NoIdentitySurfaceTransform)?;
+            if capabilities.current_transform != vk::SurfaceTransformFlagsKHR::IDENTITY {
+                eprintln!(
+                    "Peanuts Vulkan: current surface transform {:?}; using IDENTITY preTransform so Android rotates the logical-orientation frame",
+                    capabilities.current_transform
+                );
+            }
 
             if self.swapchain.is_some() {
                 unsafe { self.device.device_wait_idle()?; }
@@ -874,7 +912,7 @@ mod android {
                 .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
                 .image_sharing_mode(sharing_mode)
                 .queue_family_indices(queue_indices)
-                .pre_transform(capabilities.current_transform)
+                .pre_transform(pre_transform)
                 .composite_alpha(composite_alpha)
                 .present_mode(vk::PresentModeKHR::FIFO)
                 .clipped(true)
