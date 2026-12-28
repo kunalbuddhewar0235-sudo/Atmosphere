@@ -4,7 +4,7 @@
 //! authenticity. AES-XTS decrypts the metadata but does not authenticate it;
 //! RSA signature verification and section-data decryption are separate stages.
 
-use aes::cipher::{BlockDecrypt, consts::{U16, U32}, Array, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, consts::{U16, U32}, Array, KeyInit};
 use aes::Aes128;
 use rsa::{PublicKey, sha2::Sha256 as RsaSha256};
 use sha2::{Digest, Sha256};
