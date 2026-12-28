@@ -877,12 +877,13 @@ mod android {
             // rotation to the compositor and avoids a 90-degree sideways UI.
             let pre_transform = select_surface_pre_transform(capabilities.supported_transforms)
                 .ok_or(VulkanAndroidBootstrapError::NoIdentitySurfaceTransform)?;
-            if capabilities.current_transform != vk::SurfaceTransformFlagsKHR::IDENTITY {
-                eprintln!(
-                    "Peanuts Vulkan: current surface transform {:?}; using IDENTITY preTransform so Android rotates the logical-orientation frame",
-                    capabilities.current_transform
-                );
-            }
+            eprintln!(
+                "Peanuts Vulkan surface rotation policy: currentTransform={:?}, preTransform={:?}, logicalWindow={}x{}",
+                capabilities.current_transform,
+                pre_transform,
+                requested_width,
+                requested_height
+            );
 
             if self.swapchain.is_some() {
                 unsafe { self.device.device_wait_idle()?; }
