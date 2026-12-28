@@ -135,4 +135,4 @@ if failures:
     sys.exit(1)
 
 print("RUST-NATIVE ANDROID APP LAYOUT: PASS")
-print("Legacy app modules are absent; the Rust NativeActivity app and CI are configured.")
+print("Rust-only Android layout PASS: legacy app/native sources are absent and Rust code has no direct JNI bindings.")
