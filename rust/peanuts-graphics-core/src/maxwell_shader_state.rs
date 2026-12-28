@@ -18,6 +18,7 @@ pub const APPLY_INVALID_METHOD_WRITE: i32 = -2;
 pub const APPLY_INVALID_ADDRESS: i32 = -3;
 pub const APPLY_INVALID_STAGE_ID: i32 = -4;
 pub const APPLY_INVALID_CONSTANT_BUFFER_INDEX: i32 = -5;
+pub const APPLY_INVALID_CONSTANT_BUFFER_UPLOAD: i32 = -6;
 
 const SET_PROGRAM_REGION: u16 = 0x1608;
 const SET_PROGRAM: u16 = 0x2000;
@@ -97,6 +98,13 @@ impl MaxwellConstantBufferBinding {
 /// The 18 bank descriptors are independent of the five CB_BIND stage registers.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MaxwellConstantBufferWrite {
+    pub gpu_address: u64,
+    pub value: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellConstantBufferBank {
     pub address: u64,
     pub size: u32,
@@ -119,7 +127,7 @@ impl MaxwellConstantBufferBank {
         {
             return None;
         }
-        let end = self.address.checked_add(required_bytes)?;
+        let end = self.address.checked_add(u64::from(self.size))?;
         if self.address == 0 || end > (1u64 << 40) { return None; }
         Some((self.address, required_bytes))
     }
@@ -171,6 +179,59 @@ fn capture_iova_half(
         *lower_valid = true;
     }
     if *address > MAX_GUEST_GPU_VA { return APPLY_INVALID_ADDRESS; }
+    APPLY_RECOGNIZED
+}
+
+/// Resolve one CB_DATA register write against the selector state as it exists
+/// immediately before the method. The caller applies this to a transaction
+/// candidate and advances CB_POS only after the method is accepted.
+pub(crate) fn prepare_constbuf_data_write(
+    state: &MaxwellShaderStateCapture,
+    subchannel: u8,
+    method: u16,
+    value: u32,
+) -> Result<Option<MaxwellConstantBufferWrite>, i32> {
+    if subchannel >= 8 || !(LOAD_CONSTBUF_DATA..LOAD_CONSTBUF_DATA
+        + 4 * MAXWELL_SHADER_CONSTANT_BUFFER_DATA_WORDS as u16).contains(&method)
+    {
+        return Ok(None);
+    }
+    let upload = &state.subchannels[usize::from(subchannel)].constbuf_upload;
+    if !upload.selector_size_valid || upload.selector_size == 0
+        || !upload.selector_upper_valid || !upload.selector_lower_valid
+        || !upload.load_offset_valid || upload.selector_address == 0
+    {
+        return Err(APPLY_INVALID_CONSTANT_BUFFER_UPLOAD);
+    }
+    if upload.load_offset & 3 != 0 {
+        return Err(APPLY_INVALID_CONSTANT_BUFFER_UPLOAD);
+    }
+    let next_offset = upload.load_offset.checked_add(4)
+        .ok_or(APPLY_INVALID_CONSTANT_BUFFER_UPLOAD)?;
+    if next_offset > upload.selector_size {
+        return Err(APPLY_INVALID_CONSTANT_BUFFER_UPLOAD);
+    }
+    let gpu_address = upload.selector_address.checked_add(u64::from(upload.load_offset))
+        .ok_or(APPLY_INVALID_ADDRESS)?;
+    let end = gpu_address.checked_add(4).ok_or(APPLY_INVALID_ADDRESS)?;
+    if gpu_address & 3 != 0 || end > (1u64 << 40) {
+        return Err(APPLY_INVALID_ADDRESS);
+    }
+    Ok(Some(MaxwellConstantBufferWrite { gpu_address, value }))
+}
+
+/// Advance the CB_POS cursor after the corresponding CB_DATA word has been
+/// staged. The new cursor may equal CB_SIZE, but a subsequent word is rejected.
+pub(crate) fn advance_constbuf_data_cursor(
+    state: &mut MaxwellShaderStateCapture,
+    subchannel: u8,
+) -> i32 {
+    if subchannel >= 8 { return APPLY_INVALID_POINTER; }
+    let upload = &mut state.subchannels[usize::from(subchannel)].constbuf_upload;
+    let Some(next) = upload.load_offset.checked_add(4) else {
+        return APPLY_INVALID_CONSTANT_BUFFER_UPLOAD;
+    };
+    upload.load_offset = next;
     APPLY_RECOGNIZED
 }
 

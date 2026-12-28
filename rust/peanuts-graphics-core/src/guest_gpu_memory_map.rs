@@ -439,6 +439,31 @@ impl GuestGpuMemoryMap {
         Ok(())
     }
 
+    fn resolve_write(
+        &self,
+        gpu_va: u64,
+        byte_len: u64,
+    ) -> Result<(GuestGpuMemoryObjectInfo, ResolvedGpuMapping, u64), GuestGpuMemoryMapError> {
+        let mapping = self.address_space.resolve(gpu_va, byte_len)?;
+        let object = self.objects.get(&mapping.memory_handle)
+            .ok_or(GuestGpuMemoryMapError::MemoryObjectNotFound)?;
+        if object.info.identity.generation != mapping.allocation_generation {
+            return Err(GuestGpuMemoryMapError::StaleMemoryObject);
+        }
+        if !object.info.access.permits(ResourceAccess::WriteOnly) {
+            return Err(GuestGpuMemoryMapError::AccessDenied);
+        }
+        let guest_cpu_address = object.info.guest_cpu_base
+            .checked_add(mapping.buffer_offset)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        let object_end = mapping.buffer_offset.checked_add(byte_len)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        if object_end > object.info.byte_len {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        Ok((object.info, mapping, guest_cpu_address))
+    }
+
     fn resolve_read(
         &self,
         gpu_va: u64,
@@ -462,6 +487,36 @@ impl GuestGpuMemoryMap {
             return Err(GuestGpuMemoryMapError::InvalidArgument);
         }
         Ok((object.info, mapping, guest_cpu_address))
+    }
+
+    /// Atomically write Maxwell CB_DATA words through validated guest GPU mappings.
+    /// The GPU allocation and original GuestMemory region identities are checked
+    /// for every word before GuestMemory commits the whole batch.
+    pub fn write_u32_batch(
+        &self,
+        guest_memory: &mut GuestMemory,
+        writes: &[(u64, u32)],
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let mut cpu_writes = Vec::new();
+        cpu_writes.try_reserve_exact(writes.len())
+            .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
+        for (gpu_va, value) in writes {
+            if gpu_va & 3 != 0 {
+                return Err(GuestGpuMemoryMapError::InvalidArgument);
+            }
+            let (object, _, guest_cpu_address) = self.resolve_write(*gpu_va, 4)?;
+            if guest_memory.mapped_region_identity(guest_cpu_address, 4)
+                != Ok(object.guest_region_identity)
+            {
+                return Err(GuestGpuMemoryMapError::StaleMappingIdentity);
+            }
+            cpu_writes.push((guest_cpu_address, *value));
+        }
+        guest_memory.write_u32_batch(&cpu_writes)?;
+        Ok(())
     }
 
     /// Return the readable byte extent remaining in the exact current GPU
