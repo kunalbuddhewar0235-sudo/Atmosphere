@@ -19,7 +19,7 @@ mod certificate;
 pub use certificate::{
     MAX_ES_CERTIFICATE_CHAIN_BYTES, MAX_ES_CERTIFICATES, EsCertificate, EsCertificateChain,
     EsCertificateError, EsCertificatePublicKeyType, EsCertificateSignatureType,
-    EsRootTrustAnchor, EsRootTrustAnchorKind,
+    EsRootTrustAnchor, EsRootTrustAnchorKind, EsTicketSigningKey,
 };
 
 mod ticket;

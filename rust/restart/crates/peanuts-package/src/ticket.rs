@@ -5,7 +5,9 @@
 //! the certificate chain and then supply the selected ticket signing public key.
 //! No Nintendo root or ticket certificate is embedded here.
 
-use crate::certificate::{EsCertificateChain, EsCertificateError, EsRootTrustAnchor};
+use crate::certificate::{EsCertificateChain, EsCertificateError, EsRootTrustAnchor, EsTicketSigningKey};
+use purecrypto::ec::binary::{BinaryCurveId, BinaryPublicKey, BinarySignature};
+use purecrypto::hash::{Sha1 as PureSha1, Sha256 as PureSha256};
 use crate::nca::{NcaContentKey, NcaError, NcaHeader};
 use hmac::{Hmac, KeyInit, Mac};
 use rsa::{Oaep, Pkcs1v15Sign, PrivateKey, PublicKey, sha2::{Digest as _, Sha256 as RsaSha256}, traits::PublicKeyParts};
@@ -397,9 +399,12 @@ impl<'a> Ticket<'a> {
             .verify(root_public_key)
             .map_err(TicketError::CertificateChainVerificationFailed)?;
         let signing_key = certificate_chain
-            .ticket_signing_key(self.issuer())
+            .ticket_verification_key(self.issuer())
             .map_err(TicketError::CertificateChainVerificationFailed)?;
-        self.verify_signature(signing_key)
+        match signing_key {
+            EsTicketSigningKey::Rsa(key) => self.verify_signature(key),
+            EsTicketSigningKey::Ecdsa233(key) => self.verify_ecdsa_signature(key),
+        }
     }
 
     /// Verifies an RSA ticket through a validated certificate chain and explicit ES Root.
@@ -418,6 +423,43 @@ impl<'a> Ticket<'a> {
             .ticket_signing_key(self.issuer())
             .map_err(TicketError::CertificateChainVerificationFailed)?;
         self.verify_signature(signing_key)
+    }
+
+    /// Verifies ECDSA-233/SHA-1 or ECDSA-233/SHA-256 ticket signatures.
+    ///
+    /// The key must be obtained from an ES certificate chain that has already
+    /// been validated against the selected Root trust anchor.
+    pub fn verify_ecdsa_signature(
+        &self,
+        trusted_ticket_key: &BinaryPublicKey,
+    ) -> Result<(), TicketError> {
+        let signature_end = 4usize
+            .checked_add(self.signature_type.signature_len())
+            .ok_or(TicketError::Truncated)?;
+        let signature = self
+            .source
+            .get(4..signature_end)
+            .ok_or(TicketError::Truncated)?;
+        let body_end = self
+            .body_offset
+            .checked_add(TICKET_FIXED_BODY_BYTES)
+            .ok_or(TicketError::Truncated)?;
+        let body = self
+            .source
+            .get(self.body_offset..body_end)
+            .ok_or(TicketError::Truncated)?;
+        let parsed_signature = BinarySignature::from_bytes(BinaryCurveId::Sect233r1, signature)
+            .map_err(|_| TicketError::SignatureVerificationFailed)?;
+
+        match self.signature_type {
+            TicketSignatureType::EcdsaSha1 => trusted_ticket_key
+                .verify::<PureSha1>(body, &parsed_signature)
+                .map_err(|_| TicketError::SignatureVerificationFailed),
+            TicketSignatureType::EcdsaSha256 => trusted_ticket_key
+                .verify::<PureSha256>(body, &parsed_signature)
+                .map_err(|_| TicketError::SignatureVerificationFailed),
+            _ => Err(TicketError::UnsupportedSignatureAlgorithm),
+        }
     }
 
     /// Verifies an HMAC-SHA1-160 ticket signature using a caller-supplied secret.

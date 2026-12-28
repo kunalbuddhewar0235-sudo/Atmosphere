@@ -5,6 +5,8 @@
 //! The Root public key is supplied by the caller; no console trust anchor is
 //! embedded in this crate.
 
+use purecrypto::ec::binary::{BinaryCurveId, BinaryPublicKey, BinarySignature};
+use purecrypto::hash::{Sha1 as PureSha1, Sha256 as PureSha256};
 use rsa::{BoxedUint, Pkcs1v15Sign, PublicKey, sha2::{Digest as _, Sha256}};
 use sha1::Sha1;
 
@@ -28,7 +30,7 @@ pub enum EsCertificatePublicKeyType {
     /// 2048-bit RSA public key.
     Rsa2048,
     /// 233-bit ECDSA public key (parsing only; verification is not implemented).
-    Ecdsa233,
+    Ecdsa233(BinaryPublicKey),
 }
 
 /// Supported ES certificate signature encodings.
@@ -114,6 +116,8 @@ pub enum EsCertificateError {
     InvalidCertificateName,
     /// The certificate RSA modulus or exponent is malformed.
     InvalidRsaPublicKey,
+    /// The certificate ECDSA point is invalid or outside the sect233r1 subgroup.
+    InvalidEcdsaPublicKey,
     /// The same issuer/subject certificate identity appears more than once.
     DuplicateCertificate,
     /// No supplied certificate signs this certificate and it is not Root-signed.
@@ -220,6 +224,15 @@ const RETAIL_ES_ROOT_MODULUS_HEX: &str = "F8246C58BAE7500301FBB7C2EBE0010571DA92
 /// Development ES Root modulus (RSA-4096, public exponent 65537).
 /// Sourced from nstool's kDevBroadOnRsaKeyAndCert table.
 const DEVELOPMENT_ES_ROOT_MODULUS_HEX: &str = "D01FE100D43556B24B56DAE971B5A5D384B93003BE1BBF28A2305B060645467D5B0251D2561A274F9E9F9CEC646150AB3D2AE3366866ACA4BAE81AE3D79AA6B04A8BCBA7E6FB648945EBDFDB85BA091FD7D114B5A3A780E3A22E6ECD87B5A4C6F910E4032208814B0CEEA1A17DF739695F617EF63528DB949637A056037F7B32413895C0A8F1982E1565E38EEDC22E590EE2677B8609F48C2E303FBC405CAC18042F822084E4936803DA7F41349248562B8EE12F78F803246330BC7BE7EE724AF458A472E7AB46A1A7C10C2F18FA07C3DDD89806A11C9CC130B247A33C8D47DE67F29E5577B11C43493D5BBA7634A7E4E71531B7DF5981FE24A114554CBD8F005CE1DB35085CCFC77806B6DE254068A26CB5492D4580438FE1E5A9ED75C5ED451DCE789439CCC3BA28A2312A1B8719EF0F73B713950C02591A7462A607F37C0AA7A18FA943A36D752A5F4192F0136100AA9CB41BBE14BEB1F9FC692FDFA09446DE5A9DDE2CA5F68C1C0C21429287CB2DAAA3D263752F73E09FAF4479D2817429F69800AFDE6B592DC19882BDF581CCABF2CB91029EF35C4CFDBBFF49C1FA1B2FE31DE7A560ECB47EBCFE32425B956F81B69917487E3B789151DB2E78B1FD2EBE7E626B3EA165B4FB00CCB751AF507329C4A3939EA6DD9C50A0E7386B0145796B41AF61F78555944F3BC22DC3BD0D00F8798A42B1AAA08320659AC7395AB4F329";
+
+/// Public-key type exposed by a validated ticket-issuer certificate.
+#[derive(Clone, Copy)]
+pub enum EsTicketSigningKey<'a> {
+    /// RSA public key for an RSA-signed ticket.
+    Rsa(&'a PublicKey),
+    /// sect233r1 binary-field ECDSA public key.
+    Ecdsa233(&'a BinaryPublicKey),
+}
 
 /// Parsed ES certificate with its signed body retained as a borrowed slice.
 pub struct EsCertificate<'a> {
@@ -374,11 +387,29 @@ impl<'a> EsCertificateChain<'a> {
                         CertificatePublicKey::Rsa2048(public_key),
                     )
                 }
-                2 => (
-                    EsCertificatePublicKeyType::Ecdsa233,
-                    CERTIFICATE_HEADER_BYTES + ECDSA_CERT_PUBLIC_KEY_BYTES,
-                    CertificatePublicKey::Ecdsa233,
-                ),
+                2 => {
+                    let body_len = CERTIFICATE_HEADER_BYTES + ECDSA_CERT_PUBLIC_KEY_BYTES;
+                    let body_end = body_start.checked_add(body_len)
+                        .ok_or(EsCertificateError::InvalidCertificateBody)?;
+                    let body = source.get(body_start..body_end)
+                        .ok_or(EsCertificateError::InvalidCertificateBody)?;
+                    let x_start = CERTIFICATE_HEADER_BYTES;
+                    let x_end = x_start + 0x1e;
+                    let y_end = x_end + 0x1e;
+                    let mut sec1 = Vec::new();
+                    sec1.try_reserve_exact(1 + 0x1e + 0x1e)
+                        .map_err(|_| EsCertificateError::AllocationFailed)?;
+                    sec1.push(0x04);
+                    sec1.extend_from_slice(&body[x_start..x_end]);
+                    sec1.extend_from_slice(&body[x_end..y_end]);
+                    let public_key = BinaryPublicKey::from_sec1(BinaryCurveId::Sect233r1, &sec1)
+                        .map_err(|_| EsCertificateError::InvalidEcdsaPublicKey)?;
+                    (
+                        EsCertificatePublicKeyType::Ecdsa233,
+                        body_len,
+                        CertificatePublicKey::Ecdsa233(public_key),
+                    )
+                },
                 _ => return Err(EsCertificateError::InvalidCertificateBody),
             };
 
@@ -456,8 +487,8 @@ impl<'a> EsCertificateChain<'a> {
                 }
 
                 if certificate.issuer == "Root" {
-                    verify_rsa_signature(
-                        root_public_key,
+                    verify_es_signature(
+                        EsTicketSigningKey::Rsa(root_public_key),
                         certificate.signature_type,
                         certificate.signed_body,
                         certificate.signature,
@@ -481,12 +512,10 @@ impl<'a> EsCertificateChain<'a> {
 
                 let parent_key = match &self.certificates[parent_index].public_key {
                     CertificatePublicKey::Rsa4096(key)
-                    | CertificatePublicKey::Rsa2048(key) => key,
-                    CertificatePublicKey::Ecdsa233 => {
-                        return Err(EsCertificateError::UnsupportedSignatureAlgorithm);
-                    }
+                    | CertificatePublicKey::Rsa2048(key) => EsTicketSigningKey::Rsa(key),
+                    CertificatePublicKey::Ecdsa233(key) => EsTicketSigningKey::Ecdsa233(key),
                 };
-                verify_rsa_signature(
+                verify_es_signature(
                     parent_key,
                     certificate.signature_type,
                     certificate.signed_body,
@@ -513,6 +542,28 @@ impl<'a> EsCertificateChain<'a> {
         self.verify(trust_anchor.public_key())
     }
 
+    /// Resolves a ticket issuer identity to its RSA or ECDSA signing key.
+    ///
+    /// Call the chain verifier successfully before using the returned key.
+    pub fn ticket_verification_key(
+        &self,
+        ticket_issuer: &[u8],
+    ) -> Result<EsTicketSigningKey<'_>, EsCertificateError> {
+        let ticket_issuer = core::str::from_utf8(ticket_issuer)
+            .map_err(|_| EsCertificateError::InvalidCertificateName)?;
+        let certificate = self
+            .certificates
+            .iter()
+            .find(|certificate| certificate.identity == ticket_issuer)
+            .ok_or(EsCertificateError::TicketIssuerNotFound)?;
+
+        match &certificate.public_key {
+            CertificatePublicKey::Rsa4096(key)
+            | CertificatePublicKey::Rsa2048(key) => Ok(EsTicketSigningKey::Rsa(key)),
+            CertificatePublicKey::Ecdsa233(key) => Ok(EsTicketSigningKey::Ecdsa233(key)),
+        }
+    }
+
     /// Resolves a ticket issuer identity to its RSA signing key.
     ///
     /// Call verify successfully first. Ticket issuer names are the ES
@@ -532,7 +583,7 @@ impl<'a> EsCertificateChain<'a> {
         match &certificate.public_key {
             CertificatePublicKey::Rsa4096(key)
             | CertificatePublicKey::Rsa2048(key) => Ok(key),
-            CertificatePublicKey::Ecdsa233 => {
+            CertificatePublicKey::Ecdsa233(_) => {
                 Err(EsCertificateError::TicketIssuerKeyUnsupported)
             }
         }
@@ -567,25 +618,55 @@ fn parse_rsa_public_key(
     PublicKey::new(n, e).map_err(|_| EsCertificateError::InvalidRsaPublicKey)
 }
 
-fn verify_rsa_signature(
-    public_key: &PublicKey,
+fn verify_es_signature(
+    public_key: EsTicketSigningKey<'_>,
     signature_type: EsCertificateSignatureType,
     signed_body: &[u8],
     signature: &[u8],
 ) -> Result<(), EsCertificateError> {
-    if !signature_type.is_rsa() {
-        return Err(EsCertificateError::UnsupportedSignatureAlgorithm);
+    match (public_key, signature_type) {
+        (EsTicketSigningKey::Rsa(key), sig_type) if sig_type.is_rsa() => {
+            let verified = if sig_type.uses_sha1() {
+                let digest = Sha1::digest(signed_body);
+                key.verify(Pkcs1v15Sign::new::<Sha1>(), &digest, signature)
+            } else {
+                let digest = Sha256::digest(signed_body);
+                key.verify(Pkcs1v15Sign::new::<Sha256>(), &digest, signature)
+            };
+            verified.map_err(|_| EsCertificateError::SignatureVerificationFailed)
+        }
+        (EsTicketSigningKey::Ecdsa233(key), EsCertificateSignatureType::Ecdsa233Sha1) => {
+            verify_ecdsa233_sha1(key, signed_body, signature)
+        }
+        (EsTicketSigningKey::Ecdsa233(key), EsCertificateSignatureType::Ecdsa233Sha256) => {
+            verify_ecdsa233_sha256(key, signed_body, signature)
+        }
+        _ => Err(EsCertificateError::IssuerKeyTypeMismatch),
     }
+}
 
-    let verified = if signature_type.uses_sha1() {
-        let digest = Sha1::digest(signed_body);
-        public_key.verify(Pkcs1v15Sign::new::<Sha1>(), &digest, signature)
-    } else {
-        let digest = Sha256::digest(signed_body);
-        public_key.verify(Pkcs1v15Sign::new::<Sha256>(), &digest, signature)
-    };
+fn verify_ecdsa233_sha1(
+    public_key: &BinaryPublicKey,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), EsCertificateError> {
+    let signature = BinarySignature::from_bytes(BinaryCurveId::Sect233r1, signature)
+        .map_err(|_| EsCertificateError::SignatureVerificationFailed)?;
+    public_key
+        .verify::<PureSha1>(message, &signature)
+        .map_err(|_| EsCertificateError::SignatureVerificationFailed)
+}
 
-    verified.map_err(|_| EsCertificateError::SignatureVerificationFailed)
+fn verify_ecdsa233_sha256(
+    public_key: &BinaryPublicKey,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), EsCertificateError> {
+    let signature = BinarySignature::from_bytes(BinaryCurveId::Sect233r1, signature)
+        .map_err(|_| EsCertificateError::SignatureVerificationFailed)?;
+    public_key
+        .verify::<PureSha256>(message, &signature)
+        .map_err(|_| EsCertificateError::SignatureVerificationFailed)
 }
 
 fn read_u32_be(source: &[u8], offset: usize) -> Option<u32> {
