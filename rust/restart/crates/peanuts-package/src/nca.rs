@@ -75,6 +75,10 @@ pub enum NcaError {
     MissingNpdmSignatureKey,
     /// A rights-ID NCA requires its title key instead of the encrypted key area.
     RightsIdRequiresTitleKey,
+    /// The NCA key-area index is not application, ocean, or system.
+    InvalidKeyAreaIndex,
+    /// The NCA master-key generation is outside the supported 0..=31 range.
+    UnsupportedMasterKeyGeneration,
     /// The selected section cipher is not ordinary AES-CTR.
     UnsupportedSectionCipher,
     /// An NCA RSA-PSS header signature did not verify against the supplied trust key.
@@ -135,6 +139,26 @@ pub struct NcaSection {
     pub entry: NcaSectionEntry,
     /// Decrypted filesystem metadata.
     pub fs_header: NcaFsHeader,
+}
+
+/// A derived AES-128 NCA key-area encryption key (KAEK).
+///
+/// The underlying key bytes are zeroized when this value is dropped.
+pub struct NcaKeyAreaEncryptionKey {
+    key: [u8; 16],
+}
+
+impl NcaKeyAreaEncryptionKey {
+    /// Returns the derived KAEK by shared reference.
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.key
+    }
+}
+
+impl Drop for NcaKeyAreaEncryptionKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 /// Four content-encryption keys decrypted from an NCA key area.
@@ -204,6 +228,21 @@ pub struct NcaHeader {
 }
 
 impl NcaHeader {
+    /// Returns the firmware master-key revision used for this NCA.
+    ///
+    /// Both encoded generations 0 and 1 select master-key revision 0;
+    /// later generations are one greater than the corresponding revision.
+    /// The revision index is derived from the maximum of the legacy and
+    /// current header generation fields.
+    pub fn master_key_revision(&self) -> Result<u8, NcaError> {
+        let generation = self.key_generation_old.max(self.key_generation);
+        let revision = generation.saturating_sub(1);
+        if revision > 0x1f {
+            return Err(NcaError::UnsupportedMasterKeyGeneration);
+        }
+        Ok(revision)
+    }
+
     /// Decrypts an NCA header using the supplied 32-byte header XTS key.
     ///
     /// NCA3 decrypts the first two sectors with data-unit indexes 0 and 1,
@@ -481,6 +520,54 @@ impl NcaHeader {
         )
     }
 
+    /// Derives this NCA's KAEK from caller-supplied firmware key material.
+    ///
+    /// This follows the hactool key-generation sequence:
+    /// 1. AES-ECB decrypt aes_kek_generation_source with the selected master key.
+    /// 2. AES-ECB decrypt the selected application/ocean/system source with that KEK.
+    /// 3. AES-ECB decrypt aes_key_generation_source with the intermediate key.
+    ///
+    /// No firmware keys or key sources are embedded in this library. The caller
+    /// must select the master key using master_key_revision() and provide the
+    /// three corresponding source values from its user-owned key set.
+    pub fn derive_key_area_encryption_key(
+        &self,
+        master_key: &[u8; 16],
+        aes_kek_generation_source: &[u8; 16],
+        aes_key_generation_source: &[u8; 16],
+        key_area_key_sources: &[[u8; 16]; 3],
+    ) -> Result<NcaKeyAreaEncryptionKey, NcaError> {
+        let source_index = usize::from(self.key_area_encryption_key_index);
+        let key_area_key_source = key_area_key_sources
+            .get(source_index)
+            .ok_or(NcaError::InvalidKeyAreaIndex)?;
+
+        let mut kek = aes128_ecb_decrypt_block(master_key, aes_kek_generation_source);
+        let mut source_key = aes128_ecb_decrypt_block(&kek, key_area_key_source);
+        let key = aes128_ecb_decrypt_block(&source_key, aes_key_generation_source);
+        kek.zeroize();
+        source_key.zeroize();
+
+        Ok(NcaKeyAreaEncryptionKey { key })
+    }
+
+    /// Derives and applies the KAEK for this NCA using caller-provided keys.
+    pub fn decrypt_key_area_from_sources(
+        &self,
+        master_key: &[u8; 16],
+        aes_kek_generation_source: &[u8; 16],
+        aes_key_generation_source: &[u8; 16],
+        key_area_key_sources: &[[u8; 16]; 3],
+    ) -> Result<NcaKeyArea, NcaError> {
+        let key = self.derive_key_area_encryption_key(
+            master_key,
+            aes_kek_generation_source,
+            aes_key_generation_source,
+            key_area_key_sources,
+        )?;
+        self.decrypt_key_area(key.as_bytes())
+    }
+
     /// Decrypts the four 16-byte key slots using a caller-derived AES-128
     /// key-area encryption key (KAEK).
     ///
@@ -582,6 +669,22 @@ impl<'a> NcaArchive<'a> {
         self.header.decrypt_key_area(key_area_encryption_key)
     }
 
+    /// Derives the KAEK and decrypts this archive's key area from user keys.
+    pub fn decrypt_key_area_from_sources(
+        &self,
+        master_key: &[u8; 16],
+        aes_kek_generation_source: &[u8; 16],
+        aes_key_generation_source: &[u8; 16],
+        key_area_key_sources: &[[u8; 16]; 3],
+    ) -> Result<NcaKeyArea, NcaError> {
+        self.header.decrypt_key_area_from_sources(
+            master_key,
+            aes_kek_generation_source,
+            aes_key_generation_source,
+            key_area_key_sources,
+        )
+    }
+
     /// Decrypts an ordinary AES-CTR section range with a caller-supplied key.
     pub fn decrypt_section_ctr_in_place(
         &self,
@@ -621,6 +724,16 @@ impl<'a> NcaArchive<'a> {
         let end = start.checked_add(usize::try_from(section.entry.byte_len).ok()?)?;
         self.source.get(start..end)
     }
+}
+
+fn aes128_ecb_decrypt_block(key: &[u8; 16], ciphertext: &[u8; 16]) -> [u8; 16] {
+    let cipher = Aes128::new(&Array::<u8, U16>(*key));
+    let mut block = Array::<u8, U16>(*ciphertext);
+    cipher.decrypt_block(&mut block);
+
+    let mut plaintext = [0u8; 16];
+    plaintext.copy_from_slice(&block);
+    plaintext
 }
 
 fn section_ctr_initial_counter(section: &NcaSection) -> [u8; 16] {
@@ -860,6 +973,94 @@ mod tests {
         file
     }
 
+
+
+    #[test]
+    fn derives_nca_kaek_from_master_key_and_key_sources() {
+        let plaintext_header = build_decrypted_header(NcaVersion::Nca3);
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("valid NCA KAEK fixture rejected: {error:?}"),
+        };
+
+        let master_key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+        ];
+        let aes_kek_generation_source = [
+            0x8d, 0xf4, 0xe9, 0xaa, 0xc5, 0xc7, 0x57, 0x3a,
+            0x27, 0xd8, 0xd0, 0x55, 0xd6, 0xe4, 0xd6, 0x4b,
+        ];
+        let aes_key_generation_source = [
+            0x80, 0xe7, 0xd7, 0x50, 0xa2, 0x1b, 0x14, 0x6a,
+            0x09, 0x9a, 0x1a, 0x07, 0x65, 0x08, 0x93, 0xf1,
+        ];
+        let key_area_key_sources = [
+            [
+                0x72, 0x21, 0x39, 0x39, 0x18, 0xa2, 0x4d, 0x7d,
+                0x0e, 0xe3, 0xf2, 0x22, 0x3b, 0xfa, 0x5b, 0x35,
+            ],
+            [0u8; 16],
+            [0u8; 16],
+        ];
+
+        assert_eq!(header.master_key_revision(), Ok(0x16));
+        let kaek = match header.derive_key_area_encryption_key(
+            &master_key,
+            &aes_kek_generation_source,
+            &aes_key_generation_source,
+            &key_area_key_sources,
+        ) {
+            Ok(key) => key,
+            Err(error) => panic!("KAEK derivation failed: {error:?}"),
+        };
+        assert_eq!(
+            kaek.as_bytes(),
+            &[
+                0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, 0x09, 0x08,
+                0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_nca_key_area_index() {
+        let mut plaintext_header = build_decrypted_header(NcaVersion::Nca3);
+        plaintext_header[KEY_AREA_INDEX_OFFSET] = 3;
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("invalid KAEK index should be rejected at derivation: {error:?}"),
+        };
+        assert_eq!(
+            header.derive_key_area_encryption_key(
+                &[0x11; 16],
+                &[0x22; 16],
+                &[0x33; 16],
+                &[[0x44; 16]; 3],
+            ).err(),
+            Some(NcaError::InvalidKeyAreaIndex)
+        );
+    }
+
+    #[test]
+    fn maps_both_zero_and_one_generation_to_master_key_zero() {
+        let mut plaintext_header = build_decrypted_header(NcaVersion::Nca3);
+        plaintext_header[KEY_GENERATION_OLD_OFFSET] = 0;
+        plaintext_header[KEY_GENERATION_OFFSET] = 1;
+        let first = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("generation zero fixture rejected: {error:?}"),
+        };
+        assert_eq!(first.master_key_revision(), Ok(0));
+
+        plaintext_header[KEY_GENERATION_OLD_OFFSET] = 1;
+        plaintext_header[KEY_GENERATION_OFFSET] = 0;
+        let second = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("generation one fixture rejected: {error:?}"),
+        };
+        assert_eq!(second.master_key_revision(), Ok(0));
+    }
 
     #[test]
     fn decrypts_four_nca_key_area_blocks_with_aes128_ecb() {
