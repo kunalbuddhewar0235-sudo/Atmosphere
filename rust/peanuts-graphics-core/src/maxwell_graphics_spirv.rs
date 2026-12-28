@@ -17,7 +17,7 @@
 
 use crate::maxwell_gm20b_graphics::{
     Gm20bAttrTarget, Gm20bFloatSrc, Gm20bGraphicsIr, Gm20bGraphicsOp, Gm20bIpaMode, Gm20bOperand,
-    MAXWELL_RZ,
+    MAXWELL_CBUF_BANKS, MAXWELL_RZ,
 };
 use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
@@ -428,7 +428,12 @@ impl Gm20bSpirvBuilder {
         Ok(id)
     }
 
-    fn declare_cbuf(&mut self, index: u8, vec4_len: u32) -> Result<(), SpirvEmitError> {
+    fn declare_cbuf(
+        &mut self,
+        index: u8,
+        descriptor_binding: u32,
+        vec4_len: u32,
+    ) -> Result<(), SpirvEmitError> {
         let struct_ty = if let Some(&existing) = self.cbuf_struct_types.get(&vec4_len) {
             existing
         } else {
@@ -452,7 +457,7 @@ impl Gm20bSpirvBuilder {
         let var = self.alloc()?;
         emit(&mut self.globals, OP_VARIABLE, &[ptr_struct, var, STORAGE_CLASS_UNIFORM]);
         emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_DESCRIPTOR_SET, 0]);
-        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_BINDING, u32::from(index)]);
+        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_BINDING, descriptor_binding]);
         self.cbuf_vars.insert(index, var);
         Ok(())
     }
@@ -559,9 +564,18 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     let main_fn = b.alloc()?;
     let entry_label = b.alloc()?;
 
-    // Pre-declare constant buffer uniform blocks (set = 0, binding = bank).
+    // Vertex and fragment shaders use separate descriptor binding ranges.
+    // A guest c1 in the fragment stage is not the vertex stage's c1.
+    let descriptor_binding_base = match ir.stage {
+        ShaderStage::Vertex => 0,
+        ShaderStage::Fragment => u32::from(MAXWELL_CBUF_BANKS),
+        _ => return Err(SpirvEmitError::UnsupportedStage(ir.stage)),
+    };
     for (&cb_idx, cb_info) in &ir.constant_buffers {
-        b.declare_cbuf(cb_idx, cb_info.min_vec4_len)?;
+        let descriptor_binding = descriptor_binding_base
+            .checked_add(u32::from(cb_idx))
+            .ok_or(SpirvEmitError::TooManyIds)?;
+        b.declare_cbuf(cb_idx, descriptor_binding, cb_info.min_vec4_len)?;
     }
 
     // Declare stage inputs/outputs and pre-load vector inputs once.
@@ -872,7 +886,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 emit(&mut b.body, OP_STORE, &[var, depth_val]);
             }
         }
-        _ => unreachable!(),
+        _ => return Err(SpirvEmitError::UnsupportedStage(ir.stage)),
     }
 
     // Assemble module strictly in SPIR-V 1.3 Section 2.4 logical order.
@@ -903,7 +917,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     let exec_model = match ir.stage {
         ShaderStage::Vertex => EXECUTION_MODEL_VERTEX,
         ShaderStage::Fragment => EXECUTION_MODEL_FRAGMENT,
-        _ => unreachable!(),
+        _ => return Err(SpirvEmitError::UnsupportedStage(ir.stage)),
     };
     let mut ep_ops = Vec::with_capacity(4 + b.entry_interface.len());
     ep_ops.push(exec_model);
@@ -1131,6 +1145,66 @@ mod tests {
         assert!(decs.iter().any(|d| d.len() == 3 && d[1] == DECORATION_BUILT_IN && d[2] == BUILT_IN_FRAG_COORD));
         assert!(decs.iter().any(|d| d.len() == 3 && d[1] == DECORATION_BUILT_IN && d[2] == BUILT_IN_FRAG_DEPTH));
         validate_with_spirv_tools(&fs_spv, "gm20b-fs-perspective-flat-depth").unwrap();
+    }
+
+    #[test]
+    fn vertex_and_fragment_constant_buffer_bindings_are_stage_distinct() {
+        let mut vs_in = [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        vs_in[0] = [true; 4];
+        let vs_sph = MaxwellSphHeader::vertex_with_io(
+            vs_in,
+            [true; 4],
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+        );
+        let vs_bytes = encode::pack_program(
+            &vs_sph,
+            &[
+                encode::ald(0, ATTR_OFFSET_GENERIC_BASE, 4),
+                encode::mov_cbuf(4, 1, 0x10),
+                encode::ast(0, ATTR_OFFSET_POSITION_BASE, 4),
+                encode::exit_al(),
+            ],
+        );
+
+        let mut fs_out = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        fs_out[0] = [true; 4];
+        let fs_sph = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            fs_out,
+            false,
+        );
+        let fs_bytes = encode::pack_program(
+            &fs_sph,
+            &[
+                encode::mov_cbuf(0, 1, 0x10),
+                encode::mov32i(1, 0.0_f32.to_bits()),
+                encode::mov32i(2, 0.0_f32.to_bits()),
+                encode::mov32i(3, 1.0_f32.to_bits()),
+                encode::exit_al(),
+            ],
+        );
+
+        let vs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Vertex, &vs_bytes).unwrap();
+        let fs_ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs_bytes).unwrap();
+        let vs_spv = emit_gm20b_graphics_spirv(&vs_ir).unwrap();
+        let fs_spv = emit_gm20b_graphics_spirv(&fs_ir).unwrap();
+
+        let bindings = |module: &SpirvShaderModule| {
+            find_opcodes(module.words(), OP_DECORATE)
+                .into_iter()
+                .filter_map(|decoration| {
+                    (decoration.len() == 3 && decoration[1] == DECORATION_BINDING)
+                        .then(|| decoration[2])
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(bindings(&vs_spv).contains(&1));
+        assert!(!bindings(&vs_spv).contains(&19));
+        assert!(bindings(&fs_spv).contains(&19));
+        assert!(!bindings(&fs_spv).contains(&1));
+        validate_with_spirv_tools(&vs_spv, "gm20b-vs-stage-cbuf-binding").unwrap();
+        validate_with_spirv_tools(&fs_spv, "gm20b-fs-stage-cbuf-binding").unwrap();
     }
 
     #[test]

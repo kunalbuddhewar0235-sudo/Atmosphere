@@ -137,6 +137,17 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
     titleALease.reset();
     titleBHitLease.reset();
     titleBLease.reset();
+
+    // The isolation check deliberately left Title B's cache entry live after
+    // invalidating Title A. Retire B explicitly before asserting that the
+    // namespace-isolation fixture has released every resource.
+    namespaceInvalidated = 0;
+    if (!cache->invalidateAllocation(secondTitleIdentity, namespaceInvalidated, error) ||
+        namespaceInvalidated != 1 || cache->liveCount() != 0 ||
+        cache->retiredCount() != 2) {
+        return finish(leaseReport(false, "secondTitleNamespaceInvalidation", error.c_str()));
+    }
+
     cache->collect(0);
     if (cache->liveCount() != 0 || cache->retiredCount() != 0) {
         return finish(leaseReport(false, "titleNamespaceInvalidationCleanup"));
