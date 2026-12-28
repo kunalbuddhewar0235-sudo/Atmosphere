@@ -1847,6 +1847,84 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
+    fn libnx_query_event_returns_copyable_gpu_error_event() {
+        let mut process = ready_test_process();
+        let mut runtime = GuestIpcRuntime::new();
+        let fd = runtime.nvdrv.open(NvDrvDevice::NvHostGpu).unwrap();
+        let request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE,
+            has_pid: false,
+            copy_handles: [0; 4],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        let payload = [fd.to_le_bytes(), 3u32.to_le_bytes()].concat();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 16];
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+
+        runtime.dispatch_nvdrv_cmif_with_runtime(
+            &mut process,
+            &request,
+            4,
+            &payload,
+            &mut gpu_memory_map,
+            &mut maxwell,
+            &mut sync_runtime,
+            &mut output_handle,
+            &mut body,
+            &mut body_len,
+        ).unwrap();
+
+        assert_eq!(body_len, 4);
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        let (first_read_handle, is_copy) = output_handle.expect("QueryEvent returns a copy handle");
+        assert!(is_copy);
+        let (write_handle, hidden_read_handle) = runtime.nvdrv_gpu_error_event_handles.unwrap();
+        assert_ne!(first_read_handle, hidden_read_handle);
+        assert_eq!(sync_runtime.is_signaled(&process, first_read_handle), Ok(false));
+
+        // Repeated QueryEvent calls return additional aliases to the same event.
+        output_handle = None;
+        runtime.dispatch_nvdrv_cmif_with_runtime(
+            &mut process,
+            &request,
+            4,
+            &payload,
+            &mut gpu_memory_map,
+            &mut maxwell,
+            &mut sync_runtime,
+            &mut output_handle,
+            &mut body,
+            &mut body_len,
+        ).unwrap();
+        let (second_read_handle, is_copy) = output_handle.expect("second copy handle");
+        assert!(is_copy);
+        assert_ne!(first_read_handle, second_read_handle);
+
+        assert_eq!(sync_runtime.signal_event(&process, write_handle), GuestSyncSvcResult::Success);
+        assert_eq!(sync_runtime.is_signaled(&process, first_read_handle), Ok(true));
+        assert_eq!(sync_runtime.is_signaled(&process, second_read_handle), Ok(true));
+
+        runtime.release_nvdrv_gpu_error_event(&mut process, &mut sync_runtime);
+        assert!(runtime.nvdrv_gpu_error_event_handles.is_none());
+        assert_eq!(sync_runtime.close_handle(&mut process, first_read_handle), GuestSyncSvcResult::Success);
+        assert_eq!(sync_runtime.close_handle(&mut process, second_read_handle), GuestSyncSvcResult::Success);
+    }
+
+    #[test]
     fn guest_send_sync_request_svc_clones_nvdrv_and_sets_client_aruid() {
         use crate::guest_memory::{GuestMemory, Permissions};
         use crate::guest_process::GuestThreadState;
