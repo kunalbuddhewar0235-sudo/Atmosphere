@@ -12,6 +12,8 @@
 
 #[cfg(target_os = "android")]
 pub mod android_native_activity;
+#[cfg(target_os = "android")]
+mod android_package_intent;
 
 pub mod graphics_batch;
 pub mod memory;
