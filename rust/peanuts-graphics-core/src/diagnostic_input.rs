@@ -24,21 +24,27 @@ pub fn detect_package_format(
     package_prefix: &[u8],
     xci_card_header_magic: &[u8],
 ) -> Result<PackageFormat, PackageFormatError> {
-    if file_size < 4 { return Err(PackageFormatError::TooSmall); }
-    if package_prefix.len() < 4 { return Err(PackageFormatError::Unsupported); }
-    if &package_prefix[..4] == b"PFS0" {
+    if file_size < 4 {
+        return Err(PackageFormatError::TooSmall);
+    }
+
+    // NSP has its identifying magic at byte zero. Do not require this read
+    // for XCI: the XCI CardHeader signature is independently located at 0x1100.
+    if package_prefix.len() >= 4 && &package_prefix[..4] == b"PFS0" {
         return if file_size >= 0x10 {
             Ok(PackageFormat::Nsp)
         } else {
             Err(PackageFormatError::TruncatedPfs0)
         };
     }
+
     if file_size >= 0x1104
         && xci_card_header_magic.len() >= 4
         && &xci_card_header_magic[..4] == b"HEAD"
     {
         return Ok(PackageFormat::Xci);
     }
+
     Err(PackageFormatError::Unsupported)
 }
 
@@ -52,14 +58,19 @@ pub unsafe extern "C" fn peanuts_diagnostic_detect_package_format(
     xci_card_header_magic: *const u8,
     xci_magic_size: usize,
 ) -> i32 {
-    if file_size < 4 { return PACKAGE_FORMAT_TOO_SMALL; }
-    if package_prefix.is_null() || package_prefix_size < 4 {
+    if file_size < 4 {
+        return PACKAGE_FORMAT_TOO_SMALL;
+    }
+    if (package_prefix_size > 0 && package_prefix.is_null())
+        || (xci_magic_size > 0 && xci_card_header_magic.is_null())
+    {
         return PACKAGE_FORMAT_INVALID_ARGUMENT;
     }
-    if xci_magic_size > 0 && xci_card_header_magic.is_null() {
-        return PACKAGE_FORMAT_INVALID_ARGUMENT;
-    }
-    let package = unsafe { core::slice::from_raw_parts(package_prefix, package_prefix_size) };
+    let package = if package_prefix_size == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(package_prefix, package_prefix_size) }
+    };
     let xci = if xci_magic_size == 0 {
         &[][..]
     } else {
@@ -96,10 +107,33 @@ mod tests {
         assert_eq!(detect_package_format(0x1103,b"XCI!",b"HEAD"),Err(PackageFormatError::Unsupported));
     }
     #[test]
+    fn recognizes_xci_when_offset_zero_prefix_cannot_be_read() {
+        assert_eq!(
+            detect_package_format(0x1104, b"", b"HEAD"),
+            Ok(PackageFormat::Xci)
+        );
+    }
+
+    #[test]
+    fn ffi_recognizes_xci_without_offset_zero_prefix() {
+        let card_magic = *b"HEAD";
+        let status = unsafe {
+            peanuts_diagnostic_detect_package_format(
+                0x1104,
+                core::ptr::null(),
+                0,
+                card_magic.as_ptr(),
+                card_magic.len(),
+            )
+        };
+        assert_eq!(status, PACKAGE_FORMAT_XCI);
+    }
+
+    #[test]
     fn rejects_wrong_magic_short_files_and_partial_prefixes() {
         assert_eq!(detect_package_format(3,b"???",b""),Err(PackageFormatError::TooSmall));
         assert_eq!(detect_package_format(0x2000,b"NSP!",b"NOPE"),Err(PackageFormatError::Unsupported));
-        assert_eq!(detect_package_format(0x2000,b"PF",b"HEAD"),Err(PackageFormatError::Unsupported));
+        assert_eq!(detect_package_format(0x2000,b"PF",b"NOPE"),Err(PackageFormatError::Unsupported));
     }
     #[test]
     fn abi_status_values_are_stable() { assert!(abi_self_check()); }
