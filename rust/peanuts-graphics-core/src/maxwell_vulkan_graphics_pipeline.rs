@@ -200,6 +200,12 @@ pub struct StagedGraphicsDrawBatch {
 /// vertex, index, or constant-buffer range. The handle remains valid only while
 /// the owning GPU memory manager allocation is pinned by the associated submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
+struct GuestUniformBufferDescriptorBinding {
+    binding: u32,
+    buffer_info: vk::DescriptorBufferInfo,
+}
+
 pub struct NativeGpuBufferBinding {
     /// Generation-safe native backing identity retained by the GPU memory manager.
     pub allocation: GpuAllocationIdentity,
@@ -1628,6 +1634,70 @@ impl VulkanGraphicsDrawExecutor {
         Ok(binding)
     }
 
+    fn build_guest_uniform_buffer_descriptor_bindings(
+        pair: &CompiledGuestGraphicsShaderPair,
+        plan: &VulkanDrawCommandPlan,
+        native_buffers: &[NativeGpuBufferBinding],
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<Vec<GuestUniformBufferDescriptorBinding>, VulkanGraphicsExecutorError> {
+        let binding_count = pair.constant_buffers.len();
+        if binding_count == 0 {
+            if !plan.constant_buffer_uploads.is_empty() {
+                return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+            }
+            return Ok(Vec::new());
+        }
+        if binding_count != plan.constant_buffer_uploads.len()
+            || binding_count > MAX_GUEST_UBO_BINDINGS_PER_PIPELINE
+            || binding_count > limits.max_descriptor_set_uniform_buffers as usize
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+        }
+
+        let mut descriptors = Vec::new();
+        descriptors.try_reserve_exact(binding_count)
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        let alignment = limits.min_uniform_buffer_offset_alignment.max(1);
+
+        for (&descriptor_binding, &minimum_bytes) in &pair.constant_buffers {
+            let mut matching = plan.constant_buffer_uploads.iter().filter(|spec| {
+                spec.descriptor_binding == Some(descriptor_binding)
+                    && spec.binding_id.is_none()
+            });
+            let spec = matching.next()
+                .ok_or(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
+            if matching.next().is_some()
+                || minimum_bytes == 0
+                || spec.byte_len < minimum_bytes
+                || minimum_bytes > u64::from(limits.max_uniform_buffer_range)
+            {
+                return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+            }
+
+            let native = Self::native_binding_for_upload(spec, native_buffers)?;
+            let end = native.buffer_offset.checked_add(minimum_bytes)
+                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            if native.buffer_offset % alignment != 0
+                || end > native.backing_byte_len
+                || minimum_bytes > native.byte_len
+            {
+                return Err(VulkanGraphicsExecutorError::InvalidNativeResourceBinding);
+            }
+            descriptors.push(GuestUniformBufferDescriptorBinding {
+                binding: descriptor_binding,
+                buffer_info: vk::DescriptorBufferInfo::default()
+                    .buffer(native.buffer)
+                    .offset(native.buffer_offset)
+                    .range(minimum_bytes),
+            });
+        }
+
+        if descriptors.len() != binding_count {
+            return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+        }
+        Ok(descriptors)
+    }
+
     fn validate_native_batch(
         batch: &StagedGraphicsDrawBatch,
         bindings: &[NativeGpuBufferBinding],
@@ -1679,54 +1749,17 @@ impl VulkanGraphicsDrawExecutor {
 
         // Complete all fallible host allocations and validate every binding
         // before consuming a descriptor set from the bounded Vulkan pool.
-        // A host OOM or invalid guest range must not strand an unused set.
-        let mut bindings = Vec::new();
-        bindings.try_reserve_exact(binding_count)
-            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
-        let mut buffer_infos = Vec::new();
-        buffer_infos.try_reserve_exact(binding_count)
-            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        // The same pure preflight is host-tested for VS/FS binding separation,
+        // exact native resource identity, range and device offset alignment.
+        let descriptor_bindings = Self::build_guest_uniform_buffer_descriptor_bindings(
+            pair,
+            plan,
+            native_buffers,
+            &self.graphics_limits,
+        )?;
         let mut writes = Vec::new();
         writes.try_reserve_exact(binding_count)
             .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
-
-        let alignment = self.graphics_limits.min_uniform_buffer_offset_alignment.max(1);
-        for (&descriptor_binding, &minimum_bytes) in &pair.constant_buffers {
-            let mut matching = plan.constant_buffer_uploads.iter().filter(|spec| {
-                spec.descriptor_binding == Some(descriptor_binding)
-                    && spec.binding_id.is_none()
-            });
-            let spec = matching.next()
-                .ok_or(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)?;
-            if matching.next().is_some()
-                || spec.byte_len < minimum_bytes
-                || minimum_bytes == 0
-                || minimum_bytes > u64::from(self.graphics_limits.max_uniform_buffer_range)
-            {
-                return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
-            }
-
-            let native = Self::native_binding_for_upload(spec, native_buffers)?;
-            let end = native.buffer_offset.checked_add(minimum_bytes)
-                .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
-            if native.buffer_offset % alignment != 0
-                || end > native.backing_byte_len
-                || minimum_bytes > native.byte_len
-            {
-                return Err(VulkanGraphicsExecutorError::InvalidNativeResourceBinding);
-            }
-            bindings.push(descriptor_binding);
-            buffer_infos.push(
-                vk::DescriptorBufferInfo::default()
-                    .buffer(native.buffer)
-                    .offset(native.buffer_offset)
-                    .range(minimum_bytes),
-            );
-        }
-
-        if bindings.len() != binding_count || buffer_infos.len() != binding_count {
-            return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
-        }
 
         let layouts = [descriptor_set_layout];
         let allocate_info = vk::DescriptorSetAllocateInfo::default()
@@ -1745,13 +1778,13 @@ impl VulkanGraphicsDrawExecutor {
 
         // Capacity was reserved before Vulkan allocation, so these pushes cannot
         // trigger a host allocator after descriptor-set publication.
-        for (binding, info) in bindings.iter().zip(buffer_infos.iter()) {
+        for descriptor in &descriptor_bindings {
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(descriptor_set)
-                    .dst_binding(*binding)
+                    .dst_binding(descriptor.binding)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(std::slice::from_ref(info)),
+                    .buffer_info(core::slice::from_ref(&descriptor.buffer_info)),
             );
         }
         unsafe {
@@ -2122,6 +2155,198 @@ mod tests {
         let two_bindings = BTreeMap::from([(1u32, 16u64), (19u32, 16u64)]);
         assert!(matches!(
             build_guest_uniform_descriptor_layout_bindings(&two_bindings, &tight_set_limit),
+            Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
+        ));
+    }
+
+    #[test]
+    fn validates_stage_distinct_native_uniform_buffer_descriptor_bindings() {
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let fixture = MaxwellBringupTriangleFixture::new();
+        let batch = fixture.decode_and_stage(&limits).unwrap();
+        let mut plan = batch.draws[0].plan.clone();
+
+        let vertex_identity = GuestGpuBufferIdentity {
+            memory_handle: 71,
+            allocation_generation: 3,
+            allocation_offset: 0,
+        };
+        let fragment_identity = GuestGpuBufferIdentity {
+            memory_handle: 72,
+            allocation_generation: 4,
+            allocation_offset: 0,
+        };
+        plan.constant_buffer_uploads = vec![
+            GuestBufferUploadSpec {
+                binding_id: None,
+                descriptor_binding: Some(1),
+                gpu_address: 0x1000,
+                byte_len: 48,
+                staging_offset: 0,
+                identity: vertex_identity,
+                content_revision: 7,
+            },
+            GuestBufferUploadSpec {
+                binding_id: None,
+                descriptor_binding: Some(19),
+                gpu_address: 0x2000,
+                byte_len: 80,
+                staging_offset: 48,
+                identity: fragment_identity,
+                content_revision: 9,
+            },
+        ];
+        let pair = CompiledGuestGraphicsShaderPair {
+            vertex_spirv: emit_bootstrap_graphics_shader_pair().unwrap().vertex,
+            fragment_spirv: emit_bootstrap_graphics_shader_pair().unwrap().fragment,
+            vertex_digest: [1; 32],
+            fragment_digest: [2; 32],
+            vertex_inputs: BTreeMap::new(),
+            constant_buffers: BTreeMap::from([(1, 48), (19, 80)]),
+        };
+        let native_buffers = [
+            NativeGpuBufferBinding::from_native_parts(
+                GpuAllocationIdentity {
+                    resource_id: 71,
+                    gpu_virtual_address: 0x1000,
+                    byte_len: 48,
+                    generation: 3,
+                    access: crate::parallel_runtime_contracts::ResourceAccess::ReadOnly,
+                },
+                vertex_identity,
+                48,
+                7,
+                11,
+                0,
+                48,
+            ).unwrap(),
+            NativeGpuBufferBinding::from_native_parts(
+                GpuAllocationIdentity {
+                    resource_id: 72,
+                    gpu_virtual_address: 0x2000,
+                    byte_len: 80,
+                    generation: 4,
+                    access: crate::parallel_runtime_contracts::ResourceAccess::ReadOnly,
+                },
+                fragment_identity,
+                80,
+                9,
+                12,
+                0,
+                80,
+            ).unwrap(),
+        ];
+
+        let descriptors = VulkanGraphicsDrawExecutor::build_guest_uniform_buffer_descriptor_bindings(
+            &pair,
+            &plan,
+            &native_buffers,
+            &limits,
+        ).unwrap();
+
+        assert_eq!(descriptors.len(), 2);
+        assert_eq!(descriptors[0].binding, 1);
+        assert_eq!(descriptors[0].buffer_info.buffer, vk::Buffer::from_raw(11));
+        assert_eq!(descriptors[0].buffer_info.offset, 0);
+        assert_eq!(descriptors[0].buffer_info.range, 48);
+        assert_eq!(descriptors[1].binding, 19);
+        assert_eq!(descriptors[1].buffer_info.buffer, vk::Buffer::from_raw(12));
+        assert_eq!(descriptors[1].buffer_info.offset, 0);
+        assert_eq!(descriptors[1].buffer_info.range, 80);
+    }
+
+    #[test]
+    fn rejects_missing_duplicate_misaligned_and_oversized_native_ubo_bindings() {
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let fixture = MaxwellBringupTriangleFixture::new();
+        let batch = fixture.decode_and_stage(&limits).unwrap();
+        let identity = GuestGpuBufferIdentity {
+            memory_handle: 71,
+            allocation_generation: 3,
+            allocation_offset: 0,
+        };
+        let mut plan = batch.draws[0].plan.clone();
+        let upload = GuestBufferUploadSpec {
+            binding_id: None,
+            descriptor_binding: Some(1),
+            gpu_address: 0x1000,
+            byte_len: 48,
+            staging_offset: 0,
+            identity,
+            content_revision: 7,
+        };
+        plan.constant_buffer_uploads = vec![upload];
+        let pair = CompiledGuestGraphicsShaderPair {
+            vertex_spirv: emit_bootstrap_graphics_shader_pair().unwrap().vertex,
+            fragment_spirv: emit_bootstrap_graphics_shader_pair().unwrap().fragment,
+            vertex_digest: [1; 32],
+            fragment_digest: [2; 32],
+            vertex_inputs: BTreeMap::new(),
+            constant_buffers: BTreeMap::from([(1, 48)]),
+        };
+        let native = NativeGpuBufferBinding::from_native_parts(
+            GpuAllocationIdentity {
+                resource_id: 71,
+                gpu_virtual_address: 0x1000,
+                byte_len: 48,
+                generation: 3,
+                access: crate::parallel_runtime_contracts::ResourceAccess::ReadOnly,
+            },
+            identity,
+            48,
+            7,
+            11,
+            0,
+            48,
+        ).unwrap();
+
+        assert!(matches!(
+            VulkanGraphicsDrawExecutor::build_guest_uniform_buffer_descriptor_bindings(
+                &pair, &plan, &[], &limits,
+            ),
+            Err(VulkanGraphicsExecutorError::MissingNativeResourceBinding)
+        ));
+
+        let mut duplicate_plan = plan.clone();
+        duplicate_plan.constant_buffer_uploads.push(upload);
+        assert!(matches!(
+            VulkanGraphicsDrawExecutor::build_guest_uniform_buffer_descriptor_bindings(
+                &pair, &duplicate_plan, &[native], &limits,
+            ),
+            Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
+        ));
+
+        let misaligned = NativeGpuBufferBinding::from_native_parts(
+            GpuAllocationIdentity {
+                resource_id: 71,
+                gpu_virtual_address: 0x1000,
+                byte_len: 48,
+                generation: 3,
+                access: crate::parallel_runtime_contracts::ResourceAccess::ReadOnly,
+            },
+            identity,
+            48,
+            7,
+            11,
+            4,
+            52,
+        ).unwrap();
+        assert!(matches!(
+            VulkanGraphicsDrawExecutor::build_guest_uniform_buffer_descriptor_bindings(
+                &pair, &plan, &[misaligned], &limits,
+            ),
+            Err(VulkanGraphicsExecutorError::InvalidNativeResourceBinding)
+        ));
+
+        let mut oversized_pair = pair.clone();
+        oversized_pair.constant_buffers.insert(
+            1,
+            u64::from(limits.max_uniform_buffer_range) + 1,
+        );
+        assert!(matches!(
+            VulkanGraphicsDrawExecutor::build_guest_uniform_buffer_descriptor_bindings(
+                &oversized_pair, &plan, &[native], &limits,
+            ),
             Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
         ));
     }
