@@ -49,6 +49,16 @@
                     android:scheme="content"
                     android:mimeType="application/x-nintendo-switch-xci" />
             </intent-filter>
+            <!-- Directly accept tree URIs shared by compatible document providers.
+                 This is URI ingress, not a result from ACTION_OPEN_DOCUMENT_TREE. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="content"
+                    android:mimeType="vnd.android.document/directory" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>

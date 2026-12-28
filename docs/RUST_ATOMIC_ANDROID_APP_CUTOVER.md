@@ -124,3 +124,38 @@ The initial full runtime workflow was started on the UI source commit while
 the dependency lock refresh was running. Its result must be evaluated against
 the exact commit SHA it tested; the lock-refresh bot commit itself is not proof
 of a successful host or ARM64 build.
+
+
+## Rust SAF tree-grant and package-library backend
+
+The next backend slice is committed in android_saf.rs:
+
+- Distinct Games, Updates and DLC tree roles are stored using Android
+  SharedPreferences keys; no provider URI is written to logs.
+- An incoming tree URI is accepted only when Android marks it as a tree URI
+  and its launch flags include a readable, persistable grant. The implementation
+  calls takePersistableUriPermission before saving URI metadata.
+- Startup restoration cross-checks each saved URI against
+  ContentResolver.getPersistedUriPermissions(); revoked or stale entries are
+  removed rather than silently reused.
+- Directory enumeration uses DocumentsContract and ContentResolver.query,
+  caps provider traversal at 4,096 immediate children, and returns only NSP/XCI
+  candidates with bounded names and opaque document IDs.
+- A selected package document is opened through
+  DocumentsContract.buildDocumentUriUsingTree and
+  ContentResolver.openFileDescriptor; detachFd transfers an owned Rust
+  descriptor to the existing bounded package parser. No path conversion or
+  whole-package byte-vector copy is used.
+- Host tests cover role separation, extension filtering, grant-flag validation,
+  name bounds and document-ID bounds.
+
+**Picker-return integration remains intentionally blocked.** Android's platform
+NativeActivity implementation does not override onActivityResult, and the NDK
+ANativeActivityCallbacks table does not include an activity-result callback.
+Therefore, a Rust startActivityForResult(ACTION_OPEN_DOCUMENT_TREE) call would
+launch the picker but give the Rust event loop no supported way to obtain the
+returned URI. The manifest currently accepts a directory tree URI shared
+directly by a compatible provider as launch data; it does not claim to provide
+a complete in-app folder picker. The remaining picker bridge requires a
+supported Activity result callback owner, which must be resolved without
+reintroducing an application Kotlin/Java implementation into the final cutover.

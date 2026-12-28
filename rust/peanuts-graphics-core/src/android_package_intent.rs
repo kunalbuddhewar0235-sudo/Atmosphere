@@ -146,6 +146,10 @@ fn detach_launch_content_fd(app: &AndroidApp) -> Result<Option<OwnedFd>, String>
 /// Read and structurally inspect the package without crossing an application
 /// JNI/FFI bridge. The package parser owns and closes the detached file.
 pub fn inspect_launch_package(app: &AndroidApp) -> Result<Option<LaunchPackageInspection>, String> {
+    // A SAF document-tree URI is a library root, not a single package file.
+    if crate::android_saf::is_tree_launch_intent(app)? {
+        return Ok(None);
+    }
     let Some(owned_fd) = detach_launch_content_fd(app)? else {
         return Ok(None);
     };

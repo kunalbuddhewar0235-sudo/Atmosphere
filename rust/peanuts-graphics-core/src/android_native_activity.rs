@@ -13,6 +13,22 @@ fn inspect_external_package_on_worker(app: &AndroidApp) {
     let spawned = std::thread::Builder::new()
         .name("rust-package-intent".to_owned())
         .spawn(move || {
+            match crate::android_saf::ingest_launch_tree_intent(&worker_app) {
+                Ok(Some(grant)) => eprintln!(
+                    "Rust SAF persisted a {} folder grant (read={}, write={})",
+                    grant.role.key(), grant.read_granted, grant.write_granted
+                ),
+                Ok(None) => {}
+                Err(error) => eprintln!("Rust SAF tree grant could not be persisted: {error}"),
+            }
+            match crate::android_saf::saved_tree_grants(&worker_app) {
+                Ok(grants) if !grants.is_empty() => eprintln!(
+                    "Rust SAF restored {} persisted folder grants",
+                    grants.len()
+                ),
+                Ok(_) => {}
+                Err(error) => eprintln!("Rust SAF persisted folder restore failed: {error}"),
+            }
             match crate::android_package_intent::inspect_launch_package(&worker_app) {
                 Ok(Some(result)) => crate::android_package_intent::log_launch_package_result(result),
                 Ok(None) => {}
