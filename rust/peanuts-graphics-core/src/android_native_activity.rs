@@ -8,6 +8,26 @@
 #[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
+fn inspect_external_package_on_worker(app: &AndroidApp) {
+    let worker_app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rust-package-intent".to_owned())
+        .spawn(move || {
+            match crate::android_package_intent::inspect_launch_package(&worker_app) {
+                Ok(Some(result)) => crate::android_package_intent::log_launch_package_result(result),
+                Ok(None) => {}
+                Err(error) => {
+                    // Never include provider URIs or filesystem paths in logs.
+                    eprintln!("Rust package ingress could not open supplied content: {error}");
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("Rust package ingress worker could not start: {error}");
+    }
+}
+
+#[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use crate::android_title_session::{
@@ -742,6 +762,7 @@ fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>)
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
+    inspect_external_package_on_worker(&app);
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
