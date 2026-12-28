@@ -2,7 +2,7 @@
 name = "peanuts-graphics-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.101"
 license = "GPL-2.0-only"
 description = "Rust-native guest memory, executable loading, AArch64 execution and graphics runtime core for Peanuts Atmosphere"
 
@@ -33,3 +33,4 @@ zeroize = "1.9.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 ash = { version = "0.38.0", default-features = false, features = ["linked"] }
+android-activity = { version = "=0.6.2", features = ["native-activity"] }

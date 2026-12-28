@@ -10,6 +10,9 @@
 //! native runtime. Vulkan handles and remaining upstream compatibility
 //! boundaries stay in their existing owners until migrated deliberately.
 
+#[cfg(target_os = "android")]
+pub mod android_native_activity;
+
 pub mod graphics_batch;
 pub mod memory;
 pub mod diagnostic_input;
@@ -131,6 +134,14 @@ fn package_fd_abi_self_check() -> bool {
     }
 }
 
+#[cfg(target_os = "android")]
+fn android_native_activity_abi_self_check() -> bool {
+    android_native_activity::abi_self_check()
+}
+
+#[cfg(not(target_os = "android"))]
+fn android_native_activity_abi_self_check() -> bool { true }
+
 fn android_title_session_abi_self_check() -> bool {
     #[cfg(unix)]
     {
@@ -162,6 +173,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && nvdrv::abi_self_check()
             && nvhost_syncpoint::abi_self_check()
             && live_gpu_frame_coordinator::abi_self_check()
+            && android_native_activity_abi_self_check()
             && process_nvdrv_memory::abi_self_check()
             && hid_shared_memory::abi_self_check()
             && horizon_ipc::abi_self_check()

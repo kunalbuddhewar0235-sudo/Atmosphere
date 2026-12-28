@@ -4332,7 +4332,14 @@ private fun saveActivityLifecycleReport(){
         " · guest resident ceiling "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB"+
         " · Application "+applicationPoolMiB+" MiB ("+applicationGameplayMiB+" MiB gameplay + "+emergencyBorrowMiB+" MiB emergency; "+applicationUsedMiB+" MiB used + "+emergencyUsedMiB+" MiB emergency used)"+
         " · Applet "+appletGameplayMiB+" MiB ("+appletUsedMiB+" MiB used) · System "+systemCoreMiB+" MiB ("+systemCoreUsedMiB+" MiB used) + "+systemModHeapMiB+" MiB mod heap ("+systemModUsedMiB+" MiB used)"+
-        " · running bounded CPU slices (graphics not connected)"
+        " · launching shared Rust Vulkan NativeActivity"
+      try {
+       // NativeActivity resolves to libpeanuts_vulkan.so, already loaded by JNI.
+       // Both entry points therefore see the same Rust title-session registry.
+       startActivity(Intent(this@MainActivity, android.app.NativeActivity::class.java))
+      } catch (launchError: Exception) {
+       authenticatedTitleSessionStatus.text += " · renderer launch failed: "+(launchError.message ?: launchError.javaClass.simpleName)
+      }
        " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
      }
     }
