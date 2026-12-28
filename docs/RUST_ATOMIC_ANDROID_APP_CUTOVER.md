@@ -179,3 +179,16 @@ The Rust code persists only tree URIs already delivered as launch data with a
 persistable read grant. Package rows are currently metadata listings; the UI
 does not claim package installation, update/DLC mounting or authenticated game
 launch.
+
+
+## SAF library package-row inspection
+
+The launcher package rows now dispatch a bounded file inspection action.
+Selecting an NSP/XCI row transfers only its validated opaque document ID and
+role to a Rust worker. The worker revalidates the persisted provider grant,
+opens the document through ContentResolver, detaches the provider-owned file
+descriptor, and passes it directly to the existing positional-read package
+parser. Logs contain only the folder role and structural package metadata;
+document IDs, content URIs and filesystem paths are not logged. This is
+structural inspection only, not NCA decryption, installation, rights handling,
+update/DLC mounting or authenticated title launch.

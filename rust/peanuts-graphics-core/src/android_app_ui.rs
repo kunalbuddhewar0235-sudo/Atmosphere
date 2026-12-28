@@ -39,6 +39,16 @@ pub struct AndroidLauncherUi {
     page: LauncherPage,
     pending_events: Vec<egui::Event>,
     library_snapshot: Arc<SafLibrarySnapshot>,
+    selected_document: Option<SelectedSafDocument>,
+}
+
+/// A single user selection, transferred from the egui frame to the Android
+/// worker only after the input event is consumed.
+#[cfg(target_os = "android")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectedSafDocument {
+    pub role: SafTreeRole,
+    pub document_id: String,
 }
 
 #[cfg(target_os = "android")]
@@ -82,6 +92,7 @@ impl AndroidLauncherUi {
             page: LauncherPage::Library,
             pending_events: Vec::new(),
             library_snapshot: Arc::new(SafLibrarySnapshot::default()),
+            selected_document: None,
         })
     }
 
@@ -91,6 +102,10 @@ impl AndroidLauncherUi {
 
     pub fn set_library_snapshot(&mut self, snapshot: Arc<SafLibrarySnapshot>) {
         self.library_snapshot = snapshot;
+    }
+
+    pub fn take_selected_document(&mut self) -> Option<SelectedSafDocument> {
+        self.selected_document.take()
     }
 
     /// Convert Android pointer and navigation-key input to egui events.
@@ -238,9 +253,13 @@ impl AndroidLauncherUi {
         let context = &self.context;
         let page = &mut self.page;
         let library_snapshot = &self.library_snapshot;
+        let mut selected_document = None;
         let output = context.run(raw_input, |ctx| {
-            draw_launcher(ctx, page, library_snapshot)
+            draw_launcher(ctx, page, library_snapshot, &mut selected_document)
         });
+        if selected_document.is_some() {
+            self.selected_document = selected_document;
+        }
         self.pending_texture_free
             .extend(output.textures_delta.free.iter().copied());
 
@@ -341,6 +360,7 @@ fn draw_launcher(
     ctx: &egui::Context,
     page: &mut LauncherPage,
     library: &SafLibrarySnapshot,
+    selected_document: &mut Option<SelectedSafDocument>,
 ) {
     use egui::{Align, Color32, Frame, Layout, RichText};
 
@@ -382,13 +402,13 @@ fn draw_launcher(
 
             match page {
                 LauncherPage::Library => {
-                    draw_package_folder(ui, "Games folder", library.folder(SafTreeRole::Games));
+                    draw_package_folder(ui, "Games folder", SafTreeRole::Games, library.folder(SafTreeRole::Games), selected_document);
                 }
                 LauncherPage::Updates => {
-                    draw_package_folder(ui, "Updates folder", library.folder(SafTreeRole::Updates));
+                    draw_package_folder(ui, "Updates folder", SafTreeRole::Updates, library.folder(SafTreeRole::Updates), selected_document);
                 }
                 LauncherPage::Dlc => {
-                    draw_package_folder(ui, "DLC folder", library.folder(SafTreeRole::Dlc));
+                    draw_package_folder(ui, "DLC folder", SafTreeRole::Dlc, library.folder(SafTreeRole::Dlc), selected_document);
                 }
                 LauncherPage::Settings => {
                     ui.heading("Runtime settings");
@@ -427,7 +447,9 @@ fn draw_launcher(
 fn draw_package_folder(
     ui: &mut egui::Ui,
     title: &str,
+    role: SafTreeRole,
     folder: &crate::android_saf::SafFolderLibrary,
+    selected_document: &mut Option<SelectedSafDocument>,
 ) {
     use egui::{RichText, ScrollArea};
 
@@ -460,7 +482,12 @@ fn draw_package_folder(
                 for index in rows {
                     let document = &folder.package_documents[index];
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&document.display_name).strong());
+                        if ui.button(RichText::new(&document.display_name).strong()).clicked() {
+                            *selected_document = Some(SelectedSafDocument {
+                                role,
+                                document_id: document.document_id.clone(),
+                            });
+                        }
                         if let Some(size) = document.size_bytes {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),

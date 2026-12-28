@@ -169,6 +169,28 @@ pub fn inspect_launch_package(app: &AndroidApp) -> Result<Option<LaunchPackageIn
     Ok(Some(LaunchPackageInspection { status, report }))
 }
 
+/// Open a provider-owned SAF document and inspect it with the bounded parser.
+/// The descriptor is transferred into inspect_owned_file and closed on all paths.
+pub fn inspect_saf_package_document(
+    app: &AndroidApp,
+    role: crate::android_saf::SafTreeRole,
+    document_id: &str,
+) -> Result<LaunchPackageInspection, String> {
+    let file = crate::android_saf::open_package_document(app, role, document_id)?;
+    let (status, report) = match inspect_owned_file(file) {
+        Ok(report) => (PACKAGE_INSPECTION_OK, report),
+        Err(status) => {
+            let report = PeanutsPackageInspectionReport {
+                abi_version: PACKAGE_INSPECTION_ABI_VERSION,
+                status,
+                ..PeanutsPackageInspectionReport::default()
+            };
+            (status, report)
+        }
+    };
+    Ok(LaunchPackageInspection { status, report })
+}
+
 pub fn log_launch_package_result(result: LaunchPackageInspection) {
     if result.status != PACKAGE_INSPECTION_OK {
         eprintln!(
