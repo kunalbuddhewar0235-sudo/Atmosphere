@@ -766,6 +766,8 @@ pub fn android_main(app: AndroidApp) {
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
+    let mut input_hat_tracker = crate::android_hid::HatDpadTracker::new();
+    let mut input_session_handle = active_title_session_handle();
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
 
     while !destroy_requested {
@@ -881,6 +883,12 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                    // Touch points are window-relative and cannot survive a
+                    // surface loss. Keep controller connection/session state.
+                    if let Some(session) = input_session_handle {
+                        let _ = crate::android_title_session::clear_title_hid_touches(session);
+                    }
+                    input_hat_tracker.reset();
                     // Retire/cancel pending live submissions and destroy
                     // swapchain/surface/device before the Activity releases the window.
                     shutdown_active_window(&mut active_vulkan_window);
@@ -917,14 +925,41 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
+                    let session_handle = active_title_session_handle();
+                    if session_handle != input_session_handle {
+                        if let Some(previous) = input_session_handle {
+                            let _ = crate::android_title_session::clear_title_hid_touches(previous);
+                        }
+                        input_hat_tracker.reset();
+                        input_session_handle = session_handle;
+                    }
+                    let surface_size = app.native_window().map(|window| (
+                        window.width().max(0) as u32,
+                        window.height().max(0) as u32,
+                    ));
                     if let Ok(mut input_events) = app.input_events_iter() {
-                        while input_events.next(|_input| {
+                        while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
-                            InputStatus::Unhandled
+                            crate::android_hid::forward_android_input_event(
+                                input,
+                                session_handle,
+                                surface_size,
+                                &mut input_hat_tracker,
+                            )
                         }) {}
                     }
                 }
+                PollEvent::Main(MainEvent::LostFocus) => {
+                    if let Some(session) = input_session_handle {
+                        let _ = crate::android_title_session::clear_title_hid_touches(session);
+                    }
+                    input_hat_tracker.reset();
+                }
                 PollEvent::Main(MainEvent::Destroy) => {
+                    if let Some(session) = input_session_handle {
+                        let _ = crate::android_title_session::clear_title_hid_touches(session);
+                    }
+                    input_hat_tracker.reset();
                     shutdown_active_window(&mut active_vulkan_window);
                     destroy_requested = true;
                 }
