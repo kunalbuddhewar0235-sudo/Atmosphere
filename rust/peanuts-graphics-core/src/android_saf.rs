@@ -369,7 +369,7 @@ mod android {
             .call_method(
                 &preferences,
                 jni_str!("edit"),
-                jni_sig!(() -> android.content.SharedPreferences.Editor),
+                jni_sig!(() -> android.content.SharedPreferences::Editor),
                 &[],
             )?
             .l()?;
@@ -381,7 +381,7 @@ mod android {
             jni_str!("putString"),
             jni_sig!(
                 (key: java.lang.String, value: java.lang.String)
-                    -> android.content.SharedPreferences.Editor
+                    -> android.content.SharedPreferences::Editor
             ),
             &[JValue::Object(uri_key.as_ref()), JValue::Object(uri_value.as_ref())],
         )?;
@@ -390,7 +390,7 @@ mod android {
             jni_str!("putInt"),
             jni_sig!(
                 (key: java.lang.String, value: i32)
-                    -> android.content.SharedPreferences.Editor
+                    -> android.content.SharedPreferences::Editor
             ),
             &[JValue::Object(flags_key.as_ref()), JValue::Int(flags)],
         )?;
@@ -407,7 +407,7 @@ mod android {
             .call_method(
                 &preferences,
                 jni_str!("edit"),
-                jni_sig!(() -> android.content.SharedPreferences.Editor),
+                jni_sig!(() -> android.content.SharedPreferences::Editor),
                 &[],
             )?
             .l()?;
@@ -416,13 +416,13 @@ mod android {
         env.call_method(
             &editor,
             jni_str!("remove"),
-            jni_sig!((key: java.lang.String) -> android.content.SharedPreferences.Editor),
+            jni_sig!((key: java.lang.String) -> android.content.SharedPreferences::Editor),
             &[JValue::Object(uri_key.as_ref())],
         )?;
         env.call_method(
             &editor,
             jni_str!("remove"),
-            jni_sig!((key: java.lang.String) -> android.content.SharedPreferences.Editor),
+            jni_sig!((key: java.lang.String) -> android.content.SharedPreferences::Editor),
             &[JValue::Object(flags_key.as_ref())],
         )?;
         let committed = env
@@ -636,7 +636,7 @@ mod android {
                 .call_method(
                     &resolver,
                     jni_str!("query"),
-                    jni_str!("(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;"),
+                    jni_sig!("(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;"),
                     &[
                         JValue::Object(&children_uri),
                         JValue::Object(&null),
