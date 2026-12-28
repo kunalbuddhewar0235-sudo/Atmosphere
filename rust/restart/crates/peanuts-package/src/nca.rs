@@ -619,6 +619,8 @@ mod tests {
     #[test]
     fn rejects_overlapping_sections() {
         let mut header = build_decrypted_header(NcaVersion::Nca3);
+        header[CONTENT_SIZE_OFFSET..CONTENT_SIZE_OFFSET + 8]
+            .copy_from_slice(&0x3000u64.to_le_bytes());
         let second_entry = SECTION_ENTRIES_OFFSET + 0x10;
         header[second_entry..second_entry + 4].copy_from_slice(&12u32.to_le_bytes());
         header[second_entry + 4..second_entry + 8].copy_from_slice(&20u32.to_le_bytes());
