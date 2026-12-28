@@ -1,5 +1,5 @@
 [toolchain]
-channel = "1.102.0-beta"
+channel = "1.102.0-beta.3"
 profile = "minimal"
 components = ["clippy", "rustfmt"]
 targets = ["aarch64-linux-android"]

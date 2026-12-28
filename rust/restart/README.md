@@ -1,7 +1,7 @@
 # Peanuts Atmosphere — clean Rust rewrite
 
-This is the clean Rust rewrite workspace. The workspace pins the current Rust
-1.102.0 beta toolchain while it is being validated; Rust 1.101.0 remains the
+This is the clean Rust rewrite workspace. The workspace pins Rust
+1.102.0-beta.3 for reproducible prerelease validation; Rust 1.101.0 remains the
 current stable compiler on 2026-12-28. The repository-level toolchain file is
 kept unchanged for the legacy rollback application.
 
@@ -23,7 +23,9 @@ material only.
 The NCA module decrypts the 0xC00-byte NCA2/NCA3 metadata area with a supplied
 32-byte AES-XTS header key, applies the documented Nintendo big-endian tweak
 encoding, validates section byte ranges and section-header SHA-256 hashes, and
-keeps section data borrowed from the source image.
+keeps section data borrowed from the source image. The Android target now
+cross-compiles the memory, package, CPU, and runtime crates as direct app
+dependencies, not just the NativeActivity shell.
 
 It does not yet verify either RSA header signature, decrypt the encrypted key
 area, decrypt AES-CTR/AES-CTR-Ex section payloads, implement BKTR/sparse section

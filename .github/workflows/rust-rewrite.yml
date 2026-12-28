@@ -38,13 +38,13 @@ jobs:
       - name: Install Rust 1.102.0 beta
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.102.0-beta
+          toolchain: 1.102.0-beta.3
           components: rustfmt, clippy
           targets: aarch64-linux-android
       - name: Verify compiler pin
         run: |
           set -euo pipefail
-          rustc --version | grep -F "rustc 1.102.0"
+          rustc --version | grep -F "rustc 1.102.0-beta.3"
           cargo --version
       - name: Format and verify
         run: |
@@ -65,10 +65,10 @@ jobs:
       - name: Install Rust 1.102.0 beta
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.102.0-beta
+          toolchain: 1.102.0-beta.3
           targets: aarch64-linux-android
       - name: Verify compiler pin
-        run: rustc --version | grep -F "rustc 1.102.0"
+        run: rustc --version | grep -F "rustc 1.102.0-beta.3"
       - name: Install Android SDK, NDK, and cargo-ndk
         run: |
           set -euo pipefail

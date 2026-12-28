@@ -286,7 +286,7 @@ impl NcaHeader {
 
             let fs_hash_offset = SECTION_HASHES_OFFSET + section_index * 0x20;
             let expected_hash = &decrypted[fs_hash_offset..fs_hash_offset + 0x20];
-            let actual_hash: [u8; 32] = Sha256::digest(&fs_headers[section_index]).into();
+            let actual_hash: [u8; 32] = Sha256::digest(fs_headers[section_index]).into();
             if expected_hash != actual_hash {
                 return Err(NcaError::SectionHeaderHashMismatch);
             }

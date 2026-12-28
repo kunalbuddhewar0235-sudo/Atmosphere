@@ -9,6 +9,12 @@ license.workspace = true
 name = "peanuts_restart_android"
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+peanuts-cpu = { path = "../peanuts-cpu" }
+peanuts-memory = { path = "../peanuts-memory" }
+peanuts-package = { path = "../peanuts-package" }
+peanuts-runtime = { path = "../peanuts-runtime" }
+
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "=0.6.2", features = ["native-activity"] }
 
