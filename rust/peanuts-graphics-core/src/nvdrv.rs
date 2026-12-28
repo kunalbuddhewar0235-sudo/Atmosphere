@@ -1180,6 +1180,8 @@ pub struct NvDrvManager {
     initialization: Option<NvDrvInitialization>,
     syncpoints: NvHostSyncpointTable,
     pending_submissions: Vec<u64>,
+    /// Applet Resource User ID supplied by libnx SetClientPID (CMIF command 8).
+    client_aruid: Option<u64>,
 }
 
 impl Default for NvDrvManager {
@@ -1191,6 +1193,7 @@ impl Default for NvDrvManager {
             initialization: None,
             syncpoints: NvHostSyncpointTable::new(),
             pending_submissions: Vec::new(),
+            client_aruid: None,
         }
     }
 }
@@ -1236,6 +1239,26 @@ impl NvDrvManager {
 
     pub fn initialization(&self) -> Option<NvDrvInitialization> {
         self.initialization
+    }
+
+    /// Bind the NvDrv service to its applet resource identity. Repeating the
+    /// same ARUID is idempotent; a conflicting value is rejected.
+    pub fn set_client_aruid(&mut self, aruid: u64) -> Result<(), NvDrvError> {
+        if aruid == 0 {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        match self.client_aruid {
+            None => {
+                self.client_aruid = Some(aruid);
+                Ok(())
+            }
+            Some(existing) if existing == aruid => Ok(()),
+            Some(_) => Err(NvDrvError::Busy),
+        }
+    }
+
+    pub fn client_aruid(&self) -> Option<u64> {
+        self.client_aruid
     }
 
     pub fn open(&mut self, device: NvDrvDevice) -> Result<u32, NvDrvError> {
@@ -1411,6 +1434,7 @@ impl NvDrvManager {
         self.pending_submissions.clear();
         self.syncpoints.clear();
         self.initialization = None;
+        self.client_aruid = None;
         Ok(())
     }
 
@@ -1684,6 +1708,18 @@ mod transfer_memory_initialization_tests {
     use super::*;
     use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
     use crate::guest_process::GuestProcessSession;
+
+    #[test]
+    fn client_aruid_is_idempotent_and_rejects_conflicting_identity() {
+        let mut manager = NvDrvManager::new();
+        assert_eq!(manager.client_aruid(), None);
+        assert_eq!(manager.set_client_aruid(0), Err(NvDrvError::InvalidArgument));
+        assert_eq!(manager.set_client_aruid(0x1234_5678), Ok(()));
+        assert_eq!(manager.client_aruid(), Some(0x1234_5678));
+        assert_eq!(manager.set_client_aruid(0x1234_5678), Ok(()));
+        assert_eq!(manager.set_client_aruid(0x8765_4321), Err(NvDrvError::Busy));
+        assert_eq!(manager.client_aruid(), Some(0x1234_5678));
+    }
 
     #[test]
     fn gpfifo_reply_allocation_failure_is_reported_before_command_state_commit() {

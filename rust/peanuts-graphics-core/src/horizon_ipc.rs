@@ -266,6 +266,24 @@ impl GuestIpcRuntime {
         Ok((object_id, handle))
     }
 
+    /// Clone a service session for CMIF control commands 2/4. The cloned
+    /// session receives a distinct typed guest handle but continues to address
+    /// the same process-owned service state (including the shared NvDrv FD table).
+    fn clone_session(
+        &mut self,
+        process: &mut GuestProcessSession,
+        source: IpcSession,
+    ) -> Result<u32, HorizonIpcError> {
+        let Some(slot) = self.sessions.iter().position(Option::is_none) else {
+            return Err(HorizonIpcError::LimitReached);
+        };
+        let object_id = self.allocate_object_id()?;
+        let handle = process.insert_session_handle(object_id)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
+        self.sessions[slot] = Some(IpcSession { object_id, ..source });
+        Ok(handle)
+    }
+
     fn session_index_for_handle(
         &self,
         process: &GuestProcessSession,
@@ -762,7 +780,7 @@ impl GuestIpcRuntime {
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
                 }
-                self.dispatch_control(session_index, &request)
+                self.dispatch_control(process, session_index, &request)
             }
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
                 self.dispatch_cmif(
@@ -792,16 +810,35 @@ impl GuestIpcRuntime {
 
     fn dispatch_control(
         &mut self,
+        process: &mut GuestProcessSession,
         session_index: usize,
         request: &ParsedHipcMessage,
     ) -> Result<CmifReply, HorizonIpcError> {
         if request.raw_len < CMIF_HEADER_SIZE
             || read_u32(&request.raw, 0) != Some(CMIF_SFCI)
+            || request.pointer_count != 0
+            || request.send_count != 0
+            || request.receive_count != 0
+            || request.copy_count != 0
+            || request.move_count != 0
         {
             return Err(HorizonIpcError::InvalidMessage);
         }
         let command_id = read_u32(&request.raw, 8).ok_or(HorizonIpcError::InvalidMessage)?;
+        let expected_len = match command_id {
+            2 | 0 | 3 => CMIF_HEADER_SIZE,
+            4 => CMIF_HEADER_SIZE + 4,
+            _ => return Err(HorizonIpcError::UnsupportedMessage),
+        };
+        if request.raw_len != expected_len {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        let source = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .copied()
+            .ok_or(HorizonIpcError::InvalidHandle)?;
         let mut body = [0u8; 8];
+        let mut output_handle = None;
         let body_len = match command_id {
             // ConvertSessionToDomain; the root service is domain object 1.
             0 => {
@@ -812,6 +849,22 @@ impl GuestIpcRuntime {
                 write_u32(&mut body, 0, 1);
                 4
             }
+            // CloneCurrentObject. libnx uses this to obtain independent
+            // service handles while keeping the same process-owned service.
+            2 => {
+                let handle = self.clone_session(process, source)?;
+                output_handle = Some((handle, false));
+                0
+            }
+            // CloneCurrentObjectEx(tag). Current Switch service implementations
+            // do not use the tag for routing; preserve the accepted ABI value.
+            4 => {
+                let _tag = read_u32(&request.raw, CMIF_HEADER_SIZE)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                let handle = self.clone_session(process, source)?;
+                output_handle = Some((handle, false));
+                0
+            }
             // QueryPointerBufferSize
             3 => {
                 write_u32(&mut body, 0, POINTER_BUFFER_SIZE);
@@ -820,6 +873,7 @@ impl GuestIpcRuntime {
             _ => return Err(HorizonIpcError::UnsupportedMessage),
         };
         let mut reply = CmifReply::empty();
+        reply.output_handle = output_handle;
         reply.raw_len = build_cmif_response(false, RESULT_SUCCESS, &body[..body_len], &[], &mut reply.raw)?;
         Ok(reply)
     }
@@ -1396,6 +1450,24 @@ impl GuestIpcRuntime {
                 write_u32(body, 0, reply.result as u32);
                 *body_len = 4;
             }
+            // INvDrvServices::SetClientPID(appletResourceUserId), used by libnx.
+            8 => {
+                if !request.has_pid
+                    || request.pointer_count != 0
+                    || request.send_count != 0
+                    || request.receive_count != 0
+                    || request.copy_count != 0
+                    || request.move_count != 0
+                {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                validate_nvdrv_payload(payload, 8)?;
+                let aruid = read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let result = self.nvdrv.set_client_aruid(aruid)
+                    .map_or_else(|error| error.result(), |_| NvResultCode::Success);
+                write_u32(body, 0, result as u32);
+                *body_len = 4;
+            }
             // Ioctl3, QueryEvent, MapSharedMemory, GetStatus, SetAruid and
             // other NvDrv commands are not implemented by this runtime.
             _ => {
@@ -1661,6 +1733,117 @@ fn parse_hipc_request(
 #[cfg(test)]
 mod copy_handle_descriptor_tests {
     use super::*;
+
+    fn ready_test_process() -> GuestProcessSession {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x66).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        process
+    }
+
+    fn control_request(command_id: u32, tag: Option<u32>) -> ParsedHipcMessage {
+        let mut raw = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut raw, 0, CMIF_SFCI);
+        write_u32(&mut raw, 8, command_id);
+        if let Some(tag) = tag {
+            write_u32(&mut raw, CMIF_HEADER_SIZE, tag);
+        }
+        ParsedHipcMessage {
+            message_type: HIPC_CMIF_CONTROL,
+            raw,
+            raw_len: CMIF_HEADER_SIZE + if tag.is_some() { 4 } else { 0 },
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        }
+    }
+
+    #[test]
+    fn libnx_control_clone_ex_returns_a_move_handle_and_shares_nvdrv_service_state() {
+        let mut process = ready_test_process();
+        let mut runtime = GuestIpcRuntime::new();
+        let (original_object_id, original_handle) =
+            runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        let original_index = runtime.session_index_for_handle(&process, original_handle).unwrap();
+        let request = control_request(4, Some(1));
+
+        let reply = runtime.dispatch_control(&mut process, original_index, &request).unwrap();
+        let (cloned_handle, is_copy) = reply.output_handle.expect("clone returns a handle");
+        assert!(!is_copy, "CMIF CloneCurrentObjectEx returns a move handle");
+        assert_eq!(reply.raw_len, CMIF_HEADER_SIZE);
+        assert_eq!(read_u32(&reply.raw, 0), Some(CMIF_SFCO));
+
+        let cloned_index = runtime.session_index_for_handle(&process, cloned_handle).unwrap();
+        let cloned = runtime.sessions[cloned_index].expect("cloned session remains live");
+        assert_ne!(cloned.object_id, original_object_id);
+        assert_eq!(cloned.service as u8, IpcServiceKind::NvDrv as u8);
+
+        let fd = runtime.nvdrv.open(NvDrvDevice::NvMap).unwrap();
+        assert_eq!(runtime.nvdrv.open_file_count(), 1);
+        assert_eq!(runtime.nvdrv.open_file_count(), 1, "both sessions share one NvDrv manager");
+        process.close_handle(cloned_handle).unwrap();
+        runtime.prune_orphaned_sessions(&process);
+        assert!(runtime.session_index_for_handle(&process, cloned_handle).is_err());
+        assert_eq!(runtime.nvdrv.open_file_count(), 1, "closing the cloned service handle does not close device FDs");
+        assert!(fd > 0);
+    }
+
+    #[test]
+    fn libnx_control_clone_current_object_returns_a_move_handle() {
+        let mut process = ready_test_process();
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, original_handle) =
+            runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        let index = runtime.session_index_for_handle(&process, original_handle).unwrap();
+        let request = control_request(2, None);
+        let reply = runtime.dispatch_control(&mut process, index, &request).unwrap();
+        assert!(matches!(reply.output_handle, Some((_, false))));
+    }
+
+    #[test]
+    fn libnx_set_client_pid_binds_aruid_only_with_pid_descriptor() {
+        let mut process = ready_test_process();
+        let mut runtime = GuestIpcRuntime::new();
+        let mut request = control_request(8, None);
+        request.message_type = HIPC_CMIF_REQUEST;
+        request.has_pid = true;
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 16];
+        let mut body_len = 0usize;
+        let aruid = 0x1122_3344_5566_7788u64;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &request, 8, &aruid.to_le_bytes(),
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+        ).unwrap();
+        assert_eq!(body_len, 4);
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert_eq!(runtime.nvdrv.client_aruid(), Some(aruid));
+
+        request.has_pid = false;
+        let mut rejected_body = [0u8; 16];
+        let mut rejected_len = 0usize;
+        assert_eq!(
+            runtime.dispatch_nvdrv_cmif(
+                &mut process, &request, 8, &aruid.to_le_bytes(),
+                &mut gpu_memory_map, &mut maxwell, &mut rejected_body, &mut rejected_len,
+            ),
+            Err(HorizonIpcError::UnsupportedMessage),
+        );
+        assert_eq!(runtime.nvdrv.client_aruid(), Some(aruid));
+    }
 
     #[test]
     fn parser_reads_two_copy_handles_for_nvdrv_initialize() {
