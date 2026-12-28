@@ -98,3 +98,29 @@ python3 scripts/check_atomic_rust_app_cutover.py
 The gate is intentionally expected to fail on the starting commit. It must be
 made a required CI check only as part of the final atomic cutover, when the
 Rust replacement has reached feature/build parity.
+
+## Launcher UI implementation slice
+
+Commit `032bf0313d30066ecf20d09c3e0115bf9adf601e` adds the first Rust-owned
+launcher screen to `peanuts-graphics-core`:
+
+- egui 0.33 with pinned `egui-ash-renderer` 0.11.0 is rendered inside the
+  existing Android Vulkan swapchain render pass.
+- Library, Updates, DLC and Settings navigation is owned by Rust.
+- Android touch pointer events and navigation keys feed egui when no title
+  session owns input; active title input continues through the Rust HID path.
+- The UI content is constrained to a centered 16:9 viewport.
+- Renderer resources are destroyed before swapchain/render-pass replacement.
+  Managed texture frees are delayed until the previous frame fence is signaled.
+
+This is an initial visible UI layer, not the final launcher cutover. Updates and
+DLC pages remain informational placeholders. SAF folder grants, package
+installation, authenticated title launch, persistent library metadata, and the
+atomic removal of Kotlin/Java/CMake remain outstanding. The NativeActivity
+still uses the existing application packaging path as a rollback-compatible
+integration stage.
+
+The initial full runtime workflow was started on the UI source commit while
+the dependency lock refresh was running. Its result must be evaluated against
+the exact commit SHA it tested; the lock-refresh bot commit itself is not proof
+of a successful host or ARM64 build.
