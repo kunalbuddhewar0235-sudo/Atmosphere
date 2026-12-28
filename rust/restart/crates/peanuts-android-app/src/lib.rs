@@ -218,7 +218,7 @@ impl<'a> Canvas<'a> {
 }
 
 #[cfg(any(target_os = "android", test))]
-fn draw_launcher_rgba8888(pixels: &mut [u8], width: usize, height: usize, stride: usize, panel: LauncherPanel) {
+fn draw_launcher_rgba8888(pixels: &mut [u8], width: usize, height: usize, stride: usize, panel: LauncherPanel, vulkan_ready: bool) {
     let Some(mut canvas) = Canvas::new(pixels, width, height, stride) else {
         return;
     };
@@ -257,7 +257,10 @@ fn draw_launcher_rgba8888(pixels: &mut [u8], width: usize, height: usize, stride
     canvas.draw_text(viewport, "GAME LAUNCH NOT CONNECTED", 116 * scale, 580 * scale, 3 * scale, [255, 195, 111, 255]);
     canvas.draw_text(viewport, "SYSTEM STATUS", 980 * scale, 225 * scale, 4 * scale, [235, 245, 255, 255]);
     canvas.draw_text(viewport, "RUST CORE PRESENT", 980 * scale, 295 * scale, 3 * scale, [104, 235, 188, 255]);
-    canvas.draw_text(viewport, "VULKAN PENDING", 980 * scale, 360 * scale, 3 * scale, [255, 195, 111, 255]);
+    let vulkan_status = if vulkan_ready { "VULKAN SURFACE READY" } else { "VULKAN PENDING" };
+    let vulkan_color = if vulkan_ready { [104, 235, 188, 255] } else { [255, 195, 111, 255] };
+    canvas.draw_text(viewport, vulkan_status, 980 * scale, 360 * scale, 3 * scale, vulkan_color);
+    canvas.draw_text(viewport, "SWAPCHAIN NOT CREATED", 980 * scale, 470 * scale, 2 * scale, [255, 195, 111, 255]);
     canvas.draw_text(viewport, "HORIZON IPC PENDING", 980 * scale, 415 * scale, 3 * scale, [255, 195, 111, 255]);
     canvas.draw_text(viewport, "16 9 LAUNCHER PREVIEW", 80 * scale, 825 * scale, 2 * scale, [139, 165, 194, 255]);
     let selected_label = match panel {
@@ -269,7 +272,201 @@ fn draw_launcher_rgba8888(pixels: &mut [u8], width: usize, height: usize, stride
 }
 
 #[cfg(target_os = "android")]
-fn render_native_window(window: &ndk::native_window::NativeWindow, panel: LauncherPanel) {
+struct VulkanSurfaceContext {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    surface_loader: ash::khr::surface::Instance,
+    surface: Option<ash::vk::SurfaceKHR>,
+    physical_device: Option<ash::vk::PhysicalDevice>,
+    queue_family_index: Option<u32>,
+    surface_format: Option<ash::vk::SurfaceFormatKHR>,
+    present_mode: Option<ash::vk::PresentModeKHR>,
+    device_name: Option<String>,
+}
+
+#[cfg(target_os = "android")]
+impl VulkanSurfaceContext {
+    fn create(window: &ndk::native_window::NativeWindow) -> Result<Self, String> {
+        use ash::vk;
+        use std::ffi::{CStr, CString};
+
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|error| format!("Vulkan loader unavailable: {error:?}"))?;
+        let instance_extensions = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .map_err(|error| format!("Vulkan extension enumeration failed: {error:?}"))?;
+
+        let has_instance_extension = |required: &CStr| {
+            instance_extensions.iter().any(|property| unsafe {
+                CStr::from_ptr(property.extension_name.as_ptr()) == required
+            })
+        };
+        if !has_instance_extension(ash::khr::surface::NAME)
+            || !has_instance_extension(ash::khr::android_surface::NAME)
+        {
+            return Err("VK_KHR_surface or VK_KHR_android_surface is unavailable".to_owned());
+        }
+
+        let application_name = CString::new("Peanuts Atmosphere")
+            .map_err(|error| error.to_string())?;
+        let engine_name = CString::new("Peanuts Rust Runtime")
+            .map_err(|error| error.to_string())?;
+        let application_info = vk::ApplicationInfo::default()
+            .application_name(&application_name)
+            .application_version(1)
+            .engine_name(&engine_name)
+            .engine_version(1)
+            .api_version(vk::API_VERSION_1_1);
+        let enabled_extensions = [
+            ash::khr::surface::NAME.as_ptr(),
+            ash::khr::android_surface::NAME.as_ptr(),
+        ];
+        let instance_info = vk::InstanceCreateInfo::default()
+            .application_info(&application_info)
+            .enabled_extension_names(&enabled_extensions);
+
+        let instance = unsafe { entry.create_instance(&instance_info, None) }
+            .map_err(|error| format!("Vulkan instance creation failed: {error:?}"))?;
+        let surface_loader = ash::khr::surface::Instance::load(&entry, &instance);
+        let android_surface_loader = ash::khr::android_surface::Instance::load(&entry, &instance);
+        let mut context = Self {
+            _entry: entry,
+            instance,
+            surface_loader,
+            surface: None,
+            physical_device: None,
+            queue_family_index: None,
+            surface_format: None,
+            present_mode: None,
+            device_name: None,
+        };
+
+        let surface_info = vk::AndroidSurfaceCreateInfoKHR::default()
+            .window(window.ptr().as_ptr().cast::<vk::ANativeWindow>());
+        let surface = unsafe {
+            android_surface_loader.create_android_surface(&surface_info, None)
+        }
+        .map_err(|error| format!("Android Vulkan surface creation failed: {error:?}"))?;
+        context.surface = Some(surface);
+
+        let physical_devices = unsafe { context.instance.enumerate_physical_devices() }
+            .map_err(|error| format!("Vulkan physical-device enumeration failed: {error:?}"))?;
+
+        for physical_device in physical_devices {
+            let properties = unsafe {
+                context.instance.get_physical_device_properties(physical_device)
+            };
+            if properties.api_version < vk::API_VERSION_1_1 {
+                continue;
+            }
+
+            let queue_families = unsafe {
+                context.instance.get_physical_device_queue_family_properties(physical_device)
+            };
+            let mut compatible_queue = None;
+            for (index, queue_family) in queue_families.iter().enumerate() {
+                if queue_family.queue_count == 0
+                    || !queue_family.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                {
+                    continue;
+                }
+                let queue_index = u32::try_from(index)
+                    .map_err(|_| "Vulkan queue-family index overflow".to_owned())?;
+                let present_supported = unsafe {
+                    context.surface_loader.get_physical_device_surface_support(
+                        physical_device,
+                        queue_index,
+                        surface,
+                    )
+                }
+                .map_err(|error| format!("Vulkan surface support query failed: {error:?}"))?;
+                if present_supported {
+                    compatible_queue = Some(queue_index);
+                    break;
+                }
+            }
+            let Some(queue_family_index) = compatible_queue else {
+                continue;
+            };
+
+            let device_extensions = unsafe {
+                context.instance.enumerate_device_extension_properties(physical_device)
+            }
+            .map_err(|error| format!("Vulkan device-extension enumeration failed: {error:?}"))?;
+            let has_swapchain = device_extensions.iter().any(|property| unsafe {
+                CStr::from_ptr(property.extension_name.as_ptr()) == ash::khr::swapchain::NAME
+            });
+            if !has_swapchain {
+                continue;
+            }
+
+            let surface_formats = unsafe {
+                context.surface_loader.get_physical_device_surface_formats(physical_device, surface)
+            }
+            .map_err(|error| format!("Vulkan surface-format query failed: {error:?}"))?;
+            let present_modes = unsafe {
+                context.surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
+            }
+            .map_err(|error| format!("Vulkan present-mode query failed: {error:?}"))?;
+            if surface_formats.is_empty() || present_modes.is_empty() {
+                continue;
+            }
+
+            let surface_capabilities = unsafe {
+                context.surface_loader.get_physical_device_surface_capabilities(
+                    physical_device,
+                    surface,
+                )
+            }
+            .map_err(|error| format!("Vulkan surface-capability query failed: {error:?}"))?;
+            if surface_capabilities.min_image_count == 0 {
+                continue;
+            }
+
+            let selected_format = surface_formats
+                .iter()
+                .find(|format| {
+                    format.format == vk::Format::B8G8R8A8_SRGB
+                        && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+                })
+                .copied()
+                .unwrap_or(surface_formats[0]);
+            let selected_present_mode = if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
+                vk::PresentModeKHR::MAILBOX
+            } else if present_modes.contains(&vk::PresentModeKHR::FIFO) {
+                vk::PresentModeKHR::FIFO
+            } else {
+                present_modes[0]
+            };
+            let device_name = unsafe { CStr::from_ptr(properties.device_name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+
+            context.physical_device = Some(physical_device);
+            context.queue_family_index = Some(queue_family_index);
+            context.surface_format = Some(selected_format);
+            context.present_mode = Some(selected_present_mode);
+            context.device_name = Some(device_name);
+            return Ok(context);
+        }
+
+        Err("No Vulkan 1.1 graphics/present queue with VK_KHR_swapchain was found".to_owned())
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for VulkanSurfaceContext {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(surface) = self.surface.take() {
+                self.surface_loader.destroy_surface(surface, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn render_native_window(window: &ndk::native_window::NativeWindow, panel: LauncherPanel, vulkan_ready: bool) {
     let native_window = window.ptr().as_ptr() as *mut ndk_sys::ANativeWindow;
     unsafe {
         let geometry_status = ndk_sys::ANativeWindow_setBuffersGeometry(native_window, 0, 0, 1);
@@ -287,7 +484,7 @@ fn render_native_window(window: &ndk::native_window::NativeWindow, panel: Launch
             let stride = usize::try_from(buffer.stride).unwrap_or(0);
             if let Some(byte_count) = stride.checked_mul(height).and_then(|count| count.checked_mul(4)) {
                 let pixel_bytes = core::slice::from_raw_parts_mut(buffer.bits.cast::<u8>(), byte_count);
-                draw_launcher_rgba8888(pixel_bytes, width, height, stride, panel);
+                draw_launcher_rgba8888(pixel_bytes, width, height, stride, panel, vulkan_ready);
             }
         }
         let _ = ndk_sys::ANativeWindow_unlockAndPost(native_window);
@@ -303,6 +500,7 @@ pub fn android_main(app: android_activity::AndroidApp) {
 
     let mut destroy_requested = false;
     let mut active_panel = LauncherPanel::Overview;
+    let mut vulkan_surface: Option<VulkanSurfaceContext> = None;
     while !destroy_requested {
         app.poll_events(Some(Duration::from_millis(16)), |event| match event {
             PollEvent::Main(MainEvent::Destroy) => destroy_requested = true,
@@ -342,7 +540,7 @@ pub fn android_main(app: android_activity::AndroidApp) {
                 if let Some(panel) = selection {
                     active_panel = panel;
                     if let Some(window) = app.native_window() {
-                        render_native_window(&window, active_panel);
+                        render_native_window(&window, active_panel, vulkan_surface.is_some());
                     }
                 }
             }
@@ -351,10 +549,35 @@ pub fn android_main(app: android_activity::AndroidApp) {
             | PollEvent::Main(MainEvent::RedrawNeeded { .. })
             | PollEvent::Main(MainEvent::GainedFocus) => {
                 if let Some(window) = app.native_window() {
-                    render_native_window(&window, active_panel);
+                    if vulkan_surface.is_none() {
+                        match VulkanSurfaceContext::create(&window) {
+                            Ok(context) => {
+                                if let Some(name) = context.device_name.as_deref() {
+                                    eprintln!("Vulkan surface ready on {name}");
+                                }
+                                if let (Some(queue), Some(format), Some(mode), Some(device)) = (
+                                    context.queue_family_index,
+                                    context.surface_format,
+                                    context.present_mode,
+                                    context.physical_device,
+                                ) {
+                                    eprintln!(
+                                        "Vulkan presentation capability: device={device:?}, queue={queue}, format={:?}, mode={mode:?}",
+                                        format.format
+                                    );
+                                }
+                                vulkan_surface = Some(context);
+                            }
+                            Err(error) => {
+                                eprintln!("Vulkan initialization pending: {error}");
+                            }
+                        }
+                    }
+                    render_native_window(&window, active_panel, vulkan_surface.is_some());
                 }
             }
             PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                vulkan_surface = None;
                 eprintln!("Peanuts Rust rewrite surface detached");
             }
             _ => {}
@@ -403,7 +626,7 @@ mod tests {
         let height = 675usize;
         let stride = width + 8;
         let mut pixels = vec![0u8; stride * height * 4];
-        draw_launcher_rgba8888(&mut pixels, width, height, stride, LauncherPanel::Overview);
+        draw_launcher_rgba8888(&mut pixels, width, height, stride, LauncherPanel::Overview, false);
         let bottom_left = ((height - 1) * stride) * 4;
         assert_eq!(&pixels[bottom_left..bottom_left + 4], &[12, 19, 32, 255]);
         let middle = (height / 2 * stride + width / 2) * 4;
