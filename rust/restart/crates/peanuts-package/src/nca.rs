@@ -4,8 +4,12 @@
 //! authenticity. AES-XTS decrypts the metadata but does not authenticate it;
 //! RSA signature verification and section-data decryption are separate stages.
 
-use aes::cipher::{BlockCipherDecrypt, consts::{U16, U32}, Array, KeyInit};
+use aes::cipher::{
+    BlockCipherDecrypt, KeyIvInit, StreamCipher, StreamCipherSeek,
+    consts::{U16, U32}, Array, KeyInit,
+};
 use aes::Aes128;
+use ctr::Ctr128BE;
 use rsa::{PublicKey, sha2::Sha256 as RsaSha256};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
@@ -71,6 +75,8 @@ pub enum NcaError {
     MissingNpdmSignatureKey,
     /// A rights-ID NCA requires its title key instead of the encrypted key area.
     RightsIdRequiresTitleKey,
+    /// The selected section cipher is not ordinary AES-CTR.
+    UnsupportedSectionCipher,
     /// An NCA RSA-PSS header signature did not verify against the supplied trust key.
     SignatureVerificationFailed,
 }
@@ -110,6 +116,8 @@ pub struct NcaFsHeader {
     pub encryption_type: u8,
     /// Metadata hash method introduced in newer firmware versions.
     pub metadata_hash_type: u8,
+    /// Eight-byte section CTR seed stored at filesystem-header offset 0x140.
+    pub section_ctr: [u8; 8],
     raw: [u8; NCA_SECTOR_BYTES],
 }
 
@@ -416,6 +424,63 @@ impl NcaHeader {
         self.rights_id.iter().any(|byte| *byte != 0)
     }
 
+    /// Decrypts an ordinary AES-CTR section range in place.
+    ///
+    /// The 128-bit counter is formed from the reversed 8-byte section CTR seed
+    /// followed by the big-endian NCA media offset divided by 16. The stream is
+    /// then advanced by the section-relative byte offset. Only FsHeader
+    /// encryption type 3 (AES-CTR) is accepted; AES-CTR-Ex, skip-layer modes,
+    /// XTS and BKTR are intentionally handled by separate pipelines.
+    ///
+    /// The caller supplies the content key. For standard key-area NCAs this is
+    /// normally key slot 2; for rights-ID NCAs it is the resolved title key.
+    pub fn decrypt_section_ctr_in_place(
+        &self,
+        section_index: usize,
+        content_key: &[u8; 16],
+        section_offset: u64,
+        data: &mut [u8],
+    ) -> Result<(), NcaError> {
+        let section = self.section(section_index).ok_or(NcaError::InvalidSectionRange)?;
+        if section.fs_header.encryption_type != 3 {
+            return Err(NcaError::UnsupportedSectionCipher);
+        }
+
+        let data_len = u64::try_from(data.len()).map_err(|_| NcaError::ArithmeticOverflow)?;
+        let range_end = section_offset.checked_add(data_len)
+            .ok_or(NcaError::ArithmeticOverflow)?;
+        if range_end > section.entry.byte_len {
+            return Err(NcaError::InvalidSectionRange);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        let counter = section_ctr_initial_counter(section);
+        let key = Array::<u8, U16>(*content_key);
+        let iv = Array::<u8, U16>(counter);
+        let mut cipher = Ctr128BE::<Aes128>::new(&key, &iv);
+        cipher.seek(section_offset);
+        cipher.apply_keystream(data);
+        Ok(())
+    }
+
+    /// Decrypts an ordinary AES-CTR section with standard NCA key-area slot 2.
+    pub fn decrypt_section_ctr_with_key_area(
+        &self,
+        section_index: usize,
+        key_area: &NcaKeyArea,
+        section_offset: u64,
+        data: &mut [u8],
+    ) -> Result<(), NcaError> {
+        self.decrypt_section_ctr_in_place(
+            section_index,
+            &key_area.keys[2],
+            section_offset,
+            data,
+        )
+    }
+
     /// Decrypts the four 16-byte key slots using a caller-derived AES-128
     /// key-area encryption key (KAEK).
     ///
@@ -517,6 +582,38 @@ impl<'a> NcaArchive<'a> {
         self.header.decrypt_key_area(key_area_encryption_key)
     }
 
+    /// Decrypts an ordinary AES-CTR section range with a caller-supplied key.
+    pub fn decrypt_section_ctr_in_place(
+        &self,
+        section_index: usize,
+        content_key: &[u8; 16],
+        section_offset: u64,
+        data: &mut [u8],
+    ) -> Result<(), NcaError> {
+        self.header.decrypt_section_ctr_in_place(
+            section_index,
+            content_key,
+            section_offset,
+            data,
+        )
+    }
+
+    /// Decrypts an ordinary AES-CTR section using standard key-area slot 2.
+    pub fn decrypt_section_ctr_with_key_area(
+        &self,
+        section_index: usize,
+        key_area: &NcaKeyArea,
+        section_offset: u64,
+        data: &mut [u8],
+    ) -> Result<(), NcaError> {
+        self.header.decrypt_section_ctr_with_key_area(
+            section_index,
+            key_area,
+            section_offset,
+            data,
+        )
+    }
+
     /// Returns a borrowed byte view of a validated section.
     pub fn section_bytes(&self, index: usize) -> Option<&'a [u8]> {
         let section = self.header.section(index)?;
@@ -524,6 +621,19 @@ impl<'a> NcaArchive<'a> {
         let end = start.checked_add(usize::try_from(section.entry.byte_len).ok()?)?;
         self.source.get(start..end)
     }
+}
+
+fn section_ctr_initial_counter(section: &NcaSection) -> [u8; 16] {
+    let mut counter = [0u8; 16];
+    for (destination, source) in counter[..8]
+        .iter_mut()
+        .zip(section.fs_header.section_ctr.iter().rev())
+    {
+        *destination = *source;
+    }
+    let section_media_offset = section.entry.byte_offset >> 4;
+    counter[8..].copy_from_slice(&section_media_offset.to_be_bytes());
+    counter
 }
 
 fn parse_fs_header(raw: [u8; NCA_SECTOR_BYTES]) -> Result<NcaFsHeader, NcaError> {
@@ -547,6 +657,8 @@ fn parse_fs_header(raw: [u8; NCA_SECTOR_BYTES]) -> Result<NcaFsHeader, NcaError>
     if metadata_hash_type > 1 {
         return Err(NcaError::UnsupportedHashType);
     }
+    let mut section_ctr = [0u8; 8];
+    section_ctr.copy_from_slice(&raw[0x140..0x148]);
 
     Ok(NcaFsHeader {
         version,
@@ -554,6 +666,7 @@ fn parse_fs_header(raw: [u8; NCA_SECTOR_BYTES]) -> Result<NcaFsHeader, NcaError>
         hash_type,
         encryption_type,
         metadata_hash_type,
+        section_ctr,
         raw,
     })
 }
@@ -674,6 +787,8 @@ mod tests {
         bytes[fs_start + 2] = 1;
         bytes[fs_start + 3] = 2;
         bytes[fs_start + 4] = 3;
+        bytes[fs_start + 0x140..fs_start + 0x148]
+            .copy_from_slice(&[7, 6, 5, 4, 3, 2, 1, 0]);
         let digest: [u8; 32] = Sha256::digest(&bytes[fs_start..fs_start + NCA_SECTOR_BYTES]).into();
         let hash_start = SECTION_HASHES_OFFSET + section_slot * 0x20;
         bytes[hash_start..hash_start + 0x20].copy_from_slice(&digest);
@@ -771,6 +886,91 @@ mod tests {
         assert_eq!(
             header.decrypt_key_area(&[0x42; 16]).err(),
             Some(NcaError::RightsIdRequiresTitleKey)
+        );
+    }
+
+
+    #[test]
+    fn decrypts_nca_ctr_section_using_nca_media_offset_counter() {
+        let plaintext_header = build_decrypted_header(NcaVersion::Nca3);
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("valid NCA CTR fixture rejected: {error:?}"),
+        };
+        let key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+        ];
+        let mut ciphertext = [
+            0xd3, 0x37, 0xd5, 0x9e, 0x80, 0x96, 0x9a, 0x3e,
+            0x9c, 0x9e, 0x65, 0xa1, 0xd8, 0xa9, 0xb9, 0x22,
+        ];
+        assert!(header.decrypt_section_ctr_in_place(0, &key, 0, &mut ciphertext).is_ok());
+        assert_eq!(
+            ciphertext,
+            [
+                0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+                0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+            ]
+        );
+    }
+
+    #[test]
+    fn decrypts_unaligned_ctr_ranges_and_uses_key_area_slot_two() {
+        let plaintext_header = build_decrypted_header(NcaVersion::Nca3);
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("valid NCA CTR fixture rejected: {error:?}"),
+        };
+        let key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+        ];
+        let section = match header.section(0) {
+            Some(section) => section,
+            None => panic!("NCA section not present in fixture"),
+        };
+        let counter = section_ctr_initial_counter(section);
+        let key_array = Array::<u8, U16>(key);
+        let iv = Array::<u8, U16>(counter);
+        let mut encryptor = Ctr128BE::<Aes128>::new(&key_array, &iv);
+        encryptor.seek(7);
+        let mut ciphertext = *b"unaligned CTR payload";
+        let expected = ciphertext;
+        encryptor.apply_keystream(&mut ciphertext);
+
+        let mut decrypted = ciphertext;
+        let keys = NcaKeyArea { keys: [key, key, key, key] };
+        assert!(header.decrypt_section_ctr_with_key_area(0, &keys, 7, &mut decrypted).is_ok());
+        assert_eq!(decrypted, expected);
+    }
+
+    #[test]
+    fn rejects_ctr_range_outside_section_and_unsupported_ctr_ex() {
+        let mut plaintext_header = build_decrypted_header(NcaVersion::Nca3);
+        let header = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("valid NCA CTR fixture rejected: {error:?}"),
+        };
+        let mut bytes = [0u8; 8];
+        assert_eq!(
+            header.decrypt_section_ctr_in_place(0, &[0x11; 16], 0x1000 - 4, &mut bytes),
+            Err(NcaError::InvalidSectionRange)
+        );
+
+        let fs_start = FS_HEADERS_OFFSET;
+        plaintext_header[fs_start + 4] = 4;
+        let digest: [u8; 32] =
+            Sha256::digest(&plaintext_header[fs_start..fs_start + NCA_SECTOR_BYTES]).into();
+        plaintext_header[SECTION_HASHES_OFFSET..SECTION_HASHES_OFFSET + 0x20]
+            .copy_from_slice(&digest);
+        let ctr_ex_header = match NcaHeader::parse_decrypted(0x2000, &plaintext_header) {
+            Ok(header) => header,
+            Err(error) => panic!("CTR-Ex fixture rejected during parse: {error:?}"),
+        };
+        assert_eq!(
+            ctr_ex_header.decrypt_section_ctr_in_place(0, &[0x11; 16], 0, &mut bytes),
+            Err(NcaError::UnsupportedSectionCipher)
         );
     }
 

@@ -14,6 +14,7 @@ sha2 = "0.10.9"
 zeroize = "1.8.2"
 rsa = { version = "0.10.0", features = ["encoding"] }
 xts-mode = "0.6.0"
+ctr = "=0.10.1"
 
 [lints]
 workspace = true
