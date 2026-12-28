@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn rejects_truncated_record_tables() {
         let mut source = fixture(CnmtFormat::Firmware15Plus);
-        source.remove(CNMT_HEADER_BYTES + 4 + 10);
+        source[0x10..0x12].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(
             CnmtArchive::parse(&source, CnmtFormat::Firmware15Plus).err(),
             Some(CnmtError::OutOfBounds)
