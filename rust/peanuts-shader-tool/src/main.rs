@@ -91,7 +91,7 @@ fn compile_with_glslang(path: &Path, stage: ShaderStage) -> Result<Vec<u32>, Str
         .arg(&output_path)
         .output()
         .map_err(|error| format!(
-            "Naga cannot parse this combined sampler declaration and glslangValidator could not start: {error}"
+            "Naga cannot parse this combined image-sampler declaration and glslangValidator could not start: {error}"
         ))?;
 
     if !command.status.success() {
@@ -194,7 +194,7 @@ mod tests {
     use super::*;
 
     fn fixture_dir() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/shaders")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shaders")
     }
 
     #[test]

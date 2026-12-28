@@ -21,6 +21,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify the Rust-native Android source layout
+        run: python3 scripts/check_atomic_rust_app_cutover.py
+
       - name: Install Rust 1.101.0 and Android ARM64 target
         uses: dtolnay/rust-toolchain@1.101.0
         with:
