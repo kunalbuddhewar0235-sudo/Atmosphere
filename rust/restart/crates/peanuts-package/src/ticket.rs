@@ -75,7 +75,7 @@ impl TicketSignatureType {
 pub enum TicketTitleKeyType {
     /// A common title key encrypted with the firmware titlekek.
     Common,
-    /// A console-personalized RSA-OAEP title-key block.
+    /// A console-personalized RSA-2048 title-key block requiring the device-specific private key.
     Personalized,
 }
 
@@ -278,13 +278,6 @@ impl<'a> Ticket<'a> {
     /// issuer and trust path the caller has validated. This method does not
     /// establish Nintendo root-of-trust authenticity by itself.
     pub fn verify_signature(&self, trusted_ticket_key: &PublicKey) -> Result<(), TicketError> {
-        if !matches!(
-            self.signature_type,
-            TicketSignatureType::Rsa4096Sha256 | TicketSignatureType::Rsa2048Sha256
-        ) {
-            return Err(TicketError::UnsupportedSignatureAlgorithm);
-        }
-
         let signature_end = 4 + self.signature_type.signature_len();
         let signature = self
             .source
@@ -298,10 +291,27 @@ impl<'a> Ticket<'a> {
             .source
             .get(self.body_offset..body_end)
             .ok_or(TicketError::Truncated)?;
-        let digest = RsaSha256::digest(body);
-        trusted_ticket_key
-            .verify(Pkcs1v15Sign::new::<RsaSha256>(), &digest, signature)
-            .map_err(|_| TicketError::SignatureVerificationFailed)
+
+        let verification = match self.signature_type {
+            TicketSignatureType::Rsa4096Sha1 | TicketSignatureType::Rsa2048Sha1 => {
+                let digest = sha1::Sha1::digest(body);
+                trusted_ticket_key.verify(
+                    Pkcs1v15Sign::new::<sha1::Sha1>(),
+                    &digest,
+                    signature,
+                )
+            }
+            TicketSignatureType::Rsa4096Sha256 | TicketSignatureType::Rsa2048Sha256 => {
+                let digest = RsaSha256::digest(body);
+                trusted_ticket_key.verify(
+                    Pkcs1v15Sign::new::<RsaSha256>(),
+                    &digest,
+                    signature,
+                )
+            }
+            _ => return Err(TicketError::UnsupportedSignatureAlgorithm),
+        };
+        verification.map_err(|_| TicketError::SignatureVerificationFailed)
     }
 
     /// Decrypts a common ticket title key after checking both the NCA Rights ID
@@ -453,6 +463,71 @@ bwIDAQAB
         assert_eq!(ticket.key_generation(), 0);
         assert_eq!(ticket.issuer(), b"Root-CA00000003-XS00000020");
         assert!(ticket.verify_signature(&public_key).is_ok());
+    }
+
+    const TEST_SHA1_PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAjaBo4AEMhMoh6E78wBzr
+cNJNSKV4j8Bo1tC7n630wK8o122SWJ0sKwKxtGCQ0EFZAlELJHTRoBirMlf2PYug
+uatZiCV0kkidNSzweglJt7B/waGQ0r+ZQ/XvTf82+rWiU7ePGZCK12iKvRCv/1AN
+n3NPIq5xHC10dLFNsXG2EHEN1UqPPK/4eGsQex9DmuesBSecjj69ygtUhIIxzmCQ
+AHzyatOq66Lu3cSBJDdFMWAaBXKcgnrK+THj6GrSGjjgCivbg5jB3qn15oGsghRf
+U1yzbJo3Dy8xSRJafEEK7ojeAhCZ7tHk9thS+W+hAWrm8BYwS3aYFi8dz2UfYkji
+DwIDAQAB
+-----END PUBLIC KEY-----";
+
+    const TEST_SHA1_SIGNATURE: [u8; 256] = [
+        23, 97, 136, 137, 75, 104, 205, 180, 152, 197, 60, 222, 206, 191, 133, 110,
+        195, 40, 74, 46, 2, 220, 197, 109, 254, 180, 253, 91, 78, 118, 235, 135,
+        62, 155, 108, 209, 122, 140, 38, 159, 204, 215, 174, 24, 251, 244, 13, 40,
+        124, 212, 37, 237, 131, 211, 38, 94, 137, 189, 215, 92, 34, 170, 149, 162,
+        113, 106, 231, 90, 150, 181, 66, 106, 238, 185, 198, 99, 133, 151, 201, 210,
+        18, 186, 180, 82, 143, 124, 186, 27, 38, 79, 170, 126, 188, 7, 34, 210,
+        118, 35, 160, 244, 15, 125, 214, 88, 10, 106, 202, 64, 173, 226, 211, 37,
+        116, 222, 144, 95, 123, 247, 121, 34, 205, 153, 235, 177, 162, 120, 97, 107,
+        59, 114, 12, 142, 90, 94, 136, 165, 49, 148, 41, 186, 17, 253, 41, 49,
+        255, 38, 9, 57, 177, 2, 19, 9, 122, 136, 86, 16, 196, 210, 182, 161,
+        0, 47, 147, 146, 253, 113, 32, 166, 160, 168, 141, 46, 203, 167, 5, 124,
+        231, 67, 52, 41, 166, 139, 199, 237, 47, 60, 212, 81, 108, 66, 148, 154,
+        236, 230, 26, 215, 110, 33, 45, 157, 140, 109, 215, 155, 124, 151, 225, 186,
+        138, 248, 95, 70, 83, 213, 51, 192, 80, 38, 230, 14, 236, 123, 148, 187,
+        79, 101, 156, 173, 112, 209, 88, 7, 241, 22, 153, 131, 33, 38, 113, 101,
+        176, 120, 13, 54, 193, 166, 69, 68, 65, 239, 135, 8, 197, 87, 51, 163,
+    ];
+
+    fn legacy_sha1_ticket_fixture() -> Vec<u8> {
+        let mut bytes = ticket_fixture();
+        bytes[..4].copy_from_slice(&0x0001_0001u32.to_le_bytes());
+        bytes[4..0x104].copy_from_slice(&TEST_SHA1_SIGNATURE);
+        bytes
+    }
+
+    #[test]
+    fn verifies_legacy_rsa_sha1_ticket_signature() {
+        use rsa::pkcs8::DecodePublicKey;
+
+        let bytes = legacy_sha1_ticket_fixture();
+        let ticket = match Ticket::parse(&bytes) {
+            Ok(ticket) => ticket,
+            Err(error) => panic!("valid legacy ticket fixture failed to parse: {error:?}"),
+        };
+        let public_key = match PublicKey::from_public_key_pem(TEST_SHA1_PUBLIC_KEY_PEM) {
+            Ok(key) => key,
+            Err(error) => panic!("legacy test public key failed to parse: {error:?}"),
+        };
+
+        assert_eq!(ticket.signature_type(), TicketSignatureType::Rsa2048Sha1);
+        assert!(ticket.verify_signature(&public_key).is_ok());
+
+        let mut altered = legacy_sha1_ticket_fixture();
+        altered[0x140 + 0x170] ^= 1;
+        let altered_ticket = match Ticket::parse(&altered) {
+            Ok(ticket) => ticket,
+            Err(error) => panic!("altered legacy ticket was structurally rejected: {error:?}"),
+        };
+        assert_eq!(
+            altered_ticket.verify_signature(&public_key),
+            Err(TicketError::SignatureVerificationFailed)
+        );
     }
 
     #[test]
