@@ -1,4 +1,12 @@
 //! Bounded, zero-copy package container metadata parsing.
+
+mod nca;
+pub use nca::{
+    NCA_ENCRYPTED_HEADER_BYTES, NCA_HEADER_BYTES, NCA_SECTOR_BYTES, NCA_SECTION_COUNT,
+    NcaArchive, NcaError, NcaFsHeader, NcaHeader, NcaSection, NcaSectionEntry, NcaVersion,
+};
+
+//! Bounded, zero-copy package container metadata parsing.
 //!
 //! PFS0 is used by NSP containers. HFS0 is used by XCI game-card partitions.
 //! This crate validates container structure and SHA-256 metadata hashes; it does
