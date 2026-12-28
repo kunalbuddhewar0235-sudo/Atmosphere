@@ -2034,7 +2034,10 @@ mod copy_handle_descriptor_tests {
         assert_eq!(sync_runtime.is_signaled(&process, first_read_handle), Ok(true));
         assert_eq!(sync_runtime.is_signaled(&process, second_read_handle), Ok(true));
 
-        runtime.release_nvdrv_gpu_error_event(&mut process, &mut sync_runtime);
+        assert!(runtime.nvdrv_release_gpu_error_event_handles(
+            &mut process,
+            &mut sync_runtime,
+        ).is_ok());
         assert!(runtime.nvdrv_gpu_error_event_handles.is_none());
         assert_eq!(sync_runtime.close_handle(&mut process, first_read_handle), GuestSyncSvcResult::Success);
         assert_eq!(sync_runtime.close_handle(&mut process, second_read_handle), GuestSyncSvcResult::Success);
