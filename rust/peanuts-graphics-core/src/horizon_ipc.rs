@@ -736,7 +736,6 @@ impl GuestIpcRuntime {
             .and_then(Option::as_ref)
             .is_some_and(|session| {
                 session.service == IpcServiceKind::Sm
-                    && !session.domain
                     && session.sm_client_process_identity == Some(identity)
             })
     }
