@@ -987,6 +987,9 @@ impl GuestIpcRuntime {
         }
         let slot = registry.connections.iter().position(Option::is_none)?;
         let connection_id = allocate_sm_service_connection_id()?;
+        if !register_sm_service_session_references(connection_id) {
+            return None;
+        }
         registry.connections[slot] = Some(SmServiceConnection {
             connection_id,
             port_object_id: service.port_object_id,
@@ -1008,27 +1011,41 @@ impl GuestIpcRuntime {
     }
 
     fn close_sm_service_connection(connection_id: u64, server_side: bool) {
-        if connection_id == 0 {
+        if connection_id == 0
+            || sm_service_session_reference_count(connection_id, server_side) != 0
+        {
             return;
         }
-        let mut registry = sm_service_registry_lock();
-        let Some(index) = registry.connections.iter().position(|slot| {
-            slot.is_some_and(|entry| entry.connection_id == connection_id)
-        }) else {
-            return;
-        };
-        let Some(mut connection) = registry.connections[index] else { return; };
-        if server_side {
-            connection.server_open = false;
-        } else {
-            connection.client_open = false;
+        let mut released_port = None;
+        let mut removed = false;
+        {
+            let mut registry = sm_service_registry_lock();
+            let Some(index) = registry.connections.iter().position(|slot| {
+                slot.is_some_and(|entry| entry.connection_id == connection_id)
+            }) else {
+                return;
+            };
+            let Some(mut connection) = registry.connections[index] else { return; };
+            if server_side {
+                connection.server_open = false;
+            } else {
+                connection.client_open = false;
+                released_port = Some(connection.port_object_id);
+            }
+            let message_pending = registry.messages.iter().flatten()
+                .any(|message| message.connection_id == connection_id);
+            if !connection.client_open && !connection.server_open && !message_pending {
+                registry.connections[index] = None;
+                removed = true;
+            } else {
+                registry.connections[index] = Some(connection);
+            }
         }
-        let message_pending = registry.messages.iter().flatten()
-            .any(|message| message.connection_id == connection_id);
-        if !connection.client_open && !connection.server_open && !message_pending {
-            registry.connections[index] = None;
-        } else {
-            registry.connections[index] = Some(connection);
+        if let Some(port_object_id) = released_port {
+            Self::release_sm_service_session(port_object_id);
+        }
+        if removed {
+            remove_sm_service_session_references(connection_id);
         }
     }
 
