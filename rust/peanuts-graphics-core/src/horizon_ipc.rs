@@ -2,9 +2,10 @@
 //!
 //! Synchronous HIPC/CMIF supports SM service lookup, the controller/touch HID
 //! surface, and the implemented NvDrv device Open/Ioctl/Close/Ioctl2 subset.
-//! TIPC supports the SM client registration, detach, lookup, and close commands
-//! needed by newer Horizon service clients; service registration remains gated
-//! until a cross-process named-service registry is available.
+//! TIPC and CMIF support SM client registration, lookup, named-service
+//! registration/unregistration, and session clone controls. Service registrations
+//! are process-owned, globally visible, bounded records; generic server-port
+//! accept/dispatch remains a separate kernel IPC integration.
 //! Per-process NvDrv descriptors are owned by this same IPC runtime and share
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
@@ -33,6 +34,8 @@ use crate::nvdrv::{
     MAX_NVHOST_GPFIFO_INLINE_BYTES,
 };
 use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
 const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
@@ -57,6 +60,9 @@ const CMIF_SFCO: u32 = 0x4F43_4653;
 
 const MAXIMUM_SESSIONS: usize = 16;
 const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
+const MAXIMUM_REGISTERED_SERVICES: usize = 64;
+const MAXIMUM_OWNED_SM_SERVICES: usize = 16;
+const MAXIMUM_SERVICE_SESSIONS: u32 = 64;
 const MAXIMUM_DOMAIN_INPUT_OBJECTS: usize = MAXIMUM_DOMAIN_OBJECTS + 1;
 const CMIF_MAXIMUM_DOMAIN_OBJECT_ALIGNMENT_TAIL: usize = 19;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
@@ -74,6 +80,19 @@ const POINTER_BUFFER_SIZE: u32 = 0x8000;
 
 const RESULT_SUCCESS: u64 = 0;
 const RESULT_NOT_SUPPORTED: u64 = GuestSyncSvcResult::InvalidState as u64;
+
+// Atmosphere/Nintendo SM module is 0x15. Result descriptors are encoded in
+// the upper bits exactly like the service-manager result definitions.
+const fn sm_result(error_descriptor: u64) -> u64 {
+    (error_descriptor << 9) | 0x15
+}
+const RESULT_SM_INVALID_CLIENT: u64 = sm_result(2);
+const RESULT_SM_OUT_OF_SESSIONS: u64 = sm_result(3);
+const RESULT_SM_ALREADY_REGISTERED: u64 = sm_result(4);
+const RESULT_SM_OUT_OF_SERVICES: u64 = sm_result(5);
+const RESULT_SM_INVALID_SERVICE_NAME: u64 = sm_result(6);
+const RESULT_SM_NOT_REGISTERED: u64 = sm_result(7);
+const RESULT_SM_NOT_ALLOWED: u64 = sm_result(8);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HorizonIpcError {
@@ -105,6 +124,7 @@ enum IpcServiceKind {
     Hid = 1,
     AppletResource = 2,
     NvDrv = 3,
+    Registered = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +140,7 @@ struct IpcSession {
     domain: bool,
     next_domain_object_id: u32,
     domain_objects: [Option<DomainObject>; MAXIMUM_DOMAIN_OBJECTS],
+    registered_service_port_object_id: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -142,7 +163,14 @@ impl IpcSession {
             domain: false,
             next_domain_object_id: 2,
             domain_objects: [None; MAXIMUM_DOMAIN_OBJECTS],
+            registered_service_port_object_id: None,
         }
+    }
+
+    fn new_registered(object_id: u64, port_object_id: u64) -> Self {
+        let mut session = Self::new(object_id, IpcServiceKind::Registered);
+        session.registered_service_port_object_id = Some(port_object_id);
+        session
     }
 
     fn service_for_domain_object(&self, object_id: u32) -> Option<IpcServiceKind> {
@@ -203,6 +231,74 @@ struct GuestIpcReceiveStatic {
     size: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SmRegisteredService {
+    name: [u8; 8],
+    owner_process_id: u64,
+    owner_process_generation: u64,
+    port_object_id: u64,
+    max_sessions: u32,
+    active_sessions: u32,
+    is_light: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OwnedSmService {
+    name: [u8; 8],
+    port_object_id: u64,
+    handle: u32,
+}
+
+struct SmServiceRegistry {
+    entries: [Option<SmRegisteredService>; MAXIMUM_REGISTERED_SERVICES],
+}
+
+impl Default for SmServiceRegistry {
+    fn default() -> Self {
+        Self { entries: [None; MAXIMUM_REGISTERED_SERVICES] }
+    }
+}
+
+static SM_SERVICE_REGISTRY: OnceLock<Mutex<SmServiceRegistry>> = OnceLock::new();
+static NEXT_SM_SERVICE_PORT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn sm_service_registry_lock() -> MutexGuard<'static, SmServiceRegistry> {
+    SM_SERVICE_REGISTRY.get_or_init(|| Mutex::new(SmServiceRegistry::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn allocate_sm_service_port_object_id() -> Option<u64> {
+    NEXT_SM_SERVICE_PORT_OBJECT_ID.fetch_update(
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |current| current.checked_add(1),
+    ).ok().filter(|object_id| *object_id != 0)
+}
+
+fn parse_sm_service_name(bytes: &[u8]) -> Result<[u8; 8], u64> {
+    if bytes.len() != 8 {
+        return Err(RESULT_SM_INVALID_SERVICE_NAME);
+    }
+    let mut name = [0u8; 8];
+    name.copy_from_slice(bytes);
+    let Some(first_nul) = name.iter().position(|byte| *byte == 0) else {
+        return Ok(name);
+    };
+    if first_nul == 0 || name[first_nul..].iter().any(|byte| *byte != 0) {
+        return Err(RESULT_SM_INVALID_SERVICE_NAME);
+    }
+    Ok(name)
+}
+
+fn builtin_service_for_name(name: &[u8; 8]) -> Option<IpcServiceKind> {
+    match name {
+        b"hid\0\0\0\0\0" | b"hid:sys\0" => Some(IpcServiceKind::Hid),
+        b"nvdrv\0\0\0" => Some(IpcServiceKind::NvDrv),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ParsedHipcMessage {
     message_type: u16,
@@ -252,6 +348,7 @@ pub struct GuestIpcRuntime {
     touch_height: u32,
     npad_state_index: usize,
     npad_style_update_events: [Option<(u32, u32)>; 10], // per-Npad writable/readable pairs
+    owned_sm_services: [Option<OwnedSmService>; MAXIMUM_OWNED_SM_SERVICES],
 }
 
 impl Default for GuestIpcRuntime {
@@ -275,6 +372,7 @@ impl GuestIpcRuntime {
             touch_height: 720,
             npad_state_index: 0,
             npad_style_update_events: [None; 10],
+            owned_sm_services: [None; MAXIMUM_OWNED_SM_SERVICES],
         }
     }
 
