@@ -6793,7 +6793,7 @@ mod copy_handle_descriptor_tests {
 
     #[test]
     fn hipc_close_session_retires_nvdrv_state_after_final_session_alias() {
-        let mut process = ready_process_for_shared_memory_transfer_tests(0xA4B3);
+        let mut process = ready_process_for_control_tests_with_id(0xA4B3);
         process.address_space_mut().unwrap()
             .map(0x30_000, PAGE_SIZE, Permissions::READ_WRITE, None)
             .unwrap();
