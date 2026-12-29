@@ -62,6 +62,7 @@ pub const GM20B_GPU_TPC_MASKS: u32 = 0x3;
 pub const NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD: u32 = 0x4004_4801;
 pub const NVGPU_IOCTL_CHANNEL_SET_TIMEOUT: u32 = 0x4004_4803;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO: u32 = 0x4008_4805;
+pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2: u32 = 0xC020_481A;
 pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO: u32 = 0xC018_4808;
 pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
 pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
@@ -1162,6 +1163,9 @@ impl NvHostGpuDevice {
         require_len(input, 8)?;
         let entries = read_u32(input, 0)? as usize;
         let flags = read_u32(input, 4)?;
+        if self.gpfifo_capacity != 0 {
+            return Err(NvDrvError::AlreadyAllocated);
+        }
         if entries == 0 || entries > MAX_NVHOST_GPFIFO_ENTRIES {
             return Err(NvDrvError::InvalidSize);
         }
@@ -1172,6 +1176,42 @@ impl NvHostGpuDevice {
         }
         self.gpfifo_capacity = entries;
         Ok(input.to_vec())
+    }
+
+    fn alloc_gpfifo_ex2(
+        &mut self,
+        input: &[u8],
+        channel_bound: bool,
+        nvmap_fd_is_open: bool,
+        syncpoints: &NvHostSyncpointTable,
+    ) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 32)?;
+        if self.gpfifo_capacity != 0 {
+            return Err(NvDrvError::AlreadyAllocated);
+        }
+        if !channel_bound || !nvmap_fd_is_open {
+            return Err(NvDrvError::InvalidState);
+        }
+        let entries = read_u32(input, 0)? as usize;
+        let flags = read_u32(input, 4)?;
+        let unknown = [read_u32(input, 8)?, read_u32(input, 20)?, read_u32(input, 24)?, read_u32(input, 28)?];
+        if entries == 0 || entries > MAX_NVHOST_GPFIFO_ENTRIES {
+            return Err(NvDrvError::InvalidSize);
+        }
+        // Switch/libnx creates an unprotected GPFIFO with flags=1 and zeroed
+        // reserved words. Protected-memory queues are not supported here.
+        if flags != 1 || unknown.iter().any(|value| *value != 0) {
+            return Err(NvDrvError::NotSupported);
+        }
+        let fence_value = syncpoints.read_min(
+            crate::nvhost_syncpoint::DEFAULT_GRAPHICS_CHANNEL_SYNCPOINT_ID,
+        ).map_err(|_| NvDrvError::InvalidState)?;
+        let mut output = input.to_vec();
+        write_u32(&mut output, 12,
+            crate::nvhost_syncpoint::DEFAULT_GRAPHICS_CHANNEL_SYNCPOINT_ID)?;
+        write_u32(&mut output, 16, fence_value)?;
+        self.gpfifo_capacity = entries;
+        Ok(output)
     }
 
     fn submit_gpfifo2<M: NvDrvMemoryApi>(
@@ -1807,8 +1847,15 @@ impl NvDrvManager {
                 Self::ioctl_nvmap(nvmap, raw_command, input, memory),
             NvDrvOpenFile::NvHostAsGpu { device, .. } =>
                 Self::ioctl_nvhost_as_gpu(nvmap, device, raw_command, input, memory),
-            NvDrvOpenFile::NvHostGpu { device, .. } =>
-                Self::ioctl_nvhost_gpu(device, raw_command, input, nvmap_fd_is_open),
+            NvDrvOpenFile::NvHostGpu { device, .. } => {
+                let channel_bound = files.iter().any(|file| matches!(file,
+                    NvDrvOpenFile::NvHostAsGpu { device: as_device, .. }
+                        if as_device.initialized && as_device.channel_fd == Some(fd as i32)
+                ));
+                Self::ioctl_nvhost_gpu(
+                    device, raw_command, input, nvmap_fd_is_open, channel_bound, syncpoints,
+                )
+            }
             NvDrvOpenFile::NvHostCtrl { device, .. } =>
                 Self::ioctl_nvhost_ctrl(device, syncpoints, raw_command, input),
             NvDrvOpenFile::NvHostCtrlGpu { .. } =>
@@ -1974,6 +2021,8 @@ impl NvDrvManager {
         command: u32,
         input: &[u8],
         nvmap_fd_is_open: bool,
+        channel_bound: bool,
+        syncpoints: &NvHostSyncpointTable,
     ) -> Result<Vec<u8>, NvDrvError> {
         match command {
             NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD =>
@@ -1987,6 +2036,8 @@ impl NvDrvManager {
             NVGPU_IOCTL_CHANNEL_GET_ERROR_NOTIFICATION =>
                 NvHostGpuDevice::get_error_notification(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO => device.alloc_gpfifo(input),
+            NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2 =>
+                device.alloc_gpfifo_ex2(input, channel_bound, nvmap_fd_is_open, syncpoints),
             _ => Err(NvDrvError::Unsupported),
         }
     }
@@ -3211,6 +3262,7 @@ pub fn abi_self_check() -> bool {
         && NVHOST_IOCTL_CTRL_EVENT_WAIT == 0xC010_001D
         && NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC == 0xC010_001E
         && NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL == 0xC004_0022
+        && NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2 == 0xC020_481A
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO == 0xC018_4808
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
