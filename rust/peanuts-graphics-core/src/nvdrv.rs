@@ -74,6 +74,8 @@ pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
 pub const NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL: u32 = 0x4008_4812;
 pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
 pub const NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT: u32 = 0x4004_0007;
+pub const NVGPU_IOCTL_CHANNEL_ZCULL_BIND: u32 = 0xC010_480B;
+pub const NVGPU_IOCTL_CHANNEL_SET_TIMESLICE: u32 = 0x4004_481D;
 pub const NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT: u32 = 0xC008_0002;
 pub const NVGPU_IOCTL_CHANNEL_SET_USER_DATA: u32 = 0x4008_4714;
 pub const NVGPU_IOCTL_CHANNEL_GET_USER_DATA: u32 = 0x8008_4715;
@@ -1076,6 +1078,9 @@ pub struct NvHostGpuDiagnostics {
     pub user_data_address: u64,
     pub disabled_event_ids: u64,
     pub channel_enabled: bool,
+    pub zcull_gpu_va: u64,
+    pub zcull_mode: u32,
+    pub timeslice: u32,
     pub gpfifo_capacity: usize,
     pub decoded_submission_count: u64,
     pub last_decode_report: Option<MaxwellCommandProcessorReport>,
@@ -1091,12 +1096,41 @@ struct NvHostGpuDevice {
     user_data_address: u64,
     disabled_event_ids: u64,
     disabled: bool,
+    zcull_gpu_va: u64,
+    zcull_mode: u32,
+    timeslice: u32,
     gpfifo_capacity: usize,
     last_decode_report: Option<MaxwellCommandProcessorReport>,
     decoded_submission_count: u64,
 }
 
 impl NvHostGpuDevice {
+    fn zcull_bind(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 16)?;
+        let gpu_va = read_u64(input, 0)?;
+        let mode = read_u32(input, 8)?;
+        // NvZcullConfig: global, no-context-switch, separate buffer, or
+        // part of regular buffer. The runtime retains the selected binding
+        // but does not claim to allocate/execute Tegra ZCull hardware state.
+        if mode > 3 || read_u32(input, 12)? != 0 {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        if mode != 0 && (gpu_va == 0 || gpu_va & 3 != 0) {
+            return Err(NvDrvError::InvalidAddress);
+        }
+        self.zcull_gpu_va = gpu_va;
+        self.zcull_mode = mode;
+        Ok(input.to_vec())
+    }
+
+    fn set_timeslice(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 4)?;
+        self.timeslice = read_u32(input, 0)?;
+        // Retain the value for diagnostics. There is no host-side
+        // Horizon-priority/timeslice scheduler to enforce it yet.
+        Ok(input.to_vec())
+    }
+
     fn set_enabled(&mut self, enabled: bool, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 0)?;
         self.disabled = !enabled;
@@ -2157,6 +2191,8 @@ impl NvDrvManager {
                 device.set_nvmap_fd(input, nvmap_fd_is_open),
             NVGPU_IOCTL_CHANNEL_ENABLE => device.set_enabled(true, input),
             NVGPU_IOCTL_CHANNEL_DISABLE => device.set_enabled(false, input),
+            NVGPU_IOCTL_CHANNEL_ZCULL_BIND => device.zcull_bind(input),
+            NVGPU_IOCTL_CHANNEL_SET_TIMESLICE => device.set_timeslice(input),
             NVGPU_IOCTL_CHANNEL_PREEMPT | NVGPU_IOCTL_CHANNEL_FORCE_RESET =>
                 Err(NvDrvError::NotSupported),
             NVGPU_IOCTL_CHANNEL_SET_TIMEOUT => device.set_timeout(input),
@@ -2363,6 +2399,9 @@ impl NvDrvManager {
                     user_data_address: device.user_data_address,
                     disabled_event_ids: device.disabled_event_ids,
                     channel_enabled: !device.disabled,
+                    zcull_gpu_va: device.zcull_gpu_va,
+                    zcull_mode: device.zcull_mode,
+                    timeslice: device.timeslice,
                     gpfifo_capacity: device.gpfifo_capacity,
                     decoded_submission_count: device.decoded_submission_count,
                     last_decode_report: device.last_decode_report,
@@ -3087,6 +3126,43 @@ mod transfer_memory_initialization_tests {
             NvResultCode::Success,
         );
 
+        let mut zcull_bind = [0u8; 16];
+        write_u64(&mut zcull_bind, 0, 0x8000_0000).unwrap();
+        write_u32(&mut zcull_bind, 8, 2).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ZCULL_BIND, &zcull_bind, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        let zcull_diagnostics = manager.nvhost_gpu_diagnostics(gpu_fd).unwrap();
+        assert_eq!(zcull_diagnostics.zcull_gpu_va, 0x8000_0000);
+        assert_eq!(zcull_diagnostics.zcull_mode, 2);
+        write_u32(&mut zcull_bind, 8, 4).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ZCULL_BIND, &zcull_bind, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+        write_u32(&mut zcull_bind, 8, 2).unwrap();
+        write_u32(&mut zcull_bind, 12, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ZCULL_BIND, &zcull_bind, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+
+        let timeslice = 0x1000u32.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_TIMESLICE, &timeslice, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().timeslice, 0x1000);
+
         let mut event_control = [0u8; 8];
         write_u32(&mut event_control, 0, 0).unwrap();
         write_u32(&mut event_control, 4, 3).unwrap();
@@ -3638,6 +3714,8 @@ pub fn abi_self_check() -> bool {
         && NVGPU_IOCTL_CHANNEL_DISABLE == 0x0000_480F
         && NVGPU_IOCTL_CHANNEL_PREEMPT == 0x0000_4810
         && NVGPU_IOCTL_CHANNEL_FORCE_RESET == 0x0000_4811
+        && NVGPU_IOCTL_CHANNEL_ZCULL_BIND == 0xC010_480B
+        && NVGPU_IOCTL_CHANNEL_SET_TIMESLICE == 0x4004_481D
         && NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER == 0xC018_480C
         && NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL == 0x4008_4812
         && NVGPU_IOCTL_CHANNEL_SET_PRIORITY == 0x4004_480D
