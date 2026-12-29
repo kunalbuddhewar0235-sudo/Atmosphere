@@ -1371,6 +1371,14 @@ impl NvHostCtrlDevice {
         let mut output = input.to_vec();
         self.last_wait_timed_out = !reached;
         if reached {
+            if requested_event_id != 0 {
+                if let Some(event) = self.user_events.get_mut(requested_event_id as usize) {
+                    if event.registered {
+                        event.signaled = true;
+                        event.wait = None;
+                    }
+                }
+            }
             return Ok(output);
         }
         // A zero timeout is a pure poll. Do not reserve a user-event slot:
