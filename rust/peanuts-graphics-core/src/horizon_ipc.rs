@@ -7189,6 +7189,191 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
+    fn registered_ipc_copies_and_moves_event_handles_in_replies() {
+        let mut owner_process = process_with_ipc_thread(0xA421);
+        let mut client_process = process_with_ipc_thread(0xA422);
+        let mut owner_runtime = GuestIpcRuntime::new();
+        let mut client_runtime = GuestIpcRuntime::new();
+        let mut owner_sync = GuestSyncRuntime::new();
+        let mut client_sync = GuestSyncRuntime::new();
+
+        let (_, owner_sm_handle) = owner_runtime.insert_session(
+            &mut owner_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let owner_sm_index = owner_runtime.session_index_for_handle(
+            &owner_process, owner_sm_handle,
+        ).unwrap();
+        register_tipc_sm_client(&mut owner_runtime, &mut owner_process, owner_sm_index);
+        let service_name = *b"evtreply";
+        let port_handle = owner_runtime.register_sm_service(
+            &mut owner_process,
+            owner_sm_index,
+            service_name,
+            1,
+            false,
+        ).unwrap();
+
+        let (_, client_sm_handle) = client_runtime.insert_session(
+            &mut client_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let client_sm_index = client_runtime.session_index_for_handle(
+            &client_process, client_sm_handle,
+        ).unwrap();
+        register_tipc_sm_client(&mut client_runtime, &mut client_process, client_sm_index);
+        let (get_result, client_handle) = client_runtime.get_sm_service_handle(
+            &mut client_process, client_sm_index, service_name,
+        );
+        assert_eq!(get_result, RESULT_SUCCESS);
+        let client_handle = client_handle.unwrap();
+        let client_session_index = client_runtime.session_index_for_handle(
+            &client_process, client_handle,
+        ).unwrap();
+        let connection_id = client_runtime.sessions[client_session_index].unwrap()
+            .registered_service_connection_id.unwrap();
+
+        let mut accept = svc_context(
+            1,
+            [TEST_ACCEPT_OUTPUT, u64::from(port_handle), 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            dispatch(
+                &mut owner_runtime,
+                &mut owner_process,
+                SVC_ACCEPT_SESSION,
+                &mut accept,
+                &mut owner_sync,
+            ).disposition,
+            GuestSvcDisposition::Handled,
+        );
+        let mut server_handle_bytes = [0u8; 4];
+        owner_process.address_space().unwrap()
+            .read(TEST_ACCEPT_OUTPUT, &mut server_handle_bytes).unwrap();
+        let server_handle = u32::from_le_bytes(server_handle_bytes);
+        owner_process.address_space_mut().unwrap().write(
+            TEST_HANDLES_ARRAY,
+            &server_handle.to_le_bytes(),
+        ).unwrap();
+
+        write_descriptor_free_request(&mut client_process);
+        let mut send = svc_context(
+            1,
+            [u64::from(client_handle), 0, 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            dispatch(
+                &mut client_runtime,
+                &mut client_process,
+                SVC_SEND_SYNC_REQUEST,
+                &mut send,
+                &mut client_sync,
+            ).disposition,
+            GuestSvcDisposition::Blocked,
+        );
+        block_thread(&mut client_process);
+
+        let mut receive = svc_context(
+            1,
+            [0, TEST_HANDLES_ARRAY, 1, 0, u64::MAX, 0, 0, 0],
+        );
+        assert_eq!(
+            dispatch(
+                &mut owner_runtime,
+                &mut owner_process,
+                SVC_REPLY_AND_RECEIVE,
+                &mut receive,
+                &mut owner_sync,
+            ).disposition,
+            GuestSvcDisposition::Handled,
+        );
+        assert_eq!(receive.x[0], GuestSyncSvcResult::Success as u32 as u64);
+
+        let (server_write_handle, server_read_handle) =
+            owner_sync.create_event_pair(&mut owner_process, false).unwrap();
+        let server_write_object = owner_process.handle_object(server_write_handle).unwrap();
+        let server_read_object = owner_process.handle_object(server_read_handle).unwrap();
+        let mut response = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut response, 0, u32::from(HIPC_CMIF_RESPONSE));
+        // Copy the readable endpoint and move the writable endpoint.
+        // The 12-byte CMIF alignment gap follows the 20-byte handle block.
+        write_u32(&mut response, 4, 7 | (2 << 10) | (1 << 31));
+        write_u32(&mut response, 8, (1 << 1) | (1 << 5));
+        write_u32(&mut response, 12, server_read_handle);
+        write_u32(&mut response, 16, server_write_handle);
+        write_u32(&mut response, 32, CMIF_SFCO);
+        write_u32(&mut response, 36, 0);
+        write_u32(&mut response, 40, 0);
+        write_u32(&mut response, 44, 0);
+        owner_process.address_space_mut().unwrap()
+            .write(TEST_IPC_BUFFER, &response).unwrap();
+
+        let mut reply_and_wait = svc_context(
+            1,
+            [0, TEST_HANDLES_ARRAY, 1, u64::from(server_handle), u64::MAX, 0, 0, 0],
+        );
+        assert_eq!(
+            dispatch(
+                &mut owner_runtime,
+                &mut owner_process,
+                SVC_REPLY_AND_RECEIVE,
+                &mut reply_and_wait,
+                &mut owner_sync,
+            ).disposition,
+            GuestSvcDisposition::Blocked,
+        );
+        block_thread(&mut owner_process);
+        assert!(
+            owner_process.handle_object(server_write_handle).is_err(),
+            "a moved reply handle is consumed by the server",
+        );
+
+        let client_wakeup = client_runtime.peek_ipc_completion_with_sync(
+            &mut client_process,
+            &mut client_sync,
+        ).unwrap();
+        assert_eq!(client_wakeup.result, GuestSyncSvcResult::Success as u32);
+        assert!(client_runtime.acknowledge_ipc_completion(client_wakeup.sequence));
+
+        let mut received_reply = [0u8; HIPC_MESSAGE_SIZE];
+        client_process.address_space().unwrap()
+            .read(TEST_IPC_BUFFER, &mut received_reply).unwrap();
+        assert_eq!(
+            read_u32(&received_reply, 0).unwrap() & 0xFFFF,
+            u32::from(HIPC_CMIF_RESPONSE),
+        );
+        let client_read_handle = read_u32(&received_reply, 12).unwrap();
+        let client_write_handle = read_u32(&received_reply, 16).unwrap();
+        assert_eq!(
+            client_process.handle_object(client_read_handle),
+            Ok(server_read_object),
+        );
+        assert_eq!(
+            client_process.handle_object(client_write_handle),
+            Ok(server_write_object),
+        );
+
+        assert_eq!(
+            client_sync.signal_event(&client_process, client_write_handle),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(
+            owner_sync.is_signaled(&owner_process, server_read_handle),
+            Ok(true),
+            "reply handles must preserve shared event signal identity",
+        );
+
+        {
+            let registry = sm_service_registry_lock();
+            assert!(
+                !registry.messages.iter().flatten()
+                    .any(|message| message.connection_id == connection_id),
+                "the reply transfer must be reclaimed when the client acknowledges it",
+            );
+        }
+        owner_runtime.release_process_services(&mut owner_process);
+        client_runtime.release_process_services(&mut client_process);
+    }
+
+    #[test]
     fn reply_and_receive_with_user_buffer_uses_custom_buffer_and_register_abi() {
         const USER_IPC_BUFFER: u64 = 0x4000;
         const CLIENT_SEND_BUFFER: u64 = 0x8000;
