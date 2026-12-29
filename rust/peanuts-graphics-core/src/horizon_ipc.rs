@@ -1120,6 +1120,8 @@ impl GuestIpcRuntime {
         let Some(session_slot) = self.sessions.iter().position(Option::is_none) else {
             return Err(HorizonIpcError::LimitReached);
         };
+        self.session_leases.try_reserve(1)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
         let object_id = self.allocate_object_id()?;
 
         let mut registry = sm_service_registry_lock();
@@ -1137,11 +1139,17 @@ impl GuestIpcRuntime {
                     && connection.client_open
                     && connection.server_open
                     && connection.server_session_object_id.is_none()
+                    && sm_service_session_reference_count(connection.connection_id, false) > 0
             })
             .min_by_key(|(_, connection)| connection.connection_id)
             .map(|(index, _)| index)
             .ok_or(HorizonIpcError::InvalidState)?;
 
+        let connection_id = registry.connections[connection_slot]
+            .as_ref().map(|connection| connection.connection_id)
+            .ok_or(HorizonIpcError::InvalidState)?;
+        let lease = create_sm_service_session_lease(connection_id, object_id, true)
+            .ok_or(HorizonIpcError::OutOfResource)?;
         let handle = process.insert_session_handle(object_id)
             .map_err(|_| HorizonIpcError::OutOfResource)?;
         let connection = registry.connections[connection_slot]
@@ -1152,8 +1160,9 @@ impl GuestIpcRuntime {
         connection.server_process_generation = server_process_generation;
         self.sessions[session_slot] = Some(IpcSession::new_registered_server(
             object_id,
-            connection.connection_id,
+            connection_id,
         ));
+        self.session_leases.push(lease);
         Ok(handle)
     }
 
