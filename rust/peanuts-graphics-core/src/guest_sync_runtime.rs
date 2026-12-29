@@ -2262,6 +2262,40 @@ mod tests {
     }
 
     #[test]
+    fn batch_close_preflights_all_event_handles_and_reclaims_metadata() {
+        let mut process = ready_process();
+        let mut runtime = GuestSyncRuntime::new();
+        let (write, read) = runtime.create_event_pair(&mut process, false).unwrap();
+        let write_alias = runtime.duplicate_handle(&mut process, write).unwrap();
+        assert_eq!(runtime.endpoint_count(), 2);
+        assert_eq!(runtime.signal_count(), 1);
+        let before_count = process.handle_count();
+
+        assert_eq!(
+            runtime.close_event_handles_batch(&mut process, &[write, 0x7FFF_FFFF]),
+            GuestSyncSvcResult::InvalidHandle,
+        );
+        assert_eq!(process.handle_count(), before_count);
+        assert!(process.handle_object(write).is_ok());
+        assert_eq!(runtime.endpoint_count(), 2);
+        assert_eq!(runtime.signal_count(), 1);
+
+        assert_eq!(
+            runtime.close_event_handles_batch(&mut process, &[write, write_alias]),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(process.handle_count(), before_count - 2);
+        assert_eq!(runtime.endpoint_count(), 1);
+        assert_eq!(runtime.signal_count(), 1);
+        assert_eq!(
+            runtime.close_event_handles_batch(&mut process, &[read]),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(runtime.endpoint_count(), 0);
+        assert_eq!(runtime.signal_count(), 0);
+    }
+
+    #[test]
     fn final_endpoint_close_reclaims_shared_signal_once() {
         let mut process = ready_process();
         let mut runtime = GuestSyncRuntime::new();
