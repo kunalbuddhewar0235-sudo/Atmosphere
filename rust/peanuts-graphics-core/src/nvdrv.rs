@@ -1245,8 +1245,13 @@ impl NvHostGpuDevice {
     }
 
     fn get_error_notification(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        // Switch marks this ioctl in/out, but the record is output-only.
+        // Never echo caller bytes into timestamp or error fields.
+        if !input.is_empty() {
+            require_len(input, NVGPU_CHANNEL_ERROR_NOTIFICATION_SIZE)?;
+        }
+        let mut output = ioctl_fixed_output(&[], NVGPU_CHANNEL_ERROR_NOTIFICATION_SIZE)?;
         // NvNotification::status == 0xffff denotes no pending notification.
-        let mut output = ioctl_fixed_output(input, NVGPU_CHANNEL_ERROR_NOTIFICATION_SIZE)?;
         output[14..16].copy_from_slice(&u16::MAX.to_le_bytes());
         Ok(output)
     }
@@ -3056,6 +3061,7 @@ mod transfer_memory_initialization_tests {
         );
         assert_eq!(error_notification.result, NvResultCode::Success);
         assert_eq!(error_notification.output.len(), 16);
+        assert!(error_notification.output[..14].iter().all(|byte| *byte == 0));
         assert_eq!(&error_notification.output[14..16], &u16::MAX.to_le_bytes());
 
         assert_eq!(
