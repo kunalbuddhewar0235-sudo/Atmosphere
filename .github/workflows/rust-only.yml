@@ -1,0 +1,59 @@
+name: Rust beta — Rust-only validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-only-host:
+    name: Rust beta host tests and source audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@beta
+        with:
+          components: clippy, rustfmt
+          targets: aarch64-linux-android
+      - name: Verify beta compiler
+        run: |
+          rustc --version --verbose
+          rustc --version | grep -E 'beta'
+      - name: Reject non-Rust application sources and bridges
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -Ei '(^|/)(CMakeLists\.txt|Makefile|gradlew|gradlew\.bat)$|\.(c|cc|cpp|cxx|h|hh|hpp|hxx|java|kt|kts|gradle)$'; then
+            echo "Non-Rust source or legacy build file found in the tracked tree."
+            exit 1
+          fi
+          if git grep -nE 'extern[[:space:]]+"C"|JNIEnv|jobject|Java_[A-Za-z0-9_]+' -- '*.rs'; then
+            echo "Project-owned JNI/C-ABI bridge declaration found."
+            exit 1
+          fi
+          test -f Cargo.toml
+          test -f rust-toolchain.toml
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  android-arm64:
+    name: Rust beta Android ARM64 cross-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@beta
+        with:
+          components: clippy, rustfmt
+          targets: aarch64-linux-android
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK
+        run: sdkmanager --install "ndk;27.2.12479018"
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build Rust NativeActivity library for ARM64
+        run: cargo ndk -t arm64-v8a build --package peanuts-android-shell --release

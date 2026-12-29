@@ -54,14 +54,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "android")]
 static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
 
-/// Version of the narrow C ABI used by Android packaging smoke checks.
-pub const ANDROID_SHELL_ABI_VERSION: u32 = 1;
-
-#[unsafe(no_mangle)]
-pub extern "C" fn peanuts_android_shell_abi_version() -> u32 {
-    ANDROID_SHELL_ABI_VERSION
-}
-
 #[cfg(target_os = "android")]
 fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<(), String> {
     let manager = gpu

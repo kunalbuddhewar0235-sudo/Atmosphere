@@ -472,8 +472,7 @@ pub fn title_hid_input_snapshot(session_handle: u64) -> Result<HidInputSnapshot,
     Ok(state.snapshot())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_hid_update_key(
+pub unsafe fn peanuts_title_session_hid_update_key(
     session_handle: u64, device_id: i32, android_key_code: i32,
     pressed: u32, output_mapped: *mut u32,
 ) -> i32 {
@@ -488,8 +487,7 @@ pub unsafe extern "C" fn peanuts_title_session_hid_update_key(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_title_session_hid_update_axes(
+pub fn peanuts_title_session_hid_update_axes(
     session_handle: u64, device_id: i32,
     left_x: f32, left_y: f32, right_x: f32, right_y: f32,
     left_trigger: f32, right_trigger: f32,
@@ -502,8 +500,7 @@ pub extern "C" fn peanuts_title_session_hid_update_axes(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_title_session_hid_update_touch(
+pub fn peanuts_title_session_hid_update_touch(
     session_handle: u64, pointer_id: u32, x: f32, y: f32,
     width: u32, height: u32, active: u32,
 ) -> i32 {
@@ -516,8 +513,7 @@ pub extern "C" fn peanuts_title_session_hid_update_touch(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_title_session_hid_remove_device(
+pub fn peanuts_title_session_hid_remove_device(
     session_handle: u64, device_id: i32,
 ) -> i32 {
     match remove_title_hid_input_device(session_handle, device_id) {
@@ -526,8 +522,7 @@ pub extern "C" fn peanuts_title_session_hid_remove_device(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_title_session_hid_clear_touches(session_handle: u64) -> i32 {
+pub fn peanuts_title_session_hid_clear_touches(session_handle: u64) -> i32 {
     match clear_title_hid_touches(session_handle) {
         Ok(()) => TITLE_SESSION_OK,
         Err(status) => status,
@@ -829,8 +824,7 @@ fn write_create_report(output: &mut PeanutsTitleSessionCreateReport, status: i32
 ///
 /// low_memory and low_ram_device are strict 0/1 flags. The output is initialized
 /// on every non-null path, including low-memory and invalid-sample cases.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_guest_memory_budget_plan(
+pub unsafe fn peanuts_guest_memory_budget_plan(
     total_memory_bytes: u64,
     available_memory_bytes: u64,
     memory_threshold_bytes: u64,
@@ -879,8 +873,7 @@ pub struct PeanutsTitleSessionMemoryPressureReport {
 }
 
 /// Rebudget a live title from the latest Android ActivityManager sample.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
+pub unsafe fn peanuts_title_session_apply_memory_pressure(
     session_handle: u64,
     total_memory_bytes: u64,
     available_memory_bytes: u64,
@@ -930,8 +923,7 @@ pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
+pub unsafe fn peanuts_title_session_trim_cached_guest_memory(
     session_handle: u64,
     output_released_bytes: *mut u64,
 ) -> i32 {
@@ -951,8 +943,7 @@ pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
 /// Adaptive title creation. The same Rust-computed plan is passed directly to
 /// process-owned GuestMemory creation. A rejected plan closes the transferred
 /// descriptor and returns before NSP parsing or guest-memory construction.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     owned_fd: i32,
     prod_keys: *const u8,
     prod_keys_size: usize,
@@ -1031,8 +1022,7 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
 /// owned_fd must be an open descriptor transferred to this function; it is
 /// closed on all return paths. Key pointers must reference their declared
 /// readable byte ranges. output must point to one writable report structure.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
+pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     owned_fd: i32,
     prod_keys: *const u8,
     prod_keys_size: usize,
@@ -1203,8 +1193,7 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
 ///
 /// # Safety
 /// output must point to one writable step report structure.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_run_slice(
+pub unsafe fn peanuts_title_session_run_slice(
     session_handle: u64,
     instruction_budget: u64,
     output: *mut PeanutsTitleSessionStepReport,
@@ -1293,8 +1282,7 @@ pub unsafe extern "C" fn peanuts_title_session_run_slice(
 ///
 /// # Safety
 /// output must point to one writable step report structure.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_query(
+pub unsafe fn peanuts_title_session_query(
     session_handle: u64,
     output: *mut PeanutsTitleSessionStepReport,
 ) -> i32 {
@@ -1353,8 +1341,7 @@ pub unsafe extern "C" fn peanuts_title_session_query(
 /// # Safety
 /// output must reference output_size writable bytes and out_revision one
 /// writable u64 for the duration of this call.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_read_guest_memory(
+pub unsafe fn peanuts_title_session_read_guest_memory(
     session_handle: u64,
     guest_address: u64,
     output: *mut u8,
@@ -1388,8 +1375,7 @@ pub unsafe extern "C" fn peanuts_title_session_read_guest_memory(
 ///
 /// # Safety
 /// out_revision must point to one writable u64.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_guest_memory_revision(
+pub unsafe fn peanuts_title_session_guest_memory_revision(
     session_handle: u64,
     guest_address: u64,
     length: usize,
@@ -1409,8 +1395,7 @@ pub unsafe extern "C" fn peanuts_title_session_guest_memory_revision(
 }
 
 /// Add a per-title GPU virtual-address region.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_add_gpu_va_region(
+pub unsafe fn peanuts_title_session_add_gpu_va_region(
     session_handle: u64,
     base: u64,
     page_size: u32,
@@ -1424,8 +1409,7 @@ pub unsafe extern "C" fn peanuts_title_session_add_gpu_va_region(
 
 /// Reserve GPU VA in one title's own address space. output_gpu_va is cleared
 /// before validation and is populated only when the reservation succeeds.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_reserve_gpu_va(
+pub unsafe fn peanuts_title_session_reserve_gpu_va(
     session_handle: u64,
     pages: u64,
     page_size: u32,
@@ -1445,8 +1429,7 @@ pub unsafe extern "C" fn peanuts_title_session_reserve_gpu_va(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_free_gpu_va(
+pub unsafe fn peanuts_title_session_free_gpu_va(
     session_handle: u64,
     gpu_va: u64,
     pages: u64,
@@ -1461,8 +1444,7 @@ pub unsafe extern "C" fn peanuts_title_session_free_gpu_va(
 /// Register one readable process GuestMemory range as a generation-safe GPU
 /// memory object. Write-only guest GPU sources are intentionally rejected by
 /// this first readback/vertex-index mapping implementation.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_register_gpu_memory(
+pub unsafe fn peanuts_title_session_register_gpu_memory(
     session_handle: u64,
     memory_handle: u32,
     guest_cpu_base: u64,
@@ -1491,8 +1473,7 @@ pub unsafe extern "C" fn peanuts_title_session_register_gpu_memory(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_map_gpu_buffer(
+pub unsafe fn peanuts_title_session_map_gpu_buffer(
     session_handle: u64,
     memory_handle: u32,
     generation: u64,
@@ -1509,8 +1490,7 @@ pub unsafe extern "C" fn peanuts_title_session_map_gpu_buffer(
     ).map_or_else(|status| status, |_| TITLE_SESSION_OK)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_unmap_gpu_buffer(
+pub unsafe fn peanuts_title_session_unmap_gpu_buffer(
     session_handle: u64,
     gpu_va: u64,
 ) -> i32 {
@@ -1518,8 +1498,7 @@ pub unsafe extern "C" fn peanuts_title_session_unmap_gpu_buffer(
         .map_or_else(|status| status, |_| TITLE_SESSION_OK)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_unregister_gpu_memory(
+pub unsafe fn peanuts_title_session_unregister_gpu_memory(
     session_handle: u64,
     memory_handle: u32,
     generation: u64,
@@ -1536,8 +1515,7 @@ pub unsafe extern "C" fn peanuts_title_session_unregister_gpu_memory(
 /// # Safety
 /// output must reference output_size writable bytes and out_revision one
 /// writable u64 for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_read_guest_gpu_memory(
+pub unsafe fn peanuts_title_session_read_guest_gpu_memory(
     session_handle: u64,
     guest_gpu_va: u64,
     output: *mut u8,
@@ -1576,8 +1554,7 @@ pub unsafe extern "C" fn peanuts_title_session_read_guest_gpu_memory(
 ///
 /// # Safety
 /// output_identity must reference one writable PeanutsTitleGuestGpuBufferIdentity.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_guest_gpu_buffer_identity(
+pub unsafe fn peanuts_title_session_guest_gpu_buffer_identity(
     session_handle: u64,
     guest_gpu_va: u64,
     length: usize,
@@ -1610,8 +1587,7 @@ pub unsafe extern "C" fn peanuts_title_session_guest_gpu_buffer_identity(
 ///
 /// # Safety
 /// output must reference output_size writable bytes and out_revision one writable u64.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_read_guest_gpu_memory_with_identity(
+pub unsafe fn peanuts_title_session_read_guest_gpu_memory_with_identity(
     session_handle: u64,
     guest_gpu_va: u64,
     expected_memory_handle: u32,
@@ -1661,8 +1637,7 @@ pub unsafe extern "C" fn peanuts_title_session_read_guest_gpu_memory_with_identi
 ///
 /// # Safety
 /// out_revision must point to one writable u64.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_guest_gpu_memory_revision(
+pub unsafe fn peanuts_title_session_guest_gpu_memory_revision(
     session_handle: u64,
     guest_gpu_va: u64,
     length: usize,
@@ -1684,8 +1659,7 @@ pub unsafe extern "C" fn peanuts_title_session_guest_gpu_memory_revision(
 /// Open one process-owned nvdrv device: 0=/dev/nvmap, 1=/dev/nvhost-as-gpu,
 /// 2=/dev/nvhost-gpu, 3=/dev/nvhost-ctrl. One active AS fd is supported until
 /// GPU VA state is partitioned by AS identity.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_nvdrv_open(
+pub unsafe fn peanuts_title_session_nvdrv_open(
     session_handle: u64,
     device_kind: u32,
     output_fd: *mut u32,
@@ -1709,8 +1683,7 @@ pub unsafe extern "C" fn peanuts_title_session_nvdrv_open(
 /// # Safety
 /// input/output must reference the declared byte lengths, and output_length and
 /// nv_result must each point to writable values.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_nvdrv_ioctl(
+pub unsafe fn peanuts_title_session_nvdrv_ioctl(
     session_handle: u64,
     fd: u32,
     command: u32,
@@ -1765,8 +1738,7 @@ pub unsafe extern "C" fn peanuts_title_session_nvdrv_ioctl(
 /// All pointers must reference their declared readable/writable lengths. The
 /// output buffer must not overlap either input buffer; output_length and
 /// nv_result must point to writable values.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_nvdrv_ioctl2(
+pub unsafe fn peanuts_title_session_nvdrv_ioctl2(
     session_handle: u64,
     fd: u32,
     command: u32,
@@ -1820,8 +1792,7 @@ pub unsafe extern "C" fn peanuts_title_session_nvdrv_ioctl2(
     TITLE_SESSION_OK
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_nvdrv_close(
+pub unsafe fn peanuts_title_session_nvdrv_close(
     session_handle: u64,
     fd: u32,
 ) -> i32 {
@@ -1833,8 +1804,7 @@ pub unsafe extern "C" fn peanuts_title_session_nvdrv_close(
 
 /// Stop and release the session, including guest process memory and all
 /// thread/TLS/scheduler resources. The handle is invalidated only on success.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_stop_and_release(
+pub unsafe fn peanuts_title_session_stop_and_release(
     session_handle: u64,
 ) -> i32 {
     if session_handle == 0 {

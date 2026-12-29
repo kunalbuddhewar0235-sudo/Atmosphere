@@ -1,51 +1,23 @@
+# Peanuts Atmosphere — Rust-only restart
 
-![Banner](img/banner.png?raw=true)
-=====
+This branch is a clean restart of the emulator application. The tracked application, runtime, graphics, CPU, IPC, package, and build sources are Rust. The branch intentionally does not include the previous Kotlin/Java launcher, C/C++ source trees, Gradle/CMake build, or project-owned JNI/C-ABI bridge.
 
-![License](https://img.shields.io/badge/License-GPLv2-blue.svg)
-[![Chat on Discord](https://img.shields.io/badge/Discord-5865f2?logo=discord&logoColor=white)](https://discordapp.com/invite/ZdqEhed)
-![Made with Notepad++](img/np++.png?raw=true)
+## Compiler
 
-Atmosphère is a work-in-progress customized firmware for the Nintendo Switch.
+The repository pins the moving Rust **beta** channel in `rust-toolchain.toml`. On 2026-12-29, the official Rust Forge identifies the beta train as Rust 1.102; Rust 1.101 became stable on 2026-12-24. CI checks that the compiler is from the beta channel.
 
-Components
-=====
+## Architecture
 
-Atmosphère consists of multiple components, each of which replaces/modifies a different component of the system:
+- `peanuts-graphics-core`: Rust guest memory, package/NCA metadata, Horizon IPC/services, AArch64 interpreter, Maxwell shader/graphics translation, Vulkan memory and device logic.
+- `peanuts-android-shell`: Rust `cdylib` NativeActivity entry point. It uses Android's built-in NativeActivity through the Rust `android-activity` crate; this does not require an application-owned Java or Kotlin Activity.
+- Vulkan access is through the Rust `ash` API. The former C++-renderer bridge module and Rust-to-C ABI exports have been removed.
 
-* Fusée: First-stage Loader, responsible for loading and validating stage 2 (custom TrustZone) plus package2 (Kernel/FIRM sysmodules), and patching them as needed. This replaces all functionality normally in Package1loader/NX Bootloader.
-* Exosphère: Customized TrustZone, to run a customized Secure Monitor
-* Thermosphère: EL2 EmuNAND support, i.e. backing up and using virtualized/redirected NAND images
-* Stratosphère: Custom Sysmodule(s), both Rosalina style to extend the kernel/provide new features, and of the loader reimplementation style to hook important system actions
-* Troposphère: Application-level Horizon OS patches, used to implement desirable CFW features
+## Non-negotiable source policy
 
-Licensing
-=====
+No project-owned Kotlin, Java, C, C++, JNI export bridge, or C-ABI bridge is allowed. Do not add Gradle or CMake application builds. CI audits tracked file extensions and Rust sources for foreign-language bridge declarations.
 
-This software is licensed under the terms of the GPLv2, with exemptions for specific projects noted below.
+The Android platform's NativeActivity entry point is the Rust-ABI `android_main` required by the Rust Android glue crate; it is not a JNI or C-ABI bridge.
 
-You can find a copy of the license in the [LICENSE file](LICENSE).
+## Validation boundary
 
-Exemptions:
-* [Nintendo](https://github.com/Nintendo) is exempt from GPLv2 licensing and may (at its option) instead license any source code authored for the Atmosphère project under the Zero-Clause BSD license.
-
-Credits
-=====
-
-Atmosphère is currently being developed and maintained by __SciresM__, __TuxSH__, __hexkyz__, and __fincs__.<br>
-In no particular order, we credit the following for their invaluable contributions:
-
-* __switchbrew__ for the [libnx](https://github.com/switchbrew/libnx) project and the extensive [documentation, research and tool development](http://switchbrew.org) pertaining to the Nintendo Switch.
-* __devkitPro__ for the [devkitA64](https://devkitpro.org/) toolchain and libnx support.
-* __ReSwitched Team__ for additional [documentation, research and tool development](https://reswitched.github.io/) pertaining to the Nintendo Switch.
-* __ChaN__ for the [FatFs](http://elm-chan.org/fsw/ff/00index_e.html) module.
-* __Marcus Geelnard__ for the [bcl-1.2.0](https://sourceforge.net/projects/bcl/files/bcl/bcl-1.2.0) library.
-* __naehrwert__ and __st4rk__ for the original [hekate](https://github.com/nwert/hekate) project and its hwinit code base.
-* __CTCaer__ for the continued [hekate](https://github.com/CTCaer/hekate) project's fork and the [minerva_tc](https://github.com/CTCaer/minerva_tc) project.
-* __m4xw__ for development of the [emuMMC](https://github.com/m4xw/emummc) project.
-* __Riley__ for suggesting "Atmosphere" as a Horizon OS reimplementation+customization project name.
-* __hedgeberg__ for research and hardware testing.
-* __lioncash__ for code cleanup and general improvements.
-* __jaames__ for designing and providing Atmosphère's graphical resources.
-* Everyone who submitted entries for Atmosphère's [splash design contest](https://github.com/Atmosphere-NX/Atmosphere-splashes).
-* _All those who actively contribute to the Atmosphère repository._
+This branch is the Rust-only application foundation, not a claim that the entire Switch emulator is complete. Host tests and Android ARM64 Rust compilation are the first acceptance gates. Full launcher UI, content-provider/file-picker flow, complete Horizon services, CPU/JIT coverage, and end-to-end game execution remain implementation work. No APK from the previous mixed-language build is considered valid for this branch.

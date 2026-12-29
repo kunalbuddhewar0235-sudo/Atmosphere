@@ -10,14 +10,5 @@ name = "peanuts_android_shell"
 crate-type = ["cdylib"]
 
 [dependencies]
-android-activity = { version = "=0.6.2", features = ["native-activity"] }
+android-activity = { version = "=0.6.2", default-features = false, features = ["native-activity"] }
 peanuts-graphics-core = { path = "../peanuts-graphics-core" }
-
-[profile.dev]
-opt-level = 2
-panic = "abort"
-
-[profile.release]
-panic = "abort"
-lto = "thin"
-codegen-units = 1

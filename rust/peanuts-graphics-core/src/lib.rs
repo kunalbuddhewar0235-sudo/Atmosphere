@@ -52,7 +52,6 @@ pub mod tegra_gpu_address_space;
 pub mod tegra_gpu_memory;
 pub mod ash_vulkan_memory;
 pub mod ash_vulkan_device;
-pub mod ash_vulkan_ffi;
 pub mod cnmt;
 pub mod cnmt_catalog;
 pub mod cnmt_patch;
@@ -140,15 +139,13 @@ fn android_title_session_abi_self_check() -> bool {
     }
 }
 
-/// Returns the version of the C ABI exported by this crate.
-#[no_mangle]
-pub extern "C" fn peanuts_rust_core_abi_version() -> u32 {
+/// Returns the internal Rust core version.
+pub fn peanuts_rust_core_abi_version() -> u32 {
     ABI_VERSION
 }
 
-/// Verifies the ARM64 ABI and the default memory-manager configuration.
-#[no_mangle]
-pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
+/// Verifies the 64-bit target and default runtime configuration.
+pub fn peanuts_rust_core_self_check() -> i32 {
     i32::from(
         core::mem::size_of::<usize>() == core::mem::size_of::<u64>()
             && memory::abi_self_check()
@@ -198,7 +195,6 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && tegra_gpu_memory::abi_self_check()
             && ash_vulkan_memory::abi_self_check()
             && ash_vulkan_device::abi_self_check()
-            && ash_vulkan_ffi::abi_self_check()
             && cnmt::abi_self_check()
             && cnmt_catalog::abi_self_check()
             && cnmt_patch::abi_self_check()
