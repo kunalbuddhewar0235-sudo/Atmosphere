@@ -733,6 +733,9 @@ impl GuestSyncRuntime {
         process: &mut GuestProcessSession,
         handles: &[GuestHandle],
     ) -> GuestSyncSvcResult {
+        if handles.is_empty() {
+            return GuestSyncSvcResult::Success;
+        }
         if self.validate_owner(process).is_err() {
             return GuestSyncSvcResult::InvalidState;
         }
