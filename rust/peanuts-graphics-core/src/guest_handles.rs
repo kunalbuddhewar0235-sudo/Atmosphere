@@ -388,6 +388,33 @@ mod tests {
     }
 
     #[test]
+    fn remove_many_validates_the_entire_batch_before_mutating() {
+        let mut table = GuestHandleTable::new();
+        let first = table.insert(event(11)).unwrap();
+        let second = table.insert(event(12)).unwrap();
+        let before_count = table.count();
+
+        assert_eq!(
+            table.remove_many(&[first, 0x7FFF_FFFF]),
+            Err(GuestHandleError::InvalidHandle),
+        );
+        assert_eq!(table.count(), before_count);
+        assert_eq!(table.get(first), Ok(event(11)));
+        assert_eq!(table.get(second), Ok(event(12)));
+
+        assert_eq!(
+            table.remove_many(&[first, first]),
+            Err(GuestHandleError::InvalidHandle),
+        );
+        assert_eq!(table.count(), before_count);
+
+        assert_eq!(table.remove_many(&[first, second]), Ok(vec![event(11), event(12)]));
+        assert_eq!(table.count(), 0);
+        assert!(!table.is_valid(first));
+        assert!(!table.is_valid(second));
+    }
+
+    #[test]
     fn duplicate_aliases_reference_the_same_typed_object() {
         let mut table = GuestHandleTable::new();
         let original = table.insert(thread(22, 9)).unwrap();
