@@ -9381,8 +9381,8 @@ mod registered_service_request_reply_tests {
 
     #[test]
     fn hid_shared_memory_handles_transfer_the_same_backing_between_processes() {
-        let mut source_process = ready_process_for_control_tests_with_id(0xA484);
-        let mut target_process = ready_process_for_control_tests_with_id(0xA485);
+        let mut source_process = ready_process_for_shared_memory_transfer_tests(0xA484);
+        let mut target_process = ready_process_for_shared_memory_transfer_tests(0xA485);
         let mut source_runtime = GuestIpcRuntime::new();
         let mut target_runtime = GuestIpcRuntime::new();
         let source_handle = source_runtime.insert_shared_memory_handle(
