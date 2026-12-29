@@ -293,6 +293,10 @@ struct SmServiceConnection {
     client_process_generation: u64,
     client_session_object_id: u64,
     server_session_object_id: Option<u64>,
+    /// Process incarnation that accepted the server endpoint. This is distinct
+    /// from the process that registered the service and owns unregistration.
+    server_process_id: u64,
+    server_process_generation: u64,
     pending_request_sequence: Option<u64>,
     in_flight_request_sequence: Option<u64>,
     pending_reply_sequence: Option<u64>,
@@ -348,6 +352,9 @@ struct SmServiceBufferTransfer {
 enum SmServiceHandleTransferObject {
     Event(GuestEventTransfer),
     Process(GuestProcessWaitTransfer),
+    /// Service-port copies retain the registered port identity. Moves stay
+    /// fail-closed because owner registration and alias teardown are distinct.
+    ServicePort { port_object_id: u64 },
 }
 
 struct SmServiceHandleTransfer {
@@ -464,6 +471,17 @@ fn allocate_sm_service_connection_id() -> Option<u64> {
         Ordering::Relaxed,
         |current| current.checked_add(1),
     ).ok().filter(|connection_id| *connection_id != 0)
+}
+
+/// A copied service-port handle is valid only while its SM registration remains
+/// live. UnregisterService and owner teardown revoke all imported aliases.
+fn sm_service_port_is_live(port_object_id: u64) -> bool {
+    if port_object_id == 0 {
+        return false;
+    }
+    let registry = sm_service_registry_lock();
+    registry.entries.iter().flatten()
+        .any(|entry| entry.port_object_id == port_object_id)
 }
 
 fn parse_sm_service_name(bytes: &[u8]) -> Result<[u8; 8], u64> {
@@ -797,6 +815,8 @@ impl GuestIpcRuntime {
             client_process_generation,
             client_session_object_id,
             server_session_object_id: None,
+            server_process_id: 0,
+            server_process_generation: 0,
             pending_request_sequence: None,
             in_flight_request_sequence: None,
             pending_reply_sequence: None,
@@ -886,9 +906,9 @@ impl GuestIpcRuntime {
         else {
             return Err(HorizonIpcError::InvalidHandle);
         };
-        let owner_process_id = process.address_space_owner_process_id();
-        let owner_process_generation = process.process_object_generation();
-        if owner_process_id == 0 || owner_process_generation == 0 {
+        let server_process_id = process.address_space_owner_process_id();
+        let server_process_generation = process.process_object_generation();
+        if server_process_id == 0 || server_process_generation == 0 {
             return Err(HorizonIpcError::InvalidState);
         }
         let Some(session_slot) = self.sessions.iter().position(Option::is_none) else {
@@ -897,20 +917,17 @@ impl GuestIpcRuntime {
         let object_id = self.allocate_object_id()?;
 
         let mut registry = sm_service_registry_lock();
-        let owned_port_is_live = registry.entries.iter().flatten().any(|entry| {
-            entry.port_object_id == port_object_id
-                && entry.owner_process_id == owner_process_id
-                && entry.owner_process_generation == owner_process_generation
-        });
-        if !owned_port_is_live {
-            return Err(HorizonIpcError::InvalidHandle);
-        }
+        let registered_service = registry.entries.iter().flatten()
+            .find(|entry| entry.port_object_id == port_object_id)
+            .copied()
+            .ok_or(HorizonIpcError::InvalidHandle)?;
         let connection_slot = registry.connections.iter().enumerate()
             .filter_map(|(index, entry)| entry.map(|connection| (index, connection)))
             .filter(|(_, connection)| {
                 connection.port_object_id == port_object_id
-                    && connection.owner_process_id == owner_process_id
-                    && connection.owner_process_generation == owner_process_generation
+                    && connection.owner_process_id == registered_service.owner_process_id
+                    && connection.owner_process_generation
+                        == registered_service.owner_process_generation
                     && connection.client_open
                     && connection.server_open
                     && connection.server_session_object_id.is_none()
@@ -925,6 +942,8 @@ impl GuestIpcRuntime {
             .as_mut()
             .ok_or(HorizonIpcError::InvalidState)?;
         connection.server_session_object_id = Some(object_id);
+        connection.server_process_id = server_process_id;
+        connection.server_process_generation = server_process_generation;
         self.sessions[session_slot] = Some(IpcSession::new_registered_server(
             object_id,
             connection.connection_id,
@@ -1739,14 +1758,14 @@ impl GuestIpcRuntime {
             &move_handles[..move_count],
         )?;
 
-        let owner_process_id = process.address_space_owner_process_id();
-        let owner_process_generation = process.process_object_generation();
+        let server_process_id = process.address_space_owner_process_id();
+        let server_process_generation = process.process_object_generation();
         let mut registry = sm_service_registry_lock();
         let Some(connection_slot) = registry.connections.iter().position(|entry| {
             entry.is_some_and(|connection| {
                 connection.connection_id == connection_id
-                    && connection.owner_process_id == owner_process_id
-                    && connection.owner_process_generation == owner_process_generation
+                    && connection.server_process_id == server_process_id
+                    && connection.server_process_generation == server_process_generation
                     && connection.server_session_object_id == Some(session.object_id)
             })
         }) else {
@@ -2030,9 +2049,9 @@ impl GuestIpcRuntime {
         connection_ids: &[u64],
         mut sync_runtime: Option<&mut GuestSyncRuntime>,
     ) -> Result<Option<(u32, u32)>, GuestSyncSvcResult> {
-        let owner_process_id = process.address_space_owner_process_id();
-        let owner_process_generation = process.process_object_generation();
-        if owner_process_id == 0 || owner_process_generation == 0 {
+        let server_process_id = process.address_space_owner_process_id();
+        let server_process_generation = process.process_object_generation();
+        if server_process_id == 0 || server_process_generation == 0 {
             return Err(GuestSyncSvcResult::InvalidState);
         }
         for (index, connection_id) in connection_ids.iter().copied().enumerate() {
@@ -2040,8 +2059,8 @@ impl GuestIpcRuntime {
             let Some(connection_slot) = registry.connections.iter().position(|entry| {
                 entry.is_some_and(|connection| {
                     connection.connection_id == connection_id
-                        && connection.owner_process_id == owner_process_id
-                        && connection.owner_process_generation == owner_process_generation
+                        && connection.server_process_id == server_process_id
+                        && connection.server_process_generation == server_process_generation
                 })
             }) else {
                 return Err(GuestSyncSvcResult::InvalidHandle);
@@ -2339,17 +2358,7 @@ impl GuestIpcRuntime {
                     targets[index] = target;
                 }
                 GuestHandleObject::ServicePort { object_id: port_object_id } => {
-                    let owned_port = self.owned_sm_services.iter().flatten()
-                        .any(|owned| owned.port_object_id == port_object_id);
-                    let registered_port = {
-                        let registry = sm_service_registry_lock();
-                        registry.entries.iter().flatten().any(|entry| {
-                            entry.port_object_id == port_object_id
-                                && entry.owner_process_id == owner_process_id
-                                && entry.owner_process_generation == owner_process_generation
-                        })
-                    };
-                    if !owned_port || !registered_port {
+                    if !sm_service_port_is_live(port_object_id) {
                         context.x[0] = GuestSyncSvcResult::InvalidHandle as u64;
                         return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
                     }
@@ -2424,8 +2433,6 @@ impl GuestIpcRuntime {
                     let registry = sm_service_registry_lock();
                     let pending = registry.connections.iter().flatten().any(|connection| {
                         connection.port_object_id == port_object_id
-                            && connection.owner_process_id == owner_process_id
-                            && connection.owner_process_generation == owner_process_generation
                             && connection.client_open
                             && connection.server_open
                             && connection.server_session_object_id.is_none()
@@ -2785,8 +2792,6 @@ impl GuestIpcRuntime {
                             let registry = sm_service_registry_lock();
                             registry.connections.iter().flatten().any(|connection| {
                                 connection.port_object_id == port_object_id
-                                    && connection.owner_process_id == process_id
-                                    && connection.owner_process_generation == process_generation
                                     && connection.client_open
                                     && connection.server_open
                                     && connection.server_session_object_id.is_none()
@@ -2809,8 +2814,8 @@ impl GuestIpcRuntime {
                             registry.connections.iter().flatten()
                                 .find(|connection| {
                                     connection.connection_id == connection_id
-                                        && connection.owner_process_id == process_id
-                                        && connection.owner_process_generation == process_generation
+                                        && connection.server_process_id == process_id
+                                        && connection.server_process_generation == process_generation
                                 }).copied()
                         };
                         let Some(connection) = connection else {
@@ -4947,11 +4952,13 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
-    fn registered_service_accept_session_pairs_client_and_server_endpoints() {
+    fn registered_service_port_copy_transfer_allows_worker_to_accept_session() {
         let mut owner_process = ready_process_for_control_tests();
         let mut client_process = ready_process_for_control_tests();
+        let mut worker_process = ready_process_for_control_tests();
         let mut owner_runtime = GuestIpcRuntime::new();
         let mut client_runtime = GuestIpcRuntime::new();
+        let mut worker_runtime = GuestIpcRuntime::new();
 
         let (_, owner_sm_handle) = owner_runtime.insert_session(
             &mut owner_process, IpcServiceKind::Sm,
@@ -4977,6 +4984,41 @@ mod copy_handle_descriptor_tests {
             _ => panic!("RegisterService must return a service-port handle"),
         };
 
+        // A service-port copy is a capability for accepting sessions while the
+        // original SM registration remains live. A move is intentionally not
+        // accepted because service-owner teardown is not transferable.
+        let mut transfer_request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut transfer_request, 4, 1 << 31);
+        write_u32(&mut transfer_request, 8, 1 << 1);
+        write_u32(&mut transfer_request, 12, port_handle);
+        let owner_sync_runtime = GuestSyncRuntime::new();
+        let mut worker_sync_runtime = GuestSyncRuntime::new();
+        let transfers = capture_ipc_handle_values(
+            &owner_process, &owner_sync_runtime, &[port_handle], &[],
+        ).unwrap();
+        assert!(matches!(
+            capture_ipc_handle_values(
+                &owner_process, &owner_sync_runtime, &[], &[port_handle],
+            ),
+            Err(GuestSyncSvcResult::InvalidHandle),
+        ));
+        let imported_handles = import_ipc_handle_transfers(
+            &mut worker_process,
+            Some(&mut worker_sync_runtime),
+            &mut transfer_request,
+            &transfers,
+        ).unwrap();
+        assert_eq!(imported_handles.len(), 1);
+        let worker_port_handle = imported_handles[0];
+        assert_eq!(
+            read_u32(&transfer_request, 12),
+            Some(worker_port_handle),
+        );
+        assert_eq!(
+            worker_process.handle_object(worker_port_handle),
+            Ok(GuestHandleObject::ServicePort { object_id: port_object_id }),
+        );
+
         let (get_result, client_handle) = client_runtime.get_sm_service_handle(
             &mut client_process, client_sm_index, name,
         );
@@ -4990,7 +5032,7 @@ mod copy_handle_descriptor_tests {
         let connection_id = client_session.registered_service_connection_id.unwrap();
         assert!(!client_session.registered_server_side);
 
-        owner_process.address_space_mut().unwrap().map(
+        worker_process.address_space_mut().unwrap().map(
             0x1000,
             PAGE_SIZE,
             crate::guest_memory::Permissions::READ_WRITE,
@@ -5001,20 +5043,20 @@ mod copy_handle_descriptor_tests {
             pc: 0,
             sp: 0,
             pstate: 0,
-            x: [0x1000, u64::from(port_handle), 0, 0, 0, 0, 0, 0],
+            x: [0x1000, u64::from(worker_port_handle), 0, 0, 0, 0, 0, 0],
         };
         assert_eq!(
-            owner_runtime.accept_session(&mut owner_process, &context),
+            worker_runtime.accept_session(&mut worker_process, &context),
             GuestSyncSvcResult::Success as u32,
         );
         let mut output_bytes = [0u8; 4];
-        owner_process.address_space().unwrap()
+        worker_process.address_space().unwrap()
             .read(0x1000, &mut output_bytes).unwrap();
         let server_handle = u32::from_le_bytes(output_bytes);
-        let server_index = owner_runtime.session_index_for_handle(
-            &owner_process, server_handle,
+        let server_index = worker_runtime.session_index_for_handle(
+            &worker_process, server_handle,
         ).unwrap();
-        let server_session = owner_runtime.sessions[server_index].unwrap();
+        let server_session = worker_runtime.sessions[server_index].unwrap();
         assert!(server_session.registered_server_side);
         assert_eq!(server_session.registered_service_port_object_id, None);
         assert_eq!(
@@ -5028,10 +5070,16 @@ mod copy_handle_descriptor_tests {
             .unwrap();
         assert_eq!(connection.client_session_object_id, client_session.object_id);
         assert_eq!(connection.server_session_object_id, Some(server_session.object_id));
+        assert_eq!(connection.owner_process_id, owner_process.address_space_owner_process_id());
+        assert_eq!(connection.owner_process_generation, owner_process.process_object_generation());
+        assert_eq!(connection.server_process_id, worker_process.address_space_owner_process_id());
+        assert_eq!(connection.server_process_generation, worker_process.process_object_generation());
         assert!(connection.client_open && connection.server_open);
 
         assert_eq!(
-            owner_runtime.accept_registered_service_session(&mut owner_process, port_handle),
+            worker_runtime.accept_registered_service_session(
+                &mut worker_process, worker_port_handle,
+            ),
             Err(HorizonIpcError::InvalidState),
             "the same pending client connection must never be accepted twice",
         );
@@ -5045,14 +5093,15 @@ mod copy_handle_descriptor_tests {
             .unwrap();
         assert!(!half_closed.client_open && half_closed.server_open);
 
-        owner_process.close_handle(server_handle).unwrap();
-        owner_runtime.prune_orphaned_sessions(&mut owner_process);
+        worker_process.close_handle(server_handle).unwrap();
+        worker_runtime.prune_orphaned_sessions(&mut worker_process);
         assert!(!sm_service_registry_lock().connections.iter()
             .flatten()
             .any(|entry| entry.connection_id == connection_id));
 
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
+        worker_runtime.release_process_services(&mut worker_process);
     }
 
     #[test]
@@ -6644,6 +6693,14 @@ fn capture_ipc_handle_values(
                     sync_runtime.export_process_wait_handle(process, source_handle)?,
                 )
             }
+            GuestHandleObject::ServicePort { object_id } => {
+                if move_handle || !sm_service_port_is_live(object_id) {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+                SmServiceHandleTransferObject::ServicePort {
+                    port_object_id: object_id,
+                }
+            }
             // Objects without a cross-process backing/lifetime contract stay
             // fail-closed; copying a numeric handle would not transfer them.
             _ => return Err(GuestSyncSvcResult::InvalidHandle),
@@ -6671,6 +6728,23 @@ fn capture_ipc_handle_values(
     Ok(transfers)
 }
 
+fn rollback_imported_ipc_handles(
+    process: &mut GuestProcessSession,
+    runtime: &mut GuestSyncRuntime,
+    handles: &[u32],
+) {
+    for handle in handles.iter().copied() {
+        match process.handle_object(handle) {
+            Ok(GuestHandleObject::ServicePort { .. }) => {
+                let _ = process.close_handle(handle);
+            }
+            _ => {
+                let _ = runtime.close_handle(process, handle);
+            }
+        }
+    }
+}
+
 fn import_ipc_handle_transfers(
     process: &mut GuestProcessSession,
     sync_runtime: Option<&mut GuestSyncRuntime>,
@@ -6693,13 +6767,19 @@ fn import_ipc_handle_transfers(
             SmServiceHandleTransferObject::Process(process_wait) => runtime
                 .import_process_wait_handles(process, std::slice::from_ref(process_wait))
                 .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
+            SmServiceHandleTransferObject::ServicePort { port_object_id } => {
+                if !sm_service_port_is_live(*port_object_id) {
+                    Err(GuestSyncSvcResult::InvalidHandle)
+                } else {
+                    process.insert_service_port_handle(*port_object_id)
+                        .map_err(|_| GuestSyncSvcResult::OutOfResource)
+                }
+            }
         };
         let handle = match result {
             Ok(handle) => handle,
             Err(error) => {
-                for imported_handle in imported.iter().copied() {
-                    let _ = runtime.close_handle(process, imported_handle);
-                }
+                rollback_imported_ipc_handles(process, runtime, &imported);
                 return Err(error);
             }
         };
@@ -6707,9 +6787,7 @@ fn import_ipc_handle_transfers(
         if let Err(error) = rewrite_hipc_handle_descriptor(
             request, transfer.move_handle, transfer.handle_index, handle,
         ) {
-            for imported_handle in imported.iter().copied() {
-                let _ = runtime.close_handle(process, imported_handle);
-            }
+            rollback_imported_ipc_handles(process, runtime, &imported);
             return Err(error);
         }
     }
