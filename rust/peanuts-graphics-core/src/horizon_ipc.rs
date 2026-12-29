@@ -6470,7 +6470,7 @@ mod registered_service_request_reply_tests {
         write_u32(&mut request, 76, 0);
         // ReceiveListData follows raw_end = descriptor_end(52) + raw_total(28).
         write_u32(&mut request, 80, receive_static_address as u32);
-        write_u32(&mut request, 84, PAGE_SIZE as u32 << 16);
+        write_u32(&mut request, 84, (PAGE_SIZE as u32) << 16);
         memory.write(TEST_IPC_BUFFER, &request).unwrap();
     }
 
