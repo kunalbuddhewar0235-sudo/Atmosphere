@@ -1816,11 +1816,19 @@ impl GuestIpcRuntime {
         self.nvdrv.take_pending_gpu_submission_ids()
     }
 
+    /// Retire a GPU submission after its real Vulkan fence has signaled.
+    /// Refresh NvDrv QueryEvent endpoints only after syncpoint min-values have
+    /// advanced, so guest event waits observe actual GPU completion rather
+    /// than command decoding or a merely queued submission.
     pub fn nvdrv_complete_gpu_submission(
         &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
         submission_id: u64,
     ) -> Result<Vec<crate::nvhost_syncpoint::NvHostFence>, crate::nvhost_syncpoint::NvHostSyncpointError> {
-        self.nvdrv.complete_gpu_submission(submission_id)
+        let completed = self.nvdrv.complete_gpu_submission(submission_id)?;
+        self.refresh_nvdrv_syncpoint_events(process, sync_runtime);
+        Ok(completed)
     }
 
     pub fn nvdrv_fail_gpu_submission(&mut self, submission_id: u64) -> usize {
