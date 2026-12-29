@@ -26,6 +26,7 @@ use crate::nvdrv::{
     MAX_NVHOST_GPFIFO_INLINE_BYTES,
 };
 use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
+use crate::horizon_kernel::KernelSessionObject;
 
 const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
 const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
@@ -104,6 +105,7 @@ struct DomainObject {
 #[derive(Clone, Copy)]
 struct IpcSession {
     object_id: u64,
+    kernel: KernelSessionObject,
     service: IpcServiceKind,
     domain: bool,
     next_domain_object_id: u32,
@@ -111,14 +113,21 @@ struct IpcSession {
 }
 
 impl IpcSession {
-    fn new(object_id: u64, service: IpcServiceKind) -> Self {
-        Self {
+    fn new(
+        object_id: u64,
+        service: IpcServiceKind,
+        process_identity: u64,
+    ) -> Result<Self, HorizonIpcError> {
+        let kernel = KernelSessionObject::create(object_id, process_identity)
+            .map_err(|_| HorizonIpcError::InvalidState)?;
+        Ok(Self {
             object_id,
+            kernel,
             service,
             domain: false,
             next_domain_object_id: 2,
             domain_objects: [None; MAXIMUM_DOMAIN_OBJECTS],
-        }
+        })
     }
 
     fn service_for_domain_object(&self, object_id: u32) -> Option<IpcServiceKind> {
@@ -260,9 +269,10 @@ impl GuestIpcRuntime {
             return Err(HorizonIpcError::LimitReached);
         };
         let object_id = self.allocate_object_id()?;
+        let session = IpcSession::new(object_id, service, process.lifecycle_identity())?;
         let handle = process.insert_session_handle(object_id)
             .map_err(|_| HorizonIpcError::OutOfResource)?;
-        self.sessions[slot] = Some(IpcSession::new(object_id, service));
+        self.sessions[slot] = Some(session);
         Ok((object_id, handle))
     }
 
@@ -493,9 +503,15 @@ impl GuestIpcRuntime {
 
     pub fn prune_orphaned_sessions(&mut self, process: &GuestProcessSession) {
         for slot in &mut self.sessions {
-            let Some(session) = slot.as_ref() else { continue; };
+            let Some(session) = slot.as_mut() else { continue; };
             let object = GuestHandleObject::Session { object_id: session.object_id };
             if process.handle_object_reference_count(object) == 0 {
+                // The client endpoint becomes unreachable when the final
+                // guest handle alias is gone. This bounded runtime owns the
+                // paired service endpoint, so retire both sides together.
+                let _ = session.kernel.on_client_closed();
+                let _ = session.kernel.on_server_closed();
+                let _ = session.kernel.finalize();
                 *slot = None;
             }
         }
@@ -753,6 +769,9 @@ impl GuestIpcRuntime {
             }
             self.prune_orphaned_sessions(process);
             return GuestSyncSvcResult::Success as u32;
+        }
+        if !self.sessions[session_index].is_some_and(|session| session.kernel.is_active()) {
+            return GuestSyncSvcResult::InvalidHandle as u32;
         }
         let reply = match request.message_type {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
@@ -1855,7 +1874,7 @@ mod copy_handle_descriptor_tests {
     #[test]
     fn domain_close_object_accepts_compact_header_and_releases_only_target() {
         let mut runtime = GuestIpcRuntime::new();
-        runtime.sessions[0] = Some(IpcSession::new(1, IpcServiceKind::Sm));
+        runtime.sessions[0] = Some(IpcSession::new(1, IpcServiceKind::Sm, 1).unwrap());
         let object_id = {
             let session = runtime.sessions[0].as_mut().unwrap();
             session.domain = true;
@@ -1897,7 +1916,7 @@ mod copy_handle_descriptor_tests {
     #[test]
     fn domain_close_object_rejects_non_compact_or_handle_bearing_requests() {
         let mut runtime = GuestIpcRuntime::new();
-        runtime.sessions[0] = Some(IpcSession::new(1, IpcServiceKind::Sm));
+        runtime.sessions[0] = Some(IpcSession::new(1, IpcServiceKind::Sm, 1).unwrap());
         let object_id = {
             let session = runtime.sessions[0].as_mut().unwrap();
             session.domain = true;
