@@ -12,9 +12,9 @@ use crate::guest_sync_abi::{
 };
 use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition, GuestSvcResult};
 use crate::guest_process::GuestThreadState;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::guest_thread_resources::GuestThreadLocalRegionProvider;
 
@@ -70,6 +70,49 @@ pub(crate) struct GuestProcessWaitTransfer {
     pub(crate) process_id: u64,
     pub(crate) process_generation: u64,
     pub(crate) state: Arc<GuestProcessWaitState>,
+}
+
+static PROCESS_WAIT_STATE_REGISTRY: OnceLock<
+    Mutex<HashMap<(u64, u64), Weak<GuestProcessWaitState>>>,
+> = OnceLock::new();
+
+/// Return the single shared wait-state backing for one process incarnation.
+/// The registry stores Weak references so it never keeps an otherwise
+/// unreferenced process object alive merely because it was once waited on.
+fn shared_process_wait_state(
+    process_id: u64,
+    process_generation: u64,
+    started: bool,
+    exited: bool,
+) -> Result<Arc<GuestProcessWaitState>, GuestSyncSvcResult> {
+    if process_id == 0 || process_generation == 0 {
+        return Err(GuestSyncSvcResult::InvalidHandle);
+    }
+    let registry = PROCESS_WAIT_STATE_REGISTRY.get_or_init(|| {
+        Mutex::new(HashMap::new())
+    });
+    let mut states = registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    states.retain(|_, state| state.strong_count() != 0);
+    let key = (process_id, process_generation);
+    if let Some(state) = states.get(&key).and_then(Weak::upgrade) {
+        if started {
+            state.state_change_signaled.store(true, Ordering::Release);
+            state.start_published.store(true, Ordering::Release);
+        }
+        if exited {
+            state.exited.store(true, Ordering::Release);
+        }
+        return Ok(state);
+    }
+
+    states.try_reserve(1).map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+    let state = Arc::new(GuestProcessWaitState {
+        state_change_signaled: AtomicBool::new(started),
+        start_published: AtomicBool::new(started),
+        exited: AtomicBool::new(exited),
+    });
+    states.insert(key, Arc::downgrade(&state));
+    Ok(state)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,6 +509,17 @@ impl GuestSyncRuntime {
             }) {
                 return Err(GuestSyncSvcResult::InvalidHandle);
             }
+            if let Some(existing_index) = self.process_wait_object_index(
+                transfer.process_id,
+                transfer.process_generation,
+            ) {
+                if !Arc::ptr_eq(
+                    &self.process_wait_objects[existing_index].state,
+                    &transfer.state,
+                ) {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+            }
             if self.process_wait_object_index(
                 transfer.process_id,
                 transfer.process_generation,
@@ -561,33 +615,35 @@ impl GuestSyncRuntime {
         );
         let state_change_signaled = target.has_started();
         let existing = self.process_wait_object_index(process_id, process_generation);
-        if existing.is_none() {
-            self.process_wait_objects.try_reserve(1)
-                .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        let shared_state = match existing {
+            Some(index) => Arc::clone(&self.process_wait_objects[index].state),
+            None => {
+                self.process_wait_objects.try_reserve(1)
+                    .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+                shared_process_wait_state(
+                    process_id,
+                    process_generation,
+                    state_change_signaled,
+                    exited,
+                )?
+            }
+        };
+        if state_change_signaled {
+            shared_state.state_change_signaled.store(true, Ordering::Release);
+            shared_state.start_published.store(true, Ordering::Release);
+        }
+        if exited {
+            shared_state.exited.store(true, Ordering::Release);
         }
 
         let handle = process.insert_process_handle_identity(process_id, process_generation)
             .map_err(Self::map_process_error)?;
-        match existing {
-            Some(index) => {
-                let state = &self.process_wait_objects[index].state;
-                if state_change_signaled {
-                    state.state_change_signaled.store(true, Ordering::Release);
-                    state.start_published.store(true, Ordering::Release);
-                }
-                if exited {
-                    state.exited.store(true, Ordering::Release);
-                }
-            }
-            None => self.process_wait_objects.push(GuestProcessWaitObject {
+        if existing.is_none() {
+            self.process_wait_objects.push(GuestProcessWaitObject {
                 process_id,
                 process_generation,
-                state: Arc::new(GuestProcessWaitState {
-                    state_change_signaled: AtomicBool::new(state_change_signaled),
-                    start_published: AtomicBool::new(state_change_signaled),
-                    exited: AtomicBool::new(exited),
-                }),
-            }),
+                state: shared_state,
+            });
         }
         Ok(handle)
     }
