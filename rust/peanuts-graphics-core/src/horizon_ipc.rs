@@ -7179,6 +7179,12 @@ fn capture_ipc_handle_values(
                     .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
                 SmServiceHandleTransferObject::TransferMemory(transfer)
             }
+            GuestHandleObject::Session { .. } => {
+                let (session, lease) = ipc_runtime.export_session_handle(
+                    process, source_handle, move_handle,
+                )?;
+                SmServiceHandleTransferObject::Session { session, lease }
+            }
             GuestHandleObject::ServicePort { object_id } => {
                 if move_handle || !sm_service_port_is_live(object_id) {
                     return Err(GuestSyncSvcResult::InvalidHandle);
@@ -7283,6 +7289,9 @@ fn import_ipc_handle_transfers(
             SmServiceHandleTransferObject::TransferMemory(transfer) => {
                 process.import_transfer_memory_handle(transfer)
                     .map_err(|_| GuestSyncSvcResult::OutOfResource)
+            }
+            SmServiceHandleTransferObject::Session { session, lease } => {
+                ipc_runtime.import_session_handle(process, *session, lease)
             }
             SmServiceHandleTransferObject::ServicePort { port_object_id } => {
                 if !service_ports_live {
