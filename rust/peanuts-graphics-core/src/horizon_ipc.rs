@@ -24,7 +24,7 @@ use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::guest_process::{GuestProcessError, GuestProcessSession};
 use crate::guest_sync_abi::GuestSyncSvcResult;
 use crate::guest_sync_runtime::{
-    GuestEventTransfer, GuestProcessWaitTransfer, GuestSyncRuntime,
+    GuestEventTransfer, GuestProcessWaitTransfer, GuestThreadWaitTransfer, GuestSyncRuntime,
 };
 use crate::hid_input::HidInputSnapshot;
 use crate::hid_shared_memory::{HidSharedMemory, HidSharedMemoryError, HID_SHARED_MEMORY_SIZE};
@@ -352,6 +352,7 @@ struct SmServiceBufferTransfer {
 enum SmServiceHandleTransferObject {
     Event(GuestEventTransfer),
     Process(GuestProcessWaitTransfer),
+    Thread(GuestThreadWaitTransfer),
     /// Service-port copies retain the registered port identity. Moves stay
     /// fail-closed because owner registration and alias teardown are distinct.
     ServicePort { port_object_id: u64 },
@@ -373,7 +374,8 @@ fn ipc_handle_service_ports_are_live(
             sm_service_port_is_live_in_entries(entries, *port_object_id)
         }
         SmServiceHandleTransferObject::Event(_)
-        | SmServiceHandleTransferObject::Process(_) => true,
+        | SmServiceHandleTransferObject::Process(_)
+        | SmServiceHandleTransferObject::Thread(_) => true,
     })
 }
 
@@ -6756,6 +6758,11 @@ fn capture_ipc_handle_values(
                     sync_runtime.export_process_wait_handle(process, source_handle)?,
                 )
             }
+            GuestHandleObject::Thread { .. } | GuestHandleObject::ThreadWait { .. } => {
+                SmServiceHandleTransferObject::Thread(
+                    sync_runtime.export_thread_wait_handle(process, source_handle)?,
+                )
+            }
             GuestHandleObject::ServicePort { object_id } => {
                 if move_handle || !sm_service_port_is_live(object_id) {
                     return Err(GuestSyncSvcResult::InvalidHandle);
@@ -6830,6 +6837,9 @@ fn import_ipc_handle_transfers(
                 .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
             SmServiceHandleTransferObject::Process(process_wait) => runtime
                 .import_process_wait_handles(process, std::slice::from_ref(process_wait))
+                .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
+            SmServiceHandleTransferObject::Thread(thread_wait) => runtime
+                .import_thread_wait_handles(process, std::slice::from_ref(thread_wait))
                 .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
             SmServiceHandleTransferObject::ServicePort { port_object_id } => {
                 if !service_ports_live {
