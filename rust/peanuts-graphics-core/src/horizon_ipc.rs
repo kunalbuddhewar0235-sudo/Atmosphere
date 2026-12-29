@@ -498,7 +498,9 @@ impl GuestIpcRuntime {
         };
 
         for owned in &mut self.owned_sm_services {
-            if owned.is_some_and(|entry| entry.port_object_id == removed.port_object_id) {
+            if owned.is_some_and(|entry| {
+                entry.name == name && entry.port_object_id == removed.port_object_id
+            }) {
                 if let Some(entry) = *owned {
                     let _ = process.close_handle(entry.handle);
                 }
@@ -561,6 +563,7 @@ impl GuestIpcRuntime {
             Ok(None) => return (RESULT_SM_NOT_REGISTERED, None),
             Err(result) => return (result, None),
         };
+        let _registered_port_is_light = registered.is_light;
         match self.insert_registered_session(process, registered.port_object_id) {
             Ok((_, handle)) => (RESULT_SUCCESS, Some(handle)),
             Err(_) => {
@@ -618,6 +621,14 @@ impl GuestIpcRuntime {
                 let _ = process.close_handle(entry.handle);
             }
             *owned = None;
+        }
+        for slot in &mut self.sessions {
+            if let Some(session) = slot {
+                if let Some(port_object_id) = session.registered_service_port_object_id {
+                    Self::release_sm_service_session(port_object_id);
+                    *slot = None;
+                }
+            }
         }
     }
 
