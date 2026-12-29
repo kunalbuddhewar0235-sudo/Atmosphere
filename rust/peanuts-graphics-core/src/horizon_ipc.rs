@@ -7759,6 +7759,16 @@ mod registered_service_request_reply_tests {
         process_with_ipc_thread(process_id)
     }
 
+    fn ready_process_for_shared_memory_transfer_tests(process_id: u64) -> GuestProcessSession {
+        let memory = GuestMemory::new((PAGE_SIZE * 128) as u64).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(process_id).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        process
+    }
+
     fn register_tipc_sm_client(
         runtime: &mut GuestIpcRuntime,
         process: &mut GuestProcessSession,
@@ -9408,6 +9418,152 @@ mod registered_service_request_reply_tests {
         assert_eq!(
             target_process.handle_object(target_handle),
             Ok(GuestHandleObject::SharedMemory { object_id: source_object_id }),
+        );
+
+        // Map both process-local views and verify that bytes written through
+        // the kernel-owned shared backing are visible in the receiver.
+        source_runtime.hid_shared_memory.as_mut().unwrap()
+            .map_into(
+                source_process.address_space_mut().unwrap(),
+                0x1_0000,
+                HID_SHARED_MEMORY_SIZE,
+                1,
+            ).unwrap();
+        target_runtime.imported_shared_memories.iter_mut()
+            .find(|shared| shared.object_id() == target_object_id).unwrap()
+            .map_into(
+                target_process.address_space_mut().unwrap(),
+                0x2_0000,
+                HID_SHARED_MEMORY_SIZE,
+                1,
+            ).unwrap();
+        let shared_bytes = vec![0x5A; HID_SHARED_MEMORY_SIZE];
+        source_backing.write_all(&shared_bytes).unwrap();
+        let mut observed = [0u8; 16];
+        target_process.address_space().unwrap()
+            .read(0x2_0000, &mut observed).unwrap();
+        assert_eq!(observed, [0x5A; 16]);
+        assert_eq!(
+            target_process.address_space_mut().unwrap().write(0x2_0000, &[0x11]),
+            Err(MemoryError::PermissionDenied),
+            "HID shared memory remains guest read-only after handle transfer",
+        );
+
+        rollback_imported_ipc_handles(
+            &mut target_runtime,
+            &mut target_process,
+            Some(&mut target_sync),
+            &imported,
+        );
+        assert!(target_process.handle_object(target_handle).is_err());
+        assert!(target_runtime.imported_shared_memories.is_empty());
+    }
+
+    #[test]
+    fn transfer_memory_handles_copy_and_move_through_hipc_between_processes() {
+        let mut source_process = process_with_ipc_thread(0xA486);
+        let mut target_process = process_with_ipc_thread(0xA487);
+        let mut source_runtime = GuestIpcRuntime::new();
+        let mut target_runtime = GuestIpcRuntime::new();
+        let mut source_sync = GuestSyncRuntime::new();
+        let mut target_sync = GuestSyncRuntime::new();
+
+        source_process.address_space_mut().unwrap()
+            .map(0x60_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        source_process.address_space_mut().unwrap()
+            .write(0x60_000, &[1, 2, 3, 4]).unwrap();
+        let source_handle = source_process.create_transfer_memory(
+            0x60_000, PAGE_SIZE as u64, 3,
+        ).unwrap();
+
+        let copy_transfers = capture_ipc_handle_values(
+            &source_runtime,
+            &source_process,
+            &source_sync,
+            &[source_handle],
+            &[],
+        ).unwrap();
+        let mut copy_descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut copy_descriptor, 4, 1 << 31);
+        write_u32(&mut copy_descriptor, 8, 1 << 1);
+        write_u32(&mut copy_descriptor, 12, source_handle);
+        let copied = import_ipc_handle_transfers(
+            &mut target_runtime,
+            &mut target_process,
+            Some(&mut target_sync),
+            &mut copy_descriptor,
+            &copy_transfers,
+            true,
+        ).unwrap();
+        let copied_handle = copied[0];
+        assert!(source_process.handle_object(source_handle).is_ok());
+        target_process.map_transfer_memory(
+            copied_handle, 0x70_000, PAGE_SIZE as u64, 3,
+        ).unwrap();
+        target_process.address_space_mut().unwrap()
+            .write(0x70_000, &[9, 8, 7, 6]).unwrap();
+        let mut observed = [0u8; 4];
+        source_process.address_space().unwrap()
+            .read(0x60_000, &mut observed).unwrap();
+        assert_eq!(observed, [9, 8, 7, 6]);
+
+        // A second source alias is transferred with MoveHandle. Closing that
+        // source alias must not release the receiver's shared page backing.
+        let moved_source_handle = source_process.duplicate_handle(source_handle).unwrap();
+        let move_transfers = capture_ipc_handle_values(
+            &source_runtime,
+            &source_process,
+            &source_sync,
+            &[],
+            &[moved_source_handle],
+        ).unwrap();
+        let mut move_descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut move_descriptor, 4, 1 << 31);
+        write_u32(&mut move_descriptor, 8, 1 << 5);
+        write_u32(&mut move_descriptor, 12, moved_source_handle);
+        let moved = import_ipc_handle_transfers(
+            &mut target_runtime,
+            &mut target_process,
+            Some(&mut target_sync),
+            &mut move_descriptor,
+            &move_transfers,
+            true,
+        ).unwrap();
+        let moved_handle = moved[0];
+        target_process.map_transfer_memory(
+            moved_handle, 0x71_000, PAGE_SIZE as u64, 3,
+        ).unwrap();
+        assert_eq!(
+            source_sync.close_ipc_handles_batch(
+                &mut source_process,
+                &[moved_source_handle],
+            ),
+            GuestSyncSvcResult::Success,
+        );
+        assert!(source_process.handle_object(moved_source_handle).is_err());
+        assert!(source_process.handle_object(source_handle).is_ok());
+
+        source_process.address_space_mut().unwrap().unmap(0x60_000).unwrap();
+        target_process.address_space_mut().unwrap()
+            .write(0x71_000, &[0xAA, 0xBB, 0xCC, 0xDD]).unwrap();
+        target_process.address_space().unwrap()
+            .read(0x70_000, &mut observed).unwrap();
+        assert_eq!(observed, [0xAA, 0xBB, 0xCC, 0xDD]);
+
+        rollback_imported_ipc_handles(
+            &mut target_runtime,
+            &mut target_process,
+            Some(&mut target_sync),
+            &[copied_handle, moved_handle],
+        );
+        assert!(target_process.handle_object(copied_handle).is_err());
+        assert!(target_process.handle_object(moved_handle).is_err());
+        assert_eq!(
+            target_process.transfer_memory_reference_count(
+                target_process.transfer_memory_info(moved_handle)
+                    .map_or(0, |info| info.object_id),
+            ),
+            0,
         );
     }
 
