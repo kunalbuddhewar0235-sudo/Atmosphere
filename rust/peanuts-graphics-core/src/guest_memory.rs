@@ -1741,6 +1741,45 @@ impl GuestMemory {
         Ok(revision)
     }
 
+    /// Atomically publish a set of non-overlapping guest-memory writes.
+    ///
+    /// Every destination is permission-checked and all required backing pages
+    /// are reserved before any guest byte is changed. This is intended for IPC
+    /// buffer transfer, where a failure must not leave only part of a request
+    /// copied into receiver memory.
+    pub fn write_batch(&mut self, writes: &[(u64, &[u8])]) -> Result<(), MemoryError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+
+        let mut total_input_len = 0usize;
+        for (_, bytes) in writes {
+            if bytes.is_empty() {
+                return Err(MemoryError::InvalidInput);
+            }
+            total_input_len = total_input_len.checked_add(bytes.len())
+                .ok_or(MemoryError::AllocationFailure)?;
+        }
+
+        let mut input = Vec::new();
+        input.try_reserve_exact(total_input_len)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let mut spans = Vec::<(u64, usize, usize)>::new();
+
+        // Build and validate the complete destination set before calling the
+        // staged writer. A bad later range therefore cannot publish an earlier
+        // range, even when the writes target separate guest mappings.
+        for (address, bytes) in writes {
+            let next_spans = self.range_regions(*address, bytes.len(), false, true, false)?;
+            spans.try_reserve(next_spans.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            spans.extend(next_spans);
+            input.extend_from_slice(bytes);
+        }
+
+        self.write_spans(spans, &input)
+    }
+
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         if let Some((base, region_offset)) =
             self.single_span_region(address, input.len(), false, true, false)?
@@ -2353,6 +2392,60 @@ mod tests {
         memory.read(0x5000, &mut bss).unwrap();
         assert_eq!(bss, [0; 16]);
         assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn batch_write_validates_every_destination_before_publishing_any_bytes() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            Some(&[0x11, 0x22, 0x33, 0x44]),
+        ).unwrap();
+
+        assert_eq!(
+            memory.write_batch(&[
+                (0x1000, &[0xAA][..]),
+                (0x3000, &[0xBB][..]),
+            ]),
+            Err(MemoryError::MissingMapping),
+        );
+
+        let mut observed = [0u8; 4];
+        memory.read(0x1000, &mut observed).unwrap();
+        assert_eq!(observed, [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn batch_write_backing_budget_failure_does_not_partially_publish() {
+        let page = PAGE_SIZE as u64;
+        let mut memory = GuestMemory::new(page * 2).unwrap();
+        memory.map(
+            0x4000,
+            PAGE_SIZE * 2,
+            Permissions::READ_WRITE,
+            Some(&[0x5A, 0x6B, 0x7C, 0x8D]),
+        ).unwrap();
+        assert_eq!(memory.committed_bytes(), page);
+        memory.set_backing_budget_limit(page);
+
+        assert_eq!(
+            memory.write_batch(&[
+                (0x4000, &[0xAA][..]),
+                (0x5000, &[0xBB][..]),
+            ]),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+
+        let mut first = [0u8; 4];
+        let mut second = [0xFFu8; 4];
+        memory.read(0x4000, &mut first).unwrap();
+        memory.read(0x5000, &mut second).unwrap();
+        assert_eq!(first, [0x5A, 0x6B, 0x7C, 0x8D]);
+        assert_eq!(second, [0; 4]);
+        assert_eq!(memory.committed_bytes(), page);
     }
 
     #[test]

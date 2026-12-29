@@ -2068,9 +2068,13 @@ fn prepare_receive_list_pointer_buffers(
     // All guest source and destination ranges have been validated and all
     // source bytes staged before the first write is published.
     let memory = process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?;
-    for (destination, bytes) in staged {
-        memory.write(destination, &bytes)?;
+    let mut writes: Vec<(u64, &[u8])> = Vec::new();
+    writes.try_reserve_exact(staged.len())
+        .map_err(|_| HorizonIpcError::OutOfResource)?;
+    for (destination, bytes) in &staged {
+        writes.push((*destination, bytes.as_slice()));
     }
+    memory.write_batch(&writes)?;
     for (index, address) in replacement_addresses
         .iter()
         .copied()
