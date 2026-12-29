@@ -1547,17 +1547,21 @@ impl GuestIpcRuntime {
                 };
             }
         };
+        let handles_pointer = context.x[1];
+        let handle_count = context.x[2];
+        let reply_target = context.x[3];
+        let timeout_ns = context.x[4];
         self.reply_and_receive_impl(
             process,
             thread_id,
             context,
             SVC_REPLY_AND_RECEIVE,
             message_buffer_address,
-            HIPC_MESSAGE_SIZE,
-            context.x[1],
-            context.x[2],
-            context.x[3],
-            context.x[4],
+            HIPC_MESSAGE_SIZE as u64,
+            handles_pointer,
+            handle_count,
+            reply_target,
+            timeout_ns,
         )
     }
 
@@ -1567,17 +1571,23 @@ impl GuestIpcRuntime {
         thread_id: u64,
         context: &mut GuestSvcContext,
     ) -> GuestSvcResult {
+        let message_buffer_address = context.x[1];
+        let message_buffer_size = context.x[2];
+        let handles_pointer = context.x[3];
+        let handle_count = context.x[4];
+        let reply_target = context.x[5];
+        let timeout_ns = context.x[6];
         self.reply_and_receive_impl(
             process,
             thread_id,
             context,
             SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER,
-            context.x[1],
-            context.x[2],
-            context.x[3],
-            context.x[4],
-            context.x[5],
-            context.x[6],
+            message_buffer_address,
+            message_buffer_size,
+            handles_pointer,
+            handle_count,
+            reply_target,
+            timeout_ns,
         )
     }
 
@@ -1602,18 +1612,26 @@ impl GuestIpcRuntime {
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
         };
-        if message_buffer_address % PAGE_SIZE as u64 != 0
-            || message_buffer_size_raw % PAGE_SIZE as u64 != 0
+        let user_buffer = svc_number == SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER;
+        if message_buffer_size_raw == 0
             || message_buffer_size < HIPC_MESSAGE_SIZE
-            || message_buffer_size_raw == 0
             || message_buffer_address.checked_add(message_buffer_size_raw).is_none()
+            || (user_buffer && (
+                message_buffer_address % PAGE_SIZE as u64 != 0
+                    || message_buffer_size_raw % PAGE_SIZE as u64 != 0
+            ))
         {
             context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
         }
+        let mapped_buffer_size = if user_buffer {
+            message_buffer_size
+        } else {
+            HIPC_MESSAGE_SIZE
+        };
         if process.address_space().is_none_or(|memory| {
-            !memory.validate_read(message_buffer_address, message_buffer_size)
-                || !memory.validate_write(message_buffer_address, message_buffer_size)
+            !memory.validate_read(message_buffer_address, mapped_buffer_size)
+                || !memory.validate_write(message_buffer_address, mapped_buffer_size)
         }) {
             context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
