@@ -48,6 +48,7 @@ pub const NVGPU_AS_IOCTL_GET_VA_REGIONS: u32 = 0xC040_4108;
 pub const NVGPU_AS_IOCTL_ALLOC_AS_EX: u32 = 0x4028_4109;
 
 /// Switch GM20B /dev/nvhost-ctrl-gpu discovery ioctls.
+pub const NVHOST_CTRL_GPU_ZCULL_GET_CTX_SIZE: u32 = 0x8004_4701;
 pub const NVHOST_CTRL_GPU_ZCULL_GET_INFO: u32 = 0x8028_4702;
 pub const NVHOST_CTRL_GPU_GET_CHARACTERISTICS: u32 = 0xC0B0_4705;
 pub const NVHOST_CTRL_GPU_GET_TPC_MASKS: u32 = 0xC018_4706;
@@ -1870,6 +1871,13 @@ impl NvDrvManager {
         input: &[u8],
     ) -> Result<Vec<u8>, NvDrvError> {
         match command {
+            NVHOST_CTRL_GPU_ZCULL_GET_CTX_SIZE => {
+                require_len(input, 4)?;
+                let mut output = input.to_vec();
+                // Switchbrew documents the Tegra X1 GM20B result as one.
+                write_u32(&mut output, 0, 1)?;
+                Ok(output)
+            }
             NVHOST_CTRL_GPU_ZCULL_GET_INFO => {
                 require_len(input, 40)?;
                 let values = [
@@ -2402,7 +2410,16 @@ mod transfer_memory_initialization_tests {
             NvResultCode::BadValue,
         );
 
-        let mut zcull_info = [0u8; 40];
+        let zcull_ctx_size = manager.ioctl(
+            ctrl_gpu_fd,
+            NVHOST_CTRL_GPU_ZCULL_GET_CTX_SIZE,
+            &[0u8; 4],
+            &mut memory_api,
+        );
+        assert_eq!(zcull_ctx_size.result, NvResultCode::Success);
+        assert_eq!(read_u32(&zcull_ctx_size.output, 0), Ok(1));
+
+        let zcull_info = [0u8; 40];
         let zcull_reply = manager.ioctl(
             ctrl_gpu_fd,
             NVHOST_CTRL_GPU_ZCULL_GET_INFO,
@@ -2829,6 +2846,7 @@ pub fn abi_self_check() -> bool {
         && NVMAP_IOC_FREE == 0xC018_0105
         && NVGPU_AS_IOCTL_ALLOC_AS_EX == 0x4028_4109
         && NVGPU_AS_IOCTL_MAP_BUFFER == 0xC018_4104
+        && NVHOST_CTRL_GPU_ZCULL_GET_CTX_SIZE == 0x8004_4701
         && NVHOST_CTRL_GPU_ZCULL_GET_INFO == 0x8028_4702
         && NVHOST_CTRL_GPU_GET_CHARACTERISTICS == 0xC0B0_4705
         && NVHOST_CTRL_GPU_GET_TPC_MASKS == 0xC018_4706
