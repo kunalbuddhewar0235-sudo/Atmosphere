@@ -10459,6 +10459,54 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_gpu_query_event_exposes_error_and_secondary_events() {
+        const PROCESS_ID: u64 = 0xA4F6;
+        let mut process = process_with_ipc_thread(PROCESS_ID);
+        let mut runtime = GuestIpcRuntime::new();
+        let ctrl_gpu_fd = runtime.nvdrv.open(NvDrvDevice::NvHostCtrlGpu).unwrap();
+        let gpu_fd = runtime.nvdrv.open(NvDrvDevice::NvHostGpu).unwrap();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+
+        let mut event_handles = Vec::new();
+        for event_id in [1u32, 2u32] {
+            let mut payload = [0u8; 8];
+            write_u32(&mut payload, 0, ctrl_gpu_fd);
+            write_u32(&mut payload, 4, event_id);
+            let request = cmif_request(4, &payload);
+            runtime.dispatch_nvdrv_cmif(
+                &mut process, &request, 4, &payload, &mut sync_runtime,
+                &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+                &mut output_handle,
+            ).unwrap();
+            let returned = output_handle.take().unwrap();
+            assert!(returned.1);
+            let handle = returned.0;
+            assert!(matches!(
+                process.handle_object(handle),
+                Ok(GuestHandleObject::Event { .. }),
+            ));
+            assert!(!sync_runtime.export_event_handle(&process, handle)
+                .unwrap().signaled.load(Ordering::Acquire));
+            event_handles.push(handle);
+        }
+
+        // A reported GPU channel failure wakes only the control-GPU error
+        // notifier (event 1), not the secondary event (event 2).
+        runtime.signal_nvdrv_gpu_error_events(
+            &mut process, &mut sync_runtime, gpu_fd,
+        );
+        assert!(sync_runtime.export_event_handle(&process, event_handles[0])
+            .unwrap().signaled.load(Ordering::Acquire));
+        assert!(!sync_runtime.export_event_handle(&process, event_handles[1])
+            .unwrap().signaled.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn nvhost_ctrl_gpu_characteristics_ioctl_stages_176_bytes_through_hipc() {
         const PROCESS_ID: u64 = 0xA4F3;
         const INPUT_ADDRESS: u64 = 0x92_000;
