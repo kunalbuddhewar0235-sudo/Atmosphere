@@ -10421,7 +10421,7 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
-    fn nvhost_ctr    fn nvhost_ctrl_gpu_ioctl3_routes_characteristics_and_tpc_masks_inline_output() {
+    fn nvhost_ctrl_gpu_ioctl3_routes_characteristics_and_tpc_masks_inline_output() {
         const PROCESS_ID: u64 = 0xA4F4;
         const INPUT_ADDRESS: u64 = 0x94_000;
         const OUTPUT_ADDRESS: u64 = 0x95_000;
