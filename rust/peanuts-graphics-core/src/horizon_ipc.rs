@@ -774,6 +774,7 @@ enum NvDrvEventKind {
     Syncpoint { id: u32, last_value: u32 },
     UserEvent { event_id: u32, last_signaled: bool },
     GpuErrorNotifier,
+    GpuUnknownEvent,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -5547,6 +5548,10 @@ impl GuestIpcRuntime {
             }
             NvDrvDevice::NvHostGpu if event_id == 3 =>
                 (NvDrvEventKind::GpuErrorNotifier, false),
+            NvDrvDevice::NvHostCtrlGpu if event_id == 1 =>
+                (NvDrvEventKind::GpuErrorNotifier, false),
+            NvDrvDevice::NvHostCtrlGpu if event_id == 2 =>
+                (NvDrvEventKind::GpuUnknownEvent, false),
             _ => return Err(NvResultCode::NotSupported),
         };
         if let Some(existing) = self.nvdrv_events.iter().find(|event| {
@@ -5600,7 +5605,8 @@ impl GuestIpcRuntime {
                             None
                         }
                     }
-                    NvDrvEventKind::GpuErrorNotifier => None,
+                    NvDrvEventKind::GpuErrorNotifier
+                    | NvDrvEventKind::GpuUnknownEvent => None,
                 }
             };
             if let Some((handle, true)) = update {
@@ -5617,8 +5623,16 @@ impl GuestIpcRuntime {
         sync_runtime: &mut GuestSyncRuntime,
         fd: u32,
     ) {
+        if self.nvdrv.device_for_fd(fd) != Some(NvDrvDevice::NvHostGpu) {
+            return;
+        }
+        let nvdrv = &self.nvdrv;
         for event in self.nvdrv_events.iter().filter(|event| {
-            event.fd == fd && event.kind == NvDrvEventKind::GpuErrorNotifier
+            event.kind == NvDrvEventKind::GpuErrorNotifier
+                && (
+                    event.fd == fd
+                    || nvdrv.device_for_fd(event.fd) == Some(NvDrvDevice::NvHostCtrlGpu)
+                )
         }) {
             let _ = sync_runtime.signal_event(process, event.write_handle);
         }
