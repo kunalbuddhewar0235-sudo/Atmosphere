@@ -1475,35 +1475,83 @@ impl GuestIpcRuntime {
 
         match service {
             IpcServiceKind::Sm => match command_id {
-                // sm::Initialize
+                // sm::Initialize. RegisterClient has already supplied the
+                // caller's PID in the HIPC special header.
                 0 => {}
-                // sm::GetService
+                // sm::GetService / GetServiceHandle.
                 1 => {
-                    if payload.len() < 8 {
+                    if payload.len() != 8 {
                         return Err(HorizonIpcError::InvalidMessage);
                     }
-                    let name_bytes = &payload[..8];
-                    let end = name_bytes.iter().position(|byte| *byte == 0).unwrap_or(8);
-                    let name = core::str::from_utf8(&name_bytes[..end])
-                        .map_err(|_| HorizonIpcError::InvalidMessage)?;
-                    let target = match name {
-                        "hid" | "hid:sys" => Some(IpcServiceKind::Hid),
-                        "nvdrv" => Some(IpcServiceKind::NvDrv),
-                        _ => None,
-                    };
-                    if let Some(target) = target {
-                        if domain {
-                            let entry = self.sessions.get_mut(session_index)
-                                .and_then(Option::as_mut)
-                                .ok_or(HorizonIpcError::InvalidHandle)?;
-                            output_domain_ids[0] = entry.add_domain_object(target)?;
-                            output_domain_count = 1;
-                        } else {
-                            let (_, handle) = self.insert_session(process, target)?;
-                            output_handle = Some((handle, false));
+                    let name = match parse_sm_service_name(payload) {
+                        Ok(name) => name,
+                        Err(error) => {
+                            result = error;
+                            [0; 8]
                         }
-                    } else {
-                        result = RESULT_NOT_SUPPORTED;
+                    };
+                    if result == RESULT_SUCCESS {
+                        if let Some(target) = builtin_service_for_name(&name) {
+                            if domain {
+                                let entry = self.sessions.get_mut(session_index)
+                                    .and_then(Option::as_mut)
+                                    .ok_or(HorizonIpcError::InvalidHandle)?;
+                                output_domain_ids[0] = entry.add_domain_object(target)?;
+                                output_domain_count = 1;
+                            } else {
+                                let (_, handle) = self.insert_session(process, target)?;
+                                output_handle = Some((handle, false));
+                            }
+                        } else if domain {
+                            // Dynamic services are returned as sessions, not
+                            // as a domain object until server-port routing exists.
+                            result = RESULT_NOT_SUPPORTED;
+                        } else {
+                            let (service_result, handle) = self.get_sm_service_handle(process, name);
+                            result = service_result;
+                            output_handle = handle.map(|handle| (handle, false));
+                        }
+                    }
+                }
+                // sm::RegisterService(name, is_light, max_sessions).
+                2 => {
+                    if domain || request.has_pid || payload.len() != 16 {
+                        return Err(HorizonIpcError::InvalidMessage);
+                    }
+                    let name = match parse_sm_service_name(&payload[..8]) {
+                        Ok(name) => name,
+                        Err(error) => {
+                            result = error;
+                            [0; 8]
+                        }
+                    };
+                    let is_light = payload[8];
+                    if result == RESULT_SUCCESS {
+                        if is_light > 1 || payload[9..12].iter().any(|byte| *byte != 0) {
+                            return Err(HorizonIpcError::InvalidMessage);
+                        }
+                        let max_sessions = read_u32(payload, 12)
+                            .ok_or(HorizonIpcError::InvalidMessage)? as i32;
+                        if max_sessions <= 0 {
+                            result = RESULT_SM_OUT_OF_SESSIONS;
+                        } else {
+                            match self.register_sm_service(
+                                process, name, max_sessions as u32, is_light != 0,
+                            ) {
+                                Ok(handle) => output_handle = Some((handle, false)),
+                                Err(error) => result = error,
+                            }
+                        }
+                    }
+                }
+                // sm::UnregisterService(name).
+                3 => {
+                    if domain || request.has_pid || payload.len() != 8 {
+                        return Err(HorizonIpcError::InvalidMessage);
+                    }
+                    match parse_sm_service_name(payload) {
+                        Ok(name) => result = self.unregister_sm_service(process, name),
+                        Err(error) => result = error,
                     }
                 }
                 _ => result = RESULT_NOT_SUPPORTED,
