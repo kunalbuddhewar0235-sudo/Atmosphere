@@ -293,6 +293,7 @@ struct SmRegisteredService {
 #[derive(Clone, Copy, Debug)]
 struct OwnedSmService {
     name: [u8; 8],
+    client_session_object_id: u64,
     port_object_id: u64,
     handle: u32,
 }
@@ -891,6 +892,12 @@ impl GuestIpcRuntime {
         }
         let owner_process_id = process.address_space_owner_process_id();
         let owner_process_generation = process.process_object_generation();
+        let client_session_object_id = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .filter(|session| session.service == IpcServiceKind::Sm)
+            .map(|session| session.object_id)
+            .filter(|object_id| *object_id != 0)
+            .ok_or(RESULT_SM_INVALID_CLIENT)?;
         if owner_process_id == 0 || owner_process_generation == 0 {
             return Err(RESULT_SM_INVALID_CLIENT);
         }
@@ -928,6 +935,7 @@ impl GuestIpcRuntime {
         });
         self.owned_sm_services[owned_slot] = Some(OwnedSmService {
             name,
+            client_session_object_id,
             port_object_id,
             handle,
         });
@@ -1996,6 +2004,59 @@ impl GuestIpcRuntime {
         }
     }
 
+    fn prune_orphaned_sm_client_registrations(
+        &mut self,
+        process: &mut GuestProcessSession,
+    ) {
+        for slot in &mut self.owned_sm_services {
+            let Some(owned) = *slot else { continue; };
+            let client_object = GuestHandleObject::Session {
+                object_id: owned.client_session_object_id,
+            };
+            if process.handle_object_reference_count(client_object) != 0 {
+                continue;
+            }
+
+            let owner_process_id = process.address_space_owner_process_id();
+            let owner_process_generation = process.process_object_generation();
+            {
+                let mut registry = sm_service_registry_lock();
+                if let Some(index) = registry.entries.iter().position(|entry| {
+                    entry.is_some_and(|registered| {
+                        registered.port_object_id == owned.port_object_id
+                            && registered.owner_process_id == owner_process_id
+                            && registered.owner_process_generation == owner_process_generation
+                    })
+                }) {
+                    registry.entries[index] = None;
+                }
+            }
+            // Revoke new accepts and retire any staged request/reply state before
+            // closing the owner anchor. Copied worker aliases become stale.
+            Self::unmap_staged_port(process, owned.port_object_id);
+            Self::close_sm_service_port_connections(owned.port_object_id);
+            if process.handle_object(owned.handle).is_ok() {
+                let _ = process.close_handle(owned.handle);
+            }
+            *slot = None;
+        }
+    }
+
+    fn prune_orphaned_hid_shared_memory(&mut self, process: &GuestProcessSession) {
+        let Some(shared) = self.hid_shared_memory.as_ref() else { return; };
+        let object_id = shared.object_id();
+        let referenced_by_session = self.sessions.iter().flatten().any(|session| {
+            session.applet_resource_shared_memory_object_id == Some(object_id)
+        });
+        let referenced_by_handle = process.handle_object_reference_count(
+            GuestHandleObject::SharedMemory { object_id },
+        ) != 0;
+        if !referenced_by_session && !referenced_by_handle && !shared.has_mappings() {
+            self.hid_shared_memory = None;
+            self.hid_shared_memory_object_id = 0;
+        }
+    }
+
     pub fn prune_orphaned_sessions(&mut self, process: &mut GuestProcessSession) {
         for slot in &mut self.sessions {
             let Some(session) = slot.as_ref().copied() else { continue; };
@@ -2011,8 +2072,10 @@ impl GuestIpcRuntime {
                 *slot = None;
             }
         }
+        self.prune_orphaned_sm_client_registrations(process);
         self.prune_orphaned_sm_services(process);
         self.prune_orphaned_shared_memories(process);
+        self.prune_orphaned_hid_shared_memory(process);
     }
 
     fn export_session_handle(
@@ -4123,7 +4186,9 @@ impl GuestIpcRuntime {
                 maxwell,
             ),
             SVC_ACCEPT_SESSION => self.accept_session(process, context),
-            SVC_CLOSE_HANDLE => self.close_guest_handle(process, context, sync_runtime),
+            SVC_CLOSE_HANDLE => self.close_guest_handle(
+                process, context, sync_runtime, gpu_memory_map, maxwell,
+            ),
             SVC_CREATE_SHARED_MEMORY => self.create_kernel_shared_memory(process, context),
             SVC_MAP_SHARED_MEMORY => self.map_shared_memory(process, context),
             SVC_UNMAP_SHARED_MEMORY => self.unmap_shared_memory(process, context),
@@ -4144,6 +4209,8 @@ impl GuestIpcRuntime {
         process: &mut GuestProcessSession,
         context: &GuestSvcContext,
         sync_runtime: &mut GuestSyncRuntime,
+        gpu_memory_map: &mut GuestGpuMemoryMap,
+        maxwell: &mut MaxwellCommandProcessorState,
     ) -> u32 {
         let handle = match u32::try_from(context.x[0]) {
             Ok(handle) if handle != 0 => handle,
@@ -4153,6 +4220,32 @@ impl GuestIpcRuntime {
             Ok(object) => object,
             Err(_) => return GuestSyncSvcResult::InvalidHandle as u32,
         };
+        // The final NvDrv session handle owns the per-process device manager.
+        // Retire GPU mappings, NvMap allocations, descriptors and the retained
+        // Initialize transfer-memory alias before closing that last capability.
+        if let GuestHandleObject::Session { object_id } = object {
+            let is_last_nvdrv_session_handle = process.handle_object_reference_count(object) == 1
+                && self.sessions.iter().flatten().any(|session| {
+                    session.object_id == object_id && session.service == IpcServiceKind::NvDrv
+                });
+            if is_last_nvdrv_session_handle {
+                let close_result = {
+                    let mut memory = ProcessNvDrvMemoryApi::new(
+                        process, gpu_memory_map, maxwell,
+                    );
+                    self.nvdrv.close_all(&mut memory)
+                };
+                if close_result.is_err() {
+                    return GuestSyncSvcResult::InvalidState as u32;
+                }
+                self.nvdrv = NvDrvManager::new();
+                if let Some(retained_handle) = self.nvdrv_transfer_memory_handle.take() {
+                    if process.handle_object(retained_handle).is_ok() {
+                        let _ = process.close_handle(retained_handle);
+                    }
+                }
+            }
+        }
         let result = match object {
             GuestHandleObject::Event { .. }
             | GuestHandleObject::Process { .. }
@@ -6441,6 +6534,103 @@ mod copy_handle_descriptor_tests {
         assert!(owner_process.handle_object(port_handle).is_err());
         owner_runtime.release_process_services(&mut owner_process);
         foreign_runtime.release_process_services(&mut foreign_process);
+    }
+
+    #[test]
+    fn closing_sm_client_root_session_retires_its_owned_service_registration() {
+        let mut process = ready_process_for_control_tests_with_id(0xA4B0);
+        let mut worker = ready_process_for_control_tests_with_id(0xA4B1);
+        let mut runtime = GuestIpcRuntime::new();
+        let (session_object_id, sm_handle) =
+            runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let sm_index = runtime.session_index_for_handle(&process, sm_handle).unwrap();
+        runtime.register_sm_client(&process, sm_index).unwrap();
+        let name = *b"close-sm1";
+        let port_handle = runtime.register_sm_service(
+            &mut process, sm_index, name, 2, false,
+        ).unwrap();
+        let port_object_id = match process.handle_object(port_handle).unwrap() {
+            GuestHandleObject::ServicePort { object_id } => object_id,
+            _ => unreachable!(),
+        };
+        let copied = process.duplicate_handle(port_handle).unwrap();
+        let transfer = capture_ipc_handle_values(
+            &runtime, &process, &GuestSyncRuntime::new(), &[copied], &[],
+        ).unwrap();
+        let mut receiver_runtime = GuestIpcRuntime::new();
+        let mut receiver_sync = GuestSyncRuntime::new();
+        let mut descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut descriptor, 4, 1 << 31);
+        write_u32(&mut descriptor, 8, 1 << 1);
+        write_u32(&mut descriptor, 12, copied);
+        let imported = import_ipc_handle_transfers(
+            &mut receiver_runtime, &mut worker, Some(&mut receiver_sync),
+            &mut descriptor, &transfer, true,
+        ).unwrap();
+        assert!(sm_service_port_is_live(port_object_id));
+
+        let mut close_context = GuestSvcContext {
+            x: [u64::from(sm_handle), 0, 0, 0, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        assert_eq!(
+            runtime.close_guest_handle(
+                &mut process, &close_context, &mut GuestSyncRuntime::new(),
+                &mut GuestGpuMemoryMap::new(), &mut MaxwellCommandProcessorState::new(),
+            ),
+            GuestSyncSvcResult::Success as u32,
+        );
+        assert!(process.handle_object(sm_handle).is_err());
+        assert!(process.handle_object(port_handle).is_err());
+        assert!(!sm_service_port_is_live(port_object_id));
+        assert_eq!(
+            worker.handle_object(imported[0]),
+            Ok(GuestHandleObject::ServicePort { object_id: port_object_id }),
+        );
+        assert!(receiver_runtime.sessions.iter().all(Option::is_none));
+        assert_eq!(session_object_id, session_object_id);
+        // The copied receiver alias is now revoked even though its numeric handle remains.
+        receiver_runtime.prune_orphaned_sessions(&mut worker);
+        assert!(worker.handle_object(imported[0]).is_ok());
+        close_context.x[0] = 0;
+    }
+
+    #[test]
+    fn closing_last_nvdrv_session_retires_driver_files_and_transfer_alias() {
+        let mut process = ready_process_for_shared_memory_transfer_tests(0xA4B2);
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, session_handle) =
+            runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        let alias = process.duplicate_handle(session_handle).unwrap();
+        let fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
+        assert_ne!(fd, 0);
+        assert_eq!(runtime.nvdrv_open_file_count(), 1);
+
+        let mut context = GuestSvcContext {
+            x: [u64::from(session_handle), 0, 0, 0, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        assert_eq!(
+            runtime.close_guest_handle(
+                &mut process, &context, &mut GuestSyncRuntime::new(),
+                &mut GuestGpuMemoryMap::new(), &mut MaxwellCommandProcessorState::new(),
+            ),
+            GuestSyncSvcResult::Success as u32,
+        );
+        assert_eq!(runtime.nvdrv_open_file_count(), 1);
+        assert!(runtime.session_index_for_handle(&process, alias).is_ok());
+
+        context.x[0] = u64::from(alias);
+        assert_eq!(
+            runtime.close_guest_handle(
+                &mut process, &context, &mut GuestSyncRuntime::new(),
+                &mut GuestGpuMemoryMap::new(), &mut MaxwellCommandProcessorState::new(),
+            ),
+            GuestSyncSvcResult::Success as u32,
+        );
+        assert_eq!(runtime.nvdrv_open_file_count(), 0);
+        assert!(process.handle_object(alias).is_err());
+        assert!(runtime.sessions.iter().all(Option::is_none));
     }
 
     #[test]
