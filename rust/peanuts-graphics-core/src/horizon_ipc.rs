@@ -2249,42 +2249,39 @@ impl GuestIpcRuntime {
                     if !outputs_valid {
                         result = GuestSyncSvcResult::InvalidPointer as u32;
                     } else {
-                        let Some(memory) = process.address_space_mut() else {
-                            result = GuestSyncSvcResult::InvalidState as u32;
-                            let queued = self.queue_ipc_wakeup(
-                                message.client_thread_id,
-                                message.client_thread_incarnation,
-                                result,
-                                None,
-                                connection.connection_id,
-                                Some(message_sequence),
-                                GuestIpcWakeKind::ClientReply,
-                            );
-                            if queued {
-                                return self.pending_ipc_wakeups.front()
-                                    .map(|wake| wake.completion);
+                        let mut copyback_writes: Vec<(u64, &[u8])> = Vec::new();
+                        let output_count = message.buffer_transfers.iter()
+                            .filter(|transfer| transfer.kind.writes_client())
+                            .count();
+                        if copyback_writes.try_reserve_exact(output_count + 1).is_err() {
+                            result = GuestSyncSvcResult::OutOfResource as u32;
+                        } else {
+                            for transfer in &message.buffer_transfers {
+                                if transfer.kind.writes_client() {
+                                    copyback_writes.push((
+                                        transfer.client_address,
+                                        &transfer.output_data,
+                                    ));
+                                }
                             }
-                            return None;
-                        };
-                        let mut copyback_failed = false;
-                        for transfer in &message.buffer_transfers {
-                            if transfer.kind.writes_client()
-                                && memory.write(
-                                    transfer.client_address,
-                                    &transfer.output_data,
-                                ).is_err()
-                            {
-                                copyback_failed = true;
-                                break;
+                            copyback_writes.push((
+                                message.client_message_buffer_address,
+                                &reply,
+                            ));
+                            if let Some(memory) = process.address_space_mut() {
+                                match memory.write_batch_atomic(&copyback_writes) {
+                                    Ok(()) => {}
+                                    Err(MemoryError::AllocationFailure
+                                        | MemoryError::BackingBudgetExceeded) => {
+                                        result = GuestSyncSvcResult::OutOfResource as u32;
+                                    }
+                                    Err(_) => {
+                                        result = GuestSyncSvcResult::InvalidPointer as u32;
+                                    }
+                                }
+                            } else {
+                                result = GuestSyncSvcResult::InvalidState as u32;
                             }
-                        }
-                        if !copyback_failed
-                            && memory.write(message.client_message_buffer_address, &reply).is_err()
-                        {
-                            copyback_failed = true;
-                        }
-                        if copyback_failed {
-                            result = GuestSyncSvcResult::InvalidPointer as u32;
                         }
                     }
                 }
