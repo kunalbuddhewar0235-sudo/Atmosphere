@@ -1248,6 +1248,7 @@ impl GuestIpcRuntime {
             }
         }
         Self::close_sm_service_owner_connections(owner_process_id, owner_process_generation);
+        self.session_leases.clear();
         for owned in &mut self.owned_sm_services {
             if let Some(entry) = *owned {
                 let _ = process.close_handle(entry.handle);
@@ -1257,9 +1258,6 @@ impl GuestIpcRuntime {
         self.imported_shared_memories.clear();
         for slot in &mut self.sessions {
             if let Some(session) = slot {
-                if let Some(port_object_id) = session.registered_service_port_object_id {
-                    Self::release_sm_service_session(port_object_id);
-                }
                 if let Some(connection_id) = session.registered_service_connection_id {
                     if session.registered_server_side {
                         Self::unmap_staged_connection(process, connection_id);
@@ -1736,13 +1734,14 @@ impl GuestIpcRuntime {
 
     pub fn prune_orphaned_sessions(&mut self, process: &mut GuestProcessSession) {
         for slot in &mut self.sessions {
-            let Some(session) = slot.as_ref() else { continue; };
+            let Some(session) = slot.as_ref().copied() else { continue; };
             let object = GuestHandleObject::Session { object_id: session.object_id };
             if process.handle_object_reference_count(object) == 0 {
                 if let Some(port_object_id) = session.registered_service_port_object_id {
                     Self::release_sm_service_session(port_object_id);
                 }
                 if let Some(connection_id) = session.registered_service_connection_id {
+                    self.session_leases.retain(|lease| lease.object_id != session.object_id);
                     Self::close_sm_service_connection(
                         connection_id,
                         session.registered_server_side,
