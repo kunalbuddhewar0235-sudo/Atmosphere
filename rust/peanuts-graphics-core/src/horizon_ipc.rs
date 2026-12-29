@@ -269,7 +269,7 @@ impl GuestIpcRuntime {
             return Err(HorizonIpcError::LimitReached);
         };
         let object_id = self.allocate_object_id()?;
-        let session = IpcSession::new(object_id, service, process.lifecycle_identity())?;
+        let session = IpcSession::new(object_id, service, process.address_space_owner_process_id())?;
         let handle = process.insert_session_handle(object_id)
             .map_err(|_| HorizonIpcError::OutOfResource)?;
         self.sessions[slot] = Some(session);
