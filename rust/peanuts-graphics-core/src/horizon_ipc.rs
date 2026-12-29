@@ -835,6 +835,7 @@ impl GuestIpcRuntime {
         sync_runtime: &mut GuestSyncRuntime,
     ) {
         self.prune_orphaned_sessions(process);
+        self.prune_orphaned_sm_services(process);
         for event in &mut self.npad_style_update_events {
             let Some((write_handle, read_handle)) = *event else { continue; };
             if process.handle_object(read_handle).is_err() {
@@ -851,9 +852,13 @@ impl GuestIpcRuntime {
             let Some(session) = slot.as_ref() else { continue; };
             let object = GuestHandleObject::Session { object_id: session.object_id };
             if process.handle_object_reference_count(object) == 0 {
+                if let Some(port_object_id) = session.registered_service_port_object_id {
+                    Self::release_sm_service_session(port_object_id);
+                }
                 *slot = None;
             }
         }
+        self.prune_orphaned_sm_services(process);
     }
 
     pub fn dispatch_svc(
@@ -1199,38 +1204,61 @@ impl GuestIpcRuntime {
                 if request.has_pid || request.raw_len != 8 {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
-                let name_bytes = &request.raw[..8];
-                let end = name_bytes.iter().position(|byte| *byte == 0).unwrap_or(8);
-                if name_bytes[end..].iter().any(|byte| *byte != 0) {
-                    return Err(HorizonIpcError::InvalidMessage);
-                }
-                let name = core::str::from_utf8(&name_bytes[..end])
-                    .map_err(|_| HorizonIpcError::InvalidMessage)?;
-                let target = match name {
-                    "hid" | "hid:sys" => Some(IpcServiceKind::Hid),
-                    "nvdrv" => Some(IpcServiceKind::NvDrv),
-                    _ => None,
+                let name = match parse_sm_service_name(&request.raw[..8]) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        result = error;
+                        [0; 8]
+                    }
                 };
-                if let Some(target) = target {
-                    let (_, handle) = self.insert_session(process, target)?;
-                    output_handle = Some((handle, false));
-                } else {
-                    result = RESULT_NOT_SUPPORTED;
+                if result == RESULT_SUCCESS {
+                    let (service_result, handle) = self.get_sm_service_handle(process, name);
+                    result = service_result;
+                    output_handle = handle.map(|handle| (handle, false));
                 }
             }
-            // RegisterService and UnregisterService require a process-wide
-            // named-service registry. Fail closed until that owner is added.
+            // RegisterService: name[8], max_sessions[i32], is_light[bool], padding[3].
             2 => {
                 if request.has_pid || request.raw_len != 16 {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
-                result = RESULT_NOT_SUPPORTED;
+                let name = match parse_sm_service_name(&request.raw[..8]) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        result = error;
+                        [0; 8]
+                    }
+                };
+                if result == RESULT_SUCCESS {
+                    let max_sessions = read_u32(&request.raw, 8)
+                        .ok_or(HorizonIpcError::InvalidMessage)? as i32;
+                    let is_light = request.raw[12];
+                    if max_sessions <= 0 || is_light > 1
+                        || request.raw[13..16].iter().any(|byte| *byte != 0)
+                    {
+                        result = RESULT_SM_OUT_OF_SESSIONS;
+                    } else {
+                        match self.register_sm_service(
+                            process,
+                            name,
+                            max_sessions as u32,
+                            is_light != 0,
+                        ) {
+                            Ok(handle) => output_handle = Some((handle, false)),
+                            Err(error) => result = error,
+                        }
+                    }
+                }
             }
+            // UnregisterService: fixed eight-byte service name.
             3 => {
                 if request.has_pid || request.raw_len != 8 {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
-                result = RESULT_NOT_SUPPORTED;
+                match parse_sm_service_name(&request.raw[..8]) {
+                    Ok(name) => result = self.unregister_sm_service(process, name),
+                    Err(error) => result = error,
+                }
             }
             // DetachClient carries the caller PID in the HIPC special header.
             4 => {
@@ -1702,6 +1730,12 @@ impl GuestIpcRuntime {
                     process, request, command_id, payload,
                     gpu_memory_map, maxwell, &mut body, &mut body_len,
                 )?;
+            }
+            // Registration and lookup create correctly typed endpoints and
+            // enforce session quotas. A generic server-port accept/reply path
+            // is not yet available, so requests fail closed at this boundary.
+            IpcServiceKind::Registered => {
+                result = RESULT_NOT_SUPPORTED;
             }
         }
 
