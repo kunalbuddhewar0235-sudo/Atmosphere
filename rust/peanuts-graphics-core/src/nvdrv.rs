@@ -830,14 +830,19 @@ impl NvHostAsGpuDevice {
         let flags = read_u32(input, 0)?;
         let reserved0 = read_u32(input, 4)?;
         let memory_handle = read_u32(input, 8)?;
-        let reserved1 = read_u32(input, 12)?;
+        let requested_page_size = read_u32(input, 12)?;
         let align_or_offset = read_u64(input, 16)?;
-        if reserved0 != 0 || reserved1 != 0 {
+        if reserved0 != 0 {
             return Err(NvDrvError::InvalidPadding);
         }
+        let (_, _, object_alignment, _) = nvmap.identity_and_size(memory_handle)?;
+        if requested_page_size != 0 && requested_page_size != object_alignment {
+            return Err(NvDrvError::InvalidSize);
+        }
 
-        // MAP_BUFFER_EX uses this slot for kind and defaults to the full
-        // allocation when mapping_size is zero. Its reserved field remains 0.
+        // MAP_BUFFER returns the selected page size through its in/out word.
+        // The transactional EX implementation derives the actual mapping
+        // granularity from the NvMap object's checked allocation metadata.
         let mut extended = [0u8; 40];
         write_u32(&mut extended, 0, flags)?;
         write_u32(&mut extended, 4, u32::MAX)?;
@@ -850,6 +855,7 @@ impl NvHostAsGpuDevice {
         let mapped = self.map_buffer_ex(&extended, nvmap, memory)?;
         let gpu_va = read_u64(&mapped, 32)?;
         let mut output = input.to_vec();
+        write_u32(&mut output, 12, object_alignment)?;
         write_u64(&mut output, 16, gpu_va)?;
         Ok(output)
     }
@@ -3688,21 +3694,23 @@ mod transfer_memory_initialization_tests {
             ).result,
             NvResultCode::BadValue,
         );
-        let mut invalid_reserved1 = map;
-        write_u32(&mut invalid_reserved1, 12, 1).unwrap();
+        let mut invalid_page_size = map;
+        write_u32(&mut invalid_page_size, 12, 1).unwrap();
         assert_eq!(
             manager.ioctl(
-                address_space_fd, NVGPU_AS_IOCTL_MAP_BUFFER, &invalid_reserved1, &mut memory_api,
+                address_space_fd, NVGPU_AS_IOCTL_MAP_BUFFER, &invalid_page_size, &mut memory_api,
             ).result,
-            NvResultCode::BadValue,
+            NvResultCode::InvalidSize,
         );
 
+        let mut map_with_page_size = map;
+        write_u32(&mut map_with_page_size, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
         let mapped = manager.ioctl(
-            address_space_fd, NVGPU_AS_IOCTL_MAP_BUFFER, &map, &mut memory_api,
+            address_space_fd, NVGPU_AS_IOCTL_MAP_BUFFER, &map_with_page_size, &mut memory_api,
         );
         assert_eq!(mapped.result, NvResultCode::Success);
         assert_eq!(mapped.output.len(), 24);
-        assert_eq!(read_u32(&mapped.output, 12), Ok(0));
+        assert_eq!(read_u32(&mapped.output, 12), Ok(DEFAULT_SMALL_PAGE_SIZE));
         assert_eq!(read_u64(&mapped.output, 16), Ok(GPU_ADDRESS));
         assert_eq!(
             memory_api.mapped,
