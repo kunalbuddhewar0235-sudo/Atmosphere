@@ -19,7 +19,7 @@
 
 use crate::guest_handles::GuestHandleObject;
 use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
-use crate::guest_memory::{MemoryError, PAGE_SIZE};
+use crate::guest_memory::{GuestMemoryRegionIdentity, MemoryError, PAGE_SIZE};
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::guest_process::{GuestProcessError, GuestProcessSession};
 use crate::guest_sync_abi::GuestSyncSvcResult;
@@ -323,6 +323,7 @@ struct PendingReplyAndReceive {
     thread_incarnation: u64,
     message_buffer_address: u64,
     message_buffer_size: usize,
+    message_buffer_identity: GuestMemoryRegionIdentity,
     targets: [PendingIpcWaitTarget; MAXIMUM_SESSIONS],
     handle_count: usize,
     deadline: Option<Instant>,
@@ -1629,13 +1630,18 @@ impl GuestIpcRuntime {
         } else {
             HIPC_MESSAGE_SIZE
         };
-        if process.address_space().is_none_or(|memory| {
-            !memory.validate_read(message_buffer_address, mapped_buffer_size)
-                || !memory.validate_write(message_buffer_address, mapped_buffer_size)
+        let message_buffer_identity = match process.address_space().and_then(|memory| {
+            (memory.validate_read(message_buffer_address, mapped_buffer_size)
+                && memory.validate_write(message_buffer_address, mapped_buffer_size))
+                .then(|| memory.mapped_region_identity(message_buffer_address, mapped_buffer_size).ok())
+                .flatten()
         }) {
-            context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
-            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
-        }
+            Some(identity) => identity,
+            None => {
+                context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+        };
         let handles_pointer = handles_pointer;
         let handle_count = match u32::try_from(handle_count_raw) {
             Ok(count) => count as usize,
@@ -1825,6 +1831,7 @@ impl GuestIpcRuntime {
             thread_incarnation: thread.incarnation,
             message_buffer_address,
             message_buffer_size,
+            message_buffer_identity,
             targets,
             handle_count,
             deadline,
@@ -2020,13 +2027,21 @@ impl GuestIpcRuntime {
                                         && message.connection_id == connection_id
                                 }).copied()
                             else { continue; };
-                            if process.address_space_mut().is_none_or(|memory| {
-                                wait.message_buffer_size < HIPC_MESSAGE_SIZE
-                                    || memory.write(
-                                        wait.message_buffer_address,
-                                        &message.request,
-                                    ).is_err()
-                            }) {
+                            let buffer_identity_is_current = process.address_space()
+                                .and_then(|memory| memory.mapped_region_identity(
+                                    wait.message_buffer_address,
+                                    wait.message_buffer_size,
+                                ).ok())
+                                == Some(wait.message_buffer_identity);
+                            if !buffer_identity_is_current
+                                || process.address_space_mut().is_none_or(|memory| {
+                                    wait.message_buffer_size < HIPC_MESSAGE_SIZE
+                                        || memory.write(
+                                            wait.message_buffer_address,
+                                            &message.request,
+                                        ).is_err()
+                                })
+                            {
                                 ready = Some((
                                     handle_index as u32,
                                     GuestSyncSvcResult::InvalidPointer as u32,
