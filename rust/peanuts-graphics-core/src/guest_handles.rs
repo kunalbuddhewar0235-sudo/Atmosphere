@@ -54,6 +54,13 @@ pub enum GuestHandleObject {
     Process { process_id: u64, process_generation: u64 },
     Session { object_id: u64 },
     Thread { thread_id: u64, thread_incarnation: u64 },
+    /// Imported wait-only capability for a thread owned by another process incarnation.
+    ThreadWait {
+        process_id: u64,
+        process_generation: u64,
+        thread_id: u64,
+        thread_incarnation: u64,
+    },
     SharedMemory { object_id: u64 },
     TransferMemory { object_id: u64 },
     ServicePort { object_id: u64 },
@@ -65,7 +72,7 @@ impl GuestHandleObject {
             Self::Event { .. } => GuestHandleType::Event,
             Self::Process { .. } => GuestHandleType::Process,
             Self::Session { .. } => GuestHandleType::Session,
-            Self::Thread { .. } => GuestHandleType::Thread,
+            Self::Thread { .. } | Self::ThreadWait { .. } => GuestHandleType::Thread,
             Self::SharedMemory { .. } => GuestHandleType::SharedMemory,
             Self::TransferMemory { .. } => GuestHandleType::TransferMemory,
             Self::ServicePort { .. } => GuestHandleType::ServicePort,
@@ -84,6 +91,15 @@ impl GuestHandleObject {
             }
             Self::Thread { thread_id, thread_incarnation } => {
                 thread_id != 0 && thread_incarnation != 0
+            }
+            Self::ThreadWait {
+                process_id,
+                process_generation,
+                thread_id,
+                thread_incarnation,
+            } => {
+                process_id != 0 && process_generation != 0
+                    && thread_id != 0 && thread_incarnation != 0
             }
         }
     }
