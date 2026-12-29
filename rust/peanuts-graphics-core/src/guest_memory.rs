@@ -2116,6 +2116,11 @@ mod tests {
         assert!(memory.validate_write(output_address, 8));
         assert!(!memory.validate_read(output_address, 8));
         memory.write(output_address, b"response").unwrap();
+        let mut guest_read = [0u8; 8];
+        assert!(memory.read(output_address, &mut guest_read).is_err());
+        let mut kernel_read = [0u8; 8];
+        memory.read_kernel(output_address, &mut kernel_read).unwrap();
+        assert_eq!(&kernel_read, b"response");
 
         memory.unmap_ipc_staging_buffer(output_identity, output_size).unwrap();
         memory.map(
