@@ -2146,6 +2146,105 @@ mod transfer_memory_initialization_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_user_event_lifecycle_is_bounded_and_per_fd() {
+        let mut manager = NvDrvManager::new();
+        let ctrl_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let other_ctrl_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let event_id = 7u32;
+        let event_payload = event_id.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_SIGNAL, &event_payload, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+            "an unregistered user event must not be signaled",
+        );
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_REGISTER, &event_payload, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, event_id), Some(false));
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_REGISTER, &event_payload, &mut memory_api,
+            ).result,
+            NvResultCode::Busy,
+            "duplicate registration must not silently reset the event",
+        );
+
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_SIGNAL, &event_payload, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, event_id), Some(true));
+        assert_eq!(
+            manager.ctrl_user_event_state(other_ctrl_fd, event_id),
+            None,
+            "user event ids are scoped to the owning control fd",
+        );
+
+        let other_event_id = 9u32;
+        let other_event_payload = other_event_id.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_REGISTER, &other_event_payload, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        let kill_mask = ((1u64 << event_id) | (1u64 << other_event_id)).to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_KILL, &kill_mask, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, event_id), None);
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, other_event_id), None);
+
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_REGISTER, &event_payload, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_UNREGISTER, &event_payload, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_UNREGISTER, &event_payload, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+
+        let invalid_event_id = (MAX_NVHOST_USER_EVENTS as u32).to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_REGISTER, &invalid_event_id, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+
+        let empty_fifo_result = manager.ioctl(
+            ctrl_fd,
+            NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL,
+            &[0u8; 4],
+            &mut memory_api,
+        );
+        assert_eq!(empty_fifo_result.result, NvResultCode::Success);
+        assert_eq!(read_u32(&empty_fifo_result.output, 0), Some(0));
+    }
+
+    #[test]
     fn legacy_map_buffer_maps_full_nvmap_object_and_reclaims_it_on_unmap() {
         const GUEST_ADDRESS: u64 = 0x40_000;
         const GPU_ADDRESS: u64 = 0x8000_0000;
