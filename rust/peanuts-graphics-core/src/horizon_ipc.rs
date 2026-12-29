@@ -141,6 +141,8 @@ struct IpcSession {
     next_domain_object_id: u32,
     domain_objects: [Option<DomainObject>; MAXIMUM_DOMAIN_OBJECTS],
     registered_service_port_object_id: Option<u64>,
+    /// RegisterClient is scoped to an SM client session, not merely to a process.
+    sm_client_process_identity: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -164,6 +166,7 @@ impl IpcSession {
             next_domain_object_id: 2,
             domain_objects: [None; MAXIMUM_DOMAIN_OBJECTS],
             registered_service_port_object_id: None,
+            sm_client_process_identity: None,
         }
     }
 
