@@ -2613,6 +2613,9 @@ mod copy_handle_descriptor_tests {
             &client_process, client_sm_handle,
         ).unwrap();
 
+        register_tipc_sm_client(&mut owner_runtime, &mut owner_process, owner_sm_index);
+        register_tipc_sm_client(&mut client_runtime, &mut client_process, client_sm_index);
+
         let name = *b"tstsvc01";
         let registration = sm_register_tipc_payload(name, 1, false);
         let request = sm_tipc_request(2, &registration);
@@ -2651,7 +2654,7 @@ mod copy_handle_descriptor_tests {
         );
 
         let (get_result, first_client_handle) =
-            client_runtime.get_sm_service_handle(&mut client_process, name);
+            client_runtime.get_sm_service_handle(&mut client_process, client_sm_index, name);
         assert_eq!(get_result, RESULT_SUCCESS);
         let first_client_handle = first_client_handle.unwrap();
         let first_session_index = client_runtime.session_index_for_handle(
@@ -2663,7 +2666,7 @@ mod copy_handle_descriptor_tests {
             Some(port_object_id),
         );
         let (quota_result, quota_handle) =
-            owner_runtime.get_sm_service_handle(&mut owner_process, name);
+            owner_runtime.get_sm_service_handle(&mut owner_process, owner_sm_index, name);
         assert_eq!(quota_result, RESULT_SM_OUT_OF_SESSIONS);
         assert!(quota_handle.is_none());
 
@@ -2720,6 +2723,9 @@ mod copy_handle_descriptor_tests {
         let foreign_index = foreign_runtime.session_index_for_handle(
             &foreign_process, foreign_sm_handle,
         ).unwrap();
+
+        register_cmif_sm_client(&mut owner_runtime, &mut owner_process, owner_index);
+        register_cmif_sm_client(&mut foreign_runtime, &mut foreign_process, foreign_index);
 
         let name = *b"cmifsvc1";
         let payload = sm_register_cmif_payload(name, true, 2);
@@ -2782,9 +2788,16 @@ mod copy_handle_descriptor_tests {
     fn sm_registry_process_teardown_removes_global_registration_and_port_handle() {
         let mut owner_process = ready_process_for_control_tests();
         let mut owner_runtime = GuestIpcRuntime::new();
+        let (_, sm_handle) = owner_runtime.insert_session(
+            &mut owner_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let sm_session_index = owner_runtime.session_index_for_handle(
+            &owner_process, sm_handle,
+        ).unwrap();
+        owner_runtime.register_sm_client(&owner_process, sm_session_index).unwrap();
         let name = *b"teardwn1";
         let port_handle = owner_runtime.register_sm_service(
-            &mut owner_process, name, 3, false,
+            &mut owner_process, sm_session_index, name, 3, false,
         ).unwrap();
         assert!(owner_process.handle_object(port_handle).is_ok());
         assert!(sm_service_registry_lock().entries.iter().flatten()
@@ -3170,6 +3183,7 @@ mod copy_handle_descriptor_tests {
         let mut runtime = GuestIpcRuntime::new();
         let (_, sm_handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
         let session_index = runtime.session_index_for_handle(&process, sm_handle).unwrap();
+        register_tipc_sm_client(&mut runtime, &mut process, session_index);
 
         let mut request = ParsedHipcMessage {
             message_type: HIPC_TIPC_COMMAND_BASE + 1,
