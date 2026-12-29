@@ -36,6 +36,7 @@ const SVC_UNMAP_TRANSFER_MEMORY: u32 = 0x52;
 const CUR_PROCESS_HANDLE: u32 = 0xFFFF_8001;
 const SVC_CONNECT_TO_NAMED_PORT: u32 = 0x1F;
 const SVC_SEND_SYNC_REQUEST: u32 = 0x21;
+const SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER: u32 = 0x23;
 
 const HIPC_CMIF_RESPONSE: u16 = 0;
 const HIPC_CMIF_CLOSE_SESSION: u16 = 2;
@@ -49,6 +50,8 @@ const CMIF_SFCO: u32 = 0x4F43_4653;
 
 const MAXIMUM_SESSIONS: usize = 16;
 const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
+const MAXIMUM_DOMAIN_INPUT_OBJECTS: usize = 8;
+const MAXIMUM_RECEIVE_LIST_ENTRIES: usize = 11;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
 const MAXIMUM_MAPPED_BUFFERS: usize = 4;
 const MAXIMUM_COPY_HANDLES: usize = 4;
@@ -110,6 +113,7 @@ struct IpcSession {
     domain: bool,
     next_domain_object_id: u32,
     domain_objects: [Option<DomainObject>; MAXIMUM_DOMAIN_OBJECTS],
+    tipc_client_process_id: Option<u64>,
 }
 
 impl IpcSession {
@@ -127,6 +131,7 @@ impl IpcSession {
             domain: false,
             next_domain_object_id: 2,
             domain_objects: [None; MAXIMUM_DOMAIN_OBJECTS],
+            tipc_client_process_id: None,
         })
     }
 
@@ -182,12 +187,23 @@ struct GuestIpcMappedBuffer {
     size: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GuestIpcReceiveListEntry {
+    address: u64,
+    size: u64,
+}
+
 #[derive(Clone, Copy)]
 struct ParsedHipcMessage {
     message_type: u16,
     raw: [u8; HIPC_MESSAGE_SIZE],
     raw_len: usize,
     has_pid: bool,
+    process_id: Option<u64>,
+    receive_list_type: usize,
+    receive_list_offset: usize,
+    receive_list_entries: [GuestIpcReceiveListEntry; MAXIMUM_RECEIVE_LIST_ENTRIES],
+    receive_list_entry_count: usize,
     copy_handles: [u32; MAXIMUM_COPY_HANDLES],
     copy_count: usize,
     move_handles: [u32; MAXIMUM_MOVE_HANDLES],
@@ -204,6 +220,8 @@ struct ParsedHipcMessage {
 struct CmifReply {
     raw: [u8; HIPC_MESSAGE_SIZE],
     raw_len: usize,
+    message_type: u16,
+    is_tipc: bool,
     output_handle: Option<(u32, bool)>, // bool=true: copy; false: move
 }
 
@@ -1536,6 +1554,7 @@ impl GuestIpcRuntime {
             && DOMAIN_HEADER_SIZE == 0x10
             && SVC_CONNECT_TO_NAMED_PORT == 0x1F
             && SVC_SEND_SYNC_REQUEST == 0x21
+            && SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER == 0x23
             && SVC_MAP_SHARED_MEMORY == 0x13
             && SVC_UNMAP_SHARED_MEMORY == 0x14
             && SVC_CREATE_TRANSFER_MEMORY == 0x15
@@ -1555,6 +1574,8 @@ impl CmifReply {
         Self {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: 0,
+            message_type: HIPC_CMIF_RESPONSE,
+            is_tipc: false,
             output_handle: None,
         }
     }
@@ -1572,20 +1593,23 @@ fn parse_hipc_request(
     let receive_count = ((word0 >> 24) & 0xF) as usize;
     let exchange_count = ((word0 >> 28) & 0xF) as usize;
     let raw_total = ((word1 & 0x3FF) as usize).checked_mul(4)?;
-    let receive_list_count = ((word1 >> 10) & 0xF) as usize;
+    let receive_list_type = ((word1 >> 10) & 0xF) as usize;
+    let reserved = (word1 >> 14) & 0x3F;
+    let receive_list_offset = ((word1 >> 20) & 0x7FF) as usize;
     let has_handle_desc = (word1 & (1 << 31)) != 0;
     if pointer_count > MAXIMUM_POINTER_BUFFERS
         || send_count > MAXIMUM_MAPPED_BUFFERS
         || receive_count > MAXIMUM_MAPPED_BUFFERS
         || exchange_count != 0
-        || receive_list_count != 0
-        || (word1 & 0x7FFF_C000) != 0
+        || receive_list_type > 13
+        || reserved != 0
     {
         return None;
     }
 
     let mut cursor = 8usize;
     let mut has_pid = false;
+    let mut process_id = None;
     let mut copy_handles = [0u32; MAXIMUM_COPY_HANDLES];
     let mut copy_count = 0usize;
     let mut move_handles = [0u32; MAXIMUM_MOVE_HANDLES];
@@ -1603,19 +1627,25 @@ fn parse_hipc_request(
             return None;
         }
         if has_pid {
+            process_id = Some(read_u64(bytes, cursor)?);
             cursor = cursor.checked_add(8)?;
         }
         for handle in copy_handles.iter_mut().take(copy_count) {
             *handle = read_u32(bytes, cursor)?;
-            if *handle == 0 { return None; }
+            if *handle == 0 {
+                return None;
+            }
             cursor = cursor.checked_add(4)?;
         }
         for handle in move_handles.iter_mut().take(move_count) {
             *handle = read_u32(bytes, cursor)?;
-            if *handle == 0 { return None; }
+            if *handle == 0 {
+                return None;
+            }
             cursor = cursor.checked_add(4)?;
         }
     }
+
     let mut pointer_buffers = [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS];
     for index in 0..pointer_count {
         let word0 = u64::from(read_u32(bytes, cursor)?);
@@ -1623,13 +1653,14 @@ fn parse_hipc_request(
         let address = word1
             | ((word0 << 20) & 0x0F00_0000_00)
             | ((word0 << 30) & 0x7000_0000_00);
-        // Pointer0: 4-bit index, reserved bits 4..5 and 9..11,
-        // 7 high address bits, and a 16-bit size.
         if (word0 as u32) & 0x0E30 != 0 {
             return None;
         }
         let descriptor_index = (word0 as u32) & 0x0F;
         let size = (word0 >> 16) & 0xFFFF;
+        if size != 0 && (address == 0 || address.checked_add(size).is_none()) {
+            return None;
+        }
         pointer_buffers[index] = GuestIpcPointerBuffer {
             address,
             index: descriptor_index,
@@ -1637,6 +1668,7 @@ fn parse_hipc_request(
         };
         cursor = cursor.checked_add(8)?;
     }
+
     let mut send_buffers = [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS];
     for buffer in send_buffers.iter_mut().take(send_count) {
         *buffer = parse_hipc_mapped_buffer(bytes, cursor)?;
@@ -1651,10 +1683,13 @@ fn parse_hipc_request(
         return None;
     }
 
-    // CloseSession requests are allowed to carry no raw CMIF payload.
-    // The CMIF parser only strips alignment padding when DataWordsCount > 0.
+    // TIPC uses the same HIPC message-buffer descriptor layout, but its raw
+    // command payload is not a CMIF 0x10-aligned body.
+    let is_tipc_tag = message_type >= 0x10;
     let (raw_start, raw_len) = if raw_total == 0 {
         (cursor, 0)
+    } else if is_tipc_tag {
+        (cursor, raw_total)
     } else {
         let absolute = (tls_address as usize).checked_add(cursor)?;
         let aligned_absolute = absolute.checked_add(15)? & !15usize;
@@ -1667,6 +1702,54 @@ fn parse_hipc_request(
         return None;
     }
 
+    // HIPC's receive-list offset is measured from the descriptor end,
+    // before CMIF's 0x10-byte raw-data alignment adjustment.
+    let raw_end = cursor.checked_add(raw_total)?;
+    if raw_end > HIPC_MESSAGE_SIZE {
+        return None;
+    }
+    let receive_list_entry_count = match receive_list_type {
+        0 | 1 => 0,
+        2 => 1,
+        count @ 3..=13 => count.checked_sub(2)?,
+        _ => return None,
+    };
+    if is_tipc_tag && receive_list_type != 0 {
+        return None;
+    }
+
+    let receive_list_start = if receive_list_offset == 0 {
+        raw_end
+    } else {
+        receive_list_offset.checked_mul(4)?
+    };
+    if receive_list_start < raw_end {
+        return None;
+    }
+    let receive_list_bytes = receive_list_entry_count.checked_mul(8)?;
+    if receive_list_start > HIPC_MESSAGE_SIZE
+        || receive_list_bytes > HIPC_MESSAGE_SIZE - receive_list_start
+    {
+        return None;
+    }
+
+    let mut receive_list_entries =
+        [GuestIpcReceiveListEntry::default(); MAXIMUM_RECEIVE_LIST_ENTRIES];
+    for index in 0..receive_list_entry_count {
+        let offset = receive_list_start.checked_add(index.checked_mul(8)?)?;
+        let address_low = u64::from(read_u32(bytes, offset)?);
+        let packed = read_u32(bytes, offset.checked_add(4)?)?;
+        if packed & 0x0000_FF80 != 0 {
+            return None;
+        }
+        let address = address_low | (u64::from(packed & 0x7F) << 32);
+        let size = u64::from(packed >> 16);
+        if address == 0 || size == 0 || address.checked_add(size).is_none() {
+            return None;
+        }
+        receive_list_entries[index] = GuestIpcReceiveListEntry { address, size };
+    }
+
     let mut raw = [0u8; HIPC_MESSAGE_SIZE];
     raw[..raw_len].copy_from_slice(&bytes[raw_start..raw_start + raw_len]);
     Some(ParsedHipcMessage {
@@ -1674,6 +1757,11 @@ fn parse_hipc_request(
         raw,
         raw_len,
         has_pid,
+        process_id,
+        receive_list_type,
+        receive_list_offset,
+        receive_list_entries,
+        receive_list_entry_count,
         copy_handles,
         copy_count,
         move_handles,
@@ -1686,7 +1774,6 @@ fn parse_hipc_request(
         receive_count,
     })
 }
-
 #[cfg(test)]
 mod copy_handle_descriptor_tests {
     use super::*;
@@ -1741,6 +1828,11 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE + 4,
             has_pid: false,
+            process_id: None,
+            receive_list_type: 0,
+            receive_list_offset: 0,
+            receive_list_entries: [GuestIpcReceiveListEntry::default(); MAXIMUM_RECEIVE_LIST_ENTRIES],
+            receive_list_entry_count: 0,
             copy_handles: [CUR_PROCESS_HANDLE, original_handle, 0, 0],
             copy_count: 2,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -1808,6 +1900,11 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE,
             has_pid: false,
+            process_id: None,
+            receive_list_type: 0,
+            receive_list_offset: 0,
+            receive_list_entries: [GuestIpcReceiveListEntry::default(); MAXIMUM_RECEIVE_LIST_ENTRIES],
+            receive_list_entry_count: 0,
             copy_handles: [0; 4],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -1932,6 +2029,11 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: DOMAIN_HEADER_SIZE,
             has_pid: false,
+            process_id: None,
+            receive_list_type: 0,
+            receive_list_offset: 0,
+            receive_list_entries: [GuestIpcReceiveListEntry::default(); MAXIMUM_RECEIVE_LIST_ENTRIES],
+            receive_list_entry_count: 0,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -2174,30 +2276,42 @@ fn write_hipc_response(
     tls_address: u64,
     reply: &CmifReply,
 ) -> Result<(), HorizonIpcError> {
-    if reply.raw_len > HIPC_MESSAGE_SIZE - 16 {
-        return Err(HorizonIpcError::InvalidMessage);
-    }
     let mut response = [0u8; HIPC_MESSAGE_SIZE];
     let raw_padded = reply.raw_len.checked_add(3)
         .ok_or(HorizonIpcError::InvalidMessage)? & !3usize;
-    let data_words = (raw_padded + 16) / 4;
+    let has_output_handle = reply.output_handle.is_some();
+    let descriptor_end = if has_output_handle { 16usize } else { 8usize };
+    let raw_start = if reply.is_tipc {
+        descriptor_end
+    } else {
+        descriptor_end.checked_add(15)
+            .ok_or(HorizonIpcError::InvalidMessage)? & !15usize
+    };
+    let raw_total = raw_start.checked_sub(descriptor_end)
+        .and_then(|padding| padding.checked_add(raw_padded))
+        .ok_or(HorizonIpcError::InvalidMessage)?;
+    if raw_start > HIPC_MESSAGE_SIZE || reply.raw_len > HIPC_MESSAGE_SIZE - raw_start {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    let data_words = raw_total / 4;
     if data_words > 0x3FF {
         return Err(HorizonIpcError::InvalidMessage);
     }
-    let mut word1 = data_words as u32 | (2 << 10);
-    write_u32(&mut response, 0, HIPC_CMIF_RESPONSE as u32);
+
+    let mut word1 = data_words as u32;
+    write_u32(&mut response, 0, u32::from(reply.message_type));
     if let Some((handle, is_copy)) = reply.output_handle {
         word1 |= 1 << 31;
         write_u32(&mut response, 8, if is_copy { 1 << 1 } else { 1 << 5 });
         write_u32(&mut response, 12, handle);
     }
     write_u32(&mut response, 4, word1);
-    response[16..16 + reply.raw_len].copy_from_slice(&reply.raw[..reply.raw_len]);
+    response[raw_start..raw_start + reply.raw_len]
+        .copy_from_slice(&reply.raw[..reply.raw_len]);
     let memory = process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?;
     memory.write(tls_address, &response)?;
     Ok(())
 }
-
 fn npad_index_from_id(npad_id: u32) -> Option<usize> {
     match npad_id {
         0..=7 => Some(npad_id as usize), // Player1..Player8
