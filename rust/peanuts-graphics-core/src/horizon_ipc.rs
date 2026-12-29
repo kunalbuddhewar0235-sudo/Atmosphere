@@ -9,9 +9,10 @@
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
 //! Exchange descriptors are decoded and used for NvDrv Ioctl input/output.
-//! Receive-static-list descriptors are parsed and range-validated; response-side
-//! pointer copy-back is not yet implemented. Async IPC, domain input-object
-//! transfer, Ioctl3, and unsupported NvDrv device ioctls remain unsupported.
+//! Explicit receive-static lists are decoded and range-validated. NvDrv Ioctl
+//! and Ioctl2 handle CMIF auto-selected input/output buffers, including
+//! receive-static copy-back. Async IPC, domain input-object transfer, Ioctl3,
+//! and unsupported NvDrv device ioctls remain unsupported.
 //! Transfer-memory SVC 0x51/0x52 aliases are backed by shared Rust-owned pages.
 
 use crate::guest_handles::GuestHandleObject;
@@ -1008,7 +1009,8 @@ impl GuestIpcRuntime {
         let service = self.session_object_service(session_index, domain_object_id)?;
         if service != IpcServiceKind::NvDrv
             && (request.send_count != 0 || request.receive_count != 0
-                || request.exchange_count != 0
+                || request.exchange_count != 0 || request.receive_static_mode != 0
+                || request.receive_static_count != 0
                 || request.copy_count != 0 || request.move_count != 0)
         {
             return Err(HorizonIpcError::UnsupportedMessage);
@@ -1350,7 +1352,6 @@ impl GuestIpcRuntime {
                 if request.copy_count != 0 || request.move_count != 0 {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
-                validate_nvdrv_payload(payload, 8)?;
                 let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
                 let command = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
                 let direction = (command >> 30) & 0x3;
@@ -1358,29 +1359,22 @@ impl GuestIpcRuntime {
                 if command_size == 0 || command_size > MAXIMUM_NVDRV_IOCTL_BYTES {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
-                let input = if direction & 1 != 0 {
-                    read_nvdrv_ioctl_input(process, request, command_size)?
-                } else {
-                    if request.send_count != 0 || request.pointer_count != 0 {
-                        return Err(HorizonIpcError::UnsupportedMessage);
-                    }
-                    Vec::new()
-                };
-                let output_buffer = if direction & 2 != 0 {
-                    let buffer = select_nvdrv_output_buffer(request)?;
+                if request.pointer_count != 1 || request.send_count != 1
+                    || request.receive_count != 1 || request.receive_static_count != 1
+                    || request.receive_static_mode != 3 || request.exchange_count != 0
+                {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                let input_size = if direction & 1 != 0 { command_size } else { 0 };
+                let output_size = if direction & 2 != 0 { command_size } else { 0 };
+                validate_nvdrv_auto_buffer_payload(payload, 8, output_size)?;
+                let input = read_nvdrv_auto_input(
+                    process, request, 0, Some(input_size), MAXIMUM_NVDRV_IOCTL_BYTES,
+                )?;
+                let output_buffer = select_nvdrv_auto_output_buffer(request, output_size)?;
+                if let Some(buffer) = output_buffer {
                     validate_nvdrv_output_buffer(process, buffer, command_size)?;
-                    Some(buffer)
-                } else {
-                    let input_uses_exchange = direction & 1 != 0
-                        && request.pointer_count == 0 && request.send_count == 0
-                        && request.exchange_count == 1;
-                    if request.receive_count != 0
-                        || (request.exchange_count != 0 && !input_uses_exchange)
-                    {
-                        return Err(HorizonIpcError::UnsupportedMessage);
-                    }
-                    None
-                };
+                }
                 let reply = {
                     let mut memory = ProcessNvDrvMemoryApi::new(
                         process, gpu_memory_map, maxwell,
@@ -1498,25 +1492,35 @@ impl GuestIpcRuntime {
                 if request.copy_count != 0 || request.move_count != 0 {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
-                validate_nvdrv_payload(payload, 8)?;
-                if request.pointer_count != 0 || request.exchange_count != 0
+                if request.pointer_count != 2 || request.exchange_count != 0
                     || request.send_count != 2 || request.receive_count != 1
+                    || request.receive_static_count != 1 || request.receive_static_mode != 3
                 {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
                 let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
                 let command = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
-                let header = read_guest_mapped_buffer(
-                    process, request.send_buffers[0], 24,
+                let direction = (command >> 30) & 0x3;
+                let command_size = ((command >> 16) & 0x3FFF) as usize;
+                if command_size != 24 {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                let output_size = if direction & 2 != 0 { command_size } else { 0 };
+                let input_size = if direction & 1 != 0 { command_size } else { 0 };
+                validate_nvdrv_auto_buffer_payload(payload, 8, output_size)?;
+                let header = read_nvdrv_auto_input(
+                    process, request, 0, Some(input_size), MAXIMUM_NVDRV_IOCTL_BYTES,
                 )?;
                 if header.len() != 24 {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
-                let inline_input = read_guest_mapped_buffer(
-                    process, request.send_buffers[1], MAX_NVHOST_GPFIFO_INLINE_BYTES,
+                let inline_input = read_nvdrv_auto_input(
+                    process, request, 1, None, MAX_NVHOST_GPFIFO_INLINE_BYTES,
                 )?;
-                let output_buffer = select_nvdrv_output_buffer(request)?;
-                validate_nvdrv_output_buffer(process, output_buffer, 24)?;
+                let output_buffer = select_nvdrv_auto_output_buffer(request, output_size)?;
+                if let Some(buffer) = output_buffer {
+                    validate_nvdrv_output_buffer(process, buffer, 24)?;
+                }
                 let reply = {
                     let mut memory = ProcessNvDrvMemoryApi::new(
                         process, gpu_memory_map, maxwell,
@@ -1524,6 +1528,7 @@ impl GuestIpcRuntime {
                     self.nvdrv.ioctl2(fd, command, &header, &inline_input, &mut memory)
                 };
                 if !reply.output.is_empty() {
+                    let output_buffer = output_buffer.ok_or(HorizonIpcError::InvalidMessage)?;
                     if reply.output.len() > 24 || reply.output.len() as u64 > output_buffer.size {
                         return Err(HorizonIpcError::InvalidMessage);
                     }
@@ -1769,7 +1774,9 @@ fn parse_hipc_request(
     // encode the explicit entry count as (mode - 2).
     let receive_static_count = match receive_static_mode {
         0 | 1 => 0,
-        2 => 1,
+        // HIPC_AUTO_RECV_STATIC is 0xFF entries, not one entry. The fixed
+        // 0x100-byte IPC window cannot safely contain that unbounded list.
+        2 => return None,
         mode => mode.checked_sub(2)?,
     };
     if receive_static_count > MAXIMUM_RECEIVE_STATIC_BUFFERS {
@@ -1861,16 +1868,24 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
-    fn parser_decodes_auto_receive_static_as_one_entry_after_raw_data() {
+    fn parser_rejects_unbounded_auto_receive_static_sentinel() {
         let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
         write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
-        write_u32(&mut bytes, 4, (2 << 10) | 4); // Auto mode, 16 raw bytes.
-        write_u32(&mut bytes, 24, 0x50_000); // Receive-list address after raw words.
-        write_u32(&mut bytes, 28, 0x40 << 16); // Size 0x40, no high address bits.
+        write_u32(&mut bytes, 4, 2 << 10); // HIPC_AUTO_RECV_STATIC = 0xFF entries.
+        assert!(parse_hipc_request(0x1000, &bytes).is_none());
+    }
+
+    #[test]
+    fn parser_decodes_one_explicit_receive_static_entry_from_mode_three() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut bytes, 4, 3 << 10); // Mode 3 encodes one entry.
+        write_u32(&mut bytes, 8, 0x50_000);
+        write_u32(&mut bytes, 12, 0x40 << 16);
 
         let parsed = parse_hipc_request(0x1000, &bytes)
-            .expect("auto receive-static mode has one physical entry");
-        assert_eq!(parsed.receive_static_mode, 2);
+            .expect("mode 3 encodes one receive-static entry");
+        assert_eq!(parsed.receive_static_mode, 3);
         assert_eq!(parsed.receive_static_count, 1);
         assert_eq!(parsed.receive_static_buffers[0].address, 0x50_000);
         assert_eq!(parsed.receive_static_buffers[0].size, 0x40);
@@ -2103,11 +2118,9 @@ mod copy_handle_descriptor_tests {
         };
         assert!(validate_receive_static_buffers(&process, &request).is_ok());
 
+        // HIPC send-static inputs and receive-static outputs may coexist.
         request.pointer_count = 1;
-        assert!(matches!(
-            validate_receive_static_buffers(&process, &request),
-            Err(HorizonIpcError::UnsupportedMessage),
-        ));
+        assert!(validate_receive_static_buffers(&process, &request).is_ok());
         request.pointer_count = 0;
         request.receive_static_buffers[0].address = 0x50_000;
         assert!(matches!(
@@ -2166,6 +2179,99 @@ mod copy_handle_descriptor_tests {
         let mut actual = [0u8; 4];
         process.address_space().unwrap().read(0x40_000, &mut actual).unwrap();
         assert_eq!(actual, [9, 8, 7, 6]);
+    }
+
+    #[test]
+    fn nvdrv_auto_input_and_output_support_static_and_mapped_forms() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+
+        let initial = [1u8, 2, 3, 4];
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, Some(&initial)).unwrap();
+        memory.map(0x50_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE + 12,
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 1,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 1,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 1,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
+            receive_static_mode: 3,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 1,
+        };
+
+        request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: 0x40_000, size: 4,
+        };
+        assert_eq!(
+            read_nvdrv_auto_input(&process, &request, 0, Some(4), 64).unwrap(),
+            initial,
+        );
+
+        request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: 0, size: 0,
+        };
+        request.send_buffers[0] = GuestIpcMappedBuffer {
+            address: 0x40_000, size: 4,
+        };
+        assert_eq!(
+            read_nvdrv_auto_input(&process, &request, 0, Some(4), 64).unwrap(),
+            initial,
+        );
+
+        request.send_buffers[0] = GuestIpcMappedBuffer::default();
+        request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: 0x50_000, size: 4,
+        };
+        let static_output = select_nvdrv_auto_output_buffer(&request, 4).unwrap().unwrap();
+        write_nvdrv_output(&mut process, static_output, &[9, 8, 7, 6]).unwrap();
+
+        request.receive_static_buffers[0] = GuestIpcReceiveStatic::default();
+        request.receive_buffers[0] = GuestIpcMappedBuffer {
+            address: 0x50_100, size: 4,
+        };
+        let mapped_output = select_nvdrv_auto_output_buffer(&request, 4).unwrap().unwrap();
+        write_nvdrv_output(&mut process, mapped_output, &[5, 4, 3, 2]).unwrap();
+
+        let mut actual_static = [0u8; 4];
+        let mut actual_mapped = [0u8; 4];
+        process.address_space().unwrap().read(0x50_000, &mut actual_static).unwrap();
+        process.address_space().unwrap().read(0x50_100, &mut actual_mapped).unwrap();
+        assert_eq!(actual_static, [9, 8, 7, 6]);
+        assert_eq!(actual_mapped, [5, 4, 3, 2]);
+    }
+
+    #[test]
+    fn nvdrv_auto_buffer_payload_validates_output_size_table() {
+        assert!(validate_nvdrv_auto_buffer_payload(
+            &[1, 2, 3, 4, 5, 6, 7, 8, 4, 0, 0, 0], 8, 4,
+        ).is_ok());
+        assert!(matches!(
+            validate_nvdrv_auto_buffer_payload(
+                &[1, 2, 3, 4, 5, 6, 7, 8, 3, 0, 0, 0], 8, 4,
+            ),
+            Err(HorizonIpcError::InvalidMessage),
+        ));
+        assert!(matches!(
+            validate_nvdrv_auto_buffer_payload(
+                &[1, 2, 3, 4, 5, 6, 7, 8, 4, 0, 1, 0], 8, 4,
+            ),
+            Err(HorizonIpcError::InvalidMessage),
+        ));
     }
 
     #[test]
@@ -2490,9 +2596,6 @@ fn validate_receive_static_buffers(
     process: &GuestProcessSession,
     request: &ParsedHipcMessage,
 ) -> Result<(), HorizonIpcError> {
-    if request.pointer_count != 0 && request.receive_static_mode != 0 {
-        return Err(HorizonIpcError::UnsupportedMessage);
-    }
     if request.receive_static_count == 0 {
         return Ok(());
     }
@@ -2561,6 +2664,23 @@ fn normalize_nvdrv_path(mut path: Vec<u8>) -> Result<Vec<u8>, HorizonIpcError> {
     Ok(path)
 }
 
+fn validate_nvdrv_auto_buffer_payload(
+    payload: &[u8],
+    fixed_payload_size: usize,
+    expected_output_size: usize,
+) -> Result<(), HorizonIpcError> {
+    let size_offset = fixed_payload_size;
+    let padding_offset = size_offset.checked_add(2).ok_or(HorizonIpcError::InvalidMessage)?;
+    let actual_output_size = usize::from(read_u16(payload, size_offset)
+        .ok_or(HorizonIpcError::InvalidMessage)?);
+    if actual_output_size != expected_output_size
+        || payload.get(padding_offset..).is_none_or(|padding| padding.iter().any(|byte| *byte != 0))
+    {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    Ok(())
+}
+
 fn validate_nvdrv_payload(payload: &[u8], expected_size: usize)
     -> Result<(), HorizonIpcError> {
     if payload.len() < expected_size || payload[expected_size..].iter().any(|byte| *byte != 0) {
@@ -2604,6 +2724,96 @@ fn read_nvdrv_ioctl_input(
         );
     }
     Err(HorizonIpcError::UnsupportedMessage)
+}
+
+fn read_nvdrv_auto_input(
+    process: &GuestProcessSession,
+    request: &ParsedHipcMessage,
+    index: usize,
+    expected_size: Option<usize>,
+    maximum_size: usize,
+) -> Result<Vec<u8>, HorizonIpcError> {
+    if index >= request.pointer_count || index >= request.send_count
+        || maximum_size == 0
+    {
+        return Err(HorizonIpcError::UnsupportedMessage);
+    }
+    let pointer = request.pointer_buffers[index];
+    let mapped = request.send_buffers[index];
+    if pointer.index != index as u32 {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+
+    let pointer_length = usize::try_from(pointer.size)
+        .map_err(|_| HorizonIpcError::InvalidPointer)?;
+    let mapped_length = usize::try_from(mapped.size)
+        .map_err(|_| HorizonIpcError::InvalidPointer)?;
+    let selected = if pointer_length != 0 {
+        if pointer.address == 0 || mapped.address != 0 || mapped_length != 0 {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        GuestIpcMappedBuffer { address: pointer.address, size: pointer.size }
+    } else if mapped_length != 0 {
+        if pointer.address != 0 || mapped.address == 0 {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        mapped
+    } else {
+        if pointer.address != 0 || mapped.address != 0 {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        if expected_size.is_some_and(|size| size != 0) {
+            return Err(HorizonIpcError::InvalidPointer);
+        }
+        return Ok(Vec::new());
+    };
+
+    let length = usize::try_from(selected.size).map_err(|_| HorizonIpcError::InvalidPointer)?;
+    if length == 0 || length > maximum_size
+        || expected_size.is_some_and(|size| size != length)
+    {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    read_guest_mapped_buffer(process, selected, maximum_size)
+}
+
+fn select_nvdrv_auto_output_buffer(
+    request: &ParsedHipcMessage,
+    expected_size: usize,
+) -> Result<Option<GuestIpcMappedBuffer>, HorizonIpcError> {
+    if request.receive_count != 1 || request.receive_static_count != 1
+        || request.exchange_count != 0
+    {
+        return Err(HorizonIpcError::UnsupportedMessage);
+    }
+    let static_buffer = request.receive_static_buffers[0];
+    let mapped_buffer = request.receive_buffers[0];
+    let static_empty = static_buffer.address == 0 && static_buffer.size == 0;
+    let mapped_empty = mapped_buffer.address == 0 && mapped_buffer.size == 0;
+
+    if expected_size == 0 {
+        if !static_empty || !mapped_empty {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        return Ok(None);
+    }
+    if static_buffer.size != 0 {
+        if mapped_empty && static_buffer.address != 0
+            && static_buffer.size == expected_size as u64
+        {
+            return Ok(Some(GuestIpcMappedBuffer {
+                address: static_buffer.address,
+                size: static_buffer.size,
+            }));
+        }
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    if static_empty && mapped_buffer.address != 0
+        && mapped_buffer.size == expected_size as u64
+    {
+        return Ok(Some(mapped_buffer));
+    }
+    Err(HorizonIpcError::InvalidMessage)
 }
 
 fn select_nvdrv_output_buffer(
@@ -2755,6 +2965,11 @@ fn npad_index_from_id(npad_id: u32) -> Option<usize> {
         32 => Some(8),                   // Handheld
         _ => None,
     }
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    Some(u16::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
