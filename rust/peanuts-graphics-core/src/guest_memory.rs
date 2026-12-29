@@ -111,6 +111,8 @@ pub const THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET: usize = 0x110;
 pub const THREAD_LOCAL_REGIONS_PER_PAGE: usize = PAGE_SIZE / THREAD_LOCAL_REGION_SIZE;
 pub const THREAD_LOCAL_ARENA_TOP: u64 = 0x0000_007F_FF00_0000;
 pub const THREAD_LOCAL_ARENA_FLOOR: u64 = 0x0000_0070_0000_0000;
+const IPC_STAGING_ARENA_TOP: u64 = 0x0000_006F_FF00_0000;
+const IPC_STAGING_ARENA_FLOOR: u64 = 0x0000_0060_0000_0000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Permissions {
@@ -120,6 +122,7 @@ pub struct Permissions {
 }
 impl Permissions {
     pub const READ: Self = Self { read: true, write: false, execute: false };
+    pub const WRITE: Self = Self { read: false, write: true, execute: false };
     pub const READ_WRITE: Self = Self { read: true, write: true, execute: false };
     pub const READ_EXECUTE: Self = Self { read: true, write: false, execute: true };
 }
@@ -182,6 +185,7 @@ struct Region {
     /// Direct-indexed slots keep sparse backing metadata compact and cache-friendly.
     pages: Vec<GuestBackingSlot>,
     shared_alias: bool,
+    ipc_staging: bool,
     write_version: u64,
 }
 
@@ -292,6 +296,7 @@ impl GuestMemory {
                 memory_attributes: try_clone_vec(&region.memory_attributes)?,
                 pages,
                 shared_alias: region.shared_alias,
+                ipc_staging: region.ipc_staging,
                 write_version: region.write_version,
             });
         }
@@ -520,7 +525,7 @@ impl GuestMemory {
             end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(), memory_attributes, pages,
-            shared_alias: false, write_version: 1,
+            shared_alias: false, ipc_staging: false, write_version: 1,
         });
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
@@ -615,11 +620,104 @@ impl GuestMemory {
             memory_attributes,
             pages,
             shared_alias: true,
+            ipc_staging: false,
             write_version: initial_revision.max(1),
         });
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
+    }
+
+    /// Allocate a bounded guest-visible scratch mapping for synchronous IPC.
+    ///
+    /// The requested data pointer keeps the source pointer's page offset, while
+    /// the backing region is placed in a dedicated high-address arena. Input
+    /// bytes are copied before the request is published; output bytes can be
+    /// read back until the corresponding IPC reply is committed.
+    pub fn map_ipc_staging_buffer(
+        &mut self,
+        source_address: u64,
+        size: usize,
+        permissions: Permissions,
+        initial: &[u8],
+    ) -> Result<(u64, GuestMemoryRegionIdentity, usize), MemoryError> {
+        if source_address == 0 || size == 0
+            || (!permissions.read && !permissions.write)
+            || initial.len() > size
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let source_offset = usize::try_from(source_address % PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let extent = source_offset.checked_add(size)
+            .ok_or(MemoryError::AddressOverflow)?;
+        let rounded_size = extent.checked_add(PAGE_SIZE - 1)
+            .ok_or(MemoryError::AddressOverflow)? & !(PAGE_SIZE - 1);
+        let base = self.find_ipc_staging_base(rounded_size)?;
+        self.map_with_data(
+            base,
+            rounded_size,
+            permissions,
+            source_offset,
+            (!initial.is_empty()).then_some(initial),
+        )?;
+        let identity = self.mapped_region_identity(base, rounded_size)?;
+        if let Some(region) = self.regions.get_mut(&base) {
+            region.ipc_staging = true;
+        } else {
+            return Err(MemoryError::MissingMapping);
+        }
+        let address = base.checked_add(source_offset as u64)
+            .ok_or(MemoryError::AddressOverflow)?;
+        Ok((address, identity, rounded_size))
+    }
+
+    /// Remove only an IPC staging region whose mapping identity still matches
+    /// the lease returned by map_ipc_staging_buffer.
+    pub fn unmap_ipc_staging_buffer(
+        &mut self,
+        expected: GuestMemoryRegionIdentity,
+        size: usize,
+    ) -> Result<(), MemoryError> {
+        let region = self.regions.get(&expected.base).ok_or(MemoryError::MissingMapping)?;
+        if region.mapping_generation != expected.generation
+            || !region.ipc_staging
+            || region.size != size
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        self.unmap(expected.base)
+    }
+
+    fn find_ipc_staging_base(&self, size: usize) -> Result<u64, MemoryError> {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let size = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let mut end = IPC_STAGING_ARENA_TOP;
+        loop {
+            let Some(base) = end.checked_sub(size) else {
+                return Err(MemoryError::BudgetExceeded);
+            };
+            if base < IPC_STAGING_ARENA_FLOOR {
+                return Err(MemoryError::BudgetExceeded);
+            }
+            let candidate_end = base.checked_add(size)
+                .ok_or(MemoryError::AddressOverflow)?;
+            if let Some((&prior_base, prior)) = self.regions.range(..=base).next_back() {
+                if prior.end > base {
+                    end = prior_base;
+                    continue;
+                }
+            }
+            if let Some((&next_base, _)) = self.regions.range(base..).next() {
+                if next_base < candidate_end {
+                    end = next_base;
+                    continue;
+                }
+            }
+            return Ok(base);
+        }
     }
 
     /// Apply Horizon SVC 0x03 memory-attribute changes to page-aligned
