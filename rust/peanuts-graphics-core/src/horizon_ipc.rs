@@ -1438,9 +1438,12 @@ impl GuestIpcRuntime {
         &mut self,
         process: &GuestProcessSession,
         thread_id: u64,
-        context: &GuestSvcContext,
+        session_handle_raw: u64,
+        message_buffer_address: u64,
+        message_buffer_size_raw: u64,
+        user_buffer: bool,
     ) -> Option<Result<(), GuestSyncSvcResult>> {
-        let handle = match u32::try_from(context.x[0]) {
+        let handle = match u32::try_from(session_handle_raw) {
             Ok(handle) => handle,
             Err(_) => return Some(Err(GuestSyncSvcResult::InvalidHandle)),
         };
@@ -1464,18 +1467,34 @@ impl GuestIpcRuntime {
         let Some(thread) = process.thread(thread_id) else {
             return Some(Err(GuestSyncSvcResult::InvalidState));
         };
-        let Some(tls_address) = process.thread_local_region(thread_id)
-            .and_then(|address| address.checked_add(TLS_IPC_BUFFER_OFFSET))
-        else {
-            return Some(Err(GuestSyncSvcResult::InvalidState));
+        let message_buffer_size = match usize::try_from(message_buffer_size_raw) {
+            Ok(size) => size,
+            Err(_) => return Some(Err(GuestSyncSvcResult::OutOfRange)),
         };
-        let mut request = [0u8; HIPC_MESSAGE_SIZE];
-        if process.address_space().is_none_or(|memory| {
-            memory.read(tls_address, &mut request).is_err()
-        }) {
+        if message_buffer_address == 0
+            || message_buffer_size_raw == 0
+            || message_buffer_size < HIPC_MESSAGE_SIZE
+            || message_buffer_address.checked_add(message_buffer_size_raw).is_none()
+            || (user_buffer && (
+                message_buffer_address % PAGE_SIZE as u64 != 0
+                    || message_buffer_size_raw % PAGE_SIZE as u64 != 0
+            ))
+        {
             return Some(Err(GuestSyncSvcResult::InvalidPointer));
         }
-        let Some(parsed) = parse_hipc_request(tls_address, &request) else {
+        let Some(memory) = process.address_space() else {
+            return Some(Err(GuestSyncSvcResult::InvalidState));
+        };
+        if !memory.validate_read(message_buffer_address, message_buffer_size)
+            || !memory.validate_write(message_buffer_address, message_buffer_size)
+        {
+            return Some(Err(GuestSyncSvcResult::InvalidPointer));
+        }
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        if memory.read(message_buffer_address, &mut request).is_err() {
+            return Some(Err(GuestSyncSvcResult::InvalidPointer));
+        }
+        let Some(parsed) = parse_hipc_request(message_buffer_address, &request) else {
             return Some(Err(GuestSyncSvcResult::InvalidState));
         };
         if matches!(parsed.message_type, HIPC_CMIF_CLOSE_SESSION | HIPC_TIPC_CLOSE) {
@@ -1491,11 +1510,11 @@ impl GuestIpcRuntime {
             Ok(transfers) => transfers,
             Err(error) => return Some(Err(error)),
         };
-        let client_message_buffer_identity = match process.address_space()
-            .and_then(|memory| memory.mapped_region_identity(tls_address, HIPC_MESSAGE_SIZE).ok())
+        let client_message_buffer_identity = match memory
+            .mapped_region_identity(message_buffer_address, message_buffer_size)
         {
-            Some(identity) => identity,
-            None => return Some(Err(GuestSyncSvcResult::InvalidPointer)),
+            Ok(identity) => identity,
+            Err(_) => return Some(Err(GuestSyncSvcResult::InvalidPointer)),
         };
 
         let client_process_id = process.address_space_owner_process_id();
@@ -1542,7 +1561,8 @@ impl GuestIpcRuntime {
             client_session_object_id: session.object_id,
             client_thread_id: thread_id,
             client_thread_incarnation: thread.incarnation,
-            client_message_buffer_address: tls_address,
+            client_message_buffer_address: message_buffer_address,
+            client_message_buffer_size: message_buffer_size,
             client_message_buffer_identity,
             request,
             reply: None,
