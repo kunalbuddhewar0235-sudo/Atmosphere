@@ -362,7 +362,7 @@ impl GuestSyncRuntime {
         let (process_id, process_generation) = process
             .handle_table()
             .get_process(handle)
-            .map_err(Self::map_process_error)?;
+            .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
         let index = self.process_wait_object_index(process_id, process_generation)
             .ok_or(GuestSyncSvcResult::InvalidHandle)?;
         let object = &self.process_wait_objects[index];
@@ -2448,7 +2448,7 @@ mod tests {
         let mut receiver_runtime = GuestSyncRuntime::new();
         let imported = receiver_runtime.import_process_wait_handles(
             &mut receiver,
-            &[transfer.clone(), transfer],
+            &[transfer.clone(), transfer.clone()],
         ).unwrap();
         assert_eq!(imported.len(), 2);
         assert_ne!(imported[0], imported[1]);
