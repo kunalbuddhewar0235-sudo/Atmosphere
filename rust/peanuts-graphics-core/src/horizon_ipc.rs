@@ -1653,6 +1653,7 @@ impl GuestIpcRuntime {
         let mut move_handles = [0u32; MAXIMUM_MOVE_HANDLES];
         let mut copy_count = 0usize;
         let mut move_count = 0usize;
+        let mut descriptor_end = 8usize;
         if has_handle_descriptor {
             let header = read_u32(&reply, 8).ok_or(GuestSyncSvcResult::InvalidState)?;
             let has_pid = (header & 1) != 0;
@@ -1675,6 +1676,21 @@ impl GuestIpcRuntime {
                 offset = offset.checked_add(4).ok_or(GuestSyncSvcResult::InvalidState)?;
             }
             if offset > HIPC_MESSAGE_SIZE {
+                return Err(GuestSyncSvcResult::InvalidState);
+            }
+            descriptor_end = offset;
+        }
+        if receive_static_mode == 2 {
+            let raw_size = raw_words.checked_mul(4)
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            let receive_static_offset = descriptor_end.checked_add(raw_size)
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            let receive_static = parse_hipc_receive_static(&reply, receive_static_offset)
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            // The registered-session reply path currently supports only the
+            // empty single-entry ReceiveList form. Nonempty return-list data
+            // requires PointerData response translation and remains fail-closed.
+            if receive_static.address != 0 || receive_static.size != 0 {
                 return Err(GuestSyncSvcResult::InvalidState);
             }
         }
@@ -4283,14 +4299,12 @@ fn parse_hipc_request(
         return None;
     }
 
-    // ReceiveListData follows the complete raw-data word area. Mode 1 is
-    // inline, mode 2 is automatic (one physical entry), and modes 3..15
-    // encode the explicit entry count as (mode - 2).
+    // ReceiveListData follows the complete raw-data word area. Mode 1 uses
+    // inline data and has no descriptor. Mode 2 describes exactly one
+    // ReceiveListData entry; modes 3..15 encode (mode - 2) entries.
     let receive_static_count = match receive_static_mode {
         0 | 1 => 0,
-        // HIPC_AUTO_RECV_STATIC is 0xFF entries, not one entry. The fixed
-        // 0x100-byte IPC window cannot safely contain that unbounded list.
-        2 => return None,
+        2 => 1,
         mode => mode.checked_sub(2)?,
     };
     if receive_static_count > MAXIMUM_RECEIVE_STATIC_BUFFERS {
@@ -5021,11 +5035,29 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
-    fn parser_rejects_unbounded_auto_receive_static_sentinel() {
+    fn parser_decodes_single_receive_static_entry_from_mode_two() {
         let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
         write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
-        write_u32(&mut bytes, 4, 2 << 10); // HIPC_AUTO_RECV_STATIC = 0xFF entries.
-        assert!(parse_hipc_request(0x1000, &bytes).is_none());
+        write_u32(&mut bytes, 4, (2 << 10) | 4);
+        // Four raw words end at byte 24; ReceiveListCount=2 encodes one entry.
+        write_u32(&mut bytes, 24, 0x50_000);
+        write_u32(&mut bytes, 28, 0x40 << 16);
+
+        let parsed = parse_hipc_request(0x1000, &bytes)
+            .expect("ReceiveListCount=2 encodes one ReceiveListData entry");
+        assert_eq!(parsed.receive_static_mode, 2);
+        assert_eq!(parsed.receive_static_count, 1);
+        assert_eq!(parsed.receive_static_buffers[0].address, 0x50_000);
+        assert_eq!(parsed.receive_static_buffers[0].size, 0x40);
+
+        assert_eq!(
+            hipc_descriptor_address_offset(
+                &bytes,
+                GuestIpcBufferDescriptorKind::ReceiveStatic,
+                0,
+            ),
+            Some(24),
+        );
     }
 
     #[test]
@@ -6516,7 +6548,7 @@ fn hipc_descriptor_address_offset(
         GuestIpcBufferDescriptorKind::ReceiveStatic => {
             let count = match receive_static_mode {
                 0 | 1 => 0,
-                2 => return None,
+                2 => 1,
                 mode => mode.checked_sub(2)?,
             };
             if index >= count { return None; }
