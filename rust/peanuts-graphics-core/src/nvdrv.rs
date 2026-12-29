@@ -1129,15 +1129,12 @@ impl NvHostGpuDevice {
 
     fn set_error_notifier(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 24)?;
-        // Switch ignores the offset and size fields instead of dereferencing
-        // a user pointer. Retain only the enable word; require the reserved
-        // tail to be zero so malformed ABI payloads fail closed.
-        let enabled = read_u32(input, 16)?;
-        let reserved = read_u32(input, 20)?;
-        if reserved != 0 {
-            return Err(NvDrvError::InvalidPadding);
-        }
-        self.error_notifier_enabled = enabled != 0;
+        // Switch ignores the offset, size, and reserved fields. The third
+        // word is the notifier memory token: non-zero initializes the
+        // notifier and zero disables it. The supplied address is not
+        // dereferenced by this ioctl.
+        let notifier_memory = read_u32(input, 16)?;
+        self.error_notifier_enabled = notifier_memory != 0;
         Ok(input.to_vec())
     }
 
@@ -2882,14 +2879,16 @@ mod transfer_memory_initialization_tests {
         );
         assert!(!manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().error_notifier_enabled);
 
+        // Switch documents the reserved word as ignored.
         write_u32(&mut notifier, 20, 1).unwrap();
         assert_eq!(
             manager.ioctl(
                 gpu_fd, NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER, &notifier,
                 &mut memory_api,
             ).result,
-            NvResultCode::BadValue,
+            NvResultCode::Success,
         );
+        assert!(!manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().error_notifier_enabled);
         let get_syncpoint = [0u8; 8];
         let syncpoint_reply = manager.ioctl(
             gpu_fd, NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT, &get_syncpoint, &mut memory_api,
