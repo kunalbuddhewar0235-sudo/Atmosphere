@@ -2007,7 +2007,7 @@ impl GuestIpcRuntime {
             moved_handles[moved_count] = transfer.source_handle;
             moved_count += 1;
         }
-        let close_result = sync_runtime.close_event_handles_batch(
+        let close_result = sync_runtime.close_ipc_handles_batch(
             process, &moved_handles[..moved_count],
         );
         if close_result != GuestSyncSvcResult::Success {
