@@ -319,7 +319,7 @@ fn try_clone_vec<T: Copy>(source: &[T]) -> Result<Vec<T>, MemoryError> {
 }
 
 fn try_clone_backing_page_with(
-    source: &GuestBackingPage,
+    source: &[u8; PAGE_SIZE],
     allocate: impl FnOnce(Layout) -> *mut u8,
 ) -> Result<GuestBackingPage, MemoryError> {
     let layout = Layout::new::<[u8; PAGE_SIZE]>();
