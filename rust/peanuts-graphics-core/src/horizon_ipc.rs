@@ -10204,7 +10204,7 @@ mod registered_service_request_reply_tests {
         // exact registered user-event slot.
         let mut query_payload = [0u8; 8];
         write_u32(&mut query_payload, 0, ctrl_fd);
-        write_u32(&mut query_payload, 4, EVENT_ID);
+        write_u32(&mut query_payload, 4, 0x1000_0000 | EVENT_ID);
         let query_request = cmif_request(4, &query_payload);
         runtime.dispatch_nvdrv_cmif(
             &mut process, &query_request, 4, &query_payload, &mut sync_runtime,
@@ -10231,6 +10231,60 @@ mod registered_service_request_reply_tests {
             &mut output_handle,
         ).unwrap();
         assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert!(sync_runtime.export_event_handle(&process, event_handle)
+            .unwrap().signaled.load(Ordering::Acquire));
+
+        // EVENT_WAIT_ASYNC re-arms this registered slot for a specific
+        // syncpoint threshold. It must clear the old signal and only signal
+        // the QueryEvent kernel handle when the threshold really completes.
+        assert_eq!(
+            sync_runtime.clear_event(&process, event_handle),
+            GuestSyncSvcResult::Success,
+        );
+        let mut wait_bytes = [0u8; 16];
+        write_u32(&mut wait_bytes, 0, 2);
+        write_u32(&mut wait_bytes, 4, 1);
+        write_u32(&mut wait_bytes, 8, u32::MAX);
+        write_u32(&mut wait_bytes, 12, EVENT_ID);
+        process.address_space_mut().unwrap().write(INPUT_ADDRESS, &wait_bytes).unwrap();
+
+        let mut wait_payload = [0u8; 12];
+        write_u32(&mut wait_payload, 0, ctrl_fd);
+        write_u32(
+            &mut wait_payload, 4,
+            crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC,
+        );
+        write_u16(&mut wait_payload, 8, 16);
+        let mut wait_request = cmif_request(1, &wait_payload);
+        wait_request.pointer_count = 1;
+        wait_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: INPUT_ADDRESS, size: 16,
+        };
+        wait_request.send_count = 1;
+        wait_request.receive_count = 1;
+        wait_request.receive_static_count = 1;
+        wait_request.receive_static_mode = 3;
+        wait_request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: OUTPUT_ADDRESS, size: 16,
+        };
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &wait_request, 1, &wait_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert_eq!(runtime.nvdrv.ctrl_user_event_state(ctrl_fd, EVENT_ID), Some(false));
+        assert!(!sync_runtime.export_event_handle(&process, event_handle)
+            .unwrap().signaled.load(Ordering::Acquire));
+
+        runtime.nvdrv.syncpoints.reserve_increment(2, 0xABCD).unwrap();
+        let retired = runtime.nvdrv_complete_gpu_submission(
+            &mut process, &mut sync_runtime, 0xABCD,
+        ).unwrap();
+        assert_eq!(retired, vec![crate::nvhost_syncpoint::NvHostFence {
+            id: 2, value: 1,
+        }]);
+        assert_eq!(runtime.nvdrv.ctrl_user_event_state(ctrl_fd, EVENT_ID), Some(true));
         assert!(sync_runtime.export_event_handle(&process, event_handle)
             .unwrap().signaled.load(Ordering::Acquire));
 
