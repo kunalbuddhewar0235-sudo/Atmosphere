@@ -1066,6 +1066,7 @@ impl GuestIpcRuntime {
             }
             *owned = None;
         }
+        self.imported_shared_memories.clear();
         for slot in &mut self.sessions {
             if let Some(session) = slot {
                 if let Some(port_object_id) = session.registered_service_port_object_id {
@@ -1428,6 +1429,7 @@ impl GuestIpcRuntime {
     ) {
         self.prune_orphaned_sessions(process);
         self.prune_orphaned_sm_services(process);
+        self.prune_orphaned_shared_memories(process);
         for event in &mut self.npad_style_update_events {
             let Some((write_handle, read_handle)) = *event else { continue; };
             if process.handle_object(read_handle).is_err() {
@@ -4505,7 +4507,7 @@ impl GuestIpcRuntime {
         let GuestHandleObject::SharedMemory { object_id } = object else {
             return GuestSyncSvcResult::InvalidHandle as u32;
         };
-        if object_id == 0 || object_id != self.hid_shared_memory_object_id {
+        if object_id == 0 {
             return GuestSyncSvcResult::InvalidHandle as u32;
         }
         let address = context.x[1];
@@ -4523,8 +4525,16 @@ impl GuestIpcRuntime {
         if size != HID_SHARED_MEMORY_SIZE || size % PAGE_SIZE != 0 {
             return ((101 << 9) | 1) as u32;
         }
-        let Some(shared) = self.hid_shared_memory.as_mut() else {
-            return GuestSyncSvcResult::InvalidHandle as u32;
+        let shared = match self.hid_shared_memory.as_mut()
+            .filter(|shared| shared.object_id() == object_id)
+        {
+            Some(shared) => shared,
+            None => match self.imported_shared_memories.iter_mut()
+                .find(|shared| shared.object_id() == object_id)
+            {
+                Some(shared) => shared,
+                None => return GuestSyncSvcResult::InvalidHandle as u32,
+            },
         };
         let Some(memory) = process.address_space_mut() else {
             return GuestSyncSvcResult::InvalidState as u32;
@@ -4554,7 +4564,7 @@ impl GuestIpcRuntime {
         let GuestHandleObject::SharedMemory { object_id } = object else {
             return GuestSyncSvcResult::InvalidHandle as u32;
         };
-        if object_id == 0 || object_id != self.hid_shared_memory_object_id {
+        if object_id == 0 {
             return GuestSyncSvcResult::InvalidHandle as u32;
         }
         let address = context.x[1];
@@ -4568,8 +4578,16 @@ impl GuestIpcRuntime {
         if size != HID_SHARED_MEMORY_SIZE || size % PAGE_SIZE != 0 {
             return ((101 << 9) | 1) as u32;
         }
-        let Some(shared) = self.hid_shared_memory.as_mut() else {
-            return GuestSyncSvcResult::InvalidHandle as u32;
+        let shared = match self.hid_shared_memory.as_mut()
+            .filter(|shared| shared.object_id() == object_id)
+        {
+            Some(shared) => shared,
+            None => match self.imported_shared_memories.iter_mut()
+                .find(|shared| shared.object_id() == object_id)
+            {
+                Some(shared) => shared,
+                None => return GuestSyncSvcResult::InvalidHandle as u32,
+            },
         };
         let Some(memory) = process.address_space_mut() else {
             return GuestSyncSvcResult::InvalidState as u32;
@@ -5121,16 +5139,18 @@ mod copy_handle_descriptor_tests {
         write_u32(&mut transfer_request, 12, port_handle);
         let owner_sync_runtime = GuestSyncRuntime::new();
         let mut worker_sync_runtime = GuestSyncRuntime::new();
+        let mut worker_ipc_runtime = GuestIpcRuntime::new();
         let transfers = capture_ipc_handle_values(
-            &owner_process, &owner_sync_runtime, &[port_handle], &[],
+            &owner_runtime, &owner_process, &owner_sync_runtime, &[port_handle], &[],
         ).unwrap();
         assert!(matches!(
             capture_ipc_handle_values(
-                &owner_process, &owner_sync_runtime, &[], &[port_handle],
+                &owner_runtime, &owner_process, &owner_sync_runtime, &[], &[port_handle],
             ),
             Err(GuestSyncSvcResult::InvalidHandle),
         ));
         let imported_handles = import_ipc_handle_transfers(
+            &mut worker_ipc_runtime,
             &mut worker_process,
             Some(&mut worker_sync_runtime),
             &mut transfer_request,
