@@ -733,21 +733,26 @@ impl GuestIpcRuntime {
             return;
         }
         let mut registry = sm_service_registry_lock();
-        let Some(slot) = registry.connections.iter_mut()
-            .find(|slot| slot.is_some_and(|entry| entry.connection_id == connection_id))
-        else {
+        let Some(index) = registry.connections.iter().position(|slot| {
+            slot.is_some_and(|entry| entry.connection_id == connection_id)
+        }) else {
             return;
         };
-        let Some(mut connection) = *slot else { return; };
+        let Some(mut connection) = registry.connections[index] else { return; };
         if server_side {
             connection.server_open = false;
         } else {
             connection.client_open = false;
         }
         if !connection.client_open && !connection.server_open {
-            *slot = None;
+            registry.connections[index] = None;
+            for message in &mut registry.messages {
+                if message.is_some_and(|message| message.connection_id == connection_id) {
+                    *message = None;
+                }
+            }
         } else {
-            *slot = Some(connection);
+            registry.connections[index] = Some(connection);
         }
     }
 
@@ -756,15 +761,22 @@ impl GuestIpcRuntime {
             return;
         }
         let mut registry = sm_service_registry_lock();
-        for slot in &mut registry.connections {
-            let Some(mut connection) = *slot else { continue; };
-            if connection.port_object_id == port_object_id {
-                connection.server_open = false;
-                if !connection.client_open {
-                    *slot = None;
-                } else {
-                    *slot = Some(connection);
+        for index in 0..registry.connections.len() {
+            let Some(mut connection) = registry.connections[index] else { continue; };
+            if connection.port_object_id != port_object_id {
+                continue;
+            }
+            connection.server_open = false;
+            if !connection.client_open {
+                let connection_id = connection.connection_id;
+                registry.connections[index] = None;
+                for message in &mut registry.messages {
+                    if message.is_some_and(|message| message.connection_id == connection_id) {
+                        *message = None;
+                    }
                 }
+            } else {
+                registry.connections[index] = Some(connection);
             }
         }
     }
@@ -774,17 +786,24 @@ impl GuestIpcRuntime {
             return;
         }
         let mut registry = sm_service_registry_lock();
-        for slot in &mut registry.connections {
-            let Some(mut connection) = *slot else { continue; };
-            if connection.owner_process_id == owner_process_id
-                && connection.owner_process_generation == owner_process_generation
+        for index in 0..registry.connections.len() {
+            let Some(mut connection) = registry.connections[index] else { continue; };
+            if connection.owner_process_id != owner_process_id
+                || connection.owner_process_generation != owner_process_generation
             {
-                connection.server_open = false;
-                if !connection.client_open {
-                    *slot = None;
-                } else {
-                    *slot = Some(connection);
+                continue;
+            }
+            connection.server_open = false;
+            if !connection.client_open {
+                let connection_id = connection.connection_id;
+                registry.connections[index] = None;
+                for message in &mut registry.messages {
+                    if message.is_some_and(|message| message.connection_id == connection_id) {
+                        *message = None;
+                    }
                 }
+            } else {
+                registry.connections[index] = Some(connection);
             }
         }
     }
@@ -910,6 +929,8 @@ impl GuestIpcRuntime {
     /// Remove all service registrations owned by this process incarnation.
     /// The coordinator calls this before releasing the address space.
     pub fn release_process_services(&mut self, process: &mut GuestProcessSession) {
+        self.pending_reply_and_receive.clear();
+        self.pending_ipc_wakeups.clear();
         let owner_process_id = process.address_space_owner_process_id();
         let owner_process_generation = process.process_object_generation();
         {
@@ -1723,7 +1744,8 @@ impl GuestIpcRuntime {
                 {
                     continue;
                 }
-                let closed = !connection.server_open || !connection.client_open;
+                let closed = !connection.client_open
+                    || (!connection.server_open && connection.pending_reply_sequence.is_none());
                 let mut result = if closed {
                     GuestSyncSvcResult::SessionClosed as u32
                 } else {
@@ -1855,20 +1877,20 @@ impl GuestIpcRuntime {
     }
 
     pub fn acknowledge_ipc_completion(&mut self, sequence: u64) -> bool {
-        let Some(front) = self.pending_ipc_wakeups.front() else { return false; };
+        let Some(front) = self.pending_ipc_wakeups.front().copied() else { return false; };
         if front.completion.sequence != sequence {
             return false;
         }
-        let wakeup = self.pending_ipc_wakeups.pop_front().unwrap_or(*front);
+        let Some(wakeup) = self.pending_ipc_wakeups.pop_front() else { return false; };
         match wakeup.kind {
             GuestIpcWakeKind::ClientReply | GuestIpcWakeKind::ClientClosed
             | GuestIpcWakeKind::ServerClosed => {
                 if wakeup.connection_id != 0 {
                     let mut registry = sm_service_registry_lock();
-                    if let Some(connection) = registry.connections.iter_mut().flatten()
-                        .find(|connection| connection.connection_id == wakeup.connection_id)
-                    {
-                        if let Some(message_sequence) = wakeup.message_sequence {
+                    if let Some(message_sequence) = wakeup.message_sequence {
+                        if let Some(connection) = registry.connections.iter_mut().flatten()
+                            .find(|connection| connection.connection_id == wakeup.connection_id)
+                        {
                             if connection.pending_request_sequence == Some(message_sequence) {
                                 connection.pending_request_sequence = None;
                             }
@@ -1878,11 +1900,11 @@ impl GuestIpcRuntime {
                             if connection.pending_reply_sequence == Some(message_sequence) {
                                 connection.pending_reply_sequence = None;
                             }
-                            if let Some(slot) = registry.messages.iter_mut()
-                                .find(|slot| slot.is_some_and(|message| message.sequence == message_sequence))
-                            {
-                                *slot = None;
-                            }
+                        }
+                        if let Some(slot) = registry.messages.iter_mut()
+                            .find(|slot| slot.is_some_and(|message| message.sequence == message_sequence))
+                        {
+                            *slot = None;
                         }
                     }
                 }
