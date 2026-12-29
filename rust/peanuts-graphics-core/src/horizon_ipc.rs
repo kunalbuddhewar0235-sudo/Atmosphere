@@ -5177,7 +5177,30 @@ mod copy_handle_descriptor_tests {
     use super::*;
 
     fn ready_process_for_control_tests() -> GuestProcessSession {
-        process_with_ipc_thread(0x71)
+        use crate::guest_memory::{GuestMemory, Permissions};
+        use crate::guest_process::GuestThreadState;
+
+        let memory = GuestMemory::new((PAGE_SIZE * 16) as u64).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x71).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        process.address_space_mut().unwrap().map(
+            0x1000,
+            PAGE_SIZE * 4,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        process.add_thread(
+            1,
+            crate::a64_cpu::A64State::default(),
+            GuestThreadState::Ready,
+            32,
+            0,
+        ).unwrap();
+        process.set_thread_resource_lease(1, None, Some(0x1000)).unwrap();
+        process
     }
 
     fn ready_process_for_control_tests_with_id(
@@ -7728,6 +7751,12 @@ mod registered_service_request_reply_tests {
         ).unwrap();
         process.set_thread_resource_lease(1, None, Some(TEST_TLS_BASE)).unwrap();
         process
+    }
+
+    // Keep the control-test fixture local to this module; Rust test modules do
+    // not share private helpers with sibling modules.
+    fn ready_process_for_control_tests_with_id(process_id: u64) -> GuestProcessSession {
+        process_with_ipc_thread(process_id)
     }
 
     fn register_tipc_sm_client(
