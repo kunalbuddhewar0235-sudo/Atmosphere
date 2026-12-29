@@ -69,6 +69,8 @@ const RESULT_SUCCESS: u64 = 0;
 const RESULT_NOT_SUPPORTED: u64 = GuestSyncSvcResult::InvalidState as u64;
 const RESULT_TIPC_INVALID_METHOD: u32 = (10 << 9) | 35;
 const RESULT_TIPC_INVALID_CLIENT: u32 = (2 << 9) | 21;
+const RESULT_SM_INVALID_SERVICE_NAME: u32 = (6 << 9) | 21;
+const RESULT_SM_INVALID_CLIENT: u32 = (2 << 9) | 21;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HorizonIpcError {
@@ -1131,12 +1133,20 @@ impl GuestIpcRuntime {
                     result = RESULT_TIPC_INVALID_CLIENT;
                 } else {
                     let name_bytes = &request.raw[..8];
+                    if !is_valid_service_name(name_bytes) {
+                        result = RESULT_SM_INVALID_SERVICE_NAME;
+                        let mut reply = CmifReply::empty();
+                        reply.message_type = request.message_type;
+                        reply.is_tipc = true;
+                        write_u32(&mut reply.raw, 0, result);
+                        reply.raw_len = 4;
+                        return Ok(reply);
+                    }
                     let end = name_bytes.iter().position(|byte| *byte == 0).unwrap_or(8);
-                    let name = core::str::from_utf8(&name_bytes[..end])
-                        .map_err(|_| HorizonIpcError::InvalidMessage)?;
+                    let name = &name_bytes[..end];
                     let target = match name {
-                        "hid" | "hid:sys" => Some(IpcServiceKind::Hid),
-                        "nvdrv" => Some(IpcServiceKind::NvDrv),
+                        b"hid" | b"hid:sys" => Some(IpcServiceKind::Hid),
+                        b"nvdrv" => Some(IpcServiceKind::NvDrv),
                         _ => None,
                     };
                     if let Some(target) = target {
@@ -1147,18 +1157,60 @@ impl GuestIpcRuntime {
                     }
                 }
             }
-            // IUserInterface::DetachClient(ClientProcessId), command 0x14.
-            0x14 => {
-                if !request.has_pid || request.process_id != Some(owner_process_id)
-                    || request.raw_len != 0
-                    || registered_process_id != Some(owner_process_id)
-                {
-                    result = RESULT_TIPC_INVALID_CLIENT;
-                } else {
-                    self.sessions[session_index].as_mut()
-                        .ok_or(HorizonIpcError::InvalidHandle)?
-                        .tipc_client_process_id = None;
+            // IUserInterface::RegisterService(OutMoveHandle, ServiceName,
+            // max_sessions, is_light), command 0x12. This runtime has no
+            // service-manager process registry or kernel server-port object,
+            // so a well-formed request receives the source-defined
+            // SM InvalidClient result instead of the incorrect TIPC
+            // InvalidMethod result.
+            0x12 => {
+                if request.has_pid || request.raw_len != 16 {
+                    return Err(HorizonIpcError::InvalidMessage);
                 }
+                let name = &request.raw[..8];
+                let max_sessions = read_u32(&request.raw, 8)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                if !is_valid_service_name(name)
+                    || max_sessions == 0
+                    || request.raw[12] > 1
+                    || request.raw[13..16].iter().any(|byte| *byte != 0)
+                {
+                    result = if !is_valid_service_name(name) {
+                        RESULT_SM_INVALID_SERVICE_NAME
+                    } else {
+                        RESULT_TIPC_INVALID_METHOD
+                    };
+                } else if registered_process_id != Some(owner_process_id) {
+                    result = RESULT_SM_INVALID_CLIENT;
+                } else {
+                    // TIPC RegisterClient is not SM's separate process
+                    // registration. This bounded runtime has not registered
+                    // the caller's ACID/ACI service permissions.
+                    result = RESULT_SM_INVALID_CLIENT;
+                }
+            }
+            // IUserInterface::UnregisterService(ServiceName), command 0x13.
+            0x13 => {
+                if request.has_pid || request.raw_len != 8 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                if !is_valid_service_name(&request.raw[..8]) {
+                    result = RESULT_SM_INVALID_SERVICE_NAME;
+                } else {
+                    // No registered SM process/service owner table exists in
+                    // this runtime yet; report the source-defined client error.
+                    result = RESULT_SM_INVALID_CLIENT;
+                }
+            }
+            // Atmosphère's DetachClient ignores its ClientProcessId argument
+            // and unconditionally clears the interface's initialized state.
+            0x14 => {
+                if !request.has_pid || request.raw_len != 0 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                self.sessions[session_index].as_mut()
+                    .ok_or(HorizonIpcError::InvalidHandle)?
+                    .tipc_client_process_id = None;
             }
             _ => result = RESULT_TIPC_INVALID_METHOD,
         }
@@ -2642,6 +2694,14 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
+    fn service_name_validation_rejects_empty_and_nonzero_tail_bytes() {
+        assert!(is_valid_service_name(b"nvdrv\0\0\0"));
+        assert!(is_valid_service_name(b"12345678"));
+        assert!(!is_valid_service_name(b"\0\0\0\0\0\0\0\0"));
+        assert!(!is_valid_service_name(b"n\0vdrv\0\0"));
+    }
+
+    #[test]
     fn parser_keeps_tipc_command_tag_and_raw_payload_unaligned() {
         let request = tipc_request(0x11, None, b"nvdrv\0\0\0");
         assert_eq!(request.message_type, 0x11);
@@ -2681,8 +2741,9 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
-    fn sm_tipc_rejects_foreign_client_pid_and_unimplemented_registration() {
-        let mut process = ready_process(0x55);
+    fn sm_tipc_valid_service_management_methods_return_sm_results() {
+        let owner = 0x55;
+        let mut process = ready_process(owner);
         let mut runtime = GuestIpcRuntime::new();
         let (_, handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
         let index = runtime.session_index_for_handle(&process, handle).unwrap();
@@ -2691,12 +2752,48 @@ mod copy_handle_descriptor_tests {
         let reply = runtime.dispatch_tipc(&mut process, index, &foreign).unwrap();
         assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_TIPC_INVALID_CLIENT));
 
-        let valid_register = tipc_request(0x10, Some(0x55), &[]);
+        let valid_register = tipc_request(0x10, Some(owner), &[]);
         runtime.dispatch_tipc(&mut process, index, &valid_register).unwrap();
-        let register_service = tipc_request(0x12, None, b"test\0\0\0\0");
+
+        let mut register_payload = [0u8; 16];
+        register_payload[..8].copy_from_slice(b"test\0\0\0\0");
+        register_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
+        register_payload[12] = 0;
+        let register_service = tipc_request(0x12, None, &register_payload);
         let reply = runtime.dispatch_tipc(&mut process, index, &register_service).unwrap();
         assert_eq!(reply.raw_len, 4);
-        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_TIPC_INVALID_METHOD));
+        assert_eq!(reply.message_type, 0x12);
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_SM_INVALID_CLIENT));
+
+        let unregister_service = tipc_request(0x13, None, b"test\0\0\0\0");
+        let reply = runtime.dispatch_tipc(&mut process, index, &unregister_service).unwrap();
+        assert_eq!(reply.message_type, 0x13);
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_SM_INVALID_CLIENT));
+
+        let invalid_name = tipc_request(0x13, None, b"t\0st\0\0\0\0");
+        let reply = runtime.dispatch_tipc(&mut process, index, &invalid_name).unwrap();
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_SM_INVALID_SERVICE_NAME));
+    }
+
+    #[test]
+    fn sm_tipc_detach_ignores_supplied_pid_and_is_idempotent() {
+        let owner = 0x55;
+        let mut process = ready_process(owner);
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let index = runtime.session_index_for_handle(&process, handle).unwrap();
+        runtime.dispatch_tipc(&mut process, index, &tipc_request(0x10, Some(owner), &[]))
+            .unwrap();
+
+        // Atmosphère's DetachClient parameter is explicitly unused.
+        let detach = tipc_request(0x14, Some(0x66), &[]);
+        let reply = runtime.dispatch_tipc(&mut process, index, &detach).unwrap();
+        assert_eq!(reply.message_type, 0x14);
+        assert_eq!(read_u32(&reply.raw, 0), Some(0));
+        assert_eq!(runtime.sessions[index].unwrap().tipc_client_process_id, None);
+
+        let repeated = runtime.dispatch_tipc(&mut process, index, &detach).unwrap();
+        assert_eq!(read_u32(&repeated.raw, 0), Some(0));
     }
 
     #[test]
@@ -3017,6 +3114,13 @@ mod copy_handle_descriptor_tests {
     fn memory_write_bad_path(process: &mut GuestProcessSession, address: u64, bytes: &[u8]) {
         process.address_space_mut().unwrap().write(address, bytes).unwrap();
     }
+}
+
+fn is_valid_service_name(name: &[u8]) -> bool {
+    name.len() == 8
+        && name[0] != 0
+        && name.iter().position(|byte| *byte == 0)
+            .is_none_or(|end| name[end..].iter().all(|byte| *byte == 0))
 }
 
 fn parse_hipc_mapped_buffer(
