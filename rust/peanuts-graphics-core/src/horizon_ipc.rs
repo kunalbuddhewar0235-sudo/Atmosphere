@@ -6079,6 +6079,31 @@ impl GuestIpcRuntime {
                 }
 
                 let device = self.nvdrv.device_for_fd(fd);
+                if let Some(extra) = extra_output {
+                    let required_size = if device == Some(NvDrvDevice::NvHostCtrlGpu)
+                        && command == crate::nvdrv::NVHOST_CTRL_GPU_GET_CHARACTERISTICS
+                    {
+                        Some(160usize)
+                    } else if device == Some(NvDrvDevice::NvHostCtrlGpu)
+                        && command == crate::nvdrv::NVHOST_CTRL_GPU_GET_TPC_MASKS
+                    {
+                        Some(4usize)
+                    } else {
+                        None
+                    }.ok_or(HorizonIpcError::UnsupportedMessage)?;
+                    if extra.size != required_size as u64 {
+                        return Err(HorizonIpcError::InvalidPointer);
+                    }
+                    validate_nvdrv_output_buffer(process, extra, required_size)?;
+                    let primary = output_buffer.ok_or(HorizonIpcError::InvalidPointer)?;
+                    let primary_end = primary.address.checked_add(primary.size)
+                        .ok_or(HorizonIpcError::InvalidPointer)?;
+                    let extra_end = extra.address.checked_add(extra.size)
+                        .ok_or(HorizonIpcError::InvalidPointer)?;
+                    if primary.address < extra_end && extra.address < primary_end {
+                        return Err(HorizonIpcError::InvalidPointer);
+                    }
+                }
                 let is_ctrl_gpu = device == Some(NvDrvDevice::NvHostCtrlGpu);
                 let mut inline_reply = Vec::new();
                 let reply = if is_ctrl_gpu
