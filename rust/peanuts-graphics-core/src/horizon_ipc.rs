@@ -2672,7 +2672,7 @@ mod copy_handle_descriptor_tests {
         client_process.close_handle(first_client_handle).unwrap();
         client_runtime.prune_orphaned_sessions(&client_process);
         let (released_quota_result, second_client_handle) =
-            owner_runtime.get_sm_service_handle(&mut owner_process, name);
+            owner_runtime.get_sm_service_handle(&mut owner_process, owner_sm_index, name);
         assert_eq!(released_quota_result, RESULT_SUCCESS);
         let second_client_handle = second_client_handle.unwrap();
         owner_process.close_handle(second_client_handle).unwrap();
