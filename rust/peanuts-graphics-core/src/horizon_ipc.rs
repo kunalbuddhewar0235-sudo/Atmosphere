@@ -10502,7 +10502,13 @@ mod registered_service_request_reply_tests {
     #[test]
     fn nvhost_ctrl_gpu_query_event_exposes_error_and_secondary_events() {
         const PROCESS_ID: u64 = 0xA4F6;
+        const INPUT_ADDRESS: u64 = 0x98_000;
+        const OUTPUT_ADDRESS: u64 = 0x99_000;
         let mut process = process_with_ipc_thread(PROCESS_ID);
+        process.address_space_mut().unwrap()
+            .map(INPUT_ADDRESS, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        process.address_space_mut().unwrap()
+            .map(OUTPUT_ADDRESS, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
         let mut runtime = GuestIpcRuntime::new();
         let ctrl_gpu_fd = runtime.nvdrv.open(NvDrvDevice::NvHostCtrlGpu).unwrap();
         let gpu_fd = runtime.nvdrv.open(NvDrvDevice::NvHostGpu).unwrap();
@@ -10591,20 +10597,37 @@ mod registered_service_request_reply_tests {
         assert!(!sync_runtime.export_event_handle(&process, event_handles[1])
             .unwrap().signaled.load(Ordering::Acquire));
 
-        // EVENT_ID_CONTROL cmd=2 clears the signaled event.
+        // EVENT_ID_CONTROL cmd=2 clears the signaled event through the
+        // actual INvDrvServices::Ioctl CMIF/HIPC path.
         write_u32(&mut event_control, 0, 2);
-        assert_eq!(
-            runtime.nvdrv.ioctl(
-                gpu_fd,
-                crate::nvdrv::NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
-                &event_control,
-                &mut memory_api,
-            ).result,
-            NvResultCode::Success,
+        write_u32(&mut event_control, 4, 3);
+        process.address_space_mut().unwrap()
+            .write(INPUT_ADDRESS, &event_control).unwrap();
+        let mut ioctl_payload = [0u8; 12];
+        write_u32(&mut ioctl_payload, 0, gpu_fd);
+        write_u32(
+            &mut ioctl_payload, 4,
+            crate::nvdrv::NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
         );
-        runtime.clear_nvdrv_gpu_error_events(
-            &mut process, &mut sync_runtime, gpu_fd,
-        );
+        write_u16(&mut ioctl_payload, 8, 8);
+        let mut ioctl_request = cmif_request(1, &ioctl_payload);
+        ioctl_request.pointer_count = 1;
+        ioctl_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: INPUT_ADDRESS, size: 8,
+        };
+        ioctl_request.send_count = 1;
+        ioctl_request.receive_count = 1;
+        ioctl_request.receive_static_count = 1;
+        ioctl_request.receive_static_mode = 3;
+        ioctl_request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: OUTPUT_ADDRESS, size: 0,
+        };
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &ioctl_request, 1, &ioctl_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
         assert!(!sync_runtime.export_event_handle(&process, event_handles[0])
             .unwrap().signaled.load(Ordering::Acquire));
     }
