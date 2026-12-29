@@ -2176,9 +2176,7 @@ impl GuestIpcRuntime {
             }
             if let Some(error) = stage_error {
                 if let Some(runtime) = sync_runtime.as_deref_mut() {
-                    for handle in imported_handles {
-                        let _ = runtime.close_handle(process, handle);
-                    }
+                    rollback_imported_ipc_handles(process, runtime, &imported_handles);
                 }
                 return Err(error);
             }
@@ -2771,9 +2769,11 @@ impl GuestIpcRuntime {
                                 }
                                 if result != GuestSyncSvcResult::Success as u32 {
                                     if let Some(sync) = sync_runtime.as_deref_mut() {
-                                        for handle in imported_reply_handles {
-                                            let _ = sync.close_handle(process, handle);
-                                        }
+                                        rollback_imported_ipc_handles(
+                                            process,
+                                            sync,
+                                            &imported_reply_handles,
+                                        );
                                     }
                                 }
                             }
@@ -7606,6 +7606,32 @@ mod registered_service_request_reply_tests {
 
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
+    }
+
+    #[test]
+    fn rollback_imported_ipc_handles_reclaims_service_port_and_sync_aliases() {
+        let mut process = process_with_ipc_thread(0xA410);
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let (write_handle, read_handle) = sync_runtime
+            .create_event_pair(&mut process, false)
+            .unwrap();
+        let service_port_handle = process
+            .insert_service_port_handle(0xA41001)
+            .unwrap();
+
+        let imported = [service_port_handle, write_handle, read_handle];
+        rollback_imported_ipc_handles(&mut process, &mut sync_runtime, &imported);
+
+        for handle in imported {
+            assert!(
+                process.handle_object(handle).is_err(),
+                "rollback must remove receiver-local handle {handle:#x}",
+            );
+        }
+        assert_eq!(
+            sync_runtime.is_signaled(&process, read_handle),
+            Err(GuestSyncSvcResult::InvalidHandle),
+        );
     }
 
     #[test]
