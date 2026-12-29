@@ -7,6 +7,8 @@ use std::ptr::NonNull;
 use std::sync::{atomic::{fence, AtomicUsize, Ordering}, RwLock};
 
 pub const PAGE_SIZE: usize = 4096;
+const IPC_ALIAS_ARENA_START: u64 = 0x0000_0001_0000_0000;
+const IPC_ALIAS_ARENA_END: u64 = 0x0000_0002_0000_0000;
 type GuestBackingPage = Box<[u8; PAGE_SIZE]>;
 
 #[derive(Debug)]
@@ -620,6 +622,55 @@ impl GuestMemory {
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
+    }
+
+    /// Allocate a temporary IPC alias in a dedicated, collision-checked
+    /// virtual-address band. The alias shares the source's backing page slots;
+    /// callers must unmap it with unmap_transfer_memory_alias after dispatch.
+    pub fn map_transfer_memory_alias_auto(
+        &mut self,
+        source: u64,
+        size: usize,
+        permissions: Permissions,
+        expected_source: GuestMemoryRegionIdentity,
+    ) -> Result<(u64, GuestMemoryRegionIdentity), MemoryError> {
+        if size == 0
+            || source % PAGE_SIZE as u64 != 0
+            || size % PAGE_SIZE != 0
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let mut candidate = IPC_ALIAS_ARENA_START;
+
+        // Region entries are ordered and non-overlapping. Walk only mappings
+        // that can intersect the reserved band and select the first adequate
+        // gap; never assume that the address band is unused by the guest.
+        for (&base, region) in self.regions.range(..IPC_ALIAS_ARENA_END) {
+            if region.end <= candidate {
+                continue;
+            }
+            if base > candidate && base - candidate >= size64 {
+                break;
+            }
+            candidate = region.end;
+            let page = PAGE_SIZE as u64;
+            let remainder = candidate % page;
+            if remainder != 0 {
+                candidate = candidate.checked_add(page - remainder)
+                    .ok_or(MemoryError::AddressOverflow)?;
+            }
+        }
+
+        let end = candidate.checked_add(size64)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if candidate < IPC_ALIAS_ARENA_START || end > IPC_ALIAS_ARENA_END {
+            return Err(MemoryError::BudgetExceeded);
+        }
+        let identity = self.map_transfer_memory_alias(
+            candidate, source, size, permissions, expected_source,
+        )?;
+        Ok((candidate, identity))
     }
 
     /// Apply Horizon SVC 0x03 memory-attribute changes to page-aligned
@@ -2633,6 +2684,60 @@ mod tests {
         assert_eq!(result, Err(MemoryError::AllocationFailure));
         assert_eq!(source[0], 0x5a);
         assert_eq!(source[PAGE_SIZE - 1], 0x5a);
+    }
+
+    #[test]
+    fn automatic_ipc_aliases_share_pages_respect_permissions_and_reclaim_address_space() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        memory.map(
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            Some(b"DATA"),
+        ).unwrap();
+        // Reserve the first candidate page to prove the allocator skips
+        // existing guest mappings instead of assuming this band is empty.
+        memory.map(
+            IPC_ALIAS_ARENA_START,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        let source_identity = memory.region_identity(0x1000, PAGE_SIZE).unwrap();
+
+        let (read_alias, _) = memory.map_transfer_memory_alias_auto(
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ,
+            source_identity,
+        ).unwrap();
+        assert_eq!(read_alias, IPC_ALIAS_ARENA_START + PAGE_SIZE as u64);
+        let mut bytes = [0u8; 4];
+        memory.read(read_alias, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"DATA");
+        assert_eq!(
+            memory.write(read_alias, b"FAIL"),
+            Err(MemoryError::PermissionDenied),
+        );
+
+        let (write_alias, _) = memory.map_transfer_memory_alias_auto(
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            source_identity,
+        ).unwrap();
+        assert_eq!(write_alias, read_alias + PAGE_SIZE as u64);
+        memory.write(write_alias, b"SYNC").unwrap();
+        memory.read(0x1000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"SYNC");
+
+        memory.unmap_transfer_memory_alias(write_alias, PAGE_SIZE).unwrap();
+        memory.unmap_transfer_memory_alias(read_alias, PAGE_SIZE).unwrap();
+        assert_eq!(memory.mapped_bytes(), (PAGE_SIZE * 2) as u64);
+        assert_eq!(
+            memory.read(read_alias, &mut bytes),
+            Err(MemoryError::MissingMapping),
+        );
     }
 
     #[test]

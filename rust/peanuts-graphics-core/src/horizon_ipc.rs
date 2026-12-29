@@ -11,7 +11,7 @@
 
 use crate::guest_handles::GuestHandleObject;
 use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
-use crate::guest_memory::{MemoryError, PAGE_SIZE};
+use crate::guest_memory::{MemoryError, Permissions, PAGE_SIZE};
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::guest_process::{GuestProcessError, GuestProcessSession};
 use crate::guest_sync_abi::GuestSyncSvcResult;
@@ -54,6 +54,7 @@ const MAXIMUM_DOMAIN_INPUT_OBJECTS: usize = 8;
 const MAXIMUM_RECEIVE_LIST_ENTRIES: usize = 11;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
 const MAXIMUM_MAPPED_BUFFERS: usize = 4;
+const MAXIMUM_IPC_MAP_ALIAS_DESCRIPTORS: usize = MAXIMUM_MAPPED_BUFFERS * 3;
 const MAXIMUM_COPY_HANDLES: usize = 4;
 const MAXIMUM_MOVE_HANDLES: usize = 4;
 const MAXIMUM_SUPPORTED_NPAD_IDS: usize = 9;
@@ -222,10 +223,17 @@ struct GuestIpcPointerBuffer {
     size: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct GuestIpcMappedBuffer {
     address: u64,
     size: u64,
+    attribute: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GuestIpcMapAliasMapping {
+    base: u64,
+    size: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -255,6 +263,8 @@ struct ParsedHipcMessage {
     send_count: usize,
     receive_buffers: [GuestIpcMappedBuffer; MAXIMUM_MAPPED_BUFFERS],
     receive_count: usize,
+    exchange_buffers: [GuestIpcMappedBuffer; MAXIMUM_MAPPED_BUFFERS],
+    exchange_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -793,6 +803,113 @@ impl GuestIpcRuntime {
         }
     }
 
+    fn prepare_map_alias_buffers(
+        process: &mut GuestProcessSession,
+        request: &mut ParsedHipcMessage,
+        mappings: &mut [GuestIpcMapAliasMapping; MAXIMUM_IPC_MAP_ALIAS_DESCRIPTORS],
+        mapping_count: &mut usize,
+    ) -> Result<(), HorizonIpcError> {
+        for buffer in request.send_buffers.iter_mut().take(request.send_count) {
+            prepare_one_map_alias_buffer(process, buffer, false, mappings, mapping_count)?;
+        }
+        for buffer in request.receive_buffers.iter_mut().take(request.receive_count) {
+            prepare_one_map_alias_buffer(process, buffer, true, mappings, mapping_count)?;
+        }
+        for buffer in request.exchange_buffers.iter_mut().take(request.exchange_count) {
+            prepare_one_map_alias_buffer(process, buffer, true, mappings, mapping_count)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_one_map_alias_buffer(
+        process: &mut GuestProcessSession,
+        buffer: &mut GuestIpcMappedBuffer,
+        writable: bool,
+        mappings: &mut [GuestIpcMapAliasMapping; MAXIMUM_IPC_MAP_ALIAS_DESCRIPTORS],
+        mapping_count: &mut usize,
+    ) -> Result<(), HorizonIpcError> {
+        if !matches!(buffer.attribute, 0 | 1 | 3) {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        if buffer.size == 0 {
+            buffer.address = 0;
+            return Ok(());
+        }
+        if buffer.address == 0 {
+            return Err(HorizonIpcError::InvalidPointer);
+        }
+        if *mapping_count >= mappings.len() {
+            return Err(HorizonIpcError::LimitReached);
+        }
+
+        let size = usize::try_from(buffer.size)
+            .map_err(|_| HorizonIpcError::InvalidPointer)?;
+        let source_end = buffer.address.checked_add(buffer.size)
+            .ok_or(HorizonIpcError::InvalidPointer)?;
+        let page_mask = PAGE_SIZE as u64 - 1;
+        let source_base = buffer.address & !page_mask;
+        let aligned_end = source_end.checked_add(page_mask)
+            .ok_or(HorizonIpcError::InvalidPointer)? & !page_mask;
+        let alias_size_u64 = aligned_end.checked_sub(source_base)
+            .ok_or(HorizonIpcError::InvalidPointer)?;
+        let alias_size = usize::try_from(alias_size_u64)
+            .map_err(|_| HorizonIpcError::InvalidPointer)?;
+
+        let memory = process.address_space().ok_or(HorizonIpcError::InvalidState)?;
+        if !memory.validate_read(buffer.address, size)
+            || (writable && !memory.validate_write(buffer.address, size))
+        {
+            return Err(HorizonIpcError::InvalidPointer);
+        }
+        let source_identity = memory.mapped_region_identity(source_base, alias_size)?;
+        let alias_permissions = if writable { Permissions::READ_WRITE } else { Permissions::READ };
+        let (alias_base, _) = process.address_space_mut()
+            .ok_or(HorizonIpcError::InvalidState)?
+            .map_transfer_memory_alias_auto(
+                source_base,
+                alias_size,
+                alias_permissions,
+                source_identity,
+            )?;
+        let alias_address = match alias_base.checked_add(buffer.address - source_base) {
+            Some(address) => address,
+            None => {
+                let _ = process.address_space_mut()
+                    .ok_or(HorizonIpcError::InvalidState)?
+                    .unmap_transfer_memory_alias(alias_base, alias_size);
+                return Err(HorizonIpcError::InvalidPointer);
+            }
+        };
+        mappings[*mapping_count] = GuestIpcMapAliasMapping {
+            base: alias_base,
+            size: alias_size,
+        };
+        *mapping_count += 1;
+        buffer.address = alias_address;
+        Ok(())
+    }
+
+    fn cleanup_map_alias_buffers(
+        process: &mut GuestProcessSession,
+        mappings: &[GuestIpcMapAliasMapping; MAXIMUM_IPC_MAP_ALIAS_DESCRIPTORS],
+        mapping_count: &mut usize,
+    ) -> Result<(), HorizonIpcError> {
+        let memory = process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?;
+        let mut cleanup_error = None;
+        for mapping in mappings.iter().take(*mapping_count).rev() {
+            if let Err(error) = memory.unmap_transfer_memory_alias(mapping.base, mapping.size) {
+                if cleanup_error.is_none() {
+                    cleanup_error = Some(HorizonIpcError::Memory(error));
+                }
+            }
+        }
+        *mapping_count = 0;
+        match cleanup_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     fn dispatch_parsed_request(
         &mut self,
         process: &mut GuestProcessSession,
@@ -808,15 +925,21 @@ impl GuestIpcRuntime {
             .and_then(Option::as_mut)
             .ok_or(HorizonIpcError::InvalidHandle)?
             .begin_request(client_thread_id, asynchronous)?;
+        let mut alias_mappings =
+            [GuestIpcMapAliasMapping::default(); MAXIMUM_IPC_MAP_ALIAS_DESCRIPTORS];
+        let mut alias_mapping_count = 0usize;
 
         let prepare_result = match request.message_type {
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
-                prepare_receive_list_pointer_buffers(process, request)
+                prepare_map_alias_buffers(
+                    process, request, &mut alias_mappings, &mut alias_mapping_count,
+                ).and_then(|()| prepare_receive_list_pointer_buffers(process, request))
             }
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
                 if request.has_pid || request.copy_count != 0 || request.move_count != 0
                     || request.pointer_count != 0 || request.send_count != 0
-                    || request.receive_count != 0 || request.receive_list_type != 0
+                    || request.receive_count != 0 || request.exchange_count != 0
+                    || request.receive_list_type != 0
                 {
                     Err(HorizonIpcError::UnsupportedMessage)
                 } else {
@@ -825,7 +948,8 @@ impl GuestIpcRuntime {
             }
             tag if tag >= 0x10 => {
                 if request.pointer_count != 0 || request.send_count != 0
-                    || request.receive_count != 0 || request.receive_list_type != 0
+                    || request.receive_count != 0 || request.exchange_count != 0
+                    || request.receive_list_type != 0
                     || request.copy_count != 0 || request.move_count != 0
                 {
                     Err(HorizonIpcError::UnsupportedMessage)
@@ -837,10 +961,15 @@ impl GuestIpcRuntime {
         };
 
         if let Err(error) = prepare_result {
-            self.sessions.get_mut(session_index)
+            let cleanup_result = cleanup_map_alias_buffers(
+                process, &alias_mappings, &mut alias_mapping_count,
+            );
+            let complete_result = self.sessions.get_mut(session_index)
                 .and_then(Option::as_mut)
                 .ok_or(HorizonIpcError::InvalidHandle)?
-                .complete_request(active_request.request_id)?;
+                .complete_request(active_request.request_id);
+            cleanup_result?;
+            complete_result?;
             return Err(error);
         }
 
@@ -848,7 +977,8 @@ impl GuestIpcRuntime {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
                 if request.has_pid || request.copy_count != 0 || request.move_count != 0
                     || request.pointer_count != 0 || request.send_count != 0
-                    || request.receive_count != 0 || request.receive_list_type != 0
+                    || request.receive_count != 0 || request.exchange_count != 0
+                    || request.receive_list_type != 0
                 {
                     Err(HorizonIpcError::UnsupportedMessage)
                 } else {
@@ -864,10 +994,15 @@ impl GuestIpcRuntime {
             _ => Err(HorizonIpcError::InvalidMessage),
         };
 
-        self.sessions.get_mut(session_index)
+        let cleanup_result = cleanup_map_alias_buffers(
+            process, &alias_mappings, &mut alias_mapping_count,
+        );
+        let complete_result = self.sessions.get_mut(session_index)
             .and_then(Option::as_mut)
             .ok_or(HorizonIpcError::InvalidHandle)?
-            .complete_request(active_request.request_id)?;
+            .complete_request(active_request.request_id);
+        cleanup_result?;
+        complete_result?;
         if self.sessions.get(session_index)
             .and_then(Option::as_ref)
             .is_some_and(|session| process.handle_object_reference_count(
@@ -1384,7 +1519,8 @@ impl GuestIpcRuntime {
         let service = self.session_object_service(session_index, domain_object_id)?;
         if service != IpcServiceKind::NvDrv
             && (request.send_count != 0 || request.receive_count != 0
-                || request.copy_count != 0 || request.move_count != 0)
+                || request.exchange_count != 0 || request.copy_count != 0
+                || request.move_count != 0)
         {
             return Err(HorizonIpcError::UnsupportedMessage);
         }
@@ -1698,6 +1834,9 @@ impl GuestIpcRuntime {
         body: &mut [u8; 16],
         body_len: &mut usize,
     ) -> Result<(), HorizonIpcError> {
+        if request.exchange_count != 0 {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        }
         match command_id {
             // INvDrvServices::Open(path) -> (fd, nv_result).
             0 => {
@@ -2015,6 +2154,8 @@ impl GuestIpcRuntime {
             && SVC_MAP_TRANSFER_MEMORY == 0x51
             && SVC_UNMAP_TRANSFER_MEMORY == 0x52
             && CUR_PROCESS_HANDLE == 0xFFFF_8001
+            && MAXIMUM_MAPPED_BUFFERS == 4
+            && MAXIMUM_IPC_MAP_ALIAS_DESCRIPTORS == 12
             && MAXIMUM_COPY_HANDLES == 4
             && MAXIMUM_MOVE_HANDLES == 4
             && CMIF_SFCI == 0x4943_4653
@@ -2169,7 +2310,7 @@ fn parse_hipc_request(
     if pointer_count > MAXIMUM_POINTER_BUFFERS
         || send_count > MAXIMUM_MAPPED_BUFFERS
         || receive_count > MAXIMUM_MAPPED_BUFFERS
-        || exchange_count != 0
+        || exchange_count > MAXIMUM_MAPPED_BUFFERS
         || receive_list_type > 13
         || reserved != 0
     {
@@ -2245,6 +2386,11 @@ fn parse_hipc_request(
     }
     let mut receive_buffers = [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS];
     for buffer in receive_buffers.iter_mut().take(receive_count) {
+        *buffer = parse_hipc_mapped_buffer(bytes, cursor)?;
+        cursor = cursor.checked_add(12)?;
+    }
+    let mut exchange_buffers = [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS];
+    for buffer in exchange_buffers.iter_mut().take(exchange_count) {
         *buffer = parse_hipc_mapped_buffer(bytes, cursor)?;
         cursor = cursor.checked_add(12)?;
     }
@@ -2341,6 +2487,8 @@ fn parse_hipc_request(
         send_count,
         receive_buffers,
         receive_count,
+        exchange_buffers,
+        exchange_count,
     })
 }
 #[cfg(test)]
@@ -2412,6 +2560,8 @@ mod copy_handle_descriptor_tests {
             send_count: 0,
             receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
         };
         let mut runtime = GuestIpcRuntime::new();
         let mut gpu_memory_map = GuestGpuMemoryMap::new();
@@ -2484,6 +2634,8 @@ mod copy_handle_descriptor_tests {
             send_count: 0,
             receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
         };
         request.pointer_buffers[0] = GuestIpcPointerBuffer {
             index: 0,
@@ -2613,6 +2765,8 @@ mod copy_handle_descriptor_tests {
             send_count: 0,
             receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
         };
         write_u32(&mut malformed.raw, 0, 2 | (1 << 16));
         write_u32(&mut malformed.raw, 4, object_id);
@@ -2699,6 +2853,40 @@ mod copy_handle_descriptor_tests {
         assert!(is_valid_service_name(b"12345678"));
         assert!(!is_valid_service_name(b"\0\0\0\0\0\0\0\0"));
         assert!(!is_valid_service_name(b"n\0vdrv\0\0"));
+    }
+
+    #[test]
+    fn parser_decodes_send_receive_and_exchange_map_alias_attributes() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(
+            &mut bytes,
+            0,
+            u32::from(HIPC_CMIF_REQUEST) | (1 << 20) | (1 << 24) | (1 << 28),
+        );
+        // Three MapAlias descriptors follow the two HIPC header words.
+        write_u32(&mut bytes, 8, 4);
+        write_u32(&mut bytes, 12, 0x1000);
+        write_u32(&mut bytes, 16, 0); // IPC.
+        write_u32(&mut bytes, 20, 8);
+        write_u32(&mut bytes, 24, 0x2000);
+        write_u32(&mut bytes, 28, 1); // NonSecureIPC.
+        write_u32(&mut bytes, 32, 16);
+        write_u32(&mut bytes, 36, 0x3000);
+        write_u32(&mut bytes, 40, 3); // NonDeviceIPC.
+
+        let parsed = parse_hipc_request(0x1000, &bytes).unwrap();
+        assert_eq!(parsed.send_count, 1);
+        assert_eq!(parsed.receive_count, 1);
+        assert_eq!(parsed.exchange_count, 1);
+        assert_eq!(parsed.send_buffers[0].attribute, 0);
+        assert_eq!(parsed.receive_buffers[0].attribute, 1);
+        assert_eq!(parsed.exchange_buffers[0].attribute, 3);
+
+        // Attribute 2 and reserved descriptor bits are malformed.
+        write_u32(&mut bytes, 40, 2);
+        assert!(parse_hipc_request(0x1000, &bytes).is_none());
+        write_u32(&mut bytes, 40, 0x20);
+        assert!(parse_hipc_request(0x1000, &bytes).is_none());
     }
 
     #[test]
@@ -2823,6 +3011,8 @@ mod copy_handle_descriptor_tests {
             send_count: 0,
             receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
         };
         write_u32(&mut request.raw, 0, CMIF_SFCI);
         write_u32(&mut request.raw, 8, 1);
@@ -2974,6 +3164,8 @@ mod copy_handle_descriptor_tests {
             send_count: 0,
             receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
         }
     }
 
@@ -3105,6 +3297,73 @@ mod copy_handle_descriptor_tests {
         ));
     }
 
+    #[test]
+    fn ipc_map_aliases_are_temporary_shared_and_enforce_send_receive_permissions() {
+        use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        memory.map(0x10_000, PAGE_SIZE, Permissions::READ, Some(b"SEND")).unwrap();
+        memory.map(0x11_000, PAGE_SIZE, Permissions::READ_WRITE, Some(b"RECV")).unwrap();
+        memory.map(0x12_000, PAGE_SIZE, Permissions::READ_WRITE, Some(b"EXCH")).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x49).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+
+        let mut request = receive_list_request();
+        request.send_count = 1;
+        request.send_buffers[0] = GuestIpcMappedBuffer {
+            address: 0x10_000,
+            size: 4,
+            attribute: 0,
+        };
+        request.receive_count = 1;
+        request.receive_buffers[0] = GuestIpcMappedBuffer {
+            address: 0x11_000,
+            size: 4,
+            attribute: 1,
+        };
+        request.exchange_count = 1;
+        request.exchange_buffers[0] = GuestIpcMappedBuffer {
+            address: 0x12_000,
+            size: 4,
+            attribute: 3,
+        };
+
+        let mut mappings =
+            [GuestIpcMapAliasMapping::default(); MAXIMUM_IPC_MAP_ALIAS_DESCRIPTORS];
+        let mut mapping_count = 0usize;
+        prepare_map_alias_buffers(&mut process, &mut request, &mut mappings, &mut mapping_count)
+            .unwrap();
+        assert_eq!(mapping_count, 3);
+
+        let send_alias = request.send_buffers[0].address;
+        let receive_alias = request.receive_buffers[0].address;
+        let exchange_alias = request.exchange_buffers[0].address;
+        {
+            let memory = process.address_space().unwrap();
+            assert!(memory.validate_read(send_alias, 4));
+            assert!(!memory.validate_write(send_alias, 4));
+            assert!(memory.validate_read(receive_alias, 4));
+            assert!(memory.validate_write(receive_alias, 4));
+            assert!(memory.validate_read(exchange_alias, 4));
+            assert!(memory.validate_write(exchange_alias, 4));
+        }
+
+        process.address_space_mut().unwrap().write(receive_alias, b"SYNC").unwrap();
+        let mut received = [0u8; 4];
+        process.address_space().unwrap().read(0x11_000, &mut received).unwrap();
+        assert_eq!(&received, b"SYNC");
+
+        cleanup_map_alias_buffers(&mut process, &mappings, &mut mapping_count).unwrap();
+        assert_eq!(mapping_count, 0);
+        assert!(!process.address_space().unwrap().validate_read(send_alias, 4));
+        let mut source = [0u8; 4];
+        process.address_space().unwrap().read(0x11_000, &mut source).unwrap();
+        assert_eq!(&source, b"SYNC");
+    }
+
     fn read_process_u32(process: &GuestProcessSession, address: u64) -> u32 {
         let mut bytes = [0u8; 4];
         process.address_space().unwrap().read(address, &mut bytes).unwrap();
@@ -3130,10 +3389,11 @@ fn parse_hipc_mapped_buffer(
     let size_low = u64::from(read_u32(bytes, offset)?);
     let address_low = u64::from(read_u32(bytes, offset.checked_add(4)?)?);
     let descriptor = read_u32(bytes, offset.checked_add(8)?)?;
-    // Map2: attribute[0:1], address[36:38] in bits[2:4],
+    // MapAlias attribute[0:1], address[36:38] in bits[2:4],
     // size[32:35] in bits[24:27], address[32:35] in bits[28:31].
-    // Only the Normal transfer attribute is supported in this phase.
-    if descriptor & 0x00FF_FFE3 != 0 {
+    // Atmosphère defines IPC=0, NonSecureIPC=1 and NonDeviceIPC=3.
+    let attribute = (descriptor & 0x3) as u8;
+    if descriptor & 0x00FF_FFE0 != 0 || attribute == 2 {
         return None;
     }
     let size_high = u64::from((descriptor >> 24) & 0xF);
@@ -3144,7 +3404,7 @@ fn parse_hipc_mapped_buffer(
     if size != 0 && (address == 0 || address.checked_add(size).is_none()) {
         return None;
     }
-    Some(GuestIpcMappedBuffer { address, size })
+    Some(GuestIpcMappedBuffer { address, size, attribute })
 }
 
 fn read_guest_mapped_buffer(
