@@ -9306,6 +9306,48 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
+    fn hid_shared_memory_handles_transfer_the_same_backing_between_processes() {
+        let mut source_process = ready_process_for_control_tests_with_id(0xA484);
+        let mut target_process = ready_process_for_control_tests_with_id(0xA485);
+        let mut source_runtime = GuestIpcRuntime::new();
+        let mut target_runtime = GuestIpcRuntime::new();
+        let source_handle = source_runtime.insert_shared_memory_handle(
+            &mut source_process,
+        ).unwrap();
+
+        let no_sync = GuestSyncRuntime::new();
+        let transfers = capture_ipc_handle_values(
+            &source_runtime, &source_process, &no_sync, &[source_handle], &[],
+        ).unwrap();
+        let mut descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut descriptor, 4, 1 << 31);
+        write_u32(&mut descriptor, 8, 1 << 1);
+        write_u32(&mut descriptor, 12, source_handle);
+        let mut target_sync = GuestSyncRuntime::new();
+        let imported = import_ipc_handle_transfers(
+            &mut target_runtime,
+            &mut target_process,
+            Some(&mut target_sync),
+            &mut descriptor,
+            &transfers,
+            true,
+        ).unwrap();
+        assert_eq!(imported.len(), 1);
+        let target_handle = imported[0];
+
+        let (source_object_id, source_backing) = source_runtime
+            .export_shared_memory_handle(&source_process, source_handle).unwrap();
+        let (target_object_id, target_backing) = target_runtime
+            .export_shared_memory_handle(&target_process, target_handle).unwrap();
+        assert_eq!(source_object_id, target_object_id);
+        assert!(source_backing.same_backing(&target_backing));
+        assert_eq!(
+            target_process.handle_object(target_handle),
+            Ok(GuestHandleObject::SharedMemory { object_id: source_object_id }),
+        );
+    }
+
+    #[test]
     fn registered_session_handles_copy_and_move_between_processes() {
         let mut owner_process = ready_process_for_control_tests_with_id(0xA480);
         let mut client_process = ready_process_for_control_tests_with_id(0xA481);
