@@ -2544,10 +2544,9 @@ mod copy_handle_descriptor_tests {
         let valid_register = tipc_request(0x10, Some(0x55), &[]);
         runtime.dispatch_tipc(&mut process, index, &valid_register).unwrap();
         let register_service = tipc_request(0x12, None, b"test\0\0\0\0");
-        assert!(matches!(
-            runtime.dispatch_tipc(&mut process, index, &register_service),
-            Err(HorizonIpcError::UnsupportedMessage),
-        ));
+        let reply = runtime.dispatch_tipc(&mut process, index, &register_service).unwrap();
+        assert_eq!(reply.raw_len, 4);
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_TIPC_INVALID_METHOD));
     }
 
     #[test]
