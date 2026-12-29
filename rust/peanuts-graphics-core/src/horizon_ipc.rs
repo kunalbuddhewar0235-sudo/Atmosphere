@@ -6413,6 +6413,25 @@ mod registered_service_request_reply_tests {
         write_descriptor_free_request_at(process, TEST_IPC_BUFFER);
     }
 
+    fn write_handle_transfer_request(
+        process: &mut GuestProcessSession,
+        handle: u32,
+        move_handle: bool,
+    ) {
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut request, 0, u32::from(HIPC_CMIF_REQUEST));
+        // A copy/move handle descriptor with one typed object handle.
+        write_u32(&mut request, 4, 4 | (1 << 31));
+        write_u32(&mut request, 8, if move_handle { 1 << 5 } else { 1 << 1 });
+        write_u32(&mut request, 12, handle);
+        write_u32(&mut request, 16, CMIF_SFCI);
+        write_u32(&mut request, 20, 0);
+        write_u32(&mut request, 24, 0x1234);
+        write_u32(&mut request, 28, 0);
+        process.address_space_mut().unwrap()
+            .write(TEST_IPC_BUFFER, &request).unwrap();
+    }
+
     fn write_pointer_send_receive_exchange_static_request(
         process: &mut GuestProcessSession,
         pointer_address: u64,
@@ -6529,6 +6548,47 @@ mod registered_service_request_reply_tests {
         );
         assert_eq!(get_result, RESULT_SUCCESS);
         let client_handle = client_handle.unwrap();
+
+        // Copy/move handle descriptors are not yet backed by a cross-process
+        // kernel-object transfer registry. Reject them before publishing a
+        // queued message, and leave the sender's original handles untouched.
+        let copy_handle = client_process.insert_event_handle(0xA4_0101).unwrap();
+        let move_handle = client_process.insert_event_handle(0xA4_0102).unwrap();
+        let client_session_index = client_runtime.session_index_for_handle(
+            &client_process,
+            client_handle,
+        ).unwrap();
+        let connection_id = client_runtime.sessions[client_session_index].unwrap()
+            .registered_service_connection_id.unwrap();
+        for (handle, move_descriptor) in [(copy_handle, false), (move_handle, true)] {
+            write_handle_transfer_request(&mut client_process, handle, move_descriptor);
+            let mut unsupported_send = svc_context(
+                1,
+                [u64::from(client_handle), 0, 0, 0, 0, 0, 0, 0],
+            );
+            let rejected = dispatch(
+                &mut client_runtime,
+                &mut client_process,
+                SVC_SEND_SYNC_REQUEST,
+                &mut unsupported_send,
+                &mut client_sync,
+            );
+            assert_eq!(rejected.disposition, GuestSvcDisposition::Handled);
+            assert_eq!(unsupported_send.x[0], GuestSyncSvcResult::InvalidState as u32 as u64);
+            assert_eq!(
+                client_process.handle_object(handle),
+                Ok(GuestHandleObject::Event {
+                    object_id: if move_descriptor { 0xA4_0102 } else { 0xA4_0101 },
+                }),
+                "unsupported descriptor must not consume or replace its source handle",
+            );
+            let registry = sm_service_registry_lock();
+            assert!(!registry.messages.iter().flatten()
+                .any(|message| message.connection_id == connection_id));
+            assert!(registry.connections.iter().flatten()
+                .find(|connection| connection.connection_id == connection_id)
+                .is_some_and(|connection| connection.pending_request_sequence.is_none()));
+        }
 
         let mut accept = svc_context(
             1,
