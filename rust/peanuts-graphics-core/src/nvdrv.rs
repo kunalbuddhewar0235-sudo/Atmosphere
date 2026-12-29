@@ -160,6 +160,7 @@ pub enum NvDrvError {
     Unsupported,
     NotSupported,
     Busy,
+    Timeout,
     UncachedRequired,
     AllocationFailure,
     AddressSpace,
@@ -186,6 +187,7 @@ impl NvDrvError {
             Self::NotSupported => NvResultCode::NotSupported,
             Self::NotInitialized => NvResultCode::NotInitialized,
             Self::Busy => NvResultCode::Busy,
+            Self::Timeout => NvResultCode::Timeout,
             Self::UncachedRequired => NvResultCode::AccessDenied,
             Self::AllocationFailure | Self::CounterExhausted => NvResultCode::InsufficientMemory,
             Self::AddressSpace => NvResultCode::InvalidAddress,
@@ -1420,7 +1422,8 @@ impl NvHostGpuDevice {
                 .map_err(|error| match error {
                     NvHostSyncpointError::InvalidSyncpointId => NvDrvError::InvalidArgument,
                     NvHostSyncpointError::LimitExceeded => NvDrvError::AllocationFailure,
-                    NvHostSyncpointError::Busy | NvHostSyncpointError::Timeout => NvDrvError::Busy,
+                    NvHostSyncpointError::Busy => NvDrvError::Busy,
+                    NvHostSyncpointError::Timeout => NvDrvError::Timeout,
                     NvHostSyncpointError::SubmissionNotFound => NvDrvError::InvalidState,
                 })?;
             write_u32(&mut output, 16, fence.id)?;
@@ -3068,6 +3071,44 @@ mod transfer_memory_initialization_tests {
         assert_eq!(diagnostics.submit_timeout, 0x1234_5678);
         assert_eq!(diagnostics.user_data_address, 0x1234_5678_9ABC_DEF0);
         assert!(!diagnostics.error_notifier_enabled);
+    }
+
+    #[test]
+    fn nvhost_ctrl_syncpoint_wait_reports_timeout_not_busy() {
+        let mut manager = NvDrvManager::new();
+        let ctrl_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let mut wait = [0u8; 12];
+        write_u32(&mut wait, 0, 0).unwrap();
+        write_u32(&mut wait, 4, 1).unwrap();
+        write_u32(&mut wait, 8, 1).unwrap();
+        let wait_reply = manager.ioctl(
+            ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAIT, &wait, &mut memory_api,
+        );
+        assert_eq!(wait_reply.result, NvResultCode::Timeout);
+
+        let mut wait_ex = [0u8; 16];
+        write_u32(&mut wait_ex, 0, 0).unwrap();
+        write_u32(&mut wait_ex, 4, 1).unwrap();
+        write_u32(&mut wait_ex, 8, 1).unwrap();
+        let wait_ex_reply = manager.ioctl(
+            ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAITEX, &wait_ex, &mut memory_api,
+        );
+        assert_eq!(wait_ex_reply.result, NvResultCode::Timeout);
+
+        // A threshold already reached completes successfully without a
+        // timeout result.
+        let mut reached = [0u8; 12];
+        write_u32(&mut reached, 0, 0).unwrap();
+        write_u32(&mut reached, 4, 0).unwrap();
+        write_u32(&mut reached, 8, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAIT, &reached, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
     }
 
     #[test]
