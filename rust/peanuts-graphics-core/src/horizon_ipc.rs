@@ -2254,9 +2254,9 @@ impl GuestIpcRuntime {
                 }
             }
             if let Some(error) = stage_error {
-                if let Some(runtime) = sync_runtime.as_deref_mut() {
-                    rollback_imported_ipc_handles(self, process, Some(runtime), &imported_handles);
-                }
+                rollback_imported_ipc_handles(
+                    self, process, sync_runtime.as_deref_mut(), &imported_handles,
+                );
                 return Err(error);
             }
 
@@ -2848,14 +2848,12 @@ impl GuestIpcRuntime {
                                     }
                                 }
                                 if result != GuestSyncSvcResult::Success as u32 {
-                                    if let Some(sync) = sync_runtime.as_deref_mut() {
-                                        rollback_imported_ipc_handles(
-                                            self,
-                                            process,
-                                            Some(sync),
-                                            &imported_reply_handles,
-                                        );
-                                    }
+                                    rollback_imported_ipc_handles(
+                                        self,
+                                        process,
+                                        sync_runtime.as_deref_mut(),
+                                        &imported_reply_handles,
+                                    );
                                 }
                             }
                         }
@@ -7764,7 +7762,10 @@ mod registered_service_request_reply_tests {
             .unwrap();
 
         let imported = [service_port_handle, write_handle, read_handle];
-        rollback_imported_ipc_handles(&mut process, &mut sync_runtime, &imported);
+        let mut ipc_runtime = GuestIpcRuntime::new();
+        rollback_imported_ipc_handles(
+            &mut ipc_runtime, &mut process, Some(&mut sync_runtime), &imported,
+        );
 
         for handle in imported {
             assert!(
