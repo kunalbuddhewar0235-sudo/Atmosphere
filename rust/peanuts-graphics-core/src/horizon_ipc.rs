@@ -10052,6 +10052,65 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
+    fn generic_shared_memory_import_failure_rolls_back_receiver_object() {
+        let mut source_process = ready_process_for_shared_memory_transfer_tests(0xA48A);
+        let mut target_process = ready_process_for_shared_memory_transfer_tests(0xA48B);
+        let mut source_runtime = GuestIpcRuntime::new();
+        let mut target_runtime = GuestIpcRuntime::new();
+        let source_sync = GuestSyncRuntime::new();
+        let mut target_sync = GuestSyncRuntime::new();
+
+        source_process.address_space_mut().unwrap()
+            .map(0x80_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let source_handle = source_runtime.create_shared_memory_handle(
+            &mut source_process, 0x80_000, PAGE_SIZE, 3, 1,
+        ).unwrap();
+        let shared_transfer = source_runtime.export_shared_memory_handle(
+            &source_process, source_handle,
+        ).unwrap();
+
+        let transfers = [
+            SmServiceHandleTransfer {
+                handle_index: 0,
+                move_handle: false,
+                source_handle,
+                object: shared_transfer,
+            },
+            SmServiceHandleTransfer {
+                handle_index: 1,
+                move_handle: false,
+                source_handle,
+                object: SmServiceHandleTransferObject::ServicePort {
+                    port_object_id: 0xA48B01,
+                },
+            },
+        ];
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut request, 4, 1 << 31);
+        write_u32(&mut request, 8, 2 << 1);
+        write_u32(&mut request, 12, source_handle);
+        write_u32(&mut request, 16, source_handle);
+
+        assert_eq!(
+            import_ipc_handle_transfers(
+                &mut target_runtime,
+                &mut target_process,
+                Some(&mut target_sync),
+                &mut request,
+                &transfers,
+                false,
+            ),
+            Err(GuestSyncSvcResult::InvalidHandle),
+        );
+        assert_eq!(target_process.handle_count(), 0);
+        assert!(
+            target_runtime.kernel_shared_memories.is_empty(),
+            "a later service-resource import failure must reclaim the earlier shared-memory import",
+        );
+        drop(source_sync);
+    }
+
+    #[test]
     fn registered_session_handles_copy_and_move_between_processes() {
         let mut owner_process = ready_process_for_control_tests_with_id(0xA480);
         let mut client_process = ready_process_for_control_tests_with_id(0xA481);
