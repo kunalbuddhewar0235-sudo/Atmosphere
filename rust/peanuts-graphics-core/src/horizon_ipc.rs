@@ -2080,7 +2080,7 @@ impl GuestIpcRuntime {
                     ).flatten());
                 let Some(message_sequence) = sequence else { continue; };
                 let Some(message_slot) = registry.messages.iter().position(|entry| {
-                    entry.is_some_and(|message| {
+                    entry.as_ref().is_some_and(|message| {
                         message.sequence == message_sequence
                             && message.connection_id == connection.connection_id
                             && message.client_process_id == process_id
@@ -2358,7 +2358,7 @@ impl GuestIpcRuntime {
                             }
                         }
                         if let Some(slot) = registry.messages.iter_mut()
-                            .find(|slot| slot.is_some_and(|message| message.sequence == message_sequence))
+                            .find(|slot| slot.as_ref().is_some_and(|message| message.sequence == message_sequence))
                         {
                             *slot = None;
                         }
