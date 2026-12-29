@@ -10177,6 +10177,19 @@ mod registered_service_request_reply_tests {
         assert!(!sync_runtime.export_event_handle(&process, event_handle)
             .unwrap().signaled.load(Ordering::Acquire));
 
+        // A non-zero EventWait ID must already belong to this control
+        // descriptor. It cannot claim or overwrite another slot.
+        write_u32(&mut wait_input, 12, event_id + 1).unwrap();
+        process.address_space_mut().unwrap().write(INPUT_ADDRESS, &wait_input).unwrap();
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &wait_request, 1, &wait_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::BadValue as u32));
+        assert_eq!(runtime.nvdrv.ctrl_user_event_state(ctrl_fd, event_id), Some(false));
+        assert_eq!(runtime.nvdrv.ctrl_user_event_state(ctrl_fd, event_id + 1), None);
+
         // The guest's syncpoint increment refreshes the same event endpoint
         // returned by QueryEvent, completing the timeout hand-off.
         process.address_space_mut().unwrap()
