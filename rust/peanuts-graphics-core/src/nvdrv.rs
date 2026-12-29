@@ -2340,7 +2340,7 @@ mod transfer_memory_initialization_tests {
 
         // An invalid syncpoint must not replace the existing wait or signal it.
         let mut invalid_wait = wait_async;
-        write_u32(&mut invalid_wait, 0, MAX_NVHOST_SYNCPOINTS as u32).unwrap();
+        write_u32(&mut invalid_wait, 0, crate::nvhost_syncpoint::MAX_NVHOST_SYNCPOINTS as u32).unwrap();
         assert_eq!(
             manager.ioctl(
                 ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC, &invalid_wait, &mut memory_api,
