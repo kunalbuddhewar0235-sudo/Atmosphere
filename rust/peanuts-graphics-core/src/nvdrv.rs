@@ -69,6 +69,7 @@ pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
 pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
 pub const NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT: u32 = 0x4004_0007;
 pub const NVGPU_IOCTL_CHANNEL_SET_USER_DATA: u32 = 0x4008_4714;
+pub const NVGPU_IOCTL_CHANNEL_GET_USER_DATA: u32 = 0x8008_4715;
 pub const NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO: u32 = 0x8080_4816;
 pub const NVGPU_IOCTL_CHANNEL_GET_ERROR_NOTIFICATION: u32 = 0xC010_4817;
 pub const NVGPU_CHANNEL_ERROR_INFO_SIZE: usize = 128;
@@ -1174,6 +1175,12 @@ impl NvHostGpuDevice {
         Ok(input.to_vec())
     }
 
+    fn get_user_data(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        let mut output = ioctl_fixed_output(input, 8)?;
+        write_u64(&mut output, 0, self.user_data_address)?;
+        Ok(output)
+    }
+
     fn get_error_info(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         // No Tegra channel MMU/PBDMA error has been reported by this CPU
         // submission backend. Return the fixed-size empty NvError record.
@@ -2060,6 +2067,7 @@ impl NvDrvManager {
             NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER => device.set_error_notifier(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX => NvHostGpuDevice::alloc_object_context(input),
             NVGPU_IOCTL_CHANNEL_SET_USER_DATA => device.set_user_data(input),
+            NVGPU_IOCTL_CHANNEL_GET_USER_DATA => device.get_user_data(input),
             NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO => NvHostGpuDevice::get_error_info(input),
             NVGPU_IOCTL_CHANNEL_GET_ERROR_NOTIFICATION =>
                 NvHostGpuDevice::get_error_notification(input),
@@ -2863,20 +2871,18 @@ mod transfer_memory_initialization_tests {
             ).result,
             NvResultCode::BadValue,
         );
-        let mut user_data = 0x1234_5678_9ABC_DEF0u64.to_le_bytes();
+        let user_data = 0x1234_5678_9ABC_DEF0u64.to_le_bytes();
         assert_eq!(
             manager.ioctl(
                 gpu_fd, NVGPU_IOCTL_CHANNEL_SET_USER_DATA, &user_data, &mut memory_api,
             ).result,
             NvResultCode::Success,
         );
-        user_data = 0u64.to_le_bytes();
-        assert_eq!(
-            manager.ioctl(
-                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_USER_DATA, &user_data, &mut memory_api,
-            ).result,
-            NvResultCode::Success,
+        let returned_user_data = manager.ioctl(
+            gpu_fd, NVGPU_IOCTL_CHANNEL_GET_USER_DATA, &[], &mut memory_api,
         );
+        assert_eq!(returned_user_data.result, NvResultCode::Success);
+        assert_eq!(read_u64(&returned_user_data.output, 0), Ok(0x1234_5678_9ABC_DEF0));
 
         let error_info = manager.ioctl(
             gpu_fd, NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO, &[], &mut memory_api,
@@ -2894,7 +2900,7 @@ mod transfer_memory_initialization_tests {
 
         let diagnostics = manager.nvhost_gpu_diagnostics(gpu_fd).unwrap();
         assert_eq!(diagnostics.submit_timeout, 0x1234_5678);
-        assert_eq!(diagnostics.user_data_address, 0);
+        assert_eq!(diagnostics.user_data_address, 0x1234_5678_9ABC_DEF0);
         assert!(!diagnostics.error_notifier_enabled);
     }
 
@@ -3326,6 +3332,7 @@ pub fn abi_self_check() -> bool {
         && NVGPU_IOCTL_CHANNEL_SET_PRIORITY == 0x4004_480D
         && NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT == 0x4004_0007
         && NVGPU_IOCTL_CHANNEL_SET_USER_DATA == 0x4008_4714
+        && NVGPU_IOCTL_CHANNEL_GET_USER_DATA == 0x8008_4715
         && NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO == 0x8080_4816
         && NVGPU_IOCTL_CHANNEL_GET_ERROR_NOTIFICATION == 0xC010_4817
         && NVGPU_CHANNEL_ERROR_INFO_SIZE == 128
