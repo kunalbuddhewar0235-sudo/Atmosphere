@@ -6045,8 +6045,8 @@ impl GuestIpcRuntime {
                 *body_len = 4;
             }
             // Ioctl3: one type-0x21 input and two type-0x22 output buffers.
-            // The current backend returns the argp result; an additional outbuf
-            // is accepted only when empty until device ioctls expose that output.
+            // GM20B characteristics and TPC-mask requests split the argument
+            // response from their documented inline output payload.
             12 => {
                 if request.copy_count != 0 || request.move_count != 0 || request.has_pid
                     || request.pointer_count != 1 || request.send_count != 1
@@ -10421,7 +10421,7 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
-    fn nvhost_ctrl_gpu_ioctl3_routes_characteristics_and_tpc_masks_inline_output() {
+    fn nvhost_ctr    fn nvhost_ctrl_gpu_ioctl3_routes_characteristics_and_tpc_masks_inline_output() {
         const PROCESS_ID: u64 = 0xA4F4;
         const INPUT_ADDRESS: u64 = 0x94_000;
         const OUTPUT_ADDRESS: u64 = 0x95_000;
@@ -10446,17 +10446,17 @@ mod registered_service_request_reply_tests {
         // Ioctl3 GET_CHARACTERISTICS: 16-byte argument output plus 160-byte
         // inline characteristics output.
         let mut characteristics_args = [0u8; 16];
-        write_u64(&mut characteristics_args, 0, CHARACTERISTICS_SIZE as u64);
-        write_u64(&mut characteristics_args, 8, 1);
+        write_u64(&mut characteristics_args, 0, CHARACTERISTICS_SIZE as u64).unwrap();
+        write_u64(&mut characteristics_args, 8, 1).unwrap();
         process.address_space_mut().unwrap()
             .write(INPUT_ADDRESS, &characteristics_args).unwrap();
 
         let mut characteristics_payload = [0u8; 8];
-        write_u32(&mut characteristics_payload, 0, fd);
+        write_u32(&mut characteristics_payload, 0, fd).unwrap();
         write_u32(
             &mut characteristics_payload, 4,
             crate::nvdrv::NVHOST_CTRL_GPU_GET_CHARACTERISTICS,
-        );
+        ).unwrap();
         let mut characteristics_request = cmif_request(12, &characteristics_payload);
         characteristics_request.pointer_count = 1;
         characteristics_request.pointer_buffers[0] = GuestIpcPointerBuffer {
@@ -10494,15 +10494,15 @@ mod registered_service_request_reply_tests {
         // Ioctl3 GET_TPC_MASKS: the argument struct receives tcp_mask and
         // the second output buffer receives the first GPC's mask.
         let mut tpc_args = [0u8; 24];
-        write_u32(&mut tpc_args, 0, 4);
-        write_u64(&mut tpc_args, 8, 1);
+        write_u32(&mut tpc_args, 0, 4).unwrap();
+        write_u64(&mut tpc_args, 8, 1).unwrap();
         process.address_space_mut().unwrap().write(INPUT_ADDRESS, &tpc_args).unwrap();
         let mut tpc_payload = [0u8; 8];
-        write_u32(&mut tpc_payload, 0, fd);
+        write_u32(&mut tpc_payload, 0, fd).unwrap();
         write_u32(
             &mut tpc_payload, 4,
             crate::nvdrv::NVHOST_CTRL_GPU_GET_TPC_MASKS,
-        );
+        ).unwrap();
         let mut tpc_request = cmif_request(12, &tpc_payload);
         tpc_request.pointer_count = 1;
         tpc_request.pointer_buffers[0] = GuestIpcPointerBuffer {
@@ -10544,8 +10544,7 @@ mod registered_service_request_reply_tests {
         );
     }
 
-    #[test]
-    fn nvhost_ctrl_user_event_query_handle_tracks_signal_and_kill_ioctls() {
+n nvhost_ctrl_user_event_query_handle_tracks_signal_and_kill_ioctls() {
         const PROCESS_ID: u64 = 0xA4F2;
         const INPUT_ADDRESS: u64 = 0x90_000;
         const OUTPUT_ADDRESS: u64 = 0x91_000;
