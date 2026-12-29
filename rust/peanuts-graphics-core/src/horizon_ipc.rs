@@ -10407,6 +10407,41 @@ mod registered_service_request_reply_tests {
         process.address_space().unwrap().read(OUTPUT_ADDRESS, &mut output).unwrap();
         assert_eq!(read_u32(&output, 0), Ok(7));
         assert_eq!(read_u32(&output, 4), Ok(1));
+
+        // The channel GET_ERROR_INFO request is another out-only ioctl. Its
+        // 128-byte zeroed NvError record must be staged without a guest input.
+        let error_command = crate::nvdrv::NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO;
+        let mut error_payload = [0u8; 12];
+        write_u32(&mut error_payload, 0, fd);
+        write_u32(&mut error_payload, 4, error_command);
+        write_u16(
+            &mut error_payload, 8,
+            crate::nvdrv::NVGPU_CHANNEL_ERROR_INFO_SIZE as u16,
+        );
+        let mut error_request = cmif_request(1, &error_payload);
+        error_request.pointer_count = 1;
+        error_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: 0, size: 0,
+        };
+        error_request.send_count = 1;
+        error_request.send_buffers[0] = GuestIpcMappedBuffer { address: 0, size: 0 };
+        error_request.receive_count = 1;
+        error_request.receive_static_count = 1;
+        error_request.receive_static_mode = 3;
+        error_request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: OUTPUT_ADDRESS,
+            size: crate::nvdrv::NVGPU_CHANNEL_ERROR_INFO_SIZE as u64,
+        };
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &error_request, 1, &error_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        let mut error_output = [0xA5u8; crate::nvdrv::NVGPU_CHANNEL_ERROR_INFO_SIZE];
+        process.address_space().unwrap()
+            .read(OUTPUT_ADDRESS, &mut error_output).unwrap();
+        assert!(error_output.iter().all(|byte| *byte == 0));
     }
 
     #[test]
