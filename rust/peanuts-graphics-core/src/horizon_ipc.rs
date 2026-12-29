@@ -6173,6 +6173,39 @@ mod registered_service_request_reply_tests {
             .write(TEST_IPC_BUFFER, &request).unwrap();
     }
 
+    fn write_send_receive_buffer_request(
+        process: &mut GuestProcessSession,
+        send_address: u64,
+        receive_address: u64,
+    ) {
+        let memory = process.address_space_mut().unwrap();
+        memory.map(send_address, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.map(receive_address, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.write(send_address, b"client-input-buffer").unwrap();
+
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        // One HIPC SendBuffer followed by one ReceiveBuffer.
+        write_u32(
+            &mut request,
+            0,
+            u32::from(HIPC_CMIF_REQUEST) | (1 << 20) | (1 << 24),
+        );
+        write_u32(&mut request, 4, 4);
+        // Map2 Send descriptor.
+        write_u32(&mut request, 8, PAGE_SIZE as u32);
+        write_u32(&mut request, 12, send_address as u32);
+        write_u32(&mut request, 16, 0);
+        // Map2 Receive descriptor.
+        write_u32(&mut request, 20, PAGE_SIZE as u32);
+        write_u32(&mut request, 24, receive_address as u32);
+        write_u32(&mut request, 28, 0);
+        // The HIPC descriptor area ends at byte 32; CMIF data follows.
+        write_u32(&mut request, 32, CMIF_SFCI);
+        write_u32(&mut request, 36, 0);
+        write_u32(&mut request, 40, 0x1234);
+        memory.write(TEST_IPC_BUFFER, &request).unwrap();
+    }
+
     fn dispatch(
         runtime: &mut GuestIpcRuntime,
         process: &mut GuestProcessSession,
@@ -6195,6 +6228,8 @@ mod registered_service_request_reply_tests {
     #[test]
     fn reply_and_receive_with_user_buffer_uses_custom_buffer_and_register_abi() {
         const USER_IPC_BUFFER: u64 = 0x4000;
+        const CLIENT_SEND_BUFFER: u64 = 0x8000;
+        const CLIENT_RECEIVE_BUFFER: u64 = 0x9000;
         let mut owner_process = process_with_ipc_thread(0xA301);
         let mut client_process = process_with_ipc_thread(0xA302);
         let mut owner_runtime = GuestIpcRuntime::new();
@@ -6313,7 +6348,11 @@ mod registered_service_request_reply_tests {
             &server_handle.to_le_bytes(),
         ).unwrap();
 
-        write_descriptor_free_request(&mut client_process);
+        write_send_receive_buffer_request(
+            &mut client_process,
+            CLIENT_SEND_BUFFER,
+            CLIENT_RECEIVE_BUFFER,
+        );
         let mut send = svc_context(1, [u64::from(client_handle), 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
             dispatch(
@@ -6363,6 +6402,18 @@ mod registered_service_request_reply_tests {
         let parsed = parse_hipc_request(USER_IPC_BUFFER, &server_request).unwrap();
         assert_eq!(parsed.message_type, HIPC_CMIF_REQUEST);
         assert_eq!(read_u32(&parsed.raw, 0), Some(CMIF_SFCI));
+        assert_eq!(parsed.send_count, 1);
+        assert_eq!(parsed.receive_count, 1);
+        assert_ne!(parsed.send_buffers[0].address, CLIENT_SEND_BUFFER);
+        assert_ne!(parsed.receive_buffers[0].address, CLIENT_RECEIVE_BUFFER);
+        let mut input = [0u8; 19];
+        owner_process.address_space().unwrap()
+            .read(parsed.send_buffers[0].address, &mut input).unwrap();
+        assert_eq!(&input, b"client-input-buffer");
+        owner_process.address_space_mut().unwrap().write(
+            parsed.receive_buffers[0].address,
+            b"server-output-buffer",
+        ).unwrap();
 
         let mut response = [0u8; HIPC_MESSAGE_SIZE];
         write_u32(&mut response, 0, u32::from(HIPC_CMIF_RESPONSE));
@@ -6398,6 +6449,10 @@ mod registered_service_request_reply_tests {
             u32::from(HIPC_CMIF_RESPONSE),
         );
         assert!(client_runtime.acknowledge_ipc_completion(client_wakeup.sequence));
+        let mut received = [0u8; 21];
+        client_process.address_space().unwrap()
+            .read(CLIENT_RECEIVE_BUFFER, &mut received).unwrap();
+        assert_eq!(&received, b"server-output-buffer");
         assert!(sm_service_registry_lock().messages.iter().all(Option::is_none));
 
         owner_runtime.release_process_services(&mut owner_process);
