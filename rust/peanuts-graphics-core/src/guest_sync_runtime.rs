@@ -101,7 +101,7 @@ static PROCESS_WAIT_STATE_REGISTRY: OnceLock<
     Mutex<HashMap<(u64, u64), Weak<GuestProcessWaitState>>>,
 > = OnceLock::new();
 
-type GuestThreadWaitIdentity = (u64, u64, u64, u64);
+pub(crate) type GuestThreadWaitIdentity = (u64, u64, u64, u64);
 
 static THREAD_WAIT_STATE_REGISTRY: OnceLock<
     Mutex<HashMap<GuestThreadWaitIdentity, Weak<GuestThreadWaitState>>>,
@@ -1208,6 +1208,7 @@ impl GuestSyncRuntime {
                 }
                 GuestHandleObject::Process { .. }
                 | GuestHandleObject::Thread { .. }
+                | GuestHandleObject::ThreadWait { .. }
                 | GuestHandleObject::Session { .. }
                 | GuestHandleObject::SharedMemory { .. }
                 | GuestHandleObject::TransferMemory { .. }
@@ -2864,6 +2865,80 @@ mod tests {
         assert_eq!(receiver_runtime.close_handle(&mut receiver, imported[0]), GuestSyncSvcResult::Success);
         assert_eq!(receiver_runtime.close_handle(&mut receiver, imported[1]), GuestSyncSvcResult::Success);
         assert_eq!(receiver_runtime.process_wait_targets().count(), 0);
+    }
+
+    #[test]
+    fn imported_thread_wait_handle_tracks_remote_process_generation_and_incarnation() {
+        let mut waiter = ready_process_with_thread();
+        let mut target = ready_process_with_thread();
+        // Keep the same numeric thread ID in both processes to prove the
+        // imported handle never resolves against the receiver's local thread.
+        target.bind_address_space_owner(0x45).unwrap();
+        let mut target_runtime = GuestSyncRuntime::new();
+        target_runtime.bind_or_validate_owner(&target).unwrap();
+        let remote_handle = target.register_thread_handle(1).unwrap();
+        let transfer = target_runtime.export_thread_wait_handle(&target, remote_handle)
+            .unwrap();
+        let identity = (
+            transfer.process_id,
+            transfer.process_generation,
+            transfer.thread_id,
+            transfer.thread_incarnation,
+        );
+        let mut waiter_runtime = GuestSyncRuntime::new();
+        let imported = waiter_runtime.import_thread_wait_handles(
+            &mut waiter,
+            std::slice::from_ref(&transfer),
+        ).unwrap();
+        let imported_handle = imported[0];
+        assert_eq!(
+            waiter.handle_object(imported_handle),
+            Ok(GuestHandleObject::ThreadWait {
+                process_id: identity.0,
+                process_generation: identity.1,
+                thread_id: identity.2,
+                thread_incarnation: identity.3,
+            }),
+        );
+        assert_eq!(
+            waiter_runtime.is_signaled(&waiter, imported_handle),
+            Ok(false),
+        );
+        write_wait_handle(&mut waiter, imported_handle);
+        let mut wait = wait_context(1, -1);
+        assert_eq!(
+            waiter_runtime.dispatch_event_svc(
+                &mut waiter,
+                HorizonSyncSvcId::WaitSynchronization as u32,
+                &mut wait,
+            ).unwrap().disposition,
+            GuestSvcDisposition::Blocked,
+        );
+
+        target.terminate_thread(1).unwrap();
+        target_runtime.notify_thread_terminal(&target, 1);
+        assert!(waiter_runtime.notify_thread_wait_terminal_identity(&waiter, identity));
+        assert_eq!(
+            waiter_runtime.is_signaled(&waiter, imported_handle),
+            Ok(true),
+        );
+        assert_eq!(waiter_runtime.queued_completion_count(), 1);
+        let completion = waiter_runtime.peek_completion().unwrap();
+        assert_eq!(completion.result, GuestSyncSvcResult::Success);
+        assert_eq!(completion.index, 0);
+        assert!(waiter_runtime.acknowledge_completion(completion.sequence));
+        assert_eq!(
+            waiter_runtime.close_handle(&mut waiter, imported_handle),
+            GuestSyncSvcResult::Success,
+        );
+        assert!(waiter_runtime.thread_wait_objects.is_empty());
+        assert_eq!(
+            target.handle_object(remote_handle),
+            Ok(GuestHandleObject::Thread {
+                thread_id: 1,
+                thread_incarnation: identity.3,
+            }),
+        );
     }
 
     #[test]
