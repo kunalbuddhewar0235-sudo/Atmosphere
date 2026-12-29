@@ -5,13 +5,14 @@
 //! Per-process NvDrv descriptors are owned by this same IPC runtime and share
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
-//! TIPC, async IPC, domain input-object transfer, receive-list descriptors,
-//! Ioctl3 and unsupported NvDrv device ioctls remain explicitly unsupported.
+//! Selected SM TIPC and HIPC receive-list pointer transfers are implemented.
+//! True deferred server scheduling, domain input-object transfer, Ioctl3, and
+//! unsupported NvDrv device ioctls remain explicitly unsupported.
 //! Transfer-memory SVC 0x51/0x52 aliases are backed by shared Rust-owned pages.
 
 use crate::guest_handles::GuestHandleObject;
 use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
-use crate::guest_memory::{MemoryError, Permissions, PAGE_SIZE};
+use crate::guest_memory::{GuestMemoryRegionIdentity, MemoryError, Permissions, PAGE_SIZE};
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::guest_process::{GuestProcessError, GuestProcessSession};
 use crate::guest_sync_abi::GuestSyncSvcResult;
@@ -237,6 +238,12 @@ struct GuestIpcMapAliasMapping {
     size: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuestIpcScratchBuffer {
+    base: u64,
+    identity: GuestMemoryRegionIdentity,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct GuestIpcReceiveListEntry {
     address: u64,
@@ -248,6 +255,7 @@ struct ParsedHipcMessage {
     message_type: u16,
     raw: [u8; HIPC_MESSAGE_SIZE],
     raw_len: usize,
+    raw_end_offset: usize,
     has_pid: bool,
     process_id: Option<u64>,
     receive_list_type: usize,
@@ -911,6 +919,18 @@ impl GuestIpcRuntime {
         }
     }
 
+    fn cleanup_receive_scratch_buffer(
+        process: &mut GuestProcessSession,
+        scratch: &mut Option<GuestIpcScratchBuffer>,
+    ) -> Result<(), HorizonIpcError> {
+        let Some(workspace) = scratch.take() else {
+            return Ok(());
+        };
+        process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?
+            .unmap_ipc_scratch_buffer(workspace.base, workspace.identity)?;
+        Ok(())
+    }
+
     fn dispatch_parsed_request(
         &mut self,
         process: &mut GuestProcessSession,
@@ -929,12 +949,15 @@ impl GuestIpcRuntime {
         let mut alias_mappings =
             [GuestIpcMapAliasMapping::default(); MAXIMUM_IPC_MAP_ALIAS_DESCRIPTORS];
         let mut alias_mapping_count = 0usize;
+        let mut receive_scratch = None;
 
         let prepare_result = match request.message_type {
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
                 Self::prepare_map_alias_buffers(
                     process, request, &mut alias_mappings, &mut alias_mapping_count,
-                ).and_then(|()| prepare_receive_list_pointer_buffers(process, request))
+                ).and_then(|()| prepare_receive_list_pointer_buffers(
+                    process, request, &mut receive_scratch,
+                ))
             }
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
                 if request.has_pid || request.copy_count != 0 || request.move_count != 0
@@ -962,14 +985,18 @@ impl GuestIpcRuntime {
         };
 
         if let Err(error) = prepare_result {
-            let cleanup_result = Self::cleanup_map_alias_buffers(
+            let alias_cleanup = Self::cleanup_map_alias_buffers(
                 process, &alias_mappings, &mut alias_mapping_count,
+            );
+            let scratch_cleanup = Self::cleanup_receive_scratch_buffer(
+                process, &mut receive_scratch,
             );
             let complete_result = self.sessions.get_mut(session_index)
                 .and_then(Option::as_mut)
                 .ok_or(HorizonIpcError::InvalidHandle)?
                 .complete_request(active_request.request_id);
-            cleanup_result?;
+            alias_cleanup?;
+            scratch_cleanup?;
             complete_result?;
             return Err(error);
         }
@@ -995,14 +1022,18 @@ impl GuestIpcRuntime {
             _ => Err(HorizonIpcError::InvalidMessage),
         };
 
-        let cleanup_result = Self::cleanup_map_alias_buffers(
+        let alias_cleanup = Self::cleanup_map_alias_buffers(
             process, &alias_mappings, &mut alias_mapping_count,
+        );
+        let scratch_cleanup = Self::cleanup_receive_scratch_buffer(
+            process, &mut receive_scratch,
         );
         let complete_result = self.sessions.get_mut(session_index)
             .and_then(Option::as_mut)
             .ok_or(HorizonIpcError::InvalidHandle)?
             .complete_request(active_request.request_id);
-        cleanup_result?;
+        alias_cleanup?;
+        scratch_cleanup?;
         complete_result?;
         if self.sessions.get(session_index)
             .and_then(Option::as_ref)
@@ -2174,6 +2205,7 @@ impl GuestIpcRuntime {
 fn prepare_receive_list_pointer_buffers(
     process: &mut GuestProcessSession,
     request: &mut ParsedHipcMessage,
+    scratch: &mut Option<GuestIpcScratchBuffer>,
 ) -> Result<(), HorizonIpcError> {
     if request.pointer_count == 0 {
         return Ok(());
@@ -2182,6 +2214,17 @@ fn prepare_receive_list_pointer_buffers(
         || request.receive_list_entry_count > MAXIMUM_RECEIVE_LIST_ENTRIES
     {
         return Err(HorizonIpcError::LimitReached);
+    }
+
+    if request.receive_list_type == 1
+        && request.pointer_buffers.iter().take(request.pointer_count)
+            .any(|pointer| pointer.size != 0)
+        && scratch.is_none()
+    {
+        let (base, identity) = process.address_space_mut()
+            .ok_or(HorizonIpcError::InvalidState)?
+            .map_ipc_scratch_buffer_auto()?;
+        *scratch = Some(GuestIpcScratchBuffer { base, identity });
     }
 
     let mut staged: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -2206,11 +2249,34 @@ fn prepare_receive_list_pointer_buffers(
 
         let destination = match request.receive_list_type {
             0 => return Err(HorizonIpcError::OutOfResource),
-            // ToMessageBuffer allocates from the receiver's message-buffer
-            // tail and depends on the server buffer's physical/layout mode.
-            // That layout is not represented by this bounded single-process
-            // runtime, so reject rather than guessing an address.
-            1 => return Err(HorizonIpcError::UnsupportedMessage),
+            // ToMessageBuffer starts at the receiver's copied raw-message end,
+            // aligns each pointer destination to 16 bytes, and is bounded by the
+            // receiver's 0x100-byte message_buffer. This scratch page models the
+            // receiver TLS buffer without overwriting the caller's TLS request.
+            1 => {
+                let workspace = scratch.as_ref().ok_or(HorizonIpcError::InvalidState)?;
+                if request.raw_end_offset >= HIPC_MESSAGE_SIZE {
+                    return Err(HorizonIpcError::OutOfResource);
+                }
+                let message_end = workspace.base.checked_add(
+                    u64::try_from(request.raw_end_offset)
+                        .map_err(|_| HorizonIpcError::InvalidMessage)?,
+                ).ok_or(HorizonIpcError::InvalidPointer)?;
+                let unaligned = message_end.checked_add(shared_buffer_key)
+                    .ok_or(HorizonIpcError::InvalidPointer)?;
+                let destination = unaligned.checked_add(15)
+                    .ok_or(HorizonIpcError::InvalidPointer)? & !15u64;
+                let end = destination.checked_add(pointer.size)
+                    .ok_or(HorizonIpcError::InvalidPointer)?;
+                let buffer_end = workspace.base.checked_add(HIPC_MESSAGE_SIZE as u64)
+                    .ok_or(HorizonIpcError::InvalidPointer)?;
+                if destination >= end || end > buffer_end {
+                    return Err(HorizonIpcError::OutOfResource);
+                }
+                shared_buffer_key = end.checked_sub(message_end)
+                    .ok_or(HorizonIpcError::InvalidPointer)?;
+                destination
+            },
             2 => {
                 let entry = request.receive_list_entries.first()
                     .copied()
@@ -2478,6 +2544,7 @@ fn parse_hipc_request(
         message_type,
         raw,
         raw_len,
+        raw_end_offset: raw_end,
         has_pid,
         process_id,
         receive_list_type,
@@ -2551,6 +2618,7 @@ mod copy_handle_descriptor_tests {
             message_type: HIPC_CMIF_REQUEST,
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE + 4,
+            raw_end_offset: CMIF_HEADER_SIZE + 4,
             has_pid: false,
             process_id: None,
             receive_list_type: 0,
@@ -2625,6 +2693,7 @@ mod copy_handle_descriptor_tests {
             message_type: HIPC_CMIF_REQUEST,
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE,
+            raw_end_offset: CMIF_HEADER_SIZE,
             has_pid: false,
             process_id: None,
             receive_list_type: 0,
@@ -2756,6 +2825,7 @@ mod copy_handle_descriptor_tests {
             message_type: HIPC_CMIF_REQUEST,
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: DOMAIN_HEADER_SIZE,
+            raw_end_offset: DOMAIN_HEADER_SIZE,
             has_pid: false,
             process_id: None,
             receive_list_type: 0,
@@ -3030,6 +3100,7 @@ mod copy_handle_descriptor_tests {
             message_type: HIPC_CMIF_CONTROL,
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE,
+            raw_end_offset: CMIF_HEADER_SIZE,
             has_pid: false,
             process_id: None,
             receive_list_type: 0,
@@ -3184,6 +3255,7 @@ mod copy_handle_descriptor_tests {
             message_type: HIPC_CMIF_REQUEST,
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: 0,
+            raw_end_offset: CMIF_HEADER_SIZE,
             has_pid: false,
             process_id: None,
             receive_list_type: 0,
@@ -3232,7 +3304,7 @@ mod copy_handle_descriptor_tests {
             size: 0x100,
         };
 
-        prepare_receive_list_pointer_buffers(&mut process, &mut request).unwrap();
+        prepare_receive_list_pointer_buffers(&mut process, &mut request, &mut None).unwrap();
         assert_eq!(request.pointer_buffers[0].address, 0x11_010);
         let mut copied = [0u8; 4];
         process.address_space().unwrap().read(0x11_010, &mut copied).unwrap();
@@ -3277,7 +3349,7 @@ mod copy_handle_descriptor_tests {
             size: 4,
         };
 
-        prepare_receive_list_pointer_buffers(&mut process, &mut request).unwrap();
+        prepare_receive_list_pointer_buffers(&mut process, &mut request, &mut None).unwrap();
         assert_eq!(request.pointer_buffers[0].address, 0x23_000);
         assert_eq!(request.pointer_buffers[1].address, 0x22_000);
         let mut first = [0u8; 4];
@@ -3289,7 +3361,7 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
-    fn receive_list_rejects_short_destinations_and_message_buffer_tail_mode() {
+    fn receive_list_rejects_short_destinations_and_supports_message_buffer_tail_mode() {
         use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
 
         let mut memory = GuestMemory::new((PAGE_SIZE * 3) as u64).unwrap();
@@ -3315,7 +3387,7 @@ mod copy_handle_descriptor_tests {
             size: 2,
         };
         assert!(matches!(
-            prepare_receive_list_pointer_buffers(&mut process, &mut short),
+            prepare_receive_list_pointer_buffers(&mut process, &mut short, &mut None),
             Err(HorizonIpcError::OutOfResource),
         ));
         assert_eq!(short.pointer_buffers[0].address, 0x30_000);
@@ -3327,10 +3399,36 @@ mod copy_handle_descriptor_tests {
         message_tail.pointer_count = 1;
         message_tail.pointer_buffers[0] = short.pointer_buffers[0];
         message_tail.receive_list_type = 1;
+        message_tail.raw_end_offset = 0x21;
+        let mut scratch = None;
+        prepare_receive_list_pointer_buffers(
+            &mut process, &mut message_tail, &mut scratch,
+        ).unwrap();
+        let workspace = scratch.unwrap();
+        assert_eq!(message_tail.pointer_buffers[0].address, workspace.base + 0x30);
+        let mut tail_bytes = [0u8; 4];
+        process.address_space().unwrap()
+            .read(workspace.base + 0x30, &mut tail_bytes).unwrap();
+        assert_eq!(&tail_bytes, b"DATA");
+        GuestIpcRuntime::cleanup_receive_scratch_buffer(&mut process, &mut scratch).unwrap();
+        assert_eq!(scratch, None);
+
+        let mut overflow = receive_list_request();
+        overflow.pointer_count = 1;
+        overflow.pointer_buffers[0] = short.pointer_buffers[0];
+        overflow.receive_list_type = 1;
+        overflow.raw_end_offset = HIPC_MESSAGE_SIZE - 8;
+        let mut overflow_scratch = None;
         assert!(matches!(
-            prepare_receive_list_pointer_buffers(&mut process, &mut message_tail),
-            Err(HorizonIpcError::UnsupportedMessage),
+            prepare_receive_list_pointer_buffers(
+                &mut process, &mut overflow, &mut overflow_scratch,
+            ),
+            Err(HorizonIpcError::OutOfResource),
         ));
+        GuestIpcRuntime::cleanup_receive_scratch_buffer(
+            &mut process, &mut overflow_scratch,
+        ).unwrap();
+        assert_eq!(overflow_scratch, None);
     }
 
     #[test]
