@@ -44,6 +44,8 @@ use std::time::{Duration, Instant};
 
 const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
 const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
+const SVC_CLOSE_HANDLE: u32 = 0x16;
+const SVC_CREATE_SHARED_MEMORY: u32 = 0x50;
 const SVC_CREATE_TRANSFER_MEMORY: u32 = 0x15;
 const SVC_MAP_TRANSFER_MEMORY: u32 = 0x51;
 const SVC_UNMAP_TRANSFER_MEMORY: u32 = 0x52;
@@ -85,6 +87,8 @@ const MAXIMUM_COPY_HANDLES: usize = 4;
 const MAXIMUM_MOVE_HANDLES: usize = 4;
 const MAXIMUM_SUPPORTED_NPAD_IDS: usize = 9;
 const MAXIMUM_NVDRV_IOCTL_BYTES: usize = 64;
+const MAX_KERNEL_SHARED_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_KERNEL_SHARED_MEMORY_BYTES_TOTAL: usize = 256 * 1024 * 1024;
 const HIPC_MESSAGE_SIZE: usize = 0x100;
 const TLS_IPC_BUFFER_OFFSET: u64 = 0x80;
 const CMIF_HEADER_SIZE: usize = 0x10;
@@ -121,6 +125,10 @@ pub enum HorizonIpcError {
     Memory(MemoryError),
     SharedMemory(HidSharedMemoryError),
     KernelSharedMemory(KernelSharedMemoryError),
+}
+
+fn is_valid_shared_memory_permission(permission: u32) -> bool {
+    permission & !0x3 == 0 && permission != 0x2
 }
 
 impl From<MemoryError> for HorizonIpcError {
@@ -388,6 +396,9 @@ enum SmServiceHandleTransferObject {
     /// intentionally recreated there only when the source has no open FDs,
     /// initialization, retained transfer-memory handle or other NvDrv session.
     BuiltinNvDrvSession(IpcSession),
+    /// Unregistered SM root session; registration identity is process-local
+    /// and is intentionally attached only after import into the destination.
+    BuiltinSmSession(IpcSession),
 }
 
 struct SmServiceHandleTransfer {
@@ -414,7 +425,8 @@ fn ipc_handle_service_ports_are_live(
         | SmServiceHandleTransferObject::Session { .. }
         | SmServiceHandleTransferObject::AppletResourceSession { .. }
         | SmServiceHandleTransferObject::BuiltinHidSession { .. }
-        | SmServiceHandleTransferObject::BuiltinNvDrvSession(_) => true,
+        | SmServiceHandleTransferObject::BuiltinNvDrvSession(_)
+        | SmServiceHandleTransferObject::BuiltinSmSession(_) => true,
     })
 }
 
@@ -1615,6 +1627,49 @@ impl GuestIpcRuntime {
     /// Create a transferable KSharedMemory object over an existing guest range.
     /// The source mapping identity and both access policies are captured before
     /// the object handle is published.
+    /// Create a kernel-owned, sparse zero-filled KSharedMemory object.
+    fn create_shared_memory_object(
+        &mut self,
+        process: &mut GuestProcessSession,
+        size: usize,
+        owner_permission: u32,
+        guest_permission: u32,
+    ) -> Result<u32, HorizonIpcError> {
+        if size == 0 || size % PAGE_SIZE != 0
+            || size > MAX_KERNEL_SHARED_MEMORY_BYTES
+            || !is_valid_shared_memory_permission(owner_permission)
+            || !is_valid_shared_memory_permission(guest_permission)
+        {
+            return Err(HorizonIpcError::InvalidArgument);
+        }
+        let owner_process_id = process.address_space_owner_process_id();
+        let owner_process_generation = process.process_object_generation();
+        if owner_process_id == 0 || owner_process_generation == 0 {
+            return Err(HorizonIpcError::InvalidState);
+        }
+        let current_bytes = self.kernel_shared_memories.iter()
+            .try_fold(0usize, |total, shared| total.checked_add(shared.size()))
+            .ok_or(HorizonIpcError::OutOfResource)?;
+        if current_bytes.checked_add(size)
+            .is_none_or(|total| total > MAX_KERNEL_SHARED_MEMORY_BYTES_TOTAL)
+        {
+            return Err(HorizonIpcError::OutOfResource);
+        }
+        self.kernel_shared_memories.try_reserve(1)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
+        let backing = GuestMemorySharedRegion::try_zeroed(size)
+            .map_err(HorizonIpcError::Memory)?;
+        let object_id = self.allocate_object_id()?;
+        let shared = KernelSharedMemory::new(
+            object_id, owner_process_id, owner_process_generation,
+            owner_permission, guest_permission, backing,
+        )?;
+        let handle = process.insert_shared_memory_handle(object_id)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
+        self.kernel_shared_memories.push(shared);
+        Ok(handle)
+    }
+
     pub fn create_shared_memory_handle(
         &mut self,
         process: &mut GuestProcessSession,
@@ -1647,7 +1702,12 @@ impl GuestIpcRuntime {
             .map_err(|_| HorizonIpcError::OutOfResource)?;
         let object_id = self.allocate_object_id()?;
         let shared = KernelSharedMemory::new(
-            object_id, owner_permission, guest_permission, backing,
+            object_id,
+            process.address_space_owner_process_id(),
+            process.process_object_generation(),
+            owner_permission,
+            guest_permission,
+            backing,
         )?;
         let handle = process.insert_shared_memory_handle(object_id)
             .map_err(|_| HorizonIpcError::OutOfResource)?;
@@ -1971,6 +2031,23 @@ impl GuestIpcRuntime {
             return Err(GuestSyncSvcResult::InvalidHandle);
         }
 
+        // An SM root session is transferable only before RegisterClient and
+        // before this runtime owns any service registration. Its complete
+        // domain object table is value state; process registration is re-bound
+        // only when the receiver explicitly calls RegisterClient.
+        if session.service == IpcServiceKind::Sm {
+            if session.sm_client_process_identity.is_some()
+                || session.registered_service_port_object_id.is_some()
+                || session.registered_service_connection_id.is_some()
+                || session.registered_server_side
+                || self.owned_sm_services.iter().any(Option::is_some)
+                || !self.pending_reply_and_receive.is_empty()
+            {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            return Ok(SmServiceHandleTransferObject::BuiltinSmSession(session));
+        }
+
         // NvDrv state is process-bound. Permit a move only for a sole,
         // pristine service session so the receiver can create its own empty
         // manager; never retarget open descriptors, GPU mappings or Initialize.
@@ -2181,6 +2258,44 @@ impl GuestIpcRuntime {
         }
     }
 
+
+    fn import_builtin_sm_session_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session: IpcSession,
+    ) -> Result<u32, GuestSyncSvcResult> {
+        if session.service != IpcServiceKind::Sm
+            || session.object_id == 0
+            || session.sm_client_process_identity.is_some()
+            || session.registered_service_port_object_id.is_some()
+            || session.registered_service_connection_id.is_some()
+            || session.registered_server_side
+            || self.owned_sm_services.iter().any(Option::is_some)
+        {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+        if process.address_space_owner_process_id() == 0
+            || process.process_object_generation() == 0
+        {
+            return Err(GuestSyncSvcResult::InvalidState);
+        }
+        if let Some(existing) = self.sessions.iter().flatten()
+            .find(|existing| existing.object_id == session.object_id)
+        {
+            if existing != &session {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            return process.insert_session_handle(session.object_id)
+                .map_err(|_| GuestSyncSvcResult::OutOfHandles);
+        }
+        let Some(slot) = self.sessions.iter().position(Option::is_none) else {
+            return Err(GuestSyncSvcResult::OutOfHandles);
+        };
+        let handle = process.insert_session_handle(session.object_id)
+            .map_err(|_| GuestSyncSvcResult::OutOfHandles)?;
+        self.sessions[slot] = Some(session);
+        Ok(handle)
+    }
 
     fn import_builtin_nvdrv_session_handle(
         &mut self,
@@ -4008,6 +4123,8 @@ impl GuestIpcRuntime {
                 maxwell,
             ),
             SVC_ACCEPT_SESSION => self.accept_session(process, context),
+            SVC_CLOSE_HANDLE => self.close_guest_handle(process, context, sync_runtime),
+            SVC_CREATE_SHARED_MEMORY => self.create_kernel_shared_memory(process, context),
             SVC_MAP_SHARED_MEMORY => self.map_shared_memory(process, context),
             SVC_UNMAP_SHARED_MEMORY => self.unmap_shared_memory(process, context),
             SVC_CREATE_TRANSFER_MEMORY => self.create_transfer_memory(process, context),
@@ -4020,6 +4137,90 @@ impl GuestIpcRuntime {
             disposition: GuestSvcDisposition::Handled,
             svc_number,
         })
+    }
+
+    fn close_guest_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) -> u32 {
+        let handle = match u32::try_from(context.x[0]) {
+            Ok(handle) if handle != 0 => handle,
+            _ => return GuestSyncSvcResult::InvalidHandle as u32,
+        };
+        let object = match process.handle_object(handle) {
+            Ok(object) => object,
+            Err(_) => return GuestSyncSvcResult::InvalidHandle as u32,
+        };
+        let result = match object {
+            GuestHandleObject::Event { .. }
+            | GuestHandleObject::Process { .. }
+            | GuestHandleObject::Thread { .. }
+            | GuestHandleObject::ThreadWait { .. } => sync_runtime.close_handle(process, handle),
+            _ => process.close_handle(handle)
+                .map(|_| GuestSyncSvcResult::Success)
+                .unwrap_or(GuestSyncSvcResult::InvalidHandle),
+        };
+        if result == GuestSyncSvcResult::Success {
+            self.prune_orphaned_sessions(process);
+            self.prune_orphaned_shared_memories(process);
+        }
+        result as u32
+    }
+
+    /// SVC 0x50 CreateSharedMemory(out_handle_ptr, size, owner_permission,
+    /// guest_permission). The backing is sparse until the first write.
+    fn create_kernel_shared_memory(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let output_address = context.x[0];
+        if output_address == 0
+            || !process.address_space().is_some_and(|memory| memory.validate_write(output_address, 4))
+        {
+            return HorizonMemorySvcResult::InvalidAddress as u32;
+        }
+        let size = match usize::try_from(context.x[1]) {
+            Ok(size) => size,
+            Err(_) => return HorizonMemorySvcResult::InvalidSize as u32,
+        };
+        let owner_permission = match u32::try_from(context.x[2]) {
+            Ok(permission) => permission,
+            Err(_) => return HorizonMemorySvcResult::InvalidCombination as u32,
+        };
+        let guest_permission = match u32::try_from(context.x[3]) {
+            Ok(permission) => permission,
+            Err(_) => return HorizonMemorySvcResult::InvalidCombination as u32,
+        };
+        if size == 0 || size % PAGE_SIZE != 0 || size > MAX_KERNEL_SHARED_MEMORY_BYTES {
+            return HorizonMemorySvcResult::InvalidSize as u32;
+        }
+        if !is_valid_shared_memory_permission(owner_permission)
+            || !is_valid_shared_memory_permission(guest_permission)
+        {
+            return HorizonMemorySvcResult::InvalidCombination as u32;
+        }
+        let handle = match self.create_shared_memory_object(
+            process, size, owner_permission, guest_permission,
+        ) {
+            Ok(handle) => handle,
+            Err(HorizonIpcError::OutOfResource | HorizonIpcError::Memory(MemoryError::AllocationFailure)) => {
+                return GuestSyncSvcResult::OutOfResource as u32;
+            }
+            Err(HorizonIpcError::InvalidArgument) => return HorizonMemorySvcResult::InvalidSize as u32,
+            Err(_) => return GuestSyncSvcResult::InvalidState as u32,
+        };
+        let written = process.address_space_mut()
+            .ok_or(MemoryError::MissingMapping)
+            .and_then(|memory| memory.write(output_address, &handle.to_le_bytes()));
+        if written.is_err() {
+            let _ = process.close_handle(handle);
+            self.prune_orphaned_shared_memories(process);
+            return HorizonMemorySvcResult::InvalidAddress as u32;
+        }
+        0
     }
 
     /// SVC 0x15 CreateTransferMemory. The range is retained as a typed
@@ -5353,7 +5554,11 @@ impl GuestIpcRuntime {
             let Some(memory) = process.address_space_mut() else {
                 return GuestSyncSvcResult::InvalidState as u32;
             };
-            return match shared.map_into(memory, address, size, permission) {
+            return match shared.map_into_for_process(
+                process.address_space_owner_process_id(),
+                process.process_object_generation(),
+                memory, address, size, permission,
+            ) {
                 Ok(()) => 0,
                 Err(KernelSharedMemoryError::InvalidPermission) => ((108 << 9) | 1) as u32,
                 Err(KernelSharedMemoryError::InvalidArgument) => ((101 << 9) | 1) as u32,
@@ -5478,6 +5683,8 @@ impl GuestIpcRuntime {
             && SVC_SEND_SYNC_REQUEST == 0x21
             && SVC_MAP_SHARED_MEMORY == 0x13
             && SVC_UNMAP_SHARED_MEMORY == 0x14
+            && SVC_CLOSE_HANDLE == 0x16
+            && SVC_CREATE_SHARED_MEMORY == 0x50
             && SVC_CREATE_TRANSFER_MEMORY == 0x15
             && SVC_MAP_TRANSFER_MEMORY == 0x51
             && SVC_UNMAP_TRANSFER_MEMORY == 0x52
@@ -7888,6 +8095,9 @@ fn import_ipc_handle_transfers(
             }
             SmServiceHandleTransferObject::BuiltinNvDrvSession(session) => {
                 ipc_runtime.import_builtin_nvdrv_session_handle(process, *session)
+            }
+            SmServiceHandleTransferObject::BuiltinSmSession(session) => {
+                ipc_runtime.import_builtin_sm_session_handle(process, *session)
             }
             SmServiceHandleTransferObject::ServicePort { port_object_id } => {
                 if !service_ports_live {
@@ -11021,6 +11231,143 @@ mod registered_service_request_reply_tests {
         assert_ne!(fd, 0);
         assert_eq!(target_runtime.nvdrv_open_file_count(), 1);
         assert_eq!(source_runtime.nvdrv_open_file_count(), 0);
+    }
+
+    #[test]
+    fn unregistered_sm_root_session_copies_and_moves_before_client_registration() {
+        let mut source = ready_process_for_control_tests_with_id(0xA4A0);
+        let mut copy_target = ready_process_for_control_tests_with_id(0xA4A1);
+        let mut move_target = ready_process_for_control_tests_with_id(0xA4A2);
+        let mut source_runtime = GuestIpcRuntime::new();
+        let mut copy_runtime = GuestIpcRuntime::new();
+        let mut move_runtime = GuestIpcRuntime::new();
+        let source_sync = GuestSyncRuntime::new();
+        let mut copy_sync = GuestSyncRuntime::new();
+        let mut move_sync = GuestSyncRuntime::new();
+
+        let (object_id, source_handle) =
+            source_runtime.insert_session(&mut source, IpcServiceKind::Sm).unwrap();
+        let transfers = capture_ipc_handle_values(
+            &source_runtime, &source, &source_sync, &[source_handle], &[],
+        ).unwrap();
+        assert!(matches!(
+            transfers.first().map(|transfer| &transfer.object),
+            Some(SmServiceHandleTransferObject::BuiltinSmSession(_)),
+        ));
+        let mut copy_descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut copy_descriptor, 4, 1 << 31);
+        write_u32(&mut copy_descriptor, 8, 1 << 1);
+        write_u32(&mut copy_descriptor, 12, source_handle);
+        let copied = import_ipc_handle_transfers(
+            &mut copy_runtime, &mut copy_target, Some(&mut copy_sync),
+            &mut copy_descriptor, &transfers, true,
+        ).unwrap();
+        assert_eq!(
+            copy_target.handle_object(copied[0]),
+            Ok(GuestHandleObject::Session { object_id }),
+        );
+        let copy_index = copy_runtime.session_index_for_handle(&copy_target, copied[0]).unwrap();
+        copy_runtime.register_sm_client(&copy_target, copy_index).unwrap();
+        assert!(copy_runtime.sm_client_is_registered(&copy_target, copy_index));
+        assert!(source.handle_object(source_handle).is_ok());
+
+        let moved_source = source.duplicate_handle(source_handle).unwrap();
+        let move_transfers = capture_ipc_handle_values(
+            &source_runtime, &source, &source_sync, &[], &[moved_source],
+        ).unwrap();
+        let mut move_descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut move_descriptor, 4, 1 << 31);
+        write_u32(&mut move_descriptor, 8, 1 << 5);
+        write_u32(&mut move_descriptor, 12, moved_source);
+        let moved = import_ipc_handle_transfers(
+            &mut move_runtime, &mut move_target, Some(&mut move_sync),
+            &mut move_descriptor, &move_transfers, true,
+        ).unwrap();
+        source.close_handle(moved_source).unwrap();
+        source_runtime.prune_orphaned_sessions(&mut source);
+        assert!(source.handle_object(source_handle).is_ok());
+        let move_index = move_runtime.session_index_for_handle(&move_target, moved[0]).unwrap();
+        move_runtime.register_sm_client(&move_target, move_index).unwrap();
+        assert!(move_runtime.sm_client_is_registered(&move_target, move_index));
+    }
+
+    #[test]
+    fn sm_root_session_transfer_is_rejected_after_process_registration() {
+        let mut source = ready_process_for_control_tests_with_id(0xA4A3);
+        let mut runtime = GuestIpcRuntime::new();
+        let sync = GuestSyncRuntime::new();
+        let (_, handle) = runtime.insert_session(&mut source, IpcServiceKind::Sm).unwrap();
+        let index = runtime.session_index_for_handle(&source, handle).unwrap();
+        runtime.register_sm_client(&source, index).unwrap();
+        assert!(matches!(
+            capture_ipc_handle_values(&runtime, &source, &sync, &[handle], &[]),
+            Err(GuestSyncSvcResult::InvalidHandle),
+        ));
+    }
+
+    #[test]
+    fn create_shared_memory_svc_allocates_sparse_backing_and_selects_owner_permissions() {
+        let mut process = ready_process_for_shared_memory_transfer_tests(0xA4A4);
+        let target = ready_process_for_shared_memory_transfer_tests(0xA4A5);
+        let mut runtime = GuestIpcRuntime::new();
+        process.address_space_mut().unwrap()
+            .map(0x20_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let context = GuestSvcContext {
+            x: [0x20_000, (PAGE_SIZE * 2) as u64, 3, 1, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        assert_eq!(runtime.create_kernel_shared_memory(&mut process, &context), 0);
+        let mut out = [0u8; 4];
+        process.address_space().unwrap().read(0x20_000, &mut out).unwrap();
+        let handle = u32::from_le_bytes(out);
+        let GuestHandleObject::SharedMemory { object_id } = process.handle_object(handle).unwrap()
+        else { panic!("CreateSharedMemory must return KSharedMemory"); };
+        let shared = runtime.kernel_shared_memories.iter()
+            .find(|shared| shared.object_id() == object_id).unwrap();
+        assert_eq!(shared.permission_for_process(
+            process.address_space_owner_process_id(), process.process_object_generation(),
+        ), Ok(3));
+        assert_eq!(shared.permission_for_process(
+            target.address_space_owner_process_id(), target.process_object_generation(),
+        ), Ok(1));
+
+        let fail_write = GuestSvcContext {
+            x: [0x30_000, (PAGE_SIZE * 2) as u64, 1, 1, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        assert_eq!(
+            runtime.create_kernel_shared_memory(&mut process, &fail_write),
+            HorizonMemorySvcResult::InvalidAddress as u32,
+        );
+        assert_eq!(
+            process.handle_object_reference_count(GuestHandleObject::SharedMemory { object_id }),
+            1,
+        );
+    }
+
+    #[test]
+    fn close_handle_svc_releases_shared_memory_alias_and_kernel_object() {
+        let mut process = ready_process_for_shared_memory_transfer_tests(0xA4A6);
+        let mut runtime = GuestIpcRuntime::new();
+        let handle = runtime.create_shared_memory_object(
+            &mut process, PAGE_SIZE, 3, 1,
+        ).unwrap();
+        let object_id = match process.handle_object(handle).unwrap() {
+            GuestHandleObject::SharedMemory { object_id } => object_id,
+            _ => unreachable!(),
+        };
+        assert_eq!(runtime.kernel_shared_memories.len(), 1);
+        let context = GuestSvcContext {
+            x: [u64::from(handle), 0, 0, 0, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        assert_eq!(
+            runtime.close_guest_handle(&mut process, &context, &mut GuestSyncRuntime::new()),
+            GuestSyncSvcResult::Success as u32,
+        );
+        assert!(process.handle_object(handle).is_err());
+        assert!(runtime.kernel_shared_memories.iter()
+            .all(|shared| shared.object_id() != object_id));
     }
 
     #[test]

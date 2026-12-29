@@ -34,6 +34,8 @@ pub enum HorizonSvcId {
     MapSharedMemory = 0x13,
     UnmapSharedMemory = 0x14,
     CreateTransferMemory = 0x15,
+    CloseHandle = 0x16,
+    CreateSharedMemory = 0x50,
     MapTransferMemory = 0x51,
     UnmapTransferMemory = 0x52,
     ConnectToNamedPort = 0x1F,

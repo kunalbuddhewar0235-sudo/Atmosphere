@@ -109,6 +109,29 @@ pub(crate) struct GuestMemorySharedRegion {
 }
 
 impl GuestMemorySharedRegion {
+    /// Create sparse zero-filled shared backing. Metadata allocation is completed
+    /// before the object can be published; physical pages remain uncommitted until
+    /// the first write through any alias.
+    pub(crate) fn try_zeroed(size: usize) -> Result<Self, MemoryError> {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let page_count = size / PAGE_SIZE;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for _ in 0..page_count {
+            let slot = FallibleShared::try_new(RwLock::new(None))
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            pages.push(slot);
+        }
+        let mut memory_attributes = Vec::new();
+        memory_attributes.try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        memory_attributes.resize(page_count, 0);
+        Ok(Self { size, pages, memory_attributes })
+    }
+
     pub(crate) fn try_from_bytes(bytes: &[u8]) -> Result<Self, MemoryError> {
         if bytes.is_empty() || bytes.len() % PAGE_SIZE != 0 {
             return Err(MemoryError::InvalidInput);
