@@ -6449,7 +6449,7 @@ mod registered_service_request_reply_tests {
             u32::from(HIPC_CMIF_RESPONSE),
         );
         assert!(client_runtime.acknowledge_ipc_completion(client_wakeup.sequence));
-        let mut received = [0u8; 21];
+        let mut received = [0u8; 20];
         client_process.address_space().unwrap()
             .read(CLIENT_RECEIVE_BUFFER, &mut received).unwrap();
         assert_eq!(&received, b"server-output-buffer");
