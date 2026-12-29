@@ -5483,6 +5483,36 @@ mod registered_service_request_reply_tests {
         process
     }
 
+    fn register_tipc_sm_client(
+        runtime: &mut GuestIpcRuntime,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+    ) {
+        let request = ParsedHipcMessage {
+            message_type: HIPC_TIPC_COMMAND_BASE,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: 0,
+            has_pid: true,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
+        };
+        let reply = runtime.dispatch_tipc(process, session_index, &request).unwrap();
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_SUCCESS as u32));
+    }
+
     fn block_thread(process: &mut GuestProcessSession) {
         process.start_thread(1).unwrap();
         process.block_thread(1).unwrap();
