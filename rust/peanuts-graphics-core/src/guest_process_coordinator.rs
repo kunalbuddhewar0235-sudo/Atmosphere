@@ -2035,6 +2035,53 @@ impl GuestProcessSessionCoordinator {
             }
             index += 1;
         }
+
+        // Remote thread handles carry process generation plus thread
+        // incarnation. Resolve them against the managed target process and
+        // complete receiver-local waits only after the exact target is terminal.
+        let mut terminal_thread_notifications: Vec<(usize, (u64, u64, u64, u64))> =
+            Vec::new();
+        for (waiter_index, waiter_slot) in self.processes.iter().enumerate() {
+            let Some(waiter) = waiter_slot.as_ref() else { continue; };
+            if Self::is_terminal(waiter.session.state()) {
+                continue;
+            }
+            let targets: Vec<_> = waiter.sync_runtime.thread_wait_targets().collect();
+            for identity in targets {
+                let Some(target_index) = self.process_indices.get(&identity.0).copied() else {
+                    continue;
+                };
+                let Some(target) = self.processes[target_index].as_ref() else {
+                    continue;
+                };
+                let target_terminal = target.session.process_object_generation() != identity.1
+                    || Self::is_terminal(target.session.state())
+                    || target.session.thread(identity.2).is_none_or(|thread| {
+                        thread.incarnation != identity.3
+                            || matches!(
+                                thread.state,
+                                crate::guest_process::GuestThreadState::Exited
+                                    | crate::guest_process::GuestThreadState::Faulted
+                            )
+                    });
+                if target_terminal {
+                    terminal_thread_notifications.try_reserve(1)
+                        .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+                    terminal_thread_notifications.push((waiter_index, identity));
+                }
+            }
+        }
+        for (waiter_index, identity) in terminal_thread_notifications {
+            let Some(waiter) = self.processes[waiter_index].as_mut() else {
+                return Err(GuestProcessCoordinatorError::InvariantFailure);
+            };
+            if waiter.session.state() == GuestProcessState::Ready {
+                waiter.sync_runtime.notify_thread_wait_terminal_identity(
+                    &waiter.session,
+                    identity,
+                );
+            }
+        }
         Ok(())
     }
 
