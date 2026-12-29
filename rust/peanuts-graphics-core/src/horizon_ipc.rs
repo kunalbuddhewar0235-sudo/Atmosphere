@@ -57,7 +57,7 @@ const CMIF_SFCO: u32 = 0x4F43_4653;
 
 const MAXIMUM_SESSIONS: usize = 16;
 const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
-const MAXIMUM_DOMAIN_INPUT_OBJECTS: usize = MAXIMUM_DOMAIN_OBJECTS;
+const MAXIMUM_DOMAIN_INPUT_OBJECTS: usize = MAXIMUM_DOMAIN_OBJECTS + 1;
 const CMIF_MAXIMUM_DOMAIN_OBJECT_ALIGNMENT_TAIL: usize = 19;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
 const MAXIMUM_MAPPED_BUFFERS: usize = 4;
@@ -1729,7 +1729,7 @@ impl GuestIpcRuntime {
     pub fn abi_self_check() -> bool {
         MAXIMUM_SESSIONS == 16
             && MAXIMUM_DOMAIN_OBJECTS == 8
-            && MAXIMUM_DOMAIN_INPUT_OBJECTS == 8
+            && MAXIMUM_DOMAIN_INPUT_OBJECTS == 9
             && CMIF_MAXIMUM_DOMAIN_OBJECT_ALIGNMENT_TAIL == 19
             && MAXIMUM_MAPPED_BUFFERS == 4
             && MAXIMUM_RECEIVE_STATIC_BUFFERS == 13
@@ -1996,6 +1996,33 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
+    fn domain_input_objects_accept_root_plus_all_bounded_child_objects() {
+        let mut session = IpcSession::new(10, IpcServiceKind::Sm);
+        session.domain = true;
+        let mut expected = [0u32; MAXIMUM_DOMAIN_INPUT_OBJECTS];
+        expected[0] = 1; // The root object is separate from the eight child slots.
+        for slot in expected.iter_mut().skip(1) {
+            *slot = session.add_domain_object(IpcServiceKind::Hid).unwrap();
+        }
+
+        let mut raw = [0u8; HIPC_MESSAGE_SIZE];
+        for (index, object_id) in expected.iter().enumerate() {
+            write_u32(&mut raw, 32 + index * 4, *object_id);
+        }
+        let raw_len = 32 + MAXIMUM_DOMAIN_INPUT_OBJECTS * 4;
+        let parsed = parse_domain_input_objects(
+            &session,
+            &raw,
+            raw_len,
+            32,
+            MAXIMUM_DOMAIN_INPUT_OBJECTS,
+        ).unwrap();
+
+        assert_eq!(parsed.count, MAXIMUM_DOMAIN_INPUT_OBJECTS);
+        assert_eq!(parsed.object_ids, expected);
+    }
+
+    #[test]
     fn domain_input_objects_reject_unknown_zero_and_truncated_references() {
         let mut session = IpcSession::new(8, IpcServiceKind::Sm);
         session.domain = true;
@@ -2040,7 +2067,13 @@ mod copy_handle_descriptor_tests {
             Err(HorizonIpcError::LimitReached),
         ));
         assert!(matches!(
-            parse_domain_input_objects(&session, &raw, 36, 32, 0),
+            parse_domain_input_objects(
+                &session,
+                &raw,
+                33 + CMIF_MAXIMUM_DOMAIN_OBJECT_ALIGNMENT_TAIL,
+                32,
+                0,
+            ),
             Err(HorizonIpcError::InvalidMessage),
         ));
         // The data-word count includes the 16-byte alignment reserve and
