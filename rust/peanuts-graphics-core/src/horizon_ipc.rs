@@ -9823,6 +9823,64 @@ mod registered_service_request_reply_tests {
         ).unwrap()
     }
 
+    struct CompletionNvDrvMemoryApi;
+
+    impl NvDrvMemoryApi for CompletionNvDrvMemoryApi {
+        fn is_uncached_guest_range(&self, _address: u64, _length: usize)
+            -> Result<bool, NvDrvError> { Ok(true) }
+
+        fn register_gpu_memory(
+            &mut self, _memory_handle: u32, _address: u64, _length: u64,
+            _access: crate::parallel_runtime_contracts::ResourceAccess,
+        ) -> Result<crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity, NvDrvError> {
+            Err(NvDrvError::NotSupported)
+        }
+
+        fn unregister_gpu_memory(
+            &mut self, _identity: crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity,
+        ) -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+
+        fn add_gpu_va_regions(&mut self, _regions: &[(u64, u32, u64)])
+            -> Result<(), NvDrvError> { Ok(()) }
+
+        fn reserve_gpu_va(&self, _pages: u64, _page_size: u32, _alignment: u64)
+            -> Result<u64, NvDrvError> { Err(NvDrvError::NotSupported) }
+
+        fn reserve_gpu_va_at(&self, _address: u64, _pages: u64, _page_size: u32)
+            -> Result<u64, NvDrvError> { Err(NvDrvError::NotSupported) }
+
+        fn gpu_va_reservation_contains(&self, _address: u64, _byte_len: u64, _page_size: u32)
+            -> Result<bool, NvDrvError> { Err(NvDrvError::NotSupported) }
+
+        fn free_gpu_va(&self, _address: u64, _pages: u64, _page_size: u32)
+            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+
+        fn free_gpu_va_batch(&mut self, _spaces: &[(u64, u64, u32)])
+            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+
+        fn remove_gpu_va_regions(&mut self, _regions: &[(u64, u32, u64)])
+            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+
+        fn map_gpu_buffer(
+            &mut self, _identity: crate::guest_gpu_memory_map::GuestGpuMemoryObjectIdentity,
+            _buffer_offset: u64, _mapping_size: u64, _gpu_va: u64,
+        ) -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+
+        fn unmap_gpu_buffer(&mut self, _gpu_va: u64)
+            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+
+        fn read_guest_gpu_memory(&self, _gpu_va: u64, output: &mut [u8])
+            -> Result<(), NvDrvError> {
+            output.fill(0);
+            Ok(())
+        }
+
+        fn process_maxwell_pushbuffer_segments(
+            &mut self, _segments: &[&[u32]],
+        ) -> Result<crate::maxwell_command_processor::MaxwellCommandProcessorReport, NvDrvError> {
+            Ok(crate::maxwell_command_processor::MaxwellCommandProcessorReport::default())
+        }
+    }
 
     #[test]
     fn nvdrv_service_commands_query_events_status_aruid_and_ioctl3() {
@@ -9943,6 +10001,89 @@ mod registered_service_request_reply_tests {
         ).unwrap();
         assert_eq!(body_len, 4);
         assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert!(sync_runtime.export_event_handle(&process, event_handle)
+            .unwrap().signaled.load(Ordering::Acquire));
+
+        // Clearing the event after the CPU-side increment lets this regression
+        // distinguish the later GPU-fence completion signal.
+        assert_eq!(
+            sync_runtime.clear_event(&process, event_handle),
+            GuestSyncSvcResult::Success,
+        );
+
+        // Queue one bounded GPFIFO2 submission without executing a live GPU.
+        // The completion callback below is the same one used after Vulkan's
+        // vkWaitForFences success path.
+        let nvmap_fd = runtime.nvdrv.open(NvDrvDevice::NvMap).unwrap();
+        let as_fd = runtime.nvdrv.open(NvDrvDevice::NvHostAsGpu).unwrap();
+        let gpu_fd = runtime.nvdrv.open(NvDrvDevice::NvHostGpu).unwrap();
+        let mut completion_memory = CompletionNvDrvMemoryApi;
+
+        let mut as_ex = [0u8; 40];
+        write_u32(&mut as_ex, 0, crate::nvdrv::DEFAULT_BIG_PAGE_SIZE);
+        write_u64(&mut as_ex, 16, 0x1000_0000);
+        write_u64(&mut as_ex, 24, 0x3000_0000);
+        write_u64(&mut as_ex, 32, 0x2000_0000);
+        assert_eq!(
+            runtime.nvdrv.ioctl(
+                as_fd, crate::nvdrv::NVGPU_AS_IOCTL_ALLOC_AS_EX, &as_ex,
+                &mut completion_memory,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(
+            runtime.nvdrv.ioctl(
+                gpu_fd, crate::nvdrv::NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
+                &nvmap_fd.to_le_bytes(), &mut completion_memory,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(
+            runtime.nvdrv.ioctl(
+                as_fd, crate::nvdrv::NVGPU_AS_IOCTL_BIND_CHANNEL,
+                &gpu_fd.to_le_bytes(), &mut completion_memory,
+            ).result,
+            NvResultCode::Success,
+        );
+        let mut allocate_gpfifo = [0u8; 8];
+        write_u32(&mut allocate_gpfifo, 0, 1);
+        assert_eq!(
+            runtime.nvdrv.ioctl(
+                gpu_fd, crate::nvdrv::NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO,
+                &allocate_gpfifo, &mut completion_memory,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        let mut submit_header = [0u8; 24];
+        write_u32(&mut submit_header, 8, 1);
+        write_u32(
+            &mut submit_header, 12,
+            crate::nvhost_syncpoint::NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET,
+        );
+        write_u32(&mut submit_header, 16, 0);
+        let mut inline_entry = [0u8; 8];
+        write_u32(&mut inline_entry, 0, 0x4000);
+        write_u32(
+            &mut inline_entry, 4,
+            crate::nvdrv::NVGPU_GPFIFO_ENTRY_PUSHBUFFER
+                | (1 << crate::nvdrv::NVGPU_GPFIFO_ENTRY_SIZE_SHIFT),
+        );
+        assert_eq!(
+            runtime.nvdrv.ioctl2(
+                gpu_fd, crate::nvdrv::NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2,
+                &submit_header, &inline_entry, &mut completion_memory,
+            ).result,
+            NvResultCode::Success,
+        );
+        let submissions = runtime.nvdrv.take_pending_gpu_submission_ids();
+        assert_eq!(submissions.len(), 1);
+
+        let completed = runtime.nvdrv_complete_gpu_submission(
+            &mut process, &mut sync_runtime, submissions[0],
+        ).unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(runtime.nvdrv.syncpoint_read(0), Ok(2));
         assert!(sync_runtime.export_event_handle(&process, event_handle)
             .unwrap().signaled.load(Ordering::Acquire));
     }
