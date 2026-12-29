@@ -10536,14 +10536,76 @@ mod registered_service_request_reply_tests {
             event_handles.push(handle);
         }
 
-        // A reported GPU channel failure wakes only the control-GPU error
-        // notifier (event 1), not the secondary event (event 2).
+        let mut memory_api = CompletionNvDrvMemoryApi;
+        let mut notifier = [0u8; 24];
+        write_u32(&mut notifier, 16, 1);
+        assert_eq!(
+            runtime.nvdrv.ioctl(
+                gpu_fd,
+                crate::nvdrv::NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER,
+                &notifier,
+                &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        // Event ID 3 is disabled first; a GPU error must not wake either
+        // QueryEvent representation while notification delivery is disabled.
+        let mut event_control = [0u8; 8];
+        write_u32(&mut event_control, 0, 0);
+        write_u32(&mut event_control, 4, 3);
+        assert_eq!(
+            runtime.nvdrv.ioctl(
+                gpu_fd,
+                crate::nvdrv::NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
+                &event_control,
+                &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        runtime.signal_nvdrv_gpu_error_events(
+            &mut process, &mut sync_runtime, gpu_fd,
+        );
+        assert!(!sync_runtime.export_event_handle(&process, event_handles[0])
+            .unwrap().signaled.load(Ordering::Acquire));
+        assert!(!sync_runtime.export_event_handle(&process, event_handles[1])
+            .unwrap().signaled.load(Ordering::Acquire));
+
+        // Re-enabling event ID 3 allows the error notifier event to be
+        // signaled, but does not wake the unrelated secondary event.
+        write_u32(&mut event_control, 0, 1);
+        assert_eq!(
+            runtime.nvdrv.ioctl(
+                gpu_fd,
+                crate::nvdrv::NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
+                &event_control,
+                &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
         runtime.signal_nvdrv_gpu_error_events(
             &mut process, &mut sync_runtime, gpu_fd,
         );
         assert!(sync_runtime.export_event_handle(&process, event_handles[0])
             .unwrap().signaled.load(Ordering::Acquire));
         assert!(!sync_runtime.export_event_handle(&process, event_handles[1])
+            .unwrap().signaled.load(Ordering::Acquire));
+
+        // EVENT_ID_CONTROL cmd=2 clears the signaled event.
+        write_u32(&mut event_control, 0, 2);
+        assert_eq!(
+            runtime.nvdrv.ioctl(
+                gpu_fd,
+                crate::nvdrv::NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
+                &event_control,
+                &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        runtime.clear_nvdrv_gpu_error_events(
+            &mut process, &mut sync_runtime, gpu_fd,
+        );
+        assert!(!sync_runtime.export_event_handle(&process, event_handles[0])
             .unwrap().signaled.load(Ordering::Acquire));
     }
 
