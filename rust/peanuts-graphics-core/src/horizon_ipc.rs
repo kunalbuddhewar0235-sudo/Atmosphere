@@ -69,6 +69,7 @@ const POINTER_BUFFER_SIZE: u32 = 0x8000;
 const RESULT_SUCCESS: u64 = 0;
 const RESULT_NOT_SUPPORTED: u64 = GuestSyncSvcResult::InvalidState as u64;
 const RESULT_TIPC_INVALID_METHOD: u32 = (10 << 9) | 35;
+const RESULT_TIPC_REQUEST_DEFERRED: u32 = (100 << 9) | 35;
 const RESULT_TIPC_INVALID_CLIENT: u32 = (2 << 9) | 21;
 const RESULT_SM_INVALID_SERVICE_NAME: u32 = (6 << 9) | 21;
 const RESULT_SM_INVALID_CLIENT: u32 = (2 << 9) | 21;
@@ -1250,10 +1251,12 @@ impl GuestIpcRuntime {
             0x10 => {
                 if !request.has_pid || request.process_id != Some(owner_process_id)
                     || request.raw_len != 0
-                    || registered_process_id.is_some()
                 {
                     result = RESULT_TIPC_INVALID_CLIENT;
                 } else {
+                    // Atmosphère's RegisterClient simply assigns the client
+                    // process and marks the interface initialized. Repeated
+                    // registration replaces the same value and succeeds.
                     self.sessions[session_index].as_mut()
                         .ok_or(HorizonIpcError::InvalidHandle)?
                         .tipc_client_process_id = Some(owner_process_id);
@@ -1288,7 +1291,11 @@ impl GuestIpcRuntime {
                         let (_, handle) = self.insert_session(process, target)?;
                         output_handle = Some((handle, false));
                     } else {
-                        return Err(HorizonIpcError::UnsupportedMessage);
+                        // SM's GetServiceHandle is deferrable. The upstream
+                        // implementation returns TIPC RequestDeferred when
+                        // the service is not registered and the TIPC client
+                        // wrapper retries after the service becomes available.
+                        result = RESULT_TIPC_REQUEST_DEFERRED;
                     }
                 }
             }
@@ -2910,6 +2917,15 @@ mod copy_handle_descriptor_tests {
         assert_eq!(runtime.dispatch_tipc(&mut process, session_index, &register).unwrap().message_type, 0x10);
         assert_eq!(runtime.sessions[session_index].unwrap().tipc_client_process_id, Some(owner));
 
+        // RegisterClient is an assignment in Atmosphère, not a one-shot
+        // transition. Re-registering the same client remains successful.
+        let repeated_register = tipc_request(0x10, Some(owner), &[]);
+        let repeated_reply = runtime.dispatch_tipc(
+            &mut process, session_index, &repeated_register,
+        ).unwrap();
+        assert_eq!(read_u32(&repeated_reply.raw, 0), Some(0));
+        assert_eq!(runtime.sessions[session_index].unwrap().tipc_client_process_id, Some(owner));
+
         let get_service = tipc_request(0x11, None, b"nvdrv\0\0\0");
         let reply = runtime.dispatch_tipc(&mut process, session_index, &get_service).unwrap();
         assert_eq!(reply.message_type, 0x11);
@@ -2926,6 +2942,25 @@ mod copy_handle_descriptor_tests {
         let detach = tipc_request(0x14, Some(owner), &[]);
         runtime.dispatch_tipc(&mut process, session_index, &detach).unwrap();
         assert_eq!(runtime.sessions[session_index].unwrap().tipc_client_process_id, None);
+    }
+
+    #[test]
+    fn sm_tipc_unknown_well_formed_service_returns_request_deferred() {
+        let owner = 0x56;
+        let mut process = ready_process(owner);
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let index = runtime.session_index_for_handle(&process, handle).unwrap();
+        runtime.dispatch_tipc(&mut process, index, &tipc_request(0x10, Some(owner), &[]))
+            .unwrap();
+
+        let request = tipc_request(0x11, None, b"fs\0\0\0\0\0\0");
+        let reply = runtime.dispatch_tipc(&mut process, index, &request).unwrap();
+        assert_eq!(reply.message_type, 0x11);
+        assert!(reply.is_tipc);
+        assert_eq!(reply.raw_len, 4);
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_TIPC_REQUEST_DEFERRED));
+        assert!(reply.output_handle.is_none());
     }
 
     #[test]
