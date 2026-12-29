@@ -34,8 +34,10 @@ use crate::nvdrv::{
     MAX_NVHOST_GPFIFO_INLINE_BYTES,
 };
 use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
 const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
@@ -46,6 +48,8 @@ const CUR_PROCESS_HANDLE: u32 = 0xFFFF_8001;
 const SVC_CONNECT_TO_NAMED_PORT: u32 = 0x1F;
 const SVC_SEND_SYNC_REQUEST: u32 = 0x21;
 const SVC_ACCEPT_SESSION: u32 = 0x41;
+const SVC_REPLY_AND_RECEIVE: u32 = 0x43;
+const MAXIMUM_PENDING_IPC_MESSAGES: usize = 128;
 
 const HIPC_CMIF_RESPONSE: u16 = 0;
 const HIPC_CMIF_CLOSE_SESSION: u16 = 2;
@@ -284,13 +288,68 @@ struct SmServiceConnection {
     client_process_generation: u64,
     client_session_object_id: u64,
     server_session_object_id: Option<u64>,
+    pending_request_sequence: Option<u64>,
+    in_flight_request_sequence: Option<u64>,
+    pending_reply_sequence: Option<u64>,
     client_open: bool,
     server_open: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SmServiceMessage {
+    sequence: u64,
+    connection_id: u64,
+    client_process_id: u64,
+    client_process_generation: u64,
+    client_session_object_id: u64,
+    client_thread_id: u64,
+    client_thread_incarnation: u64,
+    client_tls_address: u64,
+    request: [u8; HIPC_MESSAGE_SIZE],
+    reply: Option<[u8; HIPC_MESSAGE_SIZE]>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingReplyAndReceive {
+    thread_id: u64,
+    thread_incarnation: u64,
+    tls_address: u64,
+    connection_ids: [u64; MAXIMUM_SESSIONS],
+    handle_count: usize,
+    deadline: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestIpcCompletion {
+    pub sequence: u64,
+    pub thread_id: u64,
+    pub thread_incarnation: u64,
+    pub result: u32,
+    pub handle_index: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestIpcWakeKind {
+    ServerRequest,
+    ClientReply,
+    ClientClosed,
+    ServerClosed,
+    ServerTimeout,
+}
+
+#[derive(Clone, Copy)]
+struct PendingIpcWake {
+    completion: GuestIpcCompletion,
+    connection_id: u64,
+    message_sequence: Option<u64>,
+    kind: GuestIpcWakeKind,
 }
 
 struct SmServiceRegistry {
     entries: [Option<SmRegisteredService>; MAXIMUM_REGISTERED_SERVICES],
     connections: [Option<SmServiceConnection>; MAXIMUM_REGISTERED_CONNECTIONS],
+    messages: [Option<SmServiceMessage>; MAXIMUM_PENDING_IPC_MESSAGES],
+    next_message_sequence: u64,
 }
 
 impl Default for SmServiceRegistry {
@@ -298,6 +357,8 @@ impl Default for SmServiceRegistry {
         Self {
             entries: [None; MAXIMUM_REGISTERED_SERVICES],
             connections: [None; MAXIMUM_REGISTERED_CONNECTIONS],
+            messages: [None; MAXIMUM_PENDING_IPC_MESSAGES],
+            next_message_sequence: 1,
         }
     }
 }
@@ -401,6 +462,9 @@ pub struct GuestIpcRuntime {
     npad_state_index: usize,
     npad_style_update_events: [Option<(u32, u32)>; 10], // per-Npad writable/readable pairs
     owned_sm_services: [Option<OwnedSmService>; MAXIMUM_OWNED_SM_SERVICES],
+    pending_reply_and_receive: Vec<PendingReplyAndReceive>,
+    pending_ipc_wakeups: VecDeque<PendingIpcWake>,
+    next_ipc_wakeup_sequence: u64,
 }
 
 impl Default for GuestIpcRuntime {
@@ -425,6 +489,9 @@ impl GuestIpcRuntime {
             npad_state_index: 0,
             npad_style_update_events: [None; 10],
             owned_sm_services: [None; MAXIMUM_OWNED_SM_SERVICES],
+            pending_reply_and_receive: Vec::new(),
+            pending_ipc_wakeups: VecDeque::new(),
+            next_ipc_wakeup_sequence: 1,
         }
     }
 
@@ -652,6 +719,9 @@ impl GuestIpcRuntime {
             client_process_generation,
             client_session_object_id,
             server_session_object_id: None,
+            pending_request_sequence: None,
+            in_flight_request_sequence: None,
+            pending_reply_sequence: None,
             client_open: true,
             server_open: true,
         });
