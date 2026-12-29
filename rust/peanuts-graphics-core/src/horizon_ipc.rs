@@ -1277,9 +1277,6 @@ impl GuestIpcRuntime {
         if session.registered_server_side {
             return Some(Err(GuestSyncSvcResult::InvalidHandle));
         }
-        if matches!(context.x[0] as u16, HIPC_CMIF_CLOSE_SESSION | HIPC_TIPC_CLOSE) {
-            return None;
-        }
         let Some(connection_id) = session.registered_service_connection_id else {
             return Some(Err(GuestSyncSvcResult::InvalidState));
         };
@@ -1905,6 +1902,29 @@ impl GuestIpcRuntime {
         gpu_memory_map: &mut GuestGpuMemoryMap,
         maxwell: &mut MaxwellCommandProcessorState,
     ) -> Option<GuestSvcResult> {
+        if svc_number == SVC_REPLY_AND_RECEIVE {
+            return Some(self.reply_and_receive(process, thread_id, context));
+        }
+        if svc_number == SVC_SEND_SYNC_REQUEST {
+            if let Some(result) = self.queue_registered_sync_request(process, thread_id, context) {
+                match result {
+                    Ok(()) => {
+                        context.x[0] = GuestSyncSvcResult::Success as u64;
+                        return Some(GuestSvcResult {
+                            disposition: GuestSvcDisposition::Blocked,
+                            svc_number,
+                        });
+                    }
+                    Err(code) => {
+                        context.x[0] = code as u32 as u64;
+                        return Some(GuestSvcResult {
+                            disposition: GuestSvcDisposition::Handled,
+                            svc_number,
+                        });
+                    }
+                }
+            }
+        }
         let result = match svc_number {
             SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(process, context),
             SVC_SEND_SYNC_REQUEST => self.send_sync_request(
