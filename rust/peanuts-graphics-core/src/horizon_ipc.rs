@@ -5446,6 +5446,286 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+
+#[cfg(test)]
+mod registered_service_request_reply_tests {
+    use super::*;
+    use crate::a64_cpu::A64State;
+    use crate::guest_memory::{GuestMemory, Permissions};
+    use crate::guest_process::GuestThreadState;
+
+    const TEST_TLS_BASE: u64 = 0x1000;
+    const TEST_IPC_BUFFER: u64 = TEST_TLS_BASE + TLS_IPC_BUFFER_OFFSET;
+    const TEST_ACCEPT_OUTPUT: u64 = 0x2000;
+    const TEST_HANDLES_ARRAY: u64 = 0x3000;
+
+    fn process_with_ipc_thread(process_id: u64) -> GuestProcessSession {
+        let memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(process_id).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        process.address_space_mut().unwrap().map(
+            TEST_TLS_BASE,
+            PAGE_SIZE * 4,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        process.add_thread(
+            1,
+            A64State::default(),
+            GuestThreadState::Ready,
+            32,
+            0,
+        ).unwrap();
+        process.set_thread_resource_lease(1, None, Some(TEST_TLS_BASE)).unwrap();
+        process
+    }
+
+    fn block_thread(process: &mut GuestProcessSession) {
+        process.start_thread(1).unwrap();
+        process.block_thread(1).unwrap();
+    }
+
+    fn resume_thread(
+        process: &mut GuestProcessSession,
+        result: u32,
+        index: Option<u32>,
+    ) {
+        let mut context = process.thread(1).unwrap().context.clone();
+        context.x[0] = u64::from(result);
+        if let Some(index) = index {
+            context.x[1] = u64::from(index);
+        }
+        process.resume_thread_with_context(1, context).unwrap();
+    }
+
+    fn svc_context(thread_id: u64, registers: [u64; 8]) -> GuestSvcContext {
+        GuestSvcContext {
+            thread_id,
+            pc: 0x1000,
+            sp: 0x5000,
+            pstate: 0x3C5,
+            x: registers,
+        }
+    }
+
+    fn write_descriptor_free_request(process: &mut GuestProcessSession) {
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut request, 0, u32::from(HIPC_CMIF_REQUEST));
+        // Four data words. CMIF's 16-byte alignment places the serialized
+        // request at TLS+0x10 for this fixture's 16-byte-aligned TLS address.
+        write_u32(&mut request, 4, 4);
+        write_u32(&mut request, 16, CMIF_SFCI);
+        write_u32(&mut request, 20, 0);
+        write_u32(&mut request, 24, 0x1234);
+        process.address_space_mut().unwrap()
+            .write(TEST_IPC_BUFFER, &request).unwrap();
+    }
+
+    fn dispatch(
+        runtime: &mut GuestIpcRuntime,
+        process: &mut GuestProcessSession,
+        svc: u32,
+        context: &mut GuestSvcContext,
+        sync: &mut GuestSyncRuntime,
+    ) -> GuestSvcResult {
+        runtime.dispatch_svc(
+            process,
+            context.thread_id,
+            svc,
+            context,
+            sync,
+            &mut GuestGpuMemoryMap::new(),
+            &mut MaxwellCommandProcessorState::new(),
+        ).unwrap()
+    }
+
+    #[test]
+    fn blocked_service_port_accept_request_reply_and_client_wakeup_round_trip() {
+        let mut owner_process = process_with_ipc_thread(0xA101);
+        let mut client_process = process_with_ipc_thread(0xA202);
+        let mut owner_runtime = GuestIpcRuntime::new();
+        let mut client_runtime = GuestIpcRuntime::new();
+        let mut owner_sync = GuestSyncRuntime::new();
+        let mut client_sync = GuestSyncRuntime::new();
+
+        let (_, owner_sm_handle) = owner_runtime.insert_session(
+            &mut owner_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let owner_sm_index = owner_runtime.session_index_for_handle(
+            &owner_process, owner_sm_handle,
+        ).unwrap();
+        register_tipc_sm_client(&mut owner_runtime, &mut owner_process, owner_sm_index);
+        let service_name = *b"ipcflow1";
+        let port_handle = owner_runtime.register_sm_service(
+            &mut owner_process,
+            owner_sm_index,
+            service_name,
+            2,
+            false,
+        ).unwrap();
+
+        // Wait on the server port before a client connects. The port must
+        // signal ReplyAndReceive so the service can call AcceptSession.
+        owner_process.address_space_mut().unwrap().write(
+            TEST_HANDLES_ARRAY,
+            &port_handle.to_le_bytes(),
+        ).unwrap();
+        let mut wait_port = svc_context(
+            1,
+            [0, TEST_HANDLES_ARRAY, 1, 0, u64::MAX, 0, 0, 0],
+        );
+        assert_eq!(
+            dispatch(
+                &mut owner_runtime,
+                &mut owner_process,
+                SVC_REPLY_AND_RECEIVE,
+                &mut wait_port,
+                &mut owner_sync,
+            ).disposition,
+            GuestSvcDisposition::Blocked,
+        );
+        block_thread(&mut owner_process);
+
+        let (_, client_sm_handle) = client_runtime.insert_session(
+            &mut client_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let client_sm_index = client_runtime.session_index_for_handle(
+            &client_process, client_sm_handle,
+        ).unwrap();
+        register_tipc_sm_client(&mut client_runtime, &mut client_process, client_sm_index);
+        let (get_result, client_handle) = client_runtime.get_sm_service_handle(
+            &mut client_process, client_sm_index, service_name,
+        );
+        assert_eq!(get_result, RESULT_SUCCESS);
+        let client_handle = client_handle.unwrap();
+
+        let accept_wakeup = owner_runtime.peek_ipc_completion(&mut owner_process).unwrap();
+        assert_eq!(accept_wakeup.result, GuestSyncSvcResult::Success as u32);
+        assert_eq!(accept_wakeup.handle_index, Some(0));
+        assert!(owner_runtime.acknowledge_ipc_completion(accept_wakeup.sequence));
+        resume_thread(
+            &mut owner_process,
+            accept_wakeup.result,
+            accept_wakeup.handle_index,
+        );
+
+        let mut accept = svc_context(
+            1,
+            [TEST_ACCEPT_OUTPUT, u64::from(port_handle), 0, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(
+            dispatch(
+                &mut owner_runtime,
+                &mut owner_process,
+                SVC_ACCEPT_SESSION,
+                &mut accept,
+                &mut owner_sync,
+            ).disposition,
+            GuestSvcDisposition::Handled,
+        );
+        assert_eq!(accept.x[0], GuestSyncSvcResult::Success as u32 as u64);
+        let mut server_handle_bytes = [0u8; 4];
+        owner_process.address_space().unwrap()
+            .read(TEST_ACCEPT_OUTPUT, &mut server_handle_bytes).unwrap();
+        let server_handle = u32::from_le_bytes(server_handle_bytes);
+        owner_process.address_space_mut().unwrap().write(
+            TEST_HANDLES_ARRAY,
+            &server_handle.to_le_bytes(),
+        ).unwrap();
+
+        // The accepted server endpoint now blocks on its session handle.
+        let mut wait_session = svc_context(
+            1,
+            [0, TEST_HANDLES_ARRAY, 1, 0, u64::MAX, 0, 0, 0],
+        );
+        assert_eq!(
+            dispatch(
+                &mut owner_runtime,
+                &mut owner_process,
+                SVC_REPLY_AND_RECEIVE,
+                &mut wait_session,
+                &mut owner_sync,
+            ).disposition,
+            GuestSvcDisposition::Blocked,
+        );
+        block_thread(&mut owner_process);
+
+        // The client queues a descriptor-free HIPC request and blocks until
+        // the server writes a reply through ReplyAndReceive.
+        write_descriptor_free_request(&mut client_process);
+        let mut send = svc_context(1, [u64::from(client_handle), 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            dispatch(
+                &mut client_runtime,
+                &mut client_process,
+                SVC_SEND_SYNC_REQUEST,
+                &mut send,
+                &mut client_sync,
+            ).disposition,
+            GuestSvcDisposition::Blocked,
+        );
+        block_thread(&mut client_process);
+
+        let request_wakeup = owner_runtime.peek_ipc_completion(&mut owner_process).unwrap();
+        assert_eq!(request_wakeup.result, GuestSyncSvcResult::Success as u32);
+        assert_eq!(request_wakeup.handle_index, Some(0));
+        assert!(owner_runtime.acknowledge_ipc_completion(request_wakeup.sequence));
+        resume_thread(
+            &mut owner_process,
+            request_wakeup.result,
+            request_wakeup.handle_index,
+        );
+        let mut server_request = [0u8; HIPC_MESSAGE_SIZE];
+        owner_process.address_space().unwrap()
+            .read(TEST_IPC_BUFFER, &mut server_request).unwrap();
+        let parsed = parse_hipc_request(TEST_IPC_BUFFER, &server_request).unwrap();
+        assert_eq!(parsed.message_type, HIPC_CMIF_REQUEST);
+        assert_eq!(read_u32(&parsed.raw, 0), Some(CMIF_SFCI));
+
+        // ReplyAndReceive sends the current TLS response to the target client,
+        // then blocks while waiting for another request.
+        let mut response = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut response, 0, u32::from(HIPC_CMIF_RESPONSE));
+        write_u32(&mut response, 4, 2 << 10);
+        owner_process.address_space_mut().unwrap()
+            .write(TEST_IPC_BUFFER, &response).unwrap();
+        let mut reply_and_wait = svc_context(
+            1,
+            [0, TEST_HANDLES_ARRAY, 1, u64::from(server_handle), u64::MAX, 0, 0, 0],
+        );
+        assert_eq!(
+            dispatch(
+                &mut owner_runtime,
+                &mut owner_process,
+                SVC_REPLY_AND_RECEIVE,
+                &mut reply_and_wait,
+                &mut owner_sync,
+            ).disposition,
+            GuestSvcDisposition::Blocked,
+        );
+        block_thread(&mut owner_process);
+
+        let client_wakeup = client_runtime.peek_ipc_completion(&mut client_process).unwrap();
+        assert_eq!(client_wakeup.result, GuestSyncSvcResult::Success as u32);
+        assert_eq!(client_wakeup.handle_index, None);
+        let mut client_response = [0u8; HIPC_MESSAGE_SIZE];
+        client_process.address_space().unwrap()
+            .read(TEST_IPC_BUFFER, &mut client_response).unwrap();
+        assert_eq!(
+            read_u32(&client_response, 0).unwrap() & 0xFFFF,
+            u32::from(HIPC_CMIF_RESPONSE),
+        );
+        assert!(client_runtime.acknowledge_ipc_completion(client_wakeup.sequence));
+        assert!(sm_service_registry_lock().messages.iter().all(Option::is_none));
+
+        owner_runtime.release_process_services(&mut owner_process);
+        client_runtime.release_process_services(&mut client_process);
+    }
+}
+
 /// Module-level core-initialization ABI guard.
 pub fn abi_self_check() -> bool {
     GuestIpcRuntime::abi_self_check()
