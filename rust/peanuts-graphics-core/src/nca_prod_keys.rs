@@ -13,8 +13,7 @@ pub const PROD_KEYS_SIZE_TOO_LARGE: i32 = 2;
 
 /// Validate a selected document length before the platform adapter allocates
 /// or reads it. Rust is the single source of truth for the text-input ceiling.
-#[no_mangle]
-pub extern "C" fn peanuts_nca_prod_keys_validate_size(size: u64) -> i32 {
+pub fn peanuts_nca_prod_keys_validate_size(size: u64) -> i32 {
     if size == 0 {
         PROD_KEYS_SIZE_INVALID
     } else if size > MAXIMUM_PROD_KEYS_BYTES as u64 {
@@ -24,8 +23,7 @@ pub extern "C" fn peanuts_nca_prod_keys_validate_size(size: u64) -> i32 {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_nca_prod_keys_maximum_bytes() -> u64 {
+pub fn peanuts_nca_prod_keys_maximum_bytes() -> u64 {
     MAXIMUM_PROD_KEYS_BYTES as u64
 }
 pub const HEADER_KEY_BYTES: usize = 32;
@@ -303,8 +301,7 @@ fn parse_key_area_key(
 /// # Safety
 /// Non-null pointers must reference the declared readable/writable spans. The
 /// output span must not overlap the input span; it is cleared before parsing.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_nca_header_key_parse_prod_keys(
+pub unsafe fn peanuts_nca_header_key_parse_prod_keys(
     contents: *const u8,
     size: usize,
     output: *mut u8,
@@ -334,8 +331,7 @@ pub unsafe extern "C" fn peanuts_nca_header_key_parse_prod_keys(
 /// # Safety
 /// Non-null pointers must reference the declared readable/writable spans. The
 /// output span must not overlap the input span; it is cleared before parsing.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_nca_key_area_key_parse_prod_keys(
+pub unsafe fn peanuts_nca_key_area_key_parse_prod_keys(
     contents: *const u8,
     size: usize,
     key_index: u8,
@@ -366,8 +362,7 @@ pub unsafe extern "C" fn peanuts_nca_key_area_key_parse_prod_keys(
 ///
 /// # Safety
 /// A non-null pointer must reference `capacity` writable bytes.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_nca_secure_clear_key(
+pub unsafe fn peanuts_nca_secure_clear_key(
     output: *mut u8,
     capacity: usize,
 ) {

@@ -141,8 +141,7 @@ pub fn calculate_guest_memory_budget(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_runtime_policy_evaluate_governor(
+pub fn peanuts_runtime_policy_evaluate_governor(
     budget_ms: f64,
     frame_p95_ms: f64,
     cpu_submit_p95_ms: f64,
@@ -164,8 +163,7 @@ pub extern "C" fn peanuts_runtime_policy_evaluate_governor(
     ))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_runtime_policy_guest_memory_budget(
+pub unsafe fn peanuts_runtime_policy_guest_memory_budget(
     total_bytes: u64,
     available_bytes: u64,
     threshold_bytes: u64,

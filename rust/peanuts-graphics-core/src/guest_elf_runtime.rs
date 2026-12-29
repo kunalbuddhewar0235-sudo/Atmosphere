@@ -241,8 +241,7 @@ pub fn run_static_elf_aarch64(
 /// # Safety
 /// image must reference image_size readable bytes. output must point to one
 /// writable RustGuestElfRunReport.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_rust_guest_elf_run(
+pub unsafe fn peanuts_rust_guest_elf_run(
     image: *const u8,
     image_size: usize,
     memory_budget: u64,

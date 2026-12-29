@@ -593,8 +593,7 @@ pub fn reconcile_verified_cnmt_with_pfs0(
 /// # Safety
 /// Both pointers must be non-null and reference 16 readable input bytes and
 /// 36 writable output bytes respectively. The regions must not overlap.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_cnmt_make_nca_entry_name(
+pub unsafe fn peanuts_cnmt_make_nca_entry_name(
     content_id: *const u8,
     output: *mut u8,
 ) -> i32 {
@@ -619,8 +618,7 @@ pub unsafe extern "C" fn peanuts_cnmt_make_nca_entry_name(
 /// descriptors/records. Each entry name must reference 36 readable bytes when
 /// its declared length is 36. Output must be writable and must not alias any
 /// input region. The function retains no pointer after returning.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_cnmt_verify_package_catalog(
+pub unsafe fn peanuts_cnmt_verify_package_catalog(
     package_entries: *const PackageEntryFfi,
     package_entry_count: usize,
     content_records: *const crate::cnmt::CnmtContentRecordFfi,

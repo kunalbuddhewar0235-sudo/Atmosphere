@@ -163,8 +163,7 @@ pub fn validate_graphics_batch(bytes: &[u8]) -> Result<GraphicsBatchValidation, 
 
 /// C ABI: validates one contiguous frame batch. The caller owns the memory for
 /// the duration of the call; the function never retains the pointer.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_graphics_validate_command_batch(
+pub unsafe fn peanuts_graphics_validate_command_batch(
     data: *const u8,
     data_bytes: usize,
     output: *mut GraphicsBatchValidation,
@@ -426,8 +425,7 @@ pub fn validate_graphics_submission_batch(bytes: &[u8]) -> Result<GraphicsBatchV
 ///
 /// # Safety
 /// Input and output must be valid for their declared ranges and must not overlap.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_graphics_validate_submission_batch(
+pub unsafe fn peanuts_graphics_validate_submission_batch(
     data: *const u8,
     data_bytes: usize,
     output: *mut GraphicsBatchValidation,

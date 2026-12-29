@@ -66,7 +66,7 @@ impl Default for NcaSectionIntegrityResultFfi {
     }
 }
 
-type ReadAtFn = unsafe extern "C" fn(
+type ReadAtFn = unsafe fn(
     context: *mut c_void,
     offset: u64,
     destination: *mut u8,
@@ -414,8 +414,7 @@ pub fn verify_nca_section_integrity_from_source(
 /// their declared sizes. The callback must read the requested absolute NCA
 /// range completely into the destination, and all borrowed memory must remain
 /// valid for the duration of this call. output must be writable.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_nca_section_integrity_verify(
+pub unsafe fn peanuts_nca_section_integrity_verify(
     fs_header: *const u8,
     fs_header_size: usize,
     fs_info: *const NcaFileSystemInfoFfi,
@@ -771,7 +770,7 @@ mod tests {
         assert_eq!(result.mismatch_block_index, NO_MISMATCH);
     }
 
-    unsafe extern "C" fn read_memory_ffi(
+    unsafe fn read_memory_ffi(
         context: *mut c_void,
         offset: u64,
         destination: *mut u8,

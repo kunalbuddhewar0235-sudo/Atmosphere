@@ -396,8 +396,7 @@ pub struct ResourceRegistryOpaque {
     registry: ResourceRegistry,
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_vulkan_resource_registry_create() -> *mut ResourceRegistryOpaque {
+pub fn peanuts_vulkan_resource_registry_create() -> *mut ResourceRegistryOpaque {
     let value = ResourceRegistryOpaque { registry: ResourceRegistry::new() };
     match try_heap_value(value) {
         Ok(pointer) => pointer.as_ptr(),
@@ -405,8 +404,7 @@ pub extern "C" fn peanuts_vulkan_resource_registry_create() -> *mut ResourceRegi
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_destroy(
+pub unsafe fn peanuts_vulkan_resource_registry_destroy(
     registry: *mut ResourceRegistryOpaque,
 ) {
     if !registry.is_null() {
@@ -414,8 +412,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_destroy(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_register(
+pub unsafe fn peanuts_vulkan_resource_registry_register(
     registry: *mut ResourceRegistryOpaque,
     kind: u32,
     dependencies: *const u64,
@@ -449,8 +446,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_register(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_release(
+pub unsafe fn peanuts_vulkan_resource_registry_release(
     registry: *mut ResourceRegistryOpaque,
     resource_id: u64,
 ) -> i32 {
@@ -460,8 +456,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_release(
     registry.registry.release(resource_id)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_validate(
+pub unsafe fn peanuts_vulkan_resource_registry_validate(
     registry: *mut ResourceRegistryOpaque,
     resource_id: u64,
     expected_kind: u32,
@@ -474,8 +469,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_validate(
 
 /// Atomically pin a bounded set of resources. Pin kind 1 is a guest GPU
 /// mapping; pin kind 2 is a resource referenced by in-flight Vulkan work.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_pin_many(
+pub unsafe fn peanuts_vulkan_resource_registry_pin_many(
     registry: *mut ResourceRegistryOpaque,
     resource_ids: *const u64,
     resource_count: usize,
@@ -502,8 +496,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_pin_many(
 }
 
 /// Atomically release a bounded set of mapping or in-flight resource pins.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_unpin_many(
+pub unsafe fn peanuts_vulkan_resource_registry_unpin_many(
     registry: *mut ResourceRegistryOpaque,
     resource_ids: *const u64,
     resource_count: usize,
@@ -529,8 +522,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_unpin_many(
     registry.registry.unpin_many(ids, pin_kind)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_get_stats(
+pub unsafe fn peanuts_vulkan_resource_registry_get_stats(
     registry: *mut ResourceRegistryOpaque,
     output: *mut ResourceRegistryStatsFfi,
 ) -> i32 {

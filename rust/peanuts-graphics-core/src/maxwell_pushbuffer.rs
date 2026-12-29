@@ -166,8 +166,7 @@ pub fn decode_pushbuffer_into(
 /// Non-null input/output pointers and both count pointers must reference valid,
 /// correctly aligned ranges for the duration of the call. Input and output
 /// storage, and the two count outputs, must not overlap one another.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_maxwell_decode_pushbuffer(
+pub unsafe fn peanuts_maxwell_decode_pushbuffer(
     words: *const u32,
     word_count: usize,
     max_writes: usize,

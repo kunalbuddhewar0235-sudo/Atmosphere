@@ -350,8 +350,7 @@ pub struct StaticElfLoadSegmentFfi {
 /// after the entire image and output capacity have been validated. The
 /// segments pointer must reference segment_capacity writable, aligned
 /// descriptors when capacity is nonzero.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_elf64_aarch64_plan(
+pub unsafe fn peanuts_elf64_aarch64_plan(
     image: *const u8,
     image_size: usize,
     process_memory_budget: u64,

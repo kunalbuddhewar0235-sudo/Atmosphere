@@ -245,8 +245,7 @@ fn parse_inner(bytes:&[u8],i:&CnmtExtendedHeaderInputFfi,out:&mut CnmtExtendedMe
 
 /// # Safety
 /// bytes must point to size readable bytes; input and output must be aligned.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_cnmt_extended_header_parse(
+pub unsafe fn peanuts_cnmt_extended_header_parse(
     bytes:*const u8,size:usize,input:*const CnmtExtendedHeaderInputFfi,
     output:*mut CnmtExtendedMetadataSummaryFfi
 )->i32 {

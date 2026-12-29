@@ -156,8 +156,7 @@ fn inspect_source(
 /// owned_fd must be an open descriptor that the caller transfers to this
 /// function. It is closed on every return path. output must be null or point
 /// to writable storage for one PeanutsPackageInspectionReport.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_package_inspect_owned_fd(
+pub unsafe fn peanuts_package_inspect_owned_fd(
     owned_fd: i32,
     output: *mut PeanutsPackageInspectionReport,
 ) -> i32 {

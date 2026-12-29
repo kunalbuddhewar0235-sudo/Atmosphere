@@ -202,8 +202,7 @@ pub(crate) fn parse_decrypted_header(
 /// # Safety
 /// header must reference at least header_size readable bytes, and output must
 /// reference a writable metadata structure. Output is written only on success.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_nca_main_header_parse_decrypted(
+pub unsafe fn peanuts_nca_main_header_parse_decrypted(
     header: *const u8,
     header_size: usize,
     nca_entry_size: u64,
