@@ -1649,7 +1649,7 @@ impl GuestIpcRuntime {
                 output.try_reserve_exact(transfer.size)
                     .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
                 output.resize(transfer.size, 0);
-                memory.read(server_address, &mut output)
+                memory.read_kernel(server_address, &mut output)
                     .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
                 transfer.output_data = output;
                 memory.unmap_ipc_staging_buffer(identity, mapped_size)
