@@ -38,6 +38,7 @@ pub enum HorizonSvcId {
     UnmapTransferMemory = 0x52,
     ConnectToNamedPort = 0x1F,
     SendSyncRequest = 0x21,
+    SendAsyncRequestWithUserBuffer = 0x23,
     GetThreadId = 0x25,
 }
 
@@ -632,6 +633,7 @@ pub fn abi_self_check() -> bool {
         && HorizonSvcId::UnmapTransferMemory as u32 == 0x52
         && HorizonSvcId::StartThread as u32 == 0x09
         && HorizonSvcId::GetThreadPriority as u32 == 0x0C
+        && HorizonSvcId::SendAsyncRequestWithUserBuffer as u32 == 0x23
         && HorizonSvcId::GetThreadId as u32 == 0x25
         && HorizonThreadSvcResult::Success as u32 == 0
         && HorizonThreadSvcResult::InvalidPriority as u32 == 0xE001

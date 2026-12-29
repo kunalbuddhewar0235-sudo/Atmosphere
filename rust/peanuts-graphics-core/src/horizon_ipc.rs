@@ -59,6 +59,7 @@ const MAXIMUM_MOVE_HANDLES: usize = 4;
 const MAXIMUM_SUPPORTED_NPAD_IDS: usize = 9;
 const MAXIMUM_NVDRV_IOCTL_BYTES: usize = 64;
 const HIPC_MESSAGE_SIZE: usize = 0x100;
+const MAXIMUM_ASYNC_IPC_BUFFER_SIZE: usize = 1024 * 1024;
 const TLS_IPC_BUFFER_OFFSET: u64 = 0x80;
 const CMIF_HEADER_SIZE: usize = 0x10;
 const DOMAIN_HEADER_SIZE: usize = 0x10;
@@ -552,6 +553,9 @@ impl GuestIpcRuntime {
             SVC_SEND_SYNC_REQUEST => self.send_sync_request(
                 process, thread_id, context, sync_runtime, gpu_memory_map, maxwell,
             ),
+            SVC_SEND_ASYNC_REQUEST_WITH_USER_BUFFER => self.send_async_request_with_user_buffer(
+                process, thread_id, context, sync_runtime, gpu_memory_map, maxwell,
+            ),
             SVC_MAP_SHARED_MEMORY => self.map_shared_memory(process, context),
             SVC_UNMAP_SHARED_MEMORY => self.unmap_shared_memory(process, context),
             SVC_CREATE_TRANSFER_MEMORY => self.create_transfer_memory(process, context),
@@ -745,6 +749,177 @@ impl GuestIpcRuntime {
         }
     }
 
+    fn dispatch_parsed_request(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+        request: &ParsedHipcMessage,
+        sync_runtime: &mut GuestSyncRuntime,
+        gpu_memory_map: &mut GuestGpuMemoryMap,
+        maxwell: &mut MaxwellCommandProcessorState,
+    ) -> Result<CmifReply, HorizonIpcError> {
+        if !self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .is_some_and(|session| session.kernel.is_active())
+        {
+            return Err(HorizonIpcError::InvalidHandle);
+        }
+
+        match request.message_type {
+            HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
+                if request.has_pid || request.copy_count != 0 || request.move_count != 0
+                    || request.pointer_count != 0 || request.send_count != 0
+                    || request.receive_count != 0 || request.receive_list_type != 0
+                {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                self.dispatch_control(process, session_index, request)
+            }
+            HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
+                self.dispatch_cmif(
+                    process, session_index, request, sync_runtime, gpu_memory_map, maxwell,
+                )
+            }
+            tag if tag >= 0x10 => self.dispatch_tipc(process, session_index, request),
+            _ => Err(HorizonIpcError::InvalidMessage),
+        }
+    }
+
+    fn map_ipc_error_to_sync_result(error: &HorizonIpcError) -> GuestSyncSvcResult {
+        match error {
+            HorizonIpcError::InvalidHandle => GuestSyncSvcResult::InvalidHandle,
+            HorizonIpcError::InvalidPointer => GuestSyncSvcResult::InvalidPointer,
+            HorizonIpcError::LimitReached => GuestSyncSvcResult::LimitReached,
+            HorizonIpcError::OutOfResource => GuestSyncSvcResult::OutOfResource,
+            HorizonIpcError::Synchronization(result) => *result,
+            HorizonIpcError::Memory(MemoryError::InvalidInput)
+            | HorizonIpcError::InvalidArgument => GuestSyncSvcResult::OutOfRange,
+            _ => GuestSyncSvcResult::InvalidState,
+        }
+    }
+
+    fn write_async_ipc_result(
+        process: &mut GuestProcessSession,
+        message_address: u64,
+        result: GuestSyncSvcResult,
+    ) -> Result<(), HorizonIpcError> {
+        let mut response = [0u8; 12];
+        // Async IPC errors are represented by a zero HIPC header followed by
+        // the kernel result word at byte offset eight.
+        write_u32(&mut response, 8, result as u32);
+        process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?
+            .write(message_address, &response)?;
+        Ok(())
+    }
+
+    fn send_async_request_with_user_buffer(
+        &mut self,
+        process: &mut GuestProcessSession,
+        _thread_id: u64,
+        context: &GuestSvcContext,
+        sync_runtime: &mut GuestSyncRuntime,
+        gpu_memory_map: &mut GuestGpuMemoryMap,
+        maxwell: &mut MaxwellCommandProcessorState,
+    ) -> u32 {
+        let output_handle_address = context.x[0];
+        let message_address = context.x[1];
+        let message_size = match usize::try_from(context.x[2]) {
+            Ok(size) => size,
+            Err(_) => return GuestSyncSvcResult::OutOfRange as u32,
+        };
+        let session_handle = match u32::try_from(context.x[3]) {
+            Ok(handle) if handle != 0 => handle,
+            _ => return GuestSyncSvcResult::InvalidHandle as u32,
+        };
+
+        if output_handle_address == 0 || message_address == 0 {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
+        if message_address % PAGE_SIZE as u64 != 0
+            || message_size == 0
+            || message_size % PAGE_SIZE != 0
+            || message_size < HIPC_MESSAGE_SIZE
+            || message_size > MAXIMUM_ASYNC_IPC_BUFFER_SIZE
+            || message_address.checked_add(message_size as u64).is_none()
+        {
+            return GuestSyncSvcResult::OutOfRange as u32;
+        }
+        let Some(memory) = process.address_space() else {
+            return GuestSyncSvcResult::InvalidState as u32;
+        };
+        if !memory.validate_write(output_handle_address, 4)
+            || !memory.validate_read(message_address, message_size)
+            || !memory.validate_write(message_address, message_size)
+        {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
+
+        let session_index = match self.session_index_for_handle(process, session_handle) {
+            Ok(index) => index,
+            Err(_) => return GuestSyncSvcResult::InvalidHandle as u32,
+        };
+        let mut request_bytes = [0u8; HIPC_MESSAGE_SIZE];
+        if process.address_space().is_none_or(|memory| {
+            memory.read(message_address, &mut request_bytes).is_err()
+        }) {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
+        let request = match parse_hipc_request(message_address, &request_bytes) {
+            Some(request) => request,
+            None => return GuestSyncSvcResult::InvalidState as u32,
+        };
+        // SVC CloseSession is a synchronous endpoint teardown, not a queued
+        // request. Async user-buffer requests fail closed for this message type.
+        if request.message_type == HIPC_CMIF_CLOSE_SESSION {
+            return GuestSyncSvcResult::InvalidState as u32;
+        }
+
+        // Allocate the event pair before dispatch, matching the kernel's
+        // SendAsyncRequestWithUserBuffer resource ordering.
+        let (write_event, read_event) = match sync_runtime.create_event_pair(process, false) {
+            Ok(pair) => pair,
+            Err(error) => return error as u32,
+        };
+
+        let result = self.dispatch_parsed_request(
+            process, session_index, &request, sync_runtime, gpu_memory_map, maxwell,
+        );
+        let write_result = match result {
+            Ok(reply) => write_hipc_response(process, message_address, &reply)
+                .map_err(|_| GuestSyncSvcResult::InvalidPointer),
+            Err(error) => {
+                let async_result = Self::map_ipc_error_to_sync_result(&error);
+                Self::write_async_ipc_result(process, message_address, async_result)
+                    .map_err(|_| GuestSyncSvcResult::InvalidPointer)
+            }
+        };
+
+        if let Err(error) = write_result {
+            let _ = sync_runtime.close_handle(process, write_event);
+            let _ = sync_runtime.close_handle(process, read_event);
+            return error as u32;
+        }
+        let signal_result = sync_runtime.signal_event(process, write_event);
+        if signal_result != GuestSyncSvcResult::Success {
+            let _ = sync_runtime.close_handle(process, write_event);
+            let _ = sync_runtime.close_handle(process, read_event);
+            return signal_result as u32;
+        }
+        let close_result = sync_runtime.close_handle(process, write_event);
+        if close_result != GuestSyncSvcResult::Success {
+            let _ = sync_runtime.close_handle(process, read_event);
+            return close_result as u32;
+        }
+
+        if process.address_space_mut().is_none_or(|memory| {
+            memory.write(output_handle_address, &read_event.to_le_bytes()).is_err()
+        }) {
+            let _ = sync_runtime.close_handle(process, read_event);
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
+        GuestSyncSvcResult::Success as u32
+    }
+
     fn send_sync_request(
         &mut self,
         process: &mut GuestProcessSession,
@@ -790,39 +965,11 @@ impl GuestIpcRuntime {
             self.prune_orphaned_sessions(process);
             return GuestSyncSvcResult::Success as u32;
         }
-        if !self.sessions[session_index].is_some_and(|session| session.kernel.is_active()) {
-            return GuestSyncSvcResult::InvalidHandle as u32;
-        }
-        let reply = match request.message_type {
-            HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
-                if request.pointer_count != 0 || request.send_count != 0
-                    || request.receive_count != 0 || request.copy_count != 0
-                    || request.move_count != 0
-                {
-                    return GuestSyncSvcResult::InvalidState as u32;
-                }
-                self.dispatch_control(process, session_index, &request)
-            }
-            HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
-                self.dispatch_cmif(
-                    process, session_index, &request, sync_runtime, gpu_memory_map, maxwell,
-                )
-            }
-            tag if tag >= 0x10 => self.dispatch_tipc(process, session_index, &request),
-            _ => return GuestSyncSvcResult::InvalidState as u32,
-        };
-        let reply = match reply {
+        let reply = match self.dispatch_parsed_request(
+            process, session_index, &request, sync_runtime, gpu_memory_map, maxwell,
+        ) {
             Ok(reply) => reply,
-            Err(error) => {
-                return match error {
-                    HorizonIpcError::InvalidHandle => GuestSyncSvcResult::InvalidHandle as u32,
-                    HorizonIpcError::InvalidPointer => GuestSyncSvcResult::InvalidPointer as u32,
-                    HorizonIpcError::LimitReached => GuestSyncSvcResult::LimitReached as u32,
-                    HorizonIpcError::OutOfResource => GuestSyncSvcResult::OutOfResource as u32,
-                    HorizonIpcError::Synchronization(result) => result as u32,
-                    _ => GuestSyncSvcResult::InvalidState as u32,
-                };
-            }
+            Err(error) => return Self::map_ipc_error_to_sync_result(&error) as u32,
         };
         if write_hipc_response(process, command_buffer_address, &reply).is_err() {
             return GuestSyncSvcResult::InvalidPointer as u32;
