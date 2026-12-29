@@ -51,6 +51,7 @@ const SVC_ACCEPT_SESSION: u32 = 0x41;
 const SVC_REPLY_AND_RECEIVE: u32 = 0x43;
 const SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER: u32 = 0x44;
 const MAXIMUM_PENDING_IPC_MESSAGES: usize = 128;
+const MAXIMUM_IPC_TRANSFER_BYTES: usize = 256 * 1024;
 
 const HIPC_CMIF_RESPONSE: u16 = 0;
 const HIPC_CMIF_CLOSE_SESSION: u16 = 2;
@@ -303,6 +304,29 @@ enum GuestIpcBufferDescriptorKind {
     Receive,
     Exchange,
     ReceiveStatic,
+}
+
+impl GuestIpcBufferDescriptorKind {
+    fn reads_client(self) -> bool {
+        matches!(self, Self::Pointer | Self::Send | Self::Exchange)
+    }
+
+    fn writes_client(self) -> bool {
+        matches!(self, Self::Pointer | Self::Receive | Self::Exchange | Self::ReceiveStatic)
+    }
+
+    fn server_permissions(self) -> Permissions {
+        match (self.reads_client(), self.writes_client()) {
+            (true, true) => Permissions::READ_WRITE,
+            (true, false) => Permissions::READ,
+            (false, true) => Permissions::WRITE,
+            (false, false) => Permissions::default(),
+        }
+    }
+
+    fn requires_page_alignment(self) -> bool {
+        !matches!(self, Self::Pointer)
+    }
 }
 
 struct SmServiceBufferTransfer {
@@ -5628,6 +5652,260 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+
+
+fn capture_ipc_buffer_transfers(
+    process: &GuestProcessSession,
+    request: &ParsedHipcMessage,
+) -> Result<Vec<SmServiceBufferTransfer>, GuestSyncSvcResult> {
+    let descriptor_count = request.pointer_count
+        .checked_add(request.send_count)
+        .and_then(|count| count.checked_add(request.receive_count))
+        .and_then(|count| count.checked_add(request.exchange_count))
+        .and_then(|count| count.checked_add(request.receive_static_count))
+        .ok_or(GuestSyncSvcResult::OutOfResource)?;
+    if descriptor_count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut transfers = Vec::new();
+    transfers.try_reserve_exact(descriptor_count)
+        .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+    let memory = process.address_space().ok_or(GuestSyncSvcResult::InvalidState)?;
+    let mut total_bytes = 0usize;
+
+    let mut capture = |kind: GuestIpcBufferDescriptorKind,
+                       index: usize,
+                       address: u64,
+                       size_raw: u64|
+     -> Result<(), GuestSyncSvcResult> {
+        let size = usize::try_from(size_raw).map_err(|_| GuestSyncSvcResult::OutOfRange)?;
+        if address == 0 || size == 0
+            || address.checked_add(size_raw).is_none()
+            || (kind.requires_page_alignment()
+                && (address % PAGE_SIZE as u64 != 0 || size % PAGE_SIZE != 0))
+        {
+            return Err(GuestSyncSvcResult::InvalidPointer);
+        }
+        total_bytes = total_bytes.checked_add(size)
+            .ok_or(GuestSyncSvcResult::OutOfResource)?;
+        if total_bytes > MAXIMUM_IPC_TRANSFER_BYTES {
+            return Err(GuestSyncSvcResult::LimitReached);
+        }
+        if (kind.reads_client() && !memory.validate_read(address, size))
+            || (kind.writes_client() && !memory.validate_write(address, size))
+        {
+            return Err(GuestSyncSvcResult::InvalidPointer);
+        }
+        let identity = memory.mapped_region_identity(address, size)
+            .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+        let mut initial_data = Vec::new();
+        if kind.reads_client() {
+            initial_data.try_reserve_exact(size)
+                .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+            initial_data.resize(size, 0);
+            memory.read(address, &mut initial_data)
+                .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+        }
+        transfers.push(SmServiceBufferTransfer {
+            kind,
+            index,
+            client_address: address,
+            size,
+            client_mapping_identity: identity,
+            initial_data,
+            output_data: Vec::new(),
+            server_address: None,
+            server_mapping_identity: None,
+            server_mapping_size: None,
+        });
+        Ok(())
+    };
+
+    for (index, descriptor) in request.pointer_buffers[..request.pointer_count]
+        .iter().copied().enumerate()
+    {
+        capture(
+            GuestIpcBufferDescriptorKind::Pointer,
+            index,
+            descriptor.address,
+            descriptor.size,
+        )?;
+    }
+    for (index, descriptor) in request.send_buffers[..request.send_count]
+        .iter().copied().enumerate()
+    {
+        capture(
+            GuestIpcBufferDescriptorKind::Send,
+            index,
+            descriptor.address,
+            descriptor.size,
+        )?;
+    }
+    for (index, descriptor) in request.receive_buffers[..request.receive_count]
+        .iter().copied().enumerate()
+    {
+        capture(
+            GuestIpcBufferDescriptorKind::Receive,
+            index,
+            descriptor.address,
+            descriptor.size,
+        )?;
+    }
+    for (index, descriptor) in request.exchange_buffers[..request.exchange_count]
+        .iter().copied().enumerate()
+    {
+        capture(
+            GuestIpcBufferDescriptorKind::Exchange,
+            index,
+            descriptor.address,
+            descriptor.size,
+        )?;
+    }
+    for (index, descriptor) in request.receive_static_buffers[..request.receive_static_count]
+        .iter().copied().enumerate()
+    {
+        capture(
+            GuestIpcBufferDescriptorKind::ReceiveStatic,
+            index,
+            descriptor.address,
+            descriptor.size,
+        )?;
+    }
+
+    // Overlapping copy-back destinations can make descriptor order observable
+    // and are not supported by this bounded snapshot transport.
+    for (index, left) in transfers.iter().enumerate() {
+        if !left.kind.writes_client() { continue; }
+        let left_end = left.client_address.checked_add(left.size as u64)
+            .ok_or(GuestSyncSvcResult::InvalidPointer)?;
+        for right in transfers.iter().skip(index + 1) {
+            if !right.kind.writes_client() { continue; }
+            let right_end = right.client_address.checked_add(right.size as u64)
+                .ok_or(GuestSyncSvcResult::InvalidPointer)?;
+            if left.client_address < right_end && right.client_address < left_end {
+                return Err(GuestSyncSvcResult::InvalidPointer);
+            }
+        }
+    }
+    Ok(transfers)
+}
+
+fn hipc_descriptor_address_offset(
+    request: &[u8; HIPC_MESSAGE_SIZE],
+    kind: GuestIpcBufferDescriptorKind,
+    index: usize,
+) -> Option<usize> {
+    let word0 = read_u32(request, 0)?;
+    let word1 = read_u32(request, 4)?;
+    let pointer_count = ((word0 >> 16) & 0xF) as usize;
+    let send_count = ((word0 >> 20) & 0xF) as usize;
+    let receive_count = ((word0 >> 24) & 0xF) as usize;
+    let exchange_count = ((word0 >> 28) & 0xF) as usize;
+    let raw_total = ((word1 & 0x3FF) as usize).checked_mul(4)?;
+    let receive_static_mode = ((word1 >> 10) & 0xF) as usize;
+    let has_handle_desc = (word1 & (1 << 31)) != 0;
+    let mut cursor = 8usize;
+    if has_handle_desc {
+        let header = read_u32(request, cursor)?;
+        cursor = cursor.checked_add(4)?;
+        if header & 1 != 0 {
+            cursor = cursor.checked_add(8)?;
+        }
+        let copy_count = ((header >> 1) & 0xF) as usize;
+        let move_count = ((header >> 5) & 0xF) as usize;
+        cursor = cursor.checked_add(copy_count.checked_add(move_count)?.checked_mul(4)?)?;
+    }
+    let selected = match kind {
+        GuestIpcBufferDescriptorKind::Pointer => {
+            if index >= pointer_count { return None; }
+            cursor.checked_add(index.checked_mul(8)?)?
+        }
+        GuestIpcBufferDescriptorKind::Send => {
+            if index >= send_count { return None; }
+            cursor.checked_add(pointer_count.checked_mul(8)?)?
+                .checked_add(index.checked_mul(12)?)?
+        }
+        GuestIpcBufferDescriptorKind::Receive => {
+            if index >= receive_count { return None; }
+            cursor.checked_add(pointer_count.checked_mul(8)?)?
+                .checked_add(send_count.checked_mul(12)?)?
+                .checked_add(index.checked_mul(12)?)?
+        }
+        GuestIpcBufferDescriptorKind::Exchange => {
+            if index >= exchange_count { return None; }
+            cursor.checked_add(pointer_count.checked_mul(8)?)?
+                .checked_add(send_count.checked_mul(12)?)?
+                .checked_add(receive_count.checked_mul(12)?)?
+                .checked_add(index.checked_mul(12)?)?
+        }
+        GuestIpcBufferDescriptorKind::ReceiveStatic => {
+            let count = match receive_static_mode {
+                0 | 1 => 0,
+                2 => return None,
+                mode => mode.checked_sub(2)?,
+            };
+            if index >= count { return None; }
+            let descriptors_end = cursor
+                .checked_add(pointer_count.checked_mul(8)?)?
+                .checked_add(send_count.checked_mul(12)?)?
+                .checked_add(receive_count.checked_mul(12)?)?
+                .checked_add(exchange_count.checked_mul(12)?)?;
+            descriptors_end.checked_add(raw_total)?
+                .checked_add(index.checked_mul(8)?)?
+        }
+    };
+    selected.checked_add(match kind {
+        GuestIpcBufferDescriptorKind::Pointer
+        | GuestIpcBufferDescriptorKind::ReceiveStatic => 8,
+        _ => 12,
+    })?;
+    Some(selected)
+}
+
+fn rewrite_hipc_descriptor_address(
+    request: &mut [u8; HIPC_MESSAGE_SIZE],
+    transfer: &SmServiceBufferTransfer,
+    address: u64,
+) -> Result<(), GuestSyncSvcResult> {
+    let offset = hipc_descriptor_address_offset(request, transfer.kind, transfer.index)
+        .ok_or(GuestSyncSvcResult::InvalidState)?;
+    match transfer.kind {
+        GuestIpcBufferDescriptorKind::Pointer => {
+            let old_word0 = read_u32(request, offset).ok_or(GuestSyncSvcResult::InvalidState)?;
+            let _old_word1 = read_u32(request, offset + 4)
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            let high_mask = (0xFu32 << 12) | (0x7u32 << 6);
+            let new_word0 = (old_word0 & !high_mask)
+                | ((((address >> 32) as u32) & 0xF) << 12)
+                | ((((address >> 36) as u32) & 0x7) << 6);
+            write_u32(request, offset, new_word0);
+            write_u32(request, offset + 4, address as u32);
+        }
+        GuestIpcBufferDescriptorKind::Send
+        | GuestIpcBufferDescriptorKind::Receive
+        | GuestIpcBufferDescriptorKind::Exchange => {
+            let descriptor = read_u32(request, offset + 8)
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            let address_mask = (0xFu32 << 28) | (0x7u32 << 2);
+            let new_descriptor = (descriptor & !address_mask)
+                | ((((address >> 32) as u32) & 0xF) << 28)
+                | ((((address >> 36) as u32) & 0x7) << 2);
+            write_u32(request, offset + 4, address as u32);
+            write_u32(request, offset + 8, new_descriptor);
+        }
+        GuestIpcBufferDescriptorKind::ReceiveStatic => {
+            let descriptor = read_u32(request, offset + 4)
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            write_u32(request, offset, address as u32);
+            write_u32(
+                request,
+                offset + 4,
+                (descriptor & !0x7F) | (((address >> 32) as u32) & 0x7F),
+            );
+        }
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod registered_service_request_reply_tests {
