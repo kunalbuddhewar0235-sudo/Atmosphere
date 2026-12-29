@@ -790,7 +790,7 @@ impl GuestIpcRuntime {
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
                 }
-                self.dispatch_control(session_index, &request)
+                self.dispatch_control(process, handle, session_index, &request)
             }
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
                 self.dispatch_cmif(
@@ -917,6 +917,8 @@ impl GuestIpcRuntime {
 
     fn dispatch_control(
         &mut self,
+        process: &mut GuestProcessSession,
+        session_handle: u32,
         session_index: usize,
         request: &ParsedHipcMessage,
     ) -> Result<CmifReply, HorizonIpcError> {
@@ -927,25 +929,66 @@ impl GuestIpcRuntime {
         }
         let command_id = read_u32(&request.raw, 8).ok_or(HorizonIpcError::InvalidMessage)?;
         let mut body = [0u8; 8];
-        let body_len = match command_id {
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+
+        match command_id {
             // ConvertSessionToDomain; the root service is domain object 1.
             0 => {
+                validate_cmif_control_payload(request, 0)?;
                 let session = self.sessions.get_mut(session_index)
                     .and_then(Option::as_mut)
                     .ok_or(HorizonIpcError::InvalidHandle)?;
                 session.domain = true;
                 write_u32(&mut body, 0, 1);
-                4
+                body_len = 4;
             }
-            // QueryPointerBufferSize
+            // CopyFromCurrentDomain returns a new non-domain session handle
+            // for the selected root/domain object without removing that object.
+            1 => {
+                validate_cmif_control_payload(request, 4)?;
+                let object_id = read_u32(&request.raw, CMIF_HEADER_SIZE)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                let service = self.sessions.get(session_index)
+                    .and_then(Option::as_ref)
+                    .ok_or(HorizonIpcError::InvalidHandle)?
+                    .service_for_domain_object(object_id)
+                    .ok_or(HorizonIpcError::InvalidHandle)?;
+                let (_, handle) = self.insert_session(process, service)?;
+                output_handle = Some((handle, false));
+            }
+            // CloneCurrentObject creates another handle alias for the same
+            // session object. The runtime session state remains shared.
+            2 => {
+                validate_cmif_control_payload(request, 0)?;
+                let handle = process.duplicate_handle(session_handle)
+                    .map_err(|_| HorizonIpcError::InvalidHandle)?;
+                output_handle = Some((handle, false));
+            }
+            // QueryPointerBufferSize returns a u16, as consumed by libnx.
             3 => {
-                write_u32(&mut body, 0, POINTER_BUFFER_SIZE);
-                4
+                validate_cmif_control_payload(request, 0)?;
+                write_u16(&mut body, 0, POINTER_BUFFER_SIZE as u16);
+                body_len = 2;
+            }
+            // CloneCurrentObjectEx carries a tag. Current Horizon service
+            // implementations ignore the tag and return the same clone form.
+            4 => {
+                validate_cmif_control_payload(request, 4)?;
+                let _tag = read_u32(&request.raw, CMIF_HEADER_SIZE)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                let handle = process.duplicate_handle(session_handle)
+                    .map_err(|_| HorizonIpcError::InvalidHandle)?;
+                output_handle = Some((handle, false));
             }
             _ => return Err(HorizonIpcError::UnsupportedMessage),
-        };
+        }
+
         let mut reply = CmifReply::empty();
-        reply.raw_len = build_cmif_response(false, RESULT_SUCCESS, &body[..body_len], &[], &mut reply.raw)?;
+        reply.output_handle = output_handle;
+        reply.raw_len = build_cmif_response(
+            false, RESULT_SUCCESS, &body[..body_len], &[], &mut reply.raw,
+        )?;
         Ok(reply)
     }
 
@@ -1850,6 +1893,127 @@ fn parse_hipc_request(
 mod copy_handle_descriptor_tests {
     use super::*;
 
+    fn ready_process_for_control_tests() -> GuestProcessSession {
+        use crate::guest_memory::GuestMemory;
+
+        let memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x71).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        process
+    }
+
+    fn control_request(command_id: u32, payload: Option<u32>) -> ParsedHipcMessage {
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_CONTROL,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE + payload.map_or(0, |_| 4) + 8,
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
+        };
+        write_u32(&mut request.raw, 0, CMIF_SFCI);
+        write_u32(&mut request.raw, 8, command_id);
+        if let Some(value) = payload {
+            write_u32(&mut request.raw, CMIF_HEADER_SIZE, value);
+        }
+        request
+    }
+
+    #[test]
+    fn cmif_copy_from_domain_creates_a_non_domain_session_for_the_selected_object() {
+        let mut process = ready_process_for_control_tests();
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, sm_handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, sm_handle).unwrap();
+        let domain_object_id = {
+            let session = runtime.sessions[session_index].as_mut().unwrap();
+            session.domain = true;
+            session.add_domain_object(IpcServiceKind::Hid).unwrap()
+        };
+
+        let request = control_request(1, Some(domain_object_id));
+        let reply = runtime.dispatch_control(
+            &mut process, sm_handle, session_index, &request,
+        ).unwrap();
+        let (new_handle, is_copy) = reply.output_handle.expect("CopyFromCurrentDomain returns a handle");
+        assert!(!is_copy);
+        let GuestHandleObject::Session { object_id } = process.handle_object(new_handle).unwrap()
+        else {
+            panic!("CopyFromCurrentDomain must return a session handle");
+        };
+        let copied = runtime.sessions.iter().flatten()
+            .find(|session| session.object_id == object_id).unwrap();
+        assert_eq!(copied.service, IpcServiceKind::Hid);
+        assert!(!copied.domain);
+        assert!(runtime.sessions[session_index].as_ref().unwrap()
+            .service_for_domain_object(domain_object_id).is_some());
+    }
+
+    #[test]
+    fn cmif_clone_current_object_and_clone_ex_return_moved_aliases() {
+        let mut process = ready_process_for_control_tests();
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, original_handle) = runtime.insert_session(&mut process, IpcServiceKind::Hid).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, original_handle).unwrap();
+        let original_object = process.handle_object(original_handle).unwrap();
+
+        for (command_id, payload) in [(2, None), (4, Some(0xA11CE))] {
+            let request = control_request(command_id, payload);
+            let reply = runtime.dispatch_control(
+                &mut process, original_handle, session_index, &request,
+            ).unwrap();
+            let (clone_handle, is_copy) = reply.output_handle
+                .expect("clone control command returns a session handle");
+            assert!(!is_copy);
+            assert_eq!(process.handle_object(clone_handle).unwrap(), original_object);
+        }
+        assert_eq!(process.handle_object_reference_count(original_object), 3);
+    }
+
+    #[test]
+    fn cmif_query_pointer_buffer_size_returns_u16() {
+        let mut process = ready_process_for_control_tests();
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, handle).unwrap();
+
+        let request = control_request(3, None);
+        let reply = runtime.dispatch_control(&mut process, handle, session_index, &request).unwrap();
+        assert_eq!(reply.raw_len, CMIF_HEADER_SIZE + 2);
+        assert_eq!(read_u16(&reply.raw, CMIF_HEADER_SIZE), Some(POINTER_BUFFER_SIZE as u16));
+    }
+
+    #[test]
+    fn cmif_control_commands_reject_nonzero_trailing_payload_bytes() {
+        let mut process = ready_process_for_control_tests();
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, handle).unwrap();
+
+        let mut request = control_request(2, None);
+        request.raw[CMIF_HEADER_SIZE] = 1;
+        assert!(matches!(
+            runtime.dispatch_control(&mut process, handle, session_index, &request),
+            Err(HorizonIpcError::InvalidMessage),
+        ));
+    }
+
     #[test]
     fn parser_reads_two_copy_handles_for_nvdrv_initialize() {
         let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
@@ -2670,6 +2834,20 @@ fn normalize_nvdrv_path(mut path: Vec<u8>) -> Result<Vec<u8>, HorizonIpcError> {
     Ok(path)
 }
 
+fn validate_cmif_control_payload(
+    request: &ParsedHipcMessage,
+    payload_size: usize,
+) -> Result<(), HorizonIpcError> {
+    let end = CMIF_HEADER_SIZE.checked_add(payload_size)
+        .ok_or(HorizonIpcError::InvalidMessage)?;
+    if end > request.raw_len
+        || request.raw[end..request.raw_len].iter().any(|byte| *byte != 0)
+    {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    Ok(())
+}
+
 fn validate_nvdrv_auto_buffer_payload(
     payload: &[u8],
     fixed_payload_size: usize,
@@ -2976,6 +3154,10 @@ fn npad_index_from_id(npad_id: u32) -> Option<usize> {
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     let end = offset.checked_add(2)?;
     Some(u16::from_le_bytes(bytes.get(offset..end)?.try_into().ok()?))
+}
+
+fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
