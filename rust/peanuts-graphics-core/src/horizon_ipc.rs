@@ -10422,6 +10422,8 @@ mod registered_service_request_reply_tests {
         let mut source_sync = GuestSyncRuntime::new();
         let mut copy_sync = GuestSyncRuntime::new();
         let mut move_sync = GuestSyncRuntime::new();
+        let mut source_gpu_map = GuestGpuMemoryMap::new();
+        let mut source_maxwell = MaxwellCommandProcessorState::new();
         let (_, hid_session_handle) = source_runtime.insert_session(
             &mut source_process, IpcServiceKind::Hid,
         ).unwrap();
