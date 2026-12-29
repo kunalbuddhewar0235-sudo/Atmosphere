@@ -15,7 +15,10 @@ use crate::maxwell_pushbuffer::MAX_PUSHBUFFER_WORDS;
 use crate::nvhost_syncpoint::{
     NvHostFence, NvHostSyncpointError, NvHostSyncpointTable,
     NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT,
-    NVGPU_SUBMIT_GPFIFO_SUPPORTED_FLAGS, NVHOST_IOCTL_CTRL_SYNCPT_INCR,
+    NVGPU_SUBMIT_GPFIFO_SUPPORTED_FLAGS, MAX_NVHOST_USER_EVENTS,
+    NVHOST_IOCTL_CTRL_EVENT_KILL, NVHOST_IOCTL_CTRL_EVENT_REGISTER,
+    NVHOST_IOCTL_CTRL_EVENT_SIGNAL, NVHOST_IOCTL_CTRL_EVENT_UNREGISTER,
+    NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL, NVHOST_IOCTL_CTRL_SYNCPT_INCR,
     NVHOST_IOCTL_CTRL_SYNCPT_READ, NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX,
     NVHOST_IOCTL_CTRL_SYNCPT_WAIT, NVHOST_IOCTL_CTRL_SYNCPT_WAITEX,
 };
@@ -1271,11 +1274,85 @@ impl NvHostGpuDevice {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct NvHostUserEvent {
+    registered: bool,
+    signaled: bool,
+}
+
+#[derive(Default)]
+struct NvHostCtrlDevice {
+    user_events: [NvHostUserEvent; MAX_NVHOST_USER_EVENTS],
+}
+
+impl NvHostCtrlDevice {
+    fn register_event(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 4)?;
+        let event_id = read_u32(input, 0)?;
+        let event = self.user_events.get_mut(event_id as usize)
+            .ok_or(NvDrvError::InvalidArgument)?;
+        if event.registered {
+            return Err(NvDrvError::Busy);
+        }
+        *event = NvHostUserEvent { registered: true, signaled: false };
+        Ok(input.to_vec())
+    }
+
+    fn unregister_event(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 4)?;
+        let event_id = read_u32(input, 0)?;
+        let event = self.user_events.get_mut(event_id as usize)
+            .ok_or(NvDrvError::InvalidArgument)?;
+        if !event.registered {
+            return Err(NvDrvError::InvalidHandle);
+        }
+        *event = NvHostUserEvent::default();
+        Ok(input.to_vec())
+    }
+
+    fn signal_event(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 4)?;
+        let event_id = read_u32(input, 0)?;
+        let event = self.user_events.get_mut(event_id as usize)
+            .ok_or(NvDrvError::InvalidArgument)?;
+        if !event.registered {
+            return Err(NvDrvError::InvalidHandle);
+        }
+        event.signaled = true;
+        Ok(input.to_vec())
+    }
+
+    fn kill_events(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 8)?;
+        let mask = read_u64(input, 0)?;
+        for (event_id, event) in self.user_events.iter_mut().enumerate() {
+            if (mask & (1u64 << event_id)) != 0 {
+                *event = NvHostUserEvent::default();
+            }
+        }
+        Ok(input.to_vec())
+    }
+
+    fn max_event_fifo_channel(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 4)?;
+        let mut output = input.to_vec();
+        // The Switch application event FIFO is disabled in this backend.
+        write_u32(&mut output, 0, 0)?;
+        Ok(output)
+    }
+
+    fn user_event_state(&self, event_id: u32) -> Option<bool> {
+        self.user_events.get(event_id as usize)
+            .filter(|event| event.registered)
+            .map(|event| event.signaled)
+    }
+}
+
 enum NvDrvOpenFile {
     NvMap { fd: u32 },
     NvHostAsGpu { fd: u32, device: NvHostAsGpuDevice },
     NvHostGpu { fd: u32, device: NvHostGpuDevice },
-    NvHostCtrl { fd: u32 },
+    NvHostCtrl { fd: u32, device: NvHostCtrlDevice },
 }
 
 impl NvDrvOpenFile {
@@ -1370,6 +1447,14 @@ impl NvDrvManager {
 
     /// Return the device class for a live descriptor without exposing its
     /// mutable per-device state.
+    pub fn ctrl_user_event_state(&self, fd: u32, event_id: u32) -> Option<bool> {
+        self.files.iter().find_map(|file| match file {
+            NvDrvOpenFile::NvHostCtrl { fd: existing, device } if *existing == fd =>
+                device.user_event_state(event_id),
+            _ => None,
+        })
+    }
+
     pub fn device_for_fd(&self, fd: u32) -> Option<NvDrvDevice> {
         self.files.iter().find_map(|file| {
             (file.fd() == fd).then_some(match file {
@@ -1447,7 +1532,9 @@ impl NvDrvManager {
             NvDrvDevice::NvHostGpu => NvDrvOpenFile::NvHostGpu {
                 fd, device: NvHostGpuDevice::default(),
             },
-            NvDrvDevice::NvHostCtrl => NvDrvOpenFile::NvHostCtrl { fd },
+            NvDrvDevice::NvHostCtrl => NvDrvOpenFile::NvHostCtrl {
+                fd, device: NvHostCtrlDevice::default(),
+            },
         });
         Ok(fd)
     }
@@ -1498,8 +1585,8 @@ impl NvDrvManager {
                 Self::ioctl_nvhost_as_gpu(nvmap, device, raw_command, input, memory),
             NvDrvOpenFile::NvHostGpu { device, .. } =>
                 Self::ioctl_nvhost_gpu(device, raw_command, input, nvmap_fd_is_open),
-            NvDrvOpenFile::NvHostCtrl { .. } =>
-                Self::ioctl_nvhost_ctrl(syncpoints, raw_command, input),
+            NvDrvOpenFile::NvHostCtrl { device, .. } =>
+                Self::ioctl_nvhost_ctrl(device, syncpoints, raw_command, input),
         };
         match result {
             Ok(output) => NvDrvReply::success(output),
@@ -1658,6 +1745,7 @@ impl NvDrvManager {
     }
 
     fn ioctl_nvhost_ctrl(
+        device: &mut NvHostCtrlDevice,
         syncpoints: &mut NvHostSyncpointTable,
         command: u32,
         input: &[u8],
@@ -1709,6 +1797,12 @@ impl NvDrvManager {
                 write_u32(&mut output, 12, value)?;
                 Ok(output)
             }
+            NVHOST_IOCTL_CTRL_EVENT_REGISTER => device.register_event(input),
+            NVHOST_IOCTL_CTRL_EVENT_UNREGISTER => device.unregister_event(input),
+            NVHOST_IOCTL_CTRL_EVENT_SIGNAL => device.signal_event(input),
+            NVHOST_IOCTL_CTRL_EVENT_KILL => device.kill_events(input),
+            NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL =>
+                device.max_event_fifo_channel(input),
             _ => Err(NvDrvError::Unsupported),
         }
     }
@@ -2220,6 +2314,11 @@ pub fn abi_self_check() -> bool {
         && NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER == 0xC018_480C
         && NVGPU_IOCTL_CHANNEL_SET_PRIORITY == 0x4004_480D
         && NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT == 0x4004_0007
+        && NVHOST_IOCTL_CTRL_EVENT_REGISTER == 0xC004_001F
+        && NVHOST_IOCTL_CTRL_EVENT_UNREGISTER == 0xC004_0020
+        && NVHOST_IOCTL_CTRL_EVENT_SIGNAL == 0xC004_001C
+        && NVHOST_IOCTL_CTRL_EVENT_KILL == 0x4008_0021
+        && NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL == 0x8004_0022
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
         && MAX_NVHOST_GPFIFO_INLINE_BYTES == 8192
