@@ -249,6 +249,39 @@ impl GuestHandleTable {
         Ok(object)
     }
 
+    /// Remove a set of distinct handle aliases atomically. Every handle is
+    /// resolved and output storage is reserved before any slot is released.
+    pub fn remove_many(
+        &mut self,
+        handles: &[GuestHandle],
+    ) -> Result<Vec<GuestHandleObject>, GuestHandleError> {
+        let free_after = self.free_count.checked_add(handles.len())
+            .ok_or(GuestHandleError::InvariantFailure)?;
+        if free_after > GUEST_HANDLE_TABLE_CAPACITY {
+            return Err(GuestHandleError::InvariantFailure);
+        }
+
+        let mut objects = Vec::new();
+        objects.try_reserve_exact(handles.len())
+            .map_err(|_| GuestHandleError::OutOfHandles)?;
+        for (index, handle) in handles.iter().copied().enumerate() {
+            if handles[..index].contains(&handle) {
+                return Err(GuestHandleError::InvalidHandle);
+            }
+            objects.push(self.get(handle)?);
+        }
+
+        // All operations below are bounded array writes with capacity already
+        // proven above. No validation or allocation remains after mutation.
+        for handle in handles.iter().copied() {
+            let index = usize::from(decode_index(handle));
+            self.slots[index] = GuestHandleSlot::default();
+            self.free_slots[self.free_count] = index as u16;
+            self.free_count += 1;
+        }
+        Ok(objects)
+    }
+
     pub fn is_valid(&self, handle: GuestHandle) -> bool { self.resolve(handle).is_ok() }
     pub fn count(&self) -> usize { GUEST_HANDLE_TABLE_CAPACITY - self.free_count }
     pub fn capacity(&self) -> usize { GUEST_HANDLE_TABLE_CAPACITY }
