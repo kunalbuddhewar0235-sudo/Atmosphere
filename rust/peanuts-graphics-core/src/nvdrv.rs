@@ -3644,7 +3644,7 @@ mod transfer_memory_initialization_tests {
             manager.ioctl(
                 as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map, &mut memory_api,
             ).result,
-            NvResultCode::NotImplemented,
+            NvResultCode::NotSupported,
         );
         write_u64(&mut map, 40, 0).unwrap();
         write_u32(&mut map, 52, 1).unwrap();
