@@ -9,10 +9,6 @@ default-members = [
     "rust/peanuts-android-shell",
 ]
 
-[workspace.package]
-edition = "2021"
-license = "GPL-2.0-only"
-
 [profile.dev]
 opt-level = 2
 panic = "abort"

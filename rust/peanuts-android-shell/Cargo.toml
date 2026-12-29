@@ -10,5 +10,7 @@ name = "peanuts_android_shell"
 crate-type = ["cdylib"]
 
 [dependencies]
-android-activity = { version = "=0.6.2", default-features = false, features = ["native-activity"] }
 peanuts-graphics-core = { path = "../peanuts-graphics-core" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "=0.6.2", default-features = false, features = ["native-activity"] }
