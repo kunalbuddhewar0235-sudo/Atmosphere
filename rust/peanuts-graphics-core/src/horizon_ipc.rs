@@ -1897,6 +1897,27 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
+    fn parser_accepts_the_maximum_explicit_receive_static_list() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut bytes, 4, 15 << 10); // Mode 15 encodes 13 entries.
+        for index in 0..MAXIMUM_RECEIVE_STATIC_BUFFERS {
+            let offset = 8 + index * 8;
+            write_u32(&mut bytes, offset, 0x80_000 + (index as u32 * 0x100));
+            write_u32(&mut bytes, offset + 4, 0x80 << 16);
+        }
+
+        let parsed = parse_hipc_request(0x1000, &bytes)
+            .expect("mode 15 fits all 13 bounded receive-static entries");
+        assert_eq!(parsed.receive_static_mode, 15);
+        assert_eq!(parsed.receive_static_count, MAXIMUM_RECEIVE_STATIC_BUFFERS);
+        assert_eq!(
+            parsed.receive_static_buffers[MAXIMUM_RECEIVE_STATIC_BUFFERS - 1].address,
+            0x80_000 + ((MAXIMUM_RECEIVE_STATIC_BUFFERS - 1) as u64 * 0x100),
+        );
+    }
+
+    #[test]
     fn parser_preserves_inline_receive_static_mode_without_list_entries() {
         let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
         write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
@@ -2082,6 +2103,12 @@ mod copy_handle_descriptor_tests {
         };
         assert!(validate_receive_static_buffers(&process, &request).is_ok());
 
+        request.pointer_count = 1;
+        assert!(matches!(
+            validate_receive_static_buffers(&process, &request),
+            Err(HorizonIpcError::UnsupportedMessage),
+        ));
+        request.pointer_count = 0;
         request.receive_static_buffers[0].address = 0x50_000;
         assert!(matches!(
             validate_receive_static_buffers(&process, &request),
@@ -2463,6 +2490,9 @@ fn validate_receive_static_buffers(
     process: &GuestProcessSession,
     request: &ParsedHipcMessage,
 ) -> Result<(), HorizonIpcError> {
+    if request.pointer_count != 0 && request.receive_static_mode != 0 {
+        return Err(HorizonIpcError::UnsupportedMessage);
+    }
     if request.receive_static_count == 0 {
         return Ok(());
     }
