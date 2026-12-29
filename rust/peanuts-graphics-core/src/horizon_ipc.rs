@@ -5742,12 +5742,14 @@ impl GuestIpcRuntime {
                     self.refresh_nvdrv_events(process, sync_runtime);
                 }
                 if let Some(output_buffer) = output_buffer {
-                    if reply.result == NvResultCode::Success {
+                    if reply.result == NvResultCode::Success || !reply.output.is_empty() {
                         if reply.output.len() != command_size
                             || output_buffer.size < reply.output.len() as u64
                         {
                             write_u32(body, 0, NvResultCode::InvalidSize as u32);
                         } else {
+                            // EVENT_WAIT may return Timeout while still carrying
+                            // the allocated event id in its in/out ioctl buffer.
                             write_nvdrv_output(process, output_buffer, &reply.output)?;
                             write_u32(body, 0, reply.result as u32);
                         }
@@ -6170,20 +6172,22 @@ impl GuestIpcRuntime {
                 }
 
                 if let Some(buffer) = output_buffer {
-                    if reply.result == NvResultCode::Success {
+                    if reply.result == NvResultCode::Success || !reply.output.is_empty() {
                         if reply.output.len() != command_size {
                             write_u32(body, 0, NvResultCode::InvalidSize as u32);
                         } else {
+                            // Preserve EventWait's timeout status and its
+                            // in/out event-id payload as separate outputs.
                             write_nvdrv_output(process, buffer, &reply.output)?;
                             if let Some(extra_buffer) = extra_output {
                                 if inline_reply.is_empty() {
                                     write_u32(body, 0, NvResultCode::InvalidSize as u32);
                                 } else {
                                     write_nvdrv_output(process, extra_buffer, &inline_reply)?;
-                                    write_u32(body, 0, NvResultCode::Success as u32);
+                                    write_u32(body, 0, reply.result as u32);
                                 }
                             } else {
-                                write_u32(body, 0, NvResultCode::Success as u32);
+                                write_u32(body, 0, reply.result as u32);
                             }
                         }
                     } else {
