@@ -1361,7 +1361,7 @@ impl NvDrvOpenFile {
             Self::NvMap { fd }
             | Self::NvHostAsGpu { fd, .. }
             | Self::NvHostGpu { fd, .. }
-            | Self::NvHostCtrl { fd } => *fd,
+            | Self::NvHostCtrl { fd, .. } => *fd,
         }
     }
 }
@@ -2241,7 +2241,7 @@ mod transfer_memory_initialization_tests {
             &mut memory_api,
         );
         assert_eq!(empty_fifo_result.result, NvResultCode::Success);
-        assert_eq!(read_u32(&empty_fifo_result.output, 0), Some(0));
+        assert_eq!(read_u32(&empty_fifo_result.output, 0), Ok(0));
     }
 
     #[test]
@@ -2417,7 +2417,7 @@ pub fn abi_self_check() -> bool {
         && NVHOST_IOCTL_CTRL_EVENT_UNREGISTER == 0xC004_0020
         && NVHOST_IOCTL_CTRL_EVENT_SIGNAL == 0xC004_001C
         && NVHOST_IOCTL_CTRL_EVENT_KILL == 0x4008_0021
-        && NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL == 0x8004_0022
+        && NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL == 0xC004_0022
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
         && MAX_NVHOST_GPFIFO_INLINE_BYTES == 8192
