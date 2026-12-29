@@ -72,6 +72,7 @@ pub enum NvResultCode {
     Success = 0,
     NotImplemented = 1,
     NotSupported = 2,
+    NotInitialized = 3,
     InsufficientMemory = 6,
     ReadOnlyAttribute = 7,
     InvalidState = 8,
@@ -129,6 +130,7 @@ pub enum NvDrvError {
     IdentityMismatch,
     AlreadyAllocated,
     CounterExhausted,
+    NotInitialized,
 }
 
 impl NvDrvError {
@@ -146,6 +148,7 @@ impl NvDrvError {
             Self::InvalidAddress => NvResultCode::InvalidAddress,
             Self::Unsupported => NvResultCode::NotImplemented,
             Self::NotSupported => NvResultCode::NotSupported,
+            Self::NotInitialized => NvResultCode::NotInitialized,
             Self::Busy => NvResultCode::Busy,
             Self::UncachedRequired => NvResultCode::AccessDenied,
             Self::AllocationFailure | Self::CounterExhausted => NvResultCode::InsufficientMemory,
@@ -456,8 +459,9 @@ impl NvMapDevice {
         if address == 0 || address % u64::from(DEFAULT_SMALL_PAGE_SIZE) != 0
             || address % u64::from(align) != 0
         {
-            // Transfer-memory-backed NvMap allocations are not implemented;
-            // do not invent a physical backing allocation for addr == 0.
+            // The NVMAP_IOC_ALLOC addr==0 transfer-memory variant is not
+            // implemented. INvDrvServices::MapSharedMem uses its separate,
+            // explicit transfer-memory handle path for shared NvMap backing.
             return Err(NvDrvError::InvalidAddress);
         }
         let index = self.object_index_by_handle(handle)?;
@@ -486,6 +490,45 @@ impl NvMapDevice {
         let mut output = input.to_vec();
         write_u32(&mut output, 12, align)?;
         Ok(output)
+    }
+
+    fn map_shared_memory<M: NvDrvMemoryApi>(
+        &mut self,
+        handle: u32,
+        transfer_memory: GuestTransferMemoryInfo,
+        memory: &mut M,
+    ) -> Result<(), NvDrvError> {
+        let index = self.object_index_by_handle(handle)?;
+        let object = self.objects[index];
+        if object.identity.is_some() {
+            return Err(NvDrvError::AlreadyAllocated);
+        }
+        let address = transfer_memory.address;
+        let object_size = u64::from(object.size);
+        let attribute_len = align_up_u64(object_size, u64::from(DEFAULT_SMALL_PAGE_SIZE))
+            .ok_or(NvDrvError::InvalidSize)?;
+        let attribute_len_usize = usize::try_from(attribute_len)
+            .map_err(|_| NvDrvError::InvalidSize)?;
+        if address == 0 || address % u64::from(DEFAULT_SMALL_PAGE_SIZE) != 0
+            || transfer_memory.size < attribute_len
+        {
+            return Err(NvDrvError::InvalidSize);
+        }
+        if !memory.is_uncached_guest_range(address, attribute_len_usize)? {
+            return Err(NvDrvError::UncachedRequired);
+        }
+        // TransferMemory is the explicit capability authorizing this alias.
+        // Register the same generation-checked guest range for GPU access;
+        // no host-side byte copy or fabricated allocation is performed.
+        let identity = memory.register_gpu_memory(
+            handle, address, object_size, ResourceAccess::ReadWrite,
+        )?;
+        self.objects[index].align = DEFAULT_SMALL_PAGE_SIZE;
+        self.objects[index].flags = NVMAP_ALLOC_FLAG_READ_WRITE;
+        self.objects[index].kind = 0;
+        self.objects[index].address = address;
+        self.objects[index].identity = Some(identity);
+        Ok(())
     }
 
     fn free<M: NvDrvMemoryApi>(
@@ -1175,6 +1218,8 @@ pub struct NvDrvManager {
     files: Vec<NvDrvOpenFile>,
     next_fd: u32,
     initialization: Option<NvDrvInitialization>,
+    aruid: Option<u64>,
+    graphics_firmware_memory_margin_enabled: bool,
     syncpoints: NvHostSyncpointTable,
     pending_submissions: Vec<u64>,
 }
@@ -1186,6 +1231,8 @@ impl Default for NvDrvManager {
             files: Vec::new(),
             next_fd: 1,
             initialization: None,
+            aruid: None,
+            graphics_firmware_memory_margin_enabled: false,
             syncpoints: NvHostSyncpointTable::new(),
             pending_submissions: Vec::new(),
         }
@@ -1233,6 +1280,53 @@ impl NvDrvManager {
 
     pub fn initialization(&self) -> Option<NvDrvInitialization> {
         self.initialization
+    }
+
+    /// Return the device class for a live descriptor without exposing its
+    /// mutable per-device state.
+    pub fn device_for_fd(&self, fd: u32) -> Option<NvDrvDevice> {
+        self.files.iter().find_map(|file| {
+            (file.fd() == fd).then_some(match file {
+                NvDrvOpenFile::NvMap { .. } => NvDrvDevice::NvMap,
+                NvDrvOpenFile::NvHostAsGpu { .. } => NvDrvDevice::NvHostAsGpu,
+                NvDrvOpenFile::NvHostGpu { .. } => NvDrvDevice::NvHostGpu,
+                NvDrvOpenFile::NvHostCtrl { .. } => NvDrvDevice::NvHostCtrl,
+            })
+        })
+    }
+
+    pub fn set_aruid(&mut self, aruid: u64) -> Result<(), NvDrvError> {
+        if self.initialization.is_none() {
+            return Err(NvDrvError::NotInitialized);
+        }
+        if aruid == 0 {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        if self.aruid.is_some_and(|current| current != aruid) {
+            return Err(NvDrvError::Busy);
+        }
+        self.aruid = Some(aruid);
+        Ok(())
+    }
+
+    pub fn aruid(&self) -> Option<u64> {
+        self.aruid
+    }
+
+    /// Final service initialization flag. The caller has already selected
+    /// the application service profile; only bit zero is defined by Horizon.
+    pub fn finish_initialize(&mut self, configuration: u64) {
+        self.graphics_firmware_memory_margin_enabled = configuration & 1 != 0;
+    }
+
+    pub fn graphics_firmware_memory_margin_enabled(&self) -> bool {
+        self.graphics_firmware_memory_margin_enabled
+    }
+
+    /// NvDrvStatus is 0x10 bytes. The backend currently has no shared-memory
+    /// budget counters, so each documented counter is reported as zero.
+    pub fn status(&self) -> [u8; 0x10] {
+        [0; 0x10]
     }
 
     pub fn open(&mut self, device: NvDrvDevice) -> Result<u32, NvDrvError> {
@@ -1408,6 +1502,8 @@ impl NvDrvManager {
         self.pending_submissions.clear();
         self.syncpoints.clear();
         self.initialization = None;
+        self.aruid = None;
+        self.graphics_firmware_memory_margin_enabled = false;
         Ok(())
     }
 
@@ -1657,6 +1753,25 @@ impl NvDrvManager {
         }
     }
 
+    pub fn nvmap_handle_is_allocated(&self, handle: u32) -> bool {
+        self.nvmap.object_index_by_handle(handle).ok()
+            .and_then(|index| self.nvmap.objects.get(index))
+            .is_some_and(|object| object.identity.is_some() && object.address != 0)
+    }
+
+    pub fn map_shared_memory<M: NvDrvMemoryApi>(
+        &mut self,
+        fd: u32,
+        handle: u32,
+        transfer_memory: GuestTransferMemoryInfo,
+        memory: &mut M,
+    ) -> Result<(), NvDrvError> {
+        if self.device_for_fd(fd) != Some(NvDrvDevice::NvMap) {
+            return Err(NvDrvError::InvalidState);
+        }
+        self.nvmap.map_shared_memory(handle, transfer_memory, memory)
+    }
+
     pub fn object_count(&self) -> usize { self.nvmap.objects.len() }
     pub fn open_file_count(&self) -> usize { self.files.len() }
     pub fn mapping_count(&self) -> usize {
@@ -1682,6 +1797,119 @@ mod transfer_memory_initialization_tests {
     use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
     use crate::guest_process::GuestProcessSession;
 
+    #[derive(Default)]
+    struct TestNvDrvMemoryApi {
+        next_generation: u64,
+        registered: Vec<GuestGpuMemoryObjectIdentity>,
+        unregistered: Vec<GuestGpuMemoryObjectIdentity>,
+    }
+
+    impl NvDrvMemoryApi for TestNvDrvMemoryApi {
+        fn is_uncached_guest_range(
+            &self, _address: u64, _length: usize,
+        ) -> Result<bool, NvDrvError> { Ok(true) }
+
+        fn register_gpu_memory(
+            &mut self, memory_handle: u32, _address: u64, _length: u64,
+            _access: ResourceAccess,
+        ) -> Result<GuestGpuMemoryObjectIdentity, NvDrvError> {
+            self.next_generation = self.next_generation.checked_add(1)
+                .ok_or(NvDrvError::CounterExhausted)?;
+            let identity = GuestGpuMemoryObjectIdentity {
+                memory_handle, generation: self.next_generation,
+            };
+            self.registered.try_reserve(1).map_err(|_| NvDrvError::AllocationFailure)?;
+            self.registered.push(identity);
+            Ok(identity)
+        }
+
+        fn unregister_gpu_memory(
+            &mut self, identity: GuestGpuMemoryObjectIdentity,
+        ) -> Result<(), NvDrvError> {
+            if !self.registered.contains(&identity) {
+                return Err(NvDrvError::InvalidHandle);
+            }
+            self.unregistered.try_reserve(1).map_err(|_| NvDrvError::AllocationFailure)?;
+            self.unregistered.push(identity);
+            Ok(())
+        }
+
+        fn add_gpu_va_regions(&mut self, _regions: &[(u64, u32, u64)])
+            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn reserve_gpu_va(&self, _pages: u64, _page_size: u32, _alignment: u64)
+            -> Result<u64, NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn reserve_gpu_va_at(&self, _address: u64, _pages: u64, _page_size: u32)
+            -> Result<u64, NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn gpu_va_reservation_contains(&self, _address: u64, _byte_len: u64, _page_size: u32)
+            -> Result<bool, NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn free_gpu_va(&self, _address: u64, _pages: u64, _page_size: u32)
+            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn free_gpu_va_batch(&mut self, _spaces: &[(u64, u64, u32)])
+            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn remove_gpu_va_regions(&mut self, _regions: &[(u64, u32, u64)])
+            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn map_gpu_buffer(
+            &mut self, _identity: GuestGpuMemoryObjectIdentity, _buffer_offset: u64,
+            _mapping_size: u64, _gpu_va: u64,
+        ) -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn unmap_gpu_buffer(&mut self, _gpu_va: u64)
+            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn read_guest_gpu_memory(&self, _gpu_va: u64, _output: &mut [u8])
+            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn process_maxwell_pushbuffer_segments(&mut self, _segments: &[&[u32]])
+            -> Result<MaxwellCommandProcessorReport, NvDrvError> {
+            Err(NvDrvError::NotSupported)
+        }
+    }
+
+    #[test]
+    fn map_shared_memory_binds_transfer_memory_and_reclaims_nvmap_identity() {
+        let mut guest_memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        guest_memory.map(0x40_000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(guest_memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let transfer_handle = process.create_transfer_memory(
+            0x40_000, PAGE_SIZE as u64, 0,
+        ).unwrap();
+        let transfer = process.transfer_memory_info(transfer_handle).unwrap();
+
+        let mut manager = NvDrvManager::new();
+        let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
+        let handle = manager.nvmap.create(PAGE_SIZE as u32).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+        manager.map_shared_memory(nvmap_fd, handle, transfer, &mut memory_api).unwrap();
+        assert!(manager.nvmap_handle_is_allocated(handle));
+        assert_eq!(memory_api.registered.len(), 1);
+        assert_eq!(memory_api.registered[0].memory_handle, handle);
+        assert_eq!(
+            manager.map_shared_memory(nvmap_fd, handle, transfer, &mut memory_api),
+            Err(NvDrvError::AlreadyAllocated),
+        );
+
+        let ctrl_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let wrong_fd_handle = manager.nvmap.create(PAGE_SIZE as u32).unwrap();
+        assert_eq!(
+            manager.map_shared_memory(ctrl_fd, wrong_fd_handle, transfer, &mut memory_api),
+            Err(NvDrvError::InvalidState),
+        );
+
+        let undersized_handle = manager.nvmap.create((PAGE_SIZE * 2) as u32).unwrap();
+        assert_eq!(
+            manager.map_shared_memory(nvmap_fd, undersized_handle, transfer, &mut memory_api),
+            Err(NvDrvError::InvalidSize),
+        );
+        assert!(!manager.nvmap_handle_is_allocated(undersized_handle));
+
+        let mut free = [0u8; 24];
+        write_u32(&mut free, 0, handle).unwrap();
+        manager.nvmap.free(&free, &mut memory_api).unwrap();
+        assert!(!manager.nvmap_handle_is_allocated(handle));
+        assert_eq!(memory_api.unregistered, memory_api.registered);
+    }
+
     #[test]
     fn initialization_retains_exact_transfer_memory_and_rejects_retargeting() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
@@ -1696,6 +1924,16 @@ mod transfer_memory_initialization_tests {
 
         let mut manager = NvDrvManager::new();
         manager.initialize(0x44, transfer, PAGE_SIZE as u32).unwrap();
+        assert_eq!(manager.status().len(), 0x10);
+        assert_eq!(manager.set_aruid(0x44), Ok(()));
+        assert_eq!(manager.set_aruid(0x45), Err(NvDrvError::Busy));
+        manager.finish_initialize(1);
+        assert!(manager.graphics_firmware_memory_margin_enabled());
+        manager.finish_initialize(0);
+        assert!(!manager.graphics_firmware_memory_margin_enabled());
+        let ctrl_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
+        assert_eq!(manager.device_for_fd(ctrl_fd), Some(NvDrvDevice::NvHostCtrl));
+        assert_eq!(manager.device_for_fd(u32::MAX), None);
         assert_eq!(manager.initialization(), Some(NvDrvInitialization {
             process_id: 0x44,
             transfer_memory: transfer,

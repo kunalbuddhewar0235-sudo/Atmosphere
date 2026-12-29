@@ -280,6 +280,13 @@ struct GuestIpcReceiveStatic {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuestIpcPointerBufferRegion {
+    address: u64,
+    size: usize,
+    identity: GuestMemoryRegionIdentity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SmRegisteredService {
     name: [u8; 8],
     owner_process_id: u64,
@@ -337,7 +344,10 @@ impl GuestIpcBufferDescriptorKind {
     }
 
     fn writes_client(self) -> bool {
-        matches!(self, Self::Pointer | Self::Receive | Self::Exchange | Self::ReceiveStatic)
+        // PointerData request buffers are copied into the server's C-descriptor
+        // pointer buffer. Replies use separate PointerData descriptors and the
+        // client's ReceiveList, so request-side PointerData is not copy-backed.
+        matches!(self, Self::Receive | Self::Exchange | Self::ReceiveStatic)
     }
 
     fn server_permissions(self) -> Permissions {
@@ -466,6 +476,7 @@ struct PendingReplyAndReceive {
     message_buffer_identity: GuestMemoryRegionIdentity,
     targets: [PendingIpcWaitTarget; MAXIMUM_SESSIONS],
     handle_count: usize,
+    pointer_buffer: Option<GuestIpcPointerBufferRegion>,
     deadline: Option<Instant>,
 }
 
@@ -731,6 +742,7 @@ struct ParsedHipcMessage {
     raw: [u8; HIPC_MESSAGE_SIZE],
     raw_len: usize,
     has_pid: bool,
+    process_id: Option<u64>,
     copy_handles: [u32; MAXIMUM_COPY_HANDLES],
     copy_count: usize,
     move_handles: [u32; MAXIMUM_MOVE_HANDLES],
@@ -756,12 +768,28 @@ struct CmifReply {
     tipc: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NvDrvEventKind {
+    Syncpoint { id: u32, last_value: u32 },
+    GpuErrorNotifier,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NvDrvEventEndpoint {
+    fd: u32,
+    event_id: u32,
+    kind: NvDrvEventKind,
+    write_handle: u32,
+    read_handle: u32,
+}
+
 pub struct GuestIpcRuntime {
     sessions: [Option<IpcSession>; MAXIMUM_SESSIONS],
     next_object_id: u64,
     /// One NvDrv device/descriptor namespace shared by guest HIPC and the
     /// authenticated-title NativeActivity bridge.
     nvdrv: NvDrvManager,
+    nvdrv_events: Vec<NvDrvEventEndpoint>,
     /// Copy-handle alias retained by INvDrvServices::Initialize until NvDrv teardown.
     nvdrv_transfer_memory_handle: Option<u32>,
     hid_shared_memory: Option<HidSharedMemory>,
@@ -796,6 +824,7 @@ impl GuestIpcRuntime {
             sessions: [None; MAXIMUM_SESSIONS],
             next_object_id: 1,
             nvdrv: NvDrvManager::new(),
+            nvdrv_events: Vec::new(),
             nvdrv_transfer_memory_handle: None,
             hid_shared_memory: None,
             session_leases: Vec::new(),
@@ -2745,6 +2774,10 @@ impl GuestIpcRuntime {
         // source handle so descriptor bounds and its ReceiveList index are known.
         let parsed_reply = parse_hipc_request(tls_address, &reply)
             .ok_or(GuestSyncSvcResult::InvalidState)?;
+        let server_pointer_buffer = read_server_pointer_buffer(process, tls_address)?;
+        if parsed_reply.pointer_count != 0 && server_pointer_buffer.is_none() {
+            return Err(GuestSyncSvcResult::InvalidPointer);
+        }
         if parsed_reply.message_type != HIPC_CMIF_RESPONSE
             || parsed_reply.pointer_count != pointer_count
             || parsed_reply.send_count != 0
@@ -2797,10 +2830,10 @@ impl GuestIpcRuntime {
             ).ok_or(GuestSyncSvcResult::InvalidState)?;
             let receive_static = parse_hipc_receive_static(&reply, receive_static_offset)
                 .ok_or(GuestSyncSvcResult::InvalidState)?;
-            // The single-entry response list is reserved in this transport;
-            // PointerData outputs target the client's request-side ReceiveList.
-            if receive_static.address != 0 || receive_static.size != 0 {
-                return Err(GuestSyncSvcResult::InvalidState);
+            if server_pointer_buffer.is_none_or(|buffer| {
+                buffer.address != receive_static.address || buffer.size as u64 != receive_static.size
+            }) {
+                return Err(GuestSyncSvcResult::InvalidPointer);
             }
         }
         let reply_handle_transfers = capture_ipc_handle_values(
@@ -2887,7 +2920,17 @@ impl GuestIpcRuntime {
             for (pointer_index, pointer) in parsed_reply.pointer_buffers
                 [..parsed_reply.pointer_count].iter().copied().enumerate()
             {
-                if pointer.address.checked_add(pointer.size).is_none() {
+                let pointer_end = pointer.address.checked_add(pointer.size)
+                    .ok_or(GuestSyncSvcResult::InvalidPointer)?;
+                let Some(server_pointer_buffer) = server_pointer_buffer else {
+                    return Err(GuestSyncSvcResult::InvalidPointer);
+                };
+                let pointer_buffer_end = server_pointer_buffer.address
+                    .checked_add(server_pointer_buffer.size as u64)
+                    .ok_or(GuestSyncSvcResult::InvalidPointer)?;
+                if pointer.address < server_pointer_buffer.address
+                    || pointer_end > pointer_buffer_end
+                {
                     return Err(GuestSyncSvcResult::InvalidPointer);
                 }
                 let source_size = usize::try_from(pointer.size)
@@ -3083,6 +3126,22 @@ impl GuestIpcRuntime {
             return Err(close_result);
         }
 
+        // The server's C descriptor configures the next ReplyAndReceive call;
+        // do not expose that service-local pointer-buffer address to the client.
+        if parsed_reply.receive_static_mode == 2 {
+            let raw_end = hipc_message_size_bytes(&reply)
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            let descriptor_offset = hipc_receive_list_offset(&reply, raw_end)
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            let descriptor_end = descriptor_offset.checked_add(8)
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            if descriptor_end > HIPC_MESSAGE_SIZE {
+                return Err(GuestSyncSvcResult::InvalidState);
+            }
+            reply[descriptor_offset..descriptor_end].fill(0);
+            let word1 = read_u32(&reply, 4).ok_or(GuestSyncSvcResult::InvalidState)?;
+            write_u32(&mut reply, 4, word1 & !((0xF << 10) | (0x7FF << 20)));
+        }
         message.reply_handle_transfers = reply_handle_transfers;
         message.reply_inline_pointer_outputs = inline_pointer_outputs;
         message.reply = Some(reply);
@@ -3099,6 +3158,7 @@ impl GuestIpcRuntime {
         process: &mut GuestProcessSession,
         message_buffer_address: u64,
         connection_ids: &[u64],
+        pointer_buffer: Option<GuestIpcPointerBufferRegion>,
         mut sync_runtime: Option<&mut GuestSyncRuntime>,
     ) -> Result<Option<(u32, u32)>, GuestSyncSvcResult> {
         let server_process_id = process.address_space_owner_process_id();
@@ -3154,43 +3214,106 @@ impl GuestIpcRuntime {
                 request_service_ports_live,
             )?;
 
-            // Allocate and initialize receiver-local guest buffers. Every
-            // published descriptor is rewritten to this process's address
-            // space; rollback all staged mappings if any step fails.
+            // Horizon's C descriptor (ReceiveListCount=2) identifies one
+            // service-owned pointer buffer. Incoming PointerData payloads are
+            // packed there in descriptor order at 16-byte boundaries; unlike
+            // Send/Receive mappings these are not temporary staging mappings.
             let mut stage_error = None;
             {
                 let memory = process.address_space_mut()
                     .ok_or(GuestSyncSvcResult::InvalidState)?;
+                if let Some(pointer_buffer) = pointer_buffer {
+                    if memory.mapped_region_identity(
+                        pointer_buffer.address, pointer_buffer.size,
+                    ).ok() != Some(pointer_buffer.identity)
+                        || !memory.validate_read(pointer_buffer.address, pointer_buffer.size)
+                        || !memory.validate_write(pointer_buffer.address, pointer_buffer.size)
+                    {
+                        stage_error = Some(GuestSyncSvcResult::InvalidPointer);
+                    }
+                }
+                let mut pointer_offset = 0usize;
                 for transfer in &mut message.buffer_transfers {
-                    let (server_address, identity, mapped_size) =
-                        match memory.map_ipc_staging_buffer(
-                            transfer.client_address,
-                            transfer.size,
-                            transfer.kind.server_permissions(),
-                            &transfer.initial_data,
-                        ) {
-                            Ok(mapping) => mapping,
-                            Err(MemoryError::AllocationFailure
-                                | MemoryError::BudgetExceeded
-                                | MemoryError::BackingBudgetExceeded) => {
-                                stage_error = Some(GuestSyncSvcResult::OutOfResource);
-                                break;
-                            }
-                            Err(_) => {
-                                stage_error = Some(GuestSyncSvcResult::InvalidPointer);
-                                break;
-                            }
+                    if stage_error.is_some() { break; }
+                    let server_address = if transfer.kind == GuestIpcBufferDescriptorKind::Pointer {
+                        let Some(pointer_buffer) = pointer_buffer else {
+                            stage_error = Some(GuestSyncSvcResult::InvalidPointer);
+                            break;
                         };
+                        let Some(aligned) = pointer_offset.checked_add(15)
+                            .map(|value| value & !15usize) else {
+                            stage_error = Some(GuestSyncSvcResult::OutOfResource);
+                            break;
+                        };
+                        let Some(end) = aligned.checked_add(transfer.size) else {
+                            stage_error = Some(GuestSyncSvcResult::OutOfResource);
+                            break;
+                        };
+                        if end > pointer_buffer.size {
+                            stage_error = Some(GuestSyncSvcResult::LimitReached);
+                            break;
+                        }
+                        pointer_offset = end;
+                        let Some(address) = pointer_buffer.address.checked_add(aligned as u64) else {
+                            stage_error = Some(GuestSyncSvcResult::InvalidPointer);
+                            break;
+                        };
+                        address
+                    } else {
+                        let (address, identity, mapped_size) =
+                            match memory.map_ipc_staging_buffer(
+                                transfer.client_address,
+                                transfer.size,
+                                transfer.kind.server_permissions(),
+                                &transfer.initial_data,
+                            ) {
+                                Ok(mapping) => mapping,
+                                Err(MemoryError::AllocationFailure
+                                    | MemoryError::BudgetExceeded
+                                    | MemoryError::BackingBudgetExceeded) => {
+                                    stage_error = Some(GuestSyncSvcResult::OutOfResource);
+                                    break;
+                                }
+                                Err(_) => {
+                                    stage_error = Some(GuestSyncSvcResult::InvalidPointer);
+                                    break;
+                                }
+                            };
+                        transfer.server_mapping_identity = Some(identity);
+                        transfer.server_mapping_size = Some(mapped_size);
+                        address
+                    };
                     transfer.server_address = Some(server_address);
-                    transfer.server_mapping_identity = Some(identity);
-                    transfer.server_mapping_size = Some(mapped_size);
                     if let Err(error) = rewrite_hipc_descriptor_address(
-                        &mut server_request,
-                        transfer,
-                        server_address,
+                        &mut server_request, transfer, server_address,
                     ) {
                         stage_error = Some(error);
                         break;
+                    }
+                }
+                if stage_error.is_none() {
+                    let pointer_count = message.buffer_transfers.iter()
+                        .filter(|transfer| transfer.kind == GuestIpcBufferDescriptorKind::Pointer)
+                        .count();
+                    let mut pointer_writes: Vec<(u64, &[u8])> = Vec::new();
+                    if pointer_writes.try_reserve_exact(pointer_count).is_err() {
+                        stage_error = Some(GuestSyncSvcResult::OutOfResource);
+                    } else {
+                        for transfer in message.buffer_transfers.iter()
+                            .filter(|transfer| transfer.kind == GuestIpcBufferDescriptorKind::Pointer)
+                        {
+                            if let Some(address) = transfer.server_address {
+                                pointer_writes.push((address, transfer.initial_data.as_slice()));
+                            } else {
+                                stage_error = Some(GuestSyncSvcResult::InvalidState);
+                                break;
+                            }
+                        }
+                        if stage_error.is_none() && !pointer_writes.is_empty()
+                            && memory.write_batch_atomic(&pointer_writes).is_err()
+                        {
+                            stage_error = Some(GuestSyncSvcResult::InvalidPointer);
+                        }
                     }
                 }
                 if stage_error.is_none()
@@ -3200,11 +3323,12 @@ impl GuestIpcRuntime {
                 }
                 if stage_error.is_some() {
                     for transfer in &mut message.buffer_transfers {
-                        if let (Some(identity), Some(mapped_size)) = (
-                            transfer.server_mapping_identity,
-                            transfer.server_mapping_size,
-                        ) {
-                            let _ = memory.unmap_ipc_staging_buffer(identity, mapped_size);
+                        if transfer.kind != GuestIpcBufferDescriptorKind::Pointer {
+                            if let (Some(identity), Some(mapped_size)) = (
+                                transfer.server_mapping_identity, transfer.server_mapping_size,
+                            ) {
+                                let _ = memory.unmap_ipc_staging_buffer(identity, mapped_size);
+                            }
                         }
                         transfer.server_address = None;
                         transfer.server_mapping_identity = None;
@@ -3443,6 +3567,15 @@ impl GuestIpcRuntime {
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
         };
+        let pointer_buffer = match read_server_pointer_buffer(
+            process, message_buffer_address,
+        ) {
+            Ok(pointer_buffer) => pointer_buffer,
+            Err(error) => {
+                context.x[0] = error as u32 as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+        };
         if reply_target != 0 {
             if let Err(result) = self.queue_registered_reply(
                 process, reply_target, message_buffer_address, sync_runtime,
@@ -3450,21 +3583,9 @@ impl GuestIpcRuntime {
                 context.x[0] = result as u32 as u64;
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
-        } else {
-            // Horizon requires a blank command buffer when no reply is sent.
-            // C-descriptor pointer-buffer marshalling is not implemented yet,
-            // so reject any nonempty header instead of misinterpreting it.
-            let mut header = [0u8; 8];
-            if process.address_space().is_none_or(|memory| {
-                memory.read(message_buffer_address, &mut header).is_err()
-            }) {
-                context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
-                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
-            }
-            if header != [0; 8] {
-                context.x[0] = GuestSyncSvcResult::InvalidState as u64;
-                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
-            }
+        } else if let Err(result) = validate_no_reply_buffer(process, message_buffer_address) {
+            context.x[0] = result as u32 as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
         }
 
         for (handle_index, target) in targets[..handle_count].iter().copied().enumerate() {
@@ -3475,6 +3596,7 @@ impl GuestIpcRuntime {
                         process,
                         message_buffer_address,
                         &[connection_id],
+                        pointer_buffer,
                         Some(sync_runtime),
                     ) {
                         Ok(Some((_, result))) => {
@@ -3541,6 +3663,7 @@ impl GuestIpcRuntime {
             message_buffer_identity,
             targets,
             handle_count,
+            pointer_buffer,
             deadline,
         });
         context.x[0] = GuestSyncSvcResult::Success as u64;
@@ -3935,6 +4058,7 @@ impl GuestIpcRuntime {
                                 process,
                                 wait.message_buffer_address,
                                 &[connection_id],
+                                wait.pointer_buffer,
                                 sync_runtime.as_deref_mut(),
                             )
                         } else {
@@ -4246,6 +4370,7 @@ impl GuestIpcRuntime {
                 if close_result.is_err() {
                     return GuestSyncSvcResult::InvalidState as u32;
                 }
+                self.close_all_nvdrv_events(process, sync_runtime);
                 self.nvdrv = NvDrvManager::new();
                 if let Some(retained_handle) = self.nvdrv_transfer_memory_handle.take() {
                     if process.handle_object(retained_handle).is_ok() {
@@ -4998,7 +5123,7 @@ impl GuestIpcRuntime {
         }
         let payload = &request.raw[payload_offset..payload_end];
 
-        let mut body = [0u8; 16];
+        let mut body = [0u8; 24];
         let mut body_len = 0usize;
         let mut output_domain_ids = [0u32; 1];
         let mut output_domain_count = 0usize;
@@ -5353,8 +5478,8 @@ impl GuestIpcRuntime {
             }
             IpcServiceKind::NvDrv => {
                 self.dispatch_nvdrv_cmif(
-                    process, request, command_id, payload,
-                    gpu_memory_map, maxwell, &mut body, &mut body_len,
+                    process, request, command_id, payload, sync_runtime,
+                    gpu_memory_map, maxwell, &mut body, &mut body_len, &mut output_handle,
                 )?;
             }
             // Registered client requests are transferred through the
@@ -5378,16 +5503,129 @@ impl GuestIpcRuntime {
         Ok(reply)
     }
 
+    fn query_nvdrv_event(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+        fd: u32,
+        event_id: u32,
+    ) -> Result<u32, NvResultCode> {
+        let device = self.nvdrv.device_for_fd(fd).ok_or(NvResultCode::InvalidState)?;
+        let kind = match device {
+            NvDrvDevice::NvHostCtrl => {
+                let id = decode_nvhost_ctrl_event_syncpoint(event_id)
+                    .ok_or(NvResultCode::NotSupported)?;
+                let last_value = self.nvdrv.syncpoint_read(id)
+                    .map_err(|_| NvResultCode::InvalidState)?;
+                NvDrvEventKind::Syncpoint { id, last_value }
+            }
+            NvDrvDevice::NvHostGpu if event_id == 3 => NvDrvEventKind::GpuErrorNotifier,
+            _ => return Err(NvResultCode::NotSupported),
+        };
+        if let Some(existing) = self.nvdrv_events.iter().find(|event| {
+            event.fd == fd && event.event_id == event_id
+        }) {
+            return sync_runtime.duplicate_handle(process, existing.read_handle)
+                .map_err(|_| NvResultCode::InsufficientMemory);
+        }
+        self.nvdrv_events.try_reserve(1).map_err(|_| NvResultCode::InsufficientMemory)?;
+        let (write_handle, read_handle) = sync_runtime.create_event_pair(process, false)
+            .map_err(|_| NvResultCode::InsufficientMemory)?;
+        let client_handle = match sync_runtime.duplicate_handle(process, read_handle) {
+            Ok(handle) => handle,
+            Err(_) => {
+                let _ = sync_runtime.close_handle(process, write_handle);
+                let _ = sync_runtime.close_handle(process, read_handle);
+                return Err(NvResultCode::InsufficientMemory);
+            }
+        };
+        self.nvdrv_events.push(NvDrvEventEndpoint {
+            fd, event_id, kind, write_handle, read_handle,
+        });
+        Ok(client_handle)
+    }
+
+    fn refresh_nvdrv_syncpoint_events(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) {
+        for index in 0..self.nvdrv_events.len() {
+            let writer = {
+                let event = &mut self.nvdrv_events[index];
+                match &mut event.kind {
+                    NvDrvEventKind::Syncpoint { id, last_value } => {
+                        match self.nvdrv.syncpoint_read(*id) {
+                            Ok(current) if current != *last_value => {
+                                *last_value = current;
+                                Some(event.write_handle)
+                            }
+                            _ => None,
+                        }
+                    }
+                    NvDrvEventKind::GpuErrorNotifier => None,
+                }
+            };
+            if let Some(writer) = writer {
+                let _ = sync_runtime.signal_event(process, writer);
+            }
+        }
+    }
+
+    fn signal_nvdrv_gpu_error_events(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+        fd: u32,
+    ) {
+        for event in self.nvdrv_events.iter().filter(|event| {
+            event.fd == fd && event.kind == NvDrvEventKind::GpuErrorNotifier
+        }) {
+            let _ = sync_runtime.signal_event(process, event.write_handle);
+        }
+    }
+
+    fn close_nvdrv_events_for_fd(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+        fd: u32,
+    ) {
+        let mut index = 0;
+        while index < self.nvdrv_events.len() {
+            if self.nvdrv_events[index].fd != fd {
+                index += 1;
+                continue;
+            }
+            let event = self.nvdrv_events.swap_remove(index);
+            let _ = sync_runtime.close_handle(process, event.write_handle);
+            let _ = sync_runtime.close_handle(process, event.read_handle);
+        }
+    }
+
+    fn close_all_nvdrv_events(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) {
+        while let Some(event) = self.nvdrv_events.pop() {
+            let _ = sync_runtime.close_handle(process, event.write_handle);
+            let _ = sync_runtime.close_handle(process, event.read_handle);
+        }
+    }
+
     fn dispatch_nvdrv_cmif(
         &mut self,
         process: &mut GuestProcessSession,
         request: &ParsedHipcMessage,
         command_id: u32,
         payload: &[u8],
+        sync_runtime: &mut GuestSyncRuntime,
         gpu_memory_map: &mut GuestGpuMemoryMap,
         maxwell: &mut MaxwellCommandProcessorState,
-        body: &mut [u8; 16],
+        body: &mut [u8; 24],
         body_len: &mut usize,
+        output_handle: &mut Option<(u32, bool)>,
     ) -> Result<(), HorizonIpcError> {
         match command_id {
             // INvDrvServices::Open(path) -> (fd, nv_result).
@@ -5447,6 +5685,12 @@ impl GuestIpcRuntime {
                     );
                     self.nvdrv.ioctl(fd, command, &input, &mut memory)
                 };
+                if reply.result == NvResultCode::Success
+                    && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostCtrl)
+                    && command == crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_INCR
+                {
+                    self.refresh_nvdrv_syncpoint_events(process, sync_runtime);
+                }
                 if let Some(output_buffer) = output_buffer {
                     if reply.result == NvResultCode::Success {
                         if reply.output.len() != command_size
@@ -5484,6 +5728,9 @@ impl GuestIpcRuntime {
                     self.nvdrv.close(fd, &mut memory)
                 };
                 let code = result.map_or_else(|error| error.result(), |_| NvResultCode::Success);
+                if code == NvResultCode::Success {
+                    self.close_nvdrv_events_for_fd(process, sync_runtime, fd);
+                }
                 write_u32(body, 0, code as u32);
                 *body_len = 4;
             }
@@ -5553,6 +5800,142 @@ impl GuestIpcRuntime {
                 write_u32(body, 0, result as u32);
                 *body_len = 4;
             }
+            // INvDrvServices::QueryEvent(fd, event_id) -> (result, copy event handle).
+            4 => {
+                validate_nvdrv_payload(payload, 8)?;
+                if request.has_pid || request.copy_count != 0 || request.move_count != 0
+                    || !nvdrv_request_has_no_buffers(request)
+                {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let event_id = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
+                match self.query_nvdrv_event(process, sync_runtime, fd, event_id) {
+                    Ok(handle) => {
+                        write_u32(body, 0, NvResultCode::Success as u32);
+                        *output_handle = Some((handle, true));
+                    }
+                    Err(error) => write_u32(body, 0, error as u32),
+                }
+                *body_len = 4;
+            }
+            // INvDrvServices::MapSharedMem(fd, nvmap_handle, copy transfer-memory).
+            // The NvMap device attaches the exact transfer-memory range as a
+            // generation-checked GPU allocation; NvMap FREE owns its reclamation.
+            5 => {
+                validate_nvdrv_payload(payload, 8)?;
+                if request.has_pid || request.copy_count != 1 || request.move_count != 0
+                    || !nvdrv_request_has_no_buffers(request)
+                {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let nvmap_handle = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
+                let result = match process.transfer_memory_info(request.copy_handles[0]) {
+                    Err(_) => Err(NvDrvError::InvalidState),
+                    Ok(transfer_memory)
+                        if transfer_memory.source_process_id
+                            != process.address_space_owner_process_id()
+                            || transfer_memory.source_process_generation
+                                != process.process_object_generation() =>
+                    {
+                        Err(NvDrvError::InvalidState)
+                    }
+                    Ok(transfer_memory) => {
+                        let mut memory = ProcessNvDrvMemoryApi::new(
+                            process, gpu_memory_map, maxwell,
+                        );
+                        self.nvdrv.map_shared_memory(fd, nvmap_handle, transfer_memory, &mut memory)
+                    }
+                };
+                let code = result.map_or_else(|error| error.result(), |_| NvResultCode::Success);
+                write_u32(body, 0, code as u32);
+                *body_len = 4;
+            }
+            // INvDrvServices::GetStatus() -> (NvDrvStatus[0x10], result).
+            6 => {
+                if !payload.is_empty() || request.has_pid || request.copy_count != 0
+                    || request.move_count != 0 || !nvdrv_request_has_no_buffers(request)
+                {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                let status = self.nvdrv.status();
+                body[..status.len()].copy_from_slice(&status);
+                let result = if self.nvdrv.initialization().is_some() {
+                    NvResultCode::Success
+                } else {
+                    NvResultCode::NotInitialized
+                };
+                write_u32(body, status.len(), result as u32);
+                *body_len = status.len() + 4;
+            }
+            // SetAruidWithoutCheck(u64 aruid). It is checked against this
+            // process identity because this runtime does not expose applet
+            // resource identities independently from the guest process.
+            7 => {
+                validate_nvdrv_payload(payload, 8)?;
+                if request.has_pid || request.copy_count != 0 || request.move_count != 0
+                    || !nvdrv_request_has_no_buffers(request)
+                {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                let aruid = read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let result = if aruid != process.address_space_owner_process_id() {
+                    NvResultCode::InvalidState
+                } else {
+                    self.nvdrv.set_aruid(aruid)
+                        .map_or_else(|error| error.result(), |_| NvResultCode::Success)
+                };
+                write_u32(body, 0, result as u32);
+                *body_len = 4;
+            }
+            // SetAruid(PID descriptor, u64 aruid).
+            8 => {
+                validate_nvdrv_payload(payload, 8)?;
+                if !request.has_pid || request.copy_count != 0 || request.move_count != 0
+                    || !nvdrv_request_has_no_buffers(request)
+                {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                let aruid = read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let result = if request.process_id != Some(process.address_space_owner_process_id())
+                    || aruid != process.address_space_owner_process_id()
+                {
+                    NvResultCode::InvalidState
+                } else {
+                    self.nvdrv.set_aruid(aruid)
+                        .map_or_else(|error| error.result(), |_| NvResultCode::Success)
+                };
+                write_u32(body, 0, result as u32);
+                *body_len = 4;
+            }
+            // DumpStatus has no parameters and intentionally produces no body.
+            9 => {
+                if !payload.is_empty() || request.has_pid || request.copy_count != 0
+                    || request.move_count != 0 || !nvdrv_request_has_no_buffers(request)
+                {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+            }
+            // InitializeDevtools(copy transfer-memory, size). The debug-memory
+            // service is not present in the retail runtime, so validate the
+            // supplied capability and return NotSupported without side effects.
+            10 => {
+                validate_nvdrv_payload(payload, 4)?;
+                if request.has_pid || request.copy_count != 1 || request.move_count != 0
+                    || !nvdrv_request_has_no_buffers(request)
+                {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                let size = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let result = match process.transfer_memory_info(request.copy_handles[0]) {
+                    Ok(info) if size != 0 && size as u64 <= info.size => NvResultCode::NotSupported,
+                    Ok(_) => NvResultCode::InvalidSize,
+                    Err(_) => NvResultCode::InvalidState,
+                };
+                write_u32(body, 0, result as u32);
+                *body_len = 4;
+            }
             // INvDrvServices::Ioctl2(fd, request, argp, inline-input, output).
             // The current backend implements only the bounded GPFIFO2 request.
             11 => {
@@ -5594,6 +5977,11 @@ impl GuestIpcRuntime {
                     );
                     self.nvdrv.ioctl2(fd, command, &header, &inline_input, &mut memory)
                 };
+                if matches!(
+                    reply.result, NvResultCode::IoctlFailed | NvResultCode::ResourceError,
+                ) && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostGpu) {
+                    self.signal_nvdrv_gpu_error_events(process, sync_runtime, fd);
+                }
                 if !reply.output.is_empty() {
                     let output_buffer = output_buffer.ok_or(HorizonIpcError::InvalidMessage)?;
                     if reply.output.len() > 24 || reply.output.len() as u64 > output_buffer.size {
@@ -5604,8 +5992,89 @@ impl GuestIpcRuntime {
                 write_u32(body, 0, reply.result as u32);
                 *body_len = 4;
             }
-            // Ioctl3, QueryEvent, MapSharedMemory, GetStatus, SetAruid and
-            // other NvDrv commands are not implemented by this runtime.
+            // Ioctl3: one type-0x21 input and two type-0x22 output buffers.
+            // The current backend returns the argp result; an additional outbuf
+            // is accepted only when empty until device ioctls expose that output.
+            12 => {
+                if request.copy_count != 0 || request.move_count != 0 || request.has_pid
+                    || request.pointer_count != 1 || request.send_count != 1
+                    || request.receive_count != 2 || request.receive_static_count != 2
+                    || request.receive_static_mode != 4 || request.exchange_count != 0
+                {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                validate_nvdrv_payload(payload, 8)?;
+                let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let command = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
+                let direction = (command >> 30) & 0x3;
+                let command_size = ((command >> 16) & 0x3FFF) as usize;
+                if command_size == 0 || command_size > MAXIMUM_NVDRV_IOCTL_BYTES {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                let input_size = if direction & 1 != 0 { command_size } else { 0 };
+                let output_size = if direction & 2 != 0 { command_size } else { 0 };
+                let input = read_nvdrv_auto_input(
+                    process, request, 0,
+                    (input_size != 0).then_some(input_size),
+                    MAXIMUM_NVDRV_IOCTL_BYTES,
+                )?;
+                let output_buffer = select_nvdrv_auto_output_buffer_at(
+                    request, 0, Some(output_size),
+                )?;
+                let extra_output = select_nvdrv_auto_output_buffer_at(request, 1, None)?;
+                if let Some(buffer) = output_buffer {
+                    validate_nvdrv_output_buffer(process, buffer, command_size)?;
+                }
+                if extra_output.is_some() {
+                    write_u32(body, 0, NvResultCode::NotSupported as u32);
+                    *body_len = 4;
+                    return Ok(());
+                }
+                let reply = {
+                    let mut memory = ProcessNvDrvMemoryApi::new(
+                        process, gpu_memory_map, maxwell,
+                    );
+                    self.nvdrv.ioctl(fd, command, &input, &mut memory)
+                };
+                if reply.result == NvResultCode::Success
+                    && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostCtrl)
+                    && command == crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_INCR
+                {
+                    self.refresh_nvdrv_syncpoint_events(process, sync_runtime);
+                } else if matches!(
+                    reply.result, NvResultCode::IoctlFailed | NvResultCode::ResourceError,
+                ) && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostGpu) {
+                    self.signal_nvdrv_gpu_error_events(process, sync_runtime, fd);
+                }
+                if let Some(buffer) = output_buffer {
+                    if reply.result == NvResultCode::Success {
+                        if reply.output.len() != command_size {
+                            write_u32(body, 0, NvResultCode::InvalidSize as u32);
+                        } else {
+                            write_nvdrv_output(process, buffer, &reply.output)?;
+                            write_u32(body, 0, NvResultCode::Success as u32);
+                        }
+                    } else {
+                        write_u32(body, 0, reply.result as u32);
+                    }
+                } else {
+                    write_u32(body, 0, reply.result as u32);
+                }
+                *body_len = 4;
+            }
+            // SetGraphicsFirmwareMemoryMarginEnabled(u64). The platform
+            // configuration gate is not exposed; the guest flag is retained.
+            13 => {
+                validate_nvdrv_payload(payload, 8)?;
+                if request.has_pid || request.copy_count != 0 || request.move_count != 0
+                    || !nvdrv_request_has_no_buffers(request)
+                {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                let configuration = read_u64(payload, 0)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                self.nvdrv.finish_initialize(configuration);
+            }
             _ => {
                 write_u32(body, 0, NvResultCode::NotSupported as u32);
                 *body_len = 4;
@@ -5885,6 +6354,7 @@ fn parse_hipc_request(
 
     let mut cursor = 8usize;
     let mut has_pid = false;
+    let mut process_id = None;
     let mut copy_handles = [0u32; MAXIMUM_COPY_HANDLES];
     let mut copy_count = 0usize;
     let mut move_handles = [0u32; MAXIMUM_MOVE_HANDLES];
@@ -5902,6 +6372,7 @@ fn parse_hipc_request(
             return None;
         }
         if has_pid {
+            process_id = Some(read_u64(bytes, cursor)?);
             cursor = cursor.checked_add(8)?;
         }
         for handle in copy_handles.iter_mut().take(copy_count) {
@@ -6009,6 +6480,7 @@ fn parse_hipc_request(
         raw,
         raw_len,
         has_pid,
+        process_id,
         copy_handles,
         copy_count,
         move_handles,
@@ -6078,6 +6550,7 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE + payload.map_or(0, |_| 4) + 8,
             has_pid: false,
+            process_id: None,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -6108,6 +6581,7 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: payload.len(),
             has_pid: false,
+            process_id: None,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -7350,6 +7824,7 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: 8,
             has_pid: false,
+            process_id: None,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -7410,6 +7885,7 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: 0,
             has_pid: false,
+            process_id: None,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -7463,6 +7939,7 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE,
             has_pid: false,
+            process_id: None,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -7511,6 +7988,7 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE + 12,
             has_pid: false,
+            process_id: None,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -7654,6 +8132,7 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: 0,
             has_pid: true,
+            process_id: None,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -7694,6 +8173,7 @@ mod copy_handle_descriptor_tests {
             .expect("TIPC request with a PID descriptor should parse");
         assert_eq!(parsed.message_type, HIPC_TIPC_COMMAND_BASE);
         assert!(parsed.has_pid);
+        assert_eq!(parsed.process_id, Some(0x1234_5678));
         assert_eq!(parsed.raw_len, 0);
     }
 
@@ -7718,6 +8198,7 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE + 4,
             has_pid: false,
+            process_id: None,
             copy_handles: [CUR_PROCESS_HANDLE, original_handle, 0, 0],
             copy_count: 2,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -7735,19 +8216,23 @@ mod copy_handle_descriptor_tests {
             receive_static_count: 0,
         };
         let mut runtime = GuestIpcRuntime::new();
+        let mut sync_runtime = GuestSyncRuntime::new();
         let mut gpu_memory_map = GuestGpuMemoryMap::new();
         let mut maxwell = MaxwellCommandProcessorState::new();
-        let mut body = [0u8; 16];
+        let mut body = [0u8; 24];
+        let mut output_handle = None;
         let mut body_len = 0usize;
         runtime.dispatch_nvdrv_cmif(
             &mut process,
             &request,
             3,
             &(PAGE_SIZE as u32).to_le_bytes(),
+            &mut sync_runtime,
             &mut gpu_memory_map,
             &mut maxwell,
             &mut body,
             &mut body_len,
+            &mut output_handle,
         ).unwrap();
 
         assert_eq!(body_len, 4);
@@ -7790,6 +8275,7 @@ mod copy_handle_descriptor_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE,
             has_pid: false,
+            process_id: None,
             copy_handles: [0; 4],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -7813,19 +8299,23 @@ mod copy_handle_descriptor_tests {
         };
 
         let mut runtime = GuestIpcRuntime::new();
+        let mut sync_runtime = GuestSyncRuntime::new();
         let mut gpu_memory_map = GuestGpuMemoryMap::new();
         let mut maxwell = MaxwellCommandProcessorState::new();
-        let mut body = [0u8; 16];
+        let mut body = [0u8; 24];
+        let mut output_handle = None;
         let mut body_len = 0usize;
         runtime.dispatch_nvdrv_cmif(
             &mut process,
             &request,
             0,
             &[],
+            &mut sync_runtime,
             &mut gpu_memory_map,
             &mut maxwell,
             &mut body,
             &mut body_len,
+            &mut output_handle,
         ).unwrap();
 
         assert_eq!(body_len, 8);
@@ -7841,17 +8331,19 @@ mod copy_handle_descriptor_tests {
             address: 0x40_100,
             size: bad_path.len() as u64,
         };
-        body = [0u8; 16];
+        body = [0u8; 24];
         body_len = 0;
         runtime.dispatch_nvdrv_cmif(
             &mut process,
             &request,
             0,
             &[],
+            &mut sync_runtime,
             &mut gpu_memory_map,
             &mut maxwell,
             &mut body,
             &mut body_len,
+            &mut output_handle,
         ).unwrap();
         assert_eq!(body_len, 8);
         assert_eq!(read_u32(&body, 0), Some(0));
@@ -7904,6 +8396,74 @@ fn parse_hipc_receive_static(
         return None;
     }
     Some(GuestIpcReceiveStatic { address, size })
+}
+
+fn decode_server_pointer_buffer(
+    tls_address: u64,
+    bytes: &[u8; HIPC_MESSAGE_SIZE],
+) -> Result<Option<(u64, usize)>, GuestSyncSvcResult> {
+    let parsed = parse_hipc_request(tls_address, bytes)
+        .ok_or(GuestSyncSvcResult::InvalidState)?;
+    match parsed.receive_static_mode {
+        0 if parsed.receive_static_count == 0 => Ok(None),
+        2 if parsed.receive_static_count == 1 => {
+            let descriptor = parsed.receive_static_buffers[0];
+            let size = usize::try_from(descriptor.size)
+                .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+            let end = descriptor.address.checked_add(descriptor.size)
+                .ok_or(GuestSyncSvcResult::InvalidPointer)?;
+            if descriptor.address == 0 || descriptor.size == 0
+                || descriptor.address & 0xF != 0
+                || size > POINTER_BUFFER_SIZE as usize
+                || end <= descriptor.address
+            {
+                return Err(GuestSyncSvcResult::InvalidPointer);
+            }
+            Ok(Some((descriptor.address, size)))
+        }
+        _ => Err(GuestSyncSvcResult::InvalidState),
+    }
+}
+
+fn read_server_pointer_buffer(
+    process: &GuestProcessSession,
+    tls_address: u64,
+) -> Result<Option<GuestIpcPointerBufferRegion>, GuestSyncSvcResult> {
+    let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+    process.address_space().ok_or(GuestSyncSvcResult::InvalidState)?
+        .read(tls_address, &mut bytes)
+        .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+    let Some((address, size)) = decode_server_pointer_buffer(tls_address, &bytes)? else {
+        return Ok(None);
+    };
+    let memory = process.address_space().ok_or(GuestSyncSvcResult::InvalidState)?;
+    if !memory.validate_read(address, size) || !memory.validate_write(address, size) {
+        return Err(GuestSyncSvcResult::InvalidPointer);
+    }
+    let identity = memory.mapped_region_identity(address, size)
+        .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+    Ok(Some(GuestIpcPointerBufferRegion { address, size, identity }))
+}
+
+fn validate_no_reply_buffer(
+    process: &GuestProcessSession,
+    tls_address: u64,
+) -> Result<(), GuestSyncSvcResult> {
+    let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+    process.address_space().ok_or(GuestSyncSvcResult::InvalidState)?
+        .read(tls_address, &mut bytes)
+        .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+    let parsed = parse_hipc_request(tls_address, &bytes)
+        .ok_or(GuestSyncSvcResult::InvalidState)?;
+    if parsed.message_type != HIPC_CMIF_RESPONSE
+        || parsed.pointer_count != 0 || parsed.send_count != 0
+        || parsed.receive_count != 0 || parsed.exchange_count != 0
+        || parsed.raw_len != 0 || parsed.has_pid
+        || parsed.copy_count != 0 || parsed.move_count != 0
+    {
+        return Err(GuestSyncSvcResult::InvalidState);
+    }
+    Ok(())
 }
 
 fn validate_receive_static_buffers(
@@ -8052,6 +8612,25 @@ fn validate_nvdrv_auto_buffer_payload(
     Ok(())
 }
 
+fn nvdrv_request_has_no_buffers(request: &ParsedHipcMessage) -> bool {
+    request.pointer_count == 0
+        && request.send_count == 0
+        && request.receive_count == 0
+        && request.exchange_count == 0
+        && request.receive_static_mode == 0
+        && request.receive_static_count == 0
+}
+
+fn decode_nvhost_ctrl_event_syncpoint(event_id: u32) -> Option<u32> {
+    if (event_id >> 28) == 1 {
+        Some((event_id >> 16) & 0x0FFF)
+    } else if (event_id >> 28) == 0 {
+        Some(event_id >> 4)
+    } else {
+        None
+    }
+}
+
 fn validate_nvdrv_payload(payload: &[u8], expected_size: usize)
     -> Result<(), HorizonIpcError> {
     if payload.len() < expected_size || payload[expected_size..].iter().any(|byte| *byte != 0) {
@@ -8146,6 +8725,51 @@ fn read_nvdrv_auto_input(
         return Err(HorizonIpcError::InvalidMessage);
     }
     read_guest_mapped_buffer(process, selected, maximum_size)
+}
+
+fn select_nvdrv_auto_output_buffer_at(
+    request: &ParsedHipcMessage,
+    index: usize,
+    expected_size: Option<usize>,
+) -> Result<Option<GuestIpcMappedBuffer>, HorizonIpcError> {
+    if index >= request.receive_count || index >= request.receive_static_count
+        || request.exchange_count != 0
+    {
+        return Err(HorizonIpcError::UnsupportedMessage);
+    }
+    let static_buffer = request.receive_static_buffers[index];
+    let mapped_buffer = request.receive_buffers[index];
+    let static_empty = static_buffer.address == 0 && static_buffer.size == 0;
+    let mapped_empty = mapped_buffer.address == 0 && mapped_buffer.size == 0;
+    if !static_empty && !mapped_empty {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    let selected = if static_empty {
+        (!mapped_empty).then_some(mapped_buffer)
+    } else {
+        Some(GuestIpcMappedBuffer { address: static_buffer.address, size: static_buffer.size })
+    };
+    if let Some(expected_size) = expected_size {
+        if expected_size == 0 {
+            if selected.is_some() { return Err(HorizonIpcError::InvalidMessage); }
+            return Ok(None);
+        }
+        let buffer = selected.ok_or(HorizonIpcError::InvalidPointer)?;
+        if buffer.address == 0 || buffer.size != expected_size as u64 {
+            return Err(HorizonIpcError::InvalidPointer);
+        }
+        return Ok(Some(buffer));
+    }
+    if let Some(buffer) = selected {
+        if buffer.address == 0 || buffer.size == 0
+            || buffer.size > MAXIMUM_NVDRV_IOCTL_BYTES as u64
+        {
+            return Err(HorizonIpcError::InvalidPointer);
+        }
+        Ok(Some(buffer))
+    } else {
+        Ok(None)
+    }
 }
 
 fn select_nvdrv_auto_output_buffer(
@@ -8917,6 +9541,7 @@ mod registered_service_request_reply_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: payload.len(),
             has_pid: false,
+            process_id: None,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -9007,6 +9632,7 @@ mod registered_service_request_reply_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: 0,
             has_pid: true,
+            process_id: None,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
@@ -9092,6 +9718,25 @@ mod registered_service_request_reply_tests {
             .write(TEST_IPC_BUFFER, &request).unwrap();
     }
 
+    fn write_server_pointer_buffer_descriptor(
+        process: &mut GuestProcessSession,
+        message_buffer_address: u64,
+        pointer_buffer_address: u64,
+        pointer_buffer_size: u32,
+    ) {
+        let mut command = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut command, 0, u32::from(HIPC_CMIF_RESPONSE));
+        write_u32(&mut command, 4, 2 << 10);
+        write_u32(&mut command, 8, pointer_buffer_address as u32);
+        write_u32(
+            &mut command,
+            12,
+            (pointer_buffer_size << 16) | (((pointer_buffer_address >> 32) as u32) & 0x7F),
+        );
+        process.address_space_mut().unwrap()
+            .write(message_buffer_address, &command).unwrap();
+    }
+
     fn write_pointer_send_receive_exchange_static_request(
         process: &mut GuestProcessSession,
         pointer_address: u64,
@@ -9169,6 +9814,195 @@ mod registered_service_request_reply_tests {
         ).unwrap()
     }
 
+
+    #[test]
+    fn nvdrv_service_commands_query_events_status_aruid_and_ioctl3() {
+        const PROCESS_ID: u64 = 0xA4F1;
+        const TEST_MEMORY: u64 = 0x90_000;
+        let mut process = process_with_ipc_thread(PROCESS_ID);
+        process.address_space_mut().unwrap()
+            .map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        process.address_space_mut().unwrap()
+            .map(TEST_MEMORY, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let transfer_handle = process.create_transfer_memory(
+            0x40_000, PAGE_SIZE as u64, 3,
+        ).unwrap();
+        let transfer = process.transfer_memory_info(transfer_handle).unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        runtime.nvdrv.initialize(PROCESS_ID, transfer, PAGE_SIZE as u32).unwrap();
+        let ctrl_fd = runtime.nvdrv.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+
+        let mut query_payload = [0u8; 8];
+        write_u32(&mut query_payload, 0, ctrl_fd);
+        write_u32(&mut query_payload, 4, 1 << 28);
+        let query = cmif_request(4, &query_payload);
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &query, 4, &query_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(body_len, 4);
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        let event_handle = output_handle.take().unwrap();
+        assert!(event_handle.1);
+        let event_handle = event_handle.0;
+        assert!(matches!(
+            process.handle_object(event_handle),
+            Ok(GuestHandleObject::Event { .. }),
+        ));
+        assert!(!sync_runtime.export_event_handle(&process, event_handle)
+            .unwrap().signaled.load(Ordering::Acquire));
+
+        let mut status_body = [0xA5u8; 24];
+        let status_request = cmif_request(6, &[]);
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &status_request, 6, &[], &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut status_body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(body_len, 20);
+        assert!(status_body[..16].iter().all(|byte| *byte == 0));
+        assert_eq!(read_u32(&status_body, 16), Some(NvResultCode::Success as u32));
+
+        let aruid_payload = PROCESS_ID.to_le_bytes();
+        let aruid_request = cmif_request(7, &aruid_payload);
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &aruid_request, 7, &aruid_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert_eq!(runtime.nvdrv.aruid(), Some(PROCESS_ID));
+
+        let mut pid_request = cmif_request(8, &aruid_payload);
+        pid_request.has_pid = true;
+        pid_request.process_id = Some(PROCESS_ID);
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &pid_request, 8, &aruid_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        pid_request.process_id = Some(PROCESS_ID + 1);
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &pid_request, 8, &aruid_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::InvalidState as u32));
+
+        let finish_payload = 1u64.to_le_bytes();
+        let finish_request = cmif_request(13, &finish_payload);
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &finish_request, 13, &finish_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert!(runtime.nvdrv.graphics_firmware_memory_margin_enabled());
+        assert_eq!(body_len, 0);
+
+        // Ioctl3 uses one input buffer and two output descriptors. This
+        // syncpoint-increment ioctl has input only, so both outputs are empty.
+        process.address_space_mut().unwrap()
+            .write(TEST_MEMORY, &0u32.to_le_bytes()).unwrap();
+        let ioctl3_command = crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_INCR;
+        let mut ioctl3_payload = [0u8; 8];
+        write_u32(&mut ioctl3_payload, 0, ctrl_fd);
+        write_u32(&mut ioctl3_payload, 4, ioctl3_command);
+        let mut ioctl3_request = cmif_request(12, &ioctl3_payload);
+        ioctl3_request.pointer_count = 1;
+        ioctl3_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0,
+            address: TEST_MEMORY,
+            size: 4,
+        };
+        ioctl3_request.send_count = 1;
+        ioctl3_request.receive_count = 2;
+        ioctl3_request.receive_static_mode = 4;
+        ioctl3_request.receive_static_count = 2;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &ioctl3_request, 12, &ioctl3_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(body_len, 4);
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert!(sync_runtime.export_event_handle(&process, event_handle)
+            .unwrap().signaled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn server_c_descriptor_pointer_buffer_is_decoded_and_bounded() {
+        const ADDRESS: u64 = 0x90_000;
+        const SIZE: usize = 0x80;
+        let mut command = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut command, 0, u32::from(HIPC_CMIF_RESPONSE));
+        write_u32(&mut command, 4, 2 << 10);
+        write_u32(&mut command, 8, ADDRESS as u32);
+        write_u32(
+            &mut command,
+            12,
+            ((SIZE as u32) << 16) | (((ADDRESS >> 32) as u32) & 0x7F),
+        );
+        assert_eq!(
+            decode_server_pointer_buffer(TEST_IPC_BUFFER, &command),
+            Ok(Some((ADDRESS, SIZE))),
+        );
+
+        let mut misaligned = command;
+        write_u32(&mut misaligned, 8, ADDRESS as u32 + 1);
+        assert_eq!(
+            decode_server_pointer_buffer(TEST_IPC_BUFFER, &misaligned),
+            Err(GuestSyncSvcResult::InvalidPointer),
+        );
+
+        let oversized = POINTER_BUFFER_SIZE as usize + 1;
+        let mut too_large = command;
+        write_u32(&mut too_large, 12,
+            ((oversized as u32) << 16) | (((ADDRESS >> 32) as u32) & 0x7F));
+        assert_eq!(
+            decode_server_pointer_buffer(TEST_IPC_BUFFER, &too_large),
+            Err(GuestSyncSvcResult::InvalidPointer),
+        );
+
+        let mut absent = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut absent, 0, u32::from(HIPC_CMIF_RESPONSE));
+        assert_eq!(decode_server_pointer_buffer(TEST_IPC_BUFFER, &absent), Ok(None));
+    }
+
+    #[test]
+    fn no_reply_buffer_accepts_only_empty_response_with_server_pointer_buffer() {
+        let mut process = process_with_ipc_thread(0xA4F0);
+        process.address_space_mut().unwrap()
+            .map(0x90_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut command = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut command, 0, u32::from(HIPC_CMIF_RESPONSE));
+        write_u32(&mut command, 4, 2 << 10);
+        write_u32(&mut command, 8, 0x90_000);
+        write_u32(&mut command, 12, (0x100 << 16));
+        process.address_space_mut().unwrap().write(TEST_IPC_BUFFER, &command).unwrap();
+        assert_eq!(validate_no_reply_buffer(&process, TEST_IPC_BUFFER), Ok(()));
+        assert_eq!(
+            read_server_pointer_buffer(&process, TEST_IPC_BUFFER)
+                .unwrap()
+                .map(|region| (region.address, region.size)),
+            Some((0x90_000, 0x100)),
+        );
+
+        write_u32(&mut command, 0, u32::from(HIPC_CMIF_REQUEST));
+        process.address_space_mut().unwrap().write(TEST_IPC_BUFFER, &command).unwrap();
+        assert_eq!(
+            validate_no_reply_buffer(&process, TEST_IPC_BUFFER),
+            Err(GuestSyncSvcResult::InvalidState),
+        );
+    }
 
     #[test]
     fn send_sync_request_with_user_buffer_blocks_and_returns_reply_in_custom_buffer() {
@@ -10062,10 +10896,14 @@ mod registered_service_request_reply_tests {
     #[test]
     fn reply_and_receive_with_user_buffer_uses_custom_buffer_and_register_abi() {
         const USER_IPC_BUFFER: u64 = 0x4000;
+        const SERVER_POINTER_BUFFER: u64 = 0xC0000;
         const CLIENT_SEND_BUFFER: u64 = 0x8000;
         const CLIENT_RECEIVE_BUFFER: u64 = 0x9000;
         const CLIENT_EXCHANGE_BUFFER: u64 = 0xA000;
         let mut owner_process = process_with_ipc_thread(0xA301);
+        owner_process.address_space_mut().unwrap().map(
+            SERVER_POINTER_BUFFER, PAGE_SIZE, Permissions::READ_WRITE, None,
+        ).unwrap();
         let mut client_process = process_with_ipc_thread(0xA302);
         let mut owner_runtime = GuestIpcRuntime::new();
         let mut client_runtime = GuestIpcRuntime::new();
@@ -10150,6 +10988,12 @@ mod registered_service_request_reply_tests {
         assert_eq!(invalid_buffer.x[0], GuestSyncSvcResult::InvalidPointer as u32 as u64);
         assert!(owner_runtime.pending_reply_and_receive.is_empty());
 
+        // Arm the service-owned ReceiveList pointer buffer. The request will
+        // overwrite the command bytes, so each subsequent ReplyAndReceive
+        // call must supply the server C descriptor again.
+        write_server_pointer_buffer_descriptor(
+            &mut owner_process, USER_IPC_BUFFER, SERVER_POINTER_BUFFER, PAGE_SIZE as u32,
+        );
         // Wait using SVC 0x44's distinct register layout:
         // X1=buffer, X2=size, X3=handles, W4=count, W5=reply target, X6=timeout.
         let mut wait = svc_context(
@@ -10244,6 +11088,9 @@ mod registered_service_request_reply_tests {
 
         // Reissue ReplyAndReceiveWithUserBuffer with the new mapping. The
         // still-pending request is now delivered to the replacement region.
+        write_server_pointer_buffer_descriptor(
+            &mut owner_process, USER_IPC_BUFFER, SERVER_POINTER_BUFFER, PAGE_SIZE as u32,
+        );
         let mut retry_wait = svc_context(
             1,
             [0, USER_IPC_BUFFER, PAGE_SIZE as u64, TEST_HANDLES_ARRAY,
@@ -10274,8 +11121,8 @@ mod registered_service_request_reply_tests {
         assert_eq!(parsed.exchange_count, 1);
         assert_eq!(parsed.receive_static_mode, 2);
         assert_eq!(parsed.receive_static_count, 1);
-        assert_ne!(parsed.pointer_buffers[0].address, CLIENT_POINTER_BUFFER);
-        assert_eq!(parsed.pointer_buffers[0].address % PAGE_SIZE as u64, CLIENT_POINTER_BUFFER % PAGE_SIZE as u64);
+        assert_eq!(parsed.pointer_buffers[0].address, SERVER_POINTER_BUFFER);
+        assert_eq!(parsed.pointer_buffers[0].address % 16, 0);
         assert_eq!(parsed.pointer_buffers[0].index, 3);
         assert_ne!(parsed.send_buffers[0].address, CLIENT_SEND_BUFFER);
         assert_ne!(parsed.receive_buffers[0].address, CLIENT_RECEIVE_BUFFER);
@@ -10327,6 +11174,9 @@ mod registered_service_request_reply_tests {
         rewrite_hipc_pointer_address(
             &mut response, 1, parsed.pointer_buffers[0].address,
         ).unwrap();
+        // The server response also re-arms its service-owned pointer buffer.
+        write_u32(&mut response, 24, SERVER_POINTER_BUFFER as u32);
+        write_u32(&mut response, 28, (PAGE_SIZE as u32) << 16);
         owner_process.address_space_mut().unwrap()
             .write(USER_IPC_BUFFER, &response).unwrap();
 
@@ -11431,6 +12281,7 @@ mod registered_service_request_reply_tests {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: CMIF_HEADER_SIZE + 4 + 8,
             has_pid: false,
+            process_id: None,
             copy_handles: [0; MAXIMUM_COPY_HANDLES],
             copy_count: 0,
             move_handles: [0; MAXIMUM_MOVE_HANDLES],
