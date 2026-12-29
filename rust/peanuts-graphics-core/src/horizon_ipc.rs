@@ -1440,7 +1440,10 @@ impl GuestIpcRuntime {
             || send_count != 0
             || receive_count != 0
             || exchange_count != 0
-            || receive_static_mode != 0
+            // The current CMIF response encoder emits mode 2 as its
+            // empty automatic receive-list form; without any pointer or mapped
+            // descriptors this carries no cross-process buffer to translate.
+            || (receive_static_mode != 0 && receive_static_mode != 2)
             || (word1 & 0x7FFF_C000) != 0
             || (word1 & (1 << 31)) != 0
             || ((word1 & 0x3FF) as usize) > (HIPC_MESSAGE_SIZE - 16) / 4
