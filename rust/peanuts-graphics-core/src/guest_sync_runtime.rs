@@ -398,7 +398,8 @@ impl GuestSyncRuntime {
             }
             GuestHandleObject::Session { .. }
             | GuestHandleObject::SharedMemory { .. }
-            | GuestHandleObject::TransferMemory { .. } => return Err(GuestSyncSvcResult::InvalidHandle),
+            | GuestHandleObject::TransferMemory { .. }
+            | GuestHandleObject::ServicePort { .. } => return Err(GuestSyncSvcResult::InvalidHandle),
         }
         process.duplicate_handle(handle).map_err(Self::map_process_error)
     }
@@ -495,6 +496,7 @@ impl GuestSyncRuntime {
                 | GuestHandleObject::Session { .. }
                 | GuestHandleObject::SharedMemory { .. }
                 | GuestHandleObject::TransferMemory { .. }
+                | GuestHandleObject::ServicePort { .. }
             )
             | Err(_) => GuestSyncSvcResult::InvalidHandle,
         }
@@ -524,7 +526,8 @@ impl GuestSyncRuntime {
             GuestHandleObject::Thread { .. }
             | GuestHandleObject::Session { .. }
             | GuestHandleObject::SharedMemory { .. }
-            | GuestHandleObject::TransferMemory { .. } => {
+            | GuestHandleObject::TransferMemory { .. }
+            | GuestHandleObject::ServicePort { .. } => {
                 Err(GuestSyncSvcResult::InvalidHandle)
             }
         }
@@ -574,7 +577,8 @@ impl GuestSyncRuntime {
                 | GuestHandleObject::Thread { .. }
                 | GuestHandleObject::Session { .. }
                 | GuestHandleObject::SharedMemory { .. }
-                | GuestHandleObject::TransferMemory { .. } => {}
+                | GuestHandleObject::TransferMemory { .. }
+                | GuestHandleObject::ServicePort { .. } => {}
             }
         }
         self.prune_orphan_process_wait_objects(process);
@@ -930,7 +934,8 @@ impl GuestSyncRuntime {
             }
             GuestHandleObject::Session { .. }
             | GuestHandleObject::SharedMemory { .. }
-            | GuestHandleObject::TransferMemory { .. } => Err(GuestSyncSvcResult::InvalidHandle),
+            | GuestHandleObject::TransferMemory { .. }
+            | GuestHandleObject::ServicePort { .. } => Err(GuestSyncSvcResult::InvalidHandle),
         }
     }
 
