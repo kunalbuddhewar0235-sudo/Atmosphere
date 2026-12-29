@@ -1760,6 +1760,27 @@ impl GuestMemory {
         self.copy_from_spans(&spans, output)
     }
 
+    /// Kernel-side copy-out from a mapped guest buffer.
+    ///
+    /// Unlike GuestMemory::read, this operation does not require guest read
+    /// permission. It is reserved for IPC marshalling after a server writes
+    /// into a Receive/ReceiveList staging buffer: guest access remains governed
+    /// by the mapping's write-only permission, while the kernel may collect the
+    /// bytes for copy-back to the client.
+    pub(crate) fn read_kernel(
+        &self,
+        address: u64,
+        output: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        if let Some((base, region_offset)) =
+            self.single_span_region(address, output.len(), false, false, false)?
+        {
+            return self.copy_region_range(base, region_offset, output);
+        }
+        let spans = self.range_regions(address, output.len(), false, false, false)?;
+        self.copy_from_spans(&spans, output)
+    }
+
     /// Read a GPU-upload snapshot and return its region-scoped write revision.
     ///
     /// A snapshot must lie within one logical region so its revision identifies
