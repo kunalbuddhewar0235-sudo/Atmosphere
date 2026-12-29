@@ -7080,12 +7080,13 @@ mod registered_service_request_reply_tests {
         let client_read_object = client_process.handle_object(client_read_handle).unwrap();
         let mut request = [0u8; HIPC_MESSAGE_SIZE];
         write_u32(&mut request, 0, u32::from(HIPC_CMIF_REQUEST));
-        // Seven raw words include the 12-byte CMIF alignment gap created by
-        // the two transferred descriptors, followed by a 16-byte CMIF payload.
-        write_u32(&mut request, 4, 7 | (1 << 31));
-        write_u32(&mut request, 8, (1 << 1) | (1 << 5));
+        // Six raw words include the 8-byte CMIF alignment gap created by
+        // three handles, followed by a 16-byte CMIF payload.
+        write_u32(&mut request, 4, 6 | (1 << 31));
+        write_u32(&mut request, 8, (2 << 1) | (1 << 5));
         write_u32(&mut request, 12, client_read_handle);
-        write_u32(&mut request, 16, client_write_handle);
+        write_u32(&mut request, 16, client_read_handle);
+        write_u32(&mut request, 20, client_write_handle);
         write_u32(&mut request, 32, CMIF_SFCI);
         write_u32(&mut request, 36, 0);
         write_u32(&mut request, 40, 0x1234);
@@ -7137,13 +7138,19 @@ mod registered_service_request_reply_tests {
         owner_process.address_space().unwrap()
             .read(TEST_IPC_BUFFER, &mut received_request).unwrap();
         let parsed = parse_hipc_request(TEST_IPC_BUFFER, &received_request).unwrap();
-        assert_eq!(parsed.copy_count, 1);
+        assert_eq!(parsed.copy_count, 2);
         assert_eq!(parsed.move_count, 1);
         let server_read_handle = parsed.copy_handles[0];
+        let server_read_alias = parsed.copy_handles[1];
         let server_write_handle = parsed.move_handles[0];
         assert_eq!(
             owner_process.handle_object(server_read_handle),
             Ok(client_read_object),
+        );
+        assert_eq!(
+            owner_process.handle_object(server_read_alias),
+            Ok(client_read_object),
+            "repeated copy descriptors must create distinct aliases to one kernel object",
         );
         assert_eq!(
             owner_process.handle_object(server_write_handle),
