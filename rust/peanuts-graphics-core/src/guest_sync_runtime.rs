@@ -95,9 +95,11 @@ fn shared_process_wait_state(
     states.retain(|_, state| state.strong_count() != 0);
     let key = (process_id, process_generation);
     if let Some(state) = states.get(&key).and_then(Weak::upgrade) {
-        // Start is a one-time publication, not a level recomputed from the
-        // process's historical has_started bit. A later registration must
-        // observe a prior ResetSignal through the shared kernel object.
+        // Publish start only once. After the first publication, ResetSignal
+        // remains authoritative even when another process registers an alias.
+        if started && !state.start_published.swap(true, Ordering::AcqRel) {
+            state.state_change_signaled.store(true, Ordering::Release);
+        }
         if exited {
             state.exited.store(true, Ordering::Release);
         }
@@ -627,9 +629,13 @@ impl GuestSyncRuntime {
                 )?
             }
         };
-        // Existing shared state may already have been reset; do not derive it
-        // again from has_started. A new backing was initialized from that bit
-        // by shared_process_wait_state above.
+        // A missed first-start notification may be published here, but an
+        // already-published state is never re-signaled after ResetSignal.
+        if state_change_signaled
+            && !shared_state.start_published.swap(true, Ordering::AcqRel)
+        {
+            shared_state.state_change_signaled.store(true, Ordering::Release);
+        }
         if exited {
             shared_state.exited.store(true, Ordering::Release);
         }
