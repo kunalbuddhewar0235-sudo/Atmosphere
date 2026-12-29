@@ -1872,6 +1872,46 @@ impl GuestMemory {
         self.write_spans(spans, input)
     }
 
+    /// Atomically write a bounded collection of guest ranges.
+    ///
+    /// All ranges are validated and all newly required backing pages are
+    /// reserved before the first byte is changed. This is used by IPC reply
+    /// copy-back so one allocation failure cannot leave only some output
+    /// descriptors updated in the client process.
+    pub(crate) fn write_batch_atomic(
+        &mut self,
+        writes: &[(u64, &[u8])],
+    ) -> Result<(), MemoryError> {
+        let mut total_len = 0usize;
+        for (_, input) in writes {
+            if !input.is_empty() {
+                total_len = total_len.checked_add(input.len())
+                    .ok_or(MemoryError::AllocationFailure)?;
+            }
+        }
+        if total_len == 0 {
+            return Ok(());
+        }
+
+        let mut batch_spans = Vec::<(u64, usize, usize)>::new();
+        let mut batch_input = Vec::<u8>::new();
+        batch_input.try_reserve_exact(total_len)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+
+        for (address, input) in writes {
+            if input.is_empty() {
+                continue;
+            }
+            let spans = self.range_regions(*address, input.len(), false, true, false)?;
+            batch_spans.try_reserve(spans.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            batch_spans.extend(spans);
+            batch_input.extend_from_slice(input);
+        }
+
+        self.write_spans(batch_spans, &batch_input)
+    }
+
     /// Initializes mapped bytes from trusted loader code without granting guest
     /// write permission. This is crate-private so guest execution cannot use it
     /// to bypass W^X or other region permissions.
@@ -2072,6 +2112,63 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_batch_atomic_preflights_all_ranges_before_mutating_any_bytes() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(
+            0x20_000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        memory.map(
+            0x30_000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+
+        assert_eq!(
+            memory.write_batch_atomic(&[
+                (0x20_000, b"first-output".as_slice()),
+                (0x40_000, b"unmapped-output".as_slice()),
+            ]),
+            Err(MemoryError::MissingMapping),
+        );
+        let mut first = [0xFF; 12];
+        memory.read(0x20_000, &mut first).unwrap();
+        assert_eq!(first, [0; 12]);
+        assert_eq!(memory.committed_bytes(), 0);
+
+        // A backing-budget failure in the combined reservation phase must
+        // release every staged page and leave both ranges unchanged.
+        memory.backing_budget_bytes = PAGE_SIZE as u64;
+        assert_eq!(
+            memory.write_batch_atomic(&[
+                (0x20_000, b"first-output".as_slice()),
+                (0x30_000, b"second-output".as_slice()),
+            ]),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+        assert_eq!(memory.committed_bytes(), 0);
+        let mut second = [0xFF; 13];
+        memory.read(0x30_000, &mut second).unwrap();
+        assert_eq!(second, [0; 13]);
+
+        memory.backing_budget_bytes = (PAGE_SIZE * 2) as u64;
+        memory.write_batch_atomic(&[
+            (0x20_000, b"first-output".as_slice()),
+            (0x30_000, b"second-output".as_slice()),
+        ]).unwrap();
+        let mut first = [0u8; 12];
+        memory.read(0x20_000, &mut first).unwrap();
+        assert_eq!(&first, b"first-output");
+        let mut second = [0u8; 13];
+        memory.read(0x30_000, &mut second).unwrap();
+        assert_eq!(&second, b"second-output");
+        assert_eq!(memory.committed_bytes(), (PAGE_SIZE * 2) as u64);
+    }
 
     #[test]
     fn ipc_staging_buffer_preserves_pointer_offset_and_copies_initial_bytes() {
