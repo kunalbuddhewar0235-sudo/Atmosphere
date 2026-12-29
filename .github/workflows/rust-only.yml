@@ -64,7 +64,50 @@ jobs:
         run: sdkmanager --install "ndk;27.2.12479018"
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
+      - name: Install Android SDK platform and build tools
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
       - name: Build Rust NativeActivity library for ARM64
         env:
           CARGO_NDK_PLATFORM: "26"
         run: cargo ndk -t arm64-v8a build --package peanuts-android-shell --release
+      - name: Install Rust-only APK packager
+        run: cargo install cargo-apk2 --version 1.7.0 --locked
+      - name: Package Rust NativeActivity APK
+        working-directory: rust/peanuts-android-shell
+        run: cargo apk2 build --target aarch64-linux-android --lib --release
+      - name: Verify APK contains only the Rust ARM64 application library
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find target/release/apk -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          test -n "$APK"
+          python3 - "$APK" <<'PY'
+          import sys
+          import zipfile
+
+          apk = sys.argv[1]
+          with zipfile.ZipFile(apk) as archive:
+              names = archive.namelist()
+              dex = [name for name in names if name.endswith(".dex")]
+              jvm = [name for name in names if name.endswith((".class", ".jar"))]
+              expected = "lib/arm64-v8a/libpeanuts_android_shell.so"
+              if dex or jvm:
+                  raise SystemExit(f"JVM payload found: {dex + jvm}")
+              if expected not in names:
+                  raise SystemExit(f"Missing Rust NativeActivity library: {expected}")
+              if "AndroidManifest.xml" not in names:
+                  raise SystemExit("APK AndroidManifest.xml is missing")
+              native = [name for name in names if name.startswith("lib/") and name.endswith(".so")]
+              unexpected = [name for name in native if name != expected]
+              if unexpected:
+                  raise SystemExit(f"Unexpected native libraries: {unexpected}")
+              print(f"Verified Rust-only ARM64 APK: {apk}")
+              print(f"Native libraries: {native}")
+          PY
+          apksigner verify --verbose "$APK"
+      - name: Upload verified Rust-only APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-atmosphere-rust-beta-arm64
+          path: target/release/apk/*.apk
+          if-no-files-found: error
