@@ -5734,6 +5734,7 @@ impl GuestIpcRuntime {
                             crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_REGISTER
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_UNREGISTER
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_SIGNAL
+                                | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_WAIT
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_KILL
                         )
@@ -6184,6 +6185,7 @@ impl GuestIpcRuntime {
                             crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_REGISTER
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_UNREGISTER
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_SIGNAL
+                                | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_WAIT
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_KILL
                         )
