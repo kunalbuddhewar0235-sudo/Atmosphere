@@ -9467,6 +9467,11 @@ mod registered_service_request_reply_tests {
         let mut target_runtime = GuestIpcRuntime::new();
         let mut source_sync = GuestSyncRuntime::new();
         let mut target_sync = GuestSyncRuntime::new();
+        // Bind the source synchronization runtime to this process epoch so its
+        // transactional close path can validate the moved kernel handles.
+        let _source_event_pair = source_sync
+            .create_event_pair(&mut source_process, false)
+            .unwrap();
 
         source_process.address_space_mut().unwrap()
             .map(0x60_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
