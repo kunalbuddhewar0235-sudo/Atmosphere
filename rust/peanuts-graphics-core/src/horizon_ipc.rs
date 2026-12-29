@@ -6281,6 +6281,75 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
+    fn sm_registry_acquire_and_liveness_race_with_unregister_without_reviving_port() {
+        let mut owner_process = ready_process_for_control_tests_with_id(0xA4D0);
+        let mut owner_runtime = GuestIpcRuntime::new();
+        let (_, sm_handle) = owner_runtime.insert_session(
+            &mut owner_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let sm_index = owner_runtime.session_index_for_handle(&owner_process, sm_handle).unwrap();
+        register_tipc_sm_client(&mut owner_runtime, &mut owner_process, sm_index);
+        let name = *b"racer001";
+        let port_handle = owner_runtime.register_sm_service(
+            &mut owner_process, sm_index, name, 16, false,
+        ).unwrap();
+        let port_object_id = match owner_process.handle_object(port_handle).unwrap() {
+            GuestHandleObject::ServicePort { object_id } => object_id,
+            _ => unreachable!(),
+        };
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let acquisitions = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(std::sync::Barrier::new(5));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let stop = Arc::clone(&stop);
+            let attempts = Arc::clone(&attempts);
+            let acquisitions = Arc::clone(&acquisitions);
+            let start = Arc::clone(&start);
+            workers.push(std::thread::spawn(move || {
+                start.wait();
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok(Some(service)) =
+                        GuestIpcRuntime::acquire_sm_service_session(name)
+                    {
+                        acquisitions.fetch_add(1, Ordering::Relaxed);
+                        GuestIpcRuntime::release_sm_service_session(service.port_object_id);
+                    }
+                    // This read races with acquire/release and the owner's
+                    // unregister lock acquisition. It must remain a consistent
+                    // registry snapshot and never resurrect a removed entry.
+                    let _ = sm_service_port_is_live(port_object_id);
+                    attempts.fetch_add(1, Ordering::Release);
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        start.wait();
+        while attempts.load(Ordering::Acquire) < 16 {
+            std::thread::yield_now();
+        }
+
+        assert_eq!(
+            owner_runtime.unregister_sm_service(&mut owner_process, sm_index, name),
+            RESULT_SUCCESS,
+        );
+        stop.store(true, Ordering::Release);
+        for worker in workers {
+            worker.join().expect("registry stress worker must not panic");
+        }
+
+        assert!(acquisitions.load(Ordering::Acquire) > 0);
+        assert!(!sm_service_port_is_live(port_object_id));
+        assert_eq!(
+            GuestIpcRuntime::acquire_sm_service_session(name),
+            Ok(None),
+        );
+        owner_runtime.release_process_services(&mut owner_process);
+    }
+
+    #[test]
     fn registered_service_port_owner_handle_can_move_to_worker_without_moving_registration() {
         let mut owner_process = ready_process_for_control_tests_with_id(0xA4C0);
         let mut client_process = ready_process_for_control_tests_with_id(0xA4C1);
