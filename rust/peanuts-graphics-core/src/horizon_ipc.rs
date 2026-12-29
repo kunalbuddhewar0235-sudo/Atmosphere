@@ -10313,6 +10313,130 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_gpu_ioctl3_routes_characteristics_and_tpc_masks_inline_output() {
+        const PROCESS_ID: u64 = 0xA4F4;
+        const INPUT_ADDRESS: u64 = 0x94_000;
+        const OUTPUT_ADDRESS: u64 = 0x95_000;
+        const INLINE_ADDRESS: u64 = 0x96_000;
+        const CHARACTERISTICS_SIZE: usize = 0xA0;
+
+        let mut process = process_with_ipc_thread(PROCESS_ID);
+        for address in [INPUT_ADDRESS, OUTPUT_ADDRESS, INLINE_ADDRESS] {
+            process.address_space_mut().unwrap()
+                .map(address, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        }
+
+        let mut runtime = GuestIpcRuntime::new();
+        let fd = runtime.nvdrv.open(NvDrvDevice::NvHostCtrlGpu).unwrap();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+
+        // Ioctl3 GET_CHARACTERISTICS: 16-byte argument output plus 160-byte
+        // inline characteristics output.
+        let mut characteristics_args = [0u8; 16];
+        write_u64(&mut characteristics_args, 0, CHARACTERISTICS_SIZE as u64);
+        write_u64(&mut characteristics_args, 8, 1);
+        process.address_space_mut().unwrap()
+            .write(INPUT_ADDRESS, &characteristics_args).unwrap();
+
+        let mut characteristics_payload = [0u8; 8];
+        write_u32(&mut characteristics_payload, 0, fd);
+        write_u32(
+            &mut characteristics_payload, 4,
+            crate::nvdrv::NVHOST_CTRL_GPU_GET_CHARACTERISTICS,
+        );
+        let mut characteristics_request = cmif_request(12, &characteristics_payload);
+        characteristics_request.pointer_count = 1;
+        characteristics_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: INPUT_ADDRESS, size: 16,
+        };
+        characteristics_request.send_count = 1;
+        characteristics_request.receive_count = 2;
+        characteristics_request.receive_static_count = 2;
+        characteristics_request.receive_static_mode = 4;
+        characteristics_request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: OUTPUT_ADDRESS, size: 16,
+        };
+        characteristics_request.receive_static_buffers[1] = GuestIpcReceiveStatic {
+            address: INLINE_ADDRESS, size: CHARACTERISTICS_SIZE as u64,
+        };
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &characteristics_request, 12, &characteristics_payload,
+            &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            &mut body, &mut body_len, &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+
+        let mut characteristics_output = [0u8; 16];
+        process.address_space().unwrap()
+            .read(OUTPUT_ADDRESS, &mut characteristics_output).unwrap();
+        assert_eq!(read_u64(&characteristics_output, 0), Ok(160));
+        assert_eq!(read_u64(&characteristics_output, 8), Ok(0xDEAD_BEEF));
+        let mut characteristics_inline = [0u8; CHARACTERISTICS_SIZE];
+        process.address_space().unwrap()
+            .read(INLINE_ADDRESS, &mut characteristics_inline).unwrap();
+        assert_eq!(read_u32(&characteristics_inline, 0), Ok(0x120));
+        assert_eq!(read_u32(&characteristics_inline, 4), Ok(0x0B));
+        assert_eq!(read_u64(&characteristics_inline, 144), Ok(0x6230326D67));
+
+        // Ioctl3 GET_TPC_MASKS: the argument struct receives tcp_mask and
+        // the second output buffer receives the first GPC's mask.
+        let mut tpc_args = [0u8; 24];
+        write_u32(&mut tpc_args, 0, 4);
+        write_u64(&mut tpc_args, 8, 1);
+        process.address_space_mut().unwrap().write(INPUT_ADDRESS, &tpc_args).unwrap();
+        let mut tpc_payload = [0u8; 8];
+        write_u32(&mut tpc_payload, 0, fd);
+        write_u32(
+            &mut tpc_payload, 4,
+            crate::nvdrv::NVHOST_CTRL_GPU_GET_TPC_MASKS,
+        );
+        let mut tpc_request = cmif_request(12, &tpc_payload);
+        tpc_request.pointer_count = 1;
+        tpc_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: INPUT_ADDRESS, size: 24,
+        };
+        tpc_request.send_count = 1;
+        tpc_request.receive_count = 2;
+        tpc_request.receive_static_count = 2;
+        tpc_request.receive_static_mode = 4;
+        tpc_request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: OUTPUT_ADDRESS, size: 24,
+        };
+        tpc_request.receive_static_buffers[1] = GuestIpcReceiveStatic {
+            address: INLINE_ADDRESS, size: 4,
+        };
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &tpc_request, 12, &tpc_payload,
+            &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+            &mut body, &mut body_len, &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        let mut tpc_output = [0u8; 24];
+        process.address_space().unwrap().read(OUTPUT_ADDRESS, &mut tpc_output).unwrap();
+        assert_eq!(read_u32(&tpc_output, 16), Ok(3));
+        let mut tpc_inline = [0u8; 4];
+        process.address_space().unwrap().read(INLINE_ADDRESS, &mut tpc_inline).unwrap();
+        assert_eq!(read_u32(&tpc_inline, 0), Ok(3));
+
+        // The two outputs must not alias; reject the request before either
+        // destination is written.
+        tpc_request.receive_static_buffers[1].address = OUTPUT_ADDRESS + 8;
+        assert_eq!(
+            runtime.dispatch_nvdrv_cmif(
+                &mut process, &tpc_request, 12, &tpc_payload,
+                &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+                &mut body, &mut body_len, &mut output_handle,
+            ),
+            Err(HorizonIpcError::InvalidPointer),
+        );
+    }
+
+    #[test]
     fn nvhost_ctrl_user_event_query_handle_tracks_signal_and_kill_ioctls() {
         const PROCESS_ID: u64 = 0xA4F2;
         const INPUT_ADDRESS: u64 = 0x90_000;
