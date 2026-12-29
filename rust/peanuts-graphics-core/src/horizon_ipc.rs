@@ -6767,7 +6767,7 @@ mod registered_service_request_reply_tests {
         memory.write(pointer_address, b"client-pointer-data").unwrap();
 
         let mut request = [0u8; HIPC_MESSAGE_SIZE];
-        // Pointer + Send + Receive + Exchange, with one explicit ReceiveList entry.
+        // Pointer + Send + Receive + Exchange, with one single-entry ReceiveList.
         write_u32(
             &mut request,
             0,
@@ -6777,8 +6777,8 @@ mod registered_service_request_reply_tests {
                 | (1 << 24)
                 | (1 << 28),
         );
-        // Seven data words and receive-static mode 3 (one explicit list entry).
-        write_u32(&mut request, 4, 7 | (3 << 10));
+        // Seven data words and ReceiveListCount=2 (one ReceiveListData entry).
+        write_u32(&mut request, 4, 7 | (2 << 10));
         // Pointer0 descriptor: index=3, size=19, address split across words.
         write_u32(&mut request, 8, ((POINTER_SIZE as u32) << 16) | 3);
         write_u32(&mut request, 12, pointer_address as u32);
@@ -7577,6 +7577,7 @@ mod registered_service_request_reply_tests {
         assert_eq!(decoded_request.send_count, 1);
         assert_eq!(decoded_request.receive_count, 1);
         assert_eq!(decoded_request.exchange_count, 1);
+        assert_eq!(decoded_request.receive_static_mode, 2);
         assert_eq!(decoded_request.receive_static_count, 1);
         let mut send = svc_context(1, [u64::from(client_handle), 0, 0, 0, 0, 0, 0, 0]);
         let send_result = dispatch(
@@ -7634,6 +7635,7 @@ mod registered_service_request_reply_tests {
         assert_eq!(parsed.send_count, 1);
         assert_eq!(parsed.receive_count, 1);
         assert_eq!(parsed.exchange_count, 1);
+        assert_eq!(parsed.receive_static_mode, 2);
         assert_eq!(parsed.receive_static_count, 1);
         assert_ne!(parsed.pointer_buffers[0].address, CLIENT_POINTER_BUFFER);
         assert_eq!(parsed.pointer_buffers[0].address % PAGE_SIZE as u64, CLIENT_POINTER_BUFFER % PAGE_SIZE as u64);
