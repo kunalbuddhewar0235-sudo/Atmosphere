@@ -30,6 +30,10 @@ pub const DEFAULT_BIG_PAGE_SIZE: u32 = 0x1_0000;
 pub const MAX_NV_MAP_OBJECTS: usize = 65_536;
 pub const MAX_NV_GPU_MAPPINGS: usize = 65_536;
 pub const MAX_NVDRV_OPEN_FILES: usize = 256;
+/// Bounded lock IDs modelled for the legacy NvHost control module-mutex ioctl.
+pub const MAX_NVHOST_MODULE_MUTEXES: usize = 64;
+pub const NVHOST_IOCTL_CTRL_MODULE_MUTEX: u32 = 0x4008_0017;
+pub const NVHOST_IOCTL_CTRL_MODULE_REGRDWR: u32 = 0xC018_0018;
 
 pub const NVMAP_IOC_CREATE: u32 = 0xC008_0101;
 pub const NVMAP_IOC_FROM_ID: u32 = 0xC008_0103;
@@ -1785,6 +1789,7 @@ pub struct NvDrvManager {
     graphics_firmware_memory_margin_enabled: bool,
     syncpoints: NvHostSyncpointTable,
     pending_submissions: Vec<u64>,
+    module_mutex_owners: [Option<u32>; MAX_NVHOST_MODULE_MUTEXES],
 }
 
 impl Default for NvDrvManager {
@@ -1798,6 +1803,7 @@ impl Default for NvDrvManager {
             graphics_firmware_memory_margin_enabled: false,
             syncpoints: NvHostSyncpointTable::new(),
             pending_submissions: Vec::new(),
+            module_mutex_owners: [None; MAX_NVHOST_MODULE_MUTEXES],
         }
     }
 }
@@ -2052,6 +2058,20 @@ impl NvDrvManager {
             NvDrvOpenFile::NvHostAsGpu { device: as_device, .. }
                 if as_device.initialized && as_device.channel_fd == Some(fd as i32)
         ));
+        if matches!(&self.files[index], NvDrvOpenFile::NvHostCtrl { .. })
+            && raw_command == NVHOST_IOCTL_CTRL_MODULE_MUTEX
+        {
+            return match self.ioctl_nvhost_ctrl_module_mutex(fd, input) {
+                Ok(()) => NvDrvReply::success(input.to_vec()),
+                Err(error) => NvDrvReply::failure(error.result()),
+            };
+        }
+        if matches!(&self.files[index], NvDrvOpenFile::NvHostCtrl { .. })
+            && raw_command == NVHOST_IOCTL_CTRL_MODULE_REGRDWR
+        {
+            // Switch documents this legacy 32-bit-pointer ioctl as non-working.
+            return NvDrvReply::failure(NvResultCode::NotSupported);
+        }
         let (nvmap, files, syncpoints) = (&mut self.nvmap, &mut self.files, &mut self.syncpoints);
         let result = match &mut files[index] {
             NvDrvOpenFile::NvMap { .. } =>
@@ -2088,6 +2108,34 @@ impl NvDrvManager {
         }
     }
 
+    fn ioctl_nvhost_ctrl_module_mutex(
+        &mut self,
+        fd: u32,
+        input: &[u8],
+    ) -> Result<(), NvDrvError> {
+        require_len(input, 8)?;
+        let id = read_u32(input, 0)? as usize;
+        let lock = read_u32(input, 4)?;
+        let owner = self.module_mutex_owners.get_mut(id)
+            .ok_or(NvDrvError::InvalidArgument)?;
+        match lock {
+            0 => {
+                // Linux NvHost tracks lock ownership per control client;
+                // releasing an id not held by this client is a no-op.
+                if *owner == Some(fd) {
+                    *owner = None;
+                }
+            }
+            1 => match *owner {
+                None => *owner = Some(fd),
+                Some(existing) if existing == fd => {}
+                Some(_) => return Err(NvDrvError::Busy),
+            },
+            _ => return Err(NvDrvError::InvalidArgument),
+        }
+        Ok(())
+    }
+
     pub fn close<M: NvDrvMemoryApi>(&mut self, fd: u32, memory: &mut M)
         -> Result<(), NvDrvError> {
         let index = self.files.iter().position(|file| file.fd() == fd)
@@ -2112,6 +2160,11 @@ impl NvDrvManager {
             NvDrvOpenFile::NvHostGpu { .. } => {}
         }
         files.remove(index);
+        for owner in &mut self.module_mutex_owners {
+            if *owner == Some(fd) {
+                *owner = None;
+            }
+        }
         Ok(())
     }
 
@@ -3279,6 +3332,84 @@ mod transfer_memory_initialization_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_module_mutex_is_bounded_exclusive_and_released_on_close() {
+        let mut manager = NvDrvManager::new();
+        let first_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let second_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let mut request = [0u8; 8];
+        write_u32(&mut request, 0, 3).unwrap();
+        write_u32(&mut request, 4, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                first_fd, NVHOST_IOCTL_CTRL_MODULE_MUTEX, &request, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(
+            manager.ioctl(
+                first_fd, NVHOST_IOCTL_CTRL_MODULE_MUTEX, &request, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+            "locking an already-owned module mutex is idempotent",
+        );
+        assert_eq!(
+            manager.ioctl(
+                second_fd, NVHOST_IOCTL_CTRL_MODULE_MUTEX, &request, &mut memory_api,
+            ).result,
+            NvResultCode::Busy,
+        );
+
+        write_u32(&mut request, 4, 0).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                second_fd, NVHOST_IOCTL_CTRL_MODULE_MUTEX, &request, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+            "unlock by a non-owner is a no-op",
+        );
+        write_u32(&mut request, 4, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                second_fd, NVHOST_IOCTL_CTRL_MODULE_MUTEX, &request, &mut memory_api,
+            ).result,
+            NvResultCode::Busy,
+        );
+
+        assert_eq!(manager.close(first_fd, &mut memory_api), Ok(()));
+        assert_eq!(
+            manager.ioctl(
+                second_fd, NVHOST_IOCTL_CTRL_MODULE_MUTEX, &request, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+            "closing the owner releases its retained mutex",
+        );
+
+        write_u32(&mut request, 0, MAX_NVHOST_MODULE_MUTEXES as u32).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                second_fd, NVHOST_IOCTL_CTRL_MODULE_MUTEX, &request, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+        write_u32(&mut request, 0, 1).unwrap();
+        write_u32(&mut request, 4, 2).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                second_fd, NVHOST_IOCTL_CTRL_MODULE_MUTEX, &request, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+        assert_eq!(
+            manager.ioctl(
+                second_fd, NVHOST_IOCTL_CTRL_MODULE_REGRDWR, &[0; 24], &mut memory_api,
+            ).result,
+            NvResultCode::NotSupported,
+        );
+    }
+
+    #[test]
     fn nvhost_ctrl_syncpoint_wait_reports_timeout_not_busy() {
         let mut manager = NvDrvManager::new();
         let ctrl_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
@@ -3832,6 +3963,9 @@ pub fn abi_self_check() -> bool {
         && NVHOST_CTRL_GPU_GET_ACTIVE_SLOT_MASK == 0x8008_4714
         && NVHOST_CTRL_GPU_PMU_GET_LOAD == 0x8004_4715
         && NVHOST_CTRL_GPU_GET_GPU_TIME == 0xC010_471C
+        && NVHOST_IOCTL_CTRL_MODULE_MUTEX == 0x4008_0017
+        && NVHOST_IOCTL_CTRL_MODULE_REGRDWR == 0xC018_0018
+        && MAX_NVHOST_MODULE_MUTEXES == 64
         && NVHOST_CTRL_GPU_GET_CHARACTERISTICS == 0xC0B0_4705
         && NVHOST_CTRL_GPU_GET_TPC_MASKS == 0xC018_4706
         && GM20B_GPU_CHARACTERISTICS_SIZE == 0xA0
