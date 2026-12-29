@@ -47,6 +47,13 @@ pub const NVGPU_AS_IOCTL_MAP_BUFFER_EX: u32 = 0xC028_4106;
 pub const NVGPU_AS_IOCTL_GET_VA_REGIONS: u32 = 0xC040_4108;
 pub const NVGPU_AS_IOCTL_ALLOC_AS_EX: u32 = 0x4028_4109;
 
+/// Switch GM20B /dev/nvhost-ctrl-gpu discovery ioctls.
+pub const NVHOST_CTRL_GPU_ZCULL_GET_INFO: u32 = 0x8028_4702;
+pub const NVHOST_CTRL_GPU_GET_CHARACTERISTICS: u32 = 0xC0B0_4705;
+pub const NVHOST_CTRL_GPU_GET_TPC_MASKS: u32 = 0xC018_4706;
+pub const GM20B_GPU_CHARACTERISTICS_SIZE: usize = 0xA0;
+pub const GM20B_GPU_TPC_MASKS: u32 = 0x3;
+
 /// Switch /dev/nvhost-gpu channel ioctls.
 pub const NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD: u32 = 0x4004_4801;
 pub const NVGPU_IOCTL_CHANNEL_SET_TIMEOUT: u32 = 0x4004_4803;
@@ -102,6 +109,7 @@ pub enum NvDrvDevice {
     NvHostAsGpu,
     NvHostGpu,
     NvHostCtrl,
+    NvHostCtrlGpu,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1407,6 +1415,7 @@ enum NvDrvOpenFile {
     NvHostAsGpu { fd: u32, device: NvHostAsGpuDevice },
     NvHostGpu { fd: u32, device: NvHostGpuDevice },
     NvHostCtrl { fd: u32, device: NvHostCtrlDevice },
+    NvHostCtrlGpu { fd: u32 },
 }
 
 impl NvDrvOpenFile {
@@ -1415,7 +1424,8 @@ impl NvDrvOpenFile {
             Self::NvMap { fd }
             | Self::NvHostAsGpu { fd, .. }
             | Self::NvHostGpu { fd, .. }
-            | Self::NvHostCtrl { fd, .. } => *fd,
+            | Self::NvHostCtrl { fd, .. }
+            | Self::NvHostCtrlGpu { fd } => *fd,
         }
     }
 }
@@ -1525,6 +1535,7 @@ impl NvDrvManager {
                 NvDrvOpenFile::NvHostAsGpu { .. } => NvDrvDevice::NvHostAsGpu,
                 NvDrvOpenFile::NvHostGpu { .. } => NvDrvDevice::NvHostGpu,
                 NvDrvOpenFile::NvHostCtrl { .. } => NvDrvDevice::NvHostCtrl,
+                NvDrvOpenFile::NvHostCtrlGpu { .. } => NvDrvDevice::NvHostCtrlGpu,
             })
         })
     }
@@ -1598,6 +1609,7 @@ impl NvDrvManager {
             NvDrvDevice::NvHostCtrl => NvDrvOpenFile::NvHostCtrl {
                 fd, device: NvHostCtrlDevice::default(),
             },
+            NvDrvDevice::NvHostCtrlGpu => NvDrvOpenFile::NvHostCtrlGpu { fd },
         });
         Ok(fd)
     }
@@ -1650,6 +1662,8 @@ impl NvDrvManager {
                 Self::ioctl_nvhost_gpu(device, raw_command, input, nvmap_fd_is_open),
             NvDrvOpenFile::NvHostCtrl { device, .. } =>
                 Self::ioctl_nvhost_ctrl(device, syncpoints, raw_command, input),
+            NvDrvOpenFile::NvHostCtrlGpu { .. } =>
+                Self::ioctl_nvhost_ctrl_gpu(raw_command, input),
         };
         match result {
             Ok(output) => NvDrvReply::success(output),
@@ -1672,7 +1686,9 @@ impl NvDrvManager {
         match &mut files[index] {
             // NvMap is a shared device object table; closing one FD does
             // not destroy allocations or mappings owned through other FDs.
-            NvDrvOpenFile::NvMap { .. } | NvDrvOpenFile::NvHostCtrl { .. } => {}
+            NvDrvOpenFile::NvMap { .. }
+            | NvDrvOpenFile::NvHostCtrl { .. }
+            | NvDrvOpenFile::NvHostCtrlGpu { .. } => {}
             NvDrvOpenFile::NvHostAsGpu { device, .. } => {
                 device.close(nvmap, memory)?;
             }
@@ -1803,6 +1819,82 @@ impl NvDrvManager {
             NVGPU_IOCTL_CHANNEL_SET_PRIORITY => device.set_priority(input),
             NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER => device.set_error_notifier(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO => device.alloc_gpfifo(input),
+            _ => Err(NvDrvError::Unsupported),
+        }
+    }
+
+    fn ioctl_nvhost_ctrl_gpu(
+        command: u32,
+        input: &[u8],
+    ) -> Result<Vec<u8>, NvDrvError> {
+        match command {
+            NVHOST_CTRL_GPU_ZCULL_GET_INFO => {
+                require_len(input, 40)?;
+                let values = [
+                    0x20u32, 0x20, 0x400, 0x800, 0x20,
+                    0x20, 0xC0, 0x20, 0x40, 0x10,
+                ];
+                let mut output = input.to_vec();
+                for (index, value) in values.into_iter().enumerate() {
+                    write_u32(&mut output, index * 4, value)?;
+                }
+                Ok(output)
+            }
+            NVHOST_CTRL_GPU_GET_CHARACTERISTICS => {
+                require_len(input, 16 + GM20B_GPU_CHARACTERISTICS_SIZE)?;
+                let buffer_size = read_u64(input, 0)?;
+                let buffer_address = read_u64(input, 8)?;
+                if buffer_size < GM20B_GPU_CHARACTERISTICS_SIZE as u64
+                    || buffer_address == 0
+                {
+                    return Err(NvDrvError::InvalidArgument);
+                }
+                let mut output = input.to_vec();
+                write_u64(&mut output, 0, GM20B_GPU_CHARACTERISTICS_SIZE as u64)?;
+                let base = 16;
+                // Switch returns this fixed 0xA0 GM20B structure inline.
+                // gc_buf_addr is a required non-null compatibility token;
+                // this backend never dereferences it.
+                for (index, value) in [
+                    0x120u32, 0x0B, 0xA1, 1,
+                ].into_iter().enumerate() {
+                    write_u32(&mut output, base + index * 4, value)?;
+                }
+                write_u64(&mut output, base + 16, 0x40000)?;
+                write_u64(&mut output, base + 24, 0)?;
+                for (index, value) in [
+                    2u32, 0x20, 0x2_0000, 0x2_0000, 0x1B, 0x3_0000,
+                    1, 0x503, 0x503, 0x80, 0x28, 0,
+                ].into_iter().enumerate() {
+                    write_u32(&mut output, base + 32 + index * 4, value)?;
+                }
+                write_u64(&mut output, base + 80, 0x55)?;
+                for (index, value) in [
+                    0x902Du32, 0xB197, 0xB1C0, 0xB06F, 0xA140, 0xB0B5,
+                    1, 0, 2, 1, 0, 1, 0x21D70, 0,
+                ].into_iter().enumerate() {
+                    write_u32(&mut output, base + 88 + index * 4, value)?;
+                }
+                write_u64(&mut output, base + 144, 0x6230326D67)?;
+                write_u64(&mut output, base + 152, 0)?;
+                Ok(output)
+            }
+            NVHOST_CTRL_GPU_GET_TPC_MASKS => {
+                require_len(input, 24)?;
+                let size = read_u32(input, 0)?;
+                let padding = read_u32(input, 4)?;
+                let address = read_u64(input, 8)?;
+                if size == 0 || size > 8 || padding != 0 || address == 0 {
+                    return Err(NvDrvError::InvalidArgument);
+                }
+                if size < 4 {
+                    return Err(NvDrvError::InvalidSize);
+                }
+                let mut output = input.to_vec();
+                output[16..24].fill(0);
+                write_u32(&mut output, 16, GM20B_GPU_TPC_MASKS)?;
+                Ok(output)
+            }
             _ => Err(NvDrvError::Unsupported),
         }
     }
@@ -2522,6 +2614,11 @@ pub fn abi_self_check() -> bool {
         && NVMAP_IOC_FREE == 0xC018_0105
         && NVGPU_AS_IOCTL_ALLOC_AS_EX == 0x4028_4109
         && NVGPU_AS_IOCTL_MAP_BUFFER == 0xC018_4104
+        && NVHOST_CTRL_GPU_ZCULL_GET_INFO == 0x8028_4702
+        && NVHOST_CTRL_GPU_GET_CHARACTERISTICS == 0xC0B0_4705
+        && NVHOST_CTRL_GPU_GET_TPC_MASKS == 0xC018_4706
+        && GM20B_GPU_CHARACTERISTICS_SIZE == 0xA0
+        && GM20B_GPU_TPC_MASKS == 0x3
         && NVGPU_AS_IOCTL_MAP_BUFFER_EX == 0xC028_4106
         && MAX_NV_MAP_OBJECTS == 65_536
         && MAX_NV_GPU_MAPPINGS == 65_536
