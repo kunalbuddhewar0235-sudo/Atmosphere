@@ -1361,6 +1361,9 @@ impl NvHostCtrlDevice {
         let threshold = read_u32(input, 4)?;
         let timeout_us = read_u32(input, 8)? as i32;
         let requested_event_id = read_u32(input, 12)?;
+        if requested_event_id as usize >= MAX_NVHOST_USER_EVENTS {
+            return Err(NvDrvError::InvalidArgument);
+        }
         NvHostSyncpointTable::validate_id(syncpoint_id)
             .map_err(|_| NvDrvError::InvalidArgument)?;
 
@@ -1387,9 +1390,6 @@ impl NvHostCtrlDevice {
             return Ok(output);
         }
 
-        if requested_event_id as usize >= MAX_NVHOST_USER_EVENTS {
-            return Err(NvDrvError::InvalidArgument);
-        }
         // EventWait uses zero as the allocate-an-event hint. If slot zero is
         // already occupied by another registered client event, select a free
         // slot rather than overwriting its registration.
@@ -1410,6 +1410,7 @@ impl NvHostCtrlDevice {
             }),
         };
         write_u32(&mut output, 12, event_id)?;
+        self.refresh_events(syncpoints);
         Ok(output)
     }
 
@@ -1439,6 +1440,7 @@ impl NvHostCtrlDevice {
             syncpoint_id,
             threshold,
         });
+        self.refresh_events(syncpoints);
         Ok(input.to_vec())
     }
 
