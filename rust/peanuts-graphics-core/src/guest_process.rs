@@ -2018,4 +2018,48 @@ mod tests {
         assert!(!session.has_address_space());
         assert!(!session.contains_thread(1));
     }
+
+    #[test]
+    fn transfer_memory_handle_imports_shared_pages_into_another_process() {
+        let mut source = ready_session();
+        let mut target = GuestProcessSession::new();
+        target.create(memory()).unwrap();
+        target.bind_address_space_owner(0x45).unwrap();
+        target.begin_loading().unwrap();
+        target.finish_loading().unwrap();
+
+        source.address_space_mut().unwrap()
+            .map(0x60_000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .unwrap();
+        source.address_space_mut().unwrap()
+            .write(0x60_000, &[1, 2, 3, 4])
+            .unwrap();
+        let source_handle = source.create_transfer_memory(
+            0x60_000, PAGE_SIZE as u64, 3,
+        ).unwrap();
+        let transfer = source.export_transfer_memory_handle(source_handle).unwrap();
+        let target_handle = target.import_transfer_memory_handle(&transfer).unwrap();
+        target.map_transfer_memory(
+            target_handle, 0x70_000, PAGE_SIZE as u64, 3,
+        ).unwrap();
+
+        target.address_space_mut().unwrap()
+            .write(0x70_000, &[9, 8, 7, 6])
+            .unwrap();
+        let mut observed = [0u8; 4];
+        source.address_space().unwrap().read(0x60_000, &mut observed).unwrap();
+        assert_eq!(observed, [9, 8, 7, 6]);
+
+        source.address_space_mut().unwrap().unmap(0x60_000).unwrap();
+        assert_eq!(
+            source.transfer_memory_info(source_handle),
+            Err(GuestProcessError::InvalidTransferMemory),
+        );
+        // The receiver owns a pinned backing reference and does not depend on
+        // the source process retaining its old virtual mapping.
+        assert!(target.transfer_memory_info(target_handle).is_ok());
+        target.address_space().unwrap().read(0x70_000, &mut observed).unwrap();
+        assert_eq!(observed, [9, 8, 7, 6]);
+    }
+
 }
