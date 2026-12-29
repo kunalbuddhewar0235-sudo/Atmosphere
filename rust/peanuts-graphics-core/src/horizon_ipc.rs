@@ -10619,9 +10619,8 @@ mod registered_service_request_reply_tests {
         ioctl_request.receive_count = 1;
         ioctl_request.receive_static_count = 1;
         ioctl_request.receive_static_mode = 3;
-        ioctl_request.receive_static_buffers[0] = GuestIpcReceiveStatic {
-            address: OUTPUT_ADDRESS, size: 0,
-        };
+        // A write-only ioctl has no output transfer descriptor.
+        ioctl_request.receive_static_buffers[0] = GuestIpcReceiveStatic::default();
         runtime.dispatch_nvdrv_cmif(
             &mut process, &ioctl_request, 1, &ioctl_payload, &mut sync_runtime,
             &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
