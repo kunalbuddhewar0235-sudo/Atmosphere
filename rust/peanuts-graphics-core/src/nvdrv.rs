@@ -63,6 +63,7 @@ pub const NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD: u32 = 0x4004_4801;
 pub const NVGPU_IOCTL_CHANNEL_SET_TIMEOUT: u32 = 0x4004_4803;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO: u32 = 0x4008_4805;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2: u32 = 0xC020_481A;
+pub const NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX: u32 = 0xC010_4809;
 pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO: u32 = 0xC018_4808;
 pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
 pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
@@ -1138,6 +1139,33 @@ impl NvHostGpuDevice {
         Ok(input.to_vec())
     }
 
+    fn alloc_object_context(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 16)?;
+        let class_num = read_u32(input, 0)?;
+        let flags = read_u32(input, 4)?;
+        const SUPPORTED_OBJECT_CLASSES: [u32; 6] = [
+            0x902D, // Fermi 2D
+            0xB197, // Maxwell 3D
+            0xB1C0, // Maxwell compute
+            0xA140, // Kepler inline-to-memory
+            0xB0B5, // Maxwell DMA copy
+            0xB06F, // Maxwell channel GPFIFO
+        ];
+        if !SUPPORTED_OBJECT_CLASSES.contains(&class_num) {
+            return Err(NvDrvError::NotSupported);
+        }
+        if flags != 0 {
+            return Err(NvDrvError::InvalidFlags);
+        }
+        // The current Switch-compatible backend binds the class when it
+        // decodes the GPFIFO SetObject method. The object-context allocation
+        // ioctl is accepted for the common initialization sequence and
+        // returns the compatibility object id used by libnx (zero).
+        let mut output = input.to_vec();
+        write_u64(&mut output, 8, 0)?;
+        Ok(output)
+    }
+
     fn set_user_data(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 8)?;
         // The guest address is opaque metadata here. The emulator does not
@@ -2030,6 +2058,7 @@ impl NvDrvManager {
             NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT => device.set_submit_timeout(input),
             NVGPU_IOCTL_CHANNEL_SET_PRIORITY => device.set_priority(input),
             NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER => device.set_error_notifier(input),
+            NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX => NvHostGpuDevice::alloc_object_context(input),
             NVGPU_IOCTL_CHANNEL_SET_USER_DATA => device.set_user_data(input),
             NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO => NvHostGpuDevice::get_error_info(input),
             NVGPU_IOCTL_CHANNEL_GET_ERROR_NOTIFICATION =>
@@ -2546,6 +2575,32 @@ mod transfer_memory_initialization_tests {
         );
 
         // One GPFIFO entry makes the dynamic ioctl structure 32 bytes.
+        let mut object_context = [0u8; 16];
+        write_u32(&mut object_context, 0, 0xB197).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX,
+                &object_context, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        let object_context_reply = manager.ioctl(
+            gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX,
+            &object_context, &mut memory_api,
+        );
+        assert_eq!(object_context_reply.result, NvResultCode::Success);
+        assert_eq!(read_u64(&object_context_reply.output, 8), Ok(0));
+
+        let mut unsupported_object_context = object_context;
+        write_u32(&mut unsupported_object_context, 0, 0xDEADBEEF).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX,
+                &unsupported_object_context, &mut memory_api,
+            ).result,
+            NvResultCode::NotSupported,
+        );
+
         let mut submit = [0u8; 32];
         write_u64(&mut submit, 0, 0xCAFE).unwrap();
         write_u32(&mut submit, 8, 1).unwrap();
@@ -3283,6 +3338,7 @@ pub fn abi_self_check() -> bool {
         && NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC == 0xC010_001E
         && NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL == 0xC004_0022
         && NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2 == 0xC020_481A
+        && NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX == 0xC010_4809
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO == 0xC018_4808
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
