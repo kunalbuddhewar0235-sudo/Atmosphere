@@ -1638,14 +1638,25 @@ impl GuestIpcRuntime {
         let raw_words = (word1 & 0x3FF) as usize;
         let has_handle_descriptor = (word1 & (1 << 31)) != 0;
         if (word0 & 0xFFFF) != u32::from(HIPC_CMIF_RESPONSE)
-            || pointer_count != 0
             || send_count != 0
             || receive_count != 0
             || exchange_count != 0
-            // The CMIF encoder uses an empty HIPC_AUTO_RECV_STATIC form.
             || (receive_static_mode != 0 && receive_static_mode != 2)
             || (word1 & 0x7FFF_C000) != 0
             || raw_words > (HIPC_MESSAGE_SIZE - 16) / 4
+        {
+            return Err(GuestSyncSvcResult::InvalidState);
+        }
+        // Horizon replies may carry PointerData, but not Send/Receive/Exchange
+        // map buffers. Parse the complete response before transferring any
+        // source handle so descriptor bounds and its ReceiveList index are known.
+        let parsed_reply = parse_hipc_request(tls_address, &reply)
+            .ok_or(GuestSyncSvcResult::InvalidState)?;
+        if parsed_reply.message_type != HIPC_CMIF_RESPONSE
+            || parsed_reply.pointer_count != pointer_count
+            || parsed_reply.send_count != 0
+            || parsed_reply.receive_count != 0
+            || parsed_reply.exchange_count != 0
         {
             return Err(GuestSyncSvcResult::InvalidState);
         }
@@ -1681,15 +1692,17 @@ impl GuestIpcRuntime {
             descriptor_end = offset;
         }
         if receive_static_mode == 2 {
+            descriptor_end = descriptor_end.checked_add(pointer_count.checked_mul(8)
+                .ok_or(GuestSyncSvcResult::InvalidState)?)
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
             let raw_size = raw_words.checked_mul(4)
                 .ok_or(GuestSyncSvcResult::InvalidState)?;
             let receive_static_offset = descriptor_end.checked_add(raw_size)
                 .ok_or(GuestSyncSvcResult::InvalidState)?;
             let receive_static = parse_hipc_receive_static(&reply, receive_static_offset)
                 .ok_or(GuestSyncSvcResult::InvalidState)?;
-            // The registered-session reply path currently supports only the
-            // empty single-entry ReceiveList form. Nonempty return-list data
-            // requires PointerData response translation and remains fail-closed.
+            // The single-entry response list is reserved in this transport;
+            // PointerData outputs target the client's request-side ReceiveList.
             if receive_static.address != 0 || receive_static.size != 0 {
                 return Err(GuestSyncSvcResult::InvalidState);
             }
@@ -1737,6 +1750,96 @@ impl GuestIpcRuntime {
             .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
         if message.reply.is_some() {
             return Err(GuestSyncSvcResult::InvalidState);
+        }
+
+        // Resolve response PointerData entries against the ReceiveList buffers
+        // supplied by the client request. Each reply pointer names a readable
+        // server source and an index into the client's receive-static list.
+        // Snapshot every source first; then commit all writes into the server's
+        // receiver-local staging mappings atomically.
+        if parsed_reply.pointer_count != 0 {
+            let mut seen_receive_indices = [false; MAXIMUM_RECEIVE_STATIC_BUFFERS];
+            let mut pointer_outputs: Vec<(u64, Vec<u8>)> = Vec::new();
+            pointer_outputs.try_reserve_exact(parsed_reply.pointer_count)
+                .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+            let memory = process.address_space()
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            let mut total_pointer_bytes = 0usize;
+            for (pointer_index, pointer) in parsed_reply.pointer_buffers
+                [..parsed_reply.pointer_count].iter().copied().enumerate()
+            {
+                let receive_index = usize::try_from(pointer.index)
+                    .map_err(|_| GuestSyncSvcResult::InvalidState)?;
+                if receive_index >= MAXIMUM_RECEIVE_STATIC_BUFFERS
+                    || seen_receive_indices[receive_index]
+                {
+                    return Err(GuestSyncSvcResult::InvalidState);
+                }
+                seen_receive_indices[receive_index] = true;
+                let destination = message.buffer_transfers.iter()
+                    .find(|transfer| {
+                        transfer.kind == GuestIpcBufferDescriptorKind::ReceiveStatic
+                            && transfer.index == receive_index
+                    })
+                    .ok_or(GuestSyncSvcResult::InvalidPointer)?;
+                if pointer.size > destination.size as u64
+                    || pointer.address.checked_add(pointer.size).is_none()
+                {
+                    return Err(GuestSyncSvcResult::InvalidPointer);
+                }
+                let source_size = usize::try_from(pointer.size)
+                    .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+                total_pointer_bytes = total_pointer_bytes.checked_add(source_size)
+                    .ok_or(GuestSyncSvcResult::OutOfResource)?;
+                if total_pointer_bytes > MAXIMUM_IPC_TRANSFER_BYTES {
+                    return Err(GuestSyncSvcResult::LimitReached);
+                }
+                let server_address = destination.server_address
+                    .ok_or(GuestSyncSvcResult::InvalidState)?;
+                let server_identity = destination.server_mapping_identity
+                    .ok_or(GuestSyncSvcResult::InvalidState)?;
+                if memory.mapped_region_identity(server_address, destination.size).ok()
+                    != Some(server_identity)
+                    || !memory.validate_write(server_address, source_size)
+                    || (source_size != 0 && !memory.validate_read(pointer.address, source_size))
+                {
+                    return Err(GuestSyncSvcResult::InvalidPointer);
+                }
+                let mut data = Vec::new();
+                data.try_reserve_exact(source_size)
+                    .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+                data.resize(source_size, 0);
+                if source_size != 0 {
+                    memory.read(pointer.address, &mut data)
+                        .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+                }
+                if source_size != 0 {
+                    pointer_outputs.push((server_address, data));
+                }
+                rewrite_hipc_pointer_address(
+                    &mut reply,
+                    pointer_index,
+                    destination.client_address,
+                )?;
+            }
+
+            if !pointer_outputs.is_empty() {
+                let write_count = pointer_outputs.len();
+                let mut writes: Vec<(u64, &[u8])> = Vec::new();
+                writes.try_reserve_exact(write_count)
+                    .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+                for (address, bytes) in &pointer_outputs {
+                    writes.push((*address, bytes.as_slice()));
+                }
+                let memory = process.address_space_mut()
+                    .ok_or(GuestSyncSvcResult::InvalidState)?;
+                memory.write_batch_atomic(&writes).map_err(|error| match error {
+                    MemoryError::AllocationFailure
+                    | MemoryError::BudgetExceeded
+                    | MemoryError::BackingBudgetExceeded => GuestSyncSvcResult::OutOfResource,
+                    _ => GuestSyncSvcResult::InvalidPointer,
+                })?;
+            }
         }
 
         // Snapshot every output staging buffer before releasing the receiver's
@@ -6569,6 +6672,28 @@ fn hipc_descriptor_address_offset(
     Some(selected)
 }
 
+fn rewrite_hipc_pointer_address(
+    request: &mut [u8; HIPC_MESSAGE_SIZE],
+    index: usize,
+    address: u64,
+) -> Result<(), GuestSyncSvcResult> {
+    let offset = hipc_descriptor_address_offset(
+        request,
+        GuestIpcBufferDescriptorKind::Pointer,
+        index,
+    ).ok_or(GuestSyncSvcResult::InvalidState)?;
+    let old_word0 = read_u32(request, offset).ok_or(GuestSyncSvcResult::InvalidState)?;
+    let _old_word1 = read_u32(request, offset + 4)
+        .ok_or(GuestSyncSvcResult::InvalidState)?;
+    let high_mask = (0xFu32 << 12) | (0x7u32 << 6);
+    let new_word0 = (old_word0 & !high_mask)
+        | ((((address >> 32) as u32) & 0xF) << 12)
+        | ((((address >> 36) as u32) & 0x7) << 6);
+    write_u32(request, offset, new_word0);
+    write_u32(request, offset + 4, address as u32);
+    Ok(())
+}
+
 fn rewrite_hipc_descriptor_address(
     request: &mut [u8; HIPC_MESSAGE_SIZE],
     transfer: &SmServiceBufferTransfer,
@@ -7674,8 +7799,19 @@ mod registered_service_request_reply_tests {
         ).unwrap();
 
         let mut response = [0u8; HIPC_MESSAGE_SIZE];
-        write_u32(&mut response, 0, u32::from(HIPC_CMIF_RESPONSE));
+        write_u32(
+            &mut response,
+            0,
+            u32::from(HIPC_CMIF_RESPONSE) | (1 << 16),
+        );
         write_u32(&mut response, 4, 2 << 10);
+        // PointerData in a reply copies server bytes to ReceiveList index 0.
+        write_u32(&mut response, 8, (19 << 16) | 0);
+        write_u32(
+            &mut response,
+            12,
+            parsed.pointer_buffers[0].address as u32,
+        );
         owner_process.address_space_mut().unwrap()
             .write(USER_IPC_BUFFER, &response).unwrap();
 
@@ -7722,10 +7858,19 @@ mod registered_service_request_reply_tests {
         client_process.address_space().unwrap()
             .read(CLIENT_POINTER_BUFFER, &mut pointer_received).unwrap();
         assert_eq!(&pointer_received, b"server-pointer-data");
-        let mut static_received = [0u8; 13];
+        let mut static_received = [0u8; 19];
         client_process.address_space().unwrap()
             .read(CLIENT_STATIC_BUFFER, &mut static_received).unwrap();
-        assert_eq!(&static_received, b"static-output");
+        assert_eq!(&static_received, b"server-pointer-data");
+        let mut parsed_client_reply = [0u8; HIPC_MESSAGE_SIZE];
+        client_process.address_space().unwrap()
+            .read(TEST_IPC_BUFFER, &mut parsed_client_reply).unwrap();
+        let parsed_client_reply = parse_hipc_request(TEST_IPC_BUFFER, &parsed_client_reply)
+            .expect("reply PointerData must remain a valid HIPC descriptor");
+        assert_eq!(parsed_client_reply.pointer_count, 1);
+        assert_eq!(parsed_client_reply.pointer_buffers[0].index, 0);
+        assert_eq!(parsed_client_reply.pointer_buffers[0].size, 19);
+        assert_eq!(parsed_client_reply.pointer_buffers[0].address, CLIENT_STATIC_BUFFER);
         assert_eq!(
             owner_process.address_space().unwrap().mapped_bytes(),
             server_mapped_before_request,
