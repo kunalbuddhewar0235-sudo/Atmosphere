@@ -2232,6 +2232,101 @@ mod transfer_memory_initialization_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_gpu_returns_bounded_gm20b_characteristics_and_layouts() {
+        let mut manager = NvDrvManager::new();
+        let ctrl_gpu_fd = manager.open(NvDrvDevice::NvHostCtrlGpu).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let mut characteristics = vec![0u8; 16 + GM20B_GPU_CHARACTERISTICS_SIZE];
+        write_u64(&mut characteristics, 0, GM20B_GPU_CHARACTERISTICS_SIZE as u64).unwrap();
+        write_u64(&mut characteristics, 8, 1).unwrap();
+        let reply = manager.ioctl(
+            ctrl_gpu_fd,
+            NVHOST_CTRL_GPU_GET_CHARACTERISTICS,
+            &characteristics,
+            &mut memory_api,
+        );
+        assert_eq!(reply.result, NvResultCode::Success);
+        assert_eq!(reply.output.len(), 176);
+        assert_eq!(read_u64(&reply.output, 0), Ok(0xA0));
+        assert_eq!(read_u32(&reply.output, 16), Ok(0x120)); // GM20B arch
+        assert_eq!(read_u32(&reply.output, 20), Ok(0x0B)); // GM20B implementation
+        assert_eq!(read_u32(&reply.output, 28), Ok(1)); // one GPC
+        assert_eq!(read_u64(&reply.output, 32), Ok(0x40000)); // 256 KiB L2
+        assert_eq!(read_u32(&reply.output, 48), Ok(0x2_0000)); // big page
+        assert_eq!(read_u32(&reply.output, 52), Ok(0x2_0000)); // compression page
+        assert_eq!(read_u32(&reply.output, 88), Ok(0x902D)); // 2D class
+        assert_eq!(read_u32(&reply.output, 92), Ok(0xB197)); // 3D class
+        assert_eq!(read_u64(&reply.output, 160), Ok(0x6230326D67)); // "gm20b"
+
+        let mut null_compatibility_pointer = characteristics.clone();
+        write_u64(&mut null_compatibility_pointer, 8, 0).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_gpu_fd,
+                NVHOST_CTRL_GPU_GET_CHARACTERISTICS,
+                &null_compatibility_pointer,
+                &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+        let mut undersized_output = characteristics.clone();
+        write_u64(&mut undersized_output, 0, 0x9F).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_gpu_fd,
+                NVHOST_CTRL_GPU_GET_CHARACTERISTICS,
+                &undersized_output,
+                &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+
+        let mut zcull_info = [0u8; 40];
+        let zcull_reply = manager.ioctl(
+            ctrl_gpu_fd,
+            NVHOST_CTRL_GPU_ZCULL_GET_INFO,
+            &zcull_info,
+            &mut memory_api,
+        );
+        assert_eq!(zcull_reply.result, NvResultCode::Success);
+        assert_eq!(read_u32(&zcull_reply.output, 0), Ok(0x20));
+        assert_eq!(read_u32(&zcull_reply.output, 8), Ok(0x400));
+        assert_eq!(read_u32(&zcull_reply.output, 12), Ok(0x800));
+        assert_eq!(read_u32(&zcull_reply.output, 36), Ok(0x10));
+
+        let mut tpc_masks = [0u8; 24];
+        write_u32(&mut tpc_masks, 0, 4).unwrap();
+        write_u64(&mut tpc_masks, 8, 1).unwrap();
+        let masks_reply = manager.ioctl(
+            ctrl_gpu_fd,
+            NVHOST_CTRL_GPU_GET_TPC_MASKS,
+            &tpc_masks,
+            &mut memory_api,
+        );
+        assert_eq!(masks_reply.result, NvResultCode::Success);
+        assert_eq!(read_u32(&masks_reply.output, 16), Ok(GM20B_GPU_TPC_MASKS));
+
+        let mut invalid_tpc_pointer = tpc_masks;
+        write_u64(&mut invalid_tpc_pointer, 8, 0).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_gpu_fd,
+                NVHOST_CTRL_GPU_GET_TPC_MASKS,
+                &invalid_tpc_pointer,
+                &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+
+        // Unmodeled control-GPU ioctls remain explicitly unsupported.
+        assert_eq!(
+            manager.ioctl(ctrl_gpu_fd, 0x8004_4701, &[0; 4], &mut memory_api).result,
+            NvResultCode::NotImplemented,
+        );
+    }
+
+    #[test]
     fn nvhost_gpu_channel_control_ioctls_validate_and_retain_state() {
         let mut manager = NvDrvManager::new();
         let gpu_fd = manager.open(NvDrvDevice::NvHostGpu).unwrap();
