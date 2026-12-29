@@ -421,10 +421,14 @@ impl GuestIpcRuntime {
     fn register_sm_service(
         &mut self,
         process: &mut GuestProcessSession,
+        session_index: usize,
         name: [u8; 8],
         max_sessions: u32,
         is_light: bool,
     ) -> Result<u32, u64> {
+        if !self.sm_client_is_registered(process, session_index) {
+            return Err(RESULT_SM_INVALID_CLIENT);
+        }
         let owner_process_id = process.address_space_owner_process_id();
         let owner_process_generation = process.process_object_generation();
         if owner_process_id == 0 || owner_process_generation == 0 {
@@ -473,8 +477,12 @@ impl GuestIpcRuntime {
     fn unregister_sm_service(
         &mut self,
         process: &mut GuestProcessSession,
+        session_index: usize,
         name: [u8; 8],
     ) -> u64 {
+        if !self.sm_client_is_registered(process, session_index) {
+            return RESULT_SM_INVALID_CLIENT;
+        }
         let owner_process_id = process.address_space_owner_process_id();
         let owner_process_generation = process.process_object_generation();
         if owner_process_id == 0 || owner_process_generation == 0 {
@@ -551,8 +559,12 @@ impl GuestIpcRuntime {
     fn get_sm_service_handle(
         &mut self,
         process: &mut GuestProcessSession,
+        session_index: usize,
         name: [u8; 8],
     ) -> (u64, Option<u32>) {
+        if !self.sm_client_is_registered(process, session_index) {
+            return (RESULT_SM_INVALID_CLIENT, None);
+        }
         if let Some(service) = builtin_service_for_name(&name) {
             return match self.insert_session(process, service) {
                 Ok((_, handle)) => (RESULT_SUCCESS, Some(handle)),
@@ -666,6 +678,67 @@ impl GuestIpcRuntime {
         } else {
             Err(HorizonIpcError::InvalidHandle)
         }
+    }
+
+    fn current_sm_client_identity(process: &GuestProcessSession) -> Option<(u64, u64)> {
+        let process_id = process.address_space_owner_process_id();
+        let process_generation = process.process_object_generation();
+        (process_id != 0 && process_generation != 0)
+            .then_some((process_id, process_generation))
+    }
+
+    fn register_sm_client(
+        &mut self,
+        process: &GuestProcessSession,
+        session_index: usize,
+    ) -> Result<(), u64> {
+        let identity = Self::current_sm_client_identity(process)
+            .ok_or(RESULT_SM_INVALID_CLIENT)?;
+        let session = self.sessions.get_mut(session_index)
+            .and_then(Option::as_mut)
+            .ok_or(RESULT_SM_INVALID_CLIENT)?;
+        if session.service != IpcServiceKind::Sm || session.domain {
+            return Err(RESULT_SM_INVALID_CLIENT);
+        }
+        session.sm_client_process_identity = Some(identity);
+        Ok(())
+    }
+
+    fn detach_sm_client(
+        &mut self,
+        process: &GuestProcessSession,
+        session_index: usize,
+    ) -> Result<(), u64> {
+        let identity = Self::current_sm_client_identity(process)
+            .ok_or(RESULT_SM_INVALID_CLIENT)?;
+        let session = self.sessions.get_mut(session_index)
+            .and_then(Option::as_mut)
+            .ok_or(RESULT_SM_INVALID_CLIENT)?;
+        if session.service != IpcServiceKind::Sm
+            || session.domain
+            || session.sm_client_process_identity != Some(identity)
+        {
+            return Err(RESULT_SM_INVALID_CLIENT);
+        }
+        session.sm_client_process_identity = None;
+        Ok(())
+    }
+
+    fn sm_client_is_registered(
+        &self,
+        process: &GuestProcessSession,
+        session_index: usize,
+    ) -> bool {
+        let Some(identity) = Self::current_sm_client_identity(process) else {
+            return false;
+        };
+        self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .is_some_and(|session| {
+                session.service == IpcServiceKind::Sm
+                    && !session.domain
+                    && session.sm_client_process_identity == Some(identity)
+            })
     }
 
     fn insert_shared_memory_handle(
@@ -1205,11 +1278,14 @@ impl GuestIpcRuntime {
         let mut output_handle = None;
 
         match command_id {
-            // RegisterClient. The initial SM registration remains CMIF in libnx,
-            // but accepting this TIPC form is required by clients that use it.
+            // RegisterClient associates this SM session with its exact owner
+            // process incarnation. The PID itself is supplied by HIPC.
             0 => {
                 if !request.has_pid || request.raw_len != 0 {
                     return Err(HorizonIpcError::InvalidMessage);
+                }
+                if let Err(error) = self.register_sm_client(process, session_index) {
+                    result = error;
                 }
             }
             // GetServiceHandle. SM uses the same fixed eight-byte service name
@@ -1225,8 +1301,12 @@ impl GuestIpcRuntime {
                         [0; 8]
                     }
                 };
+                if result == RESULT_SUCCESS && !self.sm_client_is_registered(process, session_index) {
+                    result = RESULT_SM_INVALID_CLIENT;
+                }
                 if result == RESULT_SUCCESS {
-                    let (service_result, handle) = self.get_sm_service_handle(process, name);
+                    let (service_result, handle) =
+                        self.get_sm_service_handle(process, session_index, name);
                     result = service_result;
                     output_handle = handle.map(|handle| (handle, false));
                 }
@@ -1254,6 +1334,7 @@ impl GuestIpcRuntime {
                     } else {
                         match self.register_sm_service(
                             process,
+                            session_index,
                             name,
                             max_sessions as u32,
                             is_light != 0,
@@ -1269,15 +1350,23 @@ impl GuestIpcRuntime {
                 if request.has_pid || request.raw_len != 8 {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
-                match parse_sm_service_name(&request.raw[..8]) {
-                    Ok(name) => result = self.unregister_sm_service(process, name),
-                    Err(error) => result = error,
+                if !self.sm_client_is_registered(process, session_index) {
+                    result = RESULT_SM_INVALID_CLIENT;
+                } else {
+                    match parse_sm_service_name(&request.raw[..8]) {
+                        Ok(name) => result =
+                            self.unregister_sm_service(process, session_index, name),
+                        Err(error) => result = error,
+                    }
                 }
             }
-            // DetachClient carries the caller PID in the HIPC special header.
+            // DetachClient retires this connection's registration state.
             4 => {
                 if !request.has_pid || request.raw_len != 0 {
                     return Err(HorizonIpcError::InvalidMessage);
+                }
+                if let Err(error) = self.detach_sm_client(process, session_index) {
+                    result = error;
                 }
             }
             _ => result = RESULT_NOT_SUPPORTED,
