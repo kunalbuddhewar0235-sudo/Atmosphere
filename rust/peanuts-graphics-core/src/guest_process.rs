@@ -732,6 +732,24 @@ impl GuestProcessSession {
         Ok(object)
     }
 
+    /// Close a set of distinct handles as one transaction. The handle table
+    /// validates all identities and reserves the result vector before release.
+    pub fn close_handles_batch(
+        &mut self,
+        handles: &[GuestHandle],
+    ) -> Result<Vec<GuestHandleObject>, GuestProcessError> {
+        let objects = self.handles.remove_many(handles)
+            .map_err(GuestProcessError::Handle)?;
+        for object in objects.iter().copied() {
+            if let GuestHandleObject::TransferMemory { object_id } = object {
+                if self.handles.object_reference_count(object) == 0 {
+                    self.transfer_memories.remove(&object_id);
+                }
+            }
+        }
+        Ok(objects)
+    }
+
     /// Resolve a thread handle and verify that its captured incarnation still
     /// matches the retained process thread record.
     pub fn resolve_thread_handle(&self, handle: GuestHandle) -> Result<u64, GuestProcessError> {
