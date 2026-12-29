@@ -3178,6 +3178,36 @@ mod transfer_memory_initialization_tests {
             ).result,
             NvResultCode::Success,
         );
+
+        // Even an already-reached fence cannot be paired with a nonzero
+        // unregistered event id.
+        let mut event_wait = [0u8; 16];
+        write_u32(&mut event_wait, 0, 0).unwrap();
+        write_u32(&mut event_wait, 4, 0).unwrap();
+        write_u32(&mut event_wait, 8, 50_000).unwrap();
+        write_u32(&mut event_wait, 12, 7).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT, &event_wait, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+
+        let event_id = 7u32;
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_REGISTER,
+                &event_id.to_le_bytes(), &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT, &event_wait, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, event_id), Some(true));
     }
 
     #[test]
