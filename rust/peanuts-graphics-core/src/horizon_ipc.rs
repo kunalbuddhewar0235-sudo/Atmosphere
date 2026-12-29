@@ -17,7 +17,7 @@
 //! and unsupported NvDrv device ioctls remain unsupported.
 //! Transfer-memory SVC 0x51/0x52 aliases are backed by shared Rust-owned pages.
 
-use crate::guest_handles::GuestHandleObject;
+use crate::guest_handles::{allocate_guest_kernel_object_id, GuestHandleObject};
 use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
 use crate::guest_memory::{GuestMemoryRegionIdentity, MemoryError, Permissions, PAGE_SIZE};
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
@@ -565,12 +565,12 @@ impl GuestIpcRuntime {
     }
 
     fn allocate_object_id(&mut self) -> Result<u64, HorizonIpcError> {
-        let id = self.next_object_id;
-        if id == 0 {
+        let next_local_id = self.next_object_id;
+        if next_local_id == 0 {
             return Err(HorizonIpcError::OutOfResource);
         }
-        self.next_object_id = id.checked_add(1).unwrap_or(0);
-        Ok(id)
+        self.next_object_id = next_local_id.checked_add(1).unwrap_or(0);
+        allocate_guest_kernel_object_id().ok_or(HorizonIpcError::OutOfResource)
     }
 
     fn insert_session(
