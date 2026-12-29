@@ -810,13 +810,13 @@ impl GuestIpcRuntime {
         mapping_count: &mut usize,
     ) -> Result<(), HorizonIpcError> {
         for buffer in request.send_buffers.iter_mut().take(request.send_count) {
-            prepare_one_map_alias_buffer(process, buffer, false, mappings, mapping_count)?;
+            Self::prepare_one_map_alias_buffer(process, buffer, false, mappings, mapping_count)?;
         }
         for buffer in request.receive_buffers.iter_mut().take(request.receive_count) {
-            prepare_one_map_alias_buffer(process, buffer, true, mappings, mapping_count)?;
+            Self::prepare_one_map_alias_buffer(process, buffer, true, mappings, mapping_count)?;
         }
         for buffer in request.exchange_buffers.iter_mut().take(request.exchange_count) {
-            prepare_one_map_alias_buffer(process, buffer, true, mappings, mapping_count)?;
+            Self::prepare_one_map_alias_buffer(process, buffer, true, mappings, mapping_count)?;
         }
         Ok(())
     }
@@ -931,7 +931,7 @@ impl GuestIpcRuntime {
 
         let prepare_result = match request.message_type {
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
-                prepare_map_alias_buffers(
+                Self::prepare_map_alias_buffers(
                     process, request, &mut alias_mappings, &mut alias_mapping_count,
                 ).and_then(|()| prepare_receive_list_pointer_buffers(process, request))
             }
@@ -961,7 +961,7 @@ impl GuestIpcRuntime {
         };
 
         if let Err(error) = prepare_result {
-            let cleanup_result = cleanup_map_alias_buffers(
+            let cleanup_result = Self::cleanup_map_alias_buffers(
                 process, &alias_mappings, &mut alias_mapping_count,
             );
             let complete_result = self.sessions.get_mut(session_index)
@@ -994,7 +994,7 @@ impl GuestIpcRuntime {
             _ => Err(HorizonIpcError::InvalidMessage),
         };
 
-        let cleanup_result = cleanup_map_alias_buffers(
+        let cleanup_result = Self::cleanup_map_alias_buffers(
             process, &alias_mappings, &mut alias_mapping_count,
         );
         let complete_result = self.sessions.get_mut(session_index)
@@ -3334,7 +3334,7 @@ mod copy_handle_descriptor_tests {
         let mut mappings =
             [GuestIpcMapAliasMapping::default(); MAXIMUM_IPC_MAP_ALIAS_DESCRIPTORS];
         let mut mapping_count = 0usize;
-        prepare_map_alias_buffers(&mut process, &mut request, &mut mappings, &mut mapping_count)
+        GuestIpcRuntime::prepare_map_alias_buffers(&mut process, &mut request, &mut mappings, &mut mapping_count)
             .unwrap();
         assert_eq!(mapping_count, 3);
 
@@ -3356,7 +3356,7 @@ mod copy_handle_descriptor_tests {
         process.address_space().unwrap().read(0x11_000, &mut received).unwrap();
         assert_eq!(&received, b"SYNC");
 
-        cleanup_map_alias_buffers(&mut process, &mappings, &mut mapping_count).unwrap();
+        GuestIpcRuntime::cleanup_map_alias_buffers(&mut process, &mappings, &mut mapping_count).unwrap();
         assert_eq!(mapping_count, 0);
         assert!(!process.address_space().unwrap().validate_read(send_alias, 4));
         let mut source = [0u8; 4];
