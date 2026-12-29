@@ -364,6 +364,19 @@ struct SmServiceHandleTransfer {
     object: SmServiceHandleTransferObject,
 }
 
+fn ipc_handle_service_ports_are_live(
+    transfers: &[SmServiceHandleTransfer],
+    entries: &[Option<SmRegisteredService>; MAXIMUM_REGISTERED_SERVICES],
+) -> bool {
+    transfers.iter().all(|transfer| match transfer.object {
+        SmServiceHandleTransferObject::ServicePort { port_object_id } => {
+            sm_service_port_is_live_in_entries(entries, port_object_id)
+        }
+        SmServiceHandleTransferObject::Event(_)
+        | SmServiceHandleTransferObject::Process(_) => true,
+    })
+}
+
 struct SmServiceMessage {
     sequence: u64,
     connection_id: u64,
@@ -2082,6 +2095,14 @@ impl GuestIpcRuntime {
             }) else {
                 return Err(GuestSyncSvcResult::InvalidState);
             };
+            let request_service_ports_live = registry.messages[message_slot]
+                .as_ref()
+                .is_some_and(|message| {
+                    ipc_handle_service_ports_are_live(
+                        &message.request_handle_transfers,
+                        &registry.entries,
+                    )
+                });
             let message = registry.messages[message_slot]
                 .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
             let mut server_request = message.request;
@@ -2090,7 +2111,7 @@ impl GuestIpcRuntime {
                 sync_runtime.as_deref_mut(),
                 &mut server_request,
                 &message.request_handle_transfers,
-                Some(&registry.entries),
+                request_service_ports_live,
             )?;
 
             // Allocate and initialize receiver-local guest buffers. Every
@@ -2650,13 +2671,17 @@ impl GuestIpcRuntime {
                         {
                             result = GuestSyncSvcResult::OutOfResource as u32;
                         } else {
+                            let reply_service_ports_live = ipc_handle_service_ports_are_live(
+                                &message.reply_handle_transfers,
+                                &registry.entries,
+                            );
                             let mut client_reply = reply;
                             let imported_reply_handles = match import_ipc_handle_transfers(
                                 process,
                                 sync_runtime.as_deref_mut(),
                                 &mut client_reply,
                                 &message.reply_handle_transfers,
-                                Some(&registry.entries),
+                                reply_service_ports_live,
                             ) {
                                 Ok(handles) => handles,
                                 Err(error) => {
@@ -5029,7 +5054,7 @@ mod copy_handle_descriptor_tests {
             Some(&mut worker_sync_runtime),
             &mut transfer_request,
             &transfers,
-            None,
+            true,
         ).unwrap();
         assert_eq!(imported_handles.len(), 1);
         let worker_port_handle = imported_handles[0];
@@ -6788,7 +6813,7 @@ fn import_ipc_handle_transfers(
     sync_runtime: Option<&mut GuestSyncRuntime>,
     request: &mut [u8; HIPC_MESSAGE_SIZE],
     transfers: &[SmServiceHandleTransfer],
-    service_entries: Option<&[Option<SmRegisteredService>; MAXIMUM_REGISTERED_SERVICES]>,
+    service_ports_live: bool,
 ) -> Result<Vec<u32>, GuestSyncSvcResult> {
     if transfers.is_empty() {
         return Ok(Vec::new());
@@ -6806,12 +6831,8 @@ fn import_ipc_handle_transfers(
             SmServiceHandleTransferObject::Process(process_wait) => runtime
                 .import_process_wait_handles(process, std::slice::from_ref(process_wait))
                 .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
-            SmServiceHandleTransferObject::ServicePort { port_object_id } => {
-                let is_live = service_entries.map_or_else(
-                    || sm_service_port_is_live(*port_object_id),
-                    |entries| sm_service_port_is_live_in_entries(entries, *port_object_id),
-                );
-                if !is_live {
+            SmServiceHandleTransferObject::ServicePort { port_object_id: _ } => {
+                if !service_ports_live {
                     Err(GuestSyncSvcResult::InvalidHandle)
                 } else {
                     process.insert_service_port_handle(*port_object_id)
