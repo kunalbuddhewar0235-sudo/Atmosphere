@@ -1249,6 +1249,14 @@ impl GuestIpcRuntime {
         }
         Self::close_sm_service_owner_connections(owner_process_id, owner_process_generation);
         self.session_leases.clear();
+        if let Some(memory) = process.address_space_mut() {
+            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                let _ = shared.unmap_all_from(memory);
+            }
+            for shared in &mut self.imported_shared_memories {
+                let _ = shared.unmap_all_from(memory);
+            }
+        }
         for owned in &mut self.owned_sm_services {
             if let Some(entry) = *owned {
                 let _ = process.close_handle(entry.handle);
@@ -1429,7 +1437,7 @@ impl GuestIpcRuntime {
         self.imported_shared_memories.retain(|shared| {
             process.handle_object_reference_count(
                 GuestHandleObject::SharedMemory { object_id: shared.object_id() },
-            ) != 0
+            ) != 0 || shared.has_mappings()
         });
     }
 
@@ -9456,7 +9464,18 @@ mod registered_service_request_reply_tests {
             &imported,
         );
         assert!(target_process.handle_object(target_handle).is_err());
+        assert_eq!(
+            target_runtime.imported_shared_memories.len(),
+            1,
+            "a mapped shared-memory object must outlive its final guest handle",
+        );
+        assert!(target_process.address_space().unwrap().region_count() > 0);
+
+        // Process-service teardown retires the address-space mapping and only
+        // then drops the kernel-owned shared-memory object.
+        target_runtime.release_process_services(&mut target_process);
         assert!(target_runtime.imported_shared_memories.is_empty());
+        assert_eq!(target_process.address_space().unwrap().region_count(), 0);
     }
 
     #[test]

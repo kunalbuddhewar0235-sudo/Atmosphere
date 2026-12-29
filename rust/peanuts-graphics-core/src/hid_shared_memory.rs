@@ -311,6 +311,24 @@ impl HidSharedMemory {
         Ok(())
     }
 
+    pub(crate) fn has_mappings(&self) -> bool {
+        self.mapped_count != 0
+    }
+
+    /// Retire every process mapping owned by this shared-memory object.
+    /// Process teardown uses this even when guest handles were already closed;
+    /// the address-space mapping itself keeps the object alive until this point.
+    pub(crate) fn unmap_all_from(
+        &mut self,
+        memory: &mut GuestMemory,
+    ) -> Result<(), HidSharedMemoryError> {
+        while self.mapped_count != 0 {
+            let address = self.mapped_bases[self.mapped_count - 1];
+            self.unmap_from(memory, address, HID_SHARED_MEMORY_SIZE)?;
+        }
+        Ok(())
+    }
+
     pub fn unmap_from(
         &mut self,
         memory: &mut GuestMemory,
