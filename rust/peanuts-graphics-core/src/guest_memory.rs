@@ -118,8 +118,9 @@ impl GuestMemorySharedRegion {
         pages.try_reserve_exact(page_count)
             .map_err(|_| MemoryError::AllocationFailure)?;
         for chunk in bytes.chunks_exact(PAGE_SIZE) {
-            let mut page = Box::new([0u8; PAGE_SIZE]);
+            let mut page = [0u8; PAGE_SIZE];
             page.copy_from_slice(chunk);
+            let page = try_clone_backing_page(&page)?;
             let slot = FallibleShared::try_new(RwLock::new(Some(page)))
                 .map_err(|_| MemoryError::AllocationFailure)?;
             pages.push(slot);
@@ -139,6 +140,24 @@ impl GuestMemorySharedRegion {
             && self.pages.iter().zip(&other.pages).all(|(left, right)| {
                 core::ptr::eq(FallibleShared::as_ptr(left), FallibleShared::as_ptr(right))
             })
+    }
+
+    pub(crate) fn write_all(&self, bytes: &[u8]) -> Result<(), MemoryError> {
+        if bytes.len() != self.size {
+            return Err(MemoryError::InvalidInput);
+        }
+        for (index, chunk) in bytes.chunks_exact(PAGE_SIZE).enumerate() {
+            let slot = self.pages.get(index).ok_or(MemoryError::MissingMapping)?;
+            let mut page = slot.write().unwrap_or_else(|error| error.into_inner());
+            if page.is_none() {
+                *page = Some(try_clone_backing_page(
+                    <&[u8; PAGE_SIZE]>::try_from(chunk).map_err(|_| MemoryError::InvalidInput)?,
+                )?);
+            } else if let Some(page) = page.as_mut() {
+                page.copy_from_slice(chunk);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn read_into(&self, offset: usize, output: &mut [u8]) -> Result<(), MemoryError> {
