@@ -2790,16 +2790,29 @@ mod transfer_memory_initialization_tests {
         assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 11), Some(true));
         assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 0), Some(true));
 
+        let completed_event_id = 12u32;
+        let completed_registration = completed_event_id.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_REGISTER,
+                &completed_registration, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
         let mut completed = [0u8; 16];
         write_u32(&mut completed, 0, 3).unwrap();
         write_u32(&mut completed, 4, 1).unwrap();
-        write_u32(&mut completed, 12, 12).unwrap();
+        write_u32(&mut completed, 12, completed_event_id).unwrap();
         let reached = manager.ioctl(
             ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT, &completed, &mut memory_api,
         );
         assert_eq!(reached.result, NvResultCode::Success);
-        assert_eq!(read_u32(&reached.output, 12), Ok(12));
-        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 12), None);
+        assert_eq!(read_u32(&reached.output, 12), Ok(completed_event_id));
+        assert_eq!(
+            manager.ctrl_user_event_state(ctrl_fd, completed_event_id),
+            Some(true),
+            "a supplied registered event is signaled when its threshold is already reached",
+        );
 
         let mut invalid = completed;
         write_u32(&mut invalid, 0,
