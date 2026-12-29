@@ -5805,6 +5805,26 @@ mod registered_service_request_reply_tests {
         );
         block_thread(&mut owner_process);
 
+        // Remap the same server virtual address after blocking. The generation
+        // check must reject writing into the new mapping under the stale wait.
+        owner_process.address_space_mut().unwrap().unmap(TEST_TLS_BASE).unwrap();
+        owner_process.address_space_mut().unwrap().map(
+            TEST_HANDLES_ARRAY,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        owner_process.address_space_mut().unwrap().map(
+            USER_IPC_BUFFER,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        owner_process.address_space_mut().unwrap().write(
+            TEST_HANDLES_ARRAY,
+            &server_handle.to_le_bytes(),
+        ).unwrap();
+
         write_descriptor_free_request(&mut client_process);
         let mut send = svc_context(1, [u64::from(client_handle), 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(
@@ -5819,15 +5839,35 @@ mod registered_service_request_reply_tests {
         );
         block_thread(&mut client_process);
 
-        let request_wakeup = owner_runtime.peek_ipc_completion(&mut owner_process).unwrap();
-        assert_eq!(request_wakeup.result, GuestSyncSvcResult::Success as u32);
-        assert_eq!(request_wakeup.handle_index, Some(0));
-        assert!(owner_runtime.acknowledge_ipc_completion(request_wakeup.sequence));
+        let stale_buffer_wakeup = owner_runtime.peek_ipc_completion(&mut owner_process).unwrap();
+        assert_eq!(stale_buffer_wakeup.result, GuestSyncSvcResult::InvalidPointer as u32);
+        assert_eq!(stale_buffer_wakeup.handle_index, Some(0));
+        assert!(owner_runtime.acknowledge_ipc_completion(stale_buffer_wakeup.sequence));
         resume_thread(
             &mut owner_process,
-            request_wakeup.result,
-            request_wakeup.handle_index,
+            stale_buffer_wakeup.result,
+            stale_buffer_wakeup.handle_index,
         );
+
+        // Reissue ReplyAndReceiveWithUserBuffer with the new mapping. The
+        // still-pending request is now delivered to the replacement region.
+        let mut retry_wait = svc_context(
+            1,
+            [0, USER_IPC_BUFFER, PAGE_SIZE as u64, TEST_HANDLES_ARRAY,
+                1, 0, u64::MAX, 0],
+        );
+        assert_eq!(
+            dispatch(
+                &mut owner_runtime,
+                &mut owner_process,
+                SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER,
+                &mut retry_wait,
+                &mut owner_sync,
+            ).disposition,
+            GuestSvcDisposition::Handled,
+        );
+        assert_eq!(retry_wait.x[0], GuestSyncSvcResult::Success as u32 as u64);
+        assert_eq!(retry_wait.x[1], 0);
 
         let mut server_request = [0u8; HIPC_MESSAGE_SIZE];
         owner_process.address_space().unwrap()
