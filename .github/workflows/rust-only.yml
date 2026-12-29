@@ -74,12 +74,12 @@ jobs:
         run: cargo install cargo-apk2 --version 1.7.0 --locked
       - name: Package Rust NativeActivity APK
         working-directory: rust/peanuts-android-shell
-        run: cargo apk2 build --target aarch64-linux-android --lib --release
+        run: cargo apk2 build --target aarch64-linux-android --lib
       - name: Verify APK contains only the Rust ARM64 application library
         shell: bash
         run: |
           set -euo pipefail
-          APK="$(find target/release/apk -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          APK="$(find target/debug/apk -maxdepth 1 -type f -name '*.apk' -print -quit)"
           test -n "$APK"
           python3 - "$APK" <<'PY'
           import sys
@@ -109,5 +109,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: peanuts-atmosphere-rust-beta-arm64
-          path: target/release/apk/*.apk
+          path: target/debug/apk/*.apk
           if-no-files-found: error
