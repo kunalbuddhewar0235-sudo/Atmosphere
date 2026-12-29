@@ -7727,6 +7727,16 @@ mod registered_service_request_reply_tests {
         request
     }
 
+    fn cmif_request(command_id: u32, payload: &[u8]) -> ParsedHipcMessage {
+        let mut request = sm_tipc_request(0, &[]);
+        request.message_type = HIPC_CMIF_REQUEST;
+        request.raw_len = CMIF_HEADER_SIZE + payload.len();
+        write_u32(&mut request.raw, 0, CMIF_SFCI);
+        write_u32(&mut request.raw, 8, command_id);
+        request.raw[CMIF_HEADER_SIZE..request.raw_len].copy_from_slice(payload);
+        request
+    }
+
     fn sm_register_tipc_payload(name: [u8; 8], max_sessions: u32, is_light: bool)
         -> [u8; 16] {
         let mut payload = [0u8; 16];
@@ -9385,6 +9395,140 @@ mod registered_service_request_reply_tests {
 
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
+    }
+
+    #[test]
+    fn hid_applet_resource_shared_memory_is_transferable_between_processes() {
+        let mut source_process = ready_process_for_shared_memory_transfer_tests(0xA488);
+        let mut target_process = ready_process_for_shared_memory_transfer_tests(0xA489);
+        let mut source_runtime = GuestIpcRuntime::new();
+        let mut target_runtime = GuestIpcRuntime::new();
+        let mut source_sync = GuestSyncRuntime::new();
+        let mut target_sync = GuestSyncRuntime::new();
+        let mut source_gpu_map = GuestGpuMemoryMap::new();
+        let mut target_gpu_map = GuestGpuMemoryMap::new();
+        let mut source_maxwell = MaxwellCommandProcessorState::new();
+        let mut target_maxwell = MaxwellCommandProcessorState::new();
+
+        let (_, hid_session_handle) = source_runtime.insert_session(
+            &mut source_process,
+            IpcServiceKind::Hid,
+        ).unwrap();
+        let hid_session_index = source_runtime.session_index_for_handle(
+            &source_process,
+            hid_session_handle,
+        ).unwrap();
+        let hid_reply = source_runtime.dispatch_cmif(
+            &mut source_process,
+            hid_session_index,
+            &cmif_request(0, &[0; 8]),
+            &mut source_sync,
+            &mut source_gpu_map,
+            &mut source_maxwell,
+        ).unwrap();
+        let (applet_resource_handle, move_applet_resource) =
+            hid_reply.output_handle.expect("CreateAppletResource must return a session");
+        assert!(!move_applet_resource);
+        let applet_resource_index = source_runtime.session_index_for_handle(
+            &source_process,
+            applet_resource_handle,
+        ).unwrap();
+        assert_eq!(
+            source_runtime.sessions[applet_resource_index].as_ref().unwrap().service,
+            IpcServiceKind::AppletResource,
+        );
+
+        let shared_memory_reply = source_runtime.dispatch_cmif(
+            &mut source_process,
+            applet_resource_index,
+            &cmif_request(0, &[0; 8]),
+            &mut source_sync,
+            &mut source_gpu_map,
+            &mut source_maxwell,
+        ).unwrap();
+        let (source_handle, move_shared_memory) =
+            shared_memory_reply.output_handle.expect("AppletResource must return HID shared memory");
+        assert!(move_shared_memory);
+        assert!(matches!(
+            source_process.handle_object(source_handle),
+            Ok(GuestHandleObject::SharedMemory { .. }),
+        ));
+
+        let transfers = capture_ipc_handle_values(
+            &source_runtime,
+            &source_process,
+            &source_sync,
+            &[source_handle],
+            &[],
+        ).unwrap();
+        let mut descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut descriptor, 4, 1 << 31);
+        write_u32(&mut descriptor, 8, 1 << 1);
+        write_u32(&mut descriptor, 12, source_handle);
+        let imported = import_ipc_handle_transfers(
+            &mut target_runtime,
+            &mut target_process,
+            Some(&mut target_sync),
+            &mut descriptor,
+            &transfers,
+            true,
+        ).unwrap();
+        let target_handle = imported[0];
+
+        let (object_id, backing) = source_runtime.export_shared_memory_handle(
+            &source_process,
+            source_handle,
+        ).unwrap();
+        let (target_object_id, target_backing) = target_runtime.export_shared_memory_handle(
+            &target_process,
+            target_handle,
+        ).unwrap();
+        assert_eq!(object_id, target_object_id);
+        assert!(backing.same_backing(&target_backing));
+
+        source_runtime.hid_shared_memory.as_mut().unwrap().map_into(
+            source_process.address_space_mut().unwrap(),
+            0x1_0000,
+            HID_SHARED_MEMORY_SIZE,
+            1,
+        ).unwrap();
+        target_runtime.imported_shared_memories.iter_mut()
+            .find(|shared| shared.object_id() == object_id).unwrap()
+            .map_into(
+                target_process.address_space_mut().unwrap(),
+                0x2_0000,
+                HID_SHARED_MEMORY_SIZE,
+                1,
+            ).unwrap();
+        backing.write_all(&vec![0x6B; HID_SHARED_MEMORY_SIZE]).unwrap();
+        let mut received = [0u8; 16];
+        target_process.address_space().unwrap()
+            .read(0x2_0000, &mut received).unwrap();
+        assert_eq!(received, [0x6B; 16]);
+
+        rollback_imported_ipc_handles(
+            &mut target_runtime,
+            &mut target_process,
+            Some(&mut target_sync),
+            &imported,
+        );
+        assert!(target_process.handle_object(target_handle).is_err());
+        target_runtime.imported_shared_memories.iter_mut()
+            .find(|shared| shared.object_id() == object_id).unwrap()
+            .unmap_from(
+                target_process.address_space_mut().unwrap(),
+                0x2_0000,
+                HID_SHARED_MEMORY_SIZE,
+            ).unwrap();
+        target_runtime.prune_orphaned_shared_memories(&target_process);
+        assert!(!target_runtime.imported_shared_memories.iter()
+            .any(|shared| shared.object_id() == object_id));
+
+        source_runtime.hid_shared_memory.as_mut().unwrap().unmap_from(
+            source_process.address_space_mut().unwrap(),
+            0x1_0000,
+            HID_SHARED_MEMORY_SIZE,
+        ).unwrap();
     }
 
     #[test]
