@@ -302,7 +302,7 @@ impl GuestSyncRuntime {
         if transfers.is_empty() {
             return Ok(Vec::new());
         }
-        if process.handle_count() > GUEST_HANDLE_TABLE_CAPACITY.saturating_sub(transfers.len()) {
+        if transfers.len() > GUEST_HANDLE_TABLE_CAPACITY.saturating_sub(process.handle_count()) {
             return Err(GuestSyncSvcResult::OutOfHandles);
         }
 
