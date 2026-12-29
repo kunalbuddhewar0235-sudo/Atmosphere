@@ -5738,7 +5738,9 @@ impl GuestIpcRuntime {
                 let command = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
                 let direction = (command >> 30) & 0x3;
                 let command_size = ((command >> 16) & 0x3FFF) as usize;
-                if command_size == 0 || command_size > MAXIMUM_NVDRV_IOCTL_BYTES {
+                if command_size > MAXIMUM_NVDRV_IOCTL_BYTES
+                    || (command_size == 0 && direction != 0)
+                {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
                 if request.pointer_count != 1 || request.send_count != 1
@@ -10497,6 +10499,52 @@ mod registered_service_request_reply_tests {
         process.address_space().unwrap()
             .read(OUTPUT_ADDRESS, &mut error_output).unwrap();
         assert!(error_output.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn nvhost_gpu_zero_argument_enable_disable_ioctls_cross_cmif() {
+        const PROCESS_ID: u64 = 0xA4F7;
+        let mut process = process_with_ipc_thread(PROCESS_ID);
+        let mut runtime = GuestIpcRuntime::new();
+        let gpu_fd = runtime.nvdrv.open(NvDrvDevice::NvHostGpu).unwrap();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+
+        for (command, expected_enabled) in [
+            (crate::nvdrv::NVGPU_IOCTL_CHANNEL_DISABLE, false),
+            (crate::nvdrv::NVGPU_IOCTL_CHANNEL_ENABLE, true),
+        ] {
+            let mut payload = [0u8; 12];
+            write_u32(&mut payload, 0, gpu_fd);
+            write_u32(&mut payload, 4, command);
+            write_u16(&mut payload, 8, 0);
+
+            let mut request = cmif_request(1, &payload);
+            request.pointer_count = 1;
+            request.pointer_buffers[0] = GuestIpcPointerBuffer::default();
+            request.send_count = 1;
+            request.send_buffers[0] = GuestIpcMappedBuffer::default();
+            request.receive_count = 1;
+            request.receive_static_count = 1;
+            request.receive_static_mode = 3;
+            request.receive_static_buffers[0] = GuestIpcReceiveStatic::default();
+
+            runtime.dispatch_nvdrv_cmif(
+                &mut process, &request, 1, &payload, &mut sync_runtime,
+                &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+                &mut output_handle,
+            ).unwrap();
+            assert_eq!(body_len, 4);
+            assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+            assert_eq!(
+                runtime.nvdrv.nvhost_gpu_diagnostics(gpu_fd).unwrap().channel_enabled,
+                expected_enabled,
+            );
+        }
     }
 
     #[test]
