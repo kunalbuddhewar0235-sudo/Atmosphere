@@ -1983,9 +1983,8 @@ impl GuestIpcRuntime {
         let Some(connection_slot) = registry.connections.iter().position(|entry| {
             entry.is_some_and(|connection| {
                 connection.connection_id == connection_id
-                    && connection.client_process_id == client_process_id
-                    && connection.client_process_generation == client_process_generation
                     && connection.client_session_object_id == session.object_id
+                    && sm_service_session_reference_count(connection_id, false) != 0
             })
         }) else {
             return Some(Err(GuestSyncSvcResult::InvalidHandle));
@@ -2046,11 +2045,13 @@ impl GuestIpcRuntime {
         if let Some(entry) = registry.connections[connection_slot].as_mut() {
             entry.pending_request_sequence = Some(sequence);
         }
+        drop(registry);
+        self.prune_orphaned_sessions(process);
         Some(Ok(()))
     }
 
     fn queue_registered_reply(
-        &self,
+        &mut self,
         process: &mut GuestProcessSession,
         reply_target_handle: u32,
         tls_address: u64,
@@ -2439,6 +2440,8 @@ impl GuestIpcRuntime {
         registry.connections[connection_slot]
             .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?
             .pending_reply_sequence = Some(sequence);
+        drop(registry);
+        self.prune_orphaned_sessions(process);
         Ok(())
     }
 
@@ -2467,7 +2470,9 @@ impl GuestIpcRuntime {
             };
             let connection = registry.connections[connection_slot]
                 .as_ref().copied().ok_or(GuestSyncSvcResult::InvalidHandle)?;
-            if !connection.client_open || !connection.server_open {
+            if !connection.client_open || !connection.server_open
+                || sm_service_session_reference_count(connection_id, true) == 0
+            {
                 return Ok(Some((index as u32, GuestSyncSvcResult::SessionClosed as u32)));
             }
             let Some(sequence) = connection.pending_request_sequence else {
