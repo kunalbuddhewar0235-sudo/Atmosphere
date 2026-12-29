@@ -2632,7 +2632,7 @@ mod copy_handle_descriptor_tests {
     fn sm_registry_process_teardown_removes_global_registration_and_port_handle() {
         let mut owner_process = ready_process_for_control_tests();
         let mut owner_runtime = GuestIpcRuntime::new();
-        let name = *b"teardown1";
+        let name = *b"teardwn1";
         let port_handle = owner_runtime.register_sm_service(
             &mut owner_process, name, 3, false,
         ).unwrap();
