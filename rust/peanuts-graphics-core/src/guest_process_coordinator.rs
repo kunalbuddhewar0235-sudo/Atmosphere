@@ -1814,6 +1814,9 @@ impl GuestProcessSessionCoordinator {
             record.maxwell_shader_contexts.clear();
             record.maxwell_command_processor.clear();
             record.gpu_memory_map.clear();
+            // Remove process-owned SM registrations and close their server-port
+            // handles before destroying the owner address space.
+            record.ipc_runtime.release_process_services(&mut record.session);
             record
                 .session
                 .release_address_space(process_id)
