@@ -50,6 +50,8 @@ pub const NVGPU_AS_IOCTL_ALLOC_AS_EX: u32 = 0x4028_4109;
 /// Switch GM20B /dev/nvhost-ctrl-gpu discovery ioctls.
 pub const NVHOST_CTRL_GPU_ZCULL_GET_CTX_SIZE: u32 = 0x8004_4701;
 pub const NVHOST_CTRL_GPU_ZCULL_GET_INFO: u32 = 0x8028_4702;
+pub const NVHOST_CTRL_GPU_GET_ACTIVE_SLOT_MASK: u32 = 0x8008_4714;
+pub const NVHOST_CTRL_GPU_PMU_GET_LOAD: u32 = 0x8004_4715;
 pub const NVHOST_CTRL_GPU_GET_CHARACTERISTICS: u32 = 0xC0B0_4705;
 pub const NVHOST_CTRL_GPU_GET_TPC_MASKS: u32 = 0xC018_4706;
 pub const GM20B_GPU_CHARACTERISTICS_SIZE: usize = 0xA0;
@@ -1962,22 +1964,33 @@ impl NvDrvManager {
     ) -> Result<Vec<u8>, NvDrvError> {
         match command {
             NVHOST_CTRL_GPU_ZCULL_GET_CTX_SIZE => {
-                require_len(input, 4)?;
-                let mut output = input.to_vec();
+                let mut output = ioctl_fixed_output(input, 4)?;
                 // Switchbrew documents the Tegra X1 GM20B result as one.
                 write_u32(&mut output, 0, 1)?;
                 Ok(output)
             }
             NVHOST_CTRL_GPU_ZCULL_GET_INFO => {
-                require_len(input, 40)?;
                 let values = [
                     0x20u32, 0x20, 0x400, 0x800, 0x20,
                     0x20, 0xC0, 0x20, 0x40, 0x10,
                 ];
-                let mut output = input.to_vec();
+                let mut output = ioctl_fixed_output(input, 40)?;
                 for (index, value) in values.into_iter().enumerate() {
                     write_u32(&mut output, index * 4, value)?;
                 }
+                Ok(output)
+            }
+            NVHOST_CTRL_GPU_GET_ACTIVE_SLOT_MASK => {
+                let mut output = ioctl_fixed_output(input, 8)?;
+                write_u32(&mut output, 0, 7)?;
+                write_u32(&mut output, 4, 1)?;
+                Ok(output)
+            }
+            NVHOST_CTRL_GPU_PMU_GET_LOAD => {
+                let mut output = ioctl_fixed_output(input, 4)?;
+                // Switch libnx/Yuzu compatibility reports a full load when
+                // no Tegra PMU load counter is available.
+                write_u32(&mut output, 0, 100)?;
                 Ok(output)
             }
             NVHOST_CTRL_GPU_GET_CHARACTERISTICS => {
@@ -2452,6 +2465,47 @@ mod transfer_memory_initialization_tests {
         let invalid = manager.ioctl(gpu_fd, invalid_command, &submit, &mut memory_api);
         assert_eq!(invalid.result, NvResultCode::BadValue);
         assert_eq!(manager.pending_gpu_submission_count(), 0);
+    }
+
+    #[test]
+    fn nvhost_ctrl_gpu_out_only_queries_accept_empty_input_and_return_fixed_structs() {
+        let mut manager = NvDrvManager::new();
+        let fd = manager.open(NvDrvDevice::NvHostCtrlGpu).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let zcull_context = manager.ioctl(
+            fd, NVHOST_CTRL_GPU_ZCULL_GET_CTX_SIZE, &[], &mut memory_api,
+        );
+        assert_eq!(zcull_context.result, NvResultCode::Success);
+        assert_eq!(zcull_context.output.len(), 4);
+        assert_eq!(read_u32(&zcull_context.output, 0), Ok(1));
+
+        let mut zcull_info = manager.ioctl(
+            fd, NVHOST_CTRL_GPU_ZCULL_GET_INFO, &[], &mut memory_api,
+        );
+        assert_eq!(zcull_info.result, NvResultCode::Success);
+        assert_eq!(zcull_info.output.len(), 40);
+        assert_eq!(read_u32(&zcull_info.output, 0), Ok(0x20));
+        assert_eq!(read_u32(&zcull_info.output, 36), Ok(0x10));
+
+        let active_slot = manager.ioctl(
+            fd, NVHOST_CTRL_GPU_GET_ACTIVE_SLOT_MASK, &[], &mut memory_api,
+        );
+        assert_eq!(active_slot.result, NvResultCode::Success);
+        assert_eq!(active_slot.output.len(), 8);
+        assert_eq!(read_u32(&active_slot.output, 0), Ok(7));
+        assert_eq!(read_u32(&active_slot.output, 4), Ok(1));
+
+        let pmu_load = manager.ioctl(
+            fd, NVHOST_CTRL_GPU_PMU_GET_LOAD, &[], &mut memory_api,
+        );
+        assert_eq!(pmu_load.result, NvResultCode::Success);
+        assert_eq!(read_u32(&pmu_load.output, 0), Ok(100));
+
+        assert_eq!(
+            manager.ioctl(fd, NVHOST_CTRL_GPU_GET_ACTIVE_SLOT_MASK, &[0; 4], &mut memory_api).result,
+            NvResultCode::BadValue,
+        );
     }
 
     #[test]
@@ -3044,6 +3098,8 @@ pub fn abi_self_check() -> bool {
         && NVGPU_AS_IOCTL_MAP_BUFFER == 0xC018_4104
         && NVHOST_CTRL_GPU_ZCULL_GET_CTX_SIZE == 0x8004_4701
         && NVHOST_CTRL_GPU_ZCULL_GET_INFO == 0x8028_4702
+        && NVHOST_CTRL_GPU_GET_ACTIVE_SLOT_MASK == 0x8008_4714
+        && NVHOST_CTRL_GPU_PMU_GET_LOAD == 0x8004_4715
         && NVHOST_CTRL_GPU_GET_CHARACTERISTICS == 0xC0B0_4705
         && NVHOST_CTRL_GPU_GET_TPC_MASKS == 0xC018_4706
         && GM20B_GPU_CHARACTERISTICS_SIZE == 0xA0
@@ -3073,6 +3129,18 @@ fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
     if alignment == 0 { return None; }
     let remainder = value % alignment;
     if remainder == 0 { Some(value) } else { value.checked_add(alignment - remainder) }
+}
+
+fn ioctl_fixed_output(input: &[u8], expected: usize) -> Result<Vec<u8>, NvDrvError> {
+    if input.is_empty() {
+        let mut output = Vec::new();
+        output.try_reserve_exact(expected).map_err(|_| NvDrvError::AllocationFailure)?;
+        output.resize(expected, 0);
+        Ok(output)
+    } else {
+        require_len(input, expected)?;
+        Ok(input.to_vec())
+    }
 }
 
 fn require_len(input: &[u8], expected: usize) -> Result<(), NvDrvError> {
