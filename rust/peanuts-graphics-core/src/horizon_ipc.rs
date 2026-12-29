@@ -1500,7 +1500,9 @@ impl GuestIpcRuntime {
                 }
                 if request.has_pid || request.copy_count != 0 || request.move_count != 0
                     || request.pointer_count != 0 || request.send_count != 0
-                    || request.receive_count != 0
+                    || request.receive_count != 0 || request.exchange_count != 0
+                    || request.receive_list_type != 0 || request.receive_list_offset != 0
+                    || request.receive_list_entry_count != 0
                 {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
