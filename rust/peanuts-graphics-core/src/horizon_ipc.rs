@@ -36,9 +36,9 @@ use crate::nvdrv::{
     MAX_NVHOST_GPFIFO_INLINE_BYTES,
 };
 use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
@@ -358,6 +358,10 @@ enum SmServiceHandleTransferObject {
     ServicePort { port_object_id: u64 },
     SharedMemory { object_id: u64, backing: GuestMemorySharedRegion },
     TransferMemory(GuestTransferMemoryTransfer),
+    Session {
+        session: IpcSession,
+        lease: SmServiceSessionLease,
+    },
 }
 
 struct SmServiceHandleTransfer {
@@ -379,7 +383,8 @@ fn ipc_handle_service_ports_are_live(
         | SmServiceHandleTransferObject::Process(_)
         | SmServiceHandleTransferObject::Thread(_)
         | SmServiceHandleTransferObject::SharedMemory { .. }
-        | SmServiceHandleTransferObject::TransferMemory(_) => true,
+        | SmServiceHandleTransferObject::TransferMemory(_)
+        | SmServiceHandleTransferObject::Session { .. } => true,
     })
 }
 
@@ -467,6 +472,152 @@ impl Default for SmServiceRegistry {
 }
 
 static SM_SERVICE_REGISTRY: OnceLock<Mutex<SmServiceRegistry>> = OnceLock::new();
+#[derive(Clone)]
+struct SmServiceSessionReferenceCounts {
+    client: Arc<AtomicUsize>,
+    server: Arc<AtomicUsize>,
+}
+
+static SM_SERVICE_SESSION_REFERENCES: OnceLock<
+    Mutex<HashMap<u64, SmServiceSessionReferenceCounts>>,
+> = OnceLock::new();
+
+fn sm_service_session_references_lock(
+) -> std::sync::MutexGuard<'static, HashMap<u64, SmServiceSessionReferenceCounts>> {
+    SM_SERVICE_SESSION_REFERENCES.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A handle-table-independent reference to a registered IPC endpoint. Copies
+/// acquire a new reference; moves retain a temporary message reference until
+/// the receiver has acquired its local endpoint lease or the message is dropped.
+#[derive(Debug)]
+struct SmServiceSessionLease {
+    object_id: u64,
+    connection_id: u64,
+    server_side: bool,
+    references: Arc<AtomicUsize>,
+}
+
+impl Clone for SmServiceSessionLease {
+    fn clone(&self) -> Self {
+        let incremented = self.references.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |current| current.checked_add(1).filter(|next| *next <= isize::MAX as usize),
+        );
+        if incremented.is_err() {
+            std::process::abort();
+        }
+        Self {
+            object_id: self.object_id,
+            connection_id: self.connection_id,
+            server_side: self.server_side,
+            references: Arc::clone(&self.references),
+        }
+    }
+}
+
+impl Drop for SmServiceSessionLease {
+    fn drop(&mut self) {
+        let previous = self.references.fetch_sub(1, Ordering::AcqRel);
+        if previous == 0 {
+            std::process::abort();
+        }
+    }
+}
+
+fn register_sm_service_session_references(connection_id: u64) -> bool {
+    if connection_id == 0 {
+        return false;
+    }
+    let mut references = sm_service_session_references_lock();
+    if references.contains_key(&connection_id)
+        || references.try_reserve(1).is_err()
+    {
+        return false;
+    }
+    references.insert(connection_id, SmServiceSessionReferenceCounts {
+        client: Arc::new(AtomicUsize::new(0)),
+        server: Arc::new(AtomicUsize::new(0)),
+    });
+    true
+}
+
+fn sm_service_session_reference_count(connection_id: u64, server_side: bool) -> usize {
+    if connection_id == 0 {
+        return 0;
+    }
+    let references = sm_service_session_references_lock();
+    references.get(&connection_id).map_or(0, |counts| {
+        let counter = if server_side { &counts.server } else { &counts.client };
+        counter.load(Ordering::Acquire)
+    })
+}
+
+fn create_sm_service_session_lease(
+    connection_id: u64,
+    object_id: u64,
+    server_side: bool,
+) -> Option<SmServiceSessionLease> {
+    if connection_id == 0 || object_id == 0 {
+        return None;
+    }
+    let counter = {
+        let references = sm_service_session_references_lock();
+        let counts = references.get(&connection_id)?;
+        Arc::clone(if server_side { &counts.server } else { &counts.client })
+    };
+    counter.fetch_update(
+        Ordering::AcqRel,
+        Ordering::Acquire,
+        |current| current.checked_add(1).filter(|next| *next <= isize::MAX as usize),
+    ).ok()?;
+    Some(SmServiceSessionLease {
+        object_id,
+        connection_id,
+        server_side,
+        references: counter,
+    })
+}
+
+fn take_initial_sm_service_session_lease(
+    connection_id: u64,
+    object_id: u64,
+    server_side: bool,
+) -> Option<SmServiceSessionLease> {
+    if connection_id == 0 || object_id == 0 {
+        return None;
+    }
+    let references = sm_service_session_references_lock();
+    let counts = references.get(&connection_id)?;
+    let counter = Arc::clone(if server_side { &counts.server } else { &counts.client });
+    if counter.load(Ordering::Acquire) != 1 {
+        return None;
+    }
+    Some(SmServiceSessionLease {
+        object_id,
+        connection_id,
+        server_side,
+        references: counter,
+    })
+}
+
+fn remove_sm_service_session_references(connection_id: u64) {
+    if connection_id == 0 {
+        return;
+    }
+    let mut references = sm_service_session_references_lock();
+    let removable = references.get(&connection_id).is_some_and(|counts| {
+        counts.client.load(Ordering::Acquire) == 0
+            && counts.server.load(Ordering::Acquire) == 0
+    });
+    if removable {
+        references.remove(&connection_id);
+    }
+}
+
 static NEXT_SM_SERVICE_PORT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SM_SERVICE_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -571,6 +722,8 @@ pub struct GuestIpcRuntime {
     /// Copy-handle alias retained by INvDrvServices::Initialize until NvDrv teardown.
     nvdrv_transfer_memory_handle: Option<u32>,
     hid_shared_memory: Option<HidSharedMemory>,
+    /// One reference-counted endpoint lease per local registered session.
+    session_leases: Vec<SmServiceSessionLease>,
     /// Shared-memory handles imported from other guest processes.
     imported_shared_memories: Vec<HidSharedMemory>,
     hid_shared_memory_object_id: u64,
@@ -600,6 +753,7 @@ impl GuestIpcRuntime {
             nvdrv: NvDrvManager::new(),
             nvdrv_transfer_memory_handle: None,
             hid_shared_memory: None,
+            session_leases: Vec::new(),
             imported_shared_memories: Vec::new(),
             hid_shared_memory_object_id: 0,
             touch_active: false,
