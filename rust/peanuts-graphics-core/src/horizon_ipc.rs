@@ -7807,11 +7807,11 @@ mod registered_service_request_reply_tests {
         write_u32(&mut response, 4, 2 << 10);
         // PointerData in a reply copies server bytes to ReceiveList index 0.
         write_u32(&mut response, 8, (19 << 16) | 0);
-        write_u32(
+        rewrite_hipc_pointer_address(
             &mut response,
-            12,
-            parsed.pointer_buffers[0].address as u32,
-        );
+            0,
+            parsed.pointer_buffers[0].address,
+        ).unwrap();
         owner_process.address_space_mut().unwrap()
             .write(USER_IPC_BUFFER, &response).unwrap();
 
