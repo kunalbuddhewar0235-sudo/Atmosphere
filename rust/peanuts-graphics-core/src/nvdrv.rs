@@ -92,6 +92,7 @@ pub enum NvResultCode {
     NotImplemented = 1,
     NotSupported = 2,
     NotInitialized = 3,
+    Timeout = 5,
     InsufficientMemory = 6,
     ReadOnlyAttribute = 7,
     InvalidState = 8,
@@ -1344,6 +1345,59 @@ impl NvHostCtrlDevice {
         Ok(input.to_vec())
     }
 
+    /// Legacy synchronous EVENT_WAIT. If the fence is already reached it
+    /// returns immediately. Otherwise it arms a kernel event slot and returns
+    /// NvResultCode::Timeout together with the allocated event id. The caller
+    /// can QueryEvent and wait on that handle; this preserves the kernel's
+    /// timeout hand-off without blocking the emulator's IPC executor thread.
+    fn wait_event(
+        &mut self,
+        input: &[u8],
+        syncpoints: &NvHostSyncpointTable,
+    ) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 16)?;
+        let syncpoint_id = read_u32(input, 0)?;
+        let threshold = read_u32(input, 4)?;
+        let _timeout_us = read_u32(input, 8)? as i32;
+        let requested_event_id = read_u32(input, 12)?;
+        NvHostSyncpointTable::validate_id(syncpoint_id)
+            .map_err(|_| NvDrvError::InvalidArgument)?;
+
+        let reached = syncpoints.is_reached(NvHostFence {
+            id: syncpoint_id,
+            value: threshold,
+        }).map_err(|_| NvDrvError::InvalidArgument)?;
+        let mut output = input.to_vec();
+        if reached {
+            return Ok(output);
+        }
+
+        if requested_event_id as usize >= MAX_NVHOST_USER_EVENTS {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        // EventWait uses zero as the allocate-an-event hint. If slot zero is
+        // already occupied by another registered client event, select a free
+        // slot rather than overwriting its registration.
+        let event_id = if requested_event_id == 0 {
+            self.user_events.iter().position(|event| !event.registered)
+                .ok_or(NvDrvError::AllocationFailure)? as u32
+        } else {
+            requested_event_id
+        };
+        let event = self.user_events.get_mut(event_id as usize)
+            .ok_or(NvDrvError::InvalidArgument)?;
+        *event = NvHostUserEvent {
+            registered: true,
+            signaled: false,
+            wait: Some(NvHostUserEventWait {
+                syncpoint_id,
+                threshold,
+            }),
+        };
+        write_u32(&mut output, 12, event_id)?;
+        Ok(output)
+    }
+
     fn wait_event_async(
         &mut self,
         input: &[u8],
@@ -1709,7 +1763,25 @@ impl NvDrvManager {
                 Self::ioctl_nvhost_ctrl_gpu(raw_command, input),
         };
         match result {
-            Ok(output) => NvDrvReply::success(output),
+            Ok(output) => {
+                let wait_timed_out = raw_command == NVHOST_IOCTL_CTRL_EVENT_WAIT
+                    && match &files[index] {
+                        NvDrvOpenFile::NvHostCtrl { device, .. } => {
+                            read_u32(&output, 12).ok()
+                                .and_then(|event_id| device.user_event_state(event_id))
+                                == Some(false)
+                        }
+                        _ => false,
+                    };
+                NvDrvReply {
+                    result: if wait_timed_out {
+                        NvResultCode::Timeout
+                    } else {
+                        NvResultCode::Success
+                    },
+                    output,
+                }
+            }
             Err(error) => NvDrvReply::failure(error.result()),
         }
     }
@@ -2006,6 +2078,7 @@ impl NvDrvManager {
             NVHOST_IOCTL_CTRL_EVENT_REGISTER => device.register_event(input),
             NVHOST_IOCTL_CTRL_EVENT_UNREGISTER => device.unregister_event(input),
             NVHOST_IOCTL_CTRL_EVENT_SIGNAL => device.signal_event(input),
+            NVHOST_IOCTL_CTRL_EVENT_WAIT => device.wait_event(input, syncpoints),
             NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC => device.wait_event_async(input, syncpoints),
             NVHOST_IOCTL_CTRL_EVENT_KILL => device.kill_events(input),
             NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL =>
@@ -2636,6 +2709,77 @@ mod transfer_memory_initialization_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_event_wait_returns_timeout_with_queryable_event_until_fence_completes() {
+        let mut manager = NvDrvManager::new();
+        let ctrl_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let mut wait = [0u8; 16];
+        write_u32(&mut wait, 0, 3).unwrap();
+        write_u32(&mut wait, 4, 2).unwrap();
+        write_u32(&mut wait, 8, u32::MAX).unwrap();
+        write_u32(&mut wait, 12, 11).unwrap();
+        let pending = manager.ioctl(
+            ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT, &wait, &mut memory_api,
+        );
+        assert_eq!(pending.result, NvResultCode::Timeout);
+        assert_eq!(pending.output.len(), 16);
+        assert_eq!(read_u32(&pending.output, 12), Ok(11));
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 11), Some(false));
+
+        // Event id zero is the legacy allocation hint. It must allocate a
+        // different free slot when another caller already owns its slot.
+        write_u32(&mut wait, 0, 4).unwrap();
+        write_u32(&mut wait, 4, 1).unwrap();
+        write_u32(&mut wait, 12, 0).unwrap();
+        let pending_auto = manager.ioctl(
+            ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT, &wait, &mut memory_api,
+        );
+        assert_eq!(pending_auto.result, NvResultCode::Timeout);
+        assert_eq!(read_u32(&pending_auto.output, 12), Ok(0));
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 0), Some(false));
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 11), Some(false));
+
+        manager.syncpoints.reserve_increment(3, 0x501).unwrap();
+        manager.syncpoints.reserve_increment(4, 0x502).unwrap();
+        assert_eq!(manager.syncpoint_read(3), Ok(0));
+        assert_eq!(manager.syncpoint_read_max(3), Ok(1));
+        assert_eq!(manager.complete_gpu_submission(0x501).unwrap(),
+            vec![NvHostFence { id: 3, value: 1 }]);
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 11), Some(false));
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 0), Some(false));
+        assert_eq!(manager.complete_gpu_submission(0x502).unwrap(),
+            vec![NvHostFence { id: 4, value: 1 }]);
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 11), Some(true));
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 0), Some(true));
+
+        let mut completed = [0u8; 16];
+        write_u32(&mut completed, 0, 3).unwrap();
+        write_u32(&mut completed, 4, 1).unwrap();
+        write_u32(&mut completed, 12, 12).unwrap();
+        let reached = manager.ioctl(
+            ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT, &completed, &mut memory_api,
+        );
+        assert_eq!(reached.result, NvResultCode::Success);
+        assert_eq!(read_u32(&reached.output, 12), Ok(12));
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 12), None);
+
+        let mut invalid = completed;
+        write_u32(&mut invalid, 0,
+            crate::nvhost_syncpoint::MAX_NVHOST_SYNCPOINTS as u32).unwrap();
+        assert_eq!(
+            manager.ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT, &invalid, &mut memory_api).result,
+            NvResultCode::BadValue,
+        );
+        write_u32(&mut invalid, 0, 3).unwrap();
+        write_u32(&mut invalid, 12, MAX_NVHOST_USER_EVENTS as u32).unwrap();
+        assert_eq!(
+            manager.ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT, &invalid, &mut memory_api).result,
+            NvResultCode::BadValue,
+        );
+    }
+
+    #[test]
     fn nvhost_ctrl_event_wait_async_signals_only_after_syncpoint_threshold() {
         let mut manager = NvDrvManager::new();
         let ctrl_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
@@ -2863,6 +3007,7 @@ pub fn abi_self_check() -> bool {
         && NVHOST_IOCTL_CTRL_EVENT_UNREGISTER == 0xC004_0020
         && NVHOST_IOCTL_CTRL_EVENT_SIGNAL == 0xC004_001C
         && NVHOST_IOCTL_CTRL_EVENT_KILL == 0x4008_0021
+        && NVHOST_IOCTL_CTRL_EVENT_WAIT == 0xC010_001D
         && NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC == 0xC010_001E
         && NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL == 0xC004_0022
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO == 0xC018_4808
