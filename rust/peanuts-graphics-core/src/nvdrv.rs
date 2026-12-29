@@ -1841,21 +1841,20 @@ impl NvDrvManager {
                 NvDrvOpenFile::NvMap { fd: existing } if *existing == nvmap_fd
             ))
         }).unwrap_or(false);
+        let channel_bound = self.files.iter().any(|file| matches!(file,
+            NvDrvOpenFile::NvHostAsGpu { device: as_device, .. }
+                if as_device.initialized && as_device.channel_fd == Some(fd as i32)
+        ));
         let (nvmap, files, syncpoints) = (&mut self.nvmap, &mut self.files, &mut self.syncpoints);
         let result = match &mut files[index] {
             NvDrvOpenFile::NvMap { .. } =>
                 Self::ioctl_nvmap(nvmap, raw_command, input, memory),
             NvDrvOpenFile::NvHostAsGpu { device, .. } =>
                 Self::ioctl_nvhost_as_gpu(nvmap, device, raw_command, input, memory),
-            NvDrvOpenFile::NvHostGpu { device, .. } => {
-                let channel_bound = files.iter().any(|file| matches!(file,
-                    NvDrvOpenFile::NvHostAsGpu { device: as_device, .. }
-                        if as_device.initialized && as_device.channel_fd == Some(fd as i32)
-                ));
+            NvDrvOpenFile::NvHostGpu { device, .. } =>
                 Self::ioctl_nvhost_gpu(
                     device, raw_command, input, nvmap_fd_is_open, channel_bound, syncpoints,
-                )
-            }
+                ),
             NvDrvOpenFile::NvHostCtrl { device, .. } =>
                 Self::ioctl_nvhost_ctrl(device, syncpoints, raw_command, input),
             NvDrvOpenFile::NvHostCtrlGpu { .. } =>
