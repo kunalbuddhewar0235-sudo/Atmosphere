@@ -19,7 +19,7 @@
 
 use crate::guest_handles::GuestHandleObject;
 use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
-use crate::guest_memory::{GuestMemoryRegionIdentity, MemoryError, PAGE_SIZE};
+use crate::guest_memory::{GuestMemoryRegionIdentity, MemoryError, Permissions, PAGE_SIZE};
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::guest_process::{GuestProcessError, GuestProcessSession};
 use crate::guest_sync_abi::GuestSyncSvcResult;
@@ -296,7 +296,28 @@ struct SmServiceConnection {
     server_open: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestIpcBufferDescriptorKind {
+    Pointer,
+    Send,
+    Receive,
+    Exchange,
+    ReceiveStatic,
+}
+
+struct SmServiceBufferTransfer {
+    kind: GuestIpcBufferDescriptorKind,
+    index: usize,
+    client_address: u64,
+    size: usize,
+    client_mapping_identity: GuestMemoryRegionIdentity,
+    initial_data: Vec<u8>,
+    output_data: Vec<u8>,
+    server_address: Option<u64>,
+    server_mapping_identity: Option<GuestMemoryRegionIdentity>,
+    server_mapping_size: Option<usize>,
+}
+
 struct SmServiceMessage {
     sequence: u64,
     connection_id: u64,
@@ -306,8 +327,10 @@ struct SmServiceMessage {
     client_thread_id: u64,
     client_thread_incarnation: u64,
     client_tls_address: u64,
+    client_tls_identity: GuestMemoryRegionIdentity,
     request: [u8; HIPC_MESSAGE_SIZE],
     reply: Option<[u8; HIPC_MESSAGE_SIZE]>,
+    buffer_transfers: Vec<SmServiceBufferTransfer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -368,7 +391,7 @@ impl Default for SmServiceRegistry {
         Self {
             entries: [None; MAXIMUM_REGISTERED_SERVICES],
             connections: [None; MAXIMUM_REGISTERED_CONNECTIONS],
-            messages: [None; MAXIMUM_PENDING_IPC_MESSAGES],
+            messages: std::array::from_fn(|_| None),
             next_message_sequence: 1,
         }
     }
