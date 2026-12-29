@@ -807,7 +807,7 @@ impl GuestIpcRuntime {
             connection.in_flight_request_sequence = None;
             connection.pending_reply_sequence = None;
             for message in &mut registry.messages {
-                if message.is_some_and(|message| message.connection_id == connection_id) {
+                if message.as_ref().is_some_and(|message| message.connection_id == connection_id) {
                     *message = None;
                 }
             }
@@ -834,7 +834,7 @@ impl GuestIpcRuntime {
                 let connection_id = connection.connection_id;
                 registry.connections[index] = None;
                 for message in &mut registry.messages {
-                    if message.is_some_and(|message| message.connection_id == connection_id) {
+                    if message.as_ref().is_some_and(|message| message.connection_id == connection_id) {
                         *message = None;
                     }
                 }
@@ -861,7 +861,7 @@ impl GuestIpcRuntime {
                 let connection_id = connection.connection_id;
                 registry.connections[index] = None;
                 for message in &mut registry.messages {
-                    if message.is_some_and(|message| message.connection_id == connection_id) {
+                    if message.as_ref().is_some_and(|message| message.connection_id == connection_id) {
                         *message = None;
                     }
                 }
