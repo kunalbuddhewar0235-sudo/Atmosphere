@@ -6316,15 +6316,18 @@ mod registered_service_request_reply_tests {
             [0, USER_IPC_BUFFER, PAGE_SIZE as u64, TEST_HANDLES_ARRAY,
                 1, 0, u64::MAX, 0],
         );
+        let wait_result = dispatch(
+            &mut owner_runtime,
+            &mut owner_process,
+            SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER,
+            &mut wait,
+            &mut owner_sync,
+        );
         assert_eq!(
-            dispatch(
-                &mut owner_runtime,
-                &mut owner_process,
-                SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER,
-                &mut wait,
-                &mut owner_sync,
-            ).disposition,
+            wait_result.disposition,
             GuestSvcDisposition::Blocked,
+            "initial ReplyAndReceiveWithUserBuffer returned {:#x}",
+            wait.x[0],
         );
         block_thread(&mut owner_process);
 
@@ -6437,15 +6440,18 @@ mod registered_service_request_reply_tests {
             [0, USER_IPC_BUFFER, PAGE_SIZE as u64, TEST_HANDLES_ARRAY,
                 1, u64::from(server_handle), u64::MAX, 0],
         );
+        let reply_result = dispatch(
+            &mut owner_runtime,
+            &mut owner_process,
+            SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER,
+            &mut reply_and_wait,
+            &mut owner_sync,
+        );
         assert_eq!(
-            dispatch(
-                &mut owner_runtime,
-                &mut owner_process,
-                SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER,
-                &mut reply_and_wait,
-                &mut owner_sync,
-            ).disposition,
+            reply_result.disposition,
             GuestSvcDisposition::Blocked,
+            "reply-and-receive returned {:#x}",
+            reply_and_wait.x[0],
         );
         block_thread(&mut owner_process);
 
