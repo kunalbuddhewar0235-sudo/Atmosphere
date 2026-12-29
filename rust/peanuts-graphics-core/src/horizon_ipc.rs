@@ -1651,7 +1651,7 @@ impl GuestIpcRuntime {
         // state before the queue becomes visible to the receiver. Other handle
         // object kinds are rejected by the event exporter.
         let request_handle_transfers = match capture_ipc_handle_transfers(
-            process, sync_runtime, &parsed,
+            self, process, sync_runtime, &parsed,
         ) {
             Ok(transfers) => transfers,
             Err(error) => return Some(Err(error)),
@@ -1847,6 +1847,7 @@ impl GuestIpcRuntime {
             }
         }
         let reply_handle_transfers = capture_ipc_handle_values(
+            self,
             process,
             sync_runtime,
             &copy_handles[..copy_count],
@@ -2184,6 +2185,7 @@ impl GuestIpcRuntime {
                 .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
             let mut server_request = message.request;
             let imported_handles = import_ipc_handle_transfers(
+                self,
                 process,
                 sync_runtime.as_deref_mut(),
                 &mut server_request,
@@ -2251,7 +2253,7 @@ impl GuestIpcRuntime {
             }
             if let Some(error) = stage_error {
                 if let Some(runtime) = sync_runtime.as_deref_mut() {
-                    rollback_imported_ipc_handles(process, runtime, &imported_handles);
+                    rollback_imported_ipc_handles(self, process, Some(runtime), &imported_handles);
                 }
                 return Err(error);
             }
@@ -2752,6 +2754,7 @@ impl GuestIpcRuntime {
                             );
                             let mut client_reply = reply;
                             let imported_reply_handles = match import_ipc_handle_transfers(
+                                self,
                                 process,
                                 sync_runtime.as_deref_mut(),
                                 &mut client_reply,
@@ -2845,8 +2848,9 @@ impl GuestIpcRuntime {
                                 if result != GuestSyncSvcResult::Success as u32 {
                                     if let Some(sync) = sync_runtime.as_deref_mut() {
                                         rollback_imported_ipc_handles(
+                                            self,
                                             process,
-                                            sync,
+                                            Some(sync),
                                             &imported_reply_handles,
                                         );
                                     }
@@ -6792,11 +6796,13 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 
 
 fn capture_ipc_handle_transfers(
+    ipc_runtime: &GuestIpcRuntime,
     process: &GuestProcessSession,
     sync_runtime: &GuestSyncRuntime,
     request: &ParsedHipcMessage,
 ) -> Result<Vec<SmServiceHandleTransfer>, GuestSyncSvcResult> {
     capture_ipc_handle_values(
+        ipc_runtime,
         process,
         sync_runtime,
         &request.copy_handles[..request.copy_count],
@@ -6805,6 +6811,7 @@ fn capture_ipc_handle_transfers(
 }
 
 fn capture_ipc_handle_values(
+    ipc_runtime: &GuestIpcRuntime,
     process: &GuestProcessSession,
     sync_runtime: &GuestSyncRuntime,
     copy_handles: &[u32],
@@ -6838,6 +6845,17 @@ fn capture_ipc_handle_values(
                     sync_runtime.export_thread_wait_handle(process, source_handle)?,
                 )
             }
+            GuestHandleObject::SharedMemory { .. } => {
+                let (object_id, backing) = ipc_runtime.export_shared_memory_handle(
+                    process, source_handle,
+                )?;
+                SmServiceHandleTransferObject::SharedMemory { object_id, backing }
+            }
+            GuestHandleObject::TransferMemory { .. } => {
+                let transfer = process.export_transfer_memory_handle(source_handle)
+                    .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
+                SmServiceHandleTransferObject::TransferMemory(transfer)
+            }
             GuestHandleObject::ServicePort { object_id } => {
                 if move_handle || !sm_service_port_is_live(object_id) {
                     return Err(GuestSyncSvcResult::InvalidHandle);
@@ -6846,8 +6864,7 @@ fn capture_ipc_handle_values(
                     port_object_id: object_id,
                 }
             }
-            // Objects without a cross-process backing/lifetime contract stay
-            // fail-closed; copying a numeric handle would not transfer them.
+            // Unmodeled service/kernel objects remain fail-closed.
             _ => return Err(GuestSyncSvcResult::InvalidHandle),
         };
         transfers.push(SmServiceHandleTransfer {
@@ -6874,23 +6891,35 @@ fn capture_ipc_handle_values(
 }
 
 fn rollback_imported_ipc_handles(
+    ipc_runtime: &mut GuestIpcRuntime,
     process: &mut GuestProcessSession,
-    runtime: &mut GuestSyncRuntime,
+    sync_runtime: Option<&mut GuestSyncRuntime>,
     handles: &[u32],
 ) {
+    let mut sync_runtime = sync_runtime;
     for handle in handles.iter().copied() {
         match process.handle_object(handle) {
-            Ok(GuestHandleObject::ServicePort { .. }) => {
-                let _ = process.close_handle(handle);
+            Ok(GuestHandleObject::Event { .. }
+                | GuestHandleObject::Process { .. }
+                | GuestHandleObject::Thread { .. }
+                | GuestHandleObject::ThreadWait { .. }) => {
+                if let Some(runtime) = sync_runtime.as_deref_mut() {
+                    let _ = runtime.close_handle(process, handle);
+                } else {
+                    let _ = process.close_handle(handle);
+                }
             }
-            _ => {
-                let _ = runtime.close_handle(process, handle);
+            Ok(_) | Err(_) => {
+                let _ = process.close_handle(handle);
             }
         }
     }
+    ipc_runtime.prune_orphaned_shared_memories(process);
+    ipc_runtime.prune_orphaned_sessions(process);
 }
 
 fn import_ipc_handle_transfers(
+    ipc_runtime: &mut GuestIpcRuntime,
     process: &mut GuestProcessSession,
     sync_runtime: Option<&mut GuestSyncRuntime>,
     request: &mut [u8; HIPC_MESSAGE_SIZE],
@@ -6900,22 +6929,38 @@ fn import_ipc_handle_transfers(
     if transfers.is_empty() {
         return Ok(Vec::new());
     }
-    let runtime = sync_runtime.ok_or(GuestSyncSvcResult::InvalidState)?;
+    let mut sync_runtime = sync_runtime;
     let mut imported = Vec::new();
     imported.try_reserve_exact(transfers.len())
         .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
 
     for transfer in transfers {
         let result = match &transfer.object {
-            SmServiceHandleTransferObject::Event(event) => runtime
-                .import_event_handles(process, std::slice::from_ref(event))
+            SmServiceHandleTransferObject::Event(event) => sync_runtime.as_deref_mut()
+                .ok_or(GuestSyncSvcResult::InvalidState)
+                .and_then(|runtime| runtime.import_event_handles(
+                    process, std::slice::from_ref(event),
+                ))
                 .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
-            SmServiceHandleTransferObject::Process(process_wait) => runtime
-                .import_process_wait_handles(process, std::slice::from_ref(process_wait))
+            SmServiceHandleTransferObject::Process(process_wait) => sync_runtime.as_deref_mut()
+                .ok_or(GuestSyncSvcResult::InvalidState)
+                .and_then(|runtime| runtime.import_process_wait_handles(
+                    process, std::slice::from_ref(process_wait),
+                ))
                 .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
-            SmServiceHandleTransferObject::Thread(thread_wait) => runtime
-                .import_thread_wait_handles(process, std::slice::from_ref(thread_wait))
+            SmServiceHandleTransferObject::Thread(thread_wait) => sync_runtime.as_deref_mut()
+                .ok_or(GuestSyncSvcResult::InvalidState)
+                .and_then(|runtime| runtime.import_thread_wait_handles(
+                    process, std::slice::from_ref(thread_wait),
+                ))
                 .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
+            SmServiceHandleTransferObject::SharedMemory { object_id, backing } => {
+                ipc_runtime.import_shared_memory_handle(process, *object_id, backing)
+            }
+            SmServiceHandleTransferObject::TransferMemory(transfer) => {
+                process.import_transfer_memory_handle(transfer)
+                    .map_err(|_| GuestSyncSvcResult::OutOfResource)
+            }
             SmServiceHandleTransferObject::ServicePort { port_object_id } => {
                 if !service_ports_live {
                     Err(GuestSyncSvcResult::InvalidHandle)
@@ -6928,7 +6973,9 @@ fn import_ipc_handle_transfers(
         let handle = match result {
             Ok(handle) => handle,
             Err(error) => {
-                rollback_imported_ipc_handles(process, runtime, &imported);
+                rollback_imported_ipc_handles(
+                    ipc_runtime, process, sync_runtime.as_deref_mut(), &imported,
+                );
                 return Err(error);
             }
         };
@@ -6936,7 +6983,9 @@ fn import_ipc_handle_transfers(
         if let Err(error) = rewrite_hipc_handle_descriptor(
             request, transfer.move_handle, transfer.handle_index, handle,
         ) {
-            rollback_imported_ipc_handles(process, runtime, &imported);
+            rollback_imported_ipc_handles(
+                ipc_runtime, process, sync_runtime.as_deref_mut(), &imported,
+            );
             return Err(error);
         }
     }
