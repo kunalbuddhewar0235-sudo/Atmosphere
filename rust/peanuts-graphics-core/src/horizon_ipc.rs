@@ -7464,6 +7464,7 @@ mod registered_service_request_reply_tests {
         let mut client_runtime = GuestIpcRuntime::new();
         let mut owner_sync = GuestSyncRuntime::new();
         let mut client_sync = GuestSyncRuntime::new();
+        let mut wait_target = process_with_ipc_thread(0xA413);
 
         let (_, owner_sm_handle) = owner_runtime.insert_session(
             &mut owner_process, IpcServiceKind::Sm,
@@ -7529,15 +7530,23 @@ mod registered_service_request_reply_tests {
             client_sync.create_event_pair(&mut client_process, false).unwrap();
         let client_write_object = client_process.handle_object(client_write_handle).unwrap();
         let client_read_object = client_process.handle_object(client_read_handle).unwrap();
+        let client_process_wait_handle = client_sync
+            .register_process_wait_handle(&mut client_process, &wait_target)
+            .unwrap();
+        let client_process_wait_object = client_process
+            .handle_object(client_process_wait_handle).unwrap();
         let mut request = [0u8; HIPC_MESSAGE_SIZE];
         write_u32(&mut request, 0, u32::from(HIPC_CMIF_REQUEST));
-        // Six raw words include the 8-byte CMIF alignment gap created by
-        // three handles, followed by a 16-byte CMIF payload.
+        // Six raw words include the CMIF alignment gap and 16-byte payload.
+        // Copy both an event endpoint and a process wait object; move the
+        // writable event endpoint. The process handle must keep its typed
+        // process-incarnation identity and shared wait state across runtimes.
         write_u32(&mut request, 4, 6 | (1 << 31));
-        write_u32(&mut request, 8, (2 << 1) | (1 << 5));
+        write_u32(&mut request, 8, (3 << 1) | (1 << 5));
         write_u32(&mut request, 12, client_read_handle);
         write_u32(&mut request, 16, client_read_handle);
-        write_u32(&mut request, 20, client_write_handle);
+        write_u32(&mut request, 20, client_process_wait_handle);
+        write_u32(&mut request, 24, client_write_handle);
         write_u32(&mut request, 32, CMIF_SFCI);
         write_u32(&mut request, 36, 0);
         write_u32(&mut request, 40, 0x1234);
@@ -7589,10 +7598,11 @@ mod registered_service_request_reply_tests {
         owner_process.address_space().unwrap()
             .read(TEST_IPC_BUFFER, &mut received_request).unwrap();
         let parsed = parse_hipc_request(TEST_IPC_BUFFER, &received_request).unwrap();
-        assert_eq!(parsed.copy_count, 2);
+        assert_eq!(parsed.copy_count, 3);
         assert_eq!(parsed.move_count, 1);
         let server_read_handle = parsed.copy_handles[0];
         let server_read_alias = parsed.copy_handles[1];
+        let server_process_wait_handle = parsed.copy_handles[2];
         let server_write_handle = parsed.move_handles[0];
         assert_eq!(
             owner_process.handle_object(server_read_handle),
@@ -7607,6 +7617,26 @@ mod registered_service_request_reply_tests {
             owner_process.handle_object(server_write_handle),
             Ok(client_write_object),
         );
+        assert_eq!(
+            owner_process.handle_object(server_process_wait_handle),
+            Ok(client_process_wait_object),
+        );
+        assert_eq!(owner_sync.is_signaled(&owner_process, server_process_wait_handle), Ok(false));
+        assert_eq!(client_sync.is_signaled(&client_process, client_process_wait_handle), Ok(false));
+
+        // The source and imported process handles share the same waitable
+        // kernel-object state even though each process has an independent
+        // GuestSyncRuntime and handle table.
+        wait_target.start_thread(1).unwrap();
+        assert!(owner_sync.notify_process_started(&owner_process, &wait_target));
+        assert!(client_sync.notify_process_started(&client_process, &wait_target));
+        assert_eq!(owner_sync.is_signaled(&owner_process, server_process_wait_handle), Ok(true));
+        assert_eq!(client_sync.is_signaled(&client_process, client_process_wait_handle), Ok(true));
+        assert_eq!(
+            owner_sync.reset_signal(&owner_process, server_process_wait_handle),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(client_sync.is_signaled(&client_process, client_process_wait_handle), Ok(false));
 
         assert_eq!(
             owner_sync.signal_event(&owner_process, server_write_handle),
