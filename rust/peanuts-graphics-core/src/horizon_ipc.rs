@@ -2404,16 +2404,21 @@ impl GuestIpcRuntime {
                                     &client_reply,
                                 ));
                                 let write_result = process.address_space_mut()
-                                    .ok_or(MemoryError::InvalidAddress)
-                                    .and_then(|memory| memory.write_batch_atomic(&copyback_writes));
-                                if let Err(error) = write_result {
-                                    result = match error {
-                                        MemoryError::AllocationFailure
-                                        | MemoryError::BackingBudgetExceeded => {
-                                            GuestSyncSvcResult::OutOfResource as u32
-                                        }
-                                        _ => GuestSyncSvcResult::InvalidPointer as u32,
-                                    };
+                                    .map(|memory| memory.write_batch_atomic(&copyback_writes));
+                                match write_result {
+                                    Some(Ok(())) => {}
+                                    Some(Err(MemoryError::AllocationFailure
+                                        | MemoryError::BackingBudgetExceeded)) => {
+                                        result = GuestSyncSvcResult::OutOfResource as u32;
+                                    }
+                                    Some(Err(_)) => {
+                                        result = GuestSyncSvcResult::InvalidPointer as u32;
+                                    }
+                                    None => {
+                                        result = GuestSyncSvcResult::InvalidState as u32;
+                                    }
+                                }
+                                if result != GuestSyncSvcResult::Success as u32 {
                                     if let Some(sync) = sync_runtime.as_deref_mut() {
                                         for handle in imported_reply_handles {
                                             let _ = sync.close_handle(process, handle);
@@ -6816,9 +6821,8 @@ mod registered_service_request_reply_tests {
         assert_eq!(get_result, RESULT_SUCCESS);
         let client_handle = client_handle.unwrap();
 
-        // Copy/move handle descriptors are not yet backed by a cross-process
-        // kernel-object transfer registry. Reject them before publishing a
-        // queued message, and leave the sender's original handles untouched.
+        // A numerically valid Event handle that is not owned by this sync
+        // runtime has no transferable endpoint metadata and must be rejected.
         let copy_handle = client_process.insert_event_handle(0xA4_0101).unwrap();
         let move_handle = client_process.insert_event_handle(0xA4_0102).unwrap();
         let client_session_index = client_runtime.session_index_for_handle(
@@ -6841,13 +6845,13 @@ mod registered_service_request_reply_tests {
                 &mut client_sync,
             );
             assert_eq!(rejected.disposition, GuestSvcDisposition::Handled);
-            assert_eq!(unsupported_send.x[0], GuestSyncSvcResult::InvalidState as u32 as u64);
+            assert_eq!(unsupported_send.x[0], GuestSyncSvcResult::InvalidHandle as u32 as u64);
             assert_eq!(
                 client_process.handle_object(handle),
                 Ok(GuestHandleObject::Event {
                     object_id: if move_descriptor { 0xA4_0102 } else { 0xA4_0101 },
                 }),
-                "unsupported descriptor must not consume or replace its source handle",
+                "unregistered event endpoints must not be consumed or aliased",
             );
             let registry = sm_service_registry_lock();
             assert!(!registry.messages.iter().flatten()
