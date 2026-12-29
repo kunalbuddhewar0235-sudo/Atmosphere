@@ -2533,11 +2533,28 @@ impl GuestIpcRuntime {
         if svc_number == SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER {
             return Some(self.reply_and_receive_with_user_buffer(process, thread_id, context));
         }
+
         if svc_number == SVC_SEND_SYNC_REQUEST {
-            if let Some(result) = self.queue_registered_sync_request(process, thread_id, context) {
+            let Some(message_buffer_address) = process.thread_local_region(thread_id)
+                .and_then(|address| address.checked_add(TLS_IPC_BUFFER_OFFSET))
+            else {
+                context.x[0] = GuestSyncSvcResult::InvalidState as u32 as u64;
+                return Some(GuestSvcResult {
+                    disposition: GuestSvcDisposition::Handled,
+                    svc_number,
+                });
+            };
+            if let Some(result) = self.queue_registered_sync_request(
+                process,
+                thread_id,
+                context.x[0],
+                message_buffer_address,
+                HIPC_MESSAGE_SIZE as u64,
+                false,
+            ) {
                 match result {
                     Ok(()) => {
-                        context.x[0] = GuestSyncSvcResult::Success as u64;
+                        context.x[0] = GuestSyncSvcResult::Success as u32 as u64;
                         return Some(GuestSvcResult {
                             disposition: GuestSvcDisposition::Blocked,
                             svc_number,
@@ -2553,10 +2570,67 @@ impl GuestIpcRuntime {
                 }
             }
         }
+
+        if svc_number == SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER {
+            if let Some(result) = self.queue_registered_sync_request(
+                process,
+                thread_id,
+                context.x[2],
+                context.x[0],
+                context.x[1],
+                true,
+            ) {
+                match result {
+                    Ok(()) => {
+                        context.x[0] = GuestSyncSvcResult::Success as u32 as u64;
+                        return Some(GuestSvcResult {
+                            disposition: GuestSvcDisposition::Blocked,
+                            svc_number,
+                        });
+                    }
+                    Err(code) => {
+                        context.x[0] = code as u32 as u64;
+                        return Some(GuestSvcResult {
+                            disposition: GuestSvcDisposition::Handled,
+                            svc_number,
+                        });
+                    }
+                }
+            }
+        }
+
         let result = match svc_number {
             SVC_CONNECT_TO_NAMED_PORT => self.connect_to_named_port(process, context),
-            SVC_SEND_SYNC_REQUEST => self.send_sync_request(
-                process, thread_id, context, sync_runtime, gpu_memory_map, maxwell,
+            SVC_SEND_SYNC_REQUEST => {
+                let Some(message_buffer_address) = process.thread_local_region(thread_id)
+                    .and_then(|address| address.checked_add(TLS_IPC_BUFFER_OFFSET))
+                else {
+                    context.x[0] = GuestSyncSvcResult::InvalidState as u32 as u64;
+                    return Some(GuestSvcResult {
+                        disposition: GuestSvcDisposition::Handled,
+                        svc_number,
+                    });
+                };
+                self.send_sync_request(
+                    process,
+                    context.x[0],
+                    message_buffer_address,
+                    HIPC_MESSAGE_SIZE as u64,
+                    false,
+                    sync_runtime,
+                    gpu_memory_map,
+                    maxwell,
+                )
+            }
+            SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER => self.send_sync_request(
+                process,
+                context.x[2],
+                context.x[0],
+                context.x[1],
+                true,
+                sync_runtime,
+                gpu_memory_map,
+                maxwell,
             ),
             SVC_ACCEPT_SESSION => self.accept_session(process, context),
             SVC_MAP_SHARED_MEMORY => self.map_shared_memory(process, context),
@@ -2801,29 +2875,46 @@ impl GuestIpcRuntime {
     fn send_sync_request(
         &mut self,
         process: &mut GuestProcessSession,
-        thread_id: u64,
-        context: &GuestSvcContext,
+        session_handle_raw: u64,
+        command_buffer_address: u64,
+        command_buffer_size_raw: u64,
+        user_buffer: bool,
         sync_runtime: &mut GuestSyncRuntime,
         gpu_memory_map: &mut GuestGpuMemoryMap,
         maxwell: &mut MaxwellCommandProcessorState,
     ) -> u32 {
-        let Ok(handle) = u32::try_from(context.x[0]) else {
+        let Ok(handle) = u32::try_from(session_handle_raw) else {
             return GuestSyncSvcResult::InvalidHandle as u32;
         };
         let session_index = match self.session_index_for_handle(process, handle) {
             Ok(index) => index,
             Err(_) => return GuestSyncSvcResult::InvalidHandle as u32,
         };
-        let Some(tls_address) = process.thread_local_region(thread_id) else {
+        let command_buffer_size = match usize::try_from(command_buffer_size_raw) {
+            Ok(size) => size,
+            Err(_) => return GuestSyncSvcResult::OutOfRange as u32,
+        };
+        if command_buffer_address == 0
+            || command_buffer_size_raw == 0
+            || command_buffer_size < HIPC_MESSAGE_SIZE
+            || command_buffer_address.checked_add(command_buffer_size_raw).is_none()
+            || (user_buffer && (
+                command_buffer_address % PAGE_SIZE as u64 != 0
+                    || command_buffer_size_raw % PAGE_SIZE as u64 != 0
+            ))
+        {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
+        let Some(memory) = process.address_space() else {
             return GuestSyncSvcResult::InvalidState as u32;
         };
-        let Some(command_buffer_address) = tls_address.checked_add(TLS_IPC_BUFFER_OFFSET) else {
+        if !memory.validate_read(command_buffer_address, command_buffer_size)
+            || !memory.validate_write(command_buffer_address, command_buffer_size)
+        {
             return GuestSyncSvcResult::InvalidPointer as u32;
-        };
+        }
         let mut request_bytes = [0u8; HIPC_MESSAGE_SIZE];
-        if process.address_space().is_none_or(|memory| {
-            memory.read(command_buffer_address, &mut request_bytes).is_err()
-        }) {
+        if memory.read(command_buffer_address, &mut request_bytes).is_err() {
             return GuestSyncSvcResult::InvalidPointer as u32;
         }
         let request = match parse_hipc_request(command_buffer_address, &request_bytes) {
