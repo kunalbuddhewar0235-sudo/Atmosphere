@@ -368,9 +368,9 @@ fn ipc_handle_service_ports_are_live(
     transfers: &[SmServiceHandleTransfer],
     entries: &[Option<SmRegisteredService>; MAXIMUM_REGISTERED_SERVICES],
 ) -> bool {
-    transfers.iter().all(|transfer| match transfer.object {
+    transfers.iter().all(|transfer| match &transfer.object {
         SmServiceHandleTransferObject::ServicePort { port_object_id } => {
-            sm_service_port_is_live_in_entries(entries, port_object_id)
+            sm_service_port_is_live_in_entries(entries, *port_object_id)
         }
         SmServiceHandleTransferObject::Event(_)
         | SmServiceHandleTransferObject::Process(_) => true,
