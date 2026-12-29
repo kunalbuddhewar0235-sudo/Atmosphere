@@ -5523,10 +5523,16 @@ impl GuestIpcRuntime {
         let device = self.nvdrv.device_for_fd(fd).ok_or(NvResultCode::InvalidState)?;
         let (kind, initially_signaled) = match device {
             NvDrvDevice::NvHostCtrl => {
-                if let Some(signaled) = self.nvdrv.ctrl_user_event_state(fd, event_id) {
+                let user_event_id = decode_nvhost_ctrl_user_event_id(event_id)
+                    .filter(|user_event_id| {
+                        self.nvdrv.ctrl_user_event_state(fd, *user_event_id).is_some()
+                    });
+                if let Some(user_event_id) = user_event_id {
+                    let signaled = self.nvdrv.ctrl_user_event_state(fd, user_event_id)
+                        .ok_or(NvResultCode::InvalidState)?;
                     (
                         NvDrvEventKind::UserEvent {
-                            event_id,
+                            event_id: user_event_id,
                             last_signaled: signaled,
                         },
                         signaled,
@@ -5727,6 +5733,7 @@ impl GuestIpcRuntime {
                             crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_REGISTER
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_UNREGISTER
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_SIGNAL
+                                | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_KILL
                         )
                     )
@@ -6087,6 +6094,7 @@ impl GuestIpcRuntime {
                             crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_REGISTER
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_UNREGISTER
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_SIGNAL
+                                | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC
                                 | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_KILL
                         )
                     )
@@ -8670,6 +8678,16 @@ fn nvdrv_request_has_no_buffers(request: &ParsedHipcMessage) -> bool {
         && request.exchange_count == 0
         && request.receive_static_mode == 0
         && request.receive_static_count == 0
+}
+
+fn decode_nvhost_ctrl_user_event_id(event_id: u32) -> Option<u32> {
+    if event_id < crate::nvhost_syncpoint::MAX_NVHOST_USER_EVENTS as u32 {
+        Some(event_id)
+    } else if event_id & !0x3F == 0x1000_0000 {
+        Some(event_id & 0x3F)
+    } else {
+        None
+    }
 }
 
 fn decode_nvhost_ctrl_event_syncpoint(event_id: u32) -> Option<u32> {
