@@ -112,6 +112,10 @@ pub struct GuestTransferMemoryInfo {
     /// Horizon MemoryPermission bits: read=1, write=2. Execute is never valid.
     pub(crate) permission: u32,
     pub(crate) region: GuestMemoryRegionIdentity,
+    /// Originating process incarnation. Only that process must still have the
+    /// original mapping; imported aliases use the pinned backing directly.
+    pub(crate) source_process_id: u64,
+    pub(crate) source_process_generation: u64,
 }
 
 /// Cross-process transfer snapshot. The backing holds shared sparse page slots,
@@ -642,6 +646,11 @@ impl GuestProcessSession {
         // the range. In particular libnx initializes nvdrv with Perm_None.
         let region = memory.mapped_region_identity(address, length)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        let source_process_id = self.address_space_owner_process_id;
+        let source_process_generation = self.process_object_generation();
+        if source_process_id == 0 || source_process_generation == 0 {
+            return Err(GuestProcessError::InvalidState);
+        }
         let backing = memory.export_shared_region(address, length, region)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let object_id = NEXT_GUEST_TRANSFER_MEMORY_ID
@@ -652,7 +661,10 @@ impl GuestProcessSession {
         if object_id == 0 {
             return Err(GuestProcessError::InvalidTransferMemory);
         }
-        let info = GuestTransferMemoryInfo { object_id, address, size, permission, region };
+        let info = GuestTransferMemoryInfo {
+            object_id, address, size, permission, region,
+            source_process_id, source_process_generation,
+        };
         self.transfer_memories.insert(object_id, info);
         self.transfer_memory_backings.insert(object_id, backing);
         match self.handles.insert(GuestHandleObject::TransferMemory { object_id }) {
@@ -684,6 +696,17 @@ impl GuestProcessSession {
         if backing.size() != length {
             return Err(GuestProcessError::InvalidTransferMemory);
         }
+        if self.address_space_owner_process_id == info.source_process_id
+            && self.process_object_generation() == info.source_process_generation
+        {
+            let memory = self.address_space.as_ref()
+                .ok_or(GuestProcessError::InvalidTransferMemory)?;
+            let current = memory.mapped_region_identity(info.address, length)
+                .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+            if current != info.region {
+                return Err(GuestProcessError::InvalidTransferMemory);
+            }
+        }
         Ok(info)
     }
 
@@ -707,6 +730,9 @@ impl GuestProcessSession {
             || transfer.info.size == 0
             || transfer.info.permission & !0x3 != 0
             || transfer.info.permission == 0x2
+            || transfer.info.source_process_id == 0
+            || transfer.info.source_process_generation == 0
+            || transfer.info.region.generation == 0
             || usize::try_from(transfer.info.size).ok() != Some(transfer.backing.size())
         {
             return Err(GuestProcessError::InvalidTransferMemory);
