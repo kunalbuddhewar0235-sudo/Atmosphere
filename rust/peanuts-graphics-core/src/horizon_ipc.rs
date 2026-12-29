@@ -4210,6 +4210,20 @@ impl GuestIpcRuntime {
             Ok(handle) if handle != 0 => handle,
             _ => return GuestSyncSvcResult::InvalidHandle as u32,
         };
+        self.close_typed_handle(process, handle, sync_runtime, gpu_memory_map, maxwell)
+    }
+
+    fn close_typed_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+        handle: u32,
+        sync_runtime: &mut GuestSyncRuntime,
+        gpu_memory_map: &mut GuestGpuMemoryMap,
+        maxwell: &mut MaxwellCommandProcessorState,
+    ) -> u32 {
+        if handle == 0 {
+            return GuestSyncSvcResult::InvalidHandle as u32;
+        }
         let object = match process.handle_object(handle) {
             Ok(object) => object,
             Err(_) => return GuestSyncSvcResult::InvalidHandle as u32,
@@ -4597,11 +4611,12 @@ impl GuestIpcRuntime {
             {
                 return GuestSyncSvcResult::InvalidState as u32;
             }
-            if process.close_handle(handle).is_err() {
-                return GuestSyncSvcResult::InvalidHandle as u32;
-            }
-            self.prune_orphaned_sessions(process);
-            return GuestSyncSvcResult::Success as u32;
+            // HIPC CloseSession and SVC CloseHandle must share the same typed
+            // teardown path. In particular, the final NvDrv session alias
+            // releases GPU/NvMap state and its retained Initialize memory.
+            return self.close_typed_handle(
+                process, handle, sync_runtime, gpu_memory_map, maxwell,
+            );
         }
         let reply = match request.message_type {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
@@ -6774,6 +6789,63 @@ mod copy_handle_descriptor_tests {
         // The copied receiver alias is now revoked even though its numeric handle remains.
         receiver_runtime.prune_orphaned_sessions(&mut worker);
         assert!(worker.handle_object(imported[0]).is_ok());
+    }
+
+    #[test]
+    fn hipc_close_session_retires_nvdrv_state_after_final_session_alias() {
+        let mut process = ready_process_for_shared_memory_transfer_tests(0xA4B3);
+        process.address_space_mut().unwrap()
+            .map(0x30_000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .unwrap();
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, session_handle) =
+            runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        let final_alias = process.duplicate_handle(session_handle).unwrap();
+        runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
+        assert_eq!(runtime.nvdrv_open_file_count(), 1);
+
+        let mut close_request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut close_request, 0, u32::from(HIPC_CMIF_CLOSE_SESSION));
+        process.address_space_mut().unwrap()
+            .write(0x30_000, &close_request)
+            .unwrap();
+        let mut sync = GuestSyncRuntime::new();
+        let mut gpu = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+
+        assert_eq!(
+            runtime.send_sync_request(
+                &mut process,
+                u64::from(session_handle),
+                0x30_000,
+                HIPC_MESSAGE_SIZE as u64,
+                false,
+                &mut sync,
+                &mut gpu,
+                &mut maxwell,
+            ),
+            GuestSyncSvcResult::Success as u32,
+        );
+        assert_eq!(runtime.nvdrv_open_file_count(), 1);
+        assert!(runtime.session_index_for_handle(&process, final_alias).is_ok());
+
+        assert_eq!(
+            runtime.send_sync_request(
+                &mut process,
+                u64::from(final_alias),
+                0x30_000,
+                HIPC_MESSAGE_SIZE as u64,
+                false,
+                &mut sync,
+                &mut gpu,
+                &mut maxwell,
+            ),
+            GuestSyncSvcResult::Success as u32,
+        );
+        assert_eq!(runtime.nvdrv_open_file_count(), 0);
+        assert!(process.handle_object(session_handle).is_err());
+        assert!(process.handle_object(final_alias).is_err());
+        assert!(runtime.sessions.iter().all(Option::is_none));
     }
 
     #[test]
