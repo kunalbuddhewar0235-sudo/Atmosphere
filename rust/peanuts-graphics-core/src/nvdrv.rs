@@ -66,6 +66,7 @@ pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2: u32 = 0xC020_481A;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX: u32 = 0xC010_4809;
 pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO: u32 = 0xC018_4808;
 pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
+pub const NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL: u32 = 0x4008_4812;
 pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
 pub const NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT: u32 = 0x4004_0007;
 pub const NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT: u32 = 0xC008_0002;
@@ -1065,6 +1066,7 @@ pub struct NvHostGpuDiagnostics {
     pub priority: u32,
     pub error_notifier_enabled: bool,
     pub user_data_address: u64,
+    pub disabled_event_ids: u64,
     pub gpfifo_capacity: usize,
     pub decoded_submission_count: u64,
     pub last_decode_report: Option<MaxwellCommandProcessorReport>,
@@ -1078,6 +1080,7 @@ struct NvHostGpuDevice {
     priority: u32,
     error_notifier_enabled: bool,
     user_data_address: u64,
+    disabled_event_ids: u64,
     gpfifo_capacity: usize,
     last_decode_report: Option<MaxwellCommandProcessorReport>,
     decoded_submission_count: u64,
@@ -1180,6 +1183,29 @@ impl NvHostGpuDevice {
         let mut output = input.to_vec();
         write_u64(&mut output, 8, 0)?;
         Ok(output)
+    }
+
+    fn event_id_control(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 8)?;
+        let command = read_u32(input, 0)?;
+        let event_id = read_u32(input, 4)?;
+        if event_id >= 64 {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        let bit = 1u64 << event_id;
+        match command {
+            0 => self.disabled_event_ids |= bit,
+            1 => self.disabled_event_ids &= !bit,
+            // CLEAR is executed by GuestIpcRuntime so QueryEvent kernel
+            // handles are cleared together with the channel's notification.
+            2 => {}
+            _ => return Err(NvDrvError::InvalidArgument),
+        }
+        Ok(input.to_vec())
+    }
+
+    fn event_id_enabled(&self, event_id: u32) -> bool {
+        event_id < 64 && (self.disabled_event_ids & (1u64 << event_id)) == 0
     }
 
     fn set_user_data(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
@@ -1709,6 +1735,22 @@ impl NvDrvManager {
 
     /// Return the device class for a live descriptor without exposing its
     /// mutable per-device state.
+    pub fn nvhost_gpu_event_id_enabled(&self, fd: u32, event_id: u32) -> Option<bool> {
+        self.files.iter().find_map(|file| match file {
+            NvDrvOpenFile::NvHostGpu { fd: existing, device } if *existing == fd =>
+                Some(device.event_id_enabled(event_id)),
+            _ => None,
+        })
+    }
+
+    pub fn nvhost_gpu_error_notifier_enabled(&self, fd: u32) -> Option<bool> {
+        self.files.iter().find_map(|file| match file {
+            NvDrvOpenFile::NvHostGpu { fd: existing, device } if *existing == fd =>
+                Some(device.error_notifier_enabled),
+            _ => None,
+        })
+    }
+
     pub fn ctrl_user_event_state(&self, fd: u32, event_id: u32) -> Option<bool> {
         self.files.iter().find_map(|file| match file {
             NvDrvOpenFile::NvHostCtrl { fd: existing, device } if *existing == fd =>
@@ -2080,6 +2122,7 @@ impl NvDrvManager {
             NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT => device.set_submit_timeout(input),
             NVGPU_IOCTL_CHANNEL_SET_PRIORITY => device.set_priority(input),
             NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER => device.set_error_notifier(input),
+            NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL => device.event_id_control(input),
             NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT => NvHostGpuDevice::get_syncpoint(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX => NvHostGpuDevice::alloc_object_context(input),
             NVGPU_IOCTL_CHANNEL_SET_USER_DATA => device.set_user_data(input),
@@ -2276,6 +2319,7 @@ impl NvDrvManager {
                     priority: device.priority,
                     error_notifier_enabled: device.error_notifier_enabled,
                     user_data_address: device.user_data_address,
+                    disabled_event_ids: device.disabled_event_ids,
                     gpfifo_capacity: device.gpfifo_capacity,
                     decoded_submission_count: device.decoded_submission_count,
                     last_decode_report: device.last_decode_report,
@@ -2932,7 +2976,56 @@ mod transfer_memory_initialization_tests {
         assert_eq!(error_notification.output.len(), 16);
         assert_eq!(&error_notification.output[14..16], &u16::MAX.to_le_bytes());
 
+        let mut event_control = [0u8; 8];
+        write_u32(&mut event_control, 0, 0).unwrap();
+        write_u32(&mut event_control, 4, 3).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
+                &event_control, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(manager.nvhost_gpu_event_id_enabled(gpu_fd, 3), Some(false));
+
+        write_u32(&mut event_control, 0, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
+                &event_control, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(manager.nvhost_gpu_event_id_enabled(gpu_fd, 3), Some(true));
+
+        write_u32(&mut event_control, 0, 2).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
+                &event_control, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        write_u32(&mut event_control, 0, 3).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
+                &event_control, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+        write_u32(&mut event_control, 0, 1).unwrap();
+        write_u32(&mut event_control, 4, 64).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
+                &event_control, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+
         let diagnostics = manager.nvhost_gpu_diagnostics(gpu_fd).unwrap();
+        assert_eq!(diagnostics.disabled_event_ids, 0);
         assert_eq!(diagnostics.submit_timeout, 0x1234_5678);
         assert_eq!(diagnostics.user_data_address, 0x1234_5678_9ABC_DEF0);
         assert!(!diagnostics.error_notifier_enabled);
@@ -3363,6 +3456,7 @@ pub fn abi_self_check() -> bool {
         && MAX_NV_GPU_MAPPINGS == 65_536
         && MAX_NVDRV_OPEN_FILES == 256
         && NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER == 0xC018_480C
+        && NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL == 0x4008_4812
         && NVGPU_IOCTL_CHANNEL_SET_PRIORITY == 0x4004_480D
         && NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT == 0x4004_0007
         && NVGPU_IOCTL_CHANNEL_SET_USER_DATA == 0x4008_4714
