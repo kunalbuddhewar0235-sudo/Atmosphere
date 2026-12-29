@@ -1248,6 +1248,13 @@ impl GuestSyncRuntime {
                         return GuestSyncSvcResult::InvalidHandle;
                     }
                 }
+                Ok(GuestHandleObject::Thread { thread_id, thread_incarnation }) => {
+                    if !process.thread(thread_id).is_some_and(|thread| {
+                        thread.incarnation == thread_incarnation
+                    }) {
+                        return GuestSyncSvcResult::InvalidHandle;
+                    }
+                }
                 Ok(GuestHandleObject::ThreadWait {
                     process_id, process_generation, thread_id, thread_incarnation,
                 }) => {
