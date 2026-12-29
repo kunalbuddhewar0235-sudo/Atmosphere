@@ -384,6 +384,10 @@ enum SmServiceHandleTransferObject {
         session: IpcSession,
         backing: Option<(u64, GuestMemorySharedRegion)>,
     },
+    /// A pristine NvDrv endpoint may move to a new process. Its manager is
+    /// intentionally recreated there only when the source has no open FDs,
+    /// initialization, retained transfer-memory handle or other NvDrv session.
+    BuiltinNvDrvSession(IpcSession),
 }
 
 struct SmServiceHandleTransfer {
@@ -409,7 +413,8 @@ fn ipc_handle_service_ports_are_live(
         | SmServiceHandleTransferObject::TransferMemory(_)
         | SmServiceHandleTransferObject::Session { .. }
         | SmServiceHandleTransferObject::AppletResourceSession { .. }
-        | SmServiceHandleTransferObject::BuiltinHidSession { .. } => true,
+        | SmServiceHandleTransferObject::BuiltinHidSession { .. }
+        | SmServiceHandleTransferObject::BuiltinNvDrvSession(_) => true,
     })
 }
 
@@ -1550,6 +1555,22 @@ impl GuestIpcRuntime {
         Ok(self.hid_shared_memory_object_id)
     }
 
+    fn hid_shared_memory_mut(
+        &mut self,
+        object_id: Option<u64>,
+    ) -> Option<&mut HidSharedMemory> {
+        let Some(object_id) = object_id else {
+            return self.hid_shared_memory.as_mut();
+        };
+        if self.hid_shared_memory.as_ref()
+            .is_some_and(|shared| shared.object_id() == object_id)
+        {
+            return self.hid_shared_memory.as_mut();
+        }
+        self.imported_shared_memories.iter_mut()
+            .find(|shared| shared.object_id() == object_id)
+    }
+
     fn insert_shared_memory_handle_for_object(
         &self,
         process: &mut GuestProcessSession,
@@ -1950,6 +1971,30 @@ impl GuestIpcRuntime {
             return Err(GuestSyncSvcResult::InvalidHandle);
         }
 
+        // NvDrv state is process-bound. Permit a move only for a sole,
+        // pristine service session so the receiver can create its own empty
+        // manager; never retarget open descriptors, GPU mappings or Initialize.
+        if session.service == IpcServiceKind::NvDrv {
+            let session_handle = GuestHandleObject::Session { object_id: session.object_id };
+            let nvdrv_session_count = self.sessions.iter().flatten()
+                .filter(|entry| entry.service == IpcServiceKind::NvDrv)
+                .count();
+            if !move_handle
+                || session.domain
+                || session.registered_service_port_object_id.is_some()
+                || session.registered_service_connection_id.is_some()
+                || session.registered_server_side
+                || process.handle_object_reference_count(session_handle) != 1
+                || nvdrv_session_count != 1
+                || self.nvdrv.open_file_count() != 0
+                || self.nvdrv.initialization().is_some()
+                || self.nvdrv_transfer_memory_handle.is_some()
+            {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            return Ok(SmServiceHandleTransferObject::BuiltinNvDrvSession(session));
+        }
+
         // HID is a built-in service. A domain session carries its complete
         // object-ID table; an AppletResource child in that table references the
         // exact shared HID backing pinned below.
@@ -2136,6 +2181,43 @@ impl GuestIpcRuntime {
         }
     }
 
+
+    fn import_builtin_nvdrv_session_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session: IpcSession,
+    ) -> Result<u32, GuestSyncSvcResult> {
+        if session.service != IpcServiceKind::NvDrv
+            || session.object_id == 0
+            || session.domain
+            || session.registered_service_port_object_id.is_some()
+            || session.registered_service_connection_id.is_some()
+            || session.registered_server_side
+            || self.sessions.iter().flatten()
+                .any(|existing| existing.service == IpcServiceKind::NvDrv)
+            || self.nvdrv.open_file_count() != 0
+            || self.nvdrv.initialization().is_some()
+            || self.nvdrv_transfer_memory_handle.is_some()
+        {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+        if process.address_space_owner_process_id() == 0
+            || process.process_object_generation() == 0
+        {
+            return Err(GuestSyncSvcResult::InvalidState);
+        }
+        if self.sessions.iter().all(Option::is_some) {
+            return Err(GuestSyncSvcResult::OutOfHandles);
+        }
+        let handle = process.insert_session_handle(session.object_id)
+            .map_err(|_| GuestSyncSvcResult::OutOfHandles)?;
+        let Some(slot) = self.sessions.iter().position(Option::is_none) else {
+            let _ = process.close_handle(handle);
+            return Err(GuestSyncSvcResult::OutOfHandles);
+        };
+        self.sessions[slot] = Some(session);
+        Ok(handle)
+    }
 
     fn import_builtin_hid_session_handle(
         &mut self,
@@ -4571,6 +4653,9 @@ impl GuestIpcRuntime {
             };
 
         let service = self.session_object_service(session_index, domain_object_id)?;
+        let hid_shared_memory_object_id = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .and_then(|session| session.applet_resource_shared_memory_object_id);
         // The current implemented service-command subset has no methods with
         // CMIF input Service parameters. Resolve and validate the references
         // above, then fail closed rather than silently dropping arguments.
@@ -4744,6 +4829,11 @@ impl GuestIpcRuntime {
                         output_domain_ids[0] = entry.add_domain_object(IpcServiceKind::AppletResource)?;
                         output_domain_count = 1;
                     } else {
+                        let shared_memory_object_id = self.ensure_hid_shared_memory()?;
+                        let root = self.sessions.get_mut(session_index)
+                            .and_then(Option::as_mut)
+                            .ok_or(HorizonIpcError::InvalidHandle)?;
+                        root.applet_resource_shared_memory_object_id = Some(shared_memory_object_id);
                         let (_, handle) = self.insert_applet_resource_session(process)?;
                         output_handle = Some((handle, false));
                     }
@@ -4754,7 +4844,7 @@ impl GuestIpcRuntime {
                         result = RESULT_NOT_SUPPORTED;
                     } else {
                         self.touch_active = true;
-                        if let Some(shared) = self.hid_shared_memory.as_mut() {
+                        if let Some(shared) = self.hid_shared_memory_mut(hid_shared_memory_object_id) {
                             shared.set_touch_active(true);
                         }
                     }
@@ -4826,7 +4916,7 @@ impl GuestIpcRuntime {
                                 if let Some(index) = selected_index {
                                     if self.npad_state_index != index {
                                         self.npad_state_index = index;
-                                        if let Some(shared) = self.hid_shared_memory.as_mut() {
+                                        if let Some(shared) = self.hid_shared_memory_mut(hid_shared_memory_object_id) {
                                             let _ = shared.set_npad_state_index(index);
                                         }
                                         self.signal_npad_style_update_events(process, sync_runtime);
@@ -4865,7 +4955,7 @@ impl GuestIpcRuntime {
                     if payload.len() >= 8 {
                         if !self.npad_active {
                             self.npad_active = true;
-                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                            if let Some(shared) = self.hid_shared_memory_mut(hid_shared_memory_object_id) {
                                 shared.set_npad_active(true);
                             }
                             self.signal_npad_style_update_events(process, sync_runtime);
@@ -4879,7 +4969,7 @@ impl GuestIpcRuntime {
                     if payload.len() >= 8 {
                         if self.npad_active {
                             self.npad_active = false;
-                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                            if let Some(shared) = self.hid_shared_memory_mut(hid_shared_memory_object_id) {
                                 shared.set_npad_active(false);
                             }
                             self.signal_npad_style_update_events(process, sync_runtime);
@@ -4893,7 +4983,7 @@ impl GuestIpcRuntime {
                     if payload.len() >= 16 {
                         if !self.npad_active {
                             self.npad_active = true;
-                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                            if let Some(shared) = self.hid_shared_memory_mut(hid_shared_memory_object_id) {
                                 shared.set_npad_active(true);
                             }
                             self.signal_npad_style_update_events(process, sync_runtime);
@@ -4931,7 +5021,7 @@ impl GuestIpcRuntime {
                         } else {
                             self.touch_width = width;
                             self.touch_height = height;
-                            if let Some(shared) = self.hid_shared_memory.as_mut() {
+                            if let Some(shared) = self.hid_shared_memory_mut(hid_shared_memory_object_id) {
                                 let _ = shared.set_touch_resolution(width, height);
                             }
                         }
@@ -7795,6 +7885,9 @@ fn import_ipc_handle_transfers(
             }
             SmServiceHandleTransferObject::BuiltinHidSession { session, backing } => {
                 ipc_runtime.import_builtin_hid_session_handle(process, *session, backing.clone())
+            }
+            SmServiceHandleTransferObject::BuiltinNvDrvSession(session) => {
+                ipc_runtime.import_builtin_nvdrv_session_handle(process, *session)
             }
             SmServiceHandleTransferObject::ServicePort { port_object_id } => {
                 if !service_ports_live {
@@ -10870,6 +10963,64 @@ mod registered_service_request_reply_tests {
         owner_runtime.release_process_services(&mut owner_process);
         worker_runtime.release_process_services(&mut worker_process);
         receiver_runtime.release_process_services(&mut receiver_process);
+    }
+
+    #[test]
+    fn pristine_nvdrv_session_moves_to_receiver_without_retargeting_live_driver_state() {
+        let mut source_process = ready_process_for_shared_memory_transfer_tests(0xA49D);
+        let mut target_process = ready_process_for_shared_memory_transfer_tests(0xA49E);
+        let mut source_runtime = GuestIpcRuntime::new();
+        let mut target_runtime = GuestIpcRuntime::new();
+        let source_sync = GuestSyncRuntime::new();
+        let mut target_sync = GuestSyncRuntime::new();
+
+        let (session_object_id, source_handle) =
+            source_runtime.insert_session(&mut source_process, IpcServiceKind::NvDrv).unwrap();
+        assert_eq!(source_runtime.nvdrv_open_file_count(), 0);
+        assert!(source_runtime.nvdrv.initialization().is_none());
+
+        assert!(matches!(
+            capture_ipc_handle_values(
+                &source_runtime, &source_process, &source_sync, &[source_handle], &[],
+            ),
+            Err(GuestSyncSvcResult::InvalidHandle),
+        ));
+        let transfers = capture_ipc_handle_values(
+            &source_runtime, &source_process, &source_sync, &[], &[source_handle],
+        ).unwrap();
+        assert!(matches!(
+            transfers.first().map(|transfer| &transfer.object),
+            Some(SmServiceHandleTransferObject::BuiltinNvDrvSession(_)),
+        ));
+
+        let mut descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut descriptor, 4, 1 << 31);
+        write_u32(&mut descriptor, 8, 1 << 5);
+        write_u32(&mut descriptor, 12, source_handle);
+        let imported = import_ipc_handle_transfers(
+            &mut target_runtime, &mut target_process, Some(&mut target_sync),
+            &mut descriptor, &transfers, true,
+        ).unwrap();
+        let target_handle = imported[0];
+        assert_eq!(
+            target_process.handle_object(target_handle),
+            Ok(GuestHandleObject::Session { object_id: session_object_id }),
+        );
+
+        source_process.close_handle(source_handle).unwrap();
+        source_runtime.prune_orphaned_sessions(&mut source_process);
+        assert!(source_process.handle_object(source_handle).is_err());
+        assert!(!source_runtime.sessions.iter().flatten()
+            .any(|session| session.object_id == session_object_id));
+        assert!(target_runtime.session_index_for_handle(
+            &target_process, target_handle,
+        ).is_ok());
+
+        // The receiver receives a fresh manager, not process-owned descriptors.
+        let fd = target_runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
+        assert_ne!(fd, 0);
+        assert_eq!(target_runtime.nvdrv_open_file_count(), 1);
+        assert_eq!(source_runtime.nvdrv_open_file_count(), 0);
     }
 
     #[test]
