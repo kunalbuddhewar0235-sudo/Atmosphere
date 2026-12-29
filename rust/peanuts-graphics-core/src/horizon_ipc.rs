@@ -10358,6 +10358,58 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_gpu_out_only_active_slot_ioctl_stages_empty_input_through_hipc() {
+        const PROCESS_ID: u64 = 0xA4F5;
+        const OUTPUT_ADDRESS: u64 = 0x97_000;
+
+        let mut process = process_with_ipc_thread(PROCESS_ID);
+        process.address_space_mut().unwrap()
+            .map(OUTPUT_ADDRESS, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let fd = runtime.nvdrv.open(NvDrvDevice::NvHostCtrlGpu).unwrap();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+
+        // GET_ACTIVE_SLOT_MASK is _IOR: the in/out argp input is empty, while
+        // its fixed 8-byte result is returned through the output descriptor.
+        let command = crate::nvdrv::NVHOST_CTRL_GPU_GET_ACTIVE_SLOT_MASK;
+        let mut payload = [0u8; 12];
+        write_u32(&mut payload, 0, fd);
+        write_u32(&mut payload, 4, command);
+        write_u16(&mut payload, 8, 8);
+
+        let mut request = cmif_request(1, &payload);
+        request.pointer_count = 1;
+        request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: 0, size: 0,
+        };
+        request.send_count = 1;
+        request.send_buffers[0] = GuestIpcMappedBuffer { address: 0, size: 0 };
+        request.receive_count = 1;
+        request.receive_static_count = 1;
+        request.receive_static_mode = 3;
+        request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: OUTPUT_ADDRESS, size: 8,
+        };
+
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &request, 1, &payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        let mut output = [0u8; 8];
+        process.address_space().unwrap().read(OUTPUT_ADDRESS, &mut output).unwrap();
+        assert_eq!(read_u32(&output, 0), Ok(7));
+        assert_eq!(read_u32(&output, 4), Ok(1));
+    }
+
+    #[test]
     fn nvhost_ctrl_gpu_characteristics_ioctl_stages_176_bytes_through_hipc() {
         const PROCESS_ID: u64 = 0xA4F3;
         const INPUT_ADDRESS: u64 = 0x92_000;
