@@ -2808,6 +2808,102 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
+    fn domain_input_object_ids_are_session_scoped_and_never_silently_ignored() {
+        let mut runtime = GuestIpcRuntime::new();
+        runtime.sessions[0] = Some(IpcSession::new(1, IpcServiceKind::Sm, 1).unwrap());
+        let object_id = {
+            let session = runtime.sessions[0].as_mut().unwrap();
+            session.domain = true;
+            session.add_domain_object(IpcServiceKind::Hid).unwrap()
+        };
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: DOMAIN_HEADER_SIZE + CMIF_HEADER_SIZE + 4,
+            raw_end_offset: DOMAIN_HEADER_SIZE + CMIF_HEADER_SIZE + 4,
+            has_pid: false,
+            process_id: None,
+            receive_list_type: 0,
+            receive_list_offset: 0,
+            receive_list_entries: [GuestIpcReceiveListEntry::default(); MAXIMUM_RECEIVE_LIST_ENTRIES],
+            receive_list_entry_count: 0,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
+        };
+        write_u32(
+            &mut request.raw,
+            0,
+            1 | (1 << 8) | ((CMIF_HEADER_SIZE as u32) << 16),
+        );
+        write_u32(&mut request.raw, 4, 1);
+        write_u32(&mut request.raw, DOMAIN_HEADER_SIZE, CMIF_SFCI);
+        write_u32(&mut request.raw, DOMAIN_HEADER_SIZE + 8, 0);
+        write_u32(
+            &mut request.raw,
+            DOMAIN_HEADER_SIZE + CMIF_HEADER_SIZE,
+            object_id,
+        );
+
+        let mut process = GuestProcessSession::new();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+
+        // The reference belongs to this domain and is valid, but no currently
+        // implemented method declares an IServiceObject input parameter.
+        // Keep rejecting it until a method-specific consumer is implemented.
+        assert!(matches!(
+            runtime.dispatch_cmif(
+                &mut process,
+                0,
+                &request,
+                &mut sync_runtime,
+                &mut gpu_memory_map,
+                &mut maxwell,
+            ),
+            Err(HorizonIpcError::UnsupportedMessage),
+        ));
+        assert_eq!(
+            runtime.sessions[0].unwrap().service_for_domain_object(object_id),
+            Some(IpcServiceKind::Hid),
+        );
+
+        // A stale or foreign object ID must fail validation before dispatch.
+        write_u32(
+            &mut request.raw,
+            DOMAIN_HEADER_SIZE + CMIF_HEADER_SIZE,
+            u32::MAX,
+        );
+        assert!(matches!(
+            runtime.dispatch_cmif(
+                &mut process,
+                0,
+                &request,
+                &mut sync_runtime,
+                &mut gpu_memory_map,
+                &mut maxwell,
+            ),
+            Err(HorizonIpcError::InvalidHandle),
+        ));
+        assert!(runtime.sessions[0].unwrap().domain);
+        assert_eq!(
+            runtime.sessions[0].unwrap().service_for_domain_object(object_id),
+            Some(IpcServiceKind::Hid),
+        );
+    }
+
+    #[test]
     fn domain_close_object_rejects_non_compact_or_handle_bearing_requests() {
         let mut runtime = GuestIpcRuntime::new();
         runtime.sessions[0] = Some(IpcSession::new(1, IpcServiceKind::Sm, 1).unwrap());
