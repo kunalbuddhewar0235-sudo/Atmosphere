@@ -817,7 +817,8 @@ impl NvHostAsGpuDevice {
     }
 
     /// Legacy Switch MAP_BUFFER maps the complete NvMap allocation. Its
-    /// 24-byte layout has two reserved words and an offset/alignment union.
+    /// 24-byte layout has one reserved word, an in/out page-size field, and
+    /// an offset/alignment union.
     /// Reuse the checked EX mapping path so both ioctl variants share mapping
     /// lifetime, bounds validation and rollback behavior.
     fn map_buffer<M: NvDrvMemoryApi>(
