@@ -10422,13 +10422,6 @@ mod registered_service_request_reply_tests {
         let mut source_sync = GuestSyncRuntime::new();
         let mut copy_sync = GuestSyncRuntime::new();
         let mut move_sync = GuestSyncRuntime::new();
-        let mut source_gpu_map = GuestGpuMemoryMap::new();
-        let mut copy_gpu_map = GuestGpuMemoryMap::new();
-        let mut move_gpu_map = GuestGpuMemoryMap::new();
-        let mut source_maxwell = MaxwellCommandProcessorState::new();
-        let mut copy_maxwell = MaxwellCommandProcessorState::new();
-        let mut move_maxwell = MaxwellCommandProcessorState::new();
-
         let (_, hid_session_handle) = source_runtime.insert_session(
             &mut source_process, IpcServiceKind::Hid,
         ).unwrap();
@@ -10676,9 +10669,32 @@ mod registered_service_request_reply_tests {
 
         // CopyFromCurrentDomain creates a detached AppletResource session that
         // still references the same HID shared-memory kernel object.
+        let mut control = ParsedHipcMessage {
+            message_type: HIPC_CMIF_CONTROL,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE + 4 + 8,
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
+        };
+        write_u32(&mut control.raw, 0, CMIF_SFCI);
+        write_u32(&mut control.raw, 8, 1); // CopyFromCurrentDomain.
+        write_u32(&mut control.raw, CMIF_HEADER_SIZE, domain_object_id);
         let copy_reply = copy_runtime.dispatch_control(
-            &mut copy_process, copied_handle, copied_index,
-            &control_request(1, Some(domain_object_id)),
+            &mut copy_process, copied_handle, copied_index, &control,
         ).unwrap();
         let (applet_handle, is_copy) = copy_reply.output_handle.unwrap();
         assert!(!is_copy);
