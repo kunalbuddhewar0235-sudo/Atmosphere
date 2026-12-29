@@ -4959,7 +4959,30 @@ impl GuestIpcRuntime {
         if address == 0 || address % PAGE_SIZE as u64 != 0 {
             return ((102 << 9) | 1) as u32;
         }
-        if size != HID_SHARED_MEMORY_SIZE || size % PAGE_SIZE != 0 {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return ((101 << 9) | 1) as u32;
+        }
+        if let Some(shared) = self.kernel_shared_memories.iter_mut()
+            .find(|shared| shared.object_id() == object_id)
+        {
+            if size != shared.size() {
+                return ((101 << 9) | 1) as u32;
+            }
+            let Some(memory) = process.address_space_mut() else {
+                return GuestSyncSvcResult::InvalidState as u32;
+            };
+            return match shared.map_into(memory, address, size, permission) {
+                Ok(()) => 0,
+                Err(KernelSharedMemoryError::InvalidPermission) => ((108 << 9) | 1) as u32,
+                Err(KernelSharedMemoryError::InvalidArgument) => ((101 << 9) | 1) as u32,
+                Err(KernelSharedMemoryError::InvalidMapping)
+                | Err(KernelSharedMemoryError::Memory(MemoryError::OverlappingMapping)) => {
+                    ((106 << 9) | 1) as u32
+                }
+                Err(_) => GuestSyncSvcResult::OutOfResource as u32,
+            };
+        }
+        if size != HID_SHARED_MEMORY_SIZE {
             return ((101 << 9) | 1) as u32;
         }
         let shared = match self.hid_shared_memory.as_mut()
@@ -5012,7 +5035,29 @@ impl GuestIpcRuntime {
         if address == 0 || address % PAGE_SIZE as u64 != 0 {
             return ((102 << 9) | 1) as u32;
         }
-        if size != HID_SHARED_MEMORY_SIZE || size % PAGE_SIZE != 0 {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return ((101 << 9) | 1) as u32;
+        }
+        if let Some(shared) = self.kernel_shared_memories.iter_mut()
+            .find(|shared| shared.object_id() == object_id)
+        {
+            if size != shared.size() {
+                return ((101 << 9) | 1) as u32;
+            }
+            let Some(memory) = process.address_space_mut() else {
+                return GuestSyncSvcResult::InvalidState as u32;
+            };
+            return match shared.unmap_from(memory, address, size) {
+                Ok(()) => 0,
+                Err(KernelSharedMemoryError::InvalidArgument) => ((101 << 9) | 1) as u32,
+                Err(KernelSharedMemoryError::InvalidMapping)
+                | Err(KernelSharedMemoryError::Memory(MemoryError::MissingMapping)) => {
+                    ((106 << 9) | 1) as u32
+                }
+                Err(_) => GuestSyncSvcResult::InvalidState as u32,
+            };
+        }
+        if size != HID_SHARED_MEMORY_SIZE {
             return ((101 << 9) | 1) as u32;
         }
         let shared = match self.hid_shared_memory.as_mut()
