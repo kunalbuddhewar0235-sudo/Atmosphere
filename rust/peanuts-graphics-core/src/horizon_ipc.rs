@@ -1862,24 +1862,17 @@ mod copy_handle_descriptor_tests {
             session.add_domain_object(IpcServiceKind::Hid).unwrap()
         };
 
-        let mut request = ParsedHipcMessage {
-            message_type: HIPC_CMIF_REQUEST,
-            raw: [0; HIPC_MESSAGE_SIZE],
-            raw_len: DOMAIN_HEADER_SIZE,
-            has_pid: false,
-            copy_handles: [0; MAXIMUM_COPY_HANDLES],
-            copy_count: 0,
-            move_handles: [0; MAXIMUM_MOVE_HANDLES],
-            move_count: 0,
-            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
-            pointer_count: 0,
-            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
-            send_count: 0,
-            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
-            receive_count: 0,
-        };
-        write_u32(&mut request.raw, 0, 2);
-        write_u32(&mut request.raw, 4, object_id);
+        let mut hipc_bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut hipc_bytes, 0, HIPC_CMIF_REQUEST as u32);
+        // Eight bytes of TLS-relative HIPC alignment padding plus the
+        // sixteen-byte domain CloseObject header.
+        write_u32(&mut hipc_bytes, 4, 6);
+        write_u32(&mut hipc_bytes, 16, 2);
+        write_u32(&mut hipc_bytes, 20, object_id);
+        let request = parse_hipc_request(0x1000, &hipc_bytes).unwrap();
+        assert_eq!(request.raw_len, DOMAIN_HEADER_SIZE);
+        assert_eq!(read_u32(&request.raw, 0), Some(2));
+        assert_eq!(read_u32(&request.raw, 4), Some(object_id));
 
         let mut process = GuestProcessSession::new();
         let mut sync_runtime = GuestSyncRuntime::new();
