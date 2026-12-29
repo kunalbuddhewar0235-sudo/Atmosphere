@@ -3395,9 +3395,15 @@ mod copy_handle_descriptor_tests {
         process.address_space().unwrap().read(0x31_000, &mut kept).unwrap();
         assert_eq!(&kept, b"KEEP");
 
+        process.address_space_mut().unwrap().write(0x30_010, b"MORE").unwrap();
         let mut message_tail = receive_list_request();
-        message_tail.pointer_count = 1;
+        message_tail.pointer_count = 2;
         message_tail.pointer_buffers[0] = short.pointer_buffers[0];
+        message_tail.pointer_buffers[1] = GuestIpcPointerBuffer {
+            address: 0x30_010,
+            index: 0,
+            size: 4,
+        };
         message_tail.receive_list_type = 1;
         message_tail.raw_end_offset = 0x21;
         let mut scratch = None;
@@ -3406,10 +3412,15 @@ mod copy_handle_descriptor_tests {
         ).unwrap();
         let workspace = scratch.unwrap();
         assert_eq!(message_tail.pointer_buffers[0].address, workspace.base + 0x30);
-        let mut tail_bytes = [0u8; 4];
+        assert_eq!(message_tail.pointer_buffers[1].address, workspace.base + 0x40);
+        let mut first_tail_bytes = [0u8; 4];
+        let mut second_tail_bytes = [0u8; 4];
         process.address_space().unwrap()
-            .read(workspace.base + 0x30, &mut tail_bytes).unwrap();
-        assert_eq!(&tail_bytes, b"DATA");
+            .read(workspace.base + 0x30, &mut first_tail_bytes).unwrap();
+        process.address_space().unwrap()
+            .read(workspace.base + 0x40, &mut second_tail_bytes).unwrap();
+        assert_eq!(&first_tail_bytes, b"DATA");
+        assert_eq!(&second_tail_bytes, b"MORE");
         GuestIpcRuntime::cleanup_receive_scratch_buffer(&mut process, &mut scratch).unwrap();
         assert_eq!(scratch, None);
 
