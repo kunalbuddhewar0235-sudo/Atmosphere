@@ -2802,7 +2802,7 @@ mod transfer_memory_initialization_tests {
         assert_eq!(zcull_context.output.len(), 4);
         assert_eq!(read_u32(&zcull_context.output, 0), Ok(1));
 
-        let mut zcull_info = manager.ioctl(
+        let zcull_info = manager.ioctl(
             fd, NVHOST_CTRL_GPU_ZCULL_GET_INFO, &[], &mut memory_api,
         );
         assert_eq!(zcull_info.result, NvResultCode::Success);
@@ -2824,7 +2824,7 @@ mod transfer_memory_initialization_tests {
         assert_eq!(pmu_load.result, NvResultCode::Success);
         assert_eq!(read_u32(&pmu_load.output, 0), Ok(100));
 
-        let mut gpu_time_input = [0u8; 16];
+        let gpu_time_input = [0u8; 16];
         let first_gpu_time = manager.ioctl(
             fd, NVHOST_CTRL_GPU_GET_GPU_TIME, &gpu_time_input, &mut memory_api,
         );
