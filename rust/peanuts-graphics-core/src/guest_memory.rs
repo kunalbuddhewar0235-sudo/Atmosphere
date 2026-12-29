@@ -7,6 +7,8 @@ use std::ptr::NonNull;
 use std::sync::{atomic::{fence, AtomicUsize, Ordering}, RwLock};
 
 pub const PAGE_SIZE: usize = 4096;
+const IPC_ALIAS_ARENA_START: u64 = 0x0000_0001_0000_0000;
+const IPC_ALIAS_ARENA_END: u64 = 0x0000_0002_0000_0000;
 type GuestBackingPage = Box<[u8; PAGE_SIZE]>;
 
 #[derive(Debug)]
@@ -620,6 +622,85 @@ impl GuestMemory {
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
+    }
+
+    fn find_free_ipc_temporary_address(&self, size: usize) -> Result<u64, MemoryError> {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let mut candidate = IPC_ALIAS_ARENA_START;
+        for (&base, region) in self.regions.range(..IPC_ALIAS_ARENA_END) {
+            if region.end <= candidate {
+                continue;
+            }
+            if base > candidate && base - candidate >= size64 {
+                break;
+            }
+            candidate = region.end;
+            let page = PAGE_SIZE as u64;
+            let remainder = candidate % page;
+            if remainder != 0 {
+                candidate = candidate.checked_add(page - remainder)
+                    .ok_or(MemoryError::AddressOverflow)?;
+            }
+        }
+        let end = candidate.checked_add(size64)
+            .ok_or(MemoryError::AddressOverflow)?;
+        if candidate < IPC_ALIAS_ARENA_START || end > IPC_ALIAS_ARENA_END {
+            return Err(MemoryError::BudgetExceeded);
+        }
+        Ok(candidate)
+    }
+
+    /// Allocate an independent receiver message-buffer workspace for IPC
+    /// ToMessageBuffer pointer transfers.
+    pub fn map_ipc_scratch_buffer_auto(
+        &mut self,
+    ) -> Result<(u64, GuestMemoryRegionIdentity), MemoryError> {
+        let base = self.find_free_ipc_temporary_address(PAGE_SIZE)?;
+        self.map(base, PAGE_SIZE, Permissions::READ_WRITE, None)?;
+        let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+        Ok((base, GuestMemoryRegionIdentity { base, generation: region.mapping_generation }))
+    }
+
+    /// Reclaim only the scratch page identified at allocation time.
+    pub fn unmap_ipc_scratch_buffer(
+        &mut self,
+        base: u64,
+        expected: GuestMemoryRegionIdentity,
+    ) -> Result<(), MemoryError> {
+        let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+        if expected.base != base
+            || region.mapping_generation != expected.generation
+            || region.size != PAGE_SIZE
+            || region.shared_alias
+            || region.thread_local_page
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        self.unmap(base)
+    }
+
+    /// Allocate a temporary IPC alias in a dedicated, collision-checked
+    /// virtual-address band. The alias shares the source's backing page slots;
+    /// callers must unmap it with unmap_transfer_memory_alias after dispatch.
+    pub fn map_transfer_memory_alias_auto(
+        &mut self,
+        source: u64,
+        size: usize,
+        permissions: Permissions,
+        expected_source: GuestMemoryRegionIdentity,
+    ) -> Result<(u64, GuestMemoryRegionIdentity), MemoryError> {
+        if size == 0
+            || source % PAGE_SIZE as u64 != 0
+            || size % PAGE_SIZE != 0
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let candidate = self.find_free_ipc_temporary_address(size)?;
+        let identity = self.map_transfer_memory_alias(candidate, source, size, permissions, expected_source)?;
+        Ok((candidate, identity))
     }
 
     /// Apply Horizon SVC 0x03 memory-attribute changes to page-aligned
@@ -1741,6 +1822,45 @@ impl GuestMemory {
         Ok(revision)
     }
 
+    /// Atomically publish a set of non-overlapping guest-memory writes.
+    ///
+    /// Every destination is permission-checked and all required backing pages
+    /// are reserved before any guest byte is changed. This is intended for IPC
+    /// buffer transfer, where a failure must not leave only part of a request
+    /// copied into receiver memory.
+    pub fn write_batch(&mut self, writes: &[(u64, &[u8])]) -> Result<(), MemoryError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+
+        let mut total_input_len = 0usize;
+        for (_, bytes) in writes {
+            if bytes.is_empty() {
+                return Err(MemoryError::InvalidInput);
+            }
+            total_input_len = total_input_len.checked_add(bytes.len())
+                .ok_or(MemoryError::AllocationFailure)?;
+        }
+
+        let mut input = Vec::new();
+        input.try_reserve_exact(total_input_len)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let mut spans = Vec::<(u64, usize, usize)>::new();
+
+        // Build and validate the complete destination set before calling the
+        // staged writer. A bad later range therefore cannot publish an earlier
+        // range, even when the writes target separate guest mappings.
+        for (address, bytes) in writes {
+            let next_spans = self.range_regions(*address, bytes.len(), false, true, false)?;
+            spans.try_reserve(next_spans.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            spans.extend(next_spans);
+            input.extend_from_slice(bytes);
+        }
+
+        self.write_spans(spans, &input)
+    }
+
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         if let Some((base, region_offset)) =
             self.single_span_region(address, input.len(), false, true, false)?
@@ -2356,6 +2476,60 @@ mod tests {
     }
 
     #[test]
+    fn batch_write_validates_every_destination_before_publishing_any_bytes() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            Some(&[0x11, 0x22, 0x33, 0x44]),
+        ).unwrap();
+
+        assert_eq!(
+            memory.write_batch(&[
+                (0x1000, &[0xAA][..]),
+                (0x3000, &[0xBB][..]),
+            ]),
+            Err(MemoryError::MissingMapping),
+        );
+
+        let mut observed = [0u8; 4];
+        memory.read(0x1000, &mut observed).unwrap();
+        assert_eq!(observed, [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn batch_write_backing_budget_failure_does_not_partially_publish() {
+        let page = PAGE_SIZE as u64;
+        let mut memory = GuestMemory::new(page * 2).unwrap();
+        memory.map(
+            0x4000,
+            PAGE_SIZE * 2,
+            Permissions::READ_WRITE,
+            Some(&[0x5A, 0x6B, 0x7C, 0x8D]),
+        ).unwrap();
+        assert_eq!(memory.committed_bytes(), page);
+        memory.set_backing_budget_limit(page);
+
+        assert_eq!(
+            memory.write_batch(&[
+                (0x4000, &[0xAA][..]),
+                (0x5000, &[0xBB][..]),
+            ]),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+
+        let mut first = [0u8; 4];
+        let mut second = [0xFFu8; 4];
+        memory.read(0x4000, &mut first).unwrap();
+        memory.read(0x5000, &mut second).unwrap();
+        assert_eq!(first, [0x5A, 0x6B, 0x7C, 0x8D]);
+        assert_eq!(second, [0; 4]);
+        assert_eq!(memory.committed_bytes(), page);
+    }
+
+    #[test]
     fn backing_budget_failure_does_not_partially_write() {
         let mut memory = GuestMemory::new(4096).unwrap();
         memory.map(0x1000, 4, Permissions::READ_WRITE, Some(&[1, 2, 3, 4])).unwrap();
@@ -2540,6 +2714,86 @@ mod tests {
         assert_eq!(result, Err(MemoryError::AllocationFailure));
         assert_eq!(source[0], 0x5a);
         assert_eq!(source[PAGE_SIZE - 1], 0x5a);
+    }
+
+    #[test]
+    fn automatic_ipc_aliases_share_pages_respect_permissions_and_reclaim_address_space() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        memory.map(
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            Some(b"DATA"),
+        ).unwrap();
+        // Reserve the first candidate page to prove the allocator skips
+        // existing guest mappings instead of assuming this band is empty.
+        memory.map(
+            IPC_ALIAS_ARENA_START,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        let source_identity = memory.region_identity(0x1000, PAGE_SIZE).unwrap();
+
+        let (read_alias, _) = memory.map_transfer_memory_alias_auto(
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ,
+            source_identity,
+        ).unwrap();
+        assert_eq!(read_alias, IPC_ALIAS_ARENA_START + PAGE_SIZE as u64);
+        let mut bytes = [0u8; 4];
+        memory.read(read_alias, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"DATA");
+        assert_eq!(
+            memory.write(read_alias, b"FAIL"),
+            Err(MemoryError::PermissionDenied),
+        );
+
+        let (write_alias, _) = memory.map_transfer_memory_alias_auto(
+            0x1000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            source_identity,
+        ).unwrap();
+        assert_eq!(write_alias, read_alias + PAGE_SIZE as u64);
+        memory.write(write_alias, b"SYNC").unwrap();
+        memory.read(0x1000, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"SYNC");
+
+        memory.unmap_transfer_memory_alias(write_alias, PAGE_SIZE).unwrap();
+        memory.unmap_transfer_memory_alias(read_alias, PAGE_SIZE).unwrap();
+        assert_eq!(memory.mapped_bytes(), (PAGE_SIZE * 2) as u64);
+        assert_eq!(
+            memory.read(read_alias, &mut bytes),
+            Err(MemoryError::MissingMapping),
+        );
+    }
+
+    #[test]
+    fn automatic_ipc_scratch_buffers_are_identity_checked_and_reclaimed() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        let (first, first_identity) = memory.map_ipc_scratch_buffer_auto().unwrap();
+        let (second, second_identity) = memory.map_ipc_scratch_buffer_auto().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(second, first + PAGE_SIZE as u64);
+
+        memory.write(first + 0x30, b"PTR!").unwrap();
+        let mut observed = [0u8; 4];
+        memory.read(first + 0x30, &mut observed).unwrap();
+        assert_eq!(&observed, b"PTR!");
+
+        memory.unmap_ipc_scratch_buffer(first, first_identity).unwrap();
+        let (reused, reused_identity) = memory.map_ipc_scratch_buffer_auto().unwrap();
+        assert_eq!(reused, first);
+        assert_ne!(reused_identity.generation, first_identity.generation);
+        assert_eq!(
+            memory.unmap_ipc_scratch_buffer(reused, first_identity),
+            Err(MemoryError::StaleMappingIdentity),
+        );
+        memory.unmap_ipc_scratch_buffer(second, second_identity).unwrap();
+        memory.unmap_ipc_scratch_buffer(reused, reused_identity).unwrap();
+        assert_eq!(memory.mapped_bytes(), 0);
     }
 
     #[test]
