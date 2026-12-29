@@ -6075,19 +6075,81 @@ impl GuestIpcRuntime {
                 if let Some(buffer) = output_buffer {
                     validate_nvdrv_output_buffer(process, buffer, command_size)?;
                 }
-                if extra_output.is_some() {
-                    write_u32(body, 0, NvResultCode::NotSupported as u32);
-                    *body_len = 4;
-                    return Ok(());
-                }
-                let reply = {
+
+                let device = self.nvdrv.device_for_fd(fd);
+                let is_ctrl_gpu = device == Some(NvDrvDevice::NvHostCtrlGpu);
+                let mut inline_reply = Vec::new();
+                let reply = if is_ctrl_gpu
+                    && command == crate::nvdrv::NVHOST_CTRL_GPU_GET_CHARACTERISTICS
+                {
+                    // Ioctl3 splits the 16-byte argp structure from the 160-byte
+                    // GM20B characteristics structure returned through inline_output.
+                    if command_size != 16 || input.len() != 16
+                        || extra_output.is_none_or(|buffer| buffer.size != 160)
+                    {
+                        NvDrvReply {
+                            result: NvResultCode::InvalidSize,
+                            output: Vec::new(),
+                        }
+                    } else {
+                        let mut combined = Vec::new();
+                        combined.try_reserve_exact(176)
+                            .map_err(|_| HorizonIpcError::OutOfResource)?;
+                        combined.extend_from_slice(&input);
+                        combined.resize(176, 0);
+                        let mut memory = ProcessNvDrvMemoryApi::new(
+                            process, gpu_memory_map, maxwell,
+                        );
+                        let mut raw = self.nvdrv.ioctl(fd, command, &combined, &mut memory);
+                        if raw.result == NvResultCode::Success && raw.output.len() == 176 {
+                            inline_reply.try_reserve_exact(160)
+                                .map_err(|_| HorizonIpcError::OutOfResource)?;
+                            inline_reply.extend_from_slice(&raw.output[16..176]);
+                            raw.output.truncate(16);
+                        } else if raw.result == NvResultCode::Success {
+                            raw = NvDrvReply {
+                                result: NvResultCode::InvalidSize,
+                                output: Vec::new(),
+                            };
+                        }
+                        raw
+                    }
+                } else if is_ctrl_gpu
+                    && command == crate::nvdrv::NVHOST_CTRL_GPU_GET_TPC_MASKS
+                {
+                    let mut memory = ProcessNvDrvMemoryApi::new(
+                        process, gpu_memory_map, maxwell,
+                    );
+                    let mut raw = self.nvdrv.ioctl(fd, command, &input, &mut memory);
+                    if raw.result == NvResultCode::Success {
+                        if let Some(buffer) = extra_output {
+                            if buffer.size != 4 || raw.output.len() != 24 {
+                                raw = NvDrvReply {
+                                    result: NvResultCode::InvalidSize,
+                                    output: Vec::new(),
+                                };
+                            } else {
+                                inline_reply.try_reserve_exact(4)
+                                    .map_err(|_| HorizonIpcError::OutOfResource)?;
+                                inline_reply.extend_from_slice(&raw.output[16..20]);
+                            }
+                        }
+                    }
+                    raw
+                } else if extra_output.is_some() {
+                    NvDrvReply {
+                        result: NvResultCode::NotSupported,
+                        output: Vec::new(),
+                    }
+                } else {
                     let mut memory = ProcessNvDrvMemoryApi::new(
                         process, gpu_memory_map, maxwell,
                     );
                     self.nvdrv.ioctl(fd, command, &input, &mut memory)
                 };
+
                 if reply.result == NvResultCode::Success
-                    && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostCtrl)
+                    && device == Some(NvDrvDevice::NvHostCtrl)
                     && (
                         command == crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_INCR
                         || matches!(
@@ -6103,16 +6165,26 @@ impl GuestIpcRuntime {
                     self.refresh_nvdrv_events(process, sync_runtime);
                 } else if matches!(
                     reply.result, NvResultCode::IoctlFailed | NvResultCode::ResourceError,
-                ) && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostGpu) {
+                ) && device == Some(NvDrvDevice::NvHostGpu) {
                     self.signal_nvdrv_gpu_error_events(process, sync_runtime, fd);
                 }
+
                 if let Some(buffer) = output_buffer {
                     if reply.result == NvResultCode::Success {
                         if reply.output.len() != command_size {
                             write_u32(body, 0, NvResultCode::InvalidSize as u32);
                         } else {
                             write_nvdrv_output(process, buffer, &reply.output)?;
-                            write_u32(body, 0, NvResultCode::Success as u32);
+                            if let Some(extra_buffer) = extra_output {
+                                if inline_reply.is_empty() {
+                                    write_u32(body, 0, NvResultCode::InvalidSize as u32);
+                                } else {
+                                    write_nvdrv_output(process, extra_buffer, &inline_reply)?;
+                                    write_u32(body, 0, NvResultCode::Success as u32);
+                                }
+                            } else {
+                                write_u32(body, 0, NvResultCode::Success as u32);
+                            }
                         }
                     } else {
                         write_u32(body, 0, reply.result as u32);
