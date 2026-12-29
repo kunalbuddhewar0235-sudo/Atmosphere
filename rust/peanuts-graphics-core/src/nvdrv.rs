@@ -2006,15 +2006,19 @@ impl NvDrvManager {
                 let size = read_u32(input, 0)?;
                 let padding = read_u32(input, 4)?;
                 let address = read_u64(input, 8)?;
-                if size == 0 || size > 8 || padding != 0 || address == 0 {
+                if size > 8 || padding != 0 {
                     return Err(NvDrvError::InvalidArgument);
                 }
-                if size < 4 {
+                if size != 0 && size < 4 {
                     return Err(NvDrvError::InvalidSize);
                 }
+                // The user pointer is not dereferenced on Switch. Ioctl3
+                // returns the first mask through inline_output; legacy Ioctl1
+                // receives it in the trailing tcp_mask field.
+                let _ignored_buffer_address = address;
                 let mut output = input.to_vec();
                 output[16..24].fill(0);
-                write_u32(&mut output, 16, GM20B_GPU_TPC_MASKS)?;
+                write_u32(&mut output, 16, if size == 0 { 0 } else { GM20B_GPU_TPC_MASKS })?;
                 Ok(output)
             }
             _ => Err(NvDrvError::Unsupported),
