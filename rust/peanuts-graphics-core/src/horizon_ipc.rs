@@ -1610,7 +1610,12 @@ impl GuestIpcRuntime {
         };
         let connection = registry.connections[connection_slot]
             .as_ref().copied().ok_or(GuestSyncSvcResult::InvalidHandle)?;
-        if !connection.server_open || !connection.client_open {
+        if !connection.client_open {
+            drop(registry);
+            Self::unmap_staged_connection(process, connection_id);
+            return Err(GuestSyncSvcResult::SessionClosed);
+        }
+        if !connection.server_open {
             return Err(GuestSyncSvcResult::SessionClosed);
         }
         let sequence = connection.in_flight_request_sequence
@@ -2338,6 +2343,7 @@ impl GuestIpcRuntime {
                             break;
                         };
                         if !connection.client_open || !connection.server_open {
+                            Self::unmap_staged_connection(process, connection_id);
                             ready = Some((
                                 handle_index as u32,
                                 GuestSyncSvcResult::SessionClosed as u32,
@@ -2433,35 +2439,55 @@ impl GuestIpcRuntime {
             return false;
         }
         let Some(wakeup) = self.pending_ipc_wakeups.pop_front() else { return false; };
-        match wakeup.kind {
-            GuestIpcWakeKind::ClientReply | GuestIpcWakeKind::ClientClosed
-            | GuestIpcWakeKind::ServerClosed => {
-                if wakeup.connection_id != 0 {
-                    let mut registry = sm_service_registry_lock();
-                    if let Some(message_sequence) = wakeup.message_sequence {
-                        if let Some(connection) = registry.connections.iter_mut().flatten()
-                            .find(|connection| connection.connection_id == wakeup.connection_id)
-                        {
-                            if connection.pending_request_sequence == Some(message_sequence) {
-                                connection.pending_request_sequence = None;
-                            }
-                            if connection.in_flight_request_sequence == Some(message_sequence) {
-                                connection.in_flight_request_sequence = None;
-                            }
-                            if connection.pending_reply_sequence == Some(message_sequence) {
-                                connection.pending_reply_sequence = None;
-                            }
-                        }
-                        if let Some(slot) = registry.messages.iter_mut()
-                            .find(|slot| slot.as_ref().is_some_and(|message| message.sequence == message_sequence))
-                        {
-                            *slot = None;
-                        }
+        let remove_message = match wakeup.kind {
+            GuestIpcWakeKind::ClientReply | GuestIpcWakeKind::ServerClosed => true,
+            GuestIpcWakeKind::ClientClosed => {
+                let registry = sm_service_registry_lock();
+                registry.connections.iter().flatten()
+                    .find(|connection| connection.connection_id == wakeup.connection_id)
+                    .is_none_or(|connection| !connection.server_open)
+            }
+            GuestIpcWakeKind::ServerRequest
+            | GuestIpcWakeKind::ServerAccept
+            | GuestIpcWakeKind::ServerTimeout => false,
+        };
+        if remove_message && wakeup.connection_id != 0 {
+            let mut registry = sm_service_registry_lock();
+            if let Some(message_sequence) = wakeup.message_sequence {
+                if let Some(connection) = registry.connections.iter_mut().flatten()
+                    .find(|connection| connection.connection_id == wakeup.connection_id)
+                {
+                    if connection.pending_request_sequence == Some(message_sequence) {
+                        connection.pending_request_sequence = None;
+                    }
+                    if connection.in_flight_request_sequence == Some(message_sequence) {
+                        connection.in_flight_request_sequence = None;
+                    }
+                    if connection.pending_reply_sequence == Some(message_sequence) {
+                        connection.pending_reply_sequence = None;
+                    }
+                }
+                if let Some(slot) = registry.messages.iter_mut()
+                    .find(|slot| slot.as_ref().is_some_and(|message| {
+                        message.sequence == message_sequence
+                            && message.connection_id == wakeup.connection_id
+                    }))
+                {
+                    *slot = None;
+                }
+                let both_closed = registry.connections.iter()
+                    .position(|entry| entry.is_some_and(|connection| {
+                        connection.connection_id == wakeup.connection_id
+                            && !connection.client_open && !connection.server_open
+                    }));
+                if let Some(index) = both_closed {
+                    if !registry.messages.iter().flatten()
+                        .any(|message| message.connection_id == wakeup.connection_id)
+                    {
+                        registry.connections[index] = None;
                     }
                 }
             }
-            GuestIpcWakeKind::ServerRequest | GuestIpcWakeKind::ServerAccept
-            | GuestIpcWakeKind::ServerTimeout => {}
         }
         true
     }
