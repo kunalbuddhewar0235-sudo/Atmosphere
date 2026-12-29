@@ -10609,7 +10609,7 @@ mod registered_service_request_reply_tests {
             &mut ioctl_payload, 4,
             crate::nvdrv::NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL,
         );
-        write_u16(&mut ioctl_payload, 8, 8);
+        write_u16(&mut ioctl_payload, 8, 0);
         let mut ioctl_request = cmif_request(1, &ioctl_payload);
         ioctl_request.pointer_count = 1;
         ioctl_request.pointer_buffers[0] = GuestIpcPointerBuffer {
