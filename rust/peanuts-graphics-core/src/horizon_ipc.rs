@@ -1,21 +1,22 @@
 //! Bounded Horizon SM/HID/NvDrv IPC for an authenticated guest process.
 //!
-//! Synchronous HIPC/CMIF supports SM service lookup, the controller/touch HID
-//! surface, and the implemented NvDrv device Open/Ioctl/Close/Ioctl2 subset.
+//! Synchronous HIPC/CMIF supports SM service lookup, controller/touch HID,
+//! and bounded NvDrv service commands with selected device ioctl families.
 //! TIPC and CMIF support SM client registration, lookup, named-service
 //! registration/unregistration, and session clone controls. Registered services
 //! use a bounded cross-process HIPC queue: ReplyAndReceive can wait on service
 //! ports and accepted server sessions, while SendSyncRequest blocks until reply.
 //! Per-process NvDrv descriptors are owned by this same IPC runtime and share
-//! the same memory/GPU command-state backend as Android's NativeActivity API.
+//! the same memory/GPU command-state backend as the Rust NativeActivity runtime.
 //!
 //! Exchange descriptors are decoded and used for NvDrv Ioctl input/output.
-//! Explicit receive-static lists and domain input-object references are decoded
+//! Bounded C-descriptor pointer buffers stage PointerData requests and replies;
+//! explicit receive-static lists and domain input-object references are decoded
 //! and validated. Currently implemented service commands still reject object
 //! arguments because none of their implemented ABI entries consumes them.
-//! NvDrv Ioctl/Ioctl2 support CMIF auto-selected buffers. Async IPC, Ioctl3,
-//! and unsupported NvDrv device ioctls remain unsupported.
-//! Transfer-memory SVC 0x51/0x52 aliases are backed by shared Rust-owned pages.
+//! NvDrv Ioctl, Ioctl2, and Ioctl3 support their implemented CMIF buffer forms.
+//! Async IPC and unsupported NvDrv service/device ioctl families remain
+//! unsupported. Transfer-memory SVC 0x51/0x52 aliases use shared Rust-owned pages.
 
 use crate::guest_handles::{allocate_guest_kernel_object_id, GuestHandleObject};
 use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
