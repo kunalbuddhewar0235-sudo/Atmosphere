@@ -6779,9 +6779,18 @@ mod copy_handle_descriptor_tests {
     #[test]
     fn closing_last_nvdrv_session_retires_driver_files_and_transfer_alias() {
         let mut process = ready_process_for_control_tests_with_id(0xA4B2);
+        process.address_space_mut().unwrap().map(
+            0x1000, PAGE_SIZE, crate::guest_memory::Permissions::READ_WRITE, None,
+        ).unwrap();
+        let transfer_handle = process.create_transfer_memory(
+            0x1000, PAGE_SIZE as u64, 3,
+        ).unwrap();
+        let retained_transfer_alias = process.duplicate_handle(transfer_handle).unwrap();
+
         let mut runtime = GuestIpcRuntime::new();
         let (_, session_handle) =
             runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        runtime.nvdrv_transfer_memory_handle = Some(retained_transfer_alias);
         let alias = process.duplicate_handle(session_handle).unwrap();
         let fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
         assert_ne!(fd, 0);
@@ -6812,6 +6821,10 @@ mod copy_handle_descriptor_tests {
         assert_eq!(runtime.nvdrv_open_file_count(), 0);
         assert!(process.handle_object(alias).is_err());
         assert!(runtime.sessions.iter().all(Option::is_none));
+        assert_eq!(runtime.nvdrv_transfer_memory_handle, None);
+        assert!(process.handle_object(retained_transfer_alias).is_err());
+        assert!(process.handle_object(transfer_handle).is_ok(),
+            "closing the NvDrv-owned alias must not close the guest's original handle");
     }
 
     #[test]
