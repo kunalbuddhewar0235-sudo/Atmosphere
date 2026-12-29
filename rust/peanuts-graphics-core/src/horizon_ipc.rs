@@ -3,9 +3,9 @@
 //! Synchronous HIPC/CMIF supports SM service lookup, the controller/touch HID
 //! surface, and the implemented NvDrv device Open/Ioctl/Close/Ioctl2 subset.
 //! TIPC and CMIF support SM client registration, lookup, named-service
-//! registration/unregistration, and session clone controls. Service registrations
-//! are process-owned, globally visible, bounded records; generic server-port
-//! accept/dispatch remains a separate kernel IPC integration.
+//! registration/unregistration, and session clone controls. Registered services
+//! use a bounded cross-process HIPC queue: ReplyAndReceive can wait on service
+//! ports and accepted server sessions, while SendSyncRequest blocks until reply.
 //! Per-process NvDrv descriptors are owned by this same IPC runtime and share
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
@@ -3044,9 +3044,10 @@ impl GuestIpcRuntime {
                     gpu_memory_map, maxwell, &mut body, &mut body_len,
                 )?;
             }
-            // Registration, lookup and AcceptSession now create paired typed
-            // endpoints. CMIF request/reply routing through the server endpoint
-            // remains fail-closed until the blocking ReplyAndReceive queue exists.
+            // Registered client requests are transferred through the
+            // cross-process queue before reaching this service-command switch.
+            // The server guest receives the raw HIPC request from its TLS buffer
+            // and executes its own service implementation.
             IpcServiceKind::Registered => {
                 result = RESULT_NOT_SUPPORTED;
             }
