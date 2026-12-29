@@ -4729,12 +4729,18 @@ mod copy_handle_descriptor_tests {
     use super::*;
 
     fn ready_process_for_control_tests() -> GuestProcessSession {
+        ready_process_for_control_tests_with_id(0x71)
+    }
+
+    fn ready_process_for_control_tests_with_id(
+        process_id: u64,
+    ) -> GuestProcessSession {
         use crate::guest_memory::GuestMemory;
 
         let memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
         let mut process = GuestProcessSession::new();
         process.create(memory).unwrap();
-        process.bind_address_space_owner(0x71).unwrap();
+        process.bind_address_space_owner(process_id).unwrap();
         process.begin_loading().unwrap();
         process.finish_loading().unwrap();
         process
@@ -4965,9 +4971,9 @@ mod copy_handle_descriptor_tests {
 
     #[test]
     fn registered_service_port_copy_transfer_allows_worker_to_accept_session() {
-        let mut owner_process = ready_process_for_control_tests();
-        let mut client_process = ready_process_for_control_tests();
-        let mut worker_process = ready_process_for_control_tests();
+        let mut owner_process = ready_process_for_control_tests_with_id(0x71);
+        let mut client_process = ready_process_for_control_tests_with_id(0x72);
+        let mut worker_process = ready_process_for_control_tests_with_id(0x73);
         let mut owner_runtime = GuestIpcRuntime::new();
         let mut client_runtime = GuestIpcRuntime::new();
         let mut worker_runtime = GuestIpcRuntime::new();
