@@ -7,6 +7,15 @@
 
 use core::fmt;
 
+pub const MAXIMUM_QUEUED_SESSION_REQUESTS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelSessionRequest {
+    pub request_id: u64,
+    pub client_thread_id: u64,
+    pub asynchronous: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KernelSessionState {
@@ -25,6 +34,13 @@ pub enum KernelError {
     ClientEndpointClosed,
     ServerEndpointClosed,
     ReferenceCountUnderflow,
+    InvalidRequestId,
+    InvalidClientThreadId,
+    RequestQueueFull,
+    RequestAlreadyInFlight,
+    NoPendingRequest,
+    WrongRequestId,
+    PendingRequests,
     LiveReferences,
 }
 
@@ -38,6 +54,13 @@ impl fmt::Display for KernelError {
             Self::ClientEndpointClosed => "kernel session client endpoint is already closed",
             Self::ServerEndpointClosed => "kernel session server endpoint is already closed",
             Self::ReferenceCountUnderflow => "kernel session reference count underflow",
+            Self::InvalidRequestId => "kernel session request ID must be nonzero",
+            Self::InvalidClientThreadId => "kernel session client thread ID must be nonzero",
+            Self::RequestQueueFull => "kernel session request queue is full",
+            Self::RequestAlreadyInFlight => "kernel session already has an in-flight request",
+            Self::NoPendingRequest => "kernel session has no pending request",
+            Self::WrongRequestId => "kernel session completion request ID does not match",
+            Self::PendingRequests => "kernel session still owns pending requests",
             Self::LiveReferences => "kernel session object still has live endpoint references",
         };
         formatter.write_str(message)
@@ -54,6 +77,10 @@ pub struct KernelSessionObject {
     client_endpoint_open: bool,
     server_endpoint_open: bool,
     reference_count: u32,
+    request_queue: [Option<KernelSessionRequest>; MAXIMUM_QUEUED_SESSION_REQUESTS],
+    request_head: usize,
+    request_count: usize,
+    in_flight: Option<KernelSessionRequest>,
     initialized: bool,
 }
 
@@ -74,6 +101,10 @@ impl KernelSessionObject {
             client_endpoint_open: false,
             server_endpoint_open: false,
             reference_count: 0,
+            request_queue: [None; MAXIMUM_QUEUED_SESSION_REQUESTS],
+            request_head: 0,
+            request_count: 0,
+            in_flight: None,
             initialized: false,
         }
     }
@@ -154,10 +185,125 @@ impl KernelSessionObject {
         Ok(remaining == 0)
     }
 
-    /// Reset a session object only after both endpoint references are gone.
+    /// Add a client request to the bounded FIFO.
+    pub fn enqueue_request(
+        &mut self,
+        request: KernelSessionRequest,
+    ) -> Result<(), KernelError> {
+        if !self.initialized {
+            return Err(KernelError::NotInitialized);
+        }
+        if !self.client_endpoint_open {
+            return Err(KernelError::ClientEndpointClosed);
+        }
+        if !self.server_endpoint_open {
+            return Err(KernelError::ServerEndpointClosed);
+        }
+        if request.request_id == 0 {
+            return Err(KernelError::InvalidRequestId);
+        }
+        if request.client_thread_id == 0 {
+            return Err(KernelError::InvalidClientThreadId);
+        }
+        if self.request_count == MAXIMUM_QUEUED_SESSION_REQUESTS {
+            return Err(KernelError::RequestQueueFull);
+        }
+        if self.in_flight.is_some_and(|active| active.request_id == request.request_id)
+            || self.request_queue.iter().flatten()
+                .any(|queued| queued.request_id == request.request_id)
+        {
+            return Err(KernelError::InvalidRequestId);
+        }
+        let tail = (self.request_head + self.request_count)
+            % MAXIMUM_QUEUED_SESSION_REQUESTS;
+        if self.request_queue[tail].is_some() {
+            return Err(KernelError::RequestQueueFull);
+        }
+        self.request_queue[tail] = Some(request);
+        self.request_count += 1;
+        Ok(())
+    }
+
+    /// Move the oldest queued request into the single server in-flight slot.
+    pub fn begin_next_request(
+        &mut self,
+    ) -> Result<Option<KernelSessionRequest>, KernelError> {
+        if !self.initialized {
+            return Err(KernelError::NotInitialized);
+        }
+        if !self.server_endpoint_open {
+            return Err(KernelError::ServerEndpointClosed);
+        }
+        if !self.client_endpoint_open {
+            return Err(KernelError::ClientEndpointClosed);
+        }
+        if self.in_flight.is_some() {
+            return Err(KernelError::RequestAlreadyInFlight);
+        }
+        if self.request_count == 0 {
+            return Ok(None);
+        }
+        let request = self.request_queue[self.request_head]
+            .take()
+            .ok_or(KernelError::NoPendingRequest)?;
+        self.request_head = (self.request_head + 1) % MAXIMUM_QUEUED_SESSION_REQUESTS;
+        self.request_count -= 1;
+        self.in_flight = Some(request);
+        Ok(Some(request))
+    }
+
+    /// Complete exactly the active request; later requests remain FIFO queued.
+    pub fn complete_request(&mut self, request_id: u64) -> Result<(), KernelError> {
+        if !self.initialized {
+            return Err(KernelError::NotInitialized);
+        }
+        let Some(active) = self.in_flight else {
+            return Err(KernelError::NoPendingRequest);
+        };
+        if active.request_id != request_id {
+            return Err(KernelError::WrongRequestId);
+        }
+        self.in_flight = None;
+        Ok(())
+    }
+
+    pub const fn queued_request_count(&self) -> usize {
+        self.request_count
+    }
+
+    pub const fn has_in_flight_request(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    pub const fn pending_request_count(&self) -> usize {
+        self.request_count + if self.in_flight.is_some() { 1 } else { 0 }
+    }
+
+    /// Mirrors KServerSession::IsSignaledImpl.
+    pub const fn server_is_signaled(&self) -> bool {
+        !self.client_endpoint_open
+            || (self.request_count != 0 && self.in_flight.is_none())
+    }
+
+    /// Cancel pending work during server-session teardown.
+    /// The runtime must publish SessionClosed to any client waiters.
+    pub fn cancel_pending_requests(&mut self) -> usize {
+        let cancelled = self.pending_request_count();
+        self.request_queue.fill(None);
+        self.request_head = 0;
+        self.request_count = 0;
+        self.in_flight = None;
+        cancelled
+    }
+
+    /// Reset a session object only after both endpoint references and all
+    /// queued/in-flight requests have been released.
     pub fn finalize(&mut self) -> Result<(), KernelError> {
         if !self.initialized {
             return Err(KernelError::NotInitialized);
+        }
+        if self.pending_request_count() != 0 {
+            return Err(KernelError::PendingRequests);
         }
         if self.reference_count != 0
             || self.client_endpoint_open
@@ -210,6 +356,7 @@ impl KernelSessionObject {
             && KernelSessionState::ClientClosed as u8 == 2
             && KernelSessionState::ServerClosed as u8 == 3
             && core::mem::size_of::<KernelSessionState>() == 1
+            && MAXIMUM_QUEUED_SESSION_REQUESTS == 8
     }
 }
 
@@ -271,6 +418,47 @@ mod tests {
         assert_eq!(session.state(), KernelSessionState::Invalid);
         assert!(!session.is_initialized());
         assert_eq!(session.object_id(), None);
+    }
+
+    #[test]
+    fn request_queue_preserves_fifo_and_single_in_flight_semantics() {
+        let mut session = KernelSessionObject::create(11, 0x77).unwrap();
+        let first = KernelSessionRequest { request_id: 1, client_thread_id: 0xA1, asynchronous: false };
+        let second = KernelSessionRequest { request_id: 2, client_thread_id: 0xA2, asynchronous: true };
+        session.enqueue_request(first).unwrap();
+        session.enqueue_request(second).unwrap();
+        assert_eq!(session.queued_request_count(), 2);
+        assert!(session.server_is_signaled());
+        assert_eq!(session.begin_next_request(), Ok(Some(first)));
+        assert_eq!(session.queued_request_count(), 1);
+        assert!(session.has_in_flight_request());
+        assert!(!session.server_is_signaled());
+        assert_eq!(session.begin_next_request(), Err(KernelError::RequestAlreadyInFlight));
+        assert_eq!(session.complete_request(99), Err(KernelError::WrongRequestId));
+        session.complete_request(1).unwrap();
+        assert!(session.server_is_signaled());
+        assert_eq!(session.begin_next_request(), Ok(Some(second)));
+        session.complete_request(2).unwrap();
+        assert_eq!(session.pending_request_count(), 0);
+        assert!(!session.server_is_signaled());
+    }
+
+    #[test]
+    fn request_queue_is_bounded_and_finalization_waits_for_teardown() {
+        let mut session = KernelSessionObject::create(12, 0x88).unwrap();
+        for id in 1..=MAXIMUM_QUEUED_SESSION_REQUESTS as u64 {
+            session.enqueue_request(KernelSessionRequest { request_id: id, client_thread_id: id + 100, asynchronous: false }).unwrap();
+        }
+        assert_eq!(session.queued_request_count(), MAXIMUM_QUEUED_SESSION_REQUESTS);
+        assert_eq!(session.enqueue_request(KernelSessionRequest { request_id: 99, client_thread_id: 199, asynchronous: true }), Err(KernelError::RequestQueueFull));
+        session.on_client_closed().unwrap();
+        assert!(session.server_is_signaled());
+        session.on_server_closed().unwrap();
+        assert_eq!(session.finalize(), Err(KernelError::PendingRequests));
+        assert_eq!(session.cancel_pending_requests(), MAXIMUM_QUEUED_SESSION_REQUESTS);
+        assert_eq!(session.pending_request_count(), 0);
+        session.finalize().unwrap();
+        assert!(!session.is_initialized());
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::nvdrv::{
     MAX_NVHOST_GPFIFO_INLINE_BYTES,
 };
 use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
-use crate::horizon_kernel::KernelSessionObject;
+use crate::horizon_kernel::{KernelSessionObject, KernelSessionRequest};
 
 const SVC_MAP_SHARED_MEMORY: u32 = 0x13;
 const SVC_UNMAP_SHARED_MEMORY: u32 = 0x14;
@@ -117,6 +117,7 @@ struct IpcSession {
     next_domain_object_id: u32,
     domain_objects: [Option<DomainObject>; MAXIMUM_DOMAIN_OBJECTS],
     tipc_client_process_id: Option<u64>,
+    next_request_id: u64,
 }
 
 impl IpcSession {
@@ -135,7 +136,42 @@ impl IpcSession {
             next_domain_object_id: 2,
             domain_objects: [None; MAXIMUM_DOMAIN_OBJECTS],
             tipc_client_process_id: None,
+            next_request_id: 1,
         })
+    }
+
+    fn begin_request(
+        &mut self,
+        client_thread_id: u64,
+        asynchronous: bool,
+    ) -> Result<KernelSessionRequest, HorizonIpcError> {
+        if self.kernel.has_in_flight_request() {
+            return Err(HorizonIpcError::InvalidState);
+        }
+        let request_id = self.next_request_id;
+        let next_request_id = request_id.checked_add(1)
+            .filter(|value| *value != 0)
+            .ok_or(HorizonIpcError::OutOfResource)?;
+        let request = KernelSessionRequest {
+            request_id,
+            client_thread_id,
+            asynchronous,
+        };
+        self.kernel.enqueue_request(request)
+            .map_err(|_| HorizonIpcError::InvalidState)?;
+        let active = self.kernel.begin_next_request()
+            .map_err(|_| HorizonIpcError::InvalidState)?
+            .ok_or(HorizonIpcError::InvalidState)?;
+        if active.request_id != request_id {
+            return Err(HorizonIpcError::InvalidState);
+        }
+        self.next_request_id = next_request_id;
+        Ok(active)
+    }
+
+    fn complete_request(&mut self, request_id: u64) -> Result<(), HorizonIpcError> {
+        self.kernel.complete_request(request_id)
+            .map_err(|_| HorizonIpcError::InvalidState)
     }
 
     fn service_for_domain_object(&self, object_id: u32) -> Option<IpcServiceKind> {
@@ -530,10 +566,16 @@ impl GuestIpcRuntime {
                 // The client endpoint becomes unreachable when the final
                 // guest handle alias is gone. This bounded runtime owns the
                 // paired service endpoint, so retire both sides together.
-                let _ = session.kernel.on_client_closed();
-                let _ = session.kernel.on_server_closed();
-                let _ = session.kernel.finalize();
-                *slot = None;
+                let _ = session.kernel.cancel_pending_requests();
+                if session.kernel.is_client_endpoint_open() {
+                    let _ = session.kernel.on_client_closed();
+                }
+                if session.kernel.is_server_endpoint_open() {
+                    let _ = session.kernel.on_server_closed();
+                }
+                if session.kernel.finalize().is_ok() {
+                    *slot = None;
+                }
             }
         }
     }
@@ -752,28 +794,29 @@ impl GuestIpcRuntime {
     fn dispatch_parsed_request(
         &mut self,
         process: &mut GuestProcessSession,
+        client_thread_id: u64,
+        asynchronous: bool,
         session_index: usize,
         request: &ParsedHipcMessage,
         sync_runtime: &mut GuestSyncRuntime,
         gpu_memory_map: &mut GuestGpuMemoryMap,
         maxwell: &mut MaxwellCommandProcessorState,
     ) -> Result<CmifReply, HorizonIpcError> {
-        if !self.sessions.get(session_index)
-            .and_then(Option::as_ref)
-            .is_some_and(|session| session.kernel.is_active())
-        {
-            return Err(HorizonIpcError::InvalidHandle);
-        }
+        let active_request = self.sessions.get_mut(session_index)
+            .and_then(Option::as_mut)
+            .ok_or(HorizonIpcError::InvalidHandle)?
+            .begin_request(client_thread_id, asynchronous)?;
 
-        match request.message_type {
+        let dispatch_result = match request.message_type {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
                 if request.has_pid || request.copy_count != 0 || request.move_count != 0
                     || request.pointer_count != 0 || request.send_count != 0
                     || request.receive_count != 0 || request.receive_list_type != 0
                 {
-                    return Err(HorizonIpcError::UnsupportedMessage);
+                    Err(HorizonIpcError::UnsupportedMessage)
+                } else {
+                    self.dispatch_control(process, session_index, request)
                 }
-                self.dispatch_control(process, session_index, request)
             }
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
                 self.dispatch_cmif(
@@ -782,7 +825,21 @@ impl GuestIpcRuntime {
             }
             tag if tag >= 0x10 => self.dispatch_tipc(process, session_index, request),
             _ => Err(HorizonIpcError::InvalidMessage),
+        };
+
+        self.sessions.get_mut(session_index)
+            .and_then(Option::as_mut)
+            .ok_or(HorizonIpcError::InvalidHandle)?
+            .complete_request(active_request.request_id)?;
+        if self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .is_some_and(|session| process.handle_object_reference_count(
+                GuestHandleObject::Session { object_id: session.object_id }
+            ) == 0)
+        {
+            self.prune_orphaned_sessions(process);
         }
+        dispatch_result
     }
 
     fn map_ipc_error_to_sync_result(error: &HorizonIpcError) -> GuestSyncSvcResult {
@@ -815,7 +872,7 @@ impl GuestIpcRuntime {
     fn send_async_request_with_user_buffer(
         &mut self,
         process: &mut GuestProcessSession,
-        _thread_id: u64,
+        thread_id: u64,
         context: &GuestSvcContext,
         sync_runtime: &mut GuestSyncRuntime,
         gpu_memory_map: &mut GuestGpuMemoryMap,
@@ -882,7 +939,8 @@ impl GuestIpcRuntime {
         };
 
         let result = self.dispatch_parsed_request(
-            process, session_index, &request, sync_runtime, gpu_memory_map, maxwell,
+            process, thread_id, true, session_index, &request,
+            sync_runtime, gpu_memory_map, maxwell,
         );
         let write_result = match result {
             Ok(reply) => write_hipc_response(process, message_address, &reply)
@@ -966,7 +1024,8 @@ impl GuestIpcRuntime {
             return GuestSyncSvcResult::Success as u32;
         }
         let reply = match self.dispatch_parsed_request(
-            process, session_index, &request, sync_runtime, gpu_memory_map, maxwell,
+            process, thread_id, false, session_index, &request,
+            sync_runtime, gpu_memory_map, maxwell,
         ) {
             Ok(reply) => reply,
             Err(error) => return Self::map_ipc_error_to_sync_result(&error) as u32,
