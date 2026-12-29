@@ -6047,7 +6047,8 @@ impl GuestIpcRuntime {
                 *body_len = 4;
             }
             // INvDrvServices::Ioctl2(fd, request, argp, inline-input, output).
-            // The current backend implements only the bounded GPFIFO2 request.
+            // Bounded GPFIFO2 and its retry variant share one checked
+            // submission decoder and fence-completion path.
             11 => {
                 if request.copy_count != 0 || request.move_count != 0 {
                     return Err(HorizonIpcError::UnsupportedMessage);
