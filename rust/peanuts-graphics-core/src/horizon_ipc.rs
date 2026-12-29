@@ -45,6 +45,7 @@ const SVC_UNMAP_TRANSFER_MEMORY: u32 = 0x52;
 const CUR_PROCESS_HANDLE: u32 = 0xFFFF_8001;
 const SVC_CONNECT_TO_NAMED_PORT: u32 = 0x1F;
 const SVC_SEND_SYNC_REQUEST: u32 = 0x21;
+const SVC_ACCEPT_SESSION: u32 = 0x41;
 
 const HIPC_CMIF_RESPONSE: u16 = 0;
 const HIPC_CMIF_CLOSE_SESSION: u16 = 2;
@@ -63,6 +64,8 @@ const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
 const MAXIMUM_REGISTERED_SERVICES: usize = 64;
 const MAXIMUM_OWNED_SM_SERVICES: usize = 16;
 const MAXIMUM_SERVICE_SESSIONS: u32 = 64;
+const MAXIMUM_REGISTERED_CONNECTIONS: usize =
+    MAXIMUM_REGISTERED_SERVICES * MAXIMUM_SERVICE_SESSIONS as usize;
 const MAXIMUM_DOMAIN_INPUT_OBJECTS: usize = MAXIMUM_DOMAIN_OBJECTS + 1;
 const CMIF_MAXIMUM_DOMAIN_OBJECT_ALIGNMENT_TAIL: usize = 19;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
@@ -141,6 +144,8 @@ struct IpcSession {
     next_domain_object_id: u32,
     domain_objects: [Option<DomainObject>; MAXIMUM_DOMAIN_OBJECTS],
     registered_service_port_object_id: Option<u64>,
+    registered_service_connection_id: Option<u64>,
+    registered_server_side: bool,
     /// RegisterClient is scoped to an SM client session, not merely to a process.
     sm_client_process_identity: Option<(u64, u64)>,
 }
@@ -166,13 +171,27 @@ impl IpcSession {
             next_domain_object_id: 2,
             domain_objects: [None; MAXIMUM_DOMAIN_OBJECTS],
             registered_service_port_object_id: None,
+            registered_service_connection_id: None,
+            registered_server_side: false,
             sm_client_process_identity: None,
         }
     }
 
-    fn new_registered(object_id: u64, port_object_id: u64) -> Self {
+    fn new_registered(
+        object_id: u64,
+        port_object_id: u64,
+        connection_id: u64,
+    ) -> Self {
         let mut session = Self::new(object_id, IpcServiceKind::Registered);
         session.registered_service_port_object_id = Some(port_object_id);
+        session.registered_service_connection_id = Some(connection_id);
+        session
+    }
+
+    fn new_registered_server(object_id: u64, connection_id: u64) -> Self {
+        let mut session = Self::new(object_id, IpcServiceKind::Registered);
+        session.registered_service_connection_id = Some(connection_id);
+        session.registered_server_side = true;
         session
     }
 
@@ -252,18 +271,40 @@ struct OwnedSmService {
     handle: u32,
 }
 
+/// Cross-process identity for one SM-created client/server session pair.
+/// Both process incarnations are retained so recycled PIDs cannot inherit
+/// an old endpoint. The server endpoint is filled exactly once by AcceptSession.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SmServiceConnection {
+    connection_id: u64,
+    port_object_id: u64,
+    owner_process_id: u64,
+    owner_process_generation: u64,
+    client_process_id: u64,
+    client_process_generation: u64,
+    client_session_object_id: u64,
+    server_session_object_id: Option<u64>,
+    client_open: bool,
+    server_open: bool,
+}
+
 struct SmServiceRegistry {
     entries: [Option<SmRegisteredService>; MAXIMUM_REGISTERED_SERVICES],
+    connections: [Option<SmServiceConnection>; MAXIMUM_REGISTERED_CONNECTIONS],
 }
 
 impl Default for SmServiceRegistry {
     fn default() -> Self {
-        Self { entries: [None; MAXIMUM_REGISTERED_SERVICES] }
+        Self {
+            entries: [None; MAXIMUM_REGISTERED_SERVICES],
+            connections: [None; MAXIMUM_REGISTERED_CONNECTIONS],
+        }
     }
 }
 
 static SM_SERVICE_REGISTRY: OnceLock<Mutex<SmServiceRegistry>> = OnceLock::new();
 static NEXT_SM_SERVICE_PORT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SM_SERVICE_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn sm_service_registry_lock() -> MutexGuard<'static, SmServiceRegistry> {
     SM_SERVICE_REGISTRY.get_or_init(|| Mutex::new(SmServiceRegistry::default()))
@@ -277,6 +318,14 @@ fn allocate_sm_service_port_object_id() -> Option<u64> {
         Ordering::Relaxed,
         |current| current.checked_add(1),
     ).ok().filter(|object_id| *object_id != 0)
+}
+
+fn allocate_sm_service_connection_id() -> Option<u64> {
+    NEXT_SM_SERVICE_CONNECTION_ID.fetch_update(
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |current| current.checked_add(1),
+    ).ok().filter(|connection_id| *connection_id != 0)
 }
 
 fn parse_sm_service_name(bytes: &[u8]) -> Result<[u8; 8], u64> {
@@ -406,7 +455,7 @@ impl GuestIpcRuntime {
     fn insert_registered_session(
         &mut self,
         process: &mut GuestProcessSession,
-        port_object_id: u64,
+        service: SmRegisteredService,
     ) -> Result<(u64, u32), HorizonIpcError> {
         let Some(slot) = self.sessions.iter().position(Option::is_none) else {
             return Err(HorizonIpcError::LimitReached);
@@ -414,7 +463,22 @@ impl GuestIpcRuntime {
         let object_id = self.allocate_object_id()?;
         let handle = process.insert_session_handle(object_id)
             .map_err(|_| HorizonIpcError::OutOfResource)?;
-        self.sessions[slot] = Some(IpcSession::new_registered(object_id, port_object_id));
+        let client_process_id = process.address_space_owner_process_id();
+        let client_process_generation = process.process_object_generation();
+        let Some(connection_id) = Self::create_sm_service_connection(
+            service,
+            client_process_id,
+            client_process_generation,
+            object_id,
+        ) else {
+            let _ = process.close_handle(handle);
+            return Err(HorizonIpcError::OutOfResource);
+        };
+        self.sessions[slot] = Some(IpcSession::new_registered(
+            object_id,
+            service.port_object_id,
+            connection_id,
+        ));
         Ok((object_id, handle))
     }
 
@@ -507,6 +571,7 @@ impl GuestIpcRuntime {
             registry.entries[index] = None;
             registered
         };
+        Self::close_sm_service_port_connections(removed.port_object_id);
 
         for owned in &mut self.owned_sm_services {
             if owned.is_some_and(|entry| {
@@ -556,6 +621,161 @@ impl GuestIpcRuntime {
         }
     }
 
+    fn create_sm_service_connection(
+        service: SmRegisteredService,
+        client_process_id: u64,
+        client_process_generation: u64,
+        client_session_object_id: u64,
+    ) -> Option<u64> {
+        if client_process_id == 0 || client_process_generation == 0
+            || client_session_object_id == 0
+        {
+            return None;
+        }
+        let mut registry = sm_service_registry_lock();
+        let service_is_live = registry.entries.iter().flatten().any(|entry| {
+            entry.port_object_id == service.port_object_id
+                && entry.owner_process_id == service.owner_process_id
+                && entry.owner_process_generation == service.owner_process_generation
+        });
+        if !service_is_live {
+            return None;
+        }
+        let slot = registry.connections.iter().position(Option::is_none)?;
+        let connection_id = allocate_sm_service_connection_id()?;
+        registry.connections[slot] = Some(SmServiceConnection {
+            connection_id,
+            port_object_id: service.port_object_id,
+            owner_process_id: service.owner_process_id,
+            owner_process_generation: service.owner_process_generation,
+            client_process_id,
+            client_process_generation,
+            client_session_object_id,
+            server_session_object_id: None,
+            client_open: true,
+            server_open: true,
+        });
+        Some(connection_id)
+    }
+
+    fn close_sm_service_connection(connection_id: u64, server_side: bool) {
+        if connection_id == 0 {
+            return;
+        }
+        let mut registry = sm_service_registry_lock();
+        let Some(slot) = registry.connections.iter_mut()
+            .find(|slot| slot.is_some_and(|entry| entry.connection_id == connection_id))
+        else {
+            return;
+        };
+        let Some(mut connection) = *slot else { return; };
+        if server_side {
+            connection.server_open = false;
+        } else {
+            connection.client_open = false;
+        }
+        if !connection.client_open && !connection.server_open {
+            *slot = None;
+        } else {
+            *slot = Some(connection);
+        }
+    }
+
+    fn close_sm_service_port_connections(port_object_id: u64) {
+        if port_object_id == 0 {
+            return;
+        }
+        let mut registry = sm_service_registry_lock();
+        for slot in &mut registry.connections {
+            let Some(mut connection) = *slot else { continue; };
+            if connection.port_object_id == port_object_id {
+                connection.server_open = false;
+                if !connection.client_open {
+                    *slot = None;
+                } else {
+                    *slot = Some(connection);
+                }
+            }
+        }
+    }
+
+    fn close_sm_service_owner_connections(owner_process_id: u64, owner_process_generation: u64) {
+        if owner_process_id == 0 || owner_process_generation == 0 {
+            return;
+        }
+        let mut registry = sm_service_registry_lock();
+        for slot in &mut registry.connections {
+            let Some(mut connection) = *slot else { continue; };
+            if connection.owner_process_id == owner_process_id
+                && connection.owner_process_generation == owner_process_generation
+            {
+                connection.server_open = false;
+                if !connection.client_open {
+                    *slot = None;
+                } else {
+                    *slot = Some(connection);
+                }
+            }
+        }
+    }
+
+    fn accept_registered_service_session(
+        &mut self,
+        process: &mut GuestProcessSession,
+        port_handle: u32,
+    ) -> Result<u32, HorizonIpcError> {
+        let GuestHandleObject::ServicePort { object_id: port_object_id } =
+            process.handle_object(port_handle)
+                .map_err(|_| HorizonIpcError::InvalidHandle)?
+        else {
+            return Err(HorizonIpcError::InvalidHandle);
+        };
+        let owner_process_id = process.address_space_owner_process_id();
+        let owner_process_generation = process.process_object_generation();
+        if owner_process_id == 0 || owner_process_generation == 0 {
+            return Err(HorizonIpcError::InvalidState);
+        }
+        let Some(session_slot) = self.sessions.iter().position(Option::is_none) else {
+            return Err(HorizonIpcError::LimitReached);
+        };
+        let object_id = self.allocate_object_id()?;
+
+        let mut registry = sm_service_registry_lock();
+        let owned_port_is_live = registry.entries.iter().flatten().any(|entry| {
+            entry.port_object_id == port_object_id
+                && entry.owner_process_id == owner_process_id
+                && entry.owner_process_generation == owner_process_generation
+        });
+        if !owned_port_is_live {
+            return Err(HorizonIpcError::InvalidHandle);
+        }
+        let connection_slot = registry.connections.iter().enumerate()
+            .filter_map(|(index, entry)| entry.map(|connection| (index, connection)))
+            .filter(|(_, connection)| {
+                connection.port_object_id == port_object_id
+                    && connection.owner_process_id == owner_process_id
+                    && connection.owner_process_generation == owner_process_generation
+                    && connection.client_open
+                    && connection.server_open
+                    && connection.server_session_object_id.is_none()
+            })
+            .min_by_key(|(_, connection)| connection.connection_id)
+            .map(|(index, _)| index)
+            .ok_or(HorizonIpcError::InvalidState)?;
+
+        let handle = process.insert_session_handle(object_id)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
+        let connection = registry.connections[connection_slot]
+            .as_mut()
+            .ok_or(HorizonIpcError::InvalidState)?;
+        connection.server_session_object_id = Some(object_id);
+        self.sessions[session_slot] = Some(IpcSession::new_registered_server(
+            object_id,
+            connection.connection_id,
+        ));
+        Ok(handle)
+    }
+
     fn get_sm_service_handle(
         &mut self,
         process: &mut GuestProcessSession,
@@ -579,7 +799,7 @@ impl GuestIpcRuntime {
             Err(result) => return (result, None),
         };
         let _registered_port_is_light = registered.is_light;
-        match self.insert_registered_session(process, registered.port_object_id) {
+        match self.insert_registered_session(process, registered) {
             Ok((_, handle)) => (RESULT_SUCCESS, Some(handle)),
             Err(_) => {
                 Self::release_sm_service_session(registered.port_object_id);
@@ -607,6 +827,8 @@ impl GuestIpcRuntime {
                 if let Some(index) = registry_index {
                     registry.entries[index] = None;
                 }
+                drop(registry);
+                Self::close_sm_service_port_connections(entry.port_object_id);
                 *owned = None;
             } else if registry_index.is_none() {
                 // Another authorized owner operation unregistered this port.
@@ -631,6 +853,7 @@ impl GuestIpcRuntime {
                 }
             }
         }
+        Self::close_sm_service_owner_connections(owner_process_id, owner_process_generation);
         for owned in &mut self.owned_sm_services {
             if let Some(entry) = *owned {
                 let _ = process.close_handle(entry.handle);
@@ -641,8 +864,14 @@ impl GuestIpcRuntime {
             if let Some(session) = slot {
                 if let Some(port_object_id) = session.registered_service_port_object_id {
                     Self::release_sm_service_session(port_object_id);
-                    *slot = None;
                 }
+                if let Some(connection_id) = session.registered_service_connection_id {
+                    Self::close_sm_service_connection(
+                        connection_id,
+                        session.registered_server_side,
+                    );
+                }
+                *slot = None;
             }
         }
     }
@@ -941,6 +1170,12 @@ impl GuestIpcRuntime {
                 if let Some(port_object_id) = session.registered_service_port_object_id {
                     Self::release_sm_service_session(port_object_id);
                 }
+                if let Some(connection_id) = session.registered_service_connection_id {
+                    Self::close_sm_service_connection(
+                        connection_id,
+                        session.registered_server_side,
+                    );
+                }
                 *slot = None;
             }
         }
@@ -962,6 +1197,7 @@ impl GuestIpcRuntime {
             SVC_SEND_SYNC_REQUEST => self.send_sync_request(
                 process, thread_id, context, sync_runtime, gpu_memory_map, maxwell,
             ),
+            SVC_ACCEPT_SESSION => self.accept_session(process, context),
             SVC_MAP_SHARED_MEMORY => self.map_shared_memory(process, context),
             SVC_UNMAP_SHARED_MEMORY => self.unmap_shared_memory(process, context),
             SVC_CREATE_TRANSFER_MEMORY => self.create_transfer_memory(process, context),
@@ -1153,6 +1389,52 @@ impl GuestIpcRuntime {
             Err(HorizonIpcError::LimitReached) => GuestSyncSvcResult::LimitReached as u32,
             Err(_) => GuestSyncSvcResult::OutOfResource as u32,
         }
+    }
+
+    /// SVC 0x41 AcceptSession. The returned server-side session is paired with
+    /// the exact client session created by SM lookup, including process-incarnation
+    /// identity. A missing pending client is reported instead of fabricating a
+    /// disconnected server endpoint.
+    fn accept_session(
+        &mut self,
+        process: &mut GuestProcessSession,
+        context: &GuestSvcContext,
+    ) -> u32 {
+        let output_address = context.x[0];
+        let port_handle = match u32::try_from(context.x[1]) {
+            Ok(handle) => handle,
+            Err(_) => return GuestSyncSvcResult::InvalidHandle as u32,
+        };
+        if output_address == 0 || !process.address_space().is_some_and(|memory| {
+            memory.validate_write(output_address, core::mem::size_of::<u32>())
+        }) {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
+        let handle = match self.accept_registered_service_session(process, port_handle) {
+            Ok(handle) => handle,
+            Err(HorizonIpcError::InvalidHandle) => {
+                return GuestSyncSvcResult::InvalidHandle as u32;
+            }
+            Err(HorizonIpcError::LimitReached) => {
+                return GuestSyncSvcResult::LimitReached as u32;
+            }
+            Err(HorizonIpcError::OutOfResource) => {
+                return GuestSyncSvcResult::OutOfResource as u32;
+            }
+            Err(HorizonIpcError::InvalidState) => {
+                return GuestSyncSvcResult::InvalidState as u32;
+            }
+            Err(_) => return GuestSyncSvcResult::InvalidState as u32,
+        };
+        let write_result = process.address_space_mut().and_then(|memory| {
+            memory.write(output_address, &handle.to_le_bytes()).ok()
+        });
+        if write_result.is_none() {
+            let _ = process.close_handle(handle);
+            self.prune_orphaned_sessions(process);
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
+        GuestSyncSvcResult::Success as u32
     }
 
     fn send_sync_request(
@@ -1911,9 +2193,9 @@ impl GuestIpcRuntime {
                     gpu_memory_map, maxwell, &mut body, &mut body_len,
                 )?;
             }
-            // Registration and lookup create correctly typed endpoints and
-            // enforce session quotas. A generic server-port accept/reply path
-            // is not yet available, so requests fail closed at this boundary.
+            // Registration, lookup and AcceptSession now create paired typed
+            // endpoints. CMIF request/reply routing through the server endpoint
+            // remains fail-closed until the blocking ReplyAndReceive queue exists.
             IpcServiceKind::Registered => {
                 result = RESULT_NOT_SUPPORTED;
             }
