@@ -475,13 +475,18 @@ fn allocate_sm_service_connection_id() -> Option<u64> {
 
 /// A copied service-port handle is valid only while its SM registration remains
 /// live. UnregisterService and owner teardown revoke all imported aliases.
+fn sm_service_port_is_live_in_entries(
+    entries: &[Option<SmRegisteredService>; MAXIMUM_REGISTERED_SERVICES],
+    port_object_id: u64,
+) -> bool {
+    port_object_id != 0
+        && entries.iter().flatten()
+            .any(|entry| entry.port_object_id == port_object_id)
+}
+
 fn sm_service_port_is_live(port_object_id: u64) -> bool {
-    if port_object_id == 0 {
-        return false;
-    }
     let registry = sm_service_registry_lock();
-    registry.entries.iter().flatten()
-        .any(|entry| entry.port_object_id == port_object_id)
+    sm_service_port_is_live_in_entries(&registry.entries, port_object_id)
 }
 
 fn parse_sm_service_name(bytes: &[u8]) -> Result<[u8; 8], u64> {
@@ -2085,6 +2090,7 @@ impl GuestIpcRuntime {
                 sync_runtime.as_deref_mut(),
                 &mut server_request,
                 &message.request_handle_transfers,
+                Some(&registry.entries),
             )?;
 
             // Allocate and initialize receiver-local guest buffers. Every
@@ -2650,6 +2656,7 @@ impl GuestIpcRuntime {
                                 sync_runtime.as_deref_mut(),
                                 &mut client_reply,
                                 &message.reply_handle_transfers,
+                                Some(&registry.entries),
                             ) {
                                 Ok(handles) => handles,
                                 Err(error) => {
@@ -5022,6 +5029,7 @@ mod copy_handle_descriptor_tests {
             Some(&mut worker_sync_runtime),
             &mut transfer_request,
             &transfers,
+            None,
         ).unwrap();
         assert_eq!(imported_handles.len(), 1);
         let worker_port_handle = imported_handles[0];
@@ -6780,6 +6788,7 @@ fn import_ipc_handle_transfers(
     sync_runtime: Option<&mut GuestSyncRuntime>,
     request: &mut [u8; HIPC_MESSAGE_SIZE],
     transfers: &[SmServiceHandleTransfer],
+    service_entries: Option<&[Option<SmRegisteredService>; MAXIMUM_REGISTERED_SERVICES]>,
 ) -> Result<Vec<u32>, GuestSyncSvcResult> {
     if transfers.is_empty() {
         return Ok(Vec::new());
@@ -6798,7 +6807,11 @@ fn import_ipc_handle_transfers(
                 .import_process_wait_handles(process, std::slice::from_ref(process_wait))
                 .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
             SmServiceHandleTransferObject::ServicePort { port_object_id } => {
-                if !sm_service_port_is_live(*port_object_id) {
+                let is_live = service_entries.map_or_else(
+                    || sm_service_port_is_live(*port_object_id),
+                    |entries| sm_service_port_is_live_in_entries(entries, *port_object_id),
+                );
+                if !is_live {
                     Err(GuestSyncSvcResult::InvalidHandle)
                 } else {
                     process.insert_service_port_handle(*port_object_id)
