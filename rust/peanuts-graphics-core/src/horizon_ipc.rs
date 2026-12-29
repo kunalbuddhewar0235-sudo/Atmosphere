@@ -66,6 +66,8 @@ const POINTER_BUFFER_SIZE: u32 = 0x8000;
 
 const RESULT_SUCCESS: u64 = 0;
 const RESULT_NOT_SUPPORTED: u64 = GuestSyncSvcResult::InvalidState as u64;
+const RESULT_TIPC_INVALID_METHOD: u32 = (10 << 9) | 35;
+const RESULT_TIPC_INVALID_CLIENT: u32 = (2 << 9) | 21;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HorizonIpcError {
@@ -799,13 +801,14 @@ impl GuestIpcRuntime {
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
                 }
-                self.dispatch_control(session_index, &request)
+                self.dispatch_control(process, session_index, &request)
             }
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
                 self.dispatch_cmif(
                     process, session_index, &request, sync_runtime, gpu_memory_map, maxwell,
                 )
             }
+            tag if tag >= 0x10 => self.dispatch_tipc(process, session_index, &request),
             _ => return GuestSyncSvcResult::InvalidState as u32,
         };
         let reply = match reply {
@@ -827,8 +830,110 @@ impl GuestIpcRuntime {
         GuestSyncSvcResult::Success as u32
     }
 
+    /// Dispatch the source-verified SM TIPC user-service commands.
+    ///
+    /// This deliberately implements only RegisterClient, GetServiceHandle,
+    /// and DetachClient. Dynamic service registration, manager-port commands,
+    /// deferral, and Atmosphere MITM extensions remain unsupported.
+    fn dispatch_tipc(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+        request: &ParsedHipcMessage,
+    ) -> Result<CmifReply, HorizonIpcError> {
+        let session = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .copied()
+            .ok_or(HorizonIpcError::InvalidHandle)?;
+        if session.service != IpcServiceKind::Sm || session.domain {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        }
+        if request.pointer_count != 0 || request.send_count != 0
+            || request.receive_count != 0 || request.receive_list_type != 0
+            || request.copy_count != 0 || request.move_count != 0
+        {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        }
+
+        let owner_process_id = process.address_space_owner_process_id();
+        if owner_process_id == 0 {
+            return Err(HorizonIpcError::InvalidState);
+        }
+
+        let registered_process_id = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .ok_or(HorizonIpcError::InvalidHandle)?
+            .tipc_client_process_id;
+        let mut result = 0u32;
+        let mut output_handle = None;
+
+        match request.message_type {
+            // IUserInterface::RegisterClient(ClientProcessId), command 0x10.
+            0x10 => {
+                if !request.has_pid || request.process_id != Some(owner_process_id)
+                    || request.raw_len != 0
+                    || registered_process_id.is_some()
+                {
+                    result = RESULT_TIPC_INVALID_CLIENT;
+                } else {
+                    self.sessions[session_index].as_mut()
+                        .ok_or(HorizonIpcError::InvalidHandle)?
+                        .tipc_client_process_id = Some(owner_process_id);
+                }
+            }
+            // IUserInterface::GetServiceHandle(OutMoveHandle, ServiceName), command 0x11.
+            0x11 => {
+                if request.has_pid || request.raw_len != 8 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                if registered_process_id != Some(owner_process_id) {
+                    result = RESULT_TIPC_INVALID_CLIENT;
+                } else {
+                    let name_bytes = &request.raw[..8];
+                    let end = name_bytes.iter().position(|byte| *byte == 0).unwrap_or(8);
+                    let name = core::str::from_utf8(&name_bytes[..end])
+                        .map_err(|_| HorizonIpcError::InvalidMessage)?;
+                    let target = match name {
+                        "hid" | "hid:sys" => Some(IpcServiceKind::Hid),
+                        "nvdrv" => Some(IpcServiceKind::NvDrv),
+                        _ => None,
+                    };
+                    if let Some(target) = target {
+                        let (_, handle) = self.insert_session(process, target)?;
+                        output_handle = Some((handle, false));
+                    } else {
+                        return Err(HorizonIpcError::UnsupportedMessage);
+                    }
+                }
+            }
+            // IUserInterface::DetachClient(ClientProcessId), command 0x14.
+            0x14 => {
+                if !request.has_pid || request.process_id != Some(owner_process_id)
+                    || request.raw_len != 0
+                    || registered_process_id != Some(owner_process_id)
+                {
+                    result = RESULT_TIPC_INVALID_CLIENT;
+                } else {
+                    self.sessions[session_index].as_mut()
+                        .ok_or(HorizonIpcError::InvalidHandle)?
+                        .tipc_client_process_id = None;
+                }
+            }
+            _ => result = RESULT_TIPC_INVALID_METHOD,
+        }
+
+        let mut reply = CmifReply::empty();
+        reply.message_type = request.message_type;
+        reply.is_tipc = true;
+        reply.output_handle = output_handle;
+        write_u32(&mut reply.raw, 0, result);
+        reply.raw_len = 4;
+        Ok(reply)
+    }
+
     fn dispatch_control(
         &mut self,
+        process: &mut GuestProcessSession,
         session_index: usize,
         request: &ParsedHipcMessage,
     ) -> Result<CmifReply, HorizonIpcError> {
@@ -837,19 +942,52 @@ impl GuestIpcRuntime {
         {
             return Err(HorizonIpcError::InvalidMessage);
         }
+        if request.has_pid || request.copy_count != 0 || request.move_count != 0
+            || request.pointer_count != 0 || request.send_count != 0
+            || request.receive_count != 0 || request.receive_list_type != 0
+        {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        }
+
         let command_id = read_u32(&request.raw, 8).ok_or(HorizonIpcError::InvalidMessage)?;
+        let session = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .copied()
+            .ok_or(HorizonIpcError::InvalidHandle)?;
         let mut body = [0u8; 8];
+        let mut output_handle = None;
         let body_len = match command_id {
             // ConvertSessionToDomain; the root service is domain object 1.
             0 => {
-                let session = self.sessions.get_mut(session_index)
+                if session.domain {
+                    return Err(HorizonIpcError::InvalidState);
+                }
+                let entry = self.sessions.get_mut(session_index)
                     .and_then(Option::as_mut)
                     .ok_or(HorizonIpcError::InvalidHandle)?;
-                session.domain = true;
+                entry.domain = true;
                 write_u32(&mut body, 0, 1);
                 4
             }
-            // QueryPointerBufferSize
+            // CloneCurrentObject: create a new client session for the root service.
+            1 => {
+                let (_, handle) = self.insert_session(process, session.service)?;
+                output_handle = Some((handle, false));
+                0
+            }
+            // CopyFromCurrentDomain: create a client session for an existing domain object.
+            2 => {
+                if request.raw_len < CMIF_HEADER_SIZE + 4 || !session.domain {
+                    return Err(HorizonIpcError::InvalidState);
+                }
+                let object_id = read_u32(&request.raw, CMIF_HEADER_SIZE)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                let service = self.session_object_service(session_index, object_id)?;
+                let (_, handle) = self.insert_session(process, service)?;
+                output_handle = Some((handle, false));
+                0
+            }
+            // QueryPointerBufferSize.
             3 => {
                 write_u32(&mut body, 0, POINTER_BUFFER_SIZE);
                 4
@@ -857,10 +995,12 @@ impl GuestIpcRuntime {
             _ => return Err(HorizonIpcError::UnsupportedMessage),
         };
         let mut reply = CmifReply::empty();
-        reply.raw_len = build_cmif_response(false, RESULT_SUCCESS, &body[..body_len], &[], &mut reply.raw)?;
+        reply.output_handle = output_handle;
+        reply.raw_len = build_cmif_response(
+            false, RESULT_SUCCESS, &body[..body_len], &[], &mut reply.raw,
+        )?;
         Ok(reply)
     }
-
     fn dispatch_cmif(
         &mut self,
         process: &mut GuestProcessSession,
@@ -913,14 +1053,35 @@ impl GuestIpcRuntime {
             if domain_command != 1 {
                 return Err(HorizonIpcError::InvalidMessage);
             }
-            if input_object_count != 0 {
-                return Err(HorizonIpcError::UnsupportedMessage);
+            if input_object_count > MAXIMUM_DOMAIN_INPUT_OBJECTS {
+                return Err(HorizonIpcError::LimitReached);
             }
             if payload_size < CMIF_HEADER_SIZE
                 || DOMAIN_HEADER_SIZE.checked_add(payload_size)
+                    .and_then(|end| end.checked_add(input_object_count.checked_mul(4)?))
                     .map_or(true, |end| end > request.raw_len)
             {
                 return Err(HorizonIpcError::InvalidMessage);
+            }
+            if input_object_count != 0 {
+                let input_objects_start = DOMAIN_HEADER_SIZE.checked_add(payload_size)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                let session = self.sessions.get(session_index)
+                    .and_then(Option::as_ref)
+                    .ok_or(HorizonIpcError::InvalidHandle)?;
+                for index in 0..input_object_count {
+                    let offset = input_objects_start.checked_add(index.checked_mul(4)
+                        .ok_or(HorizonIpcError::InvalidMessage)?)
+                        .ok_or(HorizonIpcError::InvalidMessage)?;
+                    let input_object_id = read_u32(&request.raw, offset)
+                        .ok_or(HorizonIpcError::InvalidMessage)?;
+                    if session.service_for_domain_object(input_object_id).is_none() {
+                        return Err(HorizonIpcError::InvalidHandle);
+                    }
+                }
+                // IDs are validated against this exact session/domain, but no
+                // currently implemented SM/HID/NvDrv method consumes objects.
+                return Err(HorizonIpcError::UnsupportedMessage);
             }
             (true, object_id, DOMAIN_HEADER_SIZE, payload_size)
         } else {
@@ -2072,6 +2233,168 @@ mod copy_handle_descriptor_tests {
             runtime.sessions[0].unwrap().service_for_domain_object(object_id),
             Some(IpcServiceKind::Hid),
         );
+    }
+
+    fn ready_process(owner: u64) -> GuestProcessSession {
+        let memory = crate::guest_memory::GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(owner).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        process
+    }
+
+    fn tipc_request(tag: u16, process_id: Option<u64>, raw: &[u8]) -> ParsedHipcMessage {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, u32::from(tag));
+        let mut cursor = 8usize;
+        let mut word1 = 0u32;
+        if let Some(process_id) = process_id {
+            word1 |= 1 << 31;
+            write_u32(&mut bytes, 8, 1);
+            write_u64(&mut bytes, 12, process_id);
+            cursor = 20;
+        }
+        word1 |= ((raw.len() / 4) as u32) & 0x3FF;
+        write_u32(&mut bytes, 4, word1);
+        bytes[cursor..cursor + raw.len()].copy_from_slice(raw);
+        parse_hipc_request(0x1000, &bytes).unwrap()
+    }
+
+    #[test]
+    fn parser_decodes_bounded_receive_list_and_rejects_overlap() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        // Six raw words; one receive-list entry immediately after raw data.
+        write_u32(&mut bytes, 4, 6 | (2 << 10));
+        write_u32(&mut bytes, 16, CMIF_SFCI);
+        write_u32(&mut bytes, 32, 0x40_000);
+        write_u32(&mut bytes, 36, 0x100 << 16);
+        let parsed = parse_hipc_request(0x1000, &bytes).unwrap();
+        assert_eq!(parsed.raw_len, CMIF_HEADER_SIZE);
+        assert_eq!(parsed.receive_list_type, 2);
+        assert_eq!(parsed.receive_list_entry_count, 1);
+        assert_eq!(parsed.receive_list_entries[0], GuestIpcReceiveListEntry {
+            address: 0x40_000,
+            size: 0x100,
+        });
+
+        // An explicit receive-list offset must not overlap the raw payload.
+        write_u32(&mut bytes, 4, 6 | (2 << 10) | (6 << 20));
+        assert!(parse_hipc_request(0x1000, &bytes).is_none());
+    }
+
+    #[test]
+    fn parser_keeps_tipc_command_tag_and_raw_payload_unaligned() {
+        let request = tipc_request(0x11, None, b"nvdrv\0\0\0");
+        assert_eq!(request.message_type, 0x11);
+        assert_eq!(request.raw_len, 8);
+        assert_eq!(&request.raw[..8], b"nvdrv\0\0\0");
+    }
+
+    #[test]
+    fn sm_tipc_register_get_service_and_detach_are_process_scoped() {
+        let owner = 0x55;
+        let mut process = ready_process(owner);
+        let mut runtime = GuestIpcRuntime::new();
+        let (sm_id, sm_handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, sm_handle).unwrap();
+        assert_eq!(runtime.sessions[session_index].unwrap().object_id, sm_id);
+
+        let register = tipc_request(0x10, Some(owner), &[]);
+        assert_eq!(runtime.dispatch_tipc(&mut process, session_index, &register).unwrap().message_type, 0x10);
+        assert_eq!(runtime.sessions[session_index].unwrap().tipc_client_process_id, Some(owner));
+
+        let get_service = tipc_request(0x11, None, b"nvdrv\0\0\0");
+        let reply = runtime.dispatch_tipc(&mut process, session_index, &get_service).unwrap();
+        assert_eq!(reply.message_type, 0x11);
+        assert!(reply.is_tipc);
+        assert_eq!(reply.raw_len, 4);
+        assert_eq!(read_u32(&reply.raw, 0), Some(0));
+        let (service_handle, is_copy) = reply.output_handle.unwrap();
+        assert!(!is_copy);
+        assert!(matches!(
+            process.handle_object(service_handle),
+            Ok(GuestHandleObject::Session { .. })
+        ));
+
+        let detach = tipc_request(0x14, Some(owner), &[]);
+        runtime.dispatch_tipc(&mut process, session_index, &detach).unwrap();
+        assert_eq!(runtime.sessions[session_index].unwrap().tipc_client_process_id, None);
+    }
+
+    #[test]
+    fn sm_tipc_rejects_foreign_client_pid_and_unimplemented_registration() {
+        let mut process = ready_process(0x55);
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let index = runtime.session_index_for_handle(&process, handle).unwrap();
+
+        let foreign = tipc_request(0x10, Some(0x66), &[]);
+        let reply = runtime.dispatch_tipc(&mut process, index, &foreign).unwrap();
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_TIPC_INVALID_CLIENT));
+
+        let valid_register = tipc_request(0x10, Some(0x55), &[]);
+        runtime.dispatch_tipc(&mut process, index, &valid_register).unwrap();
+        let register_service = tipc_request(0x12, None, b"test\0\0\0\0");
+        assert!(matches!(
+            runtime.dispatch_tipc(&mut process, index, &register_service),
+            Err(HorizonIpcError::UnsupportedMessage),
+        ));
+    }
+
+    #[test]
+    fn control_clone_and_copy_from_domain_return_moved_session_handles() {
+        let mut process = ready_process(0x77);
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, root_handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let index = runtime.session_index_for_handle(&process, root_handle).unwrap();
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_CONTROL,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE,
+            has_pid: false,
+            process_id: None,
+            receive_list_type: 0,
+            receive_list_offset: 0,
+            receive_list_entries: [GuestIpcReceiveListEntry::default(); MAXIMUM_RECEIVE_LIST_ENTRIES],
+            receive_list_entry_count: 0,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        write_u32(&mut request.raw, 0, CMIF_SFCI);
+        write_u32(&mut request.raw, 8, 1);
+        let clone_reply = runtime.dispatch_control(&mut process, index, &request).unwrap();
+        let (cloned_handle, is_copy) = clone_reply.output_handle.unwrap();
+        assert!(!is_copy);
+        assert!(matches!(
+            process.handle_object(cloned_handle),
+            Ok(GuestHandleObject::Session { .. })
+        ));
+
+        runtime.sessions[index].as_mut().unwrap().domain = true;
+        let domain_id = runtime.sessions[index].as_mut().unwrap()
+            .add_domain_object(IpcServiceKind::Hid).unwrap();
+        write_u32(&mut request.raw, 8, 2);
+        write_u32(&mut request.raw, CMIF_HEADER_SIZE, domain_id);
+        request.raw_len = CMIF_HEADER_SIZE + 4;
+        let copy_reply = runtime.dispatch_control(&mut process, index, &request).unwrap();
+        let (copied_handle, copied_as_copy) = copy_reply.output_handle.unwrap();
+        assert!(!copied_as_copy);
+        assert!(matches!(
+            process.handle_object(copied_handle),
+            Ok(GuestHandleObject::Session { .. })
+        ));
     }
 
     fn memory_write_bad_path(process: &mut GuestProcessSession, address: u64, bytes: &[u8]) {
