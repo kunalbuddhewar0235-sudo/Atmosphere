@@ -9304,11 +9304,6 @@ mod registered_service_request_reply_tests {
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
     }
-}
-
-/// Module-level core-initialization ABI guard.
-pub fn abi_self_check() -> bool {
-    GuestIpcRuntime::abi_self_check()
 
     #[test]
     fn registered_session_handles_copy_and_move_between_processes() {
@@ -9436,4 +9431,9 @@ pub fn abi_self_check() -> bool {
         }));
     }
 
+}
+
+/// Module-level core-initialization ABI guard.
+pub fn abi_self_check() -> bool {
+    GuestIpcRuntime::abi_self_check()
 }
