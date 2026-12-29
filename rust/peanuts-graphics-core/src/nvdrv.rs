@@ -52,6 +52,7 @@ pub const NVHOST_CTRL_GPU_ZCULL_GET_CTX_SIZE: u32 = 0x8004_4701;
 pub const NVHOST_CTRL_GPU_ZCULL_GET_INFO: u32 = 0x8028_4702;
 pub const NVHOST_CTRL_GPU_GET_ACTIVE_SLOT_MASK: u32 = 0x8008_4714;
 pub const NVHOST_CTRL_GPU_PMU_GET_LOAD: u32 = 0x8004_4715;
+pub const NVHOST_CTRL_GPU_GET_GPU_TIME: u32 = 0xC010_471C;
 pub const NVHOST_CTRL_GPU_GET_CHARACTERISTICS: u32 = 0xC0B0_4705;
 pub const NVHOST_CTRL_GPU_GET_TPC_MASKS: u32 = 0xC018_4706;
 pub const GM20B_GPU_CHARACTERISTICS_SIZE: usize = 0xA0;
@@ -2025,6 +2026,13 @@ impl NvDrvManager {
                 write_u32(&mut output, 0, 100)?;
                 Ok(output)
             }
+            NVHOST_CTRL_GPU_GET_GPU_TIME => {
+                require_len(input, 16)?;
+                let mut output = input.to_vec();
+                write_u64(&mut output, 0, monotonic_gpu_timestamp_ns())?;
+                write_u64(&mut output, 8, 0)?;
+                Ok(output)
+            }
             NVHOST_CTRL_GPU_GET_CHARACTERISTICS => {
                 require_len(input, 16 + GM20B_GPU_CHARACTERISTICS_SIZE)?;
                 let buffer_size = read_u64(input, 0)?;
@@ -2534,6 +2542,22 @@ mod transfer_memory_initialization_tests {
         );
         assert_eq!(pmu_load.result, NvResultCode::Success);
         assert_eq!(read_u32(&pmu_load.output, 0), Ok(100));
+
+        let mut gpu_time_input = [0u8; 16];
+        let first_gpu_time = manager.ioctl(
+            fd, NVHOST_CTRL_GPU_GET_GPU_TIME, &gpu_time_input, &mut memory_api,
+        );
+        assert_eq!(first_gpu_time.result, NvResultCode::Success);
+        assert_eq!(first_gpu_time.output.len(), 16);
+        assert_eq!(read_u64(&first_gpu_time.output, 8), Ok(0));
+        let second_gpu_time = manager.ioctl(
+            fd, NVHOST_CTRL_GPU_GET_GPU_TIME, &gpu_time_input, &mut memory_api,
+        );
+        assert_eq!(second_gpu_time.result, NvResultCode::Success);
+        assert!(
+            read_u64(&second_gpu_time.output, 0).unwrap()
+                >= read_u64(&first_gpu_time.output, 0).unwrap(),
+        );
 
         assert_eq!(
             manager.ioctl(fd, NVHOST_CTRL_GPU_GET_ACTIVE_SLOT_MASK, &[0; 4], &mut memory_api).result,
@@ -3163,6 +3187,7 @@ pub fn abi_self_check() -> bool {
         && NVHOST_CTRL_GPU_ZCULL_GET_INFO == 0x8028_4702
         && NVHOST_CTRL_GPU_GET_ACTIVE_SLOT_MASK == 0x8008_4714
         && NVHOST_CTRL_GPU_PMU_GET_LOAD == 0x8004_4715
+        && NVHOST_CTRL_GPU_GET_GPU_TIME == 0xC010_471C
         && NVHOST_CTRL_GPU_GET_CHARACTERISTICS == 0xC0B0_4705
         && NVHOST_CTRL_GPU_GET_TPC_MASKS == 0xC018_4706
         && GM20B_GPU_CHARACTERISTICS_SIZE == 0xA0
@@ -3197,6 +3222,12 @@ fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
     if alignment == 0 { return None; }
     let remainder = value % alignment;
     if remainder == 0 { Some(value) } else { value.checked_add(alignment - remainder) }
+}
+
+fn monotonic_gpu_timestamp_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 fn ioctl_fixed_output(input: &[u8], expected: usize) -> Result<Vec<u8>, NvDrvError> {
