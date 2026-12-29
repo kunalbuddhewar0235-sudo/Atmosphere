@@ -6831,7 +6831,7 @@ fn import_ipc_handle_transfers(
             SmServiceHandleTransferObject::Process(process_wait) => runtime
                 .import_process_wait_handles(process, std::slice::from_ref(process_wait))
                 .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
-            SmServiceHandleTransferObject::ServicePort { port_object_id: _ } => {
+            SmServiceHandleTransferObject::ServicePort { port_object_id } => {
                 if !service_ports_live {
                     Err(GuestSyncSvcResult::InvalidHandle)
                 } else {
