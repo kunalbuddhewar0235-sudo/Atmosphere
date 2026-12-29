@@ -2053,6 +2053,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ipc_staging_buffer_preserves_pointer_offset_and_copies_initial_bytes() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        let initial = [0x10, 0x20, 0x30, 0x40, 0x50];
+        let (address, identity, mapped_size) = memory.map_ipc_staging_buffer(
+            0x12_345,
+            initial.len(),
+            Permissions::READ_WRITE,
+            &initial,
+        ).unwrap();
+        assert_eq!(address % PAGE_SIZE as u64, 0x345);
+        assert_eq!(mapped_size, PAGE_SIZE);
+        assert_eq!(
+            memory.mapped_region_identity(address, initial.len()).unwrap(),
+            identity,
+        );
+        let mut readback = [0u8; 5];
+        memory.read(address, &mut readback).unwrap();
+        assert_eq!(readback, initial);
+
+        memory.write(address + 2, &[0xAA, 0xBB]).unwrap();
+        memory.read(address, &mut readback).unwrap();
+        assert_eq!(readback, [0x10, 0x20, 0xAA, 0xBB, 0x50]);
+
+        memory.unmap_ipc_staging_buffer(identity, mapped_size).unwrap();
+        assert_eq!(
+            memory.unmap_ipc_staging_buffer(identity, mapped_size),
+            Err(MemoryError::MissingMapping),
+        );
+    }
+
+    #[test]
+    fn ipc_staging_mapping_enforces_direction_and_rejects_stale_unmap() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        let (output_address, output_identity, output_size) = memory.map_ipc_staging_buffer(
+            0x20_000,
+            8,
+            Permissions::WRITE,
+            &[],
+        ).unwrap();
+        assert!(memory.validate_write(output_address, 8));
+        assert!(!memory.validate_read(output_address, 8));
+        memory.write(output_address, b"response").unwrap();
+
+        memory.unmap_ipc_staging_buffer(output_identity, output_size).unwrap();
+        memory.map(
+            output_identity.base,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        assert_eq!(
+            memory.unmap_ipc_staging_buffer(output_identity, output_size),
+            Err(MemoryError::StaleMappingIdentity),
+            "stale IPC lease must not unmap a replacement guest mapping",
+        );
+    }
+
+    #[test]
     fn thread_local_regions_match_native_page_and_slot_layout() {
         let mut memory = GuestMemory::new(PAGE_SIZE as u64).unwrap();
         let addresses: Vec<u64> = (0..THREAD_LOCAL_REGIONS_PER_PAGE)
