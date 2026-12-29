@@ -5,7 +5,7 @@
 //! ring buffers at 0x9A28 and 0xAE08. Only changed ring ranges are copied into
 //! each mapped guest view, never the full 256 KiB block per frame.
 
-use crate::guest_memory::{GuestMemory, MemoryError};
+use crate::guest_memory::{GuestMemory, GuestMemorySharedRegion, MemoryError, Permissions};
 use crate::hid_input::{HidInputSnapshot, MAXIMUM_TOUCH_POINTS};
 
 pub const HID_SHARED_MEMORY_SIZE: usize = 0x40000;
@@ -74,6 +74,7 @@ impl From<MemoryError> for HidSharedMemoryError {
 pub struct HidSharedMemory {
     object_id: u64,
     bytes: Vec<u8>,
+    shared_region: Option<GuestMemorySharedRegion>,
     mapped_bases: [u64; 4],
     mapped_count: usize,
     last_sample_number: u64,
@@ -100,6 +101,7 @@ impl HidSharedMemory {
         let mut value = Self {
             object_id,
             bytes,
+            shared_region: None,
             mapped_bases: [0; 4],
             mapped_count: 0,
             last_sample_number: 0,
@@ -114,7 +116,48 @@ impl HidSharedMemory {
             dirty: true,
         };
         value.initialize_layout();
+        value.shared_region = Some(GuestMemorySharedRegion::try_from_bytes(&value.bytes)
+            .map_err(HidSharedMemoryError::Memory)?);
         Ok(value)
+    }
+
+    pub(crate) fn from_shared_region(
+        object_id: u64,
+        shared_region: GuestMemorySharedRegion,
+    ) -> Result<Self, HidSharedMemoryError> {
+        if object_id == 0 || shared_region.size() != HID_SHARED_MEMORY_SIZE {
+            return Err(HidSharedMemoryError::InvalidArgument);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(HID_SHARED_MEMORY_SIZE)
+            .map_err(|_| HidSharedMemoryError::AllocationFailure)?;
+        bytes.resize(HID_SHARED_MEMORY_SIZE, 0);
+        shared_region.read_into(0, &mut bytes)
+            .map_err(HidSharedMemoryError::Memory)?;
+        Ok(Self {
+            object_id,
+            bytes,
+            shared_region: Some(shared_region),
+            mapped_bases: [0; 4],
+            mapped_count: 0,
+            last_sample_number: 0,
+            touch_active: false,
+            npad_active: false,
+            touch_width: 1280,
+            touch_height: 720,
+            npad_state_index: 0,
+            published_npad_state_index: 0,
+            published_npad_active: false,
+            touch_clear_pending: false,
+            dirty: false,
+        })
+    }
+
+    pub(crate) fn export_shared_region(
+        &self,
+    ) -> Result<GuestMemorySharedRegion, HidSharedMemoryError> {
+        self.shared_region.as_ref().cloned()
+            .ok_or(HidSharedMemoryError::InvalidMapping)
     }
 
     pub fn object_id(&self) -> u64 {
@@ -260,12 +303,9 @@ impl HidSharedMemory {
         if self.mapped_count >= self.mapped_bases.len() {
             return Err(HidSharedMemoryError::MappingLimit);
         }
-        memory.map(
-            address,
-            size,
-            crate::guest_memory::Permissions::READ,
-            Some(&self.bytes),
-        )?;
+        let shared_region = self.shared_region.as_ref()
+            .ok_or(HidSharedMemoryError::InvalidMapping)?;
+        memory.map_shared_region_alias(address, shared_region, Permissions::READ)?;
         self.mapped_bases[self.mapped_count] = address;
         self.mapped_count += 1;
         Ok(())
@@ -392,6 +432,9 @@ impl HidSharedMemory {
             }
         }
 
+        self.shared_region.as_ref()
+            .ok_or(HidSharedMemoryError::InvalidMapping)?
+            .write_all(&self.bytes)?;
         self.last_sample_number = sample_number;
         if publish_npad {
             self.published_npad_state_index = current_npad_index;
