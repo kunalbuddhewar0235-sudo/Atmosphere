@@ -8,8 +8,9 @@
 //! Per-process NvDrv descriptors are owned by this same IPC runtime and share
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
-//! TIPC, async IPC, domain input-object transfer, receive-list descriptors,
-//! Ioctl3 and unsupported NvDrv device ioctls remain explicitly unsupported.
+//! Exchange descriptors are decoded and used for NvDrv Ioctl input/output.
+//! Async IPC, domain input-object transfer, receive-list descriptors, Ioctl3,
+//! and unsupported NvDrv device ioctls remain explicitly unsupported.
 //! Transfer-memory SVC 0x51/0x52 aliases are backed by shared Rust-owned pages.
 
 use crate::guest_handles::GuestHandleObject;
@@ -194,6 +195,8 @@ struct ParsedHipcMessage {
     send_count: usize,
     receive_buffers: [GuestIpcMappedBuffer; MAXIMUM_MAPPED_BUFFERS],
     receive_count: usize,
+    exchange_buffers: [GuestIpcMappedBuffer; MAXIMUM_MAPPED_BUFFERS],
+    exchange_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -751,7 +754,8 @@ impl GuestIpcRuntime {
             || request.message_type == HIPC_TIPC_CLOSE
         {
             if request.pointer_count != 0 || request.send_count != 0
-                || request.receive_count != 0 || request.copy_count != 0
+                || request.receive_count != 0 || request.exchange_count != 0
+                || request.copy_count != 0
                 || request.move_count != 0 || request.raw_len != 0
             {
                 return GuestSyncSvcResult::InvalidState as u32;
@@ -765,7 +769,8 @@ impl GuestIpcRuntime {
         let reply = match request.message_type {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
                 if request.pointer_count != 0 || request.send_count != 0
-                    || request.receive_count != 0 || request.copy_count != 0
+                    || request.receive_count != 0 || request.exchange_count != 0
+                || request.copy_count != 0
                     || request.move_count != 0
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
@@ -818,7 +823,8 @@ impl GuestIpcRuntime {
             return Err(HorizonIpcError::UnsupportedMessage);
         }
         if request.pointer_count != 0 || request.send_count != 0
-            || request.receive_count != 0 || request.copy_count != 0
+            || request.receive_count != 0 || request.exchange_count != 0
+                || request.copy_count != 0
             || request.move_count != 0
         {
             return Err(HorizonIpcError::UnsupportedMessage);
@@ -958,7 +964,7 @@ impl GuestIpcRuntime {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
                 if request.pointer_count != 0 || request.send_count != 0
-                    || request.receive_count != 0
+                    || request.receive_count != 0 || request.exchange_count != 0
                 {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
@@ -987,6 +993,7 @@ impl GuestIpcRuntime {
         let service = self.session_object_service(session_index, domain_object_id)?;
         if service != IpcServiceKind::NvDrv
             && (request.send_count != 0 || request.receive_count != 0
+                || request.exchange_count != 0
                 || request.copy_count != 0 || request.move_count != 0)
         {
             return Err(HorizonIpcError::UnsupportedMessage);
@@ -1349,7 +1356,12 @@ impl GuestIpcRuntime {
                     validate_nvdrv_output_buffer(process, buffer, command_size)?;
                     Some(buffer)
                 } else {
-                    if request.receive_count != 0 {
+                    let input_uses_exchange = direction & 1 != 0
+                        && request.pointer_count == 0 && request.send_count == 0
+                        && request.exchange_count == 1;
+                    if request.receive_count != 0
+                        || (request.exchange_count != 0 && !input_uses_exchange)
+                    {
                         return Err(HorizonIpcError::UnsupportedMessage);
                     }
                     None
@@ -1382,6 +1394,7 @@ impl GuestIpcRuntime {
             2 => {
                 validate_nvdrv_payload(payload, 4)?;
                 if request.send_count != 0 || request.receive_count != 0
+                    || request.exchange_count != 0
                     || request.pointer_count != 0 || request.copy_count != 0
                     || request.move_count != 0
                 {
@@ -1404,7 +1417,10 @@ impl GuestIpcRuntime {
             // copy descriptors; moved/foreign/stale handles fail closed.
             3 => {
                 validate_nvdrv_payload(payload, 4)?;
-                if request.copy_count != 2 || request.move_count != 0 || request.has_pid {
+                if request.copy_count != 2 || request.move_count != 0 || request.has_pid
+                    || request.pointer_count != 0 || request.send_count != 0
+                    || request.receive_count != 0 || request.exchange_count != 0
+                {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
                 let process_handle = request.copy_handles[0];
@@ -1467,7 +1483,7 @@ impl GuestIpcRuntime {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
                 validate_nvdrv_payload(payload, 8)?;
-                if request.pointer_count != 0
+                if request.pointer_count != 0 || request.exchange_count != 0
                     || request.send_count != 2 || request.receive_count != 1
                 {
                     return Err(HorizonIpcError::UnsupportedMessage);
@@ -1650,13 +1666,13 @@ fn parse_hipc_request(
     let receive_count = ((word0 >> 24) & 0xF) as usize;
     let exchange_count = ((word0 >> 28) & 0xF) as usize;
     let raw_total = ((word1 & 0x3FF) as usize).checked_mul(4)?;
-    let receive_list_count = ((word1 >> 10) & 0xF) as usize;
+    let receive_static_mode = ((word1 >> 10) & 0xF) as usize;
     let has_handle_desc = (word1 & (1 << 31)) != 0;
     if pointer_count > MAXIMUM_POINTER_BUFFERS
         || send_count > MAXIMUM_MAPPED_BUFFERS
         || receive_count > MAXIMUM_MAPPED_BUFFERS
-        || exchange_count != 0
-        || receive_list_count != 0
+        || exchange_count > MAXIMUM_MAPPED_BUFFERS
+        || receive_static_mode != 0
         || (word1 & 0x7FFF_C000) != 0
     {
         return None;
@@ -1723,6 +1739,11 @@ fn parse_hipc_request(
         *buffer = parse_hipc_mapped_buffer(bytes, cursor)?;
         cursor = cursor.checked_add(12)?;
     }
+    let mut exchange_buffers = [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS];
+    for buffer in exchange_buffers.iter_mut().take(exchange_count) {
+        *buffer = parse_hipc_mapped_buffer(bytes, cursor)?;
+        cursor = cursor.checked_add(12)?;
+    }
     if cursor > HIPC_MESSAGE_SIZE {
         return None;
     }
@@ -1763,6 +1784,8 @@ fn parse_hipc_request(
         send_count,
         receive_buffers,
         receive_count,
+        exchange_buffers,
+        exchange_count,
     })
 }
 
@@ -1788,6 +1811,31 @@ mod copy_handle_descriptor_tests {
         assert_eq!(parsed.move_count, 0);
         assert_eq!(read_u32(&parsed.raw, 0), Some(CMIF_SFCI));
         assert_eq!(read_u32(&parsed.raw, 8), Some(3));
+    }
+
+    #[test]
+    fn parser_reads_one_exchange_buffer_before_aligned_cmif_data() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32 | (1 << 28));
+        write_u32(&mut bytes, 4, 4); // Four CMIF data words.
+        write_u32(&mut bytes, 8, 0x20); // W descriptor size low.
+        write_u32(&mut bytes, 12, 0x40_000); // W descriptor address low.
+        write_u32(&mut bytes, 16, 0); // Normal transfer mode; no high address bits.
+        write_u32(&mut bytes, 32, CMIF_SFCI);
+
+        let parsed = parse_hipc_request(0x1000, &bytes)
+            .expect("one bounded exchange descriptor should parse");
+        assert_eq!(parsed.exchange_count, 1);
+        assert_eq!(parsed.exchange_buffers[0].address, 0x40_000);
+        assert_eq!(parsed.exchange_buffers[0].size, 0x20);
+        assert_eq!(read_u32(&parsed.raw, 0), Some(CMIF_SFCI));
+    }
+
+    #[test]
+    fn parser_rejects_exchange_descriptors_over_the_bounded_capacity() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32 | (5 << 28));
+        assert!(parse_hipc_request(0x1000, &bytes).is_none());
     }
 
     #[test]
@@ -1849,6 +1897,8 @@ mod copy_handle_descriptor_tests {
             send_count: 0,
             receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
         };
         request.raw[..8].copy_from_slice(b"hid\0\0\0\0\0");
 
@@ -1877,6 +1927,55 @@ mod copy_handle_descriptor_tests {
             .expect("TIPC command data is placed immediately after the HIPC header");
         assert_eq!(parsed.raw_len, 8);
         assert_eq!(&parsed.raw[..8], b"hid\0\0\0\0\0");
+    }
+
+    #[test]
+    fn nvdrv_ioctl_exchange_buffer_is_read_and_written_in_place() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+
+        let initial = [1u8, 2, 3, 4];
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(
+            0x40_000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            Some(&initial),
+        ).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE,
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 1,
+        };
+        request.exchange_buffers[0] = GuestIpcMappedBuffer {
+            address: 0x40_000,
+            size: initial.len() as u64,
+        };
+
+        let input = read_nvdrv_ioctl_input(&process, &request, initial.len()).unwrap();
+        assert_eq!(input, initial);
+
+        let output = select_nvdrv_output_buffer(&request).unwrap();
+        write_nvdrv_output(&mut process, output, &[9, 8, 7, 6]).unwrap();
+
+        let mut actual = [0u8; 4];
+        process.address_space().unwrap().read(0x40_000, &mut actual).unwrap();
+        assert_eq!(actual, [9, 8, 7, 6]);
     }
 
     #[test]
@@ -1955,6 +2054,8 @@ mod copy_handle_descriptor_tests {
             send_count: 0,
             receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
         };
 
         let reply = runtime.dispatch_tipc(&mut process, session_index, &request).unwrap();
@@ -2014,6 +2115,8 @@ mod copy_handle_descriptor_tests {
             send_count: 0,
             receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
         };
         let mut runtime = GuestIpcRuntime::new();
         let mut gpu_memory_map = GuestGpuMemoryMap::new();
@@ -2081,6 +2184,8 @@ mod copy_handle_descriptor_tests {
             send_count: 0,
             receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
         };
         request.pointer_buffers[0] = GuestIpcPointerBuffer {
             index: 0,
@@ -2184,7 +2289,8 @@ fn read_nvdrv_open_path(
     process: &GuestProcessSession,
     request: &ParsedHipcMessage,
 ) -> Result<Vec<u8>, HorizonIpcError> {
-    if request.send_count == 0 && request.pointer_count == 1 && request.receive_count == 0 {
+    if request.send_count == 0 && request.pointer_count == 1
+        && request.receive_count == 0 && request.exchange_count == 0 {
         let pointer = request.pointer_buffers[0];
         let length = usize::try_from(pointer.size).map_err(|_| HorizonIpcError::InvalidMessage)?;
         if length == 0 || length > 64 || pointer.address == 0 {
@@ -2197,7 +2303,8 @@ fn read_nvdrv_open_path(
             .read(pointer.address, &mut output)?;
         return normalize_nvdrv_path(output);
     }
-    if request.pointer_count == 0 && request.send_count == 1 && request.receive_count == 0 {
+    if request.pointer_count == 0 && request.send_count == 1
+        && request.receive_count == 0 && request.exchange_count == 0 {
         let path = read_guest_mapped_buffer(process, request.send_buffers[0], 64)?;
         return normalize_nvdrv_path(path);
     }
@@ -2248,16 +2355,31 @@ fn read_nvdrv_ioctl_input(
             .read(pointer.address, &mut output)?;
         return Ok(output);
     }
+    if request.send_count == 0 && request.pointer_count == 0
+        && request.exchange_count == 1
+    {
+        return read_guest_mapped_buffer(
+            process, request.exchange_buffers[0], MAXIMUM_NVDRV_IOCTL_BYTES,
+        );
+    }
     Err(HorizonIpcError::UnsupportedMessage)
 }
 
 fn select_nvdrv_output_buffer(
     request: &ParsedHipcMessage,
 ) -> Result<GuestIpcMappedBuffer, HorizonIpcError> {
-    if request.send_count > 2 || request.receive_count != 1 {
+    if request.send_count > 2 || request.pointer_count > 1
+        || request.receive_count > 1 || request.exchange_count > 1
+        || (request.receive_count == 0 && request.exchange_count == 0)
+        || (request.receive_count != 0 && request.exchange_count != 0)
+    {
         return Err(HorizonIpcError::UnsupportedMessage);
     }
-    let output = request.receive_buffers[0];
+    let output = if request.receive_count == 1 {
+        request.receive_buffers[0]
+    } else {
+        request.exchange_buffers[0]
+    };
     if output.address == 0 || output.size == 0
         || output.size > MAXIMUM_NVDRV_IOCTL_BYTES as u64
     {
