@@ -10045,6 +10045,114 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_event_wait_timeout_copies_event_id_and_query_event_signals() {
+        const PROCESS_ID: u64 = 0xA4F3;
+        const INPUT_ADDRESS: u64 = 0x90_000;
+        const OUTPUT_ADDRESS: u64 = 0x91_000;
+        const SYNCPOINT_ID: u32 = 3;
+
+        let mut process = process_with_ipc_thread(PROCESS_ID);
+        process.address_space_mut().unwrap()
+            .map(INPUT_ADDRESS, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        process.address_space_mut().unwrap()
+            .map(OUTPUT_ADDRESS, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let ctrl_fd = runtime.nvdrv.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+
+        let mut wait_input = [0u8; 16];
+        write_u32(&mut wait_input, 0, SYNCPOINT_ID).unwrap();
+        write_u32(&mut wait_input, 4, 1).unwrap();
+        write_u32(&mut wait_input, 8, 50_000).unwrap();
+        write_u32(&mut wait_input, 12, 0).unwrap();
+        process.address_space_mut().unwrap().write(INPUT_ADDRESS, &wait_input).unwrap();
+
+        let wait_command = crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_WAIT;
+        let mut wait_payload = [0u8; 12];
+        write_u32(&mut wait_payload, 0, ctrl_fd);
+        write_u32(&mut wait_payload, 4, wait_command);
+        write_u16(&mut wait_payload, 8, 16);
+        let mut wait_request = cmif_request(1, &wait_payload);
+        wait_request.pointer_count = 1;
+        wait_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: INPUT_ADDRESS, size: 16,
+        };
+        wait_request.send_count = 1;
+        wait_request.receive_count = 1;
+        wait_request.receive_static_count = 1;
+        wait_request.receive_static_mode = 3;
+        wait_request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: OUTPUT_ADDRESS, size: 16,
+        };
+
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &wait_request, 1, &wait_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(body_len, 4);
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Timeout as u32));
+
+        let mut wait_reply = [0u8; 16];
+        process.address_space().unwrap().read(OUTPUT_ADDRESS, &mut wait_reply).unwrap();
+        let event_id = read_u32(&wait_reply, 12).unwrap();
+        assert!(event_id < crate::nvhost_syncpoint::MAX_NVHOST_USER_EVENTS as u32);
+        assert_eq!(runtime.nvdrv.ctrl_user_event_state(ctrl_fd, event_id), Some(false));
+
+        // QueryEvent uses the exact event id returned in the timeout payload.
+        let mut query_payload = [0u8; 8];
+        write_u32(&mut query_payload, 0, ctrl_fd);
+        write_u32(&mut query_payload, 4, event_id);
+        let query_request = cmif_request(4, &query_payload);
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &query_request, 4, &query_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        let returned = output_handle.take().unwrap();
+        assert!(returned.1);
+        let event_handle = returned.0;
+        assert!(!sync_runtime.export_event_handle(&process, event_handle)
+            .unwrap().signaled.load(Ordering::Acquire));
+
+        // The guest's syncpoint increment refreshes the same event endpoint
+        // returned by QueryEvent, completing the timeout hand-off.
+        process.address_space_mut().unwrap()
+            .write(INPUT_ADDRESS, &SYNCPOINT_ID.to_le_bytes()).unwrap();
+        let mut incr_payload = [0u8; 12];
+        write_u32(&mut incr_payload, 0, ctrl_fd);
+        write_u32(
+            &mut incr_payload, 4,
+            crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_INCR,
+        );
+        write_u16(&mut incr_payload, 8, 0);
+        let mut incr_request = cmif_request(1, &incr_payload);
+        incr_request.pointer_count = 1;
+        incr_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: INPUT_ADDRESS, size: 4,
+        };
+        incr_request.send_count = 1;
+        incr_request.receive_count = 1;
+        incr_request.receive_static_count = 1;
+        incr_request.receive_static_mode = 3;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &incr_request, 1, &incr_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert_eq!(runtime.nvdrv.syncpoint_read(SYNCPOINT_ID), Ok(1));
+        assert!(sync_runtime.export_event_handle(&process, event_handle)
+            .unwrap().signaled.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn nvdrv_service_commands_query_events_status_aruid_and_ioctl3() {
         const PROCESS_ID: u64 = 0xA4F1;
         const TEST_MEMORY: u64 = 0x90_000;
