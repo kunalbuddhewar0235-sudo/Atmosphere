@@ -6843,6 +6843,8 @@ mod registered_service_request_reply_tests {
             TEST_HANDLES_ARRAY,
             &server_handle.to_le_bytes(),
         ).unwrap();
+        let server_mapped_before_request =
+            owner_process.address_space().unwrap().mapped_bytes();
 
         const CLIENT_POINTER_BASE: u64 = 0xA0000;
         const CLIENT_POINTER_BUFFER: u64 = CLIENT_POINTER_BASE + 0x123;
@@ -7011,6 +7013,11 @@ mod registered_service_request_reply_tests {
         client_process.address_space().unwrap()
             .read(CLIENT_STATIC_BUFFER, &mut static_received).unwrap();
         assert_eq!(&static_received, b"static-output");
+        assert_eq!(
+            owner_process.address_space().unwrap().mapped_bytes(),
+            server_mapped_before_request,
+            "all receiver-side IPC staging mappings must be reclaimed after the reply",
+        );
         assert!(sm_service_registry_lock().messages.iter().all(Option::is_none));
 
         owner_runtime.release_process_services(&mut owner_process);
