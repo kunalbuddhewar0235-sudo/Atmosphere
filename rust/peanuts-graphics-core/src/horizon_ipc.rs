@@ -28,6 +28,7 @@ use crate::guest_sync_runtime::{
 };
 use crate::hid_input::HidInputSnapshot;
 use crate::hid_shared_memory::{HidSharedMemory, HidSharedMemoryError, HID_SHARED_MEMORY_SIZE};
+use crate::kernel_shared_memory::{KernelSharedMemory, KernelSharedMemoryError, KernelSharedMemoryTransfer};
 use crate::horizon_svc::{
     GuestSvcContext, GuestSvcDisposition, GuestSvcResult, HorizonMemorySvcResult,
 };
@@ -119,6 +120,7 @@ pub enum HorizonIpcError {
     Synchronization(GuestSyncSvcResult),
     Memory(MemoryError),
     SharedMemory(HidSharedMemoryError),
+    KernelSharedMemory(KernelSharedMemoryError),
 }
 
 impl From<MemoryError> for HorizonIpcError {
@@ -127,6 +129,10 @@ impl From<MemoryError> for HorizonIpcError {
 
 impl From<HidSharedMemoryError> for HorizonIpcError {
     fn from(error: HidSharedMemoryError) -> Self { Self::SharedMemory(error) }
+}
+
+impl From<KernelSharedMemoryError> for HorizonIpcError {
+    fn from(error: KernelSharedMemoryError) -> Self { Self::KernelSharedMemory(error) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,6 +363,7 @@ enum SmServiceHandleTransferObject {
     /// fail-closed because owner registration and alias teardown are distinct.
     ServicePort { port_object_id: u64 },
     SharedMemory { object_id: u64, backing: GuestMemorySharedRegion },
+    KernelSharedMemory(KernelSharedMemoryTransfer),
     TransferMemory(GuestTransferMemoryTransfer),
     Session {
         session: IpcSession,
@@ -383,6 +390,7 @@ fn ipc_handle_service_ports_are_live(
         | SmServiceHandleTransferObject::Process(_)
         | SmServiceHandleTransferObject::Thread(_)
         | SmServiceHandleTransferObject::SharedMemory { .. }
+        | SmServiceHandleTransferObject::KernelSharedMemory(_)
         | SmServiceHandleTransferObject::TransferMemory(_)
         | SmServiceHandleTransferObject::Session { .. } => true,
     })
@@ -726,6 +734,8 @@ pub struct GuestIpcRuntime {
     session_leases: Vec<SmServiceSessionLease>,
     /// Shared-memory handles imported from other guest processes.
     imported_shared_memories: Vec<HidSharedMemory>,
+    /// Generic KSharedMemory objects, including transferred service-owned backing.
+    kernel_shared_memories: Vec<KernelSharedMemory>,
     hid_shared_memory_object_id: u64,
     touch_active: bool,
     npad_active: bool,
@@ -755,6 +765,7 @@ impl GuestIpcRuntime {
             hid_shared_memory: None,
             session_leases: Vec::new(),
             imported_shared_memories: Vec::new(),
+            kernel_shared_memories: Vec::new(),
             hid_shared_memory_object_id: 0,
             touch_active: false,
             npad_active: false,
@@ -1256,6 +1267,9 @@ impl GuestIpcRuntime {
             for shared in &mut self.imported_shared_memories {
                 let _ = shared.unmap_all_from(memory);
             }
+            for shared in &mut self.kernel_shared_memories {
+                let _ = shared.unmap_all_from(memory);
+            }
         }
         for owned in &mut self.owned_sm_services {
             if let Some(entry) = *owned {
@@ -1264,6 +1278,7 @@ impl GuestIpcRuntime {
             *owned = None;
         }
         self.imported_shared_memories.clear();
+        self.kernel_shared_memories.clear();
         for slot in &mut self.sessions {
             if let Some(session) = slot {
                 if let Some(connection_id) = session.registered_service_connection_id {
@@ -1377,27 +1392,36 @@ impl GuestIpcRuntime {
         &self,
         process: &GuestProcessSession,
         handle: u32,
-    ) -> Result<(u64, GuestMemorySharedRegion), GuestSyncSvcResult> {
+    ) -> Result<SmServiceHandleTransferObject, GuestSyncSvcResult> {
         let object = process.handle_object(handle)
             .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
         let GuestHandleObject::SharedMemory { object_id } = object else {
             return Err(GuestSyncSvcResult::InvalidHandle);
         };
-        let backing = if self.hid_shared_memory.as_ref()
+        if self.hid_shared_memory.as_ref()
             .is_some_and(|shared| shared.object_id() == object_id)
         {
-            self.hid_shared_memory.as_ref()
+            let backing = self.hid_shared_memory.as_ref()
                 .ok_or(GuestSyncSvcResult::InvalidHandle)?
                 .export_shared_region()
-                .map_err(|_| GuestSyncSvcResult::InvalidHandle)?
-        } else {
-            self.imported_shared_memories.iter()
-                .find(|shared| shared.object_id() == object_id)
-                .ok_or(GuestSyncSvcResult::InvalidHandle)?
-                .export_shared_region()
-                .map_err(|_| GuestSyncSvcResult::InvalidHandle)?
-        };
-        Ok((object_id, backing))
+                .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
+            return Ok(SmServiceHandleTransferObject::SharedMemory { object_id, backing });
+        }
+        if let Some(shared) = self.imported_shared_memories.iter()
+            .find(|shared| shared.object_id() == object_id)
+        {
+            let backing = shared.export_shared_region()
+                .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
+            return Ok(SmServiceHandleTransferObject::SharedMemory { object_id, backing });
+        }
+        if let Some(shared) = self.kernel_shared_memories.iter()
+            .find(|shared| shared.object_id() == object_id)
+        {
+            return Ok(SmServiceHandleTransferObject::KernelSharedMemory(
+                shared.export_transfer(),
+            ));
+        }
+        Err(GuestSyncSvcResult::InvalidHandle)
     }
 
     fn import_shared_memory_handle(
@@ -1433,8 +1457,50 @@ impl GuestIpcRuntime {
         Ok(handle)
     }
 
+    fn import_kernel_shared_memory_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+        transfer: &KernelSharedMemoryTransfer,
+    ) -> Result<u32, GuestSyncSvcResult> {
+        if transfer.object_id() == 0 || transfer.size() == 0
+            || transfer.size() % PAGE_SIZE != 0
+            || transfer.guest_permission() & !0x3 != 0
+        {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+        if let Some(existing) = self.kernel_shared_memories.iter()
+            .find(|shared| shared.object_id() == transfer.object_id())
+        {
+            if !existing.matches_transfer(transfer) {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            return process.insert_shared_memory_handle(transfer.object_id())
+                .map_err(|_| GuestSyncSvcResult::OutOfHandles);
+        }
+        if self.hid_shared_memory.as_ref()
+            .is_some_and(|shared| shared.object_id() == transfer.object_id())
+            || self.imported_shared_memories.iter()
+                .any(|shared| shared.object_id() == transfer.object_id())
+        {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+        self.kernel_shared_memories.try_reserve(1)
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        let shared = KernelSharedMemory::from_transfer(transfer)
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        let handle = process.insert_shared_memory_handle(transfer.object_id())
+            .map_err(|_| GuestSyncSvcResult::OutOfHandles)?;
+        self.kernel_shared_memories.push(shared);
+        Ok(handle)
+    }
+
     fn prune_orphaned_shared_memories(&mut self, process: &GuestProcessSession) {
         self.imported_shared_memories.retain(|shared| {
+            process.handle_object_reference_count(
+                GuestHandleObject::SharedMemory { object_id: shared.object_id() },
+            ) != 0 || shared.has_mappings()
+        });
+        self.kernel_shared_memories.retain(|shared| {
             process.handle_object_reference_count(
                 GuestHandleObject::SharedMemory { object_id: shared.object_id() },
             ) != 0 || shared.has_mappings()
@@ -1457,6 +1523,49 @@ impl GuestIpcRuntime {
         }
         process.insert_shared_memory_handle(self.hid_shared_memory_object_id)
             .map_err(|_| HorizonIpcError::OutOfResource)
+    }
+
+    /// Create a transferable KSharedMemory object over an existing guest range.
+    /// The source mapping identity and both access policies are captured before
+    /// the object handle is published.
+    pub fn create_shared_memory_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+        address: u64,
+        size: usize,
+        owner_permission: u32,
+        guest_permission: u32,
+    ) -> Result<u32, HorizonIpcError> {
+        if address == 0 || address % PAGE_SIZE as u64 != 0
+            || size == 0 || size % PAGE_SIZE != 0
+        {
+            return Err(HorizonIpcError::InvalidArgument);
+        }
+        if owner_permission & !0x3 != 0 || guest_permission & !0x3 != 0 {
+            return Err(HorizonIpcError::InvalidArgument);
+        }
+        let memory = process.address_space()
+            .ok_or(HorizonIpcError::InvalidState)?;
+        if owner_permission & 1 != 0 && !memory.validate_read(address, size) {
+            return Err(HorizonIpcError::InvalidPointer);
+        }
+        if owner_permission & 2 != 0 && !memory.validate_write(address, size) {
+            return Err(HorizonIpcError::InvalidPointer);
+        }
+        let identity = memory.mapped_region_identity(address, size)
+            .map_err(HorizonIpcError::Memory)?;
+        let backing = memory.export_shared_region(address, size, identity)
+            .map_err(HorizonIpcError::Memory)?;
+        self.kernel_shared_memories.try_reserve(1)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
+        let object_id = self.allocate_object_id()?;
+        let shared = KernelSharedMemory::new(
+            object_id, owner_permission, guest_permission, backing,
+        )?;
+        let handle = process.insert_shared_memory_handle(object_id)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
+        self.kernel_shared_memories.push(shared);
+        Ok(handle)
     }
 
     pub fn nvdrv_open(
@@ -7217,10 +7326,7 @@ fn capture_ipc_handle_values(
                 )
             }
             GuestHandleObject::SharedMemory { .. } => {
-                let (object_id, backing) = ipc_runtime.export_shared_memory_handle(
-                    process, source_handle,
-                )?;
-                SmServiceHandleTransferObject::SharedMemory { object_id, backing }
+                ipc_runtime.export_shared_memory_handle(process, source_handle)?
             }
             GuestHandleObject::TransferMemory { .. } => {
                 let transfer = process.export_transfer_memory_handle(source_handle)
@@ -7333,6 +7439,9 @@ fn import_ipc_handle_transfers(
                 .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
             SmServiceHandleTransferObject::SharedMemory { object_id, backing } => {
                 ipc_runtime.import_shared_memory_handle(process, *object_id, backing)
+            }
+            SmServiceHandleTransferObject::KernelSharedMemory(transfer) => {
+                ipc_runtime.import_kernel_shared_memory_handle(process, transfer)
             }
             SmServiceHandleTransferObject::TransferMemory(transfer) => {
                 process.import_transfer_memory_handle(transfer)
