@@ -49,6 +49,7 @@ const SVC_CONNECT_TO_NAMED_PORT: u32 = 0x1F;
 const SVC_SEND_SYNC_REQUEST: u32 = 0x21;
 const SVC_ACCEPT_SESSION: u32 = 0x41;
 const SVC_REPLY_AND_RECEIVE: u32 = 0x43;
+const SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER: u32 = 0x44;
 const MAXIMUM_PENDING_IPC_MESSAGES: usize = 128;
 
 const HIPC_CMIF_RESPONSE: u16 = 0;
@@ -320,7 +321,8 @@ enum PendingIpcWaitTarget {
 struct PendingReplyAndReceive {
     thread_id: u64,
     thread_incarnation: u64,
-    tls_address: u64,
+    message_buffer_address: u64,
+    message_buffer_size: usize,
     targets: [PendingIpcWaitTarget; MAXIMUM_SESSIONS],
     handle_count: usize,
     deadline: Option<Instant>,
@@ -1533,9 +1535,91 @@ impl GuestIpcRuntime {
         thread_id: u64,
         context: &mut GuestSvcContext,
     ) -> GuestSvcResult {
-        let svc_number = SVC_REPLY_AND_RECEIVE;
-        let handles_pointer = context.x[1];
-        let handle_count = match u32::try_from(context.x[2]) {
+        let message_buffer_address = match process.thread_local_region(thread_id)
+            .and_then(|address| address.checked_add(TLS_IPC_BUFFER_OFFSET))
+        {
+            Some(address) => address,
+            None => {
+                context.x[0] = GuestSyncSvcResult::InvalidState as u64;
+                return GuestSvcResult {
+                    disposition: GuestSvcDisposition::Handled,
+                    svc_number: SVC_REPLY_AND_RECEIVE,
+                };
+            }
+        };
+        self.reply_and_receive_impl(
+            process,
+            thread_id,
+            context,
+            SVC_REPLY_AND_RECEIVE,
+            message_buffer_address,
+            HIPC_MESSAGE_SIZE,
+            context.x[1],
+            context.x[2],
+            context.x[3],
+            context.x[4],
+        )
+    }
+
+    fn reply_and_receive_with_user_buffer(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        context: &mut GuestSvcContext,
+    ) -> GuestSvcResult {
+        self.reply_and_receive_impl(
+            process,
+            thread_id,
+            context,
+            SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER,
+            context.x[1],
+            context.x[2],
+            context.x[3],
+            context.x[4],
+            context.x[5],
+            context.x[6],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reply_and_receive_impl(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        context: &mut GuestSvcContext,
+        svc_number: u32,
+        message_buffer_address: u64,
+        message_buffer_size_raw: u64,
+        handles_pointer: u64,
+        handle_count_raw: u64,
+        reply_target_raw: u64,
+        timeout_ns: u64,
+    ) -> GuestSvcResult {
+        let message_buffer_size = match usize::try_from(message_buffer_size_raw) {
+            Ok(size) => size,
+            Err(_) => {
+                context.x[0] = GuestSyncSvcResult::OutOfRange as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+        };
+        if message_buffer_address % PAGE_SIZE as u64 != 0
+            || message_buffer_size_raw % PAGE_SIZE as u64 != 0
+            || message_buffer_size < HIPC_MESSAGE_SIZE
+            || message_buffer_size_raw == 0
+            || message_buffer_address.checked_add(message_buffer_size_raw).is_none()
+        {
+            context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+        }
+        if process.address_space().is_none_or(|memory| {
+            !memory.validate_read(message_buffer_address, message_buffer_size)
+                || !memory.validate_write(message_buffer_address, message_buffer_size)
+        }) {
+            context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+        }
+        let handles_pointer = handles_pointer;
+        let handle_count = match u32::try_from(handle_count_raw) {
             Ok(count) => count as usize,
             Err(_) => {
                 context.x[0] = GuestSyncSvcResult::OutOfRange as u64;
@@ -1546,12 +1630,6 @@ impl GuestIpcRuntime {
             context.x[0] = GuestSyncSvcResult::OutOfRange as u64;
             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
         }
-        let Some(tls_address) = process.thread_local_region(thread_id)
-            .and_then(|address| address.checked_add(TLS_IPC_BUFFER_OFFSET))
-        else {
-            context.x[0] = GuestSyncSvcResult::InvalidState as u64;
-            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
-        };
         let handle_bytes = match handle_count.checked_mul(core::mem::size_of::<u32>()) {
             Some(bytes) => bytes,
             None => {
@@ -1561,8 +1639,6 @@ impl GuestIpcRuntime {
         };
         if handles_pointer == 0 || process.address_space().is_none_or(|memory| {
             !memory.validate_read(handles_pointer, handle_bytes)
-        }) || process.address_space().is_none_or(|memory| {
-            !memory.validate_write(tls_address, HIPC_MESSAGE_SIZE)
         }) {
             context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
@@ -1645,7 +1721,7 @@ impl GuestIpcRuntime {
             }
         }
 
-        let reply_target = match u32::try_from(context.x[3]) {
+        let reply_target = match u32::try_from(reply_target_raw) {
             Ok(handle) => handle,
             Err(_) => {
                 context.x[0] = GuestSyncSvcResult::InvalidHandle as u64;
@@ -1653,7 +1729,9 @@ impl GuestIpcRuntime {
             }
         };
         if reply_target != 0 {
-            if let Err(result) = self.queue_registered_reply(process, reply_target, tls_address) {
+            if let Err(result) = self.queue_registered_reply(
+                process, reply_target, message_buffer_address,
+            ) {
                 context.x[0] = result as u32 as u64;
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
@@ -1663,7 +1741,9 @@ impl GuestIpcRuntime {
             match target {
                 PendingIpcWaitTarget::Empty => {}
                 PendingIpcWaitTarget::ServerSession { connection_id } => {
-                    match self.try_receive_registered_request(process, tls_address, &[connection_id]) {
+                    match self.try_receive_registered_request(
+                        process, message_buffer_address, &[connection_id],
+                    ) {
                         Ok(Some((_, result))) => {
                             context.x[0] = u64::from(result);
                             context.x[1] = handle_index as u64;
@@ -1695,7 +1775,6 @@ impl GuestIpcRuntime {
             }
         }
 
-        let timeout_ns = context.x[4];
         if timeout_ns == 0 {
             context.x[0] = GuestSyncSvcResult::TimedOut as u64;
             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
@@ -1726,7 +1805,8 @@ impl GuestIpcRuntime {
         self.pending_reply_and_receive.push(PendingReplyAndReceive {
             thread_id,
             thread_incarnation: thread.incarnation,
-            tls_address,
+            message_buffer_address,
+            message_buffer_size,
             targets,
             handle_count,
             deadline,
@@ -1923,7 +2003,11 @@ impl GuestIpcRuntime {
                                 }).copied()
                             else { continue; };
                             if process.address_space_mut().is_none_or(|memory| {
-                                memory.write(wait.tls_address, &message.request).is_err()
+                                wait.message_buffer_size < HIPC_MESSAGE_SIZE
+                                    || memory.write(
+                                        wait.message_buffer_address,
+                                        &message.request,
+                                    ).is_err()
                             }) {
                                 ready = Some((
                                     handle_index as u32,
@@ -2032,6 +2116,9 @@ impl GuestIpcRuntime {
     ) -> Option<GuestSvcResult> {
         if svc_number == SVC_REPLY_AND_RECEIVE {
             return Some(self.reply_and_receive(process, thread_id, context));
+        }
+        if svc_number == SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER {
+            return Some(self.reply_and_receive_with_user_buffer(process, thread_id, context));
         }
         if svc_number == SVC_SEND_SYNC_REQUEST {
             if let Some(result) = self.queue_registered_sync_request(process, thread_id, context) {
