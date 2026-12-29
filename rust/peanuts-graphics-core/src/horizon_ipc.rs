@@ -1795,6 +1795,13 @@ impl GuestIpcRuntime {
             || connection.pending_reply_sequence.is_some()
             || registry.messages.iter().flatten()
                 .any(|message| message.connection_id == connection_id)
+            || self.pending_reply_and_receive.iter().any(|pending| {
+                pending.targets[..pending.handle_count].iter().any(|target| {
+                    matches!(target, PendingIpcWaitTarget::ServerSession {
+                        connection_id: pending_id,
+                    } if *pending_id == connection_id)
+                })
+            })
         {
             return Err(GuestSyncSvcResult::InvalidState);
         }
@@ -2043,6 +2050,11 @@ impl GuestIpcRuntime {
         });
         registry.next_message_sequence = next_sequence;
         if let Some(entry) = registry.connections[connection_slot].as_mut() {
+            // A copied client endpoint may be used by a different process
+            // incarnation. Route this in-flight reply to the process that
+            // actually issued this request, never to the original alias owner.
+            entry.client_process_id = client_process_id;
+            entry.client_process_generation = client_process_generation;
             entry.pending_request_sequence = Some(sequence);
         }
         drop(registry);
