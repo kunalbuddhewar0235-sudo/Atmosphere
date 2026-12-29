@@ -12,7 +12,8 @@ static NEXT_GUEST_TRANSFER_MEMORY_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::a64_cpu::{A64State, CpuExit};
 use crate::guest_memory::{
-    GuestMemory, GuestMemoryRegionIdentity, MemoryError, Permissions, PAGE_SIZE,
+    GuestMemory, GuestMemoryRegionIdentity, GuestMemorySharedRegion, MemoryError, Permissions,
+    PAGE_SIZE,
 };
 use crate::guest_thread_resources::{
     GuestThreadLocalRegionProvider, GuestThreadResourceError,
@@ -113,6 +114,14 @@ pub struct GuestTransferMemoryInfo {
     pub(crate) region: GuestMemoryRegionIdentity,
 }
 
+/// Cross-process transfer snapshot. The backing holds shared sparse page slots,
+/// not a copy of the original guest bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct GuestTransferMemoryTransfer {
+    pub(crate) info: GuestTransferMemoryInfo,
+    pub(crate) backing: GuestMemorySharedRegion,
+}
+
 /// Single-owner process lifecycle and saved-thread-context table.
 ///
 /// This mirrors the narrow responsibilities of the prior session layer:
@@ -133,6 +142,7 @@ pub struct GuestProcessSession {
     threads: BTreeMap<u64, GuestThreadRecord>,
     handles: GuestHandleTable,
     transfer_memories: BTreeMap<u64, GuestTransferMemoryInfo>,
+    transfer_memory_backings: BTreeMap<u64, GuestMemorySharedRegion>,
 }
 
 impl Default for GuestProcessSession {
@@ -201,6 +211,7 @@ impl GuestProcessSession {
             threads: BTreeMap::new(),
             handles: GuestHandleTable::new(),
             transfer_memories: BTreeMap::new(),
+            transfer_memory_backings: BTreeMap::new(),
         }
     }
 
@@ -631,6 +642,8 @@ impl GuestProcessSession {
         // the range. In particular libnx initializes nvdrv with Perm_None.
         let region = memory.mapped_region_identity(address, length)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        let backing = memory.export_shared_region(address, length, region)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let object_id = NEXT_GUEST_TRANSFER_MEMORY_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
@@ -641,10 +654,12 @@ impl GuestProcessSession {
         }
         let info = GuestTransferMemoryInfo { object_id, address, size, permission, region };
         self.transfer_memories.insert(object_id, info);
+        self.transfer_memory_backings.insert(object_id, backing);
         match self.handles.insert(GuestHandleObject::TransferMemory { object_id }) {
             Ok(handle) => Ok(handle),
             Err(error) => {
                 self.transfer_memories.remove(&object_id);
+                self.transfer_memory_backings.remove(&object_id);
                 Err(GuestProcessError::Handle(error))
             }
         }
@@ -664,13 +679,57 @@ impl GuestProcessSession {
             .ok_or(GuestProcessError::InvalidTransferMemory)?;
         let length = usize::try_from(info.size)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
-        let memory = self.address_space.as_ref().ok_or(GuestProcessError::InvalidTransferMemory)?;
-        let current = memory.mapped_region_identity(info.address, length)
-            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
-        if current != info.region {
+        let backing = self.transfer_memory_backings.get(&object_id)
+            .ok_or(GuestProcessError::InvalidTransferMemory)?;
+        if backing.size() != length {
             return Err(GuestProcessError::InvalidTransferMemory);
         }
         Ok(info)
+    }
+
+    pub(crate) fn export_transfer_memory_handle(
+        &self,
+        handle: GuestHandle,
+    ) -> Result<GuestTransferMemoryTransfer, GuestProcessError> {
+        let info = self.transfer_memory_info(handle)?;
+        let backing = self.transfer_memory_backings.get(&info.object_id)
+            .cloned()
+            .ok_or(GuestProcessError::InvalidTransferMemory)?;
+        Ok(GuestTransferMemoryTransfer { info, backing })
+    }
+
+    pub(crate) fn import_transfer_memory_handle(
+        &mut self,
+        transfer: &GuestTransferMemoryTransfer,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready || self.address_space.is_none()
+            || transfer.info.object_id == 0
+            || transfer.info.size == 0
+            || transfer.info.permission & !0x3 != 0
+            || transfer.info.permission == 0x2
+            || usize::try_from(transfer.info.size).ok() != Some(transfer.backing.size())
+        {
+            return Err(GuestProcessError::InvalidTransferMemory);
+        }
+        let object = GuestHandleObject::TransferMemory { object_id: transfer.info.object_id };
+        if let Some(existing) = self.transfer_memory_backings.get(&transfer.info.object_id) {
+            if !existing.same_backing(&transfer.backing)
+                || self.transfer_memories.get(&transfer.info.object_id) != Some(&transfer.info)
+            {
+                return Err(GuestProcessError::InvalidTransferMemory);
+            }
+            return self.handles.insert(object).map_err(GuestProcessError::Handle);
+        }
+        self.transfer_memories.insert(transfer.info.object_id, transfer.info);
+        self.transfer_memory_backings.insert(transfer.info.object_id, transfer.backing.clone());
+        match self.handles.insert(object) {
+            Ok(handle) => Ok(handle),
+            Err(error) => {
+                self.transfer_memories.remove(&transfer.info.object_id);
+                self.transfer_memory_backings.remove(&transfer.info.object_id);
+                Err(GuestProcessError::Handle(error))
+            }
+        }
     }
 
     /// Map a transfer-memory handle into this process using shared physical
@@ -696,7 +755,7 @@ impl GuestProcessSession {
                 GuestProcessError::InvalidTransferMemory
             });
         }
-        let length = usize::try_from(size)
+        let _length = usize::try_from(size)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let permissions = match permission {
             0 => Permissions::default(),
@@ -704,15 +763,12 @@ impl GuestProcessSession {
             3 => Permissions::READ_WRITE,
             _ => return Err(GuestProcessError::InvalidTransferMemoryPermission),
         };
+        let backing = self.transfer_memory_backings.get(&info.object_id)
+            .cloned()
+            .ok_or(GuestProcessError::InvalidTransferMemory)?;
         self.address_space.as_mut()
             .ok_or(GuestProcessError::InvalidState)?
-            .map_transfer_memory_alias(
-                destination,
-                info.address,
-                length,
-                permissions,
-                info.region,
-            )
+            .map_shared_region_alias(destination, &backing, permissions)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)
     }
 
@@ -754,6 +810,7 @@ impl GuestProcessSession {
         if let GuestHandleObject::TransferMemory { object_id } = object {
             if self.handles.object_reference_count(object) == 0 {
                 self.transfer_memories.remove(&object_id);
+                self.transfer_memory_backings.remove(&object_id);
             }
         }
         Ok(object)
@@ -771,6 +828,7 @@ impl GuestProcessSession {
             if let GuestHandleObject::TransferMemory { object_id } = object {
                 if self.handles.object_reference_count(object) == 0 {
                     self.transfer_memories.remove(&object_id);
+                    self.transfer_memory_backings.remove(&object_id);
                 }
             }
         }
@@ -1205,6 +1263,7 @@ impl GuestProcessSession {
         self.handles.remove_all_of_type(GuestHandleType::TransferMemory);
         self.handles.remove_all_of_type(GuestHandleType::ServicePort);
         self.transfer_memories.clear();
+        self.transfer_memory_backings.clear();
         self.destroyed_address_space_identity = self.address_space_identity;
         self.destroyed_address_space_generation = self.lifecycle_generation;
         self.address_space = None;
@@ -1221,6 +1280,7 @@ impl GuestProcessSession {
         self.threads.clear();
         self.handles.reset();
         self.transfer_memories.clear();
+        self.transfer_memory_backings.clear();
         self.address_space = None;
         self.address_space_owner_process_id = 0;
         self.authenticated_program_id = None;
