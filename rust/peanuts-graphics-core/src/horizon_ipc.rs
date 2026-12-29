@@ -9894,6 +9894,144 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
+    fn generic_shared_memory_handles_copy_and_move_between_processes() {
+        let mut source_process = ready_process_for_shared_memory_transfer_tests(0xA488);
+        let mut target_process = ready_process_for_shared_memory_transfer_tests(0xA489);
+        let mut source_runtime = GuestIpcRuntime::new();
+        let mut target_runtime = GuestIpcRuntime::new();
+        let mut source_sync = GuestSyncRuntime::new();
+        let mut target_sync = GuestSyncRuntime::new();
+        let size = PAGE_SIZE * 2;
+
+        source_process.address_space_mut().unwrap()
+            .map(0x60_000, size, Permissions::READ_WRITE, None).unwrap();
+        source_process.address_space_mut().unwrap()
+            .write(0x60_000, &[0x21, 0x22, 0x23, 0x24]).unwrap();
+        let source_handle = source_runtime.create_shared_memory_handle(
+            &mut source_process, 0x60_000, size, 3, 1,
+        ).unwrap();
+        let object_id = match source_process.handle_object(source_handle).unwrap() {
+            GuestHandleObject::SharedMemory { object_id } => object_id,
+            _ => unreachable!(),
+        };
+
+        let copy_transfers = capture_ipc_handle_values(
+            &source_runtime, &source_process, &source_sync, &[source_handle], &[],
+        ).unwrap();
+        assert!(matches!(
+            copy_transfers.first().map(|transfer| &transfer.object),
+            Some(SmServiceHandleTransferObject::KernelSharedMemory(_)),
+        ));
+        let mut copy_descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut copy_descriptor, 4, 1 << 31);
+        write_u32(&mut copy_descriptor, 8, 1 << 1);
+        write_u32(&mut copy_descriptor, 12, source_handle);
+        let copied = import_ipc_handle_transfers(
+            &mut target_runtime,
+            &mut target_process,
+            Some(&mut target_sync),
+            &mut copy_descriptor,
+            &copy_transfers,
+            true,
+        ).unwrap();
+        let copied_handle = copied[0];
+        let target_transfer = match target_runtime.export_shared_memory_handle(
+            &target_process, copied_handle,
+        ).unwrap() {
+            SmServiceHandleTransferObject::KernelSharedMemory(transfer) => transfer,
+            _ => unreachable!(),
+        };
+        let source_transfer = match source_runtime.export_shared_memory_handle(
+            &source_process, source_handle,
+        ).unwrap() {
+            SmServiceHandleTransferObject::KernelSharedMemory(transfer) => transfer,
+            _ => unreachable!(),
+        };
+        assert_eq!(target_transfer.object_id(), object_id);
+        assert!(source_transfer
+            .backing
+            .same_backing(&target_transfer.backing));
+
+        target_runtime.kernel_shared_memories.iter_mut()
+            .find(|shared| shared.object_id() == object_id).unwrap()
+            .map_into(
+                target_process.address_space_mut().unwrap(),
+                0x70_000,
+                size,
+                1,
+            ).unwrap();
+        let mut observed = [0u8; 4];
+        target_process.address_space().unwrap()
+            .read(0x70_000, &mut observed).unwrap();
+        assert_eq!(observed, [0x21, 0x22, 0x23, 0x24]);
+        assert_eq!(
+            target_process.address_space_mut().unwrap().write(0x70_000, &[0xAA]),
+            Err(MemoryError::PermissionDenied),
+            "receiver access must not exceed the transferred guest permission",
+        );
+
+        // Transfer a second alias with MoveHandle. The receiver retains the
+        // same kernel object and backing; only the moved sender alias is closed.
+        let moved_source_handle = source_process.duplicate_handle(source_handle).unwrap();
+        let move_transfers = capture_ipc_handle_values(
+            &source_runtime, &source_process, &source_sync, &[], &[moved_source_handle],
+        ).unwrap();
+        let mut move_descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut move_descriptor, 4, 1 << 31);
+        write_u32(&mut move_descriptor, 8, 1 << 5);
+        write_u32(&mut move_descriptor, 12, moved_source_handle);
+        let moved = import_ipc_handle_transfers(
+            &mut target_runtime,
+            &mut target_process,
+            Some(&mut target_sync),
+            &mut move_descriptor,
+            &move_transfers,
+            true,
+        ).unwrap();
+        let moved_handle = moved[0];
+        source_process.close_handle(moved_source_handle).unwrap();
+        source_runtime.prune_orphaned_shared_memories(&source_process);
+        assert!(source_process.handle_object(moved_source_handle).is_err());
+        assert!(source_process.handle_object(source_handle).is_ok());
+        assert_eq!(
+            target_process.handle_object_reference_count(
+                GuestHandleObject::SharedMemory { object_id },
+            ),
+            2,
+        );
+
+        source_process.address_space_mut().unwrap()
+            .write(0x60_000, &[0x31, 0x32, 0x33, 0x34]).unwrap();
+        target_process.address_space().unwrap()
+            .read(0x70_000, &mut observed).unwrap();
+        assert_eq!(observed, [0x31, 0x32, 0x33, 0x34]);
+
+        rollback_imported_ipc_handles(
+            &mut target_runtime,
+            &mut target_process,
+            Some(&mut target_sync),
+            &[copied_handle, moved_handle],
+        );
+        assert!(target_process.handle_object(copied_handle).is_err());
+        assert!(target_process.handle_object(moved_handle).is_err());
+        assert!(
+            target_runtime.kernel_shared_memories.iter()
+                .any(|shared| shared.object_id() == object_id),
+            "the mapped alias must keep the shared-memory kernel object alive after its final handle closes",
+        );
+        target_runtime.kernel_shared_memories.iter_mut()
+            .find(|shared| shared.object_id() == object_id).unwrap()
+            .unmap_from(
+                target_process.address_space_mut().unwrap(),
+                0x70_000,
+                size,
+            ).unwrap();
+        target_runtime.prune_orphaned_shared_memories(&target_process);
+        assert!(!target_runtime.kernel_shared_memories.iter()
+            .any(|shared| shared.object_id() == object_id));
+    }
+
+    #[test]
     fn registered_session_handles_copy_and_move_between_processes() {
         let mut owner_process = ready_process_for_control_tests_with_id(0xA480);
         let mut client_process = ready_process_for_control_tests_with_id(0xA481);
