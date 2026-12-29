@@ -2,6 +2,9 @@
 //!
 //! Synchronous HIPC/CMIF supports SM service lookup, the controller/touch HID
 //! surface, and the implemented NvDrv device Open/Ioctl/Close/Ioctl2 subset.
+//! TIPC supports the SM client registration, detach, lookup, and close commands
+//! needed by newer Horizon service clients; service registration remains gated
+//! until a cross-process named-service registry is available.
 //! Per-process NvDrv descriptors are owned by this same IPC runtime and share
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
@@ -42,6 +45,8 @@ const HIPC_CMIF_REQUEST: u16 = 4;
 const HIPC_CMIF_CONTROL: u16 = 5;
 const HIPC_CMIF_REQUEST_WITH_CONTEXT: u16 = 6;
 const HIPC_CMIF_CONTROL_WITH_CONTEXT: u16 = 7;
+const HIPC_TIPC_CLOSE: u16 = 15;
+const HIPC_TIPC_COMMAND_BASE: u16 = 16;
 
 const CMIF_SFCI: u32 = 0x4943_4653;
 const CMIF_SFCO: u32 = 0x4F43_4653;
@@ -741,7 +746,9 @@ impl GuestIpcRuntime {
             Some(request) => request,
             None => return GuestSyncSvcResult::InvalidState as u32,
         };
-        if request.message_type == HIPC_CMIF_CLOSE_SESSION {
+        if request.message_type == HIPC_CMIF_CLOSE_SESSION
+            || request.message_type == HIPC_TIPC_CLOSE
+        {
             if request.pointer_count != 0 || request.send_count != 0
                 || request.receive_count != 0 || request.copy_count != 0
                 || request.move_count != 0 || request.raw_len != 0
@@ -769,6 +776,9 @@ impl GuestIpcRuntime {
                     process, session_index, &request, sync_runtime, gpu_memory_map, maxwell,
                 )
             }
+            message_type if message_type >= HIPC_TIPC_COMMAND_BASE => {
+                self.dispatch_tipc(process, session_index, &request)
+            }
             _ => return GuestSyncSvcResult::InvalidState as u32,
         };
         let reply = match reply {
@@ -788,6 +798,98 @@ impl GuestIpcRuntime {
             return GuestSyncSvcResult::InvalidPointer as u32;
         }
         GuestSyncSvcResult::Success as u32
+    }
+
+    /// Dispatch the TIPC command family used by newer Horizon service clients.
+    /// TIPC command IDs are encoded as HIPC message types 16 + command_id.
+    /// The response data begins with the Result code; it does not contain CMIF SFCO.
+    fn dispatch_tipc(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+        request: &ParsedHipcMessage,
+    ) -> Result<CmifReply, HorizonIpcError> {
+        let session = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .copied()
+            .ok_or(HorizonIpcError::InvalidHandle)?;
+        if session.service != IpcServiceKind::Sm || session.domain {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        }
+        if request.pointer_count != 0 || request.send_count != 0
+            || request.receive_count != 0 || request.copy_count != 0
+            || request.move_count != 0
+        {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        }
+
+        let command_id = request.message_type
+            .checked_sub(HIPC_TIPC_COMMAND_BASE)
+            .ok_or(HorizonIpcError::InvalidMessage)?;
+        let mut result = RESULT_SUCCESS;
+        let mut output_handle = None;
+
+        match command_id {
+            // RegisterClient. The initial SM registration remains CMIF in libnx,
+            // but accepting this TIPC form is required by clients that use it.
+            0 => {
+                if !request.has_pid || request.raw_len != 0 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+            }
+            // GetServiceHandle. SM uses the same fixed eight-byte service name
+            // as its CMIF command and returns a moved session handle.
+            1 => {
+                if request.has_pid || request.raw_len != 8 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                let name_bytes = &request.raw[..8];
+                let end = name_bytes.iter().position(|byte| *byte == 0).unwrap_or(8);
+                if name_bytes[end..].iter().any(|byte| *byte != 0) {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                let name = core::str::from_utf8(&name_bytes[..end])
+                    .map_err(|_| HorizonIpcError::InvalidMessage)?;
+                let target = match name {
+                    "hid" | "hid:sys" => Some(IpcServiceKind::Hid),
+                    "nvdrv" => Some(IpcServiceKind::NvDrv),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    let (_, handle) = self.insert_session(process, target)?;
+                    output_handle = Some((handle, false));
+                } else {
+                    result = RESULT_NOT_SUPPORTED;
+                }
+            }
+            // RegisterService and UnregisterService require a process-wide
+            // named-service registry. Fail closed until that owner is added.
+            2 => {
+                if request.has_pid || request.raw_len != 16 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                result = RESULT_NOT_SUPPORTED;
+            }
+            3 => {
+                if request.has_pid || request.raw_len != 8 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                result = RESULT_NOT_SUPPORTED;
+            }
+            // DetachClient carries the caller PID in the HIPC special header.
+            4 => {
+                if !request.has_pid || request.raw_len != 0 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+            }
+            _ => result = RESULT_NOT_SUPPORTED,
+        }
+
+        let mut reply = CmifReply::empty();
+        write_u32(&mut reply.raw, 0, result as u32);
+        reply.raw_len = 4;
+        reply.output_handle = output_handle;
+        Ok(reply)
     }
 
     fn dispatch_control(
@@ -1512,6 +1614,8 @@ impl GuestIpcRuntime {
             && SVC_CREATE_TRANSFER_MEMORY == 0x15
             && SVC_MAP_TRANSFER_MEMORY == 0x51
             && SVC_UNMAP_TRANSFER_MEMORY == 0x52
+            && HIPC_TIPC_CLOSE == 15
+            && HIPC_TIPC_COMMAND_BASE == 16
             && CUR_PROCESS_HANDLE == 0xFFFF_8001
             && MAXIMUM_COPY_HANDLES == 4
             && MAXIMUM_MOVE_HANDLES == 4
@@ -1706,6 +1810,101 @@ mod copy_handle_descriptor_tests {
         assert_eq!(parsed.copy_handles[0], 0);
         assert_eq!(parsed.move_count, 1);
         assert_eq!(parsed.move_handles[0], 0);
+    }
+
+    #[test]
+    fn tipc_sm_get_service_returns_a_moved_session_handle() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, sm_handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, sm_handle).unwrap();
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_TIPC_COMMAND_BASE + 1,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: 8,
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        request.raw[..8].copy_from_slice(b"hid\0\0\0\0\0");
+
+        let reply = runtime.dispatch_tipc(&mut process, session_index, &request).unwrap();
+        assert_eq!(reply.raw_len, 4);
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_SUCCESS as u32));
+        let (handle, is_copy) = reply.output_handle.expect("TIPC GetService returns a handle");
+        assert!(!is_copy);
+        let object = process.handle_object(handle).unwrap();
+        let GuestHandleObject::Session { object_id } = object else {
+            panic!("TIPC output must be a session handle");
+        };
+        assert!(runtime.sessions.iter().flatten().any(|session| {
+            session.object_id == object_id && session.service == IpcServiceKind::Hid
+        }));
+    }
+
+    #[test]
+    fn tipc_register_client_requires_pid_and_returns_result_first() {
+        let mut process = GuestProcessSession::new();
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, sm_handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, sm_handle).unwrap();
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_TIPC_COMMAND_BASE,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: 0,
+            has_pid: true,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+
+        let reply = runtime.dispatch_tipc(&mut process, session_index, &request).unwrap();
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_SUCCESS as u32));
+        assert_eq!(reply.raw_len, 4);
+
+        request.has_pid = false;
+        assert_eq!(
+            runtime.dispatch_tipc(&mut process, session_index, &request),
+            Err(HorizonIpcError::InvalidMessage),
+        );
+    }
+
+    #[test]
+    fn parser_accepts_tipc_command_and_pid_special_header() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_TIPC_COMMAND_BASE as u32);
+        write_u32(&mut bytes, 4, 1 << 31);
+        write_u32(&mut bytes, 8, 1); // PID present, no copied/moved handles.
+        write_u64(&mut bytes, 12, 0x1234_5678);
+
+        let parsed = parse_hipc_request(0x1000, &bytes)
+            .expect("TIPC request with a PID descriptor should parse");
+        assert_eq!(parsed.message_type, HIPC_TIPC_COMMAND_BASE);
+        assert!(parsed.has_pid);
+        assert_eq!(parsed.raw_len, 0);
     }
 
     #[test]
