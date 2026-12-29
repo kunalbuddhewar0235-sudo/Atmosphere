@@ -1578,12 +1578,10 @@ fn parse_hipc_request(
         }
         for handle in copy_handles.iter_mut().take(copy_count) {
             *handle = read_u32(bytes, cursor)?;
-            if *handle == 0 { return None; }
             cursor = cursor.checked_add(4)?;
         }
         for handle in move_handles.iter_mut().take(move_count) {
             *handle = read_u32(bytes, cursor)?;
-            if *handle == 0 { return None; }
             cursor = cursor.checked_add(4)?;
         }
     }
@@ -1689,6 +1687,25 @@ mod copy_handle_descriptor_tests {
         write_u32(&mut bytes, 4, 1 << 31);
         write_u32(&mut bytes, 8, 5 << 1);
         assert!(parse_hipc_request(0x1000, &bytes).is_none());
+    }
+
+    #[test]
+    fn parser_accepts_zero_handle_descriptors_as_empty_slots() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut bytes, 4, 4 | (1 << 31)); // 16 raw bytes including CMIF header.
+        write_u32(&mut bytes, 8, (1 << 1) | (1 << 5)); // One copy and one move slot.
+        write_u32(&mut bytes, 12, 0); // Horizon permits zero to mean no handle.
+        write_u32(&mut bytes, 16, 0);
+        write_u32(&mut bytes, 32, CMIF_SFCI);
+        write_u32(&mut bytes, 40, 0);
+
+        let parsed = parse_hipc_request(0x1000, &bytes)
+            .expect("zero-valued handle slots are valid HIPC descriptors");
+        assert_eq!(parsed.copy_count, 1);
+        assert_eq!(parsed.copy_handles[0], 0);
+        assert_eq!(parsed.move_count, 1);
+        assert_eq!(parsed.move_handles[0], 0);
     }
 
     #[test]
