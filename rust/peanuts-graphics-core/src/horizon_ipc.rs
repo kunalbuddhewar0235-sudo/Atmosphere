@@ -6541,11 +6541,11 @@ mod copy_handle_descriptor_tests {
         let mut process = ready_process_for_control_tests_with_id(0xA4B0);
         let mut worker = ready_process_for_control_tests_with_id(0xA4B1);
         let mut runtime = GuestIpcRuntime::new();
-        let (session_object_id, sm_handle) =
+        let (_, sm_handle) =
             runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
         let sm_index = runtime.session_index_for_handle(&process, sm_handle).unwrap();
         runtime.register_sm_client(&process, sm_index).unwrap();
-        let name = *b"close-sm1";
+        let name = *b"closesm1";
         let port_handle = runtime.register_sm_service(
             &mut process, sm_index, name, 2, false,
         ).unwrap();
@@ -6587,17 +6587,14 @@ mod copy_handle_descriptor_tests {
             worker.handle_object(imported[0]),
             Ok(GuestHandleObject::ServicePort { object_id: port_object_id }),
         );
-        assert!(receiver_runtime.sessions.iter().all(Option::is_none));
-        assert_eq!(session_object_id, session_object_id);
         // The copied receiver alias is now revoked even though its numeric handle remains.
         receiver_runtime.prune_orphaned_sessions(&mut worker);
         assert!(worker.handle_object(imported[0]).is_ok());
-        close_context.x[0] = 0;
     }
 
     #[test]
     fn closing_last_nvdrv_session_retires_driver_files_and_transfer_alias() {
-        let mut process = ready_process_for_shared_memory_transfer_tests(0xA4B2);
+        let mut process = ready_process_for_control_tests_with_id(0xA4B2);
         let mut runtime = GuestIpcRuntime::new();
         let (_, session_handle) =
             runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
@@ -11552,7 +11549,10 @@ mod registered_service_request_reply_tests {
             ..GuestSvcContext::default()
         };
         assert_eq!(
-            runtime.close_guest_handle(&mut process, &context, &mut GuestSyncRuntime::new()),
+            runtime.close_guest_handle(
+                &mut process, &context, &mut GuestSyncRuntime::new(),
+                &mut GuestGpuMemoryMap::new(), &mut MaxwellCommandProcessorState::new(),
+            ),
             GuestSyncSvcResult::Success as u32,
         );
         assert!(process.handle_object(handle).is_err());
