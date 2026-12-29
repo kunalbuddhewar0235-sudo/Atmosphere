@@ -1460,7 +1460,7 @@ impl GuestIpcRuntime {
 
     fn queue_registered_reply(
         &self,
-        process: &GuestProcessSession,
+        process: &mut GuestProcessSession,
         reply_target_handle: u32,
         tls_address: u64,
     ) -> Result<(), GuestSyncSvcResult> {
@@ -1491,9 +1491,7 @@ impl GuestIpcRuntime {
             || send_count != 0
             || receive_count != 0
             || exchange_count != 0
-            // The current CMIF response encoder emits mode 2 as its
-            // empty automatic receive-list form; without any pointer or mapped
-            // descriptors this carries no cross-process buffer to translate.
+            // The CMIF encoder uses an empty HIPC_AUTO_RECV_STATIC form.
             || (receive_static_mode != 0 && receive_static_mode != 2)
             || (word1 & 0x7FFF_C000) != 0
             || (word1 & (1 << 31)) != 0
@@ -1523,7 +1521,7 @@ impl GuestIpcRuntime {
         let sequence = connection.in_flight_request_sequence
             .ok_or(GuestSyncSvcResult::InvalidState)?;
         let Some(message_slot) = registry.messages.iter().position(|entry| {
-            entry.is_some_and(|message| {
+            entry.as_ref().is_some_and(|message| {
                 message.sequence == sequence && message.connection_id == connection_id
             })
         }) else {
@@ -1534,6 +1532,40 @@ impl GuestIpcRuntime {
         if message.reply.is_some() {
             return Err(GuestSyncSvcResult::InvalidState);
         }
+
+        // Snapshot every output staging buffer before releasing the receiver's
+        // temporary mappings. The client copies these bytes back only after its
+        // original mapping identity has been revalidated.
+        let memory = process.address_space_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
+        for transfer in &mut message.buffer_transfers {
+            if transfer.kind.writes_client() {
+                let server_address = transfer.server_address
+                    .ok_or(GuestSyncSvcResult::InvalidState)?;
+                let identity = transfer.server_mapping_identity
+                    .ok_or(GuestSyncSvcResult::InvalidState)?;
+                let mapped_size = transfer.server_mapping_size
+                    .ok_or(GuestSyncSvcResult::InvalidState)?;
+                let mut output = Vec::new();
+                output.try_reserve_exact(transfer.size)
+                    .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+                output.resize(transfer.size, 0);
+                memory.read(server_address, &mut output)
+                    .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+                transfer.output_data = output;
+                memory.unmap_ipc_staging_buffer(identity, mapped_size)
+                    .map_err(|_| GuestSyncSvcResult::InvalidState)?;
+            } else if let (Some(identity), Some(mapped_size)) = (
+                transfer.server_mapping_identity,
+                transfer.server_mapping_size,
+            ) {
+                memory.unmap_ipc_staging_buffer(identity, mapped_size)
+                    .map_err(|_| GuestSyncSvcResult::InvalidState)?;
+            }
+            transfer.server_address = None;
+            transfer.server_mapping_identity = None;
+            transfer.server_mapping_size = None;
+        }
+
         message.reply = Some(reply);
         registry.connections[connection_slot]
             .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?
@@ -1542,9 +1574,9 @@ impl GuestIpcRuntime {
     }
 
     fn try_receive_registered_request(
-        &self,
+        &mut self,
         process: &mut GuestProcessSession,
-        tls_address: u64,
+        message_buffer_address: u64,
         connection_ids: &[u64],
     ) -> Result<Option<(u32, u32)>, GuestSyncSvcResult> {
         let owner_process_id = process.address_space_owner_process_id();
@@ -1572,19 +1604,78 @@ impl GuestIpcRuntime {
                 continue;
             };
             let Some(message_slot) = registry.messages.iter().position(|entry| {
-                entry.is_some_and(|message| {
+                entry.as_ref().is_some_and(|message| {
                     message.sequence == sequence && message.connection_id == connection_id
                 })
             }) else {
                 return Err(GuestSyncSvcResult::InvalidState);
             };
             let message = registry.messages[message_slot]
-                .as_ref().copied().ok_or(GuestSyncSvcResult::InvalidState)?;
-            if process.address_space_mut().is_none_or(|memory| {
-                memory.write(tls_address, &message.request).is_err()
-            }) {
-                return Err(GuestSyncSvcResult::InvalidPointer);
+                .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
+            let mut server_request = message.request;
+
+            // Allocate and initialize receiver-local guest buffers. Every
+            // published descriptor is rewritten to this process's address
+            // space; rollback all staged mappings if any step fails.
+            let mut stage_error = None;
+            {
+                let memory = process.address_space_mut()
+                    .ok_or(GuestSyncSvcResult::InvalidState)?;
+                for transfer in &mut message.buffer_transfers {
+                    let (server_address, identity, mapped_size) =
+                        match memory.map_ipc_staging_buffer(
+                            transfer.client_address,
+                            transfer.size,
+                            transfer.kind.server_permissions(),
+                            &transfer.initial_data,
+                        ) {
+                            Ok(mapping) => mapping,
+                            Err(MemoryError::AllocationFailure
+                                | MemoryError::BudgetExceeded
+                                | MemoryError::BackingBudgetExceeded) => {
+                                stage_error = Some(GuestSyncSvcResult::OutOfResource);
+                                break;
+                            }
+                            Err(_) => {
+                                stage_error = Some(GuestSyncSvcResult::InvalidPointer);
+                                break;
+                            }
+                        };
+                    transfer.server_address = Some(server_address);
+                    transfer.server_mapping_identity = Some(identity);
+                    transfer.server_mapping_size = Some(mapped_size);
+                    if let Err(error) = rewrite_hipc_descriptor_address(
+                        &mut server_request,
+                        transfer,
+                        server_address,
+                    ) {
+                        stage_error = Some(error);
+                        break;
+                    }
+                }
+                if stage_error.is_none()
+                    && memory.write(message_buffer_address, &server_request).is_err()
+                {
+                    stage_error = Some(GuestSyncSvcResult::InvalidPointer);
+                }
+                if stage_error.is_some() {
+                    for transfer in &mut message.buffer_transfers {
+                        if let (Some(identity), Some(mapped_size)) = (
+                            transfer.server_mapping_identity,
+                            transfer.server_mapping_size,
+                        ) {
+                            let _ = memory.unmap_ipc_staging_buffer(identity, mapped_size);
+                        }
+                        transfer.server_address = None;
+                        transfer.server_mapping_identity = None;
+                        transfer.server_mapping_size = None;
+                    }
+                }
             }
+            if let Some(error) = stage_error {
+                return Err(error);
+            }
+
             let entry = registry.connections[connection_slot]
                 .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
             entry.pending_request_sequence = None;
