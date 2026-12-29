@@ -1535,6 +1535,11 @@ impl NvHostCtrlDevice {
         if requested_event_id as usize >= MAX_NVHOST_USER_EVENTS {
             return Err(NvDrvError::InvalidArgument);
         }
+        if requested_event_id != 0
+            && !self.user_events[requested_event_id as usize].registered
+        {
+            return Err(NvDrvError::InvalidHandle);
+        }
         NvHostSyncpointTable::validate_id(syncpoint_id)
             .map_err(|_| NvDrvError::InvalidArgument)?;
 
