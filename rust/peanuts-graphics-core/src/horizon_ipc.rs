@@ -803,6 +803,8 @@ impl GuestIpcRuntime {
         let Some(slot) = self.sessions.iter().position(Option::is_none) else {
             return Err(HorizonIpcError::LimitReached);
         };
+        self.session_leases.try_reserve(1)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
         let object_id = self.allocate_object_id()?;
         let handle = process.insert_session_handle(object_id)
             .map_err(|_| HorizonIpcError::OutOfResource)?;
@@ -817,6 +819,12 @@ impl GuestIpcRuntime {
             let _ = process.close_handle(handle);
             return Err(HorizonIpcError::OutOfResource);
         };
+        let Some(lease) = create_sm_service_session_lease(connection_id, object_id, false) else {
+            let _ = process.close_handle(handle);
+            Self::close_sm_service_connection(connection_id, false);
+            return Err(HorizonIpcError::OutOfResource);
+        };
+        self.session_leases.push(lease);
         self.sessions[slot] = Some(IpcSession::new_registered(
             object_id,
             service.port_object_id,
