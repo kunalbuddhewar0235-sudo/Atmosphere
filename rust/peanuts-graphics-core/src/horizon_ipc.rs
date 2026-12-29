@@ -5177,7 +5177,7 @@ mod copy_handle_descriptor_tests {
     use super::*;
 
     fn ready_process_for_control_tests() -> GuestProcessSession {
-        ready_process_for_control_tests_with_id(0x71)
+        process_with_ipc_thread(0x71)
     }
 
     fn ready_process_for_control_tests_with_id(
@@ -7669,6 +7669,41 @@ mod registered_service_request_reply_tests {
     const TEST_IPC_BUFFER: u64 = TEST_TLS_BASE + TLS_IPC_BUFFER_OFFSET;
     const TEST_ACCEPT_OUTPUT: u64 = 0x2000;
     const TEST_HANDLES_ARRAY: u64 = 0x3000;
+
+    fn sm_tipc_request(command_id: u16, payload: &[u8]) -> ParsedHipcMessage {
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_TIPC_COMMAND_BASE + command_id,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: payload.len(),
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
+        };
+        request.raw[..payload.len()].copy_from_slice(payload);
+        request
+    }
+
+    fn sm_register_tipc_payload(name: [u8; 8], max_sessions: u32, is_light: bool)
+        -> [u8; 16] {
+        let mut payload = [0u8; 16];
+        payload[..8].copy_from_slice(&name);
+        write_u32(&mut payload, 8, max_sessions);
+        payload[12] = u8::from(is_light);
+        payload
+    }
 
     fn process_with_ipc_thread(process_id: u64) -> GuestProcessSession {
         // The test fixtures reserve room for TLS pages plus several IPC staging mappings.
