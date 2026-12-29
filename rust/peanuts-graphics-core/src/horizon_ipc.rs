@@ -163,6 +163,8 @@ struct IpcSession {
     registered_server_side: bool,
     /// RegisterClient is scoped to an SM client session, not merely to a process.
     sm_client_process_identity: Option<(u64, u64)>,
+    /// AppletResource sessions retain the exact HID shared-memory object they expose.
+    applet_resource_shared_memory_object_id: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -189,6 +191,7 @@ impl IpcSession {
             registered_service_connection_id: None,
             registered_server_side: false,
             sm_client_process_identity: None,
+            applet_resource_shared_memory_object_id: None,
         }
     }
 
@@ -369,6 +372,12 @@ enum SmServiceHandleTransferObject {
         session: IpcSession,
         lease: SmServiceSessionLease,
     },
+    /// AppletResource's session identity and its exact HID KSharedMemory backing
+    /// travel together; the receiver can then create a local shared-memory handle.
+    AppletResourceSession {
+        session: IpcSession,
+        backing: GuestMemorySharedRegion,
+    },
 }
 
 struct SmServiceHandleTransfer {
@@ -392,7 +401,8 @@ fn ipc_handle_service_ports_are_live(
         | SmServiceHandleTransferObject::SharedMemory { .. }
         | SmServiceHandleTransferObject::KernelSharedMemory(_)
         | SmServiceHandleTransferObject::TransferMemory(_)
-        | SmServiceHandleTransferObject::Session { .. } => true,
+        | SmServiceHandleTransferObject::Session { .. }
+        | SmServiceHandleTransferObject::AppletResourceSession { .. } => true,
     })
 }
 
@@ -1424,37 +1434,49 @@ impl GuestIpcRuntime {
         Err(GuestSyncSvcResult::InvalidHandle)
     }
 
+    fn ensure_imported_hid_shared_memory(
+        &mut self,
+        object_id: u64,
+        backing: &GuestMemorySharedRegion,
+    ) -> Result<(), GuestSyncSvcResult> {
+        if object_id == 0 || backing.size() != HID_SHARED_MEMORY_SIZE {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+        if let Some(shared) = self.hid_shared_memory.as_ref()
+            .filter(|shared| shared.object_id() == object_id)
+            .or_else(|| self.imported_shared_memories.iter()
+                .find(|shared| shared.object_id() == object_id))
+        {
+            let existing_backing = shared.export_shared_region()
+                .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
+            return if existing_backing.same_backing(backing) {
+                Ok(())
+            } else {
+                Err(GuestSyncSvcResult::InvalidHandle)
+            };
+        }
+        if self.kernel_shared_memories.iter()
+            .any(|shared| shared.object_id() == object_id)
+        {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+        self.imported_shared_memories.try_reserve(1)
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        let shared = HidSharedMemory::from_shared_region(object_id, backing.clone())
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        self.imported_shared_memories.push(shared);
+        Ok(())
+    }
+
     fn import_shared_memory_handle(
         &mut self,
         process: &mut GuestProcessSession,
         object_id: u64,
         backing: &GuestMemorySharedRegion,
     ) -> Result<u32, GuestSyncSvcResult> {
-        if object_id == 0 || backing.size() != HID_SHARED_MEMORY_SIZE {
-            return Err(GuestSyncSvcResult::InvalidHandle);
-        }
-        let existing = self.hid_shared_memory.as_ref()
-            .filter(|shared| shared.object_id() == object_id)
-            .or_else(|| self.imported_shared_memories.iter()
-                .find(|shared| shared.object_id() == object_id));
-        if let Some(shared) = existing {
-            let existing_backing = shared.export_shared_region()
-                .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
-            if !existing_backing.same_backing(backing) {
-                return Err(GuestSyncSvcResult::InvalidHandle);
-            }
-            return process.insert_shared_memory_handle(object_id)
-                .map_err(|_| GuestSyncSvcResult::OutOfHandles);
-        }
-
-        self.imported_shared_memories.try_reserve(1)
-            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
-        let shared = HidSharedMemory::from_shared_region(object_id, backing.clone())
-            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
-        let handle = process.insert_shared_memory_handle(object_id)
-            .map_err(|_| GuestSyncSvcResult::OutOfHandles)?;
-        self.imported_shared_memories.push(shared);
-        Ok(handle)
+        self.ensure_imported_hid_shared_memory(object_id, backing)?;
+        process.insert_shared_memory_handle(object_id)
+            .map_err(|_| GuestSyncSvcResult::OutOfHandles)
     }
 
     fn import_kernel_shared_memory_handle(
@@ -1507,10 +1529,7 @@ impl GuestIpcRuntime {
         });
     }
 
-    fn insert_shared_memory_handle(
-        &mut self,
-        process: &mut GuestProcessSession,
-    ) -> Result<u32, HorizonIpcError> {
+    fn ensure_hid_shared_memory(&mut self) -> Result<u64, HorizonIpcError> {
         if self.hid_shared_memory.is_none() {
             let object_id = self.allocate_object_id()?;
             let mut shared = HidSharedMemory::new(object_id)?;
@@ -1521,8 +1540,48 @@ impl GuestIpcRuntime {
             self.hid_shared_memory_object_id = object_id;
             self.hid_shared_memory = Some(shared);
         }
-        process.insert_shared_memory_handle(self.hid_shared_memory_object_id)
+        Ok(self.hid_shared_memory_object_id)
+    }
+
+    fn insert_shared_memory_handle_for_object(
+        &self,
+        process: &mut GuestProcessSession,
+        object_id: u64,
+    ) -> Result<u32, HorizonIpcError> {
+        if object_id == 0
+            || !(self.hid_shared_memory.as_ref().is_some_and(|shared| shared.object_id() == object_id)
+                || self.imported_shared_memories.iter().any(|shared| shared.object_id() == object_id)
+                || self.kernel_shared_memories.iter().any(|shared| shared.object_id() == object_id))
+        {
+            return Err(HorizonIpcError::InvalidHandle);
+        }
+        process.insert_shared_memory_handle(object_id)
             .map_err(|_| HorizonIpcError::OutOfResource)
+    }
+
+    fn insert_shared_memory_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+    ) -> Result<u32, HorizonIpcError> {
+        let object_id = self.ensure_hid_shared_memory()?;
+        self.insert_shared_memory_handle_for_object(process, object_id)
+    }
+
+    fn insert_applet_resource_session(
+        &mut self,
+        process: &mut GuestProcessSession,
+    ) -> Result<(u64, u32), HorizonIpcError> {
+        let Some(slot) = self.sessions.iter().position(Option::is_none) else {
+            return Err(HorizonIpcError::LimitReached);
+        };
+        let shared_memory_object_id = self.ensure_hid_shared_memory()?;
+        let object_id = self.allocate_object_id()?;
+        let handle = process.insert_session_handle(object_id)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
+        let mut session = IpcSession::new(object_id, IpcServiceKind::AppletResource);
+        session.applet_resource_shared_memory_object_id = Some(shared_memory_object_id);
+        self.sessions[slot] = Some(session);
+        Ok((object_id, handle))
     }
 
     /// Create a transferable KSharedMemory object over an existing guest range.
@@ -1873,20 +1932,54 @@ impl GuestIpcRuntime {
         process: &GuestProcessSession,
         handle: u32,
         move_handle: bool,
-    ) -> Result<(IpcSession, SmServiceSessionLease), GuestSyncSvcResult> {
+    ) -> Result<SmServiceHandleTransferObject, GuestSyncSvcResult> {
         let session_index = self.session_index_for_handle(process, handle)
             .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
         let session = self.sessions.get(session_index)
             .and_then(Option::as_ref)
             .copied()
             .ok_or(GuestSyncSvcResult::InvalidHandle)?;
-        let connection_id = session.registered_service_connection_id
-            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        if session.object_id == 0 {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+
+        // AppletResource is a built-in, stateless service endpoint whose
+        // externally visible kernel resource is its fixed HID shared-memory
+        // object. Transfer the session and that exact backing as one unit.
+        if session.service == IpcServiceKind::AppletResource {
+            if session.domain
+                || session.registered_service_port_object_id.is_some()
+                || session.registered_service_connection_id.is_some()
+                || session.registered_server_side
+            {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            let shared_memory_object_id = session.applet_resource_shared_memory_object_id
+                .filter(|object_id| *object_id != 0)
+                .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+            let shared = self.hid_shared_memory.as_ref()
+                .filter(|shared| shared.object_id() == shared_memory_object_id)
+                .or_else(|| self.imported_shared_memories.iter()
+                    .find(|shared| shared.object_id() == shared_memory_object_id))
+                .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+            let backing = shared.export_shared_region()
+                .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
+            if backing.size() != HID_SHARED_MEMORY_SIZE {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            return Ok(SmServiceHandleTransferObject::AppletResourceSession {
+                session,
+                backing,
+            });
+        }
+
         if session.service != IpcServiceKind::Registered
             || (session.registered_server_side && !move_handle)
         {
             return Err(GuestSyncSvcResult::InvalidHandle);
         }
+        let connection_id = session.registered_service_connection_id
+            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
         let lease = self.session_leases.iter()
             .find(|lease| {
                 lease.object_id == session.object_id
@@ -1922,7 +2015,7 @@ impl GuestIpcRuntime {
         {
             return Err(GuestSyncSvcResult::InvalidState);
         }
-        Ok((session, lease))
+        Ok(SmServiceHandleTransferObject::Session { session, lease })
     }
 
     fn import_session_handle(
@@ -1995,6 +2088,66 @@ impl GuestIpcRuntime {
         }
     }
 
+
+    fn import_applet_resource_session_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session: IpcSession,
+        backing: &GuestMemorySharedRegion,
+    ) -> Result<u32, GuestSyncSvcResult> {
+        let shared_memory_object_id = session.applet_resource_shared_memory_object_id
+            .filter(|object_id| *object_id != 0)
+            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        if session.service != IpcServiceKind::AppletResource
+            || session.object_id == 0
+            || session.domain
+            || session.registered_service_port_object_id.is_some()
+            || session.registered_service_connection_id.is_some()
+            || session.registered_server_side
+            || backing.size() != HID_SHARED_MEMORY_SIZE
+        {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+        if process.address_space_owner_process_id() == 0
+            || process.process_object_generation() == 0
+        {
+            return Err(GuestSyncSvcResult::InvalidState);
+        }
+
+        if let Some(existing) = self.sessions.iter().flatten()
+            .find(|existing| existing.object_id == session.object_id)
+        {
+            if existing.service != IpcServiceKind::AppletResource
+                || existing.domain
+                || existing.applet_resource_shared_memory_object_id
+                    != Some(shared_memory_object_id)
+            {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+        } else if self.sessions.iter().all(Option::is_some) {
+            return Err(GuestSyncSvcResult::OutOfHandles);
+        }
+
+        // Install/check the shared backing before publishing the session handle.
+        // If handle allocation fails, the caller's rollback path prunes this
+        // unreferenced receiver object.
+        self.ensure_imported_hid_shared_memory(shared_memory_object_id, backing)?;
+        let handle = match process.insert_session_handle(session.object_id) {
+            Ok(handle) => handle,
+            Err(_) => {
+                self.prune_orphaned_shared_memories(process);
+                return Err(GuestSyncSvcResult::OutOfHandles);
+            }
+        };
+        if !self.sessions.iter().flatten()
+            .any(|existing| existing.object_id == session.object_id)
+        {
+            let slot = self.sessions.iter().position(Option::is_none)
+                .ok_or(GuestSyncSvcResult::OutOfHandles)?;
+            self.sessions[slot] = Some(session);
+        }
+        Ok(handle)
+    }
 
     fn queue_registered_sync_request(
         &mut self,
@@ -4461,7 +4614,7 @@ impl GuestIpcRuntime {
                         output_domain_ids[0] = entry.add_domain_object(IpcServiceKind::AppletResource)?;
                         output_domain_count = 1;
                     } else {
-                        let (_, handle) = self.insert_session(process, IpcServiceKind::AppletResource)?;
+                        let (_, handle) = self.insert_applet_resource_session(process)?;
                         output_handle = Some((handle, false));
                     }
                 }
@@ -4660,7 +4813,16 @@ impl GuestIpcRuntime {
             },
             IpcServiceKind::AppletResource => {
                 if command_id == 0 {
-                    let handle = self.insert_shared_memory_handle(process)?;
+                    let shared_memory_object_id = self.sessions.get(session_index)
+                        .and_then(Option::as_ref)
+                        .and_then(|session| session.applet_resource_shared_memory_object_id);
+                    let shared_memory_object_id = match shared_memory_object_id {
+                        Some(object_id) => object_id,
+                        None => self.ensure_hid_shared_memory()?,
+                    };
+                    let handle = self.insert_shared_memory_handle_for_object(
+                        process, shared_memory_object_id,
+                    )?;
                     output_handle = Some((handle, true));
                 } else {
                     result = RESULT_NOT_SUPPORTED;
@@ -7379,10 +7541,7 @@ fn capture_ipc_handle_values(
                 SmServiceHandleTransferObject::TransferMemory(transfer)
             }
             GuestHandleObject::Session { .. } => {
-                let (session, lease) = ipc_runtime.export_session_handle(
-                    process, source_handle, move_handle,
-                )?;
-                SmServiceHandleTransferObject::Session { session, lease }
+                ipc_runtime.export_session_handle(process, source_handle, move_handle)?
             }
             GuestHandleObject::ServicePort { object_id } => {
                 if move_handle || !sm_service_port_is_live(object_id) {
@@ -7494,6 +7653,9 @@ fn import_ipc_handle_transfers(
             }
             SmServiceHandleTransferObject::Session { session, lease } => {
                 ipc_runtime.import_session_handle(process, *session, lease)
+            }
+            SmServiceHandleTransferObject::AppletResourceSession { session, backing } => {
+                ipc_runtime.import_applet_resource_session_handle(process, *session, backing)
             }
             SmServiceHandleTransferObject::ServicePort { port_object_id } => {
                 if !service_ports_live {
@@ -10108,6 +10270,211 @@ mod registered_service_request_reply_tests {
             "a later service-resource import failure must reclaim the earlier shared-memory import",
         );
         drop(source_sync);
+    }
+
+    #[test]
+    fn applet_resource_sessions_copy_and_move_with_their_hid_backing() {
+        let mut source_process = ready_process_for_shared_memory_transfer_tests(0xA490);
+        let mut copy_process = ready_process_for_shared_memory_transfer_tests(0xA491);
+        let mut move_process = ready_process_for_shared_memory_transfer_tests(0xA492);
+        let mut source_runtime = GuestIpcRuntime::new();
+        let mut copy_runtime = GuestIpcRuntime::new();
+        let mut move_runtime = GuestIpcRuntime::new();
+        let mut source_sync = GuestSyncRuntime::new();
+        let mut copy_sync = GuestSyncRuntime::new();
+        let mut move_sync = GuestSyncRuntime::new();
+        let mut source_gpu_map = GuestGpuMemoryMap::new();
+        let mut copy_gpu_map = GuestGpuMemoryMap::new();
+        let mut move_gpu_map = GuestGpuMemoryMap::new();
+        let mut source_maxwell = MaxwellCommandProcessorState::new();
+        let mut copy_maxwell = MaxwellCommandProcessorState::new();
+        let mut move_maxwell = MaxwellCommandProcessorState::new();
+
+        let (_, hid_session_handle) = source_runtime.insert_session(
+            &mut source_process, IpcServiceKind::Hid,
+        ).unwrap();
+        let hid_session_index = source_runtime.session_index_for_handle(
+            &source_process, hid_session_handle,
+        ).unwrap();
+        let create_reply = source_runtime.dispatch_cmif(
+            &mut source_process,
+            hid_session_index,
+            &cmif_request(0, &[0; 8]),
+            &mut source_sync,
+            &mut source_gpu_map,
+            &mut source_maxwell,
+        ).unwrap();
+        let (applet_handle, move_applet_handle) =
+            create_reply.output_handle.expect("HID must return AppletResource");
+        assert!(!move_applet_handle);
+        let applet_index = source_runtime.session_index_for_handle(
+            &source_process, applet_handle,
+        ).unwrap();
+        let applet_session = source_runtime.sessions[applet_index].unwrap();
+        let shared_memory_object_id = applet_session
+            .applet_resource_shared_memory_object_id.unwrap();
+        assert_eq!(applet_session.service, IpcServiceKind::AppletResource);
+
+        // Copy the AppletResource service session into a separate process.
+        let copy_transfers = capture_ipc_handle_values(
+            &source_runtime, &source_process, &source_sync, &[applet_handle], &[],
+        ).unwrap();
+        assert!(matches!(
+            copy_transfers.first().map(|transfer| &transfer.object),
+            Some(SmServiceHandleTransferObject::AppletResourceSession { .. }),
+        ));
+        let mut copy_descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut copy_descriptor, 4, 1 << 31);
+        write_u32(&mut copy_descriptor, 8, 1 << 1);
+        write_u32(&mut copy_descriptor, 12, applet_handle);
+        let copied = import_ipc_handle_transfers(
+            &mut copy_runtime,
+            &mut copy_process,
+            Some(&mut copy_sync),
+            &mut copy_descriptor,
+            &copy_transfers,
+            true,
+        ).unwrap();
+        let copied_applet_handle = copied[0];
+        let copied_applet_index = copy_runtime.session_index_for_handle(
+            &copy_process, copied_applet_handle,
+        ).unwrap();
+        assert_eq!(
+            copy_runtime.sessions[copied_applet_index]
+                .unwrap().applet_resource_shared_memory_object_id,
+            Some(shared_memory_object_id),
+        );
+        assert!(source_process.handle_object(applet_handle).is_ok());
+
+        // A second alias moves to a different process. The move must consume
+        // only that sender alias; the original copied source handle remains live.
+        let moved_source_handle = source_process.duplicate_handle(applet_handle).unwrap();
+        let move_transfers = capture_ipc_handle_values(
+            &source_runtime, &source_process, &source_sync, &[], &[moved_source_handle],
+        ).unwrap();
+        let mut move_descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut move_descriptor, 4, 1 << 31);
+        write_u32(&mut move_descriptor, 8, 1 << 5);
+        write_u32(&mut move_descriptor, 12, moved_source_handle);
+        let moved = import_ipc_handle_transfers(
+            &mut move_runtime,
+            &mut move_process,
+            Some(&mut move_sync),
+            &mut move_descriptor,
+            &move_transfers,
+            true,
+        ).unwrap();
+        let moved_applet_handle = moved[0];
+        source_process.close_handle(moved_source_handle).unwrap();
+        source_runtime.prune_orphaned_sessions(&mut source_process);
+        assert!(source_process.handle_object(moved_source_handle).is_err());
+        assert!(source_process.handle_object(applet_handle).is_ok());
+
+        // GetSharedMemory on both transferred sessions must return aliases to
+        // the same kernel-owned HID pages, not a receiver-local replacement.
+        let source_shared_handle = source_runtime.insert_shared_memory_handle_for_object(
+            &mut source_process, shared_memory_object_id,
+        ).unwrap();
+        let copy_shared_handle = copy_runtime.insert_shared_memory_handle_for_object(
+            &mut copy_process, shared_memory_object_id,
+        ).unwrap();
+        let move_shared_handle = move_runtime.insert_shared_memory_handle_for_object(
+            &mut move_process, shared_memory_object_id,
+        ).unwrap();
+        let source_backing = match source_runtime.export_shared_memory_handle(
+            &source_process, source_shared_handle,
+        ).unwrap() {
+            SmServiceHandleTransferObject::SharedMemory { object_id, backing } => {
+                assert_eq!(object_id, shared_memory_object_id);
+                backing
+            }
+            _ => panic!("source AppletResource must expose HID shared memory"),
+        };
+        for (runtime, process, handle) in [
+            (&copy_runtime, &copy_process, copy_shared_handle),
+            (&move_runtime, &move_process, move_shared_handle),
+        ] {
+            let transfer = runtime.export_shared_memory_handle(process, handle).unwrap();
+            match transfer {
+                SmServiceHandleTransferObject::SharedMemory { object_id, backing } => {
+                    assert_eq!(object_id, shared_memory_object_id);
+                    assert!(source_backing.same_backing(&backing));
+                }
+                _ => panic!("transferred AppletResource must retain HID shared memory"),
+            }
+        }
+        assert!(move_process.handle_object(moved_applet_handle).is_ok());
+    }
+
+    #[test]
+    fn applet_resource_session_import_failure_rolls_back_session_and_hid_backing() {
+        let mut source_process = ready_process_for_shared_memory_transfer_tests(0xA493);
+        let mut target_process = ready_process_for_shared_memory_transfer_tests(0xA494);
+        let mut source_runtime = GuestIpcRuntime::new();
+        let mut target_runtime = GuestIpcRuntime::new();
+        let source_sync = GuestSyncRuntime::new();
+        let mut target_sync = GuestSyncRuntime::new();
+        let mut source_gpu_map = GuestGpuMemoryMap::new();
+        let mut source_maxwell = MaxwellCommandProcessorState::new();
+
+        let (_, hid_session_handle) = source_runtime.insert_session(
+            &mut source_process, IpcServiceKind::Hid,
+        ).unwrap();
+        let hid_session_index = source_runtime.session_index_for_handle(
+            &source_process, hid_session_handle,
+        ).unwrap();
+        let create_reply = source_runtime.dispatch_cmif(
+            &mut source_process,
+            hid_session_index,
+            &cmif_request(0, &[0; 8]),
+            &mut GuestSyncRuntime::new(),
+            &mut source_gpu_map,
+            &mut source_maxwell,
+        ).unwrap();
+        let (applet_handle, _) = create_reply.output_handle.unwrap();
+        let transfers = capture_ipc_handle_values(
+            &source_runtime, &source_process, &source_sync, &[applet_handle], &[],
+        ).unwrap();
+        let mut invalid_following_transfer = [SmServiceHandleTransfer {
+            handle_index: 1,
+            move_handle: false,
+            source_handle: applet_handle,
+            object: SmServiceHandleTransferObject::ServicePort {
+                port_object_id: 0xA49401,
+            },
+        }];
+        let mut all_transfers = Vec::new();
+        all_transfers.try_reserve_exact(2).unwrap();
+        all_transfers.push(SmServiceHandleTransfer {
+            handle_index: 0,
+            move_handle: false,
+            source_handle: applet_handle,
+            object: match transfers.into_iter().next().unwrap().object {
+                object @ SmServiceHandleTransferObject::AppletResourceSession { .. } => object,
+                _ => panic!("expected AppletResource session transfer"),
+            },
+        });
+        all_transfers.append(&mut invalid_following_transfer);
+
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut request, 4, 1 << 31);
+        write_u32(&mut request, 8, 2 << 1);
+        write_u32(&mut request, 12, applet_handle);
+        write_u32(&mut request, 16, applet_handle);
+        assert_eq!(
+            import_ipc_handle_transfers(
+                &mut target_runtime,
+                &mut target_process,
+                Some(&mut target_sync),
+                &mut request,
+                &all_transfers,
+                false,
+            ),
+            Err(GuestSyncSvcResult::InvalidHandle),
+        );
+        assert_eq!(target_process.handle_count(), 0);
+        assert!(target_runtime.sessions.iter().all(Option::is_none));
+        assert!(target_runtime.imported_shared_memories.is_empty());
     }
 
     #[test]
