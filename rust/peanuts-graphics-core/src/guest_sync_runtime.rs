@@ -991,7 +991,7 @@ impl GuestSyncRuntime {
     ) {
         let mut index = 0;
         while index < self.process_wait_objects.len() {
-            let object = self.process_wait_objects[index];
+            let object = &self.process_wait_objects[index];
             let identity = GuestHandleObject::Process {
                 process_id: object.process_id,
                 process_generation: object.process_generation,
@@ -2392,7 +2392,7 @@ mod tests {
         let mut receiver_runtime = GuestSyncRuntime::new();
         let imported = receiver_runtime.import_process_wait_handles(
             &mut receiver,
-            &[transfer, transfer],
+            &[transfer.clone(), transfer],
         ).unwrap();
         assert_eq!(imported.len(), 2);
         assert_ne!(imported[0], imported[1]);
@@ -2406,6 +2406,18 @@ mod tests {
         assert_eq!(receiver_runtime.process_wait_targets().count(), 1);
         assert_eq!(receiver_runtime.is_signaled(&receiver, imported[0]), Ok(false));
 
+        // Start publication and ResetSignal are shared by aliases in distinct
+        // process-local handle tables.
+        target.start_thread(2).unwrap();
+        assert!(receiver_runtime.notify_process_started(&receiver, &target));
+        assert_eq!(receiver_runtime.is_signaled(&receiver, imported[0]), Ok(true));
+        assert_eq!(sender_runtime.is_signaled(&sender, sender_handle), Ok(true));
+        assert_eq!(
+            sender_runtime.reset_signal(&sender, sender_handle),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(receiver_runtime.is_signaled(&receiver, imported[0]), Ok(false));
+
         // Moving the source alias does not invalidate the receiver's aliases.
         assert_eq!(
             sender_runtime.close_ipc_handles_batch(&mut sender, &[sender_handle]),
@@ -2413,15 +2425,7 @@ mod tests {
         );
         assert_eq!(sender_runtime.process_wait_targets().count(), 0);
 
-        // Lifecycle updates from the same managed target incarnation continue
-        // to reach the imported runtime after the original alias is consumed.
-        target.start_thread(2).unwrap();
-        assert!(receiver_runtime.notify_process_started(&receiver, &target));
-        assert_eq!(receiver_runtime.is_signaled(&receiver, imported[0]), Ok(true));
-        assert_eq!(
-            receiver_runtime.reset_signal(&receiver, imported[0]),
-            GuestSyncSvcResult::Success,
-        );
+        // Terminal notifications are likewise visible to every imported alias.
         target.block_thread(2).unwrap();
         target.request_stop().unwrap();
         assert!(receiver_runtime.notify_process_terminal(&receiver, &target));
