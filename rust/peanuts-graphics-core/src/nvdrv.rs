@@ -2721,6 +2721,16 @@ mod transfer_memory_initialization_tests {
             NVGPU_GPFIFO_ENTRY_PUSHBUFFER | (1 << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT),
         ).unwrap();
         let command = 0xC000_0000 | ((submit.len() as u32) << 16) | 0x4808;
+        let disabled_reply = manager.ioctl(gpu_fd, command, &submit, &mut memory_api);
+        assert_eq!(disabled_reply.result, NvResultCode::InvalidState);
+        assert_eq!(manager.pending_gpu_submission_count(), 0);
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ENABLE, &[], &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert!(manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().channel_enabled);
         let reply = manager.ioctl(gpu_fd, command, &submit, &mut memory_api);
         assert_eq!(reply.result, NvResultCode::Success);
         assert_eq!(reply.output.len(), submit.len());
@@ -2736,22 +2746,6 @@ mod transfer_memory_initialization_tests {
 
         // Switch retry variants use the same fixed and variable GPFIFO wire
         // layouts and must reuse the same checked decode/fence lifecycle.
-        assert_eq!(
-            manager.ioctl(
-                gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO,
-                &submit, &mut memory_api,
-            ).result,
-            NvResultCode::InvalidState,
-        );
-        assert_eq!(manager.pending_gpu_submission_count(), 0);
-        assert_eq!(
-            manager.ioctl(
-                gpu_fd, NVGPU_IOCTL_CHANNEL_ENABLE, &[], &mut memory_api,
-            ).result,
-            NvResultCode::Success,
-        );
-        assert!(manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().channel_enabled);
-
         let retry2 = manager.ioctl2(
             gpu_fd,
             NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2_RETRY,
