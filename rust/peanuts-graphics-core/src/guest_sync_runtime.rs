@@ -2870,10 +2870,16 @@ mod tests {
     #[test]
     fn imported_thread_wait_handle_tracks_remote_process_generation_and_incarnation() {
         let mut waiter = ready_process_with_thread();
-        let mut target = ready_process_with_thread();
+        let mut target = ready_process_with_owner_id(0x45);
+        target.add_thread(
+            1,
+            crate::a64_cpu::A64State::default(),
+            GuestThreadState::Ready,
+            20,
+            0,
+        ).unwrap();
         // Keep the same numeric thread ID in both processes to prove the
         // imported handle never resolves against the receiver's local thread.
-        target.bind_address_space_owner(0x45).unwrap();
         let mut target_runtime = GuestSyncRuntime::new();
         target_runtime.bind_or_validate_owner(&target).unwrap();
         let remote_handle = target.register_thread_handle(1).unwrap();
