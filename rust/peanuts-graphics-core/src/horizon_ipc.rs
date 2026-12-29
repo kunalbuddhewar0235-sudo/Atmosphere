@@ -1826,6 +1826,9 @@ mod copy_handle_descriptor_tests {
         memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
         let mut process = GuestProcessSession::new();
         process.create(memory).unwrap();
+        process.bind_address_space_owner(0x61).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
 
         let mut runtime = GuestIpcRuntime::new();
         let (_, sm_handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
@@ -1924,7 +1927,15 @@ mod copy_handle_descriptor_tests {
 
     #[test]
     fn tipc_register_client_requires_pid_and_returns_result_first() {
+        use crate::guest_memory::GuestMemory;
+
+        let memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
         let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x62).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+
         let mut runtime = GuestIpcRuntime::new();
         let (_, sm_handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
         let session_index = runtime.session_index_for_handle(&process, sm_handle).unwrap();
