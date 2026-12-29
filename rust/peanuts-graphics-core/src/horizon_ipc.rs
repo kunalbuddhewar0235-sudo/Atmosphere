@@ -2050,8 +2050,8 @@ fn prepare_receive_list_pointer_buffers(
         };
 
         let memory = process.address_space().ok_or(HorizonIpcError::InvalidState)?;
-        if !memory.validate_read(pointer.address, pointer.size)
-            || !memory.validate_write(destination, pointer.size)
+        if !memory.validate_read(pointer.address, size)
+            || !memory.validate_write(destination, size)
         {
             return Err(HorizonIpcError::InvalidPointer);
         }
