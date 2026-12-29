@@ -4996,26 +4996,6 @@ mod copy_handle_descriptor_tests {
             read_u32(&absent.raw, 0),
             Some(RESULT_SM_NOT_REGISTERED as u32),
         );
-        assert_eq!(
-            owner_sync.close_handle(&mut owner_process, server_thread_wait_handle),
-            GuestSyncSvcResult::Success,
-        );
-        assert_eq!(
-            client_sync.close_handle(&mut client_process, client_thread_wait_handle),
-            GuestSyncSvcResult::Success,
-        );
-        assert_eq!(
-            wait_target_sync.close_handle(&mut wait_target, target_thread_handle),
-            GuestSyncSvcResult::Success,
-        );
-        assert_eq!(
-            wait_target_sync.close_handle(&mut wait_target, target_read_handle),
-            GuestSyncSvcResult::Success,
-        );
-        assert_eq!(
-            wait_target_sync.close_handle(&mut wait_target, target_write_handle),
-            GuestSyncSvcResult::Success,
-        );
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
     }
@@ -7884,6 +7864,26 @@ mod registered_service_request_reply_tests {
             );
         }
 
+        assert_eq!(
+            owner_sync.close_handle(&mut owner_process, server_thread_wait_handle),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(
+            client_sync.close_handle(&mut client_process, client_thread_wait_handle),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(
+            wait_target_sync.close_handle(&mut wait_target, target_thread_handle),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(
+            wait_target_sync.close_handle(&mut wait_target, target_read_handle),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(
+            wait_target_sync.close_handle(&mut wait_target, target_write_handle),
+            GuestSyncSvcResult::Success,
+        );
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
     }
