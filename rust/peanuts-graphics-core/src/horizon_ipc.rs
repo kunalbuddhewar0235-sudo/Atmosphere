@@ -1474,7 +1474,9 @@ impl GuestIpcRuntime {
         let Some(connection_id) = session.registered_service_connection_id else {
             return Some(Err(GuestSyncSvcResult::InvalidState));
         };
-        let Some(thread) = process.thread(thread_id) else {
+        let Some(client_thread_incarnation) =
+            process.thread(thread_id).map(|thread| thread.incarnation)
+        else {
             return Some(Err(GuestSyncSvcResult::InvalidState));
         };
         let message_buffer_size = match usize::try_from(message_buffer_size_raw) {
@@ -1582,7 +1584,7 @@ impl GuestIpcRuntime {
             client_process_generation,
             client_session_object_id: session.object_id,
             client_thread_id: thread_id,
-            client_thread_incarnation: thread.incarnation,
+            client_thread_incarnation,
             client_message_buffer_address: message_buffer_address,
             client_message_buffer_size: message_buffer_size,
             client_message_buffer_identity,
@@ -1604,6 +1606,7 @@ impl GuestIpcRuntime {
         process: &mut GuestProcessSession,
         reply_target_handle: u32,
         tls_address: u64,
+        sync_runtime: &mut GuestSyncRuntime,
     ) -> Result<(), GuestSyncSvcResult> {
         let session_index = self.session_index_for_handle(process, reply_target_handle)
             .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
@@ -1627,6 +1630,8 @@ impl GuestIpcRuntime {
         let receive_count = ((word0 >> 24) & 0xF) as usize;
         let exchange_count = ((word0 >> 28) & 0xF) as usize;
         let receive_static_mode = ((word1 >> 10) & 0xF) as usize;
+        let raw_words = (word1 & 0x3FF) as usize;
+        let has_handle_descriptor = (word1 & (1 << 31)) != 0;
         if (word0 & 0xFFFF) != u32::from(HIPC_CMIF_RESPONSE)
             || pointer_count != 0
             || send_count != 0
@@ -1635,11 +1640,45 @@ impl GuestIpcRuntime {
             // The CMIF encoder uses an empty HIPC_AUTO_RECV_STATIC form.
             || (receive_static_mode != 0 && receive_static_mode != 2)
             || (word1 & 0x7FFF_C000) != 0
-            || (word1 & (1 << 31)) != 0
-            || ((word1 & 0x3FF) as usize) > (HIPC_MESSAGE_SIZE - 16) / 4
+            || raw_words > (HIPC_MESSAGE_SIZE - 16) / 4
         {
             return Err(GuestSyncSvcResult::InvalidState);
         }
+        let mut copy_handles = [0u32; MAXIMUM_COPY_HANDLES];
+        let mut move_handles = [0u32; MAXIMUM_MOVE_HANDLES];
+        let mut copy_count = 0usize;
+        let mut move_count = 0usize;
+        if has_handle_descriptor {
+            let header = read_u32(&reply, 8).ok_or(GuestSyncSvcResult::InvalidState)?;
+            let has_pid = (header & 1) != 0;
+            copy_count = ((header >> 1) & 0xF) as usize;
+            move_count = ((header >> 5) & 0xF) as usize;
+            if copy_count > MAXIMUM_COPY_HANDLES
+                || move_count > MAXIMUM_MOVE_HANDLES
+                || (header & 0xFFFF_FE00) != 0
+            {
+                return Err(GuestSyncSvcResult::InvalidState);
+            }
+            let mut offset = 12usize.checked_add(if has_pid { 8 } else { 0 })
+                .ok_or(GuestSyncSvcResult::InvalidState)?;
+            for handle in copy_handles.iter_mut().take(copy_count) {
+                *handle = read_u32(&reply, offset).ok_or(GuestSyncSvcResult::InvalidState)?;
+                offset = offset.checked_add(4).ok_or(GuestSyncSvcResult::InvalidState)?;
+            }
+            for handle in move_handles.iter_mut().take(move_count) {
+                *handle = read_u32(&reply, offset).ok_or(GuestSyncSvcResult::InvalidState)?;
+                offset = offset.checked_add(4).ok_or(GuestSyncSvcResult::InvalidState)?;
+            }
+            if offset > HIPC_MESSAGE_SIZE {
+                return Err(GuestSyncSvcResult::InvalidState);
+            }
+        }
+        let reply_handle_transfers = capture_ipc_handle_values(
+            process,
+            sync_runtime,
+            &copy_handles[..copy_count],
+            &move_handles[..move_count],
+        )?;
 
         let owner_process_id = process.address_space_owner_process_id();
         let owner_process_generation = process.process_object_generation();
@@ -1682,9 +1721,10 @@ impl GuestIpcRuntime {
         // Snapshot every output staging buffer before releasing the receiver's
         // temporary mappings. The client copies these bytes back only after its
         // original mapping identity has been revalidated.
-        let memory = process.address_space_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
-        for transfer in &mut message.buffer_transfers {
-            if transfer.kind.writes_client() {
+        {
+            let memory = process.address_space_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
+            for transfer in &mut message.buffer_transfers {
+                if transfer.kind.writes_client() {
                 let server_address = transfer.server_address
                     .ok_or(GuestSyncSvcResult::InvalidState)?;
                 let identity = transfer.server_mapping_identity
@@ -1709,9 +1749,19 @@ impl GuestIpcRuntime {
             }
             transfer.server_address = None;
             transfer.server_mapping_identity = None;
-            transfer.server_mapping_size = None;
+                transfer.server_mapping_size = None;
+            }
+        }
+        // Consume move handles only after every reply buffer has been captured
+        // and every temporary mapping has been released successfully.
+        for transfer in reply_handle_transfers.iter().filter(|transfer| transfer.move_handle) {
+            let result = sync_runtime.close_handle(process, transfer.source_handle);
+            if result != GuestSyncSvcResult::Success {
+                return Err(result);
+            }
         }
 
+        message.reply_handle_transfers = reply_handle_transfers;
         message.reply = Some(reply);
         registry.connections[connection_slot]
             .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?
@@ -6117,15 +6167,30 @@ fn capture_ipc_handle_transfers(
     sync_runtime: &GuestSyncRuntime,
     request: &ParsedHipcMessage,
 ) -> Result<Vec<SmServiceHandleTransfer>, GuestSyncSvcResult> {
-    let transfer_count = request.copy_count.checked_add(request.move_count)
+    capture_ipc_handle_values(
+        process,
+        sync_runtime,
+        &request.copy_handles[..request.copy_count],
+        &request.move_handles[..request.move_count],
+    )
+}
+
+fn capture_ipc_handle_values(
+    process: &GuestProcessSession,
+    sync_runtime: &GuestSyncRuntime,
+    copy_handles: &[u32],
+    move_handles: &[u32],
+) -> Result<Vec<SmServiceHandleTransfer>, GuestSyncSvcResult> {
+    let transfer_count = copy_handles.len().checked_add(move_handles.len())
         .ok_or(GuestSyncSvcResult::OutOfResource)?;
     let mut transfers = Vec::new();
     transfers.try_reserve_exact(transfer_count)
         .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
 
-    for (index, source_handle) in request.copy_handles[..request.copy_count]
-        .iter().copied().enumerate()
-    {
+    for (index, source_handle) in copy_handles.iter().copied().enumerate() {
+        if copy_handles[..index].contains(&source_handle) {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
         let event = sync_runtime.export_event_handle(process, source_handle)?;
         transfers.push(SmServiceHandleTransfer {
             handle_index: index,
@@ -6134,10 +6199,8 @@ fn capture_ipc_handle_transfers(
             event,
         });
     }
-    for (index, source_handle) in request.move_handles[..request.move_count]
-        .iter().copied().enumerate()
-    {
-        if request.move_handles[..index].contains(&source_handle) {
+    for (index, source_handle) in move_handles.iter().copied().enumerate() {
+        if transfers.iter().any(|prior| prior.source_handle == source_handle) {
             return Err(GuestSyncSvcResult::InvalidHandle);
         }
         let event = sync_runtime.export_event_handle(process, source_handle)?;
