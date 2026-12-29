@@ -455,6 +455,11 @@ impl GuestRoundRobinScheduler {
             }
         }
 
+        if let Some(runtime) = ipc_services.as_deref_mut() {
+            if let Err(disposition) = self.drain_ipc_completions(process, runtime) {
+                return GuestSchedulerStep::idle(disposition);
+            }
+        }
         if let Some(runtime) = sync_services.as_deref_mut() {
             if let Err(disposition) = self.drain_sync_completions(process, runtime) {
                 return GuestSchedulerStep::idle(disposition);
@@ -1265,6 +1270,61 @@ impl GuestRoundRobinScheduler {
                 }
             }
             if !runtime.acknowledge_completion(completion.sequence) {
+                return Err(GuestSchedulerDisposition::InvariantFailure);
+            }
+        }
+    }
+
+    fn drain_ipc_completions(
+        &mut self,
+        process: &mut GuestProcessSession,
+        runtime: &mut GuestIpcRuntime,
+    ) -> Result<(), GuestSchedulerDisposition> {
+        loop {
+            let Some(completion) = runtime.peek_ipc_completion(process) else {
+                return Ok(());
+            };
+            let Some(record) = process.thread(completion.thread_id) else {
+                if !runtime.acknowledge_ipc_completion(completion.sequence) {
+                    return Err(GuestSchedulerDisposition::InvariantFailure);
+                }
+                continue;
+            };
+            if record.incarnation != completion.thread_incarnation
+                || record.state != GuestThreadState::Blocked
+            {
+                // A terminal or recycled thread must never consume a stale
+                // IPC wakeup. Acknowledge the stale packet and keep scanning.
+                if !runtime.acknowledge_ipc_completion(completion.sequence) {
+                    return Err(GuestSchedulerDisposition::InvariantFailure);
+                }
+                continue;
+            }
+
+            let mut context = record.context.clone();
+            context.x[0] = u64::from(completion.result);
+            if let Some(index) = completion.handle_index {
+                context.x[1] = u64::from(index);
+            }
+            process.resume_thread_with_context(completion.thread_id, context)
+                .map_err(|_| GuestSchedulerDisposition::InvariantFailure)?;
+
+            match self.enqueue_ready_thread(process, completion.thread_id) {
+                EnqueueResult::Queued | EnqueueResult::Duplicate => {}
+                EnqueueResult::AllocationFailure | EnqueueResult::TicketExhausted => {
+                    process.rollback_resumed_thread(completion.thread_id)
+                        .map_err(|_| GuestSchedulerDisposition::InvariantFailure)?;
+                    // Keep the wakeup at the head; the next scheduler turn
+                    // retries queue admission without losing the IPC result.
+                    return Err(GuestSchedulerDisposition::QueueAdmissionFailed);
+                }
+                _ => {
+                    process.rollback_resumed_thread(completion.thread_id)
+                        .map_err(|_| GuestSchedulerDisposition::InvariantFailure)?;
+                    return Err(GuestSchedulerDisposition::InvariantFailure);
+                }
+            }
+            if !runtime.acknowledge_ipc_completion(completion.sequence) {
                 return Err(GuestSchedulerDisposition::InvariantFailure);
             }
         }
