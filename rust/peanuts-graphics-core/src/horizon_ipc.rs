@@ -2390,6 +2390,263 @@ mod copy_handle_descriptor_tests {
         request
     }
 
+    fn sm_tipc_request(command_id: u16, payload: &[u8]) -> ParsedHipcMessage {
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_TIPC_COMMAND_BASE + command_id,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: payload.len(),
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
+        };
+        request.raw[..payload.len()].copy_from_slice(payload);
+        request
+    }
+
+    fn sm_cmif_request(command_id: u32, payload: &[u8]) -> ParsedHipcMessage {
+        let mut request = sm_tipc_request(0, &[]);
+        request.message_type = HIPC_CMIF_REQUEST;
+        request.raw_len = CMIF_HEADER_SIZE + payload.len();
+        write_u32(&mut request.raw, 0, CMIF_SFCI);
+        write_u32(&mut request.raw, 8, command_id);
+        request.raw[CMIF_HEADER_SIZE..request.raw_len].copy_from_slice(payload);
+        request
+    }
+
+    fn sm_register_tipc_payload(name: [u8; 8], max_sessions: u32, is_light: bool)
+        -> [u8; 16] {
+        let mut payload = [0u8; 16];
+        payload[..8].copy_from_slice(&name);
+        write_u32(&mut payload, 8, max_sessions);
+        payload[12] = u8::from(is_light);
+        payload
+    }
+
+    fn sm_register_cmif_payload(name: [u8; 8], is_light: bool, max_sessions: u32)
+        -> [u8; 16] {
+        let mut payload = [0u8; 16];
+        payload[..8].copy_from_slice(&name);
+        payload[8] = u8::from(is_light);
+        write_u32(&mut payload, 12, max_sessions);
+        payload
+    }
+
+    #[test]
+    fn tipc_sm_registry_enforces_owner_uniqueness_quota_and_unregister() {
+        let mut owner_process = ready_process_for_control_tests();
+        let mut client_process = ready_process_for_control_tests();
+        let mut owner_runtime = GuestIpcRuntime::new();
+        let mut client_runtime = GuestIpcRuntime::new();
+        let (_, owner_sm_handle) = owner_runtime.insert_session(
+            &mut owner_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let (_, client_sm_handle) = client_runtime.insert_session(
+            &mut client_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let owner_sm_index = owner_runtime.session_index_for_handle(
+            &owner_process, owner_sm_handle,
+        ).unwrap();
+        let client_sm_index = client_runtime.session_index_for_handle(
+            &client_process, client_sm_handle,
+        ).unwrap();
+
+        let name = *b"tstsvc01";
+        let registration = sm_register_tipc_payload(name, 1, false);
+        let request = sm_tipc_request(2, &registration);
+        let reply = owner_runtime.dispatch_tipc(
+            &mut owner_process, owner_sm_index, &request,
+        ).unwrap();
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_SUCCESS as u32));
+        let (port_handle, is_copy) = reply.output_handle
+            .expect("RegisterService returns a moved server-port handle");
+        assert!(!is_copy);
+        let GuestHandleObject::ServicePort { object_id: port_object_id } =
+            owner_process.handle_object(port_handle).unwrap()
+        else {
+            panic!("RegisterService must return a typed service-port handle");
+        };
+
+        let duplicate = owner_runtime.dispatch_tipc(
+            &mut owner_process,
+            owner_sm_index,
+            &sm_tipc_request(2, &registration),
+        ).unwrap();
+        assert_eq!(
+            read_u32(&duplicate.raw, 0),
+            Some(RESULT_SM_ALREADY_REGISTERED as u32),
+        );
+        assert!(duplicate.output_handle.is_none());
+
+        let foreign_unregister = client_runtime.dispatch_tipc(
+            &mut client_process,
+            client_sm_index,
+            &sm_tipc_request(3, &name),
+        ).unwrap();
+        assert_eq!(
+            read_u32(&foreign_unregister.raw, 0),
+            Some(RESULT_SM_NOT_ALLOWED as u32),
+        );
+
+        let (get_result, first_client_handle) =
+            client_runtime.get_sm_service_handle(&mut client_process, name);
+        assert_eq!(get_result, RESULT_SUCCESS);
+        let first_client_handle = first_client_handle.unwrap();
+        let first_session_index = client_runtime.session_index_for_handle(
+            &client_process, first_client_handle,
+        ).unwrap();
+        assert_eq!(
+            client_runtime.sessions[first_session_index]
+                .as_ref().unwrap().registered_service_port_object_id,
+            Some(port_object_id),
+        );
+        let (quota_result, quota_handle) =
+            owner_runtime.get_sm_service_handle(&mut owner_process, name);
+        assert_eq!(quota_result, RESULT_SM_OUT_OF_SESSIONS);
+        assert!(quota_handle.is_none());
+
+        client_process.close_handle(first_client_handle).unwrap();
+        client_runtime.prune_orphaned_sessions(&client_process);
+        let (released_quota_result, second_client_handle) =
+            owner_runtime.get_sm_service_handle(&mut owner_process, name);
+        assert_eq!(released_quota_result, RESULT_SUCCESS);
+        let second_client_handle = second_client_handle.unwrap();
+        owner_process.close_handle(second_client_handle).unwrap();
+        owner_runtime.prune_orphaned_sessions(&owner_process);
+
+        let unregister = owner_runtime.dispatch_tipc(
+            &mut owner_process,
+            owner_sm_index,
+            &sm_tipc_request(3, &name),
+        ).unwrap();
+        assert_eq!(read_u32(&unregister.raw, 0), Some(RESULT_SUCCESS as u32));
+        assert_eq!(
+            owner_process.handle_object(port_handle),
+            Err(crate::guest_process::GuestProcessError::Handle(
+                crate::guest_handles::GuestHandleError::InvalidHandle,
+            )),
+        );
+
+        let absent = client_runtime.dispatch_tipc(
+            &mut client_process,
+            client_sm_index,
+            &sm_tipc_request(3, &name),
+        ).unwrap();
+        assert_eq!(
+            read_u32(&absent.raw, 0),
+            Some(RESULT_SM_NOT_REGISTERED as u32),
+        );
+        owner_runtime.release_process_services(&mut owner_process);
+        client_runtime.release_process_services(&mut client_process);
+    }
+
+    #[test]
+    fn cmif_sm_registry_registration_uses_same_owner_and_result_rules() {
+        let mut owner_process = ready_process_for_control_tests();
+        let mut foreign_process = ready_process_for_control_tests();
+        let mut owner_runtime = GuestIpcRuntime::new();
+        let mut foreign_runtime = GuestIpcRuntime::new();
+        let (_, owner_sm_handle) = owner_runtime.insert_session(
+            &mut owner_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let (_, foreign_sm_handle) = foreign_runtime.insert_session(
+            &mut foreign_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let owner_index = owner_runtime.session_index_for_handle(
+            &owner_process, owner_sm_handle,
+        ).unwrap();
+        let foreign_index = foreign_runtime.session_index_for_handle(
+            &foreign_process, foreign_sm_handle,
+        ).unwrap();
+
+        let name = *b"cmifsvc1";
+        let payload = sm_register_cmif_payload(name, true, 2);
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let reply = owner_runtime.dispatch_cmif(
+            &mut owner_process,
+            owner_index,
+            &sm_cmif_request(2, &payload),
+            &mut sync_runtime,
+            &mut gpu_memory_map,
+            &mut maxwell,
+        ).unwrap();
+        assert_eq!(read_u32(&reply.raw, CMIF_HEADER_SIZE + 8), Some(RESULT_SUCCESS as u32));
+        let (port_handle, is_copy) = reply.output_handle.unwrap();
+        assert!(!is_copy);
+        assert!(matches!(
+            owner_process.handle_object(port_handle),
+            Ok(GuestHandleObject::ServicePort { .. }),
+        ));
+
+        let mut foreign_sync = GuestSyncRuntime::new();
+        let mut foreign_gpu_map = GuestGpuMemoryMap::new();
+        let mut foreign_maxwell = MaxwellCommandProcessorState::new();
+        let foreign_reply = foreign_runtime.dispatch_cmif(
+            &mut foreign_process,
+            foreign_index,
+            &sm_cmif_request(3, &name),
+            &mut foreign_sync,
+            &mut foreign_gpu_map,
+            &mut foreign_maxwell,
+        ).unwrap();
+        assert_eq!(
+            read_u32(&foreign_reply.raw, 8),
+            Some(RESULT_SM_NOT_ALLOWED as u32),
+        );
+
+        let mut owner_sync = GuestSyncRuntime::new();
+        let mut owner_gpu_map = GuestGpuMemoryMap::new();
+        let mut owner_maxwell = MaxwellCommandProcessorState::new();
+        let owner_reply = owner_runtime.dispatch_cmif(
+            &mut owner_process,
+            owner_index,
+            &sm_cmif_request(3, &name),
+            &mut owner_sync,
+            &mut owner_gpu_map,
+            &mut owner_maxwell,
+        ).unwrap();
+        assert_eq!(
+            read_u32(&owner_reply.raw, 8),
+            Some(RESULT_SUCCESS as u32),
+        );
+        assert!(owner_process.handle_object(port_handle).is_err());
+        owner_runtime.release_process_services(&mut owner_process);
+        foreign_runtime.release_process_services(&mut foreign_process);
+    }
+
+    #[test]
+    fn sm_registry_process_teardown_removes_global_registration_and_port_handle() {
+        let mut owner_process = ready_process_for_control_tests();
+        let mut owner_runtime = GuestIpcRuntime::new();
+        let name = *b"teardown1";
+        let port_handle = owner_runtime.register_sm_service(
+            &mut owner_process, name, 3, false,
+        ).unwrap();
+        assert!(owner_process.handle_object(port_handle).is_ok());
+        assert!(sm_service_registry_lock().entries.iter().flatten()
+            .any(|entry| entry.name == name));
+
+        owner_runtime.release_process_services(&mut owner_process);
+
+        assert!(owner_process.handle_object(port_handle).is_err());
+        assert!(!sm_service_registry_lock().entries.iter().flatten()
+            .any(|entry| entry.name == name));
+    }
+
     #[test]
     fn domain_input_objects_resolve_root_and_child_object_ids_in_wire_order() {
         let mut session = IpcSession::new(7, IpcServiceKind::Sm);
