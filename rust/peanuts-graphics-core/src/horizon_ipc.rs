@@ -23,7 +23,9 @@ use crate::guest_memory::{GuestMemoryRegionIdentity, MemoryError, Permissions, P
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::guest_process::{GuestProcessError, GuestProcessSession};
 use crate::guest_sync_abi::GuestSyncSvcResult;
-use crate::guest_sync_runtime::{GuestEventTransfer, GuestSyncRuntime};
+use crate::guest_sync_runtime::{
+    GuestEventTransfer, GuestProcessWaitTransfer, GuestSyncRuntime,
+};
 use crate::hid_input::HidInputSnapshot;
 use crate::hid_shared_memory::{HidSharedMemory, HidSharedMemoryError, HID_SHARED_MEMORY_SIZE};
 use crate::horizon_svc::{
@@ -343,11 +345,16 @@ struct SmServiceBufferTransfer {
     server_mapping_size: Option<usize>,
 }
 
+enum SmServiceHandleTransferObject {
+    Event(GuestEventTransfer),
+    Process(GuestProcessWaitTransfer),
+}
+
 struct SmServiceHandleTransfer {
     handle_index: usize,
     move_handle: bool,
     source_handle: u32,
-    event: GuestEventTransfer,
+    object: SmServiceHandleTransferObject,
 }
 
 struct SmServiceMessage {
@@ -1590,7 +1597,7 @@ impl GuestIpcRuntime {
             moved_handles[moved_count] = transfer.source_handle;
             moved_count += 1;
         }
-        let close_result = sync_runtime.close_event_handles_batch(
+        let close_result = sync_runtime.close_ipc_handles_batch(
             process, &moved_handles[..moved_count],
         );
         if close_result != GuestSyncSvcResult::Success {
@@ -6620,28 +6627,46 @@ fn capture_ipc_handle_values(
     transfers.try_reserve_exact(transfer_count)
         .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
 
+    let mut capture = |handle_index: usize,
+                       move_handle: bool,
+                       source_handle: u32|
+     -> Result<(), GuestSyncSvcResult> {
+        let object = match process.handle_object(source_handle)
+            .map_err(|_| GuestSyncSvcResult::InvalidHandle)?
+        {
+            GuestHandleObject::Event { .. } => {
+                SmServiceHandleTransferObject::Event(
+                    sync_runtime.export_event_handle(process, source_handle)?,
+                )
+            }
+            GuestHandleObject::Process { .. } => {
+                SmServiceHandleTransferObject::Process(
+                    sync_runtime.export_process_wait_handle(process, source_handle)?,
+                )
+            }
+            // Objects without a cross-process backing/lifetime contract stay
+            // fail-closed; copying a numeric handle would not transfer them.
+            _ => return Err(GuestSyncSvcResult::InvalidHandle),
+        };
+        transfers.push(SmServiceHandleTransfer {
+            handle_index,
+            move_handle,
+            source_handle,
+            object,
+        });
+        Ok(())
+    };
+
     for (index, source_handle) in copy_handles.iter().copied().enumerate() {
         // Copy descriptors may intentionally duplicate the same source handle;
         // each descriptor produces a distinct receiver-local alias.
-        let event = sync_runtime.export_event_handle(process, source_handle)?;
-        transfers.push(SmServiceHandleTransfer {
-            handle_index: index,
-            move_handle: false,
-            source_handle,
-            event,
-        });
+        capture(index, false, source_handle)?;
     }
     for (index, source_handle) in move_handles.iter().copied().enumerate() {
         if move_handles[..index].contains(&source_handle) {
             return Err(GuestSyncSvcResult::InvalidHandle);
         }
-        let event = sync_runtime.export_event_handle(process, source_handle)?;
-        transfers.push(SmServiceHandleTransfer {
-            handle_index: index,
-            move_handle: true,
-            source_handle,
-            event,
-        });
+        capture(index, true, source_handle)?;
     }
     Ok(transfers)
 }
@@ -6656,14 +6681,29 @@ fn import_ipc_handle_transfers(
         return Ok(Vec::new());
     }
     let runtime = sync_runtime.ok_or(GuestSyncSvcResult::InvalidState)?;
-    let mut events = Vec::new();
-    events.try_reserve_exact(transfers.len())
+    let mut imported = Vec::new();
+    imported.try_reserve_exact(transfers.len())
         .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+
     for transfer in transfers {
-        events.push(transfer.event.clone());
-    }
-    let imported = runtime.import_event_handles(process, &events)?;
-    for (transfer, handle) in transfers.iter().zip(imported.iter().copied()) {
+        let result = match &transfer.object {
+            SmServiceHandleTransferObject::Event(event) => runtime
+                .import_event_handles(process, std::slice::from_ref(event))
+                .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
+            SmServiceHandleTransferObject::Process(process_wait) => runtime
+                .import_process_wait_handles(process, std::slice::from_ref(process_wait))
+                .and_then(|mut handles| handles.pop().ok_or(GuestSyncSvcResult::InvalidState)),
+        };
+        let handle = match result {
+            Ok(handle) => handle,
+            Err(error) => {
+                for imported_handle in imported.iter().copied() {
+                    let _ = runtime.close_handle(process, imported_handle);
+                }
+                return Err(error);
+            }
+        };
+        imported.push(handle);
         if let Err(error) = rewrite_hipc_handle_descriptor(
             request, transfer.move_handle, transfer.handle_index, handle,
         ) {
