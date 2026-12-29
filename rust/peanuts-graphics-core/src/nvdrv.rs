@@ -77,6 +77,8 @@ pub const NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT: u32 = 0x4004_0007;
 pub const NVGPU_IOCTL_CHANNEL_ZCULL_BIND: u32 = 0xC010_480B;
 pub const NVGPU_IOCTL_CHANNEL_SET_TIMESLICE: u32 = 0xC004_481D;
 pub const NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT: u32 = 0xC008_0002;
+pub const NVGPU_IOCTL_CHANNEL_GET_WAITBASE: u32 = 0xC008_0003;
+pub const NVGPU_IOCTL_CHANNEL_GET_MODMUTEX: u32 = 0xC008_0004;
 pub const NVGPU_IOCTL_CHANNEL_SET_USER_DATA: u32 = 0x4008_4714;
 pub const NVGPU_IOCTL_CHANNEL_GET_USER_DATA: u32 = 0x8008_4715;
 pub const NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO: u32 = 0x8080_4816;
@@ -1191,6 +1193,15 @@ impl NvHostGpuDevice {
         Ok(input.to_vec())
     }
 
+    fn get_zero_module_value(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 8)?;
+        // Switch documents GET_WAITBASE as always zero and GET_MODMUTEX as a
+        // stub that returns zero. Preserve the caller's module identifier.
+        let mut output = input.to_vec();
+        write_u32(&mut output, 4, 0)?;
+        Ok(output)
+    }
+
     fn get_syncpoint(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 8)?;
         let module_id = read_u32(input, 0)?;
@@ -2201,6 +2212,8 @@ impl NvDrvManager {
             NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER => device.set_error_notifier(input),
             NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL => device.event_id_control(input),
             NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT => NvHostGpuDevice::get_syncpoint(input),
+            NVGPU_IOCTL_CHANNEL_GET_WAITBASE | NVGPU_IOCTL_CHANNEL_GET_MODMUTEX =>
+                NvHostGpuDevice::get_zero_module_value(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX => NvHostGpuDevice::alloc_object_context(input),
             NVGPU_IOCTL_CHANNEL_SET_USER_DATA => device.set_user_data(input),
             NVGPU_IOCTL_CHANNEL_GET_USER_DATA => device.get_user_data(input),
@@ -3085,6 +3098,19 @@ mod transfer_memory_initialization_tests {
             NvResultCode::NotSupported,
         );
 
+        let mut waitbase_query = [0u8; 8];
+        write_u32(&mut waitbase_query, 0, u32::MAX).unwrap();
+        let waitbase = manager.ioctl(
+            gpu_fd, NVGPU_IOCTL_CHANNEL_GET_WAITBASE, &waitbase_query, &mut memory_api,
+        );
+        assert_eq!(waitbase.result, NvResultCode::Success);
+        assert_eq!(read_u32(&waitbase.output, 4), Ok(0));
+        let modmutex = manager.ioctl(
+            gpu_fd, NVGPU_IOCTL_CHANNEL_GET_MODMUTEX, &waitbase_query, &mut memory_api,
+        );
+        assert_eq!(modmutex.result, NvResultCode::Success);
+        assert_eq!(read_u32(&modmutex.output, 4), Ok(0));
+
         let user_data = 0x1234_5678_9ABC_DEF0u64.to_le_bytes();
         assert_eq!(
             manager.ioctl(
@@ -3736,6 +3762,8 @@ pub fn abi_self_check() -> bool {
         && NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2 == 0xC020_481A
         && NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX == 0xC010_4809
         && NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT == 0xC008_0002
+        && NVGPU_IOCTL_CHANNEL_GET_WAITBASE == 0xC008_0003
+        && NVGPU_IOCTL_CHANNEL_GET_MODMUTEX == 0xC008_0004
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO == 0xC018_4808
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO_RETRY == 0xC000_4819
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
