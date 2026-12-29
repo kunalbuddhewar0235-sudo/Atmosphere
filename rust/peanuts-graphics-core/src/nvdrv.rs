@@ -58,6 +58,7 @@ pub const GM20B_GPU_TPC_MASKS: u32 = 0x3;
 pub const NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD: u32 = 0x4004_4801;
 pub const NVGPU_IOCTL_CHANNEL_SET_TIMEOUT: u32 = 0x4004_4803;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO: u32 = 0x4008_4805;
+pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO: u32 = 0xC018_4808;
 pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
 pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
 pub const NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT: u32 = 0x4004_0007;
@@ -1621,6 +1622,47 @@ impl NvDrvManager {
         input: &[u8],
         memory: &mut M,
     ) -> NvDrvReply {
+        // The legacy Switch SubmitGpfifo ioctl embeds a variable number of
+        // 8-byte entries after the same 24-byte header used by SubmitGpfifo2.
+        // Route it through that single checked decoder/fence path, then return
+        // the original entry array with only the in/out fence fields updated.
+        if raw_command & 0xC000_FFFF == NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO {
+            let encoded_size = ((raw_command >> 16) & 0x3FFF) as usize;
+            if encoded_size != input.len() || encoded_size < 24
+                || encoded_size > 24 + MAX_NVHOST_GPFIFO_INLINE_BYTES
+                || (encoded_size - 24) % 8 != 0
+            {
+                return NvDrvReply::failure(NvResultCode::BadValue);
+            }
+            let Some(count) = read_u32(input, 8).ok().map(|value| value as usize) else {
+                return NvDrvReply::failure(NvResultCode::BadValue);
+            };
+            let Some(entries_size) = count.checked_mul(8) else {
+                return NvDrvReply::failure(NvResultCode::InvalidSize);
+            };
+            if count == 0 || count > MAX_NVHOST_GPFIFO_ENTRIES
+                || entries_size != encoded_size - 24
+            {
+                return NvDrvReply::failure(NvResultCode::InvalidSize);
+            }
+            let mut reply = self.ioctl2(
+                fd,
+                NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2,
+                &input[..24],
+                &input[24..],
+                memory,
+            );
+            if reply.result == NvResultCode::Success {
+                if reply.output.len() != 24 {
+                    return NvDrvReply::failure(NvResultCode::InvalidSize);
+                }
+                let mut output = input.to_vec();
+                output[16..24].copy_from_slice(&reply.output[16..24]);
+                reply.output = output;
+            }
+            return reply;
+        }
+
         let Some(index) = self.files.iter().position(|file| file.fd() == fd) else {
             return NvDrvReply::failure(NvResultCode::InvalidState);
         };
@@ -2223,12 +2265,90 @@ mod transfer_memory_initialization_tests {
             self.unmapped.push(gpu_va);
             Ok(())
         }
-        fn read_guest_gpu_memory(&self, _gpu_va: u64, _output: &mut [u8])
-            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+        fn read_guest_gpu_memory(&self, _gpu_va: u64, output: &mut [u8])
+            -> Result<(), NvDrvError> {
+            output.fill(0);
+            Ok(())
+        }
         fn process_maxwell_pushbuffer_segments(&mut self, _segments: &[&[u32]])
             -> Result<MaxwellCommandProcessorReport, NvDrvError> {
-            Err(NvDrvError::NotSupported)
+            Ok(MaxwellCommandProcessorReport::default())
         }
+    }
+
+    #[test]
+    fn legacy_submit_gpfifo_reuses_gpfifo2_decode_and_returns_fence_in_variable_buffer() {
+        let mut manager = NvDrvManager::new();
+        let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
+        let as_fd = manager.open(NvDrvDevice::NvHostAsGpu).unwrap();
+        let gpu_fd = manager.open(NvDrvDevice::NvHostGpu).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let mut as_ex = [0u8; 40];
+        write_u32(&mut as_ex, 0, DEFAULT_BIG_PAGE_SIZE).unwrap();
+        write_u64(&mut as_ex, 16, 0x1000_0000).unwrap();
+        write_u64(&mut as_ex, 24, 0x3000_0000).unwrap();
+        write_u64(&mut as_ex, 32, 0x2000_0000).unwrap();
+        assert_eq!(
+            manager.ioctl(as_fd, NVGPU_AS_IOCTL_ALLOC_AS_EX, &as_ex, &mut memory_api).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
+                &nvmap_fd.to_le_bytes(), &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_BIND_CHANNEL,
+                &gpu_fd.to_le_bytes(), &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        let mut allocate_gpfifo = [0u8; 8];
+        write_u32(&mut allocate_gpfifo, 0, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO,
+                &allocate_gpfifo, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        // One GPFIFO entry makes the dynamic ioctl structure 32 bytes.
+        let mut submit = [0u8; 32];
+        write_u64(&mut submit, 0, 0xCAFE).unwrap();
+        write_u32(&mut submit, 8, 1).unwrap();
+        write_u32(&mut submit, 12, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET).unwrap();
+        write_u32(&mut submit, 16, 0).unwrap();
+        write_u32(&mut submit, 20, 0).unwrap();
+        write_u32(&mut submit, 24, 0x4000).unwrap();
+        write_u32(
+            &mut submit, 28,
+            NVGPU_GPFIFO_ENTRY_PUSHBUFFER | (1 << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT),
+        ).unwrap();
+        let command = 0xC000_0000 | ((submit.len() as u32) << 16) | 0x4808;
+        let reply = manager.ioctl(gpu_fd, command, &submit, &mut memory_api);
+        assert_eq!(reply.result, NvResultCode::Success);
+        assert_eq!(reply.output.len(), submit.len());
+        assert_eq!(read_u32(&reply.output, 16), Ok(0));
+        assert_eq!(read_u32(&reply.output, 20), Ok(1));
+        assert_eq!(&reply.output[24..], &submit[24..]);
+
+        let submissions = manager.take_pending_gpu_submission_ids();
+        assert_eq!(submissions.len(), 1);
+        let fences = manager.complete_gpu_submission(submissions[0]).unwrap();
+        assert_eq!(fences, vec![NvHostFence { id: 0, value: 1 }]);
+        assert_eq!(manager.syncpoint_read(0), Ok(1));
+
+        // A dynamic-size command whose encoded size disagrees with num_entries
+        // must not submit any additional work.
+        let invalid_command = 0xC000_0000 | (24 << 16) | 0x4808;
+        let invalid = manager.ioctl(gpu_fd, invalid_command, &submit, &mut memory_api);
+        assert_eq!(invalid.result, NvResultCode::BadValue);
+        assert_eq!(manager.pending_gpu_submission_count(), 0);
     }
 
     #[test]
@@ -2727,6 +2847,7 @@ pub fn abi_self_check() -> bool {
         && NVHOST_IOCTL_CTRL_EVENT_KILL == 0x4008_0021
         && NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC == 0xC010_001E
         && NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL == 0xC004_0022
+        && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO == 0xC018_4808
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
         && MAX_NVHOST_GPFIFO_INLINE_BYTES == 8192
