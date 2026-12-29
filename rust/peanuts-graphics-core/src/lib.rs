@@ -88,6 +88,7 @@ pub mod live_gpu_frame_coordinator;
 pub mod process_nvdrv_memory;
 pub mod hid_input;
 pub mod hid_shared_memory;
+pub mod kernel_shared_memory;
 pub mod horizon_ipc;
 pub mod elf_loader;
 pub mod guest_elf_runtime;
@@ -158,6 +159,7 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && live_gpu_frame_coordinator::abi_self_check()
             && process_nvdrv_memory::abi_self_check()
             && hid_shared_memory::abi_self_check()
+            && kernel_shared_memory::KernelSharedMemory::abi_self_check()
             && horizon_ipc::abi_self_check()
             && elf_loader::abi_self_check()
             && guest_elf_runtime::abi_self_check()
