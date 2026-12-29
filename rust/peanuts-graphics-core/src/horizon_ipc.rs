@@ -1430,8 +1430,18 @@ impl GuestIpcRuntime {
             .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
         let word0 = read_u32(&reply, 0).ok_or(GuestSyncSvcResult::InvalidState)?;
         let word1 = read_u32(&reply, 4).ok_or(GuestSyncSvcResult::InvalidState)?;
+        let pointer_count = ((word0 >> 16) & 0xF) as usize;
+        let send_count = ((word0 >> 20) & 0xF) as usize;
+        let receive_count = ((word0 >> 24) & 0xF) as usize;
+        let exchange_count = ((word0 >> 28) & 0xF) as usize;
+        let receive_static_mode = ((word1 >> 10) & 0xF) as usize;
         if (word0 & 0xFFFF) != u32::from(HIPC_CMIF_RESPONSE)
-            || (word0 & 0xFFFF_0000) != 0
+            || pointer_count != 0
+            || send_count != 0
+            || receive_count != 0
+            || exchange_count != 0
+            || receive_static_mode != 0
+            || (word1 & 0x7FFF_C000) != 0
             || (word1 & (1 << 31)) != 0
             || ((word1 & 0x3FF) as usize) > (HIPC_MESSAGE_SIZE - 16) / 4
         {
@@ -1757,6 +1767,21 @@ impl GuestIpcRuntime {
                 process, reply_target, message_buffer_address,
             ) {
                 context.x[0] = result as u32 as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+        } else {
+            // Horizon requires a blank command buffer when no reply is sent.
+            // C-descriptor pointer-buffer marshalling is not implemented yet,
+            // so reject any nonempty header instead of misinterpreting it.
+            let mut header = [0u8; 8];
+            if process.address_space().is_none_or(|memory| {
+                memory.read(message_buffer_address, &mut header).is_err()
+            }) {
+                context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+            if header != [0; 8] {
+                context.x[0] = GuestSyncSvcResult::InvalidState as u64;
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
         }
