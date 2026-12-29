@@ -68,6 +68,7 @@ pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO: u32 = 0xC018_4808;
 pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
 pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
 pub const NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT: u32 = 0x4004_0007;
+pub const NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT: u32 = 0xC008_0002;
 pub const NVGPU_IOCTL_CHANNEL_SET_USER_DATA: u32 = 0x4008_4714;
 pub const NVGPU_IOCTL_CHANNEL_GET_USER_DATA: u32 = 0x8008_4715;
 pub const NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO: u32 = 0x8080_4816;
@@ -1140,6 +1141,23 @@ impl NvHostGpuDevice {
         Ok(input.to_vec())
     }
 
+    fn get_syncpoint(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 8)?;
+        let module_id = read_u32(input, 0)?;
+        // Switchbrew/libnx's GPU channel setup queries module id zero for the
+        // graphics channel. Other engine/module identifiers are not mapped
+        // by this single-channel Android runtime.
+        if module_id != 0 {
+            return Err(NvDrvError::NotSupported);
+        }
+        let mut output = input.to_vec();
+        write_u32(
+            &mut output, 4,
+            crate::nvhost_syncpoint::DEFAULT_GRAPHICS_CHANNEL_SYNCPOINT_ID,
+        )?;
+        Ok(output)
+    }
+
     fn alloc_object_context(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 16)?;
         let class_num = read_u32(input, 0)?;
@@ -2065,6 +2083,7 @@ impl NvDrvManager {
             NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT => device.set_submit_timeout(input),
             NVGPU_IOCTL_CHANNEL_SET_PRIORITY => device.set_priority(input),
             NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER => device.set_error_notifier(input),
+            NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT => NvHostGpuDevice::get_syncpoint(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX => NvHostGpuDevice::alloc_object_context(input),
             NVGPU_IOCTL_CHANNEL_SET_USER_DATA => device.set_user_data(input),
             NVGPU_IOCTL_CHANNEL_GET_USER_DATA => device.get_user_data(input),
@@ -2871,6 +2890,22 @@ mod transfer_memory_initialization_tests {
             ).result,
             NvResultCode::BadValue,
         );
+        let get_syncpoint = [0u8; 8];
+        let syncpoint_reply = manager.ioctl(
+            gpu_fd, NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT, &get_syncpoint, &mut memory_api,
+        );
+        assert_eq!(syncpoint_reply.result, NvResultCode::Success);
+        assert_eq!(read_u32(&syncpoint_reply.output, 4), Ok(0));
+        let mut unsupported_module = [0u8; 8];
+        write_u32(&mut unsupported_module, 0, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT,
+                &unsupported_module, &mut memory_api,
+            ).result,
+            NvResultCode::NotSupported,
+        );
+
         let user_data = 0x1234_5678_9ABC_DEF0u64.to_le_bytes();
         assert_eq!(
             manager.ioctl(
@@ -3346,6 +3381,7 @@ pub fn abi_self_check() -> bool {
         && NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL == 0xC004_0022
         && NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2 == 0xC020_481A
         && NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX == 0xC010_4809
+        && NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT == 0xC008_0002
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO == 0xC018_4808
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
