@@ -2046,7 +2046,11 @@ impl GuestProcessSessionCoordinator {
             if Self::is_terminal(waiter.session.state()) {
                 continue;
             }
-            let targets: Vec<_> = waiter.sync_runtime.thread_wait_targets().collect();
+            let target_iter = waiter.sync_runtime.thread_wait_targets();
+            let mut targets = Vec::new();
+            targets.try_reserve_exact(target_iter.size_hint().0)
+                .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+            targets.extend(target_iter);
             for identity in targets {
                 let Some(target_index) = self.process_indices.get(&identity.0).copied() else {
                     continue;
