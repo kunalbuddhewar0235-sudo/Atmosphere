@@ -5008,6 +5008,14 @@ mod copy_handle_descriptor_tests {
             wait_target_sync.close_handle(&mut wait_target, target_thread_handle),
             GuestSyncSvcResult::Success,
         );
+        assert_eq!(
+            wait_target_sync.close_handle(&mut wait_target, target_read_handle),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(
+            wait_target_sync.close_handle(&mut wait_target, target_write_handle),
+            GuestSyncSvcResult::Success,
+        );
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
     }
@@ -7700,7 +7708,8 @@ mod registered_service_request_reply_tests {
             .unwrap();
         let client_process_wait_object = client_process
             .handle_object(client_process_wait_handle).unwrap();
-        wait_target_sync.bind_or_validate_owner(&wait_target).unwrap();
+        let (target_write_handle, target_read_handle) =
+            wait_target_sync.create_event_pair(&mut wait_target, false).unwrap();
         let target_thread_handle = wait_target.register_thread_handle(1).unwrap();
         let thread_wait_transfer = wait_target_sync.export_thread_wait_handle(
             &wait_target, target_thread_handle,
