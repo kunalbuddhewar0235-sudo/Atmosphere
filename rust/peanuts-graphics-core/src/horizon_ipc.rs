@@ -201,6 +201,7 @@ struct CmifReply {
     raw: [u8; HIPC_MESSAGE_SIZE],
     raw_len: usize,
     output_handle: Option<(u32, bool)>, // bool=true: copy; false: move
+    tipc: bool,
 }
 
 pub struct GuestIpcRuntime {
@@ -889,6 +890,7 @@ impl GuestIpcRuntime {
         write_u32(&mut reply.raw, 0, result as u32);
         reply.raw_len = 4;
         reply.output_handle = output_handle;
+        reply.tipc = true;
         Ok(reply)
     }
 
@@ -1631,6 +1633,7 @@ impl CmifReply {
             raw: [0; HIPC_MESSAGE_SIZE],
             raw_len: 0,
             output_handle: None,
+            tipc: false,
         }
     }
 }
@@ -1724,10 +1727,13 @@ fn parse_hipc_request(
         return None;
     }
 
-    // CloseSession requests are allowed to carry no raw CMIF payload.
-    // The CMIF parser only strips alignment padding when DataWordsCount > 0.
+    // CMIF aligns its serialized data start to 16 bytes. TIPC uses the
+    // HIPC data-word area directly, without the CMIF alignment prefix.
+    // Close requests may carry no data words at all.
     let (raw_start, raw_len) = if raw_total == 0 {
         (cursor, 0)
+    } else if message_type >= HIPC_TIPC_COMMAND_BASE {
+        (cursor, raw_total)
     } else {
         let absolute = (tls_address as usize).checked_add(cursor)?;
         let aligned_absolute = absolute.checked_add(15)? & !15usize;
@@ -1858,6 +1864,65 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
+    fn parser_keeps_tipc_data_words_unaligned_to_cmif_boundary() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, (HIPC_TIPC_COMMAND_BASE + 1) as u32);
+        write_u32(&mut bytes, 4, 2); // Eight bytes of TIPC command data.
+        bytes[8..16].copy_from_slice(b"hid\0\0\0\0\0");
+
+        let parsed = parse_hipc_request(0x1000, &bytes)
+            .expect("TIPC command data is placed immediately after the HIPC header");
+        assert_eq!(parsed.raw_len, 8);
+        assert_eq!(&parsed.raw[..8], b"hid\0\0\0\0\0");
+    }
+
+    #[test]
+    fn tipc_response_places_result_at_protocol_data_start() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+
+        let mut reply = CmifReply::empty();
+        reply.raw_len = 4;
+        write_u32(&mut reply.raw, 0, RESULT_SUCCESS as u32);
+        reply.tipc = true;
+
+        write_hipc_response(&mut process, 0x40_000, &reply).unwrap();
+        let mut response = [0u8; HIPC_MESSAGE_SIZE];
+        process.address_space().unwrap().read(0x40_000, &mut response).unwrap();
+        assert_eq!(read_u32(&response, 0), Some(HIPC_CMIF_RESPONSE as u32));
+        assert_eq!(read_u32(&response, 4), Some(1));
+        assert_eq!(read_u32(&response, 8), Some(RESULT_SUCCESS as u32));
+    }
+
+    #[test]
+    fn tipc_response_places_move_handle_before_result_data() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+
+        let mut reply = CmifReply::empty();
+        reply.raw_len = 4;
+        reply.output_handle = Some((0x1234, false));
+        reply.tipc = true;
+        write_u32(&mut reply.raw, 0, RESULT_SUCCESS as u32);
+
+        write_hipc_response(&mut process, 0x40_000, &reply).unwrap();
+        let mut response = [0u8; HIPC_MESSAGE_SIZE];
+        process.address_space().unwrap().read(0x40_000, &mut response).unwrap();
+        assert_eq!(read_u32(&response, 4), Some((1 << 31) | 1));
+        assert_eq!(read_u32(&response, 8), Some(1 << 5));
+        assert_eq!(read_u32(&response, 12), Some(0x1234));
+        assert_eq!(read_u32(&response, 16), Some(RESULT_SUCCESS as u32));
+    }
+
+    #[test]
     fn tipc_register_client_requires_pid_and_returns_result_first() {
         let mut process = GuestProcessSession::new();
         let mut runtime = GuestIpcRuntime::new();
@@ -1886,10 +1951,10 @@ mod copy_handle_descriptor_tests {
         assert_eq!(reply.raw_len, 4);
 
         request.has_pid = false;
-        assert_eq!(
+        assert!(matches!(
             runtime.dispatch_tipc(&mut process, session_index, &request),
             Err(HorizonIpcError::InvalidMessage),
-        );
+        ));
     }
 
     #[test]
@@ -2266,19 +2331,44 @@ fn write_hipc_response(
     let mut response = [0u8; HIPC_MESSAGE_SIZE];
     let raw_padded = reply.raw_len.checked_add(3)
         .ok_or(HorizonIpcError::InvalidMessage)? & !3usize;
-    let data_words = (raw_padded + 16) / 4;
-    if data_words > 0x3FF {
-        return Err(HorizonIpcError::InvalidMessage);
-    }
-    let mut word1 = data_words as u32 | (2 << 10);
     write_u32(&mut response, 0, HIPC_CMIF_RESPONSE as u32);
-    if let Some((handle, is_copy)) = reply.output_handle {
-        word1 |= 1 << 31;
-        write_u32(&mut response, 8, if is_copy { 1 << 1 } else { 1 << 5 });
-        write_u32(&mut response, 12, handle);
+
+    if reply.tipc {
+        // TIPC data starts immediately after the HIPC header and any special
+        // handle descriptor; unlike CMIF it has no 16-byte data alignment.
+        let data_start = if let Some((handle, is_copy)) = reply.output_handle {
+            write_u32(&mut response, 8, if is_copy { 1 << 1 } else { 1 << 5 });
+            write_u32(&mut response, 12, handle);
+            16usize
+        } else {
+            8usize
+        };
+        let data_words = raw_padded / 4;
+        if data_words > 0x3FF || data_start + reply.raw_len > response.len() {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        let mut word1 = data_words as u32;
+        if reply.output_handle.is_some() {
+            word1 |= 1 << 31;
+        }
+        write_u32(&mut response, 4, word1);
+        response[data_start..data_start + reply.raw_len]
+            .copy_from_slice(&reply.raw[..reply.raw_len]);
+    } else {
+        let data_words = (raw_padded + 16) / 4;
+        if data_words > 0x3FF {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        let mut word1 = data_words as u32 | (2 << 10);
+        if let Some((handle, is_copy)) = reply.output_handle {
+            word1 |= 1 << 31;
+            write_u32(&mut response, 8, if is_copy { 1 << 1 } else { 1 << 5 });
+            write_u32(&mut response, 12, handle);
+        }
+        write_u32(&mut response, 4, word1);
+        response[16..16 + reply.raw_len].copy_from_slice(&reply.raw[..reply.raw_len]);
     }
-    write_u32(&mut response, 4, word1);
-    response[16..16 + reply.raw_len].copy_from_slice(&reply.raw[..reply.raw_len]);
+
     let memory = process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?;
     memory.write(tls_address, &response)?;
     Ok(())
