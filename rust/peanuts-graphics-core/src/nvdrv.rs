@@ -1275,9 +1275,16 @@ impl NvHostGpuDevice {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct NvHostUserEventWait {
+    syncpoint_id: u32,
+    threshold: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct NvHostUserEvent {
     registered: bool,
     signaled: bool,
+    wait: Option<NvHostUserEventWait>,
 }
 
 #[derive(Default)]
@@ -1294,7 +1301,11 @@ impl NvHostCtrlDevice {
         if event.registered {
             return Err(NvDrvError::Busy);
         }
-        *event = NvHostUserEvent { registered: true, signaled: false };
+        *event = NvHostUserEvent {
+            registered: true,
+            signaled: false,
+            wait: None,
+        };
         Ok(input.to_vec())
     }
 
@@ -1319,7 +1330,50 @@ impl NvHostCtrlDevice {
             return Err(NvDrvError::InvalidHandle);
         }
         event.signaled = true;
+        event.wait = None;
         Ok(input.to_vec())
+    }
+
+    fn wait_event_async(
+        &mut self,
+        input: &[u8],
+        syncpoints: &NvHostSyncpointTable,
+    ) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 16)?;
+        let syncpoint_id = read_u32(input, 0)?;
+        let threshold = read_u32(input, 4)?;
+        let _timeout = read_u32(input, 8)? as i32;
+        let event_id = read_u32(input, 12)?;
+        let event = self.user_events.get_mut(event_id as usize)
+            .ok_or(NvDrvError::InvalidArgument)?;
+        if !event.registered {
+            return Err(NvDrvError::InvalidHandle);
+        }
+        NvHostSyncpointTable::validate_id(syncpoint_id)
+            .map_err(|_| NvDrvError::InvalidArgument)?;
+        let reached = syncpoints.is_reached(NvHostFence {
+            id: syncpoint_id,
+            value: threshold,
+        }).map_err(|_| NvDrvError::InvalidArgument)?;
+        event.signaled = reached;
+        event.wait = (!reached).then_some(NvHostUserEventWait {
+            syncpoint_id,
+            threshold,
+        });
+        Ok(input.to_vec())
+    }
+
+    fn refresh_events(&mut self, syncpoints: &NvHostSyncpointTable) {
+        for event in &mut self.user_events {
+            let Some(wait) = event.wait else { continue; };
+            if syncpoints.is_reached(NvHostFence {
+                id: wait.syncpoint_id,
+                value: wait.threshold,
+            }) == Ok(true) {
+                event.signaled = true;
+                event.wait = None;
+            }
+        }
     }
 
     fn kill_events(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
@@ -1453,6 +1507,15 @@ impl NvDrvManager {
                 device.user_event_state(event_id),
             _ => None,
         })
+    }
+
+    fn refresh_ctrl_user_events(&mut self) {
+        let syncpoints = &self.syncpoints;
+        for file in &mut self.files {
+            if let NvDrvOpenFile::NvHostCtrl { device, .. } = file {
+                device.refresh_events(syncpoints);
+            }
+        }
     }
 
     pub fn device_for_fd(&self, fd: u32) -> Option<NvDrvDevice> {
@@ -1777,6 +1840,7 @@ impl NvDrvManager {
                 require_len(input, 4)?;
                 let id = read_u32(input, 0)?;
                 syncpoints.increment_cpu(id).map_err(map_err)?;
+                device.refresh_events(syncpoints);
                 Ok(input.to_vec())
             }
             NVHOST_IOCTL_CTRL_SYNCPT_WAIT => {
@@ -1800,6 +1864,7 @@ impl NvDrvManager {
             NVHOST_IOCTL_CTRL_EVENT_REGISTER => device.register_event(input),
             NVHOST_IOCTL_CTRL_EVENT_UNREGISTER => device.unregister_event(input),
             NVHOST_IOCTL_CTRL_EVENT_SIGNAL => device.signal_event(input),
+            NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC => device.wait_event_async(input, syncpoints),
             NVHOST_IOCTL_CTRL_EVENT_KILL => device.kill_events(input),
             NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL =>
                 device.max_event_fifo_channel(input),
@@ -1907,12 +1972,14 @@ impl NvDrvManager {
         submission_id: u64,
     ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
         self.pending_submissions.retain(|&id| id != submission_id);
-        match self.syncpoints.complete_submission(submission_id) {
-            Ok(fences) => Ok(fences),
+        let completed = match self.syncpoints.complete_submission(submission_id) {
+            Ok(fences) => fences,
             // Unfenced submissions have no syncpoint increment to retire.
-            Err(NvHostSyncpointError::SubmissionNotFound) => Ok(Vec::new()),
-            Err(err) => Err(err),
-        }
+            Err(NvHostSyncpointError::SubmissionNotFound) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        self.refresh_ctrl_user_events();
+        Ok(completed)
     }
 
     pub fn fail_gpu_submission(&mut self, submission_id: u64) -> usize {
@@ -2245,6 +2312,55 @@ mod transfer_memory_initialization_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_event_wait_async_signals_only_after_syncpoint_threshold() {
+        let mut manager = NvDrvManager::new();
+        let ctrl_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+        let event_id = 5u32;
+        let register = event_id.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_REGISTER, &register, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        let mut wait_async = [0u8; 16];
+        write_u32(&mut wait_async, 0, 2).unwrap();
+        write_u32(&mut wait_async, 4, 1).unwrap();
+        write_u32(&mut wait_async, 8, u32::MAX).unwrap();
+        write_u32(&mut wait_async, 12, event_id).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC, &wait_async, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, event_id), Some(false));
+
+        // An invalid syncpoint must not replace the existing wait or signal it.
+        let mut invalid_wait = wait_async;
+        write_u32(&mut invalid_wait, 0, MAX_NVHOST_SYNCPOINTS as u32).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC, &invalid_wait, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, event_id), Some(false));
+
+        // Reserve, then complete the same syncpoint fence that Vulkan retires.
+        manager.syncpoints.reserve_increment(2, 0xABCD).unwrap();
+        assert_eq!(manager.syncpoint_read(2), Ok(0));
+        assert_eq!(manager.syncpoint_read_max(2), Ok(1));
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, event_id), Some(false));
+        let completed = manager.complete_gpu_submission(0xABCD).unwrap();
+        assert_eq!(completed, vec![NvHostFence { id: 2, value: 1 }]);
+        assert_eq!(manager.syncpoint_read(2), Ok(1));
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, event_id), Some(true));
+    }
+
+    #[test]
     fn legacy_map_buffer_maps_full_nvmap_object_and_reclaims_it_on_unmap() {
         const GUEST_ADDRESS: u64 = 0x40_000;
         const GPU_ADDRESS: u64 = 0x8000_0000;
@@ -2417,6 +2533,7 @@ pub fn abi_self_check() -> bool {
         && NVHOST_IOCTL_CTRL_EVENT_UNREGISTER == 0xC004_0020
         && NVHOST_IOCTL_CTRL_EVENT_SIGNAL == 0xC004_001C
         && NVHOST_IOCTL_CTRL_EVENT_KILL == 0x4008_0021
+        && NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC == 0xC010_001E
         && NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL == 0xC004_0022
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
