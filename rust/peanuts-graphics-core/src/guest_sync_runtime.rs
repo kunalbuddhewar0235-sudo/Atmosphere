@@ -55,6 +55,16 @@ struct GuestProcessWaitObject {
     exited: bool,
 }
 
+/// Snapshot of a generation-qualified process wait object while it is carried
+/// by a HIPC copy/move handle descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuestProcessWaitTransfer {
+    pub(crate) process_id: u64,
+    pub(crate) process_generation: u64,
+    pub(crate) state_change_signaled: bool,
+    pub(crate) exited: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuestWaitTarget {
     Empty,
@@ -290,6 +300,30 @@ impl GuestSyncRuntime {
         })
     }
 
+    /// Snapshot a registered process-wait handle for transfer to another
+    /// process. The coordinator later subscribes the importing runtime to the
+    /// target process incarnation so start/exit changes continue to propagate.
+    pub(crate) fn export_process_wait_handle(
+        &self,
+        process: &GuestProcessSession,
+        handle: GuestHandle,
+    ) -> Result<GuestProcessWaitTransfer, GuestSyncSvcResult> {
+        self.validate_owner(process)?;
+        let (process_id, process_generation) = process
+            .handle_table()
+            .get_process(handle)
+            .map_err(Self::map_process_error)?;
+        let index = self.process_wait_object_index(process_id, process_generation)
+            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        let object = self.process_wait_objects[index];
+        Ok(GuestProcessWaitTransfer {
+            process_id: object.process_id,
+            process_generation: object.process_generation,
+            state_change_signaled: object.state_change_signaled,
+            exited: object.exited,
+        })
+    }
+
     /// Import a batch of event endpoints atomically. All endpoint/signal
     /// metadata and handle-table capacity is reserved before the first handle
     /// becomes visible. Repeated descriptors for one endpoint create aliases.
@@ -396,6 +430,88 @@ impl GuestSyncRuntime {
             }
         }
         Ok(handles)
+    }
+
+    /// Import process wait handles into this process. The batch is preflighted
+    /// and reserves all metadata/result storage before any guest handle is
+    /// published; repeated descriptors create distinct aliases to one object.
+    pub(crate) fn import_process_wait_handles(
+        &mut self,
+        process: &mut GuestProcessSession,
+        transfers: &[GuestProcessWaitTransfer],
+    ) -> Result<Vec<GuestHandle>, GuestSyncSvcResult> {
+        self.bind_or_validate_owner(process)?;
+        if transfers.is_empty() {
+            return Ok(Vec::new());
+        }
+        if transfers.len() > GUEST_HANDLE_TABLE_CAPACITY.saturating_sub(process.handle_count()) {
+            return Err(GuestSyncSvcResult::OutOfHandles);
+        }
+
+        let mut new_object_count = 0usize;
+        for (index, transfer) in transfers.iter().enumerate() {
+            if transfer.process_id == 0 || transfer.process_generation == 0 {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            if self.process_wait_object_index(
+                transfer.process_id,
+                transfer.process_generation,
+            ).is_none()
+                && !transfers[..index].iter().any(|prior| {
+                    prior.process_id == transfer.process_id
+                        && prior.process_generation == transfer.process_generation
+                })
+            {
+                new_object_count = new_object_count.checked_add(1)
+                    .ok_or(GuestSyncSvcResult::OutOfResource)?;
+            }
+        }
+        self.process_wait_objects.try_reserve(new_object_count)
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        let mut handles = Vec::new();
+        handles.try_reserve_exact(transfers.len())
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+
+        // The table is fixed-capacity and the full batch capacity was checked
+        // above. No allocation or fallible metadata operation remains once the
+        // first alias is inserted.
+        for transfer in transfers {
+            let handle = process.insert_process_handle_identity(
+                transfer.process_id,
+                transfer.process_generation,
+            ).map_err(Self::map_process_error)?;
+            handles.push(handle);
+            if let Some(index) = self.process_wait_object_index(
+                transfer.process_id,
+                transfer.process_generation,
+            ) {
+                self.process_wait_objects[index].state_change_signaled |=
+                    transfer.state_change_signaled;
+                self.process_wait_objects[index].exited |= transfer.exited;
+            } else {
+                self.process_wait_objects.push(GuestProcessWaitObject {
+                    process_id: transfer.process_id,
+                    process_generation: transfer.process_generation,
+                    state_change_signaled: transfer.state_change_signaled,
+                    exited: transfer.exited,
+                });
+            }
+        }
+        Ok(handles)
+    }
+
+    /// Export the process identities currently retained by this runtime. The
+    /// coordinator uses these to discover HIPC-imported process handles and
+    /// maintain generation-scoped lifecycle subscriptions.
+    pub(crate) fn process_wait_targets(
+        &self,
+    ) -> impl Iterator<Item = (u64, u64, bool, bool)> + '_ {
+        self.process_wait_objects.iter().map(|object| (
+            object.process_id,
+            object.process_generation,
+            object.state_change_signaled,
+            object.exited,
+        ))
     }
 
     /// Import a typed process handle from another process session into this
@@ -721,6 +837,60 @@ impl GuestSyncRuntime {
                 | GuestHandleObject::ServicePort { .. } => {}
             }
         }
+        self.prune_orphan_process_wait_objects(process);
+        GuestSyncSvcResult::Success
+    }
+
+    /// Close a mixed HIPC batch of transferable event and process handles.
+    /// Every identity and object-registry entry is validated before the fixed
+    /// handle table is changed.
+    pub(crate) fn close_ipc_handles_batch(
+        &mut self,
+        process: &mut GuestProcessSession,
+        handles: &[GuestHandle],
+    ) -> GuestSyncSvcResult {
+        if handles.is_empty() {
+            return GuestSyncSvcResult::Success;
+        }
+        if self.validate_owner(process).is_err() {
+            return GuestSyncSvcResult::InvalidState;
+        }
+        for (index, handle) in handles.iter().copied().enumerate() {
+            if handles[..index].contains(&handle) {
+                return GuestSyncSvcResult::InvalidHandle;
+            }
+            match process.handle_object(handle) {
+                Ok(GuestHandleObject::Event { object_id }) => {
+                    if !self.endpoints.iter().any(|endpoint| endpoint.object_id == object_id) {
+                        return GuestSyncSvcResult::InvalidHandle;
+                    }
+                }
+                Ok(GuestHandleObject::Process { process_id, process_generation }) => {
+                    if self.process_wait_object_index(process_id, process_generation).is_none() {
+                        return GuestSyncSvcResult::InvalidHandle;
+                    }
+                }
+                _ => return GuestSyncSvcResult::InvalidHandle,
+            }
+        }
+
+        let removed = match process.close_handles_batch(handles) {
+            Ok(objects) => objects,
+            Err(_) => return GuestSyncSvcResult::InvalidHandle,
+        };
+        for object in removed {
+            if process.handle_object_reference_count(object) != 0 {
+                continue;
+            }
+            if let GuestHandleObject::Event { object_id } = object {
+                if let Some(position) = self.endpoints.iter()
+                    .position(|endpoint| endpoint.object_id == object_id)
+                {
+                    self.endpoints.remove(position);
+                }
+            }
+        }
+        self.prune_orphan_signals();
         self.prune_orphan_process_wait_objects(process);
         GuestSyncSvcResult::Success
     }
