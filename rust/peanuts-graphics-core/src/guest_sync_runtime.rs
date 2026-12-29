@@ -13,6 +13,10 @@ use crate::guest_sync_abi::{
 use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition, GuestSvcResult};
 use crate::guest_process::GuestThreadState;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+static NEXT_GUEST_EVENT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 use crate::guest_thread_resources::GuestThreadLocalRegionProvider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,10 +32,20 @@ struct GuestEventEndpoint {
     writable: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 struct GuestEventSignal {
     signal_id: u64,
-    signaled: bool,
+    signaled: Arc<AtomicBool>,
+}
+
+/// A transferable event endpoint snapshot. Its shared state outlives either
+/// process-local handle table while an IPC message is in flight.
+#[derive(Clone)]
+pub(crate) struct GuestEventTransfer {
+    pub(crate) object_id: u64,
+    pub(crate) signal_id: u64,
+    pub(crate) writable: bool,
+    pub(crate) signaled: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,11 +163,17 @@ impl GuestSyncRuntime {
     }
 
     fn allocate_object_id(&mut self) -> Result<u64, GuestSyncSvcResult> {
-        if self.next_object_id == 0 {
+        let next_local_id = self.next_object_id.checked_add(1)
+            .ok_or(GuestSyncSvcResult::OutOfResource)?;
+        let id = NEXT_GUEST_EVENT_OBJECT_ID.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| current.checked_add(1),
+        ).map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        if id == 0 {
             return Err(GuestSyncSvcResult::OutOfResource);
         }
-        let id = self.next_object_id;
-        self.next_object_id = id.checked_add(1).unwrap_or(0);
+        self.next_object_id = next_local_id;
         Ok(id)
     }
 
@@ -243,7 +263,7 @@ impl GuestSyncRuntime {
         // Use the write endpoint's unique object ID as the shared signal ID.
         self.signals.push(GuestEventSignal {
             signal_id: write_object_id,
-            signaled: initially_signaled,
+            signaled: Arc::new(AtomicBool::new(initially_signaled)),
         });
         self.endpoints.push(GuestEventEndpoint {
             object_id: write_object_id,
@@ -256,6 +276,133 @@ impl GuestSyncRuntime {
             writable: false,
         });
         Ok((write_handle, read_handle))
+    }
+
+    /// Snapshot a live event endpoint for HIPC transfer. Only event handles
+    /// are transferable by this transport; all other kernel-object types fail closed.
+    pub(crate) fn export_event_handle(
+        &self,
+        process: &GuestProcessSession,
+        handle: GuestHandle,
+    ) -> Result<GuestEventTransfer, GuestSyncSvcResult> {
+        self.validate_owner(process)?;
+        let endpoint = self.event_endpoint(process, handle)?;
+        let signal_index = self.signal_index(endpoint.signal_id)
+            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        Ok(GuestEventTransfer {
+            object_id: endpoint.object_id,
+            signal_id: endpoint.signal_id,
+            writable: endpoint.writable,
+            signaled: Arc::clone(&self.signals[signal_index].signaled),
+        })
+    }
+
+    /// Import a batch of event endpoints atomically. All endpoint/signal
+    /// metadata and handle-table capacity is reserved before the first handle
+    /// becomes visible. Repeated descriptors for one endpoint create aliases.
+    pub(crate) fn import_event_handles(
+        &mut self,
+        process: &mut GuestProcessSession,
+        transfers: &[GuestEventTransfer],
+    ) -> Result<Vec<GuestHandle>, GuestSyncSvcResult> {
+        self.bind_or_validate_owner(process)?;
+        if transfers.is_empty() {
+            return Ok(Vec::new());
+        }
+        if process.handle_count() > GUEST_HANDLE_TABLE_CAPACITY.saturating_sub(transfers.len()) {
+            return Err(GuestSyncSvcResult::OutOfHandles);
+        }
+
+        let mut new_endpoint_count = 0usize;
+        let mut new_signal_count = 0usize;
+        for (index, transfer) in transfers.iter().enumerate() {
+            if transfer.object_id == 0 || transfer.signal_id == 0 {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            if let Some(endpoint) = self.endpoints.iter()
+                .find(|endpoint| endpoint.object_id == transfer.object_id)
+            {
+                if endpoint.signal_id != transfer.signal_id
+                    || endpoint.writable != transfer.writable
+                {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+                let Some(signal_index) = self.signal_index(transfer.signal_id) else {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                };
+                if !Arc::ptr_eq(&self.signals[signal_index].signaled, &transfer.signaled) {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+            } else {
+                if transfers[..index].iter().any(|prior| {
+                    prior.object_id == transfer.object_id
+                        && (prior.signal_id != transfer.signal_id
+                            || prior.writable != transfer.writable
+                            || !Arc::ptr_eq(&prior.signaled, &transfer.signaled))
+                }) {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+                if !transfers[..index].iter().any(|prior| prior.object_id == transfer.object_id) {
+                    new_endpoint_count = new_endpoint_count.checked_add(1)
+                        .ok_or(GuestSyncSvcResult::OutOfResource)?;
+                }
+            }
+            if let Some(signal_index) = self.signal_index(transfer.signal_id) {
+                if !Arc::ptr_eq(&self.signals[signal_index].signaled, &transfer.signaled) {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+            } else {
+                if transfers[..index].iter().any(|prior| {
+                    prior.signal_id == transfer.signal_id
+                        && !Arc::ptr_eq(&prior.signaled, &transfer.signaled)
+                }) {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+                if !transfers[..index].iter().any(|prior| prior.signal_id == transfer.signal_id) {
+                    new_signal_count = new_signal_count.checked_add(1)
+                        .ok_or(GuestSyncSvcResult::OutOfResource)?;
+                }
+            }
+        }
+
+        self.endpoints.try_reserve(new_endpoint_count)
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        self.signals.try_reserve(new_signal_count)
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        let mut handles = Vec::new();
+        handles.try_reserve_exact(transfers.len())
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        let original_endpoint_count = self.endpoints.len();
+        let original_signal_count = self.signals.len();
+
+        for transfer in transfers {
+            let handle = match process.insert_event_handle(transfer.object_id) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    for prior in handles.iter().copied() {
+                        let _ = process.close_handle(prior);
+                    }
+                    self.endpoints.truncate(original_endpoint_count);
+                    self.signals.truncate(original_signal_count);
+                    return Err(Self::map_process_error(error));
+                }
+            };
+            handles.push(handle);
+            if !self.endpoints.iter().any(|endpoint| endpoint.object_id == transfer.object_id) {
+                self.endpoints.push(GuestEventEndpoint {
+                    object_id: transfer.object_id,
+                    signal_id: transfer.signal_id,
+                    writable: transfer.writable,
+                });
+            }
+            if self.signal_index(transfer.signal_id).is_none() {
+                self.signals.push(GuestEventSignal {
+                    signal_id: transfer.signal_id,
+                    signaled: Arc::clone(&transfer.signaled),
+                });
+            }
+        }
+        Ok(handles)
     }
 
     /// Import a typed process handle from another process session into this
@@ -422,7 +569,7 @@ impl GuestSyncRuntime {
         let Some(index) = self.signal_index(endpoint.signal_id) else {
             return GuestSyncSvcResult::InvalidHandle;
         };
-        self.signals[index].signaled = true;
+        self.signals[index].signaled.store(true, Ordering::Release);
         self.complete_waiters_for_signal(endpoint.signal_id, GuestSyncSvcResult::Success);
         GuestSyncSvcResult::Success
     }
@@ -443,7 +590,7 @@ impl GuestSyncRuntime {
         let Some(index) = self.signal_index(endpoint.signal_id) else {
             return GuestSyncSvcResult::InvalidHandle;
         };
-        self.signals[index].signaled = false;
+        self.signals[index].signaled.store(false, Ordering::Release);
         GuestSyncSvcResult::Success
     }
 
@@ -474,10 +621,10 @@ impl GuestSyncRuntime {
                 let Some(index) = self.signal_index(endpoint.signal_id) else {
                     return GuestSyncSvcResult::InvalidHandle;
                 };
-                if !self.signals[index].signaled {
+                if !self.signals[index].signaled.load(Ordering::Acquire) {
                     return GuestSyncSvcResult::InvalidState;
                 }
-                self.signals[index].signaled = false;
+                self.signals[index].signaled.store(false, Ordering::Release);
                 GuestSyncSvcResult::Success
             }
             Ok(GuestHandleObject::Process { process_id, process_generation }) => {
@@ -515,7 +662,7 @@ impl GuestSyncRuntime {
                     .ok_or(GuestSyncSvcResult::InvalidHandle)?;
                 let index = self.signal_index(endpoint.signal_id)
                     .ok_or(GuestSyncSvcResult::InvalidHandle)?;
-                Ok(self.signals[index].signaled)
+                Ok(self.signals[index].signaled.load(Ordering::Acquire))
             }
             GuestHandleObject::Process { process_id, process_generation } => {
                 let index = self.process_wait_object_index(process_id, process_generation)
@@ -947,7 +1094,7 @@ impl GuestSyncRuntime {
         match target {
             GuestWaitTarget::Empty => false,
             GuestWaitTarget::Event { signal_id } => self.signal_index(signal_id)
-                .is_some_and(|index| self.signals[index].signaled),
+                .is_some_and(|index| self.signals[index].signaled.load(Ordering::Acquire)),
             GuestWaitTarget::Thread { thread_id, incarnation } => {
                 process.thread(thread_id).is_none_or(|record| {
                     record.incarnation != incarnation
@@ -1033,6 +1180,27 @@ impl GuestSyncRuntime {
     /// Advance deterministic guest virtual time. Positive-timeout waits are
     /// completed and queued in insertion order; the scheduler delivers them
     /// at its next sync-aware turn.
+    /// Observe event signals shared through cross-process HIPC handles.
+    /// The process scheduler calls this at each turn so a signal sent by a
+    /// different process wakes a blocked waiter without a local SVC callback.
+    pub(crate) fn poll_signaled_event_waiters(&mut self, process: &GuestProcessSession) {
+        let mut position = 0usize;
+        while position < self.pending_waits.len() {
+            let pending = self.pending_waits[position];
+            let ready_index = pending.targets[..pending.object_count]
+                .iter()
+                .position(|target| {
+                    matches!(target, GuestWaitTarget::Event { .. })
+                        && self.wait_target_is_signaled(process, *target)
+                });
+            if let Some(index) = ready_index {
+                self.complete_wait_at(position, GuestSyncSvcResult::Success, index as i32);
+            } else {
+                position += 1;
+            }
+        }
+    }
+
     pub fn advance_time(&mut self, nanoseconds: u64) {
         self.virtual_time_ns = self.virtual_time_ns.saturating_add(nanoseconds);
         let mut position = 0;
