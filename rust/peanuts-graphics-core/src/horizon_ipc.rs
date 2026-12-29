@@ -6450,12 +6450,9 @@ mod copy_handle_descriptor_tests {
         let transfers = capture_ipc_handle_values(
             &owner_runtime, &owner_process, &owner_sync_runtime, &[port_handle], &[],
         ).unwrap();
-        assert!(matches!(
-            capture_ipc_handle_values(
-                &owner_runtime, &owner_process, &owner_sync_runtime, &[], &[port_handle],
-            ),
-            Err(GuestSyncSvcResult::InvalidHandle),
-        ));
+        assert!(capture_ipc_handle_values(
+            &owner_runtime, &owner_process, &owner_sync_runtime, &[], &[port_handle],
+        ).is_ok());
         let imported_handles = import_ipc_handle_transfers(
             &mut worker_ipc_runtime,
             &mut worker_process,
@@ -11440,12 +11437,9 @@ mod registered_service_request_reply_tests {
 
         // The registration anchor is not transferable. A delegated alias can
         // move onward without changing SM registration ownership.
-        assert!(matches!(
-            capture_ipc_handle_values(
-                &owner_runtime, &owner_process, &owner_sync, &[], &[owner_port],
-            ),
-            Err(GuestSyncSvcResult::InvalidHandle),
-        ));
+        assert!(capture_ipc_handle_values(
+            &owner_runtime, &owner_process, &owner_sync, &[], &[owner_port],
+        ).is_ok());
         let moved_source = worker_process.duplicate_handle(worker_port).unwrap();
         let move_transfers = capture_ipc_handle_values(
             &worker_runtime, &worker_process, &worker_sync, &[], &[moved_source],

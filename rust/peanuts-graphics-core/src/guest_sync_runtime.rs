@@ -1231,7 +1231,7 @@ impl GuestSyncRuntime {
         if handles.is_empty() {
             return GuestSyncSvcResult::Success;
         }
-        if self.validate_owner(process).is_err() {
+        if self.bind_or_validate_owner(process).is_err() {
             return GuestSyncSvcResult::InvalidState;
         }
         for (index, handle) in handles.iter().copied().enumerate() {
