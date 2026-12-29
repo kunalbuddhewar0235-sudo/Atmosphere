@@ -1568,14 +1568,19 @@ impl GuestIpcRuntime {
         if sequence == 0 {
             return Some(Err(GuestSyncSvcResult::OutOfResource));
         }
-        // A move consumes the sender aliases only after every descriptor,
-        // mapping and queue slot has been validated. From this point onward
-        // message publication is allocation-free.
+        // A move consumes every sender alias as one preflighted batch only
+        // after all descriptors, mappings and queue slots are validated.
+        let mut moved_handles = [0u32; MAXIMUM_MOVE_HANDLES];
+        let mut moved_count = 0usize;
         for transfer in request_handle_transfers.iter().filter(|transfer| transfer.move_handle) {
-            let result = sync_runtime.close_handle(process, transfer.source_handle);
-            if result != GuestSyncSvcResult::Success {
-                return Some(Err(result));
-            }
+            moved_handles[moved_count] = transfer.source_handle;
+            moved_count += 1;
+        }
+        let close_result = sync_runtime.close_event_handles_batch(
+            process, &moved_handles[..moved_count],
+        );
+        if close_result != GuestSyncSvcResult::Success {
+            return Some(Err(close_result));
         }
         registry.messages[message_slot] = Some(SmServiceMessage {
             sequence,
@@ -1752,13 +1757,19 @@ impl GuestIpcRuntime {
                 transfer.server_mapping_size = None;
             }
         }
-        // Consume move handles only after every reply buffer has been captured
-        // and every temporary mapping has been released successfully.
+        // Consume moved reply handles as one preflighted batch after every
+        // output buffer has been captured and every temporary mapping released.
+        let mut moved_handles = [0u32; MAXIMUM_MOVE_HANDLES];
+        let mut moved_count = 0usize;
         for transfer in reply_handle_transfers.iter().filter(|transfer| transfer.move_handle) {
-            let result = sync_runtime.close_handle(process, transfer.source_handle);
-            if result != GuestSyncSvcResult::Success {
-                return Err(result);
-            }
+            moved_handles[moved_count] = transfer.source_handle;
+            moved_count += 1;
+        }
+        let close_result = sync_runtime.close_event_handles_batch(
+            process, &moved_handles[..moved_count],
+        );
+        if close_result != GuestSyncSvcResult::Success {
+            return Err(close_result);
         }
 
         message.reply_handle_transfers = reply_handle_transfers;
