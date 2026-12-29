@@ -3030,12 +3030,18 @@ mod copy_handle_descriptor_tests {
         let connection_id = client_session.registered_service_connection_id.unwrap();
         assert!(!client_session.registered_server_side);
 
+        owner_process.address_space_mut().unwrap().map(
+            0x1000,
+            PAGE_SIZE,
+            crate::guest_memory::Permissions::READ_WRITE,
+            None,
+        ).unwrap();
         let context = GuestSvcContext {
             thread_id: 1,
             pc: 0,
             sp: 0,
             pstate: 0,
-            x: [0x100, u64::from(port_handle), 0, 0, 0, 0, 0, 0],
+            x: [0x1000, u64::from(port_handle), 0, 0, 0, 0, 0, 0],
         };
         assert_eq!(
             owner_runtime.accept_session(&mut owner_process, &context),
@@ -3043,7 +3049,7 @@ mod copy_handle_descriptor_tests {
         );
         let mut output_bytes = [0u8; 4];
         owner_process.address_space().unwrap()
-            .read(0x100, &mut output_bytes).unwrap();
+            .read(0x1000, &mut output_bytes).unwrap();
         let server_handle = u32::from_le_bytes(output_bytes);
         let server_index = owner_runtime.session_index_for_handle(
             &owner_process, server_handle,
