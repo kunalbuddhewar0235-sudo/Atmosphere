@@ -2987,6 +2987,109 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
+    fn registered_service_accept_session_pairs_client_and_server_endpoints() {
+        let mut owner_process = ready_process_for_control_tests();
+        let mut client_process = ready_process_for_control_tests();
+        let mut owner_runtime = GuestIpcRuntime::new();
+        let mut client_runtime = GuestIpcRuntime::new();
+
+        let (_, owner_sm_handle) = owner_runtime.insert_session(
+            &mut owner_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let (_, client_sm_handle) = client_runtime.insert_session(
+            &mut client_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let owner_sm_index = owner_runtime.session_index_for_handle(
+            &owner_process, owner_sm_handle,
+        ).unwrap();
+        let client_sm_index = client_runtime.session_index_for_handle(
+            &client_process, client_sm_handle,
+        ).unwrap();
+        register_tipc_sm_client(&mut owner_runtime, &mut owner_process, owner_sm_index);
+        register_tipc_sm_client(&mut client_runtime, &mut client_process, client_sm_index);
+
+        let name = *b"accept01";
+        let port_handle = owner_runtime.register_sm_service(
+            &mut owner_process, owner_sm_index, name, 2, false,
+        ).unwrap();
+        let port_object_id = match owner_process.handle_object(port_handle).unwrap() {
+            GuestHandleObject::ServicePort { object_id } => object_id,
+            _ => panic!("RegisterService must return a service-port handle"),
+        };
+
+        let (get_result, client_handle) = client_runtime.get_sm_service_handle(
+            &mut client_process, client_sm_index, name,
+        );
+        assert_eq!(get_result, RESULT_SUCCESS);
+        let client_handle = client_handle.unwrap();
+        let client_index = client_runtime.session_index_for_handle(
+            &client_process, client_handle,
+        ).unwrap();
+        let client_session = client_runtime.sessions[client_index].unwrap();
+        assert_eq!(client_session.registered_service_port_object_id, Some(port_object_id));
+        let connection_id = client_session.registered_service_connection_id.unwrap();
+        assert!(!client_session.registered_server_side);
+
+        let context = GuestSvcContext {
+            thread_id: 1,
+            pc: 0,
+            sp: 0,
+            pstate: 0,
+            x: [0x100, u64::from(port_handle), 0, 0, 0, 0, 0, 0],
+        };
+        assert_eq!(
+            owner_runtime.accept_session(&mut owner_process, &context),
+            GuestSyncSvcResult::Success as u32,
+        );
+        let mut output_bytes = [0u8; 4];
+        owner_process.address_space().unwrap()
+            .read(0x100, &mut output_bytes).unwrap();
+        let server_handle = u32::from_le_bytes(output_bytes);
+        let server_index = owner_runtime.session_index_for_handle(
+            &owner_process, server_handle,
+        ).unwrap();
+        let server_session = owner_runtime.sessions[server_index].unwrap();
+        assert!(server_session.registered_server_side);
+        assert_eq!(server_session.registered_service_port_object_id, None);
+        assert_eq!(
+            server_session.registered_service_connection_id,
+            Some(connection_id),
+        );
+        let connection = sm_service_registry_lock().connections.iter()
+            .flatten()
+            .find(|entry| entry.connection_id == connection_id)
+            .copied()
+            .unwrap();
+        assert_eq!(connection.client_session_object_id, client_session.object_id);
+        assert_eq!(connection.server_session_object_id, Some(server_session.object_id));
+        assert!(connection.client_open && connection.server_open);
+
+        assert_eq!(
+            owner_runtime.accept_registered_service_session(&mut owner_process, port_handle),
+            Err(HorizonIpcError::InvalidState),
+            "the same pending client connection must never be accepted twice",
+        );
+
+        client_process.close_handle(client_handle).unwrap();
+        client_runtime.prune_orphaned_sessions(&client_process);
+        let half_closed = sm_service_registry_lock().connections.iter()
+            .flatten()
+            .find(|entry| entry.connection_id == connection_id)
+            .copied()
+            .unwrap();
+        assert!(!half_closed.client_open && half_closed.server_open);
+
+        owner_process.close_handle(server_handle).unwrap();
+        owner_runtime.prune_orphaned_sessions(&owner_process);
+        assert!(!sm_service_registry_lock().connections.iter()
+            .flatten()
+            .any(|entry| entry.connection_id == connection_id));
+
+        owner_runtime.release_process_services(&mut owner_process);
+        client_runtime.release_process_services(&mut client_process);
+    }
+
+    #[test]
     fn cmif_sm_registry_registration_uses_same_owner_and_result_rules() {
         let mut owner_process = ready_process_for_control_tests();
         let mut foreign_process = ready_process_for_control_tests();
