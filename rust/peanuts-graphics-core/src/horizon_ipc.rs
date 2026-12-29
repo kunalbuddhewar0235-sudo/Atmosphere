@@ -400,6 +400,227 @@ impl GuestIpcRuntime {
         Ok((object_id, handle))
     }
 
+    fn insert_registered_session(
+        &mut self,
+        process: &mut GuestProcessSession,
+        port_object_id: u64,
+    ) -> Result<(u64, u32), HorizonIpcError> {
+        let Some(slot) = self.sessions.iter().position(Option::is_none) else {
+            return Err(HorizonIpcError::LimitReached);
+        };
+        let object_id = self.allocate_object_id()?;
+        let handle = process.insert_session_handle(object_id)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
+        self.sessions[slot] = Some(IpcSession::new_registered(object_id, port_object_id));
+        Ok((object_id, handle))
+    }
+
+    fn register_sm_service(
+        &mut self,
+        process: &mut GuestProcessSession,
+        name: [u8; 8],
+        max_sessions: u32,
+        is_light: bool,
+    ) -> Result<u32, u64> {
+        let owner_process_id = process.address_space_owner_process_id();
+        let owner_process_generation = process.process_object_generation();
+        if owner_process_id == 0 || owner_process_generation == 0 {
+            return Err(RESULT_SM_INVALID_CLIENT);
+        }
+        if builtin_service_for_name(&name).is_some() {
+            return Err(RESULT_SM_ALREADY_REGISTERED);
+        }
+        if max_sessions == 0 || max_sessions > MAXIMUM_SERVICE_SESSIONS {
+            return Err(RESULT_SM_OUT_OF_SESSIONS);
+        }
+        let Some(owned_slot) = self.owned_sm_services.iter().position(Option::is_none) else {
+            return Err(RESULT_SM_OUT_OF_SERVICES);
+        };
+
+        let mut registry = sm_service_registry_lock();
+        if registry.entries.iter().flatten().any(|entry| entry.name == name) {
+            return Err(RESULT_SM_ALREADY_REGISTERED);
+        }
+        let Some(registry_slot) = registry.entries.iter().position(Option::is_none) else {
+            return Err(RESULT_SM_OUT_OF_SERVICES);
+        };
+        let Some(port_object_id) = allocate_sm_service_port_object_id() else {
+            return Err(RESULT_SM_OUT_OF_SERVICES);
+        };
+        let handle = process.insert_service_port_handle(port_object_id)
+            .map_err(|_| RESULT_SM_OUT_OF_SESSIONS)?;
+
+        registry.entries[registry_slot] = Some(SmRegisteredService {
+            name,
+            owner_process_id,
+            owner_process_generation,
+            port_object_id,
+            max_sessions,
+            active_sessions: 0,
+            is_light,
+        });
+        self.owned_sm_services[owned_slot] = Some(OwnedSmService {
+            name,
+            port_object_id,
+            handle,
+        });
+        Ok(handle)
+    }
+
+    fn unregister_sm_service(
+        &mut self,
+        process: &mut GuestProcessSession,
+        name: [u8; 8],
+    ) -> u64 {
+        let owner_process_id = process.address_space_owner_process_id();
+        let owner_process_generation = process.process_object_generation();
+        if owner_process_id == 0 || owner_process_generation == 0 {
+            return RESULT_SM_INVALID_CLIENT;
+        }
+
+        let removed = {
+            let mut registry = sm_service_registry_lock();
+            let Some(index) = registry.entries.iter().position(|entry| {
+                entry.is_some_and(|registered| registered.name == name)
+            }) else {
+                return RESULT_SM_NOT_REGISTERED;
+            };
+            let Some(registered) = registry.entries[index] else {
+                return RESULT_SM_NOT_REGISTERED;
+            };
+            if registered.owner_process_id != owner_process_id
+                || registered.owner_process_generation != owner_process_generation
+            {
+                return RESULT_SM_NOT_ALLOWED;
+            }
+            registry.entries[index] = None;
+            registered
+        };
+
+        for owned in &mut self.owned_sm_services {
+            if owned.is_some_and(|entry| entry.port_object_id == removed.port_object_id) {
+                if let Some(entry) = *owned {
+                    let _ = process.close_handle(entry.handle);
+                }
+                *owned = None;
+                break;
+            }
+        }
+        RESULT_SUCCESS
+    }
+
+    fn acquire_sm_service_session(
+        name: [u8; 8],
+    ) -> Result<Option<SmRegisteredService>, u64> {
+        let mut registry = sm_service_registry_lock();
+        let Some(index) = registry.entries.iter().position(|entry| {
+            entry.is_some_and(|registered| registered.name == name)
+        }) else {
+            return Ok(None);
+        };
+        let Some(mut registered) = registry.entries[index] else {
+            return Ok(None);
+        };
+        if registered.active_sessions >= registered.max_sessions {
+            return Err(RESULT_SM_OUT_OF_SESSIONS);
+        }
+        registered.active_sessions = registered.active_sessions
+            .checked_add(1)
+            .ok_or(RESULT_SM_OUT_OF_SESSIONS)?;
+        registry.entries[index] = Some(registered);
+        Ok(Some(registered))
+    }
+
+    fn release_sm_service_session(port_object_id: u64) {
+        if port_object_id == 0 {
+            return;
+        }
+        let mut registry = sm_service_registry_lock();
+        if let Some(registered) = registry.entries.iter_mut().flatten()
+            .find(|entry| entry.port_object_id == port_object_id)
+        {
+            registered.active_sessions = registered.active_sessions.saturating_sub(1);
+        }
+    }
+
+    fn get_sm_service_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+        name: [u8; 8],
+    ) -> (u64, Option<u32>) {
+        if let Some(service) = builtin_service_for_name(&name) {
+            return match self.insert_session(process, service) {
+                Ok((_, handle)) => (RESULT_SUCCESS, Some(handle)),
+                Err(HorizonIpcError::LimitReached) => (RESULT_SM_OUT_OF_SESSIONS, None),
+                Err(_) => (RESULT_SM_OUT_OF_SESSIONS, None),
+            };
+        }
+
+        let registered = match Self::acquire_sm_service_session(name) {
+            Ok(Some(registered)) => registered,
+            Ok(None) => return (RESULT_SM_NOT_REGISTERED, None),
+            Err(result) => return (result, None),
+        };
+        match self.insert_registered_session(process, registered.port_object_id) {
+            Ok((_, handle)) => (RESULT_SUCCESS, Some(handle)),
+            Err(_) => {
+                Self::release_sm_service_session(registered.port_object_id);
+                (RESULT_SM_OUT_OF_SESSIONS, None)
+            }
+        }
+    }
+
+    fn prune_orphaned_sm_services(&mut self, process: &GuestProcessSession) {
+        let owner_process_id = process.address_space_owner_process_id();
+        let owner_process_generation = process.process_object_generation();
+        for owned in &mut self.owned_sm_services {
+            let Some(entry) = *owned else { continue; };
+            let object = GuestHandleObject::ServicePort { object_id: entry.port_object_id };
+            let references = process.handle_object_reference_count(object);
+            let mut registry = sm_service_registry_lock();
+            let registry_index = registry.entries.iter().position(|candidate| {
+                candidate.is_some_and(|registered| {
+                    registered.port_object_id == entry.port_object_id
+                        && registered.owner_process_id == owner_process_id
+                        && registered.owner_process_generation == owner_process_generation
+                })
+            });
+            if references == 0 {
+                if let Some(index) = registry_index {
+                    registry.entries[index] = None;
+                }
+                *owned = None;
+            } else if registry_index.is_none() {
+                // Another authorized owner operation unregistered this port.
+                *owned = None;
+            }
+        }
+    }
+
+    /// Remove all service registrations owned by this process incarnation.
+    /// The coordinator calls this before releasing the address space.
+    pub fn release_process_services(&mut self, process: &mut GuestProcessSession) {
+        let owner_process_id = process.address_space_owner_process_id();
+        let owner_process_generation = process.process_object_generation();
+        {
+            let mut registry = sm_service_registry_lock();
+            for entry in &mut registry.entries {
+                if entry.is_some_and(|registered| {
+                    registered.owner_process_id == owner_process_id
+                        && registered.owner_process_generation == owner_process_generation
+                }) {
+                    *entry = None;
+                }
+            }
+        }
+        for owned in &mut self.owned_sm_services {
+            if let Some(entry) = *owned {
+                let _ = process.close_handle(entry.handle);
+            }
+            *owned = None;
+        }
+    }
+
     fn session_index_for_handle(
         &self,
         process: &GuestProcessSession,
