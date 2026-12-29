@@ -56,6 +56,11 @@ impl KernelSharedMemoryTransfer {
     pub(crate) fn guest_permission(&self) -> u32 {
         self.guest_permission
     }
+
+    pub(crate) fn same_backing(&self, other: &Self) -> bool {
+        self.object_id == other.object_id
+            && self.backing.same_backing(&other.backing)
+    }
 }
 
 /// A typed, reference-counted shared-memory object with a fixed access policy.
