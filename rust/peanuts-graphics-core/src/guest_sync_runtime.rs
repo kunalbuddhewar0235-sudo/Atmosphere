@@ -4,7 +4,7 @@
 //! handle table. The endpoint registry gives those handles rights and shared
 //! signal-state semantics without creating a duplicate handle namespace.
 
-use crate::guest_handles::{GuestHandle, GuestHandleError, GuestHandleObject, GUEST_HANDLE_TABLE_CAPACITY};
+use crate::guest_handles::{allocate_guest_kernel_object_id, GuestHandle, GuestHandleError, GuestHandleObject, GUEST_HANDLE_TABLE_CAPACITY};
 use crate::guest_process::{GuestProcessError, GuestProcessSession, GuestProcessState};
 use crate::guest_sync_abi::{
     GuestSyncDecodeError, GuestSyncSvcResult, GuestSyncSvcAbi, GuestSyncWaitCall,
@@ -13,10 +13,9 @@ use crate::guest_sync_abi::{
 use crate::horizon_svc::{GuestSvcContext, GuestSvcDisposition, GuestSvcResult};
 use crate::guest_process::GuestThreadState;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-static NEXT_GUEST_EVENT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 use crate::guest_thread_resources::GuestThreadLocalRegionProvider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,14 +164,8 @@ impl GuestSyncRuntime {
     fn allocate_object_id(&mut self) -> Result<u64, GuestSyncSvcResult> {
         let next_local_id = self.next_object_id.checked_add(1)
             .ok_or(GuestSyncSvcResult::OutOfResource)?;
-        let id = NEXT_GUEST_EVENT_OBJECT_ID.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |current| current.checked_add(1),
-        ).map_err(|_| GuestSyncSvcResult::OutOfResource)?;
-        if id == 0 {
-            return Err(GuestSyncSvcResult::OutOfResource);
-        }
+        let id = allocate_guest_kernel_object_id()
+            .ok_or(GuestSyncSvcResult::OutOfResource)?;
         self.next_object_id = next_local_id;
         Ok(id)
     }
