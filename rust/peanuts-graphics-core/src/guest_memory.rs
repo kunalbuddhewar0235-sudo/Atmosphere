@@ -120,7 +120,7 @@ impl GuestMemorySharedRegion {
         for chunk in bytes.chunks_exact(PAGE_SIZE) {
             let mut page = [0u8; PAGE_SIZE];
             page.copy_from_slice(chunk);
-            let page = try_clone_backing_page(&page)?;
+            let page = try_copy_page_bytes(&page)?;
             let slot = FallibleShared::try_new(RwLock::new(Some(page)))
                 .map_err(|_| MemoryError::AllocationFailure)?;
             pages.push(slot);
@@ -150,9 +150,9 @@ impl GuestMemorySharedRegion {
             let slot = self.pages.get(index).ok_or(MemoryError::MissingMapping)?;
             let mut page = slot.write().unwrap_or_else(|error| error.into_inner());
             if page.is_none() {
-                *page = Some(try_clone_backing_page(
-                    <&[u8; PAGE_SIZE]>::try_from(chunk).map_err(|_| MemoryError::InvalidInput)?,
-                )?);
+                let page_bytes = <&[u8; PAGE_SIZE]>::try_from(chunk)
+                    .map_err(|_| MemoryError::InvalidInput)?;
+                *page = Some(try_copy_page_bytes(page_bytes)?);
             } else if let Some(page) = page.as_mut() {
                 page.copy_from_slice(chunk);
             }
@@ -333,6 +333,10 @@ fn try_clone_backing_page_with(
 }
 
 fn try_clone_backing_page(source: &GuestBackingPage) -> Result<GuestBackingPage, MemoryError> {
+    try_clone_backing_page_with(source, |layout| unsafe { alloc(layout) })
+}
+
+fn try_copy_page_bytes(source: &[u8; PAGE_SIZE]) -> Result<GuestBackingPage, MemoryError> {
     try_clone_backing_page_with(source, |layout| unsafe { alloc(layout) })
 }
 
