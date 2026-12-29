@@ -9629,14 +9629,24 @@ mod registered_service_request_reply_tests {
         ).unwrap();
         let target_handle = imported[0];
 
-        let (object_id, backing) = source_runtime.export_shared_memory_handle(
+        let (object_id, backing) = match source_runtime.export_shared_memory_handle(
             &source_process,
             source_handle,
-        ).unwrap();
-        let (target_object_id, target_backing) = target_runtime.export_shared_memory_handle(
+        ).unwrap() {
+            SmServiceHandleTransferObject::SharedMemory { object_id, backing } => {
+                (object_id, backing)
+            }
+            _ => unreachable!(),
+        };
+        let (target_object_id, target_backing) = match target_runtime.export_shared_memory_handle(
             &target_process,
             target_handle,
-        ).unwrap();
+        ).unwrap() {
+            SmServiceHandleTransferObject::SharedMemory { object_id, backing } => {
+                (object_id, backing)
+            }
+            _ => unreachable!(),
+        };
         assert_eq!(object_id, target_object_id);
         assert!(backing.same_backing(&target_backing));
 
@@ -9715,10 +9725,22 @@ mod registered_service_request_reply_tests {
         assert_eq!(imported.len(), 1);
         let target_handle = imported[0];
 
-        let (source_object_id, source_backing) = source_runtime
-            .export_shared_memory_handle(&source_process, source_handle).unwrap();
-        let (target_object_id, target_backing) = target_runtime
-            .export_shared_memory_handle(&target_process, target_handle).unwrap();
+        let (source_object_id, source_backing) = match source_runtime
+            .export_shared_memory_handle(&source_process, source_handle).unwrap()
+        {
+            SmServiceHandleTransferObject::SharedMemory { object_id, backing } => {
+                (object_id, backing)
+            }
+            _ => unreachable!(),
+        };
+        let (target_object_id, target_backing) = match target_runtime
+            .export_shared_memory_handle(&target_process, target_handle).unwrap()
+        {
+            SmServiceHandleTransferObject::SharedMemory { object_id, backing } => {
+                (object_id, backing)
+            }
+            _ => unreachable!(),
+        };
         assert_eq!(source_object_id, target_object_id);
         assert!(source_backing.same_backing(&target_backing));
         assert_eq!(
