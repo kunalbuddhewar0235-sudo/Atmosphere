@@ -1025,6 +1025,19 @@ impl GuestSyncRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn event_is_signaled_for_test(
+        &self,
+        process: &GuestProcessSession,
+        handle: GuestHandle,
+    ) -> Result<bool, GuestSyncSvcResult> {
+        self.validate_owner(process)?;
+        let endpoint = self.event_endpoint(process, handle)?;
+        let index = self.signal_index(endpoint.signal_id)
+            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        Ok(self.signals[index].signaled)
+    }
+
     /// Advance deterministic guest virtual time. Positive-timeout waits are
     /// completed and queued in insertion order; the scheduler delivers them
     /// at its next sync-aware turn.

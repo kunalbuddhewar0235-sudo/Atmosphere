@@ -2603,6 +2603,111 @@ mod copy_handle_descriptor_tests {
         ));
     }
 
+    #[test]
+    fn async_ipc_writes_tipc_reply_and_returns_signaled_read_event() {
+        use crate::guest_memory::{Permissions, PAGE_SIZE};
+
+        let owner = 0x91;
+        let mut process = ready_process(owner);
+        process.address_space_mut().unwrap()
+            .map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .unwrap();
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, session_handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, session_handle).unwrap();
+
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut request, 0, 0x10); // TIPC IUserInterface::RegisterClient.
+        write_u32(&mut request, 4, 1 << 31); // Has process ID.
+        write_u32(&mut request, 8, 1); // SpecialHeader::HasProcessId.
+        write_u64(&mut request, 12, owner);
+        process.address_space_mut().unwrap().write(0x40_000, &request).unwrap();
+
+        let output_handle_address = 0x40_200;
+        let mut context = GuestSvcContext::default();
+        context.thread_id = 0xA1;
+        context.x[0] = output_handle_address;
+        context.x[1] = 0x40_000;
+        context.x[2] = PAGE_SIZE as u64;
+        context.x[3] = u64::from(session_handle);
+
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        assert_eq!(
+            runtime.send_async_request_with_user_buffer(
+                &mut process, context.thread_id, &context, &mut sync_runtime,
+                &mut gpu_memory_map, &mut maxwell,
+            ),
+            GuestSyncSvcResult::Success as u32,
+        );
+
+        let read_event = process.address_space().unwrap()
+            .read_u32(output_handle_address).unwrap();
+        assert!(matches!(
+            process.handle_object(read_event),
+            Ok(GuestHandleObject::Event { .. })
+        ));
+        assert_eq!(
+            sync_runtime.event_is_signaled_for_test(&process, read_event),
+            Ok(true),
+        );
+        let mut response = [0u8; 12];
+        process.address_space().unwrap().read(0x40_000, &mut response).unwrap();
+        assert_eq!(read_u32(&response, 0), Some(0x10));
+        assert_eq!(read_u32(&response, 8), Some(0));
+        assert_eq!(runtime.sessions[session_index].unwrap().kernel.pending_request_count(), 0);
+    }
+
+    #[test]
+    fn async_ipc_writes_kernel_async_result_for_unhandled_service_request() {
+        use crate::guest_memory::{Permissions, PAGE_SIZE};
+
+        let owner = 0x92;
+        let mut process = ready_process(owner);
+        process.address_space_mut().unwrap()
+            .map(0x50_000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .unwrap();
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, session_handle) = runtime.insert_session(&mut process, IpcServiceKind::Sm).unwrap();
+        let session_index = runtime.session_index_for_handle(&process, session_handle).unwrap();
+        runtime.dispatch_tipc(
+            &mut process,
+            session_index,
+            &tipc_request(0x10, Some(owner), &[]),
+        ).unwrap();
+
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut request, 0, 0x11); // GetServiceHandle.
+        write_u32(&mut request, 4, 2); // Two raw data words.
+        request[8..16].copy_from_slice(b"nosvc\0\0\0");
+        process.address_space_mut().unwrap().write(0x50_000, &request).unwrap();
+
+        let mut context = GuestSvcContext::default();
+        context.thread_id = 0xA2;
+        context.x[0] = 0x50_200;
+        context.x[1] = 0x50_000;
+        context.x[2] = PAGE_SIZE as u64;
+        context.x[3] = u64::from(session_handle);
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        assert_eq!(
+            runtime.send_async_request_with_user_buffer(
+                &mut process, context.thread_id, &context, &mut sync_runtime,
+                &mut gpu_memory_map, &mut maxwell,
+            ),
+            GuestSyncSvcResult::Success as u32,
+        );
+        let read_event = process.address_space().unwrap().read_u32(0x50_200).unwrap();
+        assert_eq!(sync_runtime.event_is_signaled_for_test(&process, read_event), Ok(true));
+        assert_eq!(
+            process.address_space().unwrap().read_u32(0x50_008),
+            Ok(GuestSyncSvcResult::InvalidState as u32),
+        );
+        assert_eq!(runtime.sessions[session_index].unwrap().kernel.pending_request_count(), 0);
+    }
+
     fn memory_write_bad_path(process: &mut GuestProcessSession, address: u64, bytes: &[u8]) {
         process.address_space_mut().unwrap().write(address, bytes).unwrap();
     }
