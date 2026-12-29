@@ -1301,6 +1301,7 @@ struct NvHostUserEvent {
 #[derive(Default)]
 struct NvHostCtrlDevice {
     user_events: [NvHostUserEvent; MAX_NVHOST_USER_EVENTS],
+    last_wait_timed_out: bool,
 }
 
 impl NvHostCtrlDevice {
@@ -1368,6 +1369,7 @@ impl NvHostCtrlDevice {
             value: threshold,
         }).map_err(|_| NvDrvError::InvalidArgument)?;
         let mut output = input.to_vec();
+        self.last_wait_timed_out = !reached;
         if reached {
             return Ok(output);
         }
@@ -1457,6 +1459,10 @@ impl NvHostCtrlDevice {
         // The Switch application event FIFO is disabled in this backend.
         write_u32(&mut output, 0, 0)?;
         Ok(output)
+    }
+
+    fn last_wait_timed_out(&self) -> bool {
+        self.last_wait_timed_out
     }
 
     fn user_event_state(&self, event_id: u32) -> Option<bool> {
@@ -1765,14 +1771,11 @@ impl NvDrvManager {
         match result {
             Ok(output) => {
                 let wait_timed_out = raw_command == NVHOST_IOCTL_CTRL_EVENT_WAIT
-                    && match &files[index] {
-                        NvDrvOpenFile::NvHostCtrl { device, .. } => {
-                            read_u32(&output, 12).ok()
-                                .and_then(|event_id| device.user_event_state(event_id))
-                                == Some(false)
-                        }
-                        _ => false,
-                    };
+                    && matches!(
+                        &files[index],
+                        NvDrvOpenFile::NvHostCtrl { device, .. }
+                            if device.last_wait_timed_out()
+                    );
                 NvDrvReply {
                     result: if wait_timed_out {
                         NvResultCode::Timeout
