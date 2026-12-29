@@ -2326,6 +2326,74 @@ mod tests {
     }
 
     #[test]
+    fn process_wait_handles_transfer_across_processes_with_shared_lifecycle_identity() {
+        let mut sender = ready_process_with_thread();
+        let mut receiver = ready_process_with_owner_id(0x46);
+        let mut target = ready_process_with_owner_id(0x45);
+        target.add_thread(
+            2,
+            crate::a64_cpu::A64State::default(),
+            GuestThreadState::Ready,
+            20,
+            0,
+        ).unwrap();
+
+        let mut sender_runtime = GuestSyncRuntime::new();
+        let sender_handle = sender_runtime
+            .register_process_wait_handle(&mut sender, &target)
+            .unwrap();
+        let transfer = sender_runtime
+            .export_process_wait_handle(&sender, sender_handle)
+            .unwrap();
+
+        let mut receiver_runtime = GuestSyncRuntime::new();
+        let imported = receiver_runtime.import_process_wait_handles(
+            &mut receiver,
+            &[transfer, transfer],
+        ).unwrap();
+        assert_eq!(imported.len(), 2);
+        assert_ne!(imported[0], imported[1]);
+        assert_eq!(
+            receiver.handle_object(imported[0]),
+            Ok(GuestHandleObject::Process {
+                process_id: transfer.process_id,
+                process_generation: transfer.process_generation,
+            }),
+        );
+        assert_eq!(receiver_runtime.process_wait_targets().count(), 1);
+        assert_eq!(receiver_runtime.is_signaled(&receiver, imported[0]), Ok(false));
+
+        // Moving the source alias does not invalidate the receiver's aliases.
+        assert_eq!(
+            sender_runtime.close_ipc_handles_batch(&mut sender, &[sender_handle]),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(sender_runtime.process_wait_targets().count(), 0);
+
+        // Lifecycle updates from the same managed target incarnation continue
+        // to reach the imported runtime after the original alias is consumed.
+        target.start_thread(2).unwrap();
+        assert!(receiver_runtime.notify_process_started(&receiver, &target));
+        assert_eq!(receiver_runtime.is_signaled(&receiver, imported[0]), Ok(true));
+        assert_eq!(
+            receiver_runtime.reset_signal(&receiver, imported[0]),
+            GuestSyncSvcResult::Success,
+        );
+        target.block_thread(2).unwrap();
+        target.request_stop().unwrap();
+        assert!(receiver_runtime.notify_process_terminal(&receiver, &target));
+        assert_eq!(receiver_runtime.is_signaled(&receiver, imported[0]), Ok(true));
+        assert_eq!(
+            receiver_runtime.reset_signal(&receiver, imported[0]),
+            GuestSyncSvcResult::InvalidState,
+        );
+
+        assert_eq!(receiver_runtime.close_handle(&mut receiver, imported[0]), GuestSyncSvcResult::Success);
+        assert_eq!(receiver_runtime.close_handle(&mut receiver, imported[1]), GuestSyncSvcResult::Success);
+        assert_eq!(receiver_runtime.process_wait_targets().count(), 0);
+    }
+
+    #[test]
     fn process_wait_handle_registered_after_target_exit_is_immediately_signaled() {
         let mut waiter = ready_process_with_thread();
         let mut target = ready_process_with_owner_id(0x45);
