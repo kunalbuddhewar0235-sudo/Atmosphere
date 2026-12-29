@@ -1568,6 +1568,11 @@ impl NvHostCtrlDevice {
             self.user_events.iter().position(|event| !event.registered)
                 .ok_or(NvDrvError::AllocationFailure)? as u32
         } else {
+            let event = self.user_events.get(requested_event_id as usize)
+                .ok_or(NvDrvError::InvalidArgument)?;
+            if !event.registered {
+                return Err(NvDrvError::InvalidHandle);
+            }
             requested_event_id
         };
         let event = self.user_events.get_mut(event_id as usize)
