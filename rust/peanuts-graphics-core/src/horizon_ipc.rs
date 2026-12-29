@@ -10435,14 +10435,6 @@ mod registered_service_request_reply_tests {
         let transfers = capture_ipc_handle_values(
             &source_runtime, &source_process, &source_sync, &[applet_handle], &[],
         ).unwrap();
-        let mut invalid_following_transfer = [SmServiceHandleTransfer {
-            handle_index: 1,
-            move_handle: false,
-            source_handle: applet_handle,
-            object: SmServiceHandleTransferObject::ServicePort {
-                port_object_id: 0xA49401,
-            },
-        }];
         let mut all_transfers = Vec::new();
         all_transfers.try_reserve_exact(2).unwrap();
         all_transfers.push(SmServiceHandleTransfer {
@@ -10454,7 +10446,14 @@ mod registered_service_request_reply_tests {
                 _ => panic!("expected AppletResource session transfer"),
             },
         });
-        all_transfers.append(&mut invalid_following_transfer);
+        all_transfers.push(SmServiceHandleTransfer {
+            handle_index: 1,
+            move_handle: false,
+            source_handle: applet_handle,
+            object: SmServiceHandleTransferObject::ServicePort {
+                port_object_id: 0xA49401,
+            },
+        });
 
         let mut request = [0u8; HIPC_MESSAGE_SIZE];
         write_u32(&mut request, 4, 1 << 31);
