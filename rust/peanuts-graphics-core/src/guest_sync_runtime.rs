@@ -95,10 +95,9 @@ fn shared_process_wait_state(
     states.retain(|_, state| state.strong_count() != 0);
     let key = (process_id, process_generation);
     if let Some(state) = states.get(&key).and_then(Weak::upgrade) {
-        if started {
-            state.state_change_signaled.store(true, Ordering::Release);
-            state.start_published.store(true, Ordering::Release);
-        }
+        // Start is a one-time publication, not a level recomputed from the
+        // process's historical has_started bit. A later registration must
+        // observe a prior ResetSignal through the shared kernel object.
         if exited {
             state.exited.store(true, Ordering::Release);
         }
@@ -628,10 +627,9 @@ impl GuestSyncRuntime {
                 )?
             }
         };
-        if state_change_signaled {
-            shared_state.state_change_signaled.store(true, Ordering::Release);
-            shared_state.start_published.store(true, Ordering::Release);
-        }
+        // Existing shared state may already have been reset; do not derive it
+        // again from has_started. A new backing was initialized from that bit
+        // by shared_process_wait_state above.
         if exited {
             shared_state.exited.store(true, Ordering::Release);
         }
@@ -2485,6 +2483,15 @@ mod tests {
             GuestSyncSvcResult::Success,
         );
         assert_eq!(receiver_runtime.is_signaled(&receiver, imported[0]), Ok(false));
+
+        // A later registration through a third runtime must attach to the
+        // same already-reset process object instead of re-signaling it.
+        let mut late_waiter = ready_process_with_owner_id(0x48);
+        let mut late_runtime = GuestSyncRuntime::new();
+        let late_handle = late_runtime
+            .register_process_wait_handle(&mut late_waiter, &target)
+            .unwrap();
+        assert_eq!(late_runtime.is_signaled(&late_waiter, late_handle), Ok(false));
 
         // Moving the source alias does not invalidate the receiver's aliases.
         assert_eq!(
