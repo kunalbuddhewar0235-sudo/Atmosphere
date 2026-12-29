@@ -1396,15 +1396,15 @@ impl GuestIpcRuntime {
         if port_object_id == 0 {
             return;
         }
-        let owner_process_id = process.address_space_owner_process_id();
-        let owner_process_generation = process.process_object_generation();
+        let server_process_id = process.address_space_owner_process_id();
+        let server_process_generation = process.process_object_generation();
         let mut registry = sm_service_registry_lock();
         let mut connection_ids = [0u64; MAXIMUM_REGISTERED_CONNECTIONS];
         let mut connection_count = 0usize;
         for connection in registry.connections.iter().flatten() {
             if connection.port_object_id == port_object_id
-                && connection.owner_process_id == owner_process_id
-                && connection.owner_process_generation == owner_process_generation
+                && connection.server_process_id == server_process_id
+                && connection.server_process_generation == server_process_generation
             {
                 connection_ids[connection_count] = connection.connection_id;
                 connection_count += 1;
@@ -1423,17 +1423,17 @@ impl GuestIpcRuntime {
     fn unmap_staged_owner_connections(
         process: &mut GuestProcessSession,
     ) {
-        let owner_process_id = process.address_space_owner_process_id();
-        let owner_process_generation = process.process_object_generation();
-        if owner_process_id == 0 || owner_process_generation == 0 {
+        let server_process_id = process.address_space_owner_process_id();
+        let server_process_generation = process.process_object_generation();
+        if server_process_id == 0 || server_process_generation == 0 {
             return;
         }
         let mut registry = sm_service_registry_lock();
         let mut connection_ids = [0u64; MAXIMUM_REGISTERED_CONNECTIONS];
         let mut connection_count = 0usize;
         for connection in registry.connections.iter().flatten() {
-            if connection.owner_process_id == owner_process_id
-                && connection.owner_process_generation == owner_process_generation
+            if connection.server_process_id == server_process_id
+                && connection.server_process_generation == server_process_generation
             {
                 connection_ids[connection_count] = connection.connection_id;
                 connection_count += 1;
@@ -1773,12 +1773,9 @@ impl GuestIpcRuntime {
         };
         let connection = registry.connections[connection_slot]
             .as_ref().copied().ok_or(GuestSyncSvcResult::InvalidHandle)?;
-        if !connection.client_open {
+        if !connection.client_open || !connection.server_open {
             drop(registry);
             Self::unmap_staged_connection(process, connection_id);
-            return Err(GuestSyncSvcResult::SessionClosed);
-        }
-        if !connection.server_open {
             return Err(GuestSyncSvcResult::SessionClosed);
         }
         let sequence = connection.in_flight_request_sequence
