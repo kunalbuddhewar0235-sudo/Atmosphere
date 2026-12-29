@@ -5755,6 +5755,10 @@ impl GuestIpcRuntime {
                     )
                 {
                     self.refresh_nvdrv_events(process, sync_runtime);
+                } else if matches!(
+                    reply.result, NvResultCode::IoctlFailed | NvResultCode::ResourceError,
+                ) && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostGpu) {
+                    self.signal_nvdrv_gpu_error_events(process, sync_runtime, fd);
                 }
                 if let Some(output_buffer) = output_buffer {
                     if reply.result == NvResultCode::Success || !reply.output.is_empty() {
