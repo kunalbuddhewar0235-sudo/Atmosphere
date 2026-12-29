@@ -2219,6 +2219,22 @@ impl GuestIpcRuntime {
         &mut self,
         process: &mut GuestProcessSession,
     ) -> Option<GuestIpcCompletion> {
+        self.peek_ipc_completion_impl(process, None)
+    }
+
+    pub(crate) fn peek_ipc_completion_with_sync(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) -> Option<GuestIpcCompletion> {
+        self.peek_ipc_completion_impl(process, Some(sync_runtime))
+    }
+
+    fn peek_ipc_completion_impl(
+        &mut self,
+        process: &mut GuestProcessSession,
+        mut sync_runtime: Option<&mut GuestSyncRuntime>,
+    ) -> Option<GuestIpcCompletion> {
         if let Some(wakeup) = self.pending_ipc_wakeups.front() {
             return Some(wakeup.completion);
         }
@@ -2434,6 +2450,7 @@ impl GuestIpcRuntime {
                                 process,
                                 wait.message_buffer_address,
                                 &[connection_id],
+                                sync_runtime.as_deref_mut(),
                             )
                         } else {
                             Err(GuestSyncSvcResult::InvalidPointer)
