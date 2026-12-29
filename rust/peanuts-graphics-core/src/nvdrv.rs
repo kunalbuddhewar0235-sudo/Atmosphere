@@ -43,7 +43,8 @@ pub const NVGPU_AS_IOCTL_ALLOC_SPACE: u32 = 0xC018_4102;
 pub const NVGPU_AS_IOCTL_FREE_SPACE: u32 = 0xC010_4103;
 pub const NVGPU_AS_IOCTL_UNMAP_BUFFER: u32 = 0xC008_4105;
 pub const NVGPU_AS_IOCTL_MAP_BUFFER: u32 = 0xC018_4104;
-pub const NVGPU_AS_IOCTL_MAP_BUFFER_EX: u32 = 0xC028_4106;
+pub const NVGPU_AS_IOCTL_MODIFY: u32 = 0xC028_4106;
+pub const NVGPU_AS_IOCTL_MAP_BUFFER_EX: u32 = 0xC038_410A;
 pub const NVGPU_AS_IOCTL_GET_VA_REGIONS: u32 = 0xC040_4108;
 pub const NVGPU_AS_IOCTL_ALLOC_AS_EX: u32 = 0x4028_4109;
 
@@ -853,6 +854,31 @@ impl NvHostAsGpuDevice {
         Ok(output)
     }
 
+    fn map_buffer_ex2<M: NvDrvMemoryApi>(
+        &mut self,
+        input: &[u8],
+        nvmap: &mut NvMapDevice,
+        memory: &mut M,
+    ) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 56)?;
+        let unknown0 = read_u64(input, 40)?;
+        let unknown1 = read_u32(input, 48)?;
+        let reserved = read_u32(input, 52)?;
+        if reserved != 0 {
+            return Err(NvDrvError::InvalidPadding);
+        }
+        // The three trailing fields are not characterized by the Switch
+        // ABI reference. Accept only zero values; nonzero variants remain
+        // fail-closed rather than being dropped during translation.
+        if unknown0 != 0 || unknown1 != 0 {
+            return Err(NvDrvError::NotSupported);
+        }
+        let mapped = self.map_buffer_ex(&input[..40], nvmap, memory)?;
+        let mut output = input.to_vec();
+        output[..40].copy_from_slice(&mapped);
+        Ok(output)
+    }
+
     fn map_buffer_ex<M: NvDrvMemoryApi>(
         &mut self,
         input: &[u8],
@@ -860,7 +886,7 @@ impl NvHostAsGpuDevice {
         memory: &mut M,
     ) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 40)?;
-        // Switch NVGPU_AS_IOCTL_MAP_BUFFER_EX carries a reserved word at
+        // Switch NVGPU_AS_IOCTL_MODIFY carries a reserved word at
         // offset 12, not the Linux page_size in/out field.
         let flags = read_u32(input, 0)?;
         let kind = read_u32(input, 4)?;
@@ -2536,7 +2562,8 @@ impl NvDrvManager {
             NVGPU_AS_IOCTL_ALLOC_SPACE => device.alloc_space(input, memory),
             NVGPU_AS_IOCTL_FREE_SPACE => device.free_space(input, memory),
             NVGPU_AS_IOCTL_MAP_BUFFER => device.map_buffer(input, nvmap, memory),
-            NVGPU_AS_IOCTL_MAP_BUFFER_EX => device.map_buffer_ex(input, nvmap, memory),
+            NVGPU_AS_IOCTL_MODIFY => device.map_buffer_ex(input, nvmap, memory),
+            NVGPU_AS_IOCTL_MAP_BUFFER_EX => device.map_buffer_ex2(input, nvmap, memory),
             NVGPU_AS_IOCTL_UNMAP_BUFFER => device.unmap_buffer(input, nvmap, memory),
             _ => Err(NvDrvError::Unsupported),
         }
@@ -3562,6 +3589,74 @@ mod transfer_memory_initialization_tests {
     }
 
     #[test]
+    fn nvhost_as_gpu_map_buffer_ex_accepts_only_zeroed_unknown_tail() {
+        const GUEST_ADDRESS: u64 = 0x50_000;
+        const OBJECT_SIZE: u32 = (PAGE_SIZE * 2) as u32;
+        let mut manager = NvDrvManager::new();
+        let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
+        let as_fd = manager.open(NvDrvDevice::NvHostAsGpu).unwrap();
+        let memory_handle = manager.nvmap.create(OBJECT_SIZE).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let mut allocate = [0u8; 32];
+        write_u32(&mut allocate, 0, memory_handle).unwrap();
+        write_u32(&mut allocate, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        write_u64(&mut allocate, 24, GUEST_ADDRESS).unwrap();
+        assert_eq!(
+            manager.ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &allocate, &mut memory_api).result,
+            NvResultCode::Success,
+        );
+
+        let mut initialize = [0u8; 40];
+        write_u32(&mut initialize, 0, DEFAULT_BIG_PAGE_SIZE).unwrap();
+        write_u64(&mut initialize, 16, 0x1000_0000).unwrap();
+        write_u64(&mut initialize, 24, 0x3000_0000).unwrap();
+        write_u64(&mut initialize, 32, 0x2000_0000).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_ALLOC_AS_EX, &initialize, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        let mut map = [0u8; 56];
+        write_u32(&mut map, 8, memory_handle).unwrap();
+        write_u64(&mut map, 24, u64::from(DEFAULT_SMALL_PAGE_SIZE)).unwrap();
+        let mapped = manager.ioctl(
+            as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map, &mut memory_api,
+        );
+        assert_eq!(mapped.result, NvResultCode::Success);
+        assert_eq!(mapped.output.len(), 56);
+        assert_eq!(read_u64(&mapped.output, 32), Ok(0x8000_0000));
+        assert_eq!(manager.mapping_count(), 1);
+
+        let mut unmap = [0u8; 8];
+        write_u64(&mut unmap, 0, 0x8000_0000).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &unmap, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        write_u64(&mut map, 40, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map, &mut memory_api,
+            ).result,
+            NvResultCode::NotImplemented,
+        );
+        write_u64(&mut map, 40, 0).unwrap();
+        write_u32(&mut map, 52, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+    }
+
+    #[test]
     fn legacy_map_buffer_maps_full_nvmap_object_and_reclaims_it_on_unmap() {
         const GUEST_ADDRESS: u64 = 0x40_000;
         const GPU_ADDRESS: u64 = 0x8000_0000;
@@ -3732,7 +3827,8 @@ pub fn abi_self_check() -> bool {
         && NVHOST_CTRL_GPU_GET_TPC_MASKS == 0xC018_4706
         && GM20B_GPU_CHARACTERISTICS_SIZE == 0xA0
         && GM20B_GPU_TPC_MASKS == 0x3
-        && NVGPU_AS_IOCTL_MAP_BUFFER_EX == 0xC028_4106
+        && NVGPU_AS_IOCTL_MODIFY == 0xC028_4106
+        && NVGPU_AS_IOCTL_MAP_BUFFER_EX == 0xC038_410A
         && MAX_NV_MAP_OBJECTS == 65_536
         && MAX_NV_GPU_MAPPINGS == 65_536
         && MAX_NVDRV_OPEN_FILES == 256
