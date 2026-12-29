@@ -30,8 +30,15 @@ jobs:
             echo "Non-Rust source or legacy build file found in the tracked tree."
             exit 1
           fi
-          if git grep -nE 'extern[[:space:]]+"C"|JNIEnv|jobject|Java_[A-Za-z0-9_]+' -- '*.rs'; then
+          if git grep -nE 'extern[[:space:]]+"(C|system)"|JNIEnv|jobject|Java_[A-Za-z0-9_]+' -- '*.rs'; then
             echo "Project-owned JNI/C-ABI bridge declaration found."
+            exit 1
+          fi
+          no_mangle_files="$(git grep -l 'no_mangle' -- '*.rs' || true)"
+          no_mangle_count="$(git grep -n 'no_mangle' -- '*.rs' | wc -l | tr -d ' ')"
+          if [[ "$no_mangle_count" != "1" || "$no_mangle_files" != "rust/peanuts-android-shell/src/lib.rs" ]] ||
+             ! grep -A1 'no_mangle' rust/peanuts-android-shell/src/lib.rs | grep -q 'pub fn android_main'; then
+            echo "Only the single Rust-ABI android_main entry point may be exported."
             exit 1
           fi
           test -f Cargo.toml
@@ -58,4 +65,6 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
       - name: Build Rust NativeActivity library for ARM64
+        env:
+          CARGO_NDK_PLATFORM: "26"
         run: cargo ndk -t arm64-v8a build --package peanuts-android-shell --release
