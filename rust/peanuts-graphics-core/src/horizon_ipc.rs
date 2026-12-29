@@ -2318,8 +2318,6 @@ impl GuestIpcRuntime {
         }
 
         let mut targets = [PendingIpcWaitTarget::Empty; MAXIMUM_SESSIONS];
-        let owner_process_id = process.address_space_owner_process_id();
-        let owner_process_generation = process.process_object_generation();
         for index in 0..handle_count {
             handles[index] = read_u32(&handle_bytes_buffer, index * 4).unwrap_or(0);
             let object = match process.handle_object(handles[index]) {
@@ -2788,15 +2786,29 @@ impl GuestIpcRuntime {
                 match target {
                     PendingIpcWaitTarget::Empty => continue,
                     PendingIpcWaitTarget::ServicePort { port_object_id } => {
-                        let pending_connection = {
+                        let (registered, pending_connection) = {
                             let registry = sm_service_registry_lock();
-                            registry.connections.iter().flatten().any(|connection| {
-                                connection.port_object_id == port_object_id
-                                    && connection.client_open
-                                    && connection.server_open
-                                    && connection.server_session_object_id.is_none()
-                            })
+                            let registered = registry.entries.iter().flatten()
+                                .any(|entry| entry.port_object_id == port_object_id);
+                            let pending_connection = registry.connections.iter().flatten()
+                                .any(|connection| {
+                                    connection.port_object_id == port_object_id
+                                        && connection.client_open
+                                        && connection.server_open
+                                        && connection.server_session_object_id.is_none()
+                                });
+                            (registered, pending_connection)
                         };
+                        if !registered {
+                            ready = Some((
+                                handle_index as u32,
+                                GuestSyncSvcResult::InvalidHandle as u32,
+                                0,
+                                None,
+                                GuestIpcWakeKind::ServerClosed,
+                            ));
+                            break;
+                        }
                         if pending_connection {
                             ready = Some((
                                 handle_index as u32,
@@ -5098,6 +5110,21 @@ mod copy_handle_descriptor_tests {
         assert!(!sm_service_registry_lock().connections.iter()
             .flatten()
             .any(|entry| entry.connection_id == connection_id));
+
+        assert_eq!(
+            owner_runtime.unregister_sm_service(
+                &mut owner_process, owner_sm_index, name,
+            ),
+            RESULT_SUCCESS,
+        );
+        assert_eq!(
+            worker_runtime.accept_registered_service_session(
+                &mut worker_process, worker_port_handle,
+            ),
+            Err(HorizonIpcError::InvalidHandle),
+            "owner unregistration must revoke copied service-port aliases",
+        );
+        worker_process.close_handle(worker_port_handle).unwrap();
 
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
