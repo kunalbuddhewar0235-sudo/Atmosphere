@@ -461,6 +461,7 @@ impl GuestRoundRobinScheduler {
             }
         }
         if let Some(runtime) = sync_services.as_deref_mut() {
+            runtime.poll_signaled_event_waiters(process);
             if let Err(disposition) = self.drain_sync_completions(process, runtime) {
                 return GuestSchedulerStep::idle(disposition);
             }
