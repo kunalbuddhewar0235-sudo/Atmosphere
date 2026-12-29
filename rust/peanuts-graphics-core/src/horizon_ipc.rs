@@ -3130,7 +3130,7 @@ mod copy_handle_descriptor_tests {
     }
 
     #[test]
-    fn async_ipc_writes_kernel_async_result_for_unhandled_service_request() {
+    fn async_ipc_completes_with_tipc_request_deferred_for_unavailable_service() {
         use crate::guest_memory::{Permissions, PAGE_SIZE};
 
         let owner = 0x92;
@@ -3171,9 +3171,10 @@ mod copy_handle_descriptor_tests {
         );
         let read_event = read_process_u32(&process, 0x50_200);
         assert_eq!(sync_runtime.event_is_signaled_for_test(&process, read_event), Ok(true));
+        assert_eq!(read_process_u32(&process, 0x50_000), 0x11);
         assert_eq!(
             read_process_u32(&process, 0x50_008),
-            GuestSyncSvcResult::InvalidState as u32,
+            RESULT_TIPC_REQUEST_DEFERRED,
         );
         assert_eq!(runtime.sessions[session_index].unwrap().kernel.pending_request_count(), 0);
     }
