@@ -65,6 +65,7 @@ pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO: u32 = 0x4008_4805;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2: u32 = 0xC020_481A;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX: u32 = 0xC010_4809;
 pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO: u32 = 0xC018_4808;
+pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO_RETRY: u32 = 0xC000_4819;
 pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
 pub const NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL: u32 = 0x4008_4812;
 pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
@@ -77,6 +78,7 @@ pub const NVGPU_IOCTL_CHANNEL_GET_ERROR_NOTIFICATION: u32 = 0xC010_4817;
 pub const NVGPU_CHANNEL_ERROR_INFO_SIZE: usize = 128;
 pub const NVGPU_CHANNEL_ERROR_NOTIFICATION_SIZE: usize = 16;
 pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2: u32 = 0xC018_481B;
+pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2_RETRY: u32 = 0xC018_481C;
 pub const NVGPU_CHANNEL_PRIORITY_LOW: u32 = 50;
 pub const NVGPU_CHANNEL_PRIORITY_MEDIUM: u32 = 100;
 pub const NVGPU_CHANNEL_PRIORITY_HIGH: u32 = 150;
@@ -1865,7 +1867,10 @@ impl NvDrvManager {
         // 8-byte entries after the same 24-byte header used by SubmitGpfifo2.
         // Route it through that single checked decoder/fence path, then return
         // the original entry array with only the in/out fence fields updated.
-        if raw_command & 0xC000_FFFF == (NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO & 0xC000_FFFF) {
+        let submit_retry_command = raw_command & 0xC000_FFFF;
+        if submit_retry_command == (NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO & 0xC000_FFFF)
+            || submit_retry_command == (NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO_RETRY & 0xC000_FFFF)
+        {
             let encoded_size = ((raw_command >> 16) & 0x3FFF) as usize;
             if encoded_size != input.len() || encoded_size < 24
                 || encoded_size > 24 + MAX_NVHOST_GPFIFO_INLINE_BYTES
@@ -2340,7 +2345,9 @@ impl NvDrvManager {
         let Some(index) = self.files.iter().position(|file| file.fd() == fd) else {
             return NvDrvReply::failure(NvResultCode::InvalidState);
         };
-        if command != NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 {
+        if command != NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2
+            && command != NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2_RETRY
+        {
             return NvDrvReply::failure(NvResultCode::NotImplemented);
         }
         let channel_bound = self.files.iter().any(|file| matches!(file,
@@ -2693,6 +2700,38 @@ mod transfer_memory_initialization_tests {
         let fences = manager.complete_gpu_submission(submissions[0]).unwrap();
         assert_eq!(fences, vec![NvHostFence { id: 0, value: 1 }]);
         assert_eq!(manager.syncpoint_read(0), Ok(1));
+
+        // Switch retry variants use the same fixed and variable GPFIFO wire
+        // layouts and must reuse the same checked decode/fence lifecycle.
+        let retry2 = manager.ioctl2(
+            gpu_fd,
+            NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2_RETRY,
+            &submit[..24],
+            &submit[24..],
+            &mut memory_api,
+        );
+        assert_eq!(retry2.result, NvResultCode::Success);
+        let retry2_submissions = manager.take_pending_gpu_submission_ids();
+        assert_eq!(retry2_submissions.len(), 1);
+        assert_eq!(
+            manager.complete_gpu_submission(retry2_submissions[0]).unwrap(),
+            vec![NvHostFence { id: 0, value: 2 }],
+        );
+        assert_eq!(manager.syncpoint_read(0), Ok(2));
+
+        let retry_command = 0xC000_0000
+            | ((submit.len() as u32) << 16)
+            | (NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO_RETRY & 0xFFFF);
+        let retry = manager.ioctl(gpu_fd, retry_command, &submit, &mut memory_api);
+        assert_eq!(retry.result, NvResultCode::Success);
+        assert_eq!(retry.output.len(), submit.len());
+        let retry_submissions = manager.take_pending_gpu_submission_ids();
+        assert_eq!(retry_submissions.len(), 1);
+        assert_eq!(
+            manager.complete_gpu_submission(retry_submissions[0]).unwrap(),
+            vec![NvHostFence { id: 0, value: 3 }],
+        );
+        assert_eq!(manager.syncpoint_read(0), Ok(3));
 
         // A dynamic-size command whose encoded size disagrees with num_entries
         // must not submit any additional work.
@@ -3476,7 +3515,9 @@ pub fn abi_self_check() -> bool {
         && NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX == 0xC010_4809
         && NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT == 0xC008_0002
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO == 0xC018_4808
+        && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO_RETRY == 0xC000_4819
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
+        && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2_RETRY == 0xC018_481C
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
         && MAX_NVHOST_GPFIFO_INLINE_BYTES == 8192
         && DEFAULT_SMALL_PAGE_SIZE == PAGE_SIZE as u32
