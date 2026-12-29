@@ -58,6 +58,7 @@ const CMIF_SFCO: u32 = 0x4F43_4653;
 const MAXIMUM_SESSIONS: usize = 16;
 const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
 const MAXIMUM_DOMAIN_INPUT_OBJECTS: usize = MAXIMUM_DOMAIN_OBJECTS;
+const CMIF_MAXIMUM_DOMAIN_OBJECT_ALIGNMENT_TAIL: usize = 19;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
 const MAXIMUM_MAPPED_BUFFERS: usize = 4;
 const MAXIMUM_RECEIVE_STATIC_BUFFERS: usize = 13;
@@ -1729,6 +1730,7 @@ impl GuestIpcRuntime {
         MAXIMUM_SESSIONS == 16
             && MAXIMUM_DOMAIN_OBJECTS == 8
             && MAXIMUM_DOMAIN_INPUT_OBJECTS == 8
+            && CMIF_MAXIMUM_DOMAIN_OBJECT_ALIGNMENT_TAIL == 19
             && MAXIMUM_MAPPED_BUFFERS == 4
             && MAXIMUM_RECEIVE_STATIC_BUFFERS == 13
             && HIPC_MESSAGE_SIZE == 0x100
@@ -2039,6 +2041,17 @@ mod copy_handle_descriptor_tests {
         ));
         assert!(matches!(
             parse_domain_input_objects(&session, &raw, 36, 32, 0),
+            Err(HorizonIpcError::InvalidMessage),
+        ));
+        // The data-word count includes the 16-byte alignment reserve and
+        // up to three bytes of word rounding after the aligned CMIF data.
+        assert!(parse_domain_input_objects(
+            &session, &raw, 32 + CMIF_MAXIMUM_DOMAIN_OBJECT_ALIGNMENT_TAIL, 32, 0,
+        ).is_ok());
+        assert!(matches!(
+            parse_domain_input_objects(
+                &session, &raw, 33 + CMIF_MAXIMUM_DOMAIN_OBJECT_ALIGNMENT_TAIL, 32, 0,
+            ),
             Err(HorizonIpcError::InvalidMessage),
         ));
     }
@@ -2959,9 +2972,11 @@ fn parse_domain_input_objects(
     if object_list_end > raw_len {
         return Err(HorizonIpcError::InvalidMessage);
     }
-    // CMIF rounds data_words to four-byte HIPC words. After the object IDs,
-    // only that final 0..3-byte alignment tail is legal in this supported path.
-    if raw_len - object_list_end > 3 {
+    // libnx reserves 16 bytes before its aligned CMIF data start, then rounds
+    // data_words to four-byte HIPC words. Once the data area is aligned, up to
+    // 16 bytes of that reserve plus 3 bytes of word rounding can remain after
+    // the object IDs. Pointer-size tables are excluded by the service guards.
+    if raw_len - object_list_end > CMIF_MAXIMUM_DOMAIN_OBJECT_ALIGNMENT_TAIL {
         return Err(HorizonIpcError::InvalidMessage);
     }
 
