@@ -1267,7 +1267,8 @@ impl GuestSyncRuntime {
                 }
                 Ok(GuestHandleObject::Session { .. }
                     | GuestHandleObject::SharedMemory { .. }
-                    | GuestHandleObject::TransferMemory { .. }) => {}
+                    | GuestHandleObject::TransferMemory { .. }
+                    | GuestHandleObject::ServicePort { .. }) => {}
                 _ => return GuestSyncSvcResult::InvalidHandle,
             }
         }
