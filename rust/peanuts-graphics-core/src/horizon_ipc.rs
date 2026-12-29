@@ -9309,4 +9309,131 @@ mod registered_service_request_reply_tests {
 /// Module-level core-initialization ABI guard.
 pub fn abi_self_check() -> bool {
     GuestIpcRuntime::abi_self_check()
+
+    #[test]
+    fn registered_session_handles_copy_and_move_between_processes() {
+        let mut owner_process = ready_process_for_control_tests_with_id(0xA480);
+        let mut client_process = ready_process_for_control_tests_with_id(0xA481);
+        let mut copy_process = ready_process_for_control_tests_with_id(0xA482);
+        let mut move_process = ready_process_for_control_tests_with_id(0xA483);
+        let mut owner_runtime = GuestIpcRuntime::new();
+        let mut client_runtime = GuestIpcRuntime::new();
+        let mut copy_runtime = GuestIpcRuntime::new();
+        let mut move_runtime = GuestIpcRuntime::new();
+
+        let (_, owner_sm_handle) = owner_runtime.insert_session(
+            &mut owner_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let (_, client_sm_handle) = client_runtime.insert_session(
+            &mut client_process, IpcServiceKind::Sm,
+        ).unwrap();
+        let owner_sm_index = owner_runtime.session_index_for_handle(
+            &owner_process, owner_sm_handle,
+        ).unwrap();
+        let client_sm_index = client_runtime.session_index_for_handle(
+            &client_process, client_sm_handle,
+        ).unwrap();
+        register_tipc_sm_client(&mut owner_runtime, &mut owner_process, owner_sm_index);
+        register_tipc_sm_client(&mut client_runtime, &mut client_process, client_sm_index);
+
+        let name = *b"sessxfer";
+        let registration = sm_register_tipc_payload(name, 2, false);
+        let registration_reply = owner_runtime.dispatch_tipc(
+            &mut owner_process,
+            owner_sm_index,
+            &sm_tipc_request(2, &registration),
+        ).unwrap();
+        assert_eq!(read_u32(&registration_reply.raw, 0), Some(RESULT_SUCCESS as u32));
+        let (port_handle, _) = registration_reply.output_handle.unwrap();
+
+        let (result, client_handle) = client_runtime.get_sm_service_handle(
+            &mut client_process, client_sm_index, name,
+        );
+        assert_eq!(result, RESULT_SUCCESS);
+        let client_handle = client_handle.unwrap();
+        let session_object_id = match client_process.handle_object(client_handle).unwrap() {
+            GuestHandleObject::Session { object_id } => object_id,
+            _ => panic!("GetService must return a session object"),
+        };
+
+        // Copy a registered client session into another process. Both process
+        // runtimes retain a lease for the same connection endpoint.
+        let no_sync = GuestSyncRuntime::new();
+        let copy_transfers = capture_ipc_handle_values(
+            &client_runtime, &client_process, &no_sync, &[client_handle], &[],
+        ).unwrap();
+        let mut copy_descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut copy_descriptor, 4, 1 << 31);
+        write_u32(&mut copy_descriptor, 8, 1 << 1);
+        write_u32(&mut copy_descriptor, 12, client_handle);
+        let mut copy_sync = GuestSyncRuntime::new();
+        let copied_handles = import_ipc_handle_transfers(
+            &mut copy_runtime,
+            &mut copy_process,
+            Some(&mut copy_sync),
+            &mut copy_descriptor,
+            &copy_transfers,
+            true,
+        ).unwrap();
+        let copied_handle = copied_handles[0];
+        assert_eq!(
+            copy_process.handle_object(copied_handle),
+            Ok(GuestHandleObject::Session { object_id: session_object_id }),
+        );
+        assert_eq!(
+            copy_runtime.session_index_for_handle(&copy_process, copied_handle).unwrap(),
+            copy_runtime.sessions.iter().position(|entry| {
+                entry.is_some_and(|session| session.object_id == session_object_id)
+            }).unwrap(),
+        );
+        assert!(client_runtime.session_index_for_handle(&client_process, client_handle).is_ok());
+
+        // Move a second alias. The sender's moved handle is consumed, but the
+        // copied source alias and both receiver leases keep the endpoint live.
+        let moved_source_handle = client_process.duplicate_handle(client_handle).unwrap();
+        let move_transfers = capture_ipc_handle_values(
+            &client_runtime, &client_process, &no_sync, &[], &[moved_source_handle],
+        ).unwrap();
+        let mut move_descriptor = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut move_descriptor, 4, 1 << 31);
+        write_u32(&mut move_descriptor, 8, 1 << 5);
+        write_u32(&mut move_descriptor, 12, moved_source_handle);
+        let mut move_sync = GuestSyncRuntime::new();
+        let moved_handles = import_ipc_handle_transfers(
+            &mut move_runtime,
+            &mut move_process,
+            Some(&mut move_sync),
+            &mut move_descriptor,
+            &move_transfers,
+            true,
+        ).unwrap();
+        assert_eq!(
+            move_process.handle_object(moved_handles[0]),
+            Ok(GuestHandleObject::Session { object_id: session_object_id }),
+        );
+        client_process.close_handle(moved_source_handle).unwrap();
+        client_runtime.prune_orphaned_sessions(&mut client_process);
+        assert!(client_process.handle_object(moved_source_handle).is_err());
+        assert!(client_runtime.session_index_for_handle(&client_process, client_handle).is_ok());
+
+        // The copied and moved aliases both resolve to the same still-live
+        // connection, not merely to a valid numeric guest handle.
+        let copy_session_index = copy_runtime.session_index_for_handle(
+            &copy_process, copied_handle,
+        ).unwrap();
+        let move_session_index = move_runtime.session_index_for_handle(
+            &move_process, moved_handles[0],
+        ).unwrap();
+        assert_eq!(
+            copy_runtime.sessions[copy_session_index]
+                .as_ref().and_then(|session| session.registered_service_connection_id),
+            move_runtime.sessions[move_session_index]
+                .as_ref().and_then(|session| session.registered_service_connection_id),
+        );
+        assert!(sm_service_port_is_live(match owner_process.handle_object(port_handle).unwrap() {
+            GuestHandleObject::ServicePort { object_id } => object_id,
+            _ => unreachable!(),
+        }));
+    }
+
 }
