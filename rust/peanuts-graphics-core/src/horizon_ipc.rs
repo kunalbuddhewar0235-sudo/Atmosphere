@@ -6313,7 +6313,8 @@ mod registered_service_request_reply_tests {
     const TEST_HANDLES_ARRAY: u64 = 0x3000;
 
     fn process_with_ipc_thread(process_id: u64) -> GuestProcessSession {
-        let memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        // The test fixtures reserve room for TLS pages plus several IPC staging mappings.
+        let memory = GuestMemory::new((PAGE_SIZE * 16) as u64).unwrap();
         let mut process = GuestProcessSession::new();
         process.create(memory).unwrap();
         process.bind_address_space_owner(process_id).unwrap();
