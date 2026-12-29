@@ -48,7 +48,13 @@ pub const NVGPU_AS_IOCTL_ALLOC_AS_EX: u32 = 0x4028_4109;
 pub const NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD: u32 = 0x4004_4801;
 pub const NVGPU_IOCTL_CHANNEL_SET_TIMEOUT: u32 = 0x4004_4803;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO: u32 = 0x4008_4805;
+pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
+pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
+pub const NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT: u32 = 0x4004_0007;
 pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2: u32 = 0xC018_481B;
+pub const NVGPU_CHANNEL_PRIORITY_LOW: u32 = 50;
+pub const NVGPU_CHANNEL_PRIORITY_MEDIUM: u32 = 100;
+pub const NVGPU_CHANNEL_PRIORITY_HIGH: u32 = 150;
 pub const MAX_NVHOST_GPFIFO_ENTRIES: usize = 1024;
 pub const MAX_NVHOST_GPFIFO_INLINE_BYTES: usize = MAX_NVHOST_GPFIFO_ENTRIES * 8;
 pub const MAX_NVHOST_SUBMISSION_WORDS: usize = MAX_PUSHBUFFER_WORDS;
@@ -1029,6 +1035,9 @@ impl NvHostAsGpuDevice {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NvHostGpuDiagnostics {
     pub timeout: u32,
+    pub submit_timeout: u32,
+    pub priority: u32,
+    pub error_notifier_enabled: bool,
     pub gpfifo_capacity: usize,
     pub decoded_submission_count: u64,
     pub last_decode_report: Option<MaxwellCommandProcessorReport>,
@@ -1038,6 +1047,9 @@ pub struct NvHostGpuDiagnostics {
 struct NvHostGpuDevice {
     nvmap_fd: Option<u32>,
     timeout: u32,
+    submit_timeout: u32,
+    priority: u32,
+    error_notifier_enabled: bool,
     gpfifo_capacity: usize,
     last_decode_report: Option<MaxwellCommandProcessorReport>,
     decoded_submission_count: u64,
@@ -1063,6 +1075,41 @@ impl NvHostGpuDevice {
     fn set_timeout(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 4)?;
         self.timeout = read_u32(input, 0)?;
+        Ok(input.to_vec())
+    }
+
+    fn set_submit_timeout(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 4)?;
+        self.submit_timeout = read_u32(input, 0)?;
+        Ok(input.to_vec())
+    }
+
+    fn set_priority(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 4)?;
+        let priority = read_u32(input, 0)?;
+        if !matches!(
+            priority,
+            NVGPU_CHANNEL_PRIORITY_LOW
+                | NVGPU_CHANNEL_PRIORITY_MEDIUM
+                | NVGPU_CHANNEL_PRIORITY_HIGH
+        ) {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        self.priority = priority;
+        Ok(input.to_vec())
+    }
+
+    fn set_error_notifier(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 24)?;
+        // Switch ignores the offset and size fields instead of dereferencing
+        // a user pointer. Retain only the enable word; require the reserved
+        // tail to be zero so malformed ABI payloads fail closed.
+        let enabled = read_u32(input, 16)?;
+        let reserved = read_u32(input, 20)?;
+        if reserved != 0 {
+            return Err(NvDrvError::InvalidPadding);
+        }
+        self.error_notifier_enabled = enabled != 0;
         Ok(input.to_vec())
     }
 
@@ -1602,6 +1649,9 @@ impl NvDrvManager {
             NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD =>
                 device.set_nvmap_fd(input, nvmap_fd_is_open),
             NVGPU_IOCTL_CHANNEL_SET_TIMEOUT => device.set_timeout(input),
+            NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT => device.set_submit_timeout(input),
+            NVGPU_IOCTL_CHANNEL_SET_PRIORITY => device.set_priority(input),
+            NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER => device.set_error_notifier(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO => device.alloc_gpfifo(input),
             _ => Err(NvDrvError::Unsupported),
         }
@@ -1670,6 +1720,9 @@ impl NvDrvManager {
             NvDrvOpenFile::NvHostGpu { fd: existing, device } if *existing == fd => {
                 Some(NvHostGpuDiagnostics {
                     timeout: device.timeout,
+                    submit_timeout: device.submit_timeout,
+                    priority: device.priority,
+                    error_notifier_enabled: device.error_notifier_enabled,
                     gpfifo_capacity: device.gpfifo_capacity,
                     decoded_submission_count: device.decoded_submission_count,
                     last_decode_report: device.last_decode_report,
@@ -1926,6 +1979,79 @@ mod transfer_memory_initialization_tests {
     }
 
     #[test]
+    fn nvhost_gpu_channel_control_ioctls_validate_and_retain_state() {
+        let mut manager = NvDrvManager::new();
+        let gpu_fd = manager.open(NvDrvDevice::NvHostGpu).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let mut priority = NVGPU_CHANNEL_PRIORITY_HIGH.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_PRIORITY, &priority, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        priority = 75u32.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_PRIORITY, &priority, &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+        assert_eq!(
+            manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().priority,
+            NVGPU_CHANNEL_PRIORITY_HIGH,
+            "an invalid priority must not overwrite the last accepted value",
+        );
+
+        let submit_timeout = 0x1234_5678u32.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT,
+                &submit_timeout, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        let mut notifier = [0u8; 24];
+        // The Switch ABI ignores these two words; they are never dereferenced
+        // by this Rust implementation.
+        write_u64(&mut notifier, 0, u64::MAX).unwrap();
+        write_u64(&mut notifier, 8, u64::MAX).unwrap();
+        write_u32(&mut notifier, 16, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER, &notifier,
+                &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert!(manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().error_notifier_enabled);
+
+        write_u32(&mut notifier, 16, 0).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER, &notifier,
+                &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert!(!manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().error_notifier_enabled);
+
+        write_u32(&mut notifier, 20, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER, &notifier,
+                &mut memory_api,
+            ).result,
+            NvResultCode::BadValue,
+        );
+        let diagnostics = manager.nvhost_gpu_diagnostics(gpu_fd).unwrap();
+        assert_eq!(diagnostics.submit_timeout, 0x1234_5678);
+        assert!(!diagnostics.error_notifier_enabled);
+    }
+
+    #[test]
     fn legacy_map_buffer_maps_full_nvmap_object_and_reclaims_it_on_unmap() {
         const GUEST_ADDRESS: u64 = 0x40_000;
         const GPU_ADDRESS: u64 = 0x8000_0000;
@@ -2091,6 +2217,9 @@ pub fn abi_self_check() -> bool {
         && MAX_NV_MAP_OBJECTS == 65_536
         && MAX_NV_GPU_MAPPINGS == 65_536
         && MAX_NVDRV_OPEN_FILES == 256
+        && NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER == 0xC018_480C
+        && NVGPU_IOCTL_CHANNEL_SET_PRIORITY == 0x4004_480D
+        && NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT == 0x4004_0007
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
         && MAX_NVHOST_GPFIFO_INLINE_BYTES == 8192
