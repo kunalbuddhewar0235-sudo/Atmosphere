@@ -10,6 +10,30 @@ pub const GUEST_HANDLE_RESERVED_MASK: u32 = 0xC000_0000;
 pub const GUEST_HANDLE_MAX_LINEAR_ID: u16 = GUEST_HANDLE_LINEAR_ID_MASK as u16;
 pub type GuestHandle = u32;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_GUEST_KERNEL_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a process-independent identity for a kernel object. Every
+/// subsystem that creates transferable kernel objects uses this namespace so
+/// process-local object counters cannot alias one another.
+pub(crate) fn allocate_guest_kernel_object_id() -> Option<u64> {
+    let mut current = NEXT_GUEST_KERNEL_OBJECT_ID.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match NEXT_GUEST_KERNEL_OBJECT_ID.compare_exchange_weak(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) if current != 0 => return Some(current),
+            Ok(_) => return None,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum GuestHandleType {
