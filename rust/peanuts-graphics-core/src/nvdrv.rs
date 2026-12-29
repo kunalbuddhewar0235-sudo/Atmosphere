@@ -65,6 +65,11 @@ pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO: u32 = 0xC018_4808;
 pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
 pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
 pub const NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT: u32 = 0x4004_0007;
+pub const NVGPU_IOCTL_CHANNEL_SET_USER_DATA: u32 = 0x4008_4714;
+pub const NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO: u32 = 0x8080_4816;
+pub const NVGPU_IOCTL_CHANNEL_GET_ERROR_NOTIFICATION: u32 = 0xC010_4817;
+pub const NVGPU_CHANNEL_ERROR_INFO_SIZE: usize = 128;
+pub const NVGPU_CHANNEL_ERROR_NOTIFICATION_SIZE: usize = 16;
 pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2: u32 = 0xC018_481B;
 pub const NVGPU_CHANNEL_PRIORITY_LOW: u32 = 50;
 pub const NVGPU_CHANNEL_PRIORITY_MEDIUM: u32 = 100;
@@ -1054,6 +1059,7 @@ pub struct NvHostGpuDiagnostics {
     pub submit_timeout: u32,
     pub priority: u32,
     pub error_notifier_enabled: bool,
+    pub user_data_address: u64,
     pub gpfifo_capacity: usize,
     pub decoded_submission_count: u64,
     pub last_decode_report: Option<MaxwellCommandProcessorReport>,
@@ -1066,6 +1072,7 @@ struct NvHostGpuDevice {
     submit_timeout: u32,
     priority: u32,
     error_notifier_enabled: bool,
+    user_data_address: u64,
     gpfifo_capacity: usize,
     last_decode_report: Option<MaxwellCommandProcessorReport>,
     decoded_submission_count: u64,
@@ -1127,6 +1134,27 @@ impl NvHostGpuDevice {
         }
         self.error_notifier_enabled = enabled != 0;
         Ok(input.to_vec())
+    }
+
+    fn set_user_data(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 8)?;
+        // The guest address is opaque metadata here. The emulator does not
+        // dereference guest notifier storage through this legacy ioctl.
+        self.user_data_address = read_u64(input, 0)?;
+        Ok(input.to_vec())
+    }
+
+    fn get_error_info(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        // No Tegra channel MMU/PBDMA error has been reported by this CPU
+        // submission backend. Return the fixed-size empty NvError record.
+        ioctl_fixed_output(input, NVGPU_CHANNEL_ERROR_INFO_SIZE)
+    }
+
+    fn get_error_notification(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        // NvNotification::status == 0xffff denotes no pending notification.
+        let mut output = ioctl_fixed_output(input, NVGPU_CHANNEL_ERROR_NOTIFICATION_SIZE)?;
+        output[14..16].copy_from_slice(&u16::MAX.to_le_bytes());
+        Ok(output)
     }
 
     fn alloc_gpfifo(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
@@ -1953,6 +1981,10 @@ impl NvDrvManager {
             NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT => device.set_submit_timeout(input),
             NVGPU_IOCTL_CHANNEL_SET_PRIORITY => device.set_priority(input),
             NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER => device.set_error_notifier(input),
+            NVGPU_IOCTL_CHANNEL_SET_USER_DATA => device.set_user_data(input),
+            NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO => NvHostGpuDevice::get_error_info(input),
+            NVGPU_IOCTL_CHANNEL_GET_ERROR_NOTIFICATION =>
+                NvHostGpuDevice::get_error_notification(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO => device.alloc_gpfifo(input),
             _ => Err(NvDrvError::Unsupported),
         }
@@ -2132,6 +2164,7 @@ impl NvDrvManager {
                     submit_timeout: device.submit_timeout,
                     priority: device.priority,
                     error_notifier_enabled: device.error_notifier_enabled,
+                    user_data_address: device.user_data_address,
                     gpfifo_capacity: device.gpfifo_capacity,
                     decoded_submission_count: device.decoded_submission_count,
                     last_decode_report: device.last_decode_report,
@@ -2680,8 +2713,38 @@ mod transfer_memory_initialization_tests {
             ).result,
             NvResultCode::BadValue,
         );
+        let mut user_data = 0x1234_5678_9ABC_DEF0u64.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_USER_DATA, &user_data, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        user_data = 0u64.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_USER_DATA, &user_data, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        let error_info = manager.ioctl(
+            gpu_fd, NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO, &[], &mut memory_api,
+        );
+        assert_eq!(error_info.result, NvResultCode::Success);
+        assert_eq!(error_info.output.len(), NVGPU_CHANNEL_ERROR_INFO_SIZE);
+        assert!(error_info.output.iter().all(|byte| *byte == 0));
+
+        let error_notification = manager.ioctl(
+            gpu_fd, NVGPU_IOCTL_CHANNEL_GET_ERROR_NOTIFICATION, &[0u8; 16], &mut memory_api,
+        );
+        assert_eq!(error_notification.result, NvResultCode::Success);
+        assert_eq!(error_notification.output.len(), 16);
+        assert_eq!(&error_notification.output[14..16], &u16::MAX.to_le_bytes());
+
         let diagnostics = manager.nvhost_gpu_diagnostics(gpu_fd).unwrap();
         assert_eq!(diagnostics.submit_timeout, 0x1234_5678);
+        assert_eq!(diagnostics.user_data_address, 0);
         assert!(!diagnostics.error_notifier_enabled);
     }
 
@@ -3111,6 +3174,11 @@ pub fn abi_self_check() -> bool {
         && NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER == 0xC018_480C
         && NVGPU_IOCTL_CHANNEL_SET_PRIORITY == 0x4004_480D
         && NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT == 0x4004_0007
+        && NVGPU_IOCTL_CHANNEL_SET_USER_DATA == 0x4008_4714
+        && NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO == 0x8080_4816
+        && NVGPU_IOCTL_CHANNEL_GET_ERROR_NOTIFICATION == 0xC010_4817
+        && NVGPU_CHANNEL_ERROR_INFO_SIZE == 128
+        && NVGPU_CHANNEL_ERROR_NOTIFICATION_SIZE == 16
         && NVHOST_IOCTL_CTRL_EVENT_REGISTER == 0xC004_001F
         && NVHOST_IOCTL_CTRL_EVENT_UNREGISTER == 0xC004_0020
         && NVHOST_IOCTL_CTRL_EVENT_SIGNAL == 0xC004_001C
