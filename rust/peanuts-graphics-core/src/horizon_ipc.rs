@@ -9948,9 +9948,7 @@ mod registered_service_request_reply_tests {
             _ => unreachable!(),
         };
         assert_eq!(target_transfer.object_id(), object_id);
-        assert!(source_transfer
-            .backing
-            .same_backing(&target_transfer.backing));
+        assert!(source_transfer.same_backing(&target_transfer));
 
         target_runtime.kernel_shared_memories.iter_mut()
             .find(|shared| shared.object_id() == object_id).unwrap()
