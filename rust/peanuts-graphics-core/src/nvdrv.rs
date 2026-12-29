@@ -39,6 +39,7 @@ pub const NVGPU_AS_IOCTL_BIND_CHANNEL: u32 = 0x4004_4101;
 pub const NVGPU_AS_IOCTL_ALLOC_SPACE: u32 = 0xC018_4102;
 pub const NVGPU_AS_IOCTL_FREE_SPACE: u32 = 0xC010_4103;
 pub const NVGPU_AS_IOCTL_UNMAP_BUFFER: u32 = 0xC008_4105;
+pub const NVGPU_AS_IOCTL_MAP_BUFFER: u32 = 0xC018_4104;
 pub const NVGPU_AS_IOCTL_MAP_BUFFER_EX: u32 = 0xC028_4106;
 pub const NVGPU_AS_IOCTL_GET_VA_REGIONS: u32 = 0xC040_4108;
 pub const NVGPU_AS_IOCTL_ALLOC_AS_EX: u32 = 0x4028_4109;
@@ -767,6 +768,49 @@ impl NvHostAsGpuDevice {
         memory.free_gpu_va(gpu_va, pages, page_size)?;
         self.reservations.remove(index);
         Ok(input.to_vec())
+    }
+
+    /// Legacy Switch MAP_BUFFER maps the complete NvMap allocation. Its 24-byte
+    /// layout predates MAP_BUFFER_EX: page_size is in/out and the final union
+    /// carries either a fixed GPU VA or an alignment. Reuse the checked EX
+    /// mapping path so both ioctl variants share lifetime and rollback rules.
+    fn map_buffer<M: NvDrvMemoryApi>(
+        &mut self,
+        input: &[u8],
+        nvmap: &mut NvMapDevice,
+        memory: &mut M,
+    ) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 24)?;
+        let flags = read_u32(input, 0)?;
+        let reserved = read_u32(input, 4)?;
+        let memory_handle = read_u32(input, 8)?;
+        let requested_page_size = read_u32(input, 12)?;
+        let align_or_offset = read_u64(input, 16)?;
+        if reserved != 0 {
+            return Err(NvDrvError::InvalidPadding);
+        }
+        let (_, _, object_alignment, _) = nvmap.identity_and_size(memory_handle)?;
+        if requested_page_size != 0 && requested_page_size != object_alignment {
+            return Err(NvDrvError::InvalidSize);
+        }
+
+        // MAP_BUFFER_EX uses this slot for kind and defaults to the full
+        // allocation when mapping_size is zero. Its reserved field remains 0.
+        let mut extended = [0u8; 40];
+        write_u32(&mut extended, 0, flags)?;
+        write_u32(&mut extended, 4, u32::MAX)?;
+        write_u32(&mut extended, 8, memory_handle)?;
+        write_u32(&mut extended, 12, 0)?;
+        write_u64(&mut extended, 16, 0)?;
+        write_u64(&mut extended, 24, 0)?;
+        write_u64(&mut extended, 32, align_or_offset)?;
+
+        let mapped = self.map_buffer_ex(&extended, nvmap, memory)?;
+        let gpu_va = read_u64(&mapped, 32)?;
+        let mut output = input.to_vec();
+        write_u32(&mut output, 12, object_alignment)?;
+        write_u64(&mut output, 16, gpu_va)?;
+        Ok(output)
     }
 
     fn map_buffer_ex<M: NvDrvMemoryApi>(
@@ -1747,6 +1791,7 @@ impl NvDrvManager {
             NVGPU_AS_IOCTL_GET_VA_REGIONS => device.get_va_regions(input),
             NVGPU_AS_IOCTL_ALLOC_SPACE => device.alloc_space(input, memory),
             NVGPU_AS_IOCTL_FREE_SPACE => device.free_space(input, memory),
+            NVGPU_AS_IOCTL_MAP_BUFFER => device.map_buffer(input, nvmap, memory),
             NVGPU_AS_IOCTL_MAP_BUFFER_EX => device.map_buffer_ex(input, nvmap, memory),
             NVGPU_AS_IOCTL_UNMAP_BUFFER => device.unmap_buffer(input, nvmap, memory),
             _ => Err(NvDrvError::Unsupported),
@@ -1802,6 +1847,8 @@ mod transfer_memory_initialization_tests {
         next_generation: u64,
         registered: Vec<GuestGpuMemoryObjectIdentity>,
         unregistered: Vec<GuestGpuMemoryObjectIdentity>,
+        mapped: Vec<(GuestGpuMemoryObjectIdentity, u64, u64, u64)>,
+        unmapped: Vec<u64>,
     }
 
     impl NvDrvMemoryApi for TestNvDrvMemoryApi {
@@ -1835,31 +1882,115 @@ mod transfer_memory_initialization_tests {
         }
 
         fn add_gpu_va_regions(&mut self, _regions: &[(u64, u32, u64)])
-            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
-        fn reserve_gpu_va(&self, _pages: u64, _page_size: u32, _alignment: u64)
-            -> Result<u64, NvDrvError> { Err(NvDrvError::NotSupported) }
-        fn reserve_gpu_va_at(&self, _address: u64, _pages: u64, _page_size: u32)
-            -> Result<u64, NvDrvError> { Err(NvDrvError::NotSupported) }
+            -> Result<(), NvDrvError> { Ok(()) }
+        fn reserve_gpu_va(&self, _pages: u64, _page_size: u32, alignment: u64)
+            -> Result<u64, NvDrvError> {
+            let address = 0x8000_0000;
+            if alignment == 0 || address % alignment != 0 {
+                Err(NvDrvError::InvalidAddress)
+            } else {
+                Ok(address)
+            }
+        }
+        fn reserve_gpu_va_at(&self, address: u64, _pages: u64, page_size: u32)
+            -> Result<u64, NvDrvError> {
+            if address == 0 || page_size == 0 || address % u64::from(page_size) != 0 {
+                Err(NvDrvError::InvalidAddress)
+            } else {
+                Ok(address)
+            }
+        }
         fn gpu_va_reservation_contains(&self, _address: u64, _byte_len: u64, _page_size: u32)
-            -> Result<bool, NvDrvError> { Err(NvDrvError::NotSupported) }
+            -> Result<bool, NvDrvError> { Ok(false) }
         fn free_gpu_va(&self, _address: u64, _pages: u64, _page_size: u32)
-            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+            -> Result<(), NvDrvError> { Ok(()) }
         fn free_gpu_va_batch(&mut self, _spaces: &[(u64, u64, u32)])
-            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+            -> Result<(), NvDrvError> { Ok(()) }
         fn remove_gpu_va_regions(&mut self, _regions: &[(u64, u32, u64)])
-            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+            -> Result<(), NvDrvError> { Ok(()) }
         fn map_gpu_buffer(
-            &mut self, _identity: GuestGpuMemoryObjectIdentity, _buffer_offset: u64,
-            _mapping_size: u64, _gpu_va: u64,
-        ) -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
-        fn unmap_gpu_buffer(&mut self, _gpu_va: u64)
-            -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
+            &mut self, identity: GuestGpuMemoryObjectIdentity, buffer_offset: u64,
+            mapping_size: u64, gpu_va: u64,
+        ) -> Result<(), NvDrvError> {
+            self.mapped.try_reserve(1).map_err(|_| NvDrvError::AllocationFailure)?;
+            self.mapped.push((identity, buffer_offset, mapping_size, gpu_va));
+            Ok(())
+        }
+        fn unmap_gpu_buffer(&mut self, gpu_va: u64)
+            -> Result<(), NvDrvError> {
+            self.unmapped.try_reserve(1).map_err(|_| NvDrvError::AllocationFailure)?;
+            self.unmapped.push(gpu_va);
+            Ok(())
+        }
         fn read_guest_gpu_memory(&self, _gpu_va: u64, _output: &mut [u8])
             -> Result<(), NvDrvError> { Err(NvDrvError::NotSupported) }
         fn process_maxwell_pushbuffer_segments(&mut self, _segments: &[&[u32]])
             -> Result<MaxwellCommandProcessorReport, NvDrvError> {
             Err(NvDrvError::NotSupported)
         }
+    }
+
+    #[test]
+    fn legacy_map_buffer_maps_full_nvmap_object_and_reclaims_it_on_unmap() {
+        const GUEST_ADDRESS: u64 = 0x40_000;
+        const GPU_ADDRESS: u64 = 0x8000_0000;
+        const OBJECT_SIZE: u32 = (PAGE_SIZE * 2) as u32;
+
+        let mut manager = NvDrvManager::new();
+        let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
+        let address_space_fd = manager.open(NvDrvDevice::NvHostAsGpu).unwrap();
+        let memory_handle = manager.nvmap.create(OBJECT_SIZE).unwrap();
+        let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let mut allocate = [0u8; 32];
+        write_u32(&mut allocate, 0, memory_handle).unwrap();
+        write_u32(&mut allocate, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        write_u64(&mut allocate, 24, GUEST_ADDRESS).unwrap();
+        let allocated = manager.ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &allocate, &mut memory_api);
+        assert_eq!(allocated.result, NvResultCode::Success);
+        let identity = memory_api.registered[0];
+
+        let mut map = [0u8; 24];
+        write_u32(&mut map, 8, memory_handle).unwrap();
+        write_u32(&mut map, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        write_u64(&mut map, 16, u64::from(DEFAULT_SMALL_PAGE_SIZE)).unwrap();
+
+        let mut wrong_page_size = map;
+        write_u32(&mut wrong_page_size, 12, DEFAULT_BIG_PAGE_SIZE).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                address_space_fd, NVGPU_AS_IOCTL_MAP_BUFFER, &wrong_page_size, &mut memory_api,
+            ).result,
+            NvResultCode::InvalidSize,
+        );
+
+        let mapped = manager.ioctl(
+            address_space_fd, NVGPU_AS_IOCTL_MAP_BUFFER, &map, &mut memory_api,
+        );
+        assert_eq!(mapped.result, NvResultCode::Success);
+        assert_eq!(mapped.output.len(), 24);
+        assert_eq!(read_u32(&mapped.output, 12), Ok(DEFAULT_SMALL_PAGE_SIZE));
+        assert_eq!(read_u64(&mapped.output, 16), Ok(GPU_ADDRESS));
+        assert_eq!(
+            memory_api.mapped,
+            vec![(identity, 0, u64::from(OBJECT_SIZE), GPU_ADDRESS)],
+        );
+        assert_eq!(manager.mapping_count(), 1);
+
+        let mut unmap = [0u8; 8];
+        write_u64(&mut unmap, 0, GPU_ADDRESS).unwrap();
+        let unmapped = manager.ioctl(
+            address_space_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &unmap, &mut memory_api,
+        );
+        assert_eq!(unmapped.result, NvResultCode::Success);
+        assert_eq!(memory_api.unmapped, vec![GPU_ADDRESS]);
+        assert_eq!(manager.mapping_count(), 0);
+
+        let mut free = [0u8; 24];
+        write_u32(&mut free, 0, memory_handle).unwrap();
+        let freed = manager.ioctl(nvmap_fd, NVMAP_IOC_FREE, &free, &mut memory_api);
+        assert_eq!(freed.result, NvResultCode::Success);
+        assert_eq!(memory_api.unregistered, vec![identity]);
     }
 
     #[test]
@@ -1953,6 +2084,7 @@ pub fn abi_self_check() -> bool {
         && NVMAP_IOC_ALLOC == 0xC020_0104
         && NVMAP_IOC_FREE == 0xC018_0105
         && NVGPU_AS_IOCTL_ALLOC_AS_EX == 0x4028_4109
+        && NVGPU_AS_IOCTL_MAP_BUFFER == 0xC018_4104
         && NVGPU_AS_IOCTL_MAP_BUFFER_EX == 0xC028_4106
         && MAX_NV_MAP_OBJECTS == 65_536
         && MAX_NV_GPU_MAPPINGS == 65_536
