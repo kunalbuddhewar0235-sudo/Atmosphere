@@ -60,6 +60,10 @@ pub const GM20B_GPU_TPC_MASKS: u32 = 0x3;
 
 /// Switch /dev/nvhost-gpu channel ioctls.
 pub const NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD: u32 = 0x4004_4801;
+pub const NVGPU_IOCTL_CHANNEL_ENABLE: u32 = 0x0000_480E;
+pub const NVGPU_IOCTL_CHANNEL_DISABLE: u32 = 0x0000_480F;
+pub const NVGPU_IOCTL_CHANNEL_PREEMPT: u32 = 0x0000_4810;
+pub const NVGPU_IOCTL_CHANNEL_FORCE_RESET: u32 = 0x0000_4811;
 pub const NVGPU_IOCTL_CHANNEL_SET_TIMEOUT: u32 = 0x4004_4803;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO: u32 = 0x4008_4805;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2: u32 = 0xC020_481A;
@@ -1071,6 +1075,7 @@ pub struct NvHostGpuDiagnostics {
     pub error_notifier_enabled: bool,
     pub user_data_address: u64,
     pub disabled_event_ids: u64,
+    pub channel_enabled: bool,
     pub gpfifo_capacity: usize,
     pub decoded_submission_count: u64,
     pub last_decode_report: Option<MaxwellCommandProcessorReport>,
@@ -1085,12 +1090,19 @@ struct NvHostGpuDevice {
     error_notifier_enabled: bool,
     user_data_address: u64,
     disabled_event_ids: u64,
+    disabled: bool,
     gpfifo_capacity: usize,
     last_decode_report: Option<MaxwellCommandProcessorReport>,
     decoded_submission_count: u64,
 }
 
 impl NvHostGpuDevice {
+    fn set_enabled(&mut self, enabled: bool, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 0)?;
+        self.disabled = !enabled;
+        Ok(Vec::new())
+    }
+
     fn set_nvmap_fd(&mut self, input: &[u8], nvmap_fd_is_open: bool)
         -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 4)?;
@@ -1304,7 +1316,9 @@ impl NvHostGpuDevice {
         pending_submissions: &mut Vec<u64>,
     ) -> Result<NvDrvReply, NvDrvError> {
         require_len(input, 24)?;
-        if !channel_is_bound || self.nvmap_fd.is_none() || self.gpfifo_capacity == 0 {
+        if self.disabled || !channel_is_bound
+            || self.nvmap_fd.is_none() || self.gpfifo_capacity == 0
+        {
             return Err(NvDrvError::InvalidState);
         }
         let count = read_u32(input, 8)? as usize;
@@ -2126,6 +2140,10 @@ impl NvDrvManager {
         match command {
             NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD =>
                 device.set_nvmap_fd(input, nvmap_fd_is_open),
+            NVGPU_IOCTL_CHANNEL_ENABLE => device.set_enabled(true, input),
+            NVGPU_IOCTL_CHANNEL_DISABLE => device.set_enabled(false, input),
+            NVGPU_IOCTL_CHANNEL_PREEMPT | NVGPU_IOCTL_CHANNEL_FORCE_RESET =>
+                Err(NvDrvError::NotSupported),
             NVGPU_IOCTL_CHANNEL_SET_TIMEOUT => device.set_timeout(input),
             NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT => device.set_submit_timeout(input),
             NVGPU_IOCTL_CHANNEL_SET_PRIORITY => device.set_priority(input),
@@ -2329,6 +2347,7 @@ impl NvDrvManager {
                     error_notifier_enabled: device.error_notifier_enabled,
                     user_data_address: device.user_data_address,
                     disabled_event_ids: device.disabled_event_ids,
+                    channel_enabled: !device.disabled,
                     gpfifo_capacity: device.gpfifo_capacity,
                     decoded_submission_count: device.decoded_submission_count,
                     last_decode_report: device.last_decode_report,
@@ -2680,6 +2699,16 @@ mod transfer_memory_initialization_tests {
             NvResultCode::NotSupported,
         );
 
+        // Disabling the channel prevents further submissions while leaving
+        // already accepted work owned by the normal Vulkan fence lifecycle.
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_DISABLE, &[], &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert!(!manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().channel_enabled);
+
         let mut submit = [0u8; 32];
         write_u64(&mut submit, 0, 0xCAFE).unwrap();
         write_u32(&mut submit, 8, 1).unwrap();
@@ -2707,6 +2736,22 @@ mod transfer_memory_initialization_tests {
 
         // Switch retry variants use the same fixed and variable GPFIFO wire
         // layouts and must reuse the same checked decode/fence lifecycle.
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO,
+                &submit, &mut memory_api,
+            ).result,
+            NvResultCode::InvalidState,
+        );
+        assert_eq!(manager.pending_gpu_submission_count(), 0);
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ENABLE, &[], &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert!(manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().channel_enabled);
+
         let retry2 = manager.ioctl2(
             gpu_fd,
             NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2_RETRY,
@@ -3018,6 +3063,19 @@ mod transfer_memory_initialization_tests {
         assert_eq!(error_notification.result, NvResultCode::Success);
         assert_eq!(error_notification.output.len(), 16);
         assert_eq!(&error_notification.output[14..16], &u16::MAX.to_le_bytes());
+
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_DISABLE, &[], &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ENABLE, &[], &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
 
         let mut event_control = [0u8; 8];
         write_u32(&mut event_control, 0, 0).unwrap();
@@ -3536,6 +3594,10 @@ pub fn abi_self_check() -> bool {
         && MAX_NV_MAP_OBJECTS == 65_536
         && MAX_NV_GPU_MAPPINGS == 65_536
         && MAX_NVDRV_OPEN_FILES == 256
+        && NVGPU_IOCTL_CHANNEL_ENABLE == 0x0000_480E
+        && NVGPU_IOCTL_CHANNEL_DISABLE == 0x0000_480F
+        && NVGPU_IOCTL_CHANNEL_PREEMPT == 0x0000_4810
+        && NVGPU_IOCTL_CHANNEL_FORCE_RESET == 0x0000_4811
         && NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER == 0xC018_480C
         && NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL == 0x4008_4812
         && NVGPU_IOCTL_CHANNEL_SET_PRIORITY == 0x4004_480D
