@@ -9,9 +9,10 @@
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
 //! Exchange descriptors are decoded and used for NvDrv Ioctl input/output.
-//! Explicit receive-static lists are decoded and range-validated. NvDrv Ioctl
-//! and Ioctl2 handle CMIF auto-selected input/output buffers, including
-//! receive-static copy-back. Async IPC, domain input-object transfer, Ioctl3,
+//! Explicit receive-static lists and domain input-object references are decoded
+//! and validated. Currently implemented service commands still reject object
+//! arguments because none of their implemented ABI entries consumes them.
+//! NvDrv Ioctl/Ioctl2 support CMIF auto-selected buffers. Async IPC, Ioctl3,
 //! and unsupported NvDrv device ioctls remain unsupported.
 //! Transfer-memory SVC 0x51/0x52 aliases are backed by shared Rust-owned pages.
 
@@ -56,6 +57,7 @@ const CMIF_SFCO: u32 = 0x4F43_4653;
 
 const MAXIMUM_SESSIONS: usize = 16;
 const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
+const MAXIMUM_DOMAIN_INPUT_OBJECTS: usize = MAXIMUM_DOMAIN_OBJECTS;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
 const MAXIMUM_MAPPED_BUFFERS: usize = 4;
 const MAXIMUM_RECEIVE_STATIC_BUFFERS: usize = 13;
@@ -117,6 +119,18 @@ struct IpcSession {
     domain: bool,
     next_domain_object_id: u32,
     domain_objects: [Option<DomainObject>; MAXIMUM_DOMAIN_OBJECTS],
+}
+
+#[derive(Clone, Copy)]
+struct DomainInputObjects {
+    object_ids: [u32; MAXIMUM_DOMAIN_INPUT_OBJECTS],
+    count: usize,
+}
+
+impl DomainInputObjects {
+    fn empty() -> Self {
+        Self { object_ids: [0; MAXIMUM_DOMAIN_INPUT_OBJECTS], count: 0 }
+    }
 }
 
 impl IpcSession {
@@ -1005,51 +1019,77 @@ impl GuestIpcRuntime {
             .and_then(Option::as_ref)
             .copied()
             .ok_or(HorizonIpcError::InvalidHandle)?;
-        let (domain, domain_object_id, header_offset, data_payload_size) = if session.domain {
-            if request.raw_len < DOMAIN_HEADER_SIZE + CMIF_HEADER_SIZE {
-                return Err(HorizonIpcError::InvalidMessage);
-            }
-            let domain_word = read_u32(&request.raw, 0).ok_or(HorizonIpcError::InvalidMessage)?;
-            let domain_command = (domain_word & 0xFF) as u8;
-            let input_object_count = ((domain_word >> 8) & 0xFF) as usize;
-            let payload_size = ((domain_word >> 16) & 0xFFFF) as usize;
-            let object_id = read_u32(&request.raw, 4).ok_or(HorizonIpcError::InvalidMessage)?;
-            if input_object_count != 0 {
-                return Err(HorizonIpcError::UnsupportedMessage);
-            }
-            if domain_command == 2 {
-                if object_id == 1 {
+        let (domain, domain_object_id, header_offset, data_payload_size, domain_input_objects) =
+            if session.domain {
+                if request.raw_len < DOMAIN_HEADER_SIZE + CMIF_HEADER_SIZE {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
-                if request.pointer_count != 0 || request.send_count != 0
-                    || request.receive_count != 0 || request.exchange_count != 0
-                    || request.receive_static_mode != 0
+                let domain_word = read_u32(&request.raw, 0)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                let domain_command = (domain_word & 0xFF) as u8;
+                let input_object_count = ((domain_word >> 8) & 0xFF) as usize;
+                let payload_size = ((domain_word >> 16) & 0xFFFF) as usize;
+                let object_id = read_u32(&request.raw, 4)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                if domain_command == 2 {
+                    if object_id == 1 || input_object_count != 0 || payload_size != 0 {
+                        return Err(HorizonIpcError::InvalidMessage);
+                    }
+                    if request.pointer_count != 0 || request.send_count != 0
+                        || request.receive_count != 0 || request.exchange_count != 0
+                        || request.receive_static_mode != 0
+                    {
+                        return Err(HorizonIpcError::UnsupportedMessage);
+                    }
+                    let entry = self.sessions.get_mut(session_index)
+                        .and_then(Option::as_mut)
+                        .ok_or(HorizonIpcError::InvalidHandle)?;
+                    if !entry.remove_domain_object(object_id) {
+                        return Err(HorizonIpcError::InvalidHandle);
+                    }
+                    let mut reply = CmifReply::empty();
+                    write_u64(&mut reply.raw, 0, 0);
+                    reply.raw_len = 8;
+                    return Ok(reply);
+                }
+                if domain_command != 1 || payload_size < CMIF_HEADER_SIZE
+                    || DOMAIN_HEADER_SIZE.checked_add(payload_size)
+                        .map_or(true, |end| end > request.raw_len)
                 {
-                    return Err(HorizonIpcError::UnsupportedMessage);
+                    return Err(HorizonIpcError::InvalidMessage);
                 }
-                let entry = self.sessions.get_mut(session_index)
-                    .and_then(Option::as_mut)
-                    .ok_or(HorizonIpcError::InvalidHandle)?;
-                if !entry.remove_domain_object(object_id) {
-                    return Err(HorizonIpcError::InvalidHandle);
-                }
-                let mut reply = CmifReply::empty();
-                write_u64(&mut reply.raw, 0, 0);
-                reply.raw_len = 8;
-                return Ok(reply);
-            }
-            if domain_command != 1 || payload_size < CMIF_HEADER_SIZE
-                || DOMAIN_HEADER_SIZE.checked_add(payload_size)
-                    .map_or(true, |end| end > request.raw_len)
-            {
-                return Err(HorizonIpcError::InvalidMessage);
-            }
-            (true, object_id, DOMAIN_HEADER_SIZE, payload_size)
-        } else {
-            (false, 0, 0, request.raw_len)
-        };
+                let domain_data_end = DOMAIN_HEADER_SIZE.checked_add(payload_size)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                let input_objects = parse_domain_input_objects(
+                    &session,
+                    &request.raw,
+                    request.raw_len,
+                    domain_data_end,
+                    input_object_count,
+                )?;
+                (
+                    true,
+                    object_id,
+                    DOMAIN_HEADER_SIZE,
+                    payload_size,
+                    input_objects,
+                )
+            } else {
+                (false, 0, 0, request.raw_len, DomainInputObjects::empty())
+            };
 
         let service = self.session_object_service(session_index, domain_object_id)?;
+        // The current implemented service-command subset has no methods with
+        // CMIF input Service parameters. Resolve and validate the references
+        // above, then fail closed rather than silently dropping arguments.
+        if domain_input_objects.object_ids[..domain_input_objects.count]
+            .iter().any(|object_id| *object_id == 0)
+        {
+            return Err(HorizonIpcError::InvalidHandle);
+        }
+        if domain_input_objects.count != 0 {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        }
         if service != IpcServiceKind::NvDrv
             && (request.send_count != 0 || request.receive_count != 0
                 || request.exchange_count != 0 || request.receive_static_mode != 0
@@ -1688,6 +1728,7 @@ impl GuestIpcRuntime {
     pub fn abi_self_check() -> bool {
         MAXIMUM_SESSIONS == 16
             && MAXIMUM_DOMAIN_OBJECTS == 8
+            && MAXIMUM_DOMAIN_INPUT_OBJECTS == 8
             && MAXIMUM_MAPPED_BUFFERS == 4
             && MAXIMUM_RECEIVE_STATIC_BUFFERS == 13
             && HIPC_MESSAGE_SIZE == 0x100
@@ -1933,6 +1974,73 @@ mod copy_handle_descriptor_tests {
             write_u32(&mut request.raw, CMIF_HEADER_SIZE, value);
         }
         request
+    }
+
+    #[test]
+    fn domain_input_objects_resolve_root_and_child_object_ids_in_wire_order() {
+        let mut session = IpcSession::new(7, IpcServiceKind::Sm);
+        session.domain = true;
+        let hid_id = session.add_domain_object(IpcServiceKind::Hid).unwrap();
+        let applet_id = session.add_domain_object(IpcServiceKind::AppletResource).unwrap();
+
+        let mut raw = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut raw, 32, hid_id);
+        write_u32(&mut raw, 36, 1); // Root domain object.
+        write_u32(&mut raw, 40, applet_id);
+        let parsed = parse_domain_input_objects(&session, &raw, 44, 32, 3).unwrap();
+
+        assert_eq!(parsed.count, 3);
+        assert_eq!(&parsed.object_ids[..3], &[hid_id, 1, applet_id]);
+    }
+
+    #[test]
+    fn domain_input_objects_reject_unknown_zero_and_truncated_references() {
+        let mut session = IpcSession::new(8, IpcServiceKind::Sm);
+        session.domain = true;
+        let valid_id = session.add_domain_object(IpcServiceKind::Hid).unwrap();
+        let mut raw = [0u8; HIPC_MESSAGE_SIZE];
+
+        write_u32(&mut raw, 32, valid_id);
+        assert!(matches!(
+            parse_domain_input_objects(&session, &raw, 36, 32, 1),
+            Ok(_),
+        ));
+
+        write_u32(&mut raw, 32, 0);
+        assert!(matches!(
+            parse_domain_input_objects(&session, &raw, 36, 32, 1),
+            Err(HorizonIpcError::InvalidHandle),
+        ));
+
+        write_u32(&mut raw, 32, valid_id + 100);
+        assert!(matches!(
+            parse_domain_input_objects(&session, &raw, 36, 32, 1),
+            Err(HorizonIpcError::InvalidHandle),
+        ));
+
+        write_u32(&mut raw, 32, valid_id);
+        assert!(matches!(
+            parse_domain_input_objects(&session, &raw, 35, 32, 1),
+            Err(HorizonIpcError::InvalidMessage),
+        ));
+    }
+
+    #[test]
+    fn domain_input_objects_enforce_count_and_alignment_tail_bounds() {
+        let mut session = IpcSession::new(9, IpcServiceKind::Sm);
+        session.domain = true;
+        let mut raw = [0u8; HIPC_MESSAGE_SIZE];
+
+        assert!(matches!(
+            parse_domain_input_objects(
+                &session, &raw, 32, 32, MAXIMUM_DOMAIN_INPUT_OBJECTS + 1,
+            ),
+            Err(HorizonIpcError::LimitReached),
+        ));
+        assert!(matches!(
+            parse_domain_input_objects(&session, &raw, 36, 32, 0),
+            Err(HorizonIpcError::InvalidMessage),
+        ));
     }
 
     #[test]
@@ -2832,6 +2940,44 @@ fn normalize_nvdrv_path(mut path: Vec<u8>) -> Result<Vec<u8>, HorizonIpcError> {
     }
     path.truncate(end);
     Ok(path)
+}
+
+fn parse_domain_input_objects(
+    session: &IpcSession,
+    raw: &[u8; HIPC_MESSAGE_SIZE],
+    raw_len: usize,
+    object_list_offset: usize,
+    object_count: usize,
+) -> Result<DomainInputObjects, HorizonIpcError> {
+    if object_count > MAXIMUM_DOMAIN_INPUT_OBJECTS || raw_len > HIPC_MESSAGE_SIZE {
+        return Err(HorizonIpcError::LimitReached);
+    }
+    let object_bytes = object_count.checked_mul(4)
+        .ok_or(HorizonIpcError::InvalidMessage)?;
+    let object_list_end = object_list_offset.checked_add(object_bytes)
+        .ok_or(HorizonIpcError::InvalidMessage)?;
+    if object_list_end > raw_len {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+    // CMIF rounds data_words to four-byte HIPC words. After the object IDs,
+    // only that final 0..3-byte alignment tail is legal in this supported path.
+    if raw_len - object_list_end > 3 {
+        return Err(HorizonIpcError::InvalidMessage);
+    }
+
+    let mut parsed = DomainInputObjects::empty();
+    for index in 0..object_count {
+        let offset = object_list_offset.checked_add(index.checked_mul(4)
+            .ok_or(HorizonIpcError::InvalidMessage)?)
+            .ok_or(HorizonIpcError::InvalidMessage)?;
+        let object_id = read_u32(raw, offset).ok_or(HorizonIpcError::InvalidMessage)?;
+        if session.service_for_domain_object(object_id).is_none() {
+            return Err(HorizonIpcError::InvalidHandle);
+        }
+        parsed.object_ids[index] = object_id;
+    }
+    parsed.count = object_count;
+    Ok(parsed)
 }
 
 fn validate_cmif_control_payload(
