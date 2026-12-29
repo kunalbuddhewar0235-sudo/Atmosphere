@@ -772,6 +772,7 @@ struct CmifReply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NvDrvEventKind {
     Syncpoint { id: u32, last_value: u32 },
+    UserEvent { event_id: u32, last_signaled: bool },
     GpuErrorNotifier,
 }
 
@@ -1827,7 +1828,7 @@ impl GuestIpcRuntime {
         submission_id: u64,
     ) -> Result<Vec<crate::nvhost_syncpoint::NvHostFence>, crate::nvhost_syncpoint::NvHostSyncpointError> {
         let completed = self.nvdrv.complete_gpu_submission(submission_id)?;
-        self.refresh_nvdrv_syncpoint_events(process, sync_runtime);
+        self.refresh_nvdrv_events(process, sync_runtime);
         Ok(completed)
     }
 
@@ -5520,15 +5521,26 @@ impl GuestIpcRuntime {
         event_id: u32,
     ) -> Result<u32, NvResultCode> {
         let device = self.nvdrv.device_for_fd(fd).ok_or(NvResultCode::InvalidState)?;
-        let kind = match device {
+        let (kind, initially_signaled) = match device {
             NvDrvDevice::NvHostCtrl => {
-                let id = decode_nvhost_ctrl_event_syncpoint(event_id)
-                    .ok_or(NvResultCode::NotSupported)?;
-                let last_value = self.nvdrv.syncpoint_read(id)
-                    .map_err(|_| NvResultCode::InvalidState)?;
-                NvDrvEventKind::Syncpoint { id, last_value }
+                if let Some(signaled) = self.nvdrv.ctrl_user_event_state(fd, event_id) {
+                    (
+                        NvDrvEventKind::UserEvent {
+                            event_id,
+                            last_signaled: signaled,
+                        },
+                        signaled,
+                    )
+                } else {
+                    let id = decode_nvhost_ctrl_event_syncpoint(event_id)
+                        .ok_or(NvResultCode::NotSupported)?;
+                    let last_value = self.nvdrv.syncpoint_read(id)
+                        .map_err(|_| NvResultCode::InvalidState)?;
+                    (NvDrvEventKind::Syncpoint { id, last_value }, false)
+                }
             }
-            NvDrvDevice::NvHostGpu if event_id == 3 => NvDrvEventKind::GpuErrorNotifier,
+            NvDrvDevice::NvHostGpu if event_id == 3 =>
+                (NvDrvEventKind::GpuErrorNotifier, false),
             _ => return Err(NvResultCode::NotSupported),
         };
         if let Some(existing) = self.nvdrv_events.iter().find(|event| {
@@ -5538,7 +5550,7 @@ impl GuestIpcRuntime {
                 .map_err(|_| NvResultCode::InsufficientMemory);
         }
         self.nvdrv_events.try_reserve(1).map_err(|_| NvResultCode::InsufficientMemory)?;
-        let (write_handle, read_handle) = sync_runtime.create_event_pair(process, false)
+        let (write_handle, read_handle) = sync_runtime.create_event_pair(process, initially_signaled)
             .map_err(|_| NvResultCode::InsufficientMemory)?;
         let client_handle = match sync_runtime.duplicate_handle(process, read_handle) {
             Ok(handle) => handle,
@@ -5554,29 +5566,41 @@ impl GuestIpcRuntime {
         Ok(client_handle)
     }
 
-    fn refresh_nvdrv_syncpoint_events(
+    fn refresh_nvdrv_events(
         &mut self,
         process: &mut GuestProcessSession,
         sync_runtime: &mut GuestSyncRuntime,
     ) {
         for index in 0..self.nvdrv_events.len() {
-            let writer = {
+            let update = {
                 let event = &mut self.nvdrv_events[index];
                 match &mut event.kind {
                     NvDrvEventKind::Syncpoint { id, last_value } => {
                         match self.nvdrv.syncpoint_read(*id) {
                             Ok(current) if current != *last_value => {
                                 *last_value = current;
-                                Some(event.write_handle)
+                                Some((event.write_handle, true))
                             }
                             _ => None,
+                        }
+                    }
+                    NvDrvEventKind::UserEvent { event_id, last_signaled } => {
+                        let current = self.nvdrv.ctrl_user_event_state(event.fd, *event_id)
+                            .unwrap_or(false);
+                        if current != *last_signaled {
+                            *last_signaled = current;
+                            Some((event.write_handle, current))
+                        } else {
+                            None
                         }
                     }
                     NvDrvEventKind::GpuErrorNotifier => None,
                 }
             };
-            if let Some(writer) = writer {
-                let _ = sync_runtime.signal_event(process, writer);
+            if let Some((handle, true)) = update {
+                let _ = sync_runtime.signal_event(process, handle);
+            } else if let Some((handle, false)) = update {
+                let _ = sync_runtime.clear_event(process, handle);
             }
         }
     }
@@ -5696,9 +5720,18 @@ impl GuestIpcRuntime {
                 };
                 if reply.result == NvResultCode::Success
                     && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostCtrl)
-                    && command == crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_INCR
+                    && (
+                        command == crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_INCR
+                        || matches!(
+                            command,
+                            crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_REGISTER
+                                | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_UNREGISTER
+                                | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_SIGNAL
+                                | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_KILL
+                        )
+                    )
                 {
-                    self.refresh_nvdrv_syncpoint_events(process, sync_runtime);
+                    self.refresh_nvdrv_events(process, sync_runtime);
                 }
                 if let Some(output_buffer) = output_buffer {
                     if reply.result == NvResultCode::Success {
@@ -6047,9 +6080,18 @@ impl GuestIpcRuntime {
                 };
                 if reply.result == NvResultCode::Success
                     && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostCtrl)
-                    && command == crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_INCR
+                    && (
+                        command == crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_INCR
+                        || matches!(
+                            command,
+                            crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_REGISTER
+                                | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_UNREGISTER
+                                | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_SIGNAL
+                                | crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_KILL
+                        )
+                    )
                 {
-                    self.refresh_nvdrv_syncpoint_events(process, sync_runtime);
+                    self.refresh_nvdrv_events(process, sync_runtime);
                 } else if matches!(
                     reply.result, NvResultCode::IoctlFailed | NvResultCode::ResourceError,
                 ) && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostGpu) {
