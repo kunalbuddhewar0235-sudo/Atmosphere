@@ -547,6 +547,18 @@ impl GuestProcessSession {
             .map_err(GuestProcessError::Handle)
     }
 
+    /// Insert a typed service-server port handle returned by SM registration.
+    pub fn insert_service_port_handle(
+        &mut self,
+        object_id: u64,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        self.handles.insert(GuestHandleObject::ServicePort { object_id })
+            .map_err(GuestProcessError::Handle)
+    }
+
     /// Insert a typed shared-memory handle. The backing store remains owned by
     /// the process IPC runtime and is selected by this generation-safe object ID.
     pub fn insert_shared_memory_handle(
@@ -1146,6 +1158,7 @@ impl GuestProcessSession {
         // NvDrvManager::close_all has succeeded. The global handle generation
         // counter is retained so these aliases cannot be reused accidentally.
         self.handles.remove_all_of_type(GuestHandleType::TransferMemory);
+        self.handles.remove_all_of_type(GuestHandleType::ServicePort);
         self.transfer_memories.clear();
         self.destroyed_address_space_identity = self.address_space_identity;
         self.destroyed_address_space_generation = self.lifecycle_generation;
@@ -1182,6 +1195,7 @@ impl GuestProcessSession {
             && LOWEST_THREAD_PRIORITY == 63
             && VIRTUAL_CORE_COUNT == 4
             && GuestHandleTable::abi_self_check()
+            && GuestHandleType::ServicePort as u8 == 6
     }
 
     pub fn state(&self) -> GuestProcessState {
