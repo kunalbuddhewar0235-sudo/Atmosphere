@@ -1578,41 +1578,52 @@ impl GuestIpcRuntime {
 
         match service {
             IpcServiceKind::Sm => match command_id {
-                // sm::Initialize. RegisterClient has already supplied the
-                // caller's PID in the HIPC special header.
-                0 => {}
-                // sm::GetService / GetServiceHandle.
-                1 => {
-                    if payload.len() != 8 {
+                // sm::Initialize / RegisterClient.
+                0 => {
+                    if domain || !request.has_pid || !payload.is_empty() {
                         return Err(HorizonIpcError::InvalidMessage);
                     }
-                    let name = match parse_sm_service_name(payload) {
-                        Ok(name) => name,
-                        Err(error) => {
-                            result = error;
-                            [0; 8]
-                        }
-                    };
-                    if result == RESULT_SUCCESS {
-                        if let Some(target) = builtin_service_for_name(&name) {
-                            if domain {
-                                let entry = self.sessions.get_mut(session_index)
-                                    .and_then(Option::as_mut)
-                                    .ok_or(HorizonIpcError::InvalidHandle)?;
-                                output_domain_ids[0] = entry.add_domain_object(target)?;
-                                output_domain_count = 1;
-                            } else {
-                                let (_, handle) = self.insert_session(process, target)?;
-                                output_handle = Some((handle, false));
+                    if let Err(error) = self.register_sm_client(process, session_index) {
+                        result = error;
+                    }
+                }
+                // sm::GetService / GetServiceHandle.
+                1 => {
+                    if request.has_pid || payload.len() != 8 {
+                        return Err(HorizonIpcError::InvalidMessage);
+                    }
+                    if !self.sm_client_is_registered(process, session_index) {
+                        result = RESULT_SM_INVALID_CLIENT;
+                    } else {
+                        let name = match parse_sm_service_name(payload) {
+                            Ok(name) => name,
+                            Err(error) => {
+                                result = error;
+                                [0; 8]
                             }
-                        } else if domain {
-                            // Dynamic services are returned as sessions, not
-                            // as a domain object until server-port routing exists.
-                            result = RESULT_NOT_SUPPORTED;
-                        } else {
-                            let (service_result, handle) = self.get_sm_service_handle(process, name);
-                            result = service_result;
-                            output_handle = handle.map(|handle| (handle, false));
+                        };
+                        if result == RESULT_SUCCESS {
+                            if let Some(target) = builtin_service_for_name(&name) {
+                                if domain {
+                                    let entry = self.sessions.get_mut(session_index)
+                                        .and_then(Option::as_mut)
+                                        .ok_or(HorizonIpcError::InvalidHandle)?;
+                                    output_domain_ids[0] = entry.add_domain_object(target)?;
+                                    output_domain_count = 1;
+                                } else {
+                                    let (_, handle) = self.insert_session(process, target)?;
+                                    output_handle = Some((handle, false));
+                                }
+                            } else if domain {
+                                // Dynamic services are returned as sessions, not
+                                // as a domain object until server-port routing exists.
+                                result = RESULT_NOT_SUPPORTED;
+                            } else {
+                                let (service_result, handle) =
+                                    self.get_sm_service_handle(process, session_index, name);
+                                result = service_result;
+                                output_handle = handle.map(|handle| (handle, false));
+                            }
                         }
                     }
                 }
@@ -1621,28 +1632,32 @@ impl GuestIpcRuntime {
                     if domain || request.has_pid || payload.len() != 16 {
                         return Err(HorizonIpcError::InvalidMessage);
                     }
-                    let name = match parse_sm_service_name(&payload[..8]) {
-                        Ok(name) => name,
-                        Err(error) => {
-                            result = error;
-                            [0; 8]
-                        }
-                    };
-                    let is_light = payload[8];
-                    if result == RESULT_SUCCESS {
-                        if is_light > 1 || payload[9..12].iter().any(|byte| *byte != 0) {
-                            return Err(HorizonIpcError::InvalidMessage);
-                        }
-                        let max_sessions = read_u32(payload, 12)
-                            .ok_or(HorizonIpcError::InvalidMessage)? as i32;
-                        if max_sessions <= 0 {
-                            result = RESULT_SM_OUT_OF_SESSIONS;
-                        } else {
-                            match self.register_sm_service(
-                                process, name, max_sessions as u32, is_light != 0,
-                            ) {
-                                Ok(handle) => output_handle = Some((handle, false)),
-                                Err(error) => result = error,
+                    if !self.sm_client_is_registered(process, session_index) {
+                        result = RESULT_SM_INVALID_CLIENT;
+                    } else {
+                        let name = match parse_sm_service_name(&payload[..8]) {
+                            Ok(name) => name,
+                            Err(error) => {
+                                result = error;
+                                [0; 8]
+                            }
+                        };
+                        let is_light = payload[8];
+                        if result == RESULT_SUCCESS {
+                            if is_light > 1 || payload[9..12].iter().any(|byte| *byte != 0) {
+                                return Err(HorizonIpcError::InvalidMessage);
+                            }
+                            let max_sessions = read_u32(payload, 12)
+                                .ok_or(HorizonIpcError::InvalidMessage)? as i32;
+                            if max_sessions <= 0 {
+                                result = RESULT_SM_OUT_OF_SESSIONS;
+                            } else {
+                                match self.register_sm_service(
+                                    process, session_index, name, max_sessions as u32, is_light != 0,
+                                ) {
+                                    Ok(handle) => output_handle = Some((handle, false)),
+                                    Err(error) => result = error,
+                                }
                             }
                         }
                     }
@@ -1652,9 +1667,24 @@ impl GuestIpcRuntime {
                     if domain || request.has_pid || payload.len() != 8 {
                         return Err(HorizonIpcError::InvalidMessage);
                     }
-                    match parse_sm_service_name(payload) {
-                        Ok(name) => result = self.unregister_sm_service(process, name),
-                        Err(error) => result = error,
+                    if !self.sm_client_is_registered(process, session_index) {
+                        result = RESULT_SM_INVALID_CLIENT;
+                    } else {
+                        match parse_sm_service_name(payload) {
+                            Ok(name) => {
+                                result = self.unregister_sm_service(process, session_index, name);
+                            }
+                            Err(error) => result = error,
+                        }
+                    }
+                }
+                // Atmosphere's legacy CMIF compatibility command for DetachClient.
+                4 => {
+                    if domain || !request.has_pid || !payload.is_empty() {
+                        return Err(HorizonIpcError::InvalidMessage);
+                    }
+                    if let Err(error) = self.detach_sm_client(process, session_index) {
+                        result = error;
                     }
                 }
                 _ => result = RESULT_NOT_SUPPORTED,
