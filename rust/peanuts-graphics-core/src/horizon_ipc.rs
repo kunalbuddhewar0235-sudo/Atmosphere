@@ -6415,43 +6415,62 @@ mod registered_service_request_reply_tests {
         write_descriptor_free_request_at(process, TEST_IPC_BUFFER);
     }
 
-    fn write_send_receive_exchange_buffer_request(
+    fn write_pointer_send_receive_exchange_static_request(
         process: &mut GuestProcessSession,
+        pointer_address: u64,
         send_address: u64,
         receive_address: u64,
         exchange_address: u64,
+        receive_static_address: u64,
     ) {
+        const POINTER_SIZE: usize = 19;
         let memory = process.address_space_mut().unwrap();
         memory.map(send_address, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
         memory.map(receive_address, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
         memory.map(exchange_address, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.map(pointer_address & !(PAGE_SIZE as u64 - 1), PAGE_SIZE,
+            Permissions::READ_WRITE, None).unwrap();
+        memory.map(receive_static_address, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
         memory.write(send_address, b"client-input-buffer").unwrap();
         memory.write(exchange_address, b"exchange-input").unwrap();
+        memory.write(pointer_address, b"client-pointer-data").unwrap();
 
         let mut request = [0u8; HIPC_MESSAGE_SIZE];
-        // One HIPC SendBuffer, ReceiveBuffer and ExchangeBuffer.
+        // Pointer + Send + Receive + Exchange, with one explicit ReceiveList entry.
         write_u32(
             &mut request,
             0,
-            u32::from(HIPC_CMIF_REQUEST) | (1 << 20) | (1 << 24) | (1 << 28),
+            u32::from(HIPC_CMIF_REQUEST)
+                | (1 << 16)
+                | (1 << 20)
+                | (1 << 24)
+                | (1 << 28),
         );
-        write_u32(&mut request, 4, 4);
+        // Seven data words and receive-static mode 3 (one explicit list entry).
+        write_u32(&mut request, 4, 7 | (3 << 10));
+        // Pointer0 descriptor: index=3, size=19, address split across words.
+        write_u32(&mut request, 8, ((POINTER_SIZE as u32) << 16) | 3);
+        write_u32(&mut request, 12, pointer_address as u32);
         // Map2 Send descriptor.
-        write_u32(&mut request, 8, PAGE_SIZE as u32);
-        write_u32(&mut request, 12, send_address as u32);
-        write_u32(&mut request, 16, 0);
+        write_u32(&mut request, 16, PAGE_SIZE as u32);
+        write_u32(&mut request, 20, send_address as u32);
+        write_u32(&mut request, 24, 0);
         // Map2 Receive descriptor.
-        write_u32(&mut request, 20, PAGE_SIZE as u32);
-        write_u32(&mut request, 24, receive_address as u32);
-        write_u32(&mut request, 28, 0);
+        write_u32(&mut request, 28, PAGE_SIZE as u32);
+        write_u32(&mut request, 32, receive_address as u32);
+        write_u32(&mut request, 36, 0);
         // Map2 Exchange descriptor.
-        write_u32(&mut request, 32, PAGE_SIZE as u32);
-        write_u32(&mut request, 36, exchange_address as u32);
-        write_u32(&mut request, 40, 0);
-        // The descriptor area ends at byte 44; CMIF data aligns to byte 48.
-        write_u32(&mut request, 48, CMIF_SFCI);
-        write_u32(&mut request, 52, 0);
-        write_u32(&mut request, 56, 0x1234);
+        write_u32(&mut request, 40, PAGE_SIZE as u32);
+        write_u32(&mut request, 44, exchange_address as u32);
+        write_u32(&mut request, 48, 0);
+        // CMIF serialized data starts at byte 64; four words occupy 16 bytes.
+        write_u32(&mut request, 64, CMIF_SFCI);
+        write_u32(&mut request, 68, 0);
+        write_u32(&mut request, 72, 0x1234);
+        write_u32(&mut request, 76, 0);
+        // ReceiveListData follows raw_end = descriptor_end(52) + raw_total(28).
+        write_u32(&mut request, 80, receive_static_address as u32);
+        write_u32(&mut request, 84, PAGE_SIZE as u32 << 16);
         memory.write(TEST_IPC_BUFFER, &request).unwrap();
     }
 
@@ -6767,20 +6786,27 @@ mod registered_service_request_reply_tests {
             &server_handle.to_le_bytes(),
         ).unwrap();
 
-        write_send_receive_exchange_buffer_request(
+        const CLIENT_POINTER_BASE: u64 = 0xA0000;
+        const CLIENT_POINTER_BUFFER: u64 = CLIENT_POINTER_BASE + 0x123;
+        const CLIENT_STATIC_BUFFER: u64 = 0xB0000;
+        write_pointer_send_receive_exchange_static_request(
             &mut client_process,
+            CLIENT_POINTER_BUFFER,
             CLIENT_SEND_BUFFER,
             CLIENT_RECEIVE_BUFFER,
             CLIENT_EXCHANGE_BUFFER,
+            CLIENT_STATIC_BUFFER,
         );
         let mut encoded_request = [0u8; HIPC_MESSAGE_SIZE];
         client_process.address_space().unwrap()
             .read(TEST_IPC_BUFFER, &mut encoded_request).unwrap();
         let decoded_request = parse_hipc_request(TEST_IPC_BUFFER, &encoded_request)
             .expect("SendBuffer/ReceiveBuffer test request must be well-formed HIPC");
+        assert_eq!(decoded_request.pointer_count, 1);
         assert_eq!(decoded_request.send_count, 1);
         assert_eq!(decoded_request.receive_count, 1);
         assert_eq!(decoded_request.exchange_count, 1);
+        assert_eq!(decoded_request.receive_static_count, 1);
         let mut send = svc_context(1, [u64::from(client_handle), 0, 0, 0, 0, 0, 0, 0]);
         let send_result = dispatch(
             &mut client_runtime,
@@ -6833,12 +6859,26 @@ mod registered_service_request_reply_tests {
         let parsed = parse_hipc_request(USER_IPC_BUFFER, &server_request).unwrap();
         assert_eq!(parsed.message_type, HIPC_CMIF_REQUEST);
         assert_eq!(read_u32(&parsed.raw, 0), Some(CMIF_SFCI));
+        assert_eq!(parsed.pointer_count, 1);
         assert_eq!(parsed.send_count, 1);
         assert_eq!(parsed.receive_count, 1);
         assert_eq!(parsed.exchange_count, 1);
+        assert_eq!(parsed.receive_static_count, 1);
+        assert_ne!(parsed.pointer_buffers[0].address, CLIENT_POINTER_BUFFER);
+        assert_eq!(parsed.pointer_buffers[0].address % PAGE_SIZE as u64, CLIENT_POINTER_BUFFER % PAGE_SIZE as u64);
+        assert_eq!(parsed.pointer_buffers[0].index, 3);
         assert_ne!(parsed.send_buffers[0].address, CLIENT_SEND_BUFFER);
         assert_ne!(parsed.receive_buffers[0].address, CLIENT_RECEIVE_BUFFER);
         assert_ne!(parsed.exchange_buffers[0].address, CLIENT_EXCHANGE_BUFFER);
+        assert_ne!(parsed.receive_static_buffers[0].address, CLIENT_STATIC_BUFFER);
+        let mut pointer_input = [0u8; 19];
+        owner_process.address_space().unwrap()
+            .read(parsed.pointer_buffers[0].address, &mut pointer_input).unwrap();
+        assert_eq!(&pointer_input, b"client-pointer-data");
+        owner_process.address_space_mut().unwrap().write(
+            parsed.pointer_buffers[0].address,
+            b"server-pointer-data",
+        ).unwrap();
         let mut input = [0u8; 19];
         owner_process.address_space().unwrap()
             .read(parsed.send_buffers[0].address, &mut input).unwrap();
@@ -6854,6 +6894,10 @@ mod registered_service_request_reply_tests {
         owner_process.address_space_mut().unwrap().write(
             parsed.exchange_buffers[0].address,
             b"exchange-output-buffer",
+        ).unwrap();
+        owner_process.address_space_mut().unwrap().write(
+            parsed.receive_static_buffers[0].address,
+            b"static-output",
         ).unwrap();
 
         let mut response = [0u8; HIPC_MESSAGE_SIZE];
@@ -6901,6 +6945,14 @@ mod registered_service_request_reply_tests {
         client_process.address_space().unwrap()
             .read(CLIENT_EXCHANGE_BUFFER, &mut exchange_received).unwrap();
         assert_eq!(&exchange_received, b"exchange-output-buffer");
+        let mut pointer_received = [0u8; 19];
+        client_process.address_space().unwrap()
+            .read(CLIENT_POINTER_BUFFER, &mut pointer_received).unwrap();
+        assert_eq!(&pointer_received, b"server-pointer-data");
+        let mut static_received = [0u8; 13];
+        client_process.address_space().unwrap()
+            .read(CLIENT_STATIC_BUFFER, &mut static_received).unwrap();
+        assert_eq!(&static_received, b"static-output");
         assert!(sm_service_registry_lock().messages.iter().all(Option::is_none));
 
         owner_runtime.release_process_services(&mut owner_process);
