@@ -696,6 +696,7 @@ impl GuestIpcRuntime {
             registry.entries[index] = None;
             registered
         };
+        Self::unmap_staged_port(process, removed.port_object_id);
         Self::close_sm_service_port_connections(removed.port_object_id);
 
         for owned in &mut self.owned_sm_services {
@@ -802,17 +803,9 @@ impl GuestIpcRuntime {
         } else {
             connection.client_open = false;
         }
-        if !server_side || (!connection.client_open && !connection.server_open) {
-            connection.pending_request_sequence = None;
-            connection.in_flight_request_sequence = None;
-            connection.pending_reply_sequence = None;
-            for message in &mut registry.messages {
-                if message.as_ref().is_some_and(|message| message.connection_id == connection_id) {
-                    *message = None;
-                }
-            }
-        }
-        if !connection.client_open && !connection.server_open {
+        let message_pending = registry.messages.iter().flatten()
+            .any(|message| message.connection_id == connection_id);
+        if !connection.client_open && !connection.server_open && !message_pending {
             registry.connections[index] = None;
         } else {
             registry.connections[index] = Some(connection);
@@ -830,14 +823,10 @@ impl GuestIpcRuntime {
                 continue;
             }
             connection.server_open = false;
-            if !connection.client_open {
-                let connection_id = connection.connection_id;
+            let message_pending = registry.messages.iter().flatten()
+                .any(|message| message.connection_id == connection.connection_id);
+            if !connection.client_open && !message_pending {
                 registry.connections[index] = None;
-                for message in &mut registry.messages {
-                    if message.as_ref().is_some_and(|message| message.connection_id == connection_id) {
-                        *message = None;
-                    }
-                }
             } else {
                 registry.connections[index] = Some(connection);
             }
@@ -857,14 +846,10 @@ impl GuestIpcRuntime {
                 continue;
             }
             connection.server_open = false;
-            if !connection.client_open {
-                let connection_id = connection.connection_id;
+            let message_pending = registry.messages.iter().flatten()
+                .any(|message| message.connection_id == connection.connection_id);
+            if !connection.client_open && !message_pending {
                 registry.connections[index] = None;
-                for message in &mut registry.messages {
-                    if message.as_ref().is_some_and(|message| message.connection_id == connection_id) {
-                        *message = None;
-                    }
-                }
             } else {
                 registry.connections[index] = Some(connection);
             }
@@ -960,7 +945,7 @@ impl GuestIpcRuntime {
         }
     }
 
-    fn prune_orphaned_sm_services(&mut self, process: &GuestProcessSession) {
+    fn prune_orphaned_sm_services(&mut self, process: &mut GuestProcessSession) {
         let owner_process_id = process.address_space_owner_process_id();
         let owner_process_generation = process.process_object_generation();
         for owned in &mut self.owned_sm_services {
@@ -980,6 +965,7 @@ impl GuestIpcRuntime {
                     registry.entries[index] = None;
                 }
                 drop(registry);
+                Self::unmap_staged_port(process, entry.port_object_id);
                 Self::close_sm_service_port_connections(entry.port_object_id);
                 *owned = None;
             } else if registry_index.is_none() {
@@ -994,6 +980,7 @@ impl GuestIpcRuntime {
     pub fn release_process_services(&mut self, process: &mut GuestProcessSession) {
         self.pending_reply_and_receive.clear();
         self.pending_ipc_wakeups.clear();
+        Self::unmap_staged_owner_connections(process);
         let owner_process_id = process.address_space_owner_process_id();
         let owner_process_generation = process.process_object_generation();
         {
@@ -1020,6 +1007,9 @@ impl GuestIpcRuntime {
                     Self::release_sm_service_session(port_object_id);
                 }
                 if let Some(connection_id) = session.registered_service_connection_id {
+                    if session.registered_server_side {
+                        Self::unmap_staged_connection(process, connection_id);
+                    }
                     Self::close_sm_service_connection(
                         connection_id,
                         session.registered_server_side,
@@ -1316,7 +1306,112 @@ impl GuestIpcRuntime {
         }
     }
 
-    pub fn prune_orphaned_sessions(&mut self, process: &GuestProcessSession) {
+    fn unmap_staged_message(
+        process: &mut GuestProcessSession,
+        message: &mut SmServiceMessage,
+    ) {
+        let Some(memory) = process.address_space_mut() else {
+            // Process teardown will destroy the entire address space; there is
+            // no receiver mapping left to reclaim independently.
+            for transfer in &mut message.buffer_transfers {
+                transfer.server_address = None;
+                transfer.server_mapping_identity = None;
+                transfer.server_mapping_size = None;
+            }
+            return;
+        };
+        for transfer in &mut message.buffer_transfers {
+            if let (Some(address), Some(identity), Some(mapped_size)) = (
+                transfer.server_address,
+                transfer.server_mapping_identity,
+                transfer.server_mapping_size,
+            ) {
+                if memory.mapped_region_identity(address, transfer.size).ok() == Some(identity) {
+                    let _ = memory.unmap_ipc_staging_buffer(identity, mapped_size);
+                }
+            }
+            transfer.server_address = None;
+            transfer.server_mapping_identity = None;
+            transfer.server_mapping_size = None;
+        }
+    }
+
+    fn unmap_staged_connection(
+        process: &mut GuestProcessSession,
+        connection_id: u64,
+    ) {
+        if connection_id == 0 {
+            return;
+        }
+        let mut registry = sm_service_registry_lock();
+        if let Some(message) = registry.messages.iter_mut().flatten()
+            .find(|message| message.connection_id == connection_id)
+        {
+            Self::unmap_staged_message(process, message);
+        }
+    }
+
+    fn unmap_staged_port(
+        process: &mut GuestProcessSession,
+        port_object_id: u64,
+    ) {
+        if port_object_id == 0 {
+            return;
+        }
+        let owner_process_id = process.address_space_owner_process_id();
+        let owner_process_generation = process.process_object_generation();
+        let mut registry = sm_service_registry_lock();
+        let mut connection_ids = [0u64; MAXIMUM_REGISTERED_CONNECTIONS];
+        let mut connection_count = 0usize;
+        for connection in registry.connections.iter().flatten() {
+            if connection.port_object_id == port_object_id
+                && connection.owner_process_id == owner_process_id
+                && connection.owner_process_generation == owner_process_generation
+            {
+                connection_ids[connection_count] = connection.connection_id;
+                connection_count += 1;
+            }
+        }
+        if connection_count == 0 {
+            return;
+        }
+        for message in registry.messages.iter_mut().flatten() {
+            if connection_ids[..connection_count].contains(&message.connection_id) {
+                Self::unmap_staged_message(process, message);
+            }
+        }
+    }
+
+    fn unmap_staged_owner_connections(
+        process: &mut GuestProcessSession,
+    ) {
+        let owner_process_id = process.address_space_owner_process_id();
+        let owner_process_generation = process.process_object_generation();
+        if owner_process_id == 0 || owner_process_generation == 0 {
+            return;
+        }
+        let mut registry = sm_service_registry_lock();
+        let mut connection_ids = [0u64; MAXIMUM_REGISTERED_CONNECTIONS];
+        let mut connection_count = 0usize;
+        for connection in registry.connections.iter().flatten() {
+            if connection.owner_process_id == owner_process_id
+                && connection.owner_process_generation == owner_process_generation
+            {
+                connection_ids[connection_count] = connection.connection_id;
+                connection_count += 1;
+            }
+        }
+        if connection_count == 0 {
+            return;
+        }
+        for message in registry.messages.iter_mut().flatten() {
+            if connection_ids[..connection_count].contains(&message.connection_id) {
+                Self::unmap_staged_message(process, message);
+            }
+        }
+    }
+
+    pub fn prune_orphaned_sessions(&mut self, process: &mut GuestProcessSession) {
         for slot in &mut self.sessions {
             let Some(session) = slot.as_ref() else { continue; };
             let object = GuestHandleObject::Session { object_id: session.object_id };
