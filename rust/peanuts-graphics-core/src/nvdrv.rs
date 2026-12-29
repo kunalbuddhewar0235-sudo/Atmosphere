@@ -1626,7 +1626,7 @@ impl NvDrvManager {
         // 8-byte entries after the same 24-byte header used by SubmitGpfifo2.
         // Route it through that single checked decoder/fence path, then return
         // the original entry array with only the in/out fence fields updated.
-        if raw_command & 0xC000_FFFF == NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO {
+        if raw_command & 0xC000_FFFF == (NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO & 0xC000_FFFF) {
             let encoded_size = ((raw_command >> 16) & 0x3FFF) as usize;
             if encoded_size != input.len() || encoded_size < 24
                 || encoded_size > 24 + MAX_NVHOST_GPFIFO_INLINE_BYTES
