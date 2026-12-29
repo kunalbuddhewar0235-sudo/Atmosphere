@@ -1933,13 +1933,13 @@ mod copy_handle_descriptor_tests {
         };
         write_u32(&mut malformed.raw, 0, 2 | (1 << 16));
         write_u32(&mut malformed.raw, 4, object_id);
-        assert_eq!(
+        assert!(matches!(
             runtime.dispatch_cmif(
                 &mut process, 0, &malformed, &mut sync_runtime,
                 &mut gpu_memory_map, &mut maxwell,
             ),
             Err(HorizonIpcError::InvalidMessage),
-        );
+        ));
         assert_eq!(
             runtime.sessions[0].unwrap().service_for_domain_object(object_id),
             Some(IpcServiceKind::Hid),
@@ -1947,13 +1947,13 @@ mod copy_handle_descriptor_tests {
 
         malformed.raw[0..4].copy_from_slice(&2u32.to_le_bytes());
         malformed.copy_count = 1;
-        assert_eq!(
+        assert!(matches!(
             runtime.dispatch_cmif(
                 &mut process, 0, &malformed, &mut sync_runtime,
                 &mut gpu_memory_map, &mut maxwell,
             ),
             Err(HorizonIpcError::UnsupportedMessage),
-        );
+        ));
         assert_eq!(
             runtime.sessions[0].unwrap().service_for_domain_object(object_id),
             Some(IpcServiceKind::Hid),
