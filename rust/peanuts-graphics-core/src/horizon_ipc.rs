@@ -838,7 +838,9 @@ impl GuestIpcRuntime {
             .copied()
             .ok_or(HorizonIpcError::InvalidHandle)?;
         let (domain, domain_object_id, header_offset, data_payload_size) = if session.domain {
-            if request.raw_len < DOMAIN_HEADER_SIZE + CMIF_HEADER_SIZE {
+            // The domain header is independently valid for CloseObject. Unlike
+            // SendMessage, a close carries no nested 0x10-byte CMIF header.
+            if request.raw_len < DOMAIN_HEADER_SIZE {
                 return Err(HorizonIpcError::InvalidMessage);
             }
             let domain_word = read_u32(&request.raw, 0).ok_or(HorizonIpcError::InvalidMessage)?;
@@ -846,14 +848,15 @@ impl GuestIpcRuntime {
             let input_object_count = ((domain_word >> 8) & 0xFF) as usize;
             let payload_size = ((domain_word >> 16) & 0xFFFF) as usize;
             let object_id = read_u32(&request.raw, 4).ok_or(HorizonIpcError::InvalidMessage)?;
-            if input_object_count != 0 {
-                return Err(HorizonIpcError::UnsupportedMessage);
-            }
+
             if domain_command == 2 {
-                if object_id == 1 {
+                if object_id == 1 || input_object_count != 0
+                    || payload_size != 0 || request.raw_len != DOMAIN_HEADER_SIZE
+                {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
-                if request.pointer_count != 0 || request.send_count != 0
+                if request.has_pid || request.copy_count != 0 || request.move_count != 0
+                    || request.pointer_count != 0 || request.send_count != 0
                     || request.receive_count != 0
                 {
                     return Err(HorizonIpcError::UnsupportedMessage);
@@ -869,7 +872,14 @@ impl GuestIpcRuntime {
                 reply.raw_len = 8;
                 return Ok(reply);
             }
-            if domain_command != 1 || payload_size < CMIF_HEADER_SIZE
+
+            if domain_command != 1 {
+                return Err(HorizonIpcError::InvalidMessage);
+            }
+            if input_object_count != 0 {
+                return Err(HorizonIpcError::UnsupportedMessage);
+            }
+            if payload_size < CMIF_HEADER_SIZE
                 || DOMAIN_HEADER_SIZE.checked_add(payload_size)
                     .map_or(true, |end| end > request.raw_len)
             {
@@ -1840,6 +1850,114 @@ mod copy_handle_descriptor_tests {
         assert_eq!(body_len, 8);
         assert_eq!(read_u32(&body, 0), Some(0));
         assert_eq!(read_u32(&body, 4), Some(NvDrvError::Unsupported.result() as u32));
+    }
+
+    #[test]
+    fn domain_close_object_accepts_compact_header_and_releases_only_target() {
+        let mut runtime = GuestIpcRuntime::new();
+        runtime.sessions[0] = Some(IpcSession::new(1, IpcServiceKind::Sm));
+        let object_id = {
+            let session = runtime.sessions[0].as_mut().unwrap();
+            session.domain = true;
+            session.add_domain_object(IpcServiceKind::Hid).unwrap()
+        };
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: DOMAIN_HEADER_SIZE,
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        write_u32(&mut request.raw, 0, 2);
+        write_u32(&mut request.raw, 4, object_id);
+
+        let mut process = GuestProcessSession::new();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+
+        let reply = runtime.dispatch_cmif(
+            &mut process,
+            0,
+            &request,
+            &mut sync_runtime,
+            &mut gpu_memory_map,
+            &mut maxwell,
+        ).unwrap();
+
+        assert_eq!(reply.raw_len, 8);
+        assert_eq!(runtime.sessions[0].unwrap().service_for_domain_object(object_id), None);
+        assert!(runtime.sessions[0].unwrap().domain);
+        assert_eq!(runtime.sessions[0].unwrap().service, IpcServiceKind::Sm);
+    }
+
+    #[test]
+    fn domain_close_object_rejects_non_compact_or_handle_bearing_requests() {
+        let mut runtime = GuestIpcRuntime::new();
+        runtime.sessions[0] = Some(IpcSession::new(1, IpcServiceKind::Sm));
+        let object_id = {
+            let session = runtime.sessions[0].as_mut().unwrap();
+            session.domain = true;
+            session.add_domain_object(IpcServiceKind::Hid).unwrap()
+        };
+        let mut process = GuestProcessSession::new();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+
+        let mut malformed = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: DOMAIN_HEADER_SIZE,
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        write_u32(&mut malformed.raw, 0, 2 | (1 << 16));
+        write_u32(&mut malformed.raw, 4, object_id);
+        assert_eq!(
+            runtime.dispatch_cmif(
+                &mut process, 0, &malformed, &mut sync_runtime,
+                &mut gpu_memory_map, &mut maxwell,
+            ),
+            Err(HorizonIpcError::InvalidMessage),
+        );
+        assert_eq!(
+            runtime.sessions[0].unwrap().service_for_domain_object(object_id),
+            Some(IpcServiceKind::Hid),
+        );
+
+        malformed.raw[0..4].copy_from_slice(&2u32.to_le_bytes());
+        malformed.copy_count = 1;
+        assert_eq!(
+            runtime.dispatch_cmif(
+                &mut process, 0, &malformed, &mut sync_runtime,
+                &mut gpu_memory_map, &mut maxwell,
+            ),
+            Err(HorizonIpcError::UnsupportedMessage),
+        );
+        assert_eq!(
+            runtime.sessions[0].unwrap().service_for_domain_object(object_id),
+            Some(IpcServiceKind::Hid),
+        );
     }
 
     fn memory_write_bad_path(process: &mut GuestProcessSession, address: u64, bytes: &[u8]) {
