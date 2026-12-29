@@ -1429,6 +1429,58 @@ mod tests {
     }
 
     #[test]
+    fn transferred_event_handles_share_signal_state_across_process_runtimes() {
+        let mut sender = ready_process_with_thread();
+        let mut receiver = ready_process_with_thread();
+        let mut sender_sync = GuestSyncRuntime::new();
+        let mut receiver_sync = GuestSyncRuntime::new();
+        let (write, read) = sender_sync.create_event_pair(&mut sender, false).unwrap();
+
+        let transfer = sender_sync.export_event_handle(&sender, read).unwrap();
+        let transferred_object_id = transfer.object_id;
+        let imported = receiver_sync.import_event_handles(
+            &mut receiver,
+            &[transfer],
+        ).unwrap();
+        let imported_read = imported[0];
+        assert_eq!(
+            receiver.handle_object(imported_read).unwrap(),
+            GuestHandleObject::Event { object_id: transferred_object_id },
+        );
+
+        let (other_write, _) = receiver_sync.create_event_pair(&mut receiver, false).unwrap();
+        assert_ne!(
+            receiver.handle_object(other_write).unwrap(),
+            GuestHandleObject::Event { object_id: transferred_object_id },
+            "event IDs must not collide across independent process runtimes",
+        );
+
+        write_wait_handle(&mut receiver, imported_read);
+        let mut wait = wait_context(1, -1);
+        let blocked = receiver_sync.dispatch_event_svc(
+            &mut receiver,
+            HorizonSyncSvcId::WaitSynchronization as u32,
+            &mut wait,
+        ).unwrap();
+        assert_eq!(blocked.disposition, GuestSvcDisposition::Blocked);
+        assert_eq!(receiver_sync.pending_wait_count(), 1);
+
+        assert_eq!(
+            sender_sync.signal_event(&sender, write),
+            GuestSyncSvcResult::Success,
+        );
+        assert_eq!(
+            receiver_sync.is_signaled(&receiver, imported_read),
+            Ok(true),
+        );
+        receiver_sync.poll_signaled_event_waiters(&receiver);
+        assert_eq!(receiver_sync.pending_wait_count(), 0);
+        let completion = receiver_sync.peek_completion().unwrap();
+        assert_eq!(completion.result, GuestSyncSvcResult::Success);
+        assert_eq!(completion.index, 0);
+    }
+
+    #[test]
     fn wait_synchronization_returns_immediately_for_signaled_event() {
         let mut process = ready_process_with_thread();
         let mut runtime = GuestSyncRuntime::new();
