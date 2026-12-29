@@ -2259,7 +2259,8 @@ impl NvDrvManager {
         let map_err = |err: NvHostSyncpointError| match err {
             NvHostSyncpointError::InvalidSyncpointId => NvDrvError::InvalidArgument,
             NvHostSyncpointError::LimitExceeded => NvDrvError::AllocationFailure,
-            NvHostSyncpointError::Busy | NvHostSyncpointError::Timeout => NvDrvError::Busy,
+            NvHostSyncpointError::Busy => NvDrvError::Busy,
+            NvHostSyncpointError::Timeout => NvDrvError::Timeout,
             NvHostSyncpointError::SubmissionNotFound => NvDrvError::InvalidState,
         };
         match command {
