@@ -10150,6 +10150,68 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_gpu_characteristics_ioctl_stages_176_bytes_through_hipc() {
+        const PROCESS_ID: u64 = 0xA4F3;
+        const INPUT_ADDRESS: u64 = 0x92_000;
+        const OUTPUT_ADDRESS: u64 = 0x93_000;
+        const CHARACTERISTICS_SIZE: usize = 0xA0;
+        const IOCTL_SIZE: usize = 16 + CHARACTERISTICS_SIZE;
+
+        let mut process = process_with_ipc_thread(PROCESS_ID);
+        process.address_space_mut().unwrap()
+            .map(INPUT_ADDRESS, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        process.address_space_mut().unwrap()
+            .map(OUTPUT_ADDRESS, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let fd = runtime.nvdrv.open(NvDrvDevice::NvHostCtrlGpu).unwrap();
+        let mut input = vec![0u8; IOCTL_SIZE];
+        write_u64(&mut input, 0, CHARACTERISTICS_SIZE as u64);
+        write_u64(&mut input, 8, 1);
+        process.address_space_mut().unwrap().write(INPUT_ADDRESS, &input).unwrap();
+
+        let mut payload = [0u8; 12];
+        write_u32(&mut payload, 0, fd);
+        write_u32(
+            &mut payload, 4,
+            crate::nvdrv::NVHOST_CTRL_GPU_GET_CHARACTERISTICS,
+        );
+        write_u16(&mut payload, 8, IOCTL_SIZE as u16);
+        let request = cmif_request(1, &payload);
+        let mut request = request;
+        request.pointer_count = 1;
+        request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: INPUT_ADDRESS, size: IOCTL_SIZE as u64,
+        };
+        request.send_count = 1;
+        request.receive_count = 1;
+        request.receive_static_count = 1;
+        request.receive_static_mode = 3;
+        request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: OUTPUT_ADDRESS, size: IOCTL_SIZE as u64,
+        };
+
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &request, 1, &payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        let mut output = vec![0u8; IOCTL_SIZE];
+        process.address_space().unwrap().read(OUTPUT_ADDRESS, &mut output).unwrap();
+        assert_eq!(read_u64(&output, 0), Ok(CHARACTERISTICS_SIZE as u64));
+        assert_eq!(read_u32(&output, 16), Ok(0x120));
+        assert_eq!(read_u32(&output, 20), Ok(0x0B));
+        assert_eq!(read_u64(&output, 160), Ok(0x6230326D67));
+    }
+
+    #[test]
     fn nvhost_ctrl_user_event_query_handle_tracks_signal_and_kill_ioctls() {
         const PROCESS_ID: u64 = 0xA4F2;
         const INPUT_ADDRESS: u64 = 0x90_000;
