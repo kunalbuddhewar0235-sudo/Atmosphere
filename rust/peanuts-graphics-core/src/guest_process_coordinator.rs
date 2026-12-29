@@ -1352,7 +1352,8 @@ impl GuestProcessSessionCoordinator {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        record.ipc_runtime.nvdrv_complete_gpu_submission(submission_id)
+        let ManagedGuestProcess { session, sync_runtime, ipc_runtime, .. } = record;
+        ipc_runtime.nvdrv_complete_gpu_submission(session, sync_runtime, submission_id)
             .map_err(|_| GuestProcessCoordinatorError::NvDrv(crate::nvdrv::NvDrvError::InvalidState))
     }
 
