@@ -487,6 +487,33 @@ impl GuestProcessSession {
             .map_err(GuestProcessError::Handle)
     }
 
+    /// Insert a wait-only thread capability imported from another process.
+    /// The process generation and thread incarnation prevent recycled IDs from
+    /// satisfying a wait for the original remote thread.
+    pub fn insert_thread_wait_handle_identity(
+        &mut self,
+        process_id: u64,
+        process_generation: u64,
+        thread_id: u64,
+        thread_incarnation: u64,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        if process_id == 0 || process_generation == 0 {
+            return Err(GuestProcessError::InvalidProcessId);
+        }
+        if thread_id == 0 || thread_incarnation == 0 {
+            return Err(GuestProcessError::ThreadNotFound);
+        }
+        self.handles.insert(GuestHandleObject::ThreadWait {
+            process_id,
+            process_generation,
+            thread_id,
+            thread_incarnation,
+        }).map_err(GuestProcessError::Handle)
+    }
+
     /// Register the process object for the currently bound process generation.
     pub fn register_process_handle(&mut self) -> Result<GuestHandle, GuestProcessError> {
         if self.state != GuestProcessState::Ready {
