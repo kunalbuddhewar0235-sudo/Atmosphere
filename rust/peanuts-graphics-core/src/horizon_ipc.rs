@@ -9,8 +9,9 @@
 //! the same memory/GPU command-state backend as Android's NativeActivity API.
 //!
 //! Exchange descriptors are decoded and used for NvDrv Ioctl input/output.
-//! Async IPC, domain input-object transfer, receive-list descriptors, Ioctl3,
-//! and unsupported NvDrv device ioctls remain explicitly unsupported.
+//! Receive-static-list descriptors are parsed and range-validated; response-side
+//! pointer copy-back is not yet implemented. Async IPC, domain input-object
+//! transfer, Ioctl3, and unsupported NvDrv device ioctls remain unsupported.
 //! Transfer-memory SVC 0x51/0x52 aliases are backed by shared Rust-owned pages.
 
 use crate::guest_handles::GuestHandleObject;
@@ -56,6 +57,7 @@ const MAXIMUM_SESSIONS: usize = 16;
 const MAXIMUM_DOMAIN_OBJECTS: usize = 8;
 const MAXIMUM_POINTER_BUFFERS: usize = 4;
 const MAXIMUM_MAPPED_BUFFERS: usize = 4;
+const MAXIMUM_RECEIVE_STATIC_BUFFERS: usize = 13;
 const MAXIMUM_COPY_HANDLES: usize = 4;
 const MAXIMUM_MOVE_HANDLES: usize = 4;
 const MAXIMUM_SUPPORTED_NPAD_IDS: usize = 9;
@@ -179,6 +181,12 @@ struct GuestIpcMappedBuffer {
     size: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct GuestIpcReceiveStatic {
+    address: u64,
+    size: u64,
+}
+
 #[derive(Clone, Copy)]
 struct ParsedHipcMessage {
     message_type: u16,
@@ -197,6 +205,9 @@ struct ParsedHipcMessage {
     receive_count: usize,
     exchange_buffers: [GuestIpcMappedBuffer; MAXIMUM_MAPPED_BUFFERS],
     exchange_count: usize,
+    receive_static_mode: u8,
+    receive_static_buffers: [GuestIpcReceiveStatic; MAXIMUM_RECEIVE_STATIC_BUFFERS],
+    receive_static_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -750,12 +761,15 @@ impl GuestIpcRuntime {
             Some(request) => request,
             None => return GuestSyncSvcResult::InvalidState as u32,
         };
+        if validate_receive_static_buffers(process, &request).is_err() {
+            return GuestSyncSvcResult::InvalidPointer as u32;
+        }
         if request.message_type == HIPC_CMIF_CLOSE_SESSION
             || request.message_type == HIPC_TIPC_CLOSE
         {
             if request.pointer_count != 0 || request.send_count != 0
                 || request.receive_count != 0 || request.exchange_count != 0
-                || request.copy_count != 0
+                || request.receive_static_mode != 0 || request.copy_count != 0
                 || request.move_count != 0 || request.raw_len != 0
             {
                 return GuestSyncSvcResult::InvalidState as u32;
@@ -770,7 +784,7 @@ impl GuestIpcRuntime {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
                 if request.pointer_count != 0 || request.send_count != 0
                     || request.receive_count != 0 || request.exchange_count != 0
-                    || request.copy_count != 0
+                    || request.receive_static_mode != 0 || request.copy_count != 0
                     || request.move_count != 0
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
@@ -824,7 +838,7 @@ impl GuestIpcRuntime {
         }
         if request.pointer_count != 0 || request.send_count != 0
             || request.receive_count != 0 || request.exchange_count != 0
-            || request.copy_count != 0
+            || request.receive_static_mode != 0 || request.copy_count != 0
             || request.move_count != 0
         {
             return Err(HorizonIpcError::UnsupportedMessage);
@@ -965,6 +979,7 @@ impl GuestIpcRuntime {
                 }
                 if request.pointer_count != 0 || request.send_count != 0
                     || request.receive_count != 0 || request.exchange_count != 0
+                    || request.receive_static_mode != 0
                 {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
@@ -1420,6 +1435,7 @@ impl GuestIpcRuntime {
                 if request.copy_count != 2 || request.move_count != 0 || request.has_pid
                     || request.pointer_count != 0 || request.send_count != 0
                     || request.receive_count != 0 || request.exchange_count != 0
+                    || request.receive_static_mode != 0
                 {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
@@ -1622,6 +1638,7 @@ impl GuestIpcRuntime {
         MAXIMUM_SESSIONS == 16
             && MAXIMUM_DOMAIN_OBJECTS == 8
             && MAXIMUM_MAPPED_BUFFERS == 4
+            && MAXIMUM_RECEIVE_STATIC_BUFFERS == 13
             && HIPC_MESSAGE_SIZE == 0x100
             && CMIF_HEADER_SIZE == 0x10
             && DOMAIN_HEADER_SIZE == 0x10
@@ -1672,7 +1689,6 @@ fn parse_hipc_request(
         || send_count > MAXIMUM_MAPPED_BUFFERS
         || receive_count > MAXIMUM_MAPPED_BUFFERS
         || exchange_count > MAXIMUM_MAPPED_BUFFERS
-        || receive_static_mode != 0
         || (word1 & 0x7FFF_C000) != 0
     {
         return None;
@@ -1748,6 +1764,34 @@ fn parse_hipc_request(
         return None;
     }
 
+    // ReceiveListData follows the complete raw-data word area. Mode 1 is
+    // inline, mode 2 is automatic (one physical entry), and modes 3..15
+    // encode the explicit entry count as (mode - 2).
+    let receive_static_count = match receive_static_mode {
+        0 | 1 => 0,
+        2 => 1,
+        mode => mode.checked_sub(2)?,
+    };
+    if receive_static_count > MAXIMUM_RECEIVE_STATIC_BUFFERS {
+        return None;
+    }
+    let raw_end = cursor.checked_add(raw_total)?;
+    if raw_end > HIPC_MESSAGE_SIZE {
+        return None;
+    }
+    let mut receive_static_buffers =
+        [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS];
+    for (index, buffer) in receive_static_buffers.iter_mut()
+        .take(receive_static_count).enumerate()
+    {
+        let descriptor_offset = raw_end.checked_add(index.checked_mul(8)?)?;
+        *buffer = parse_hipc_receive_static(bytes, descriptor_offset)?;
+    }
+    let receive_static_end = raw_end.checked_add(receive_static_count.checked_mul(8)?)?;
+    if receive_static_end > HIPC_MESSAGE_SIZE {
+        return None;
+    }
+
     // CMIF aligns its serialized data start to 16 bytes. TIPC uses the
     // HIPC data-word area directly, without the CMIF alignment prefix.
     // Close requests may carry no data words at all.
@@ -1786,6 +1830,9 @@ fn parse_hipc_request(
         receive_count,
         exchange_buffers,
         exchange_count,
+        receive_static_mode: receive_static_mode as u8,
+        receive_static_buffers,
+        receive_static_count,
     })
 }
 
@@ -1811,6 +1858,72 @@ mod copy_handle_descriptor_tests {
         assert_eq!(parsed.move_count, 0);
         assert_eq!(read_u32(&parsed.raw, 0), Some(CMIF_SFCI));
         assert_eq!(read_u32(&parsed.raw, 8), Some(3));
+    }
+
+    #[test]
+    fn parser_decodes_auto_receive_static_as_one_entry_after_raw_data() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut bytes, 4, (2 << 10) | 4); // Auto mode, 16 raw bytes.
+        write_u32(&mut bytes, 24, 0x50_000); // Receive-list address after raw words.
+        write_u32(&mut bytes, 28, 0x40 << 16); // Size 0x40, no high address bits.
+
+        let parsed = parse_hipc_request(0x1000, &bytes)
+            .expect("auto receive-static mode has one physical entry");
+        assert_eq!(parsed.receive_static_mode, 2);
+        assert_eq!(parsed.receive_static_count, 1);
+        assert_eq!(parsed.receive_static_buffers[0].address, 0x50_000);
+        assert_eq!(parsed.receive_static_buffers[0].size, 0x40);
+    }
+
+    #[test]
+    fn parser_decodes_explicit_receive_static_count_from_mode() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut bytes, 4, 4 << 10); // Mode 4 encodes two entries.
+        write_u32(&mut bytes, 8, 0x60_000);
+        write_u32(&mut bytes, 12, 0x20 << 16);
+        write_u32(&mut bytes, 16, 0x70_000);
+        write_u32(&mut bytes, 20, 0x30 << 16);
+
+        let parsed = parse_hipc_request(0x1000, &bytes)
+            .expect("mode 4 encodes two receive-static entries");
+        assert_eq!(parsed.receive_static_mode, 4);
+        assert_eq!(parsed.receive_static_count, 2);
+        assert_eq!(parsed.receive_static_buffers[0].address, 0x60_000);
+        assert_eq!(parsed.receive_static_buffers[0].size, 0x20);
+        assert_eq!(parsed.receive_static_buffers[1].address, 0x70_000);
+        assert_eq!(parsed.receive_static_buffers[1].size, 0x30);
+    }
+
+    #[test]
+    fn parser_preserves_inline_receive_static_mode_without_list_entries() {
+        let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut bytes, 4, (1 << 10) | 4);
+        write_u32(&mut bytes, 16, CMIF_SFCI);
+
+        let parsed = parse_hipc_request(0x1000, &bytes)
+            .expect("inline receive-static mode has no descriptor array");
+        assert_eq!(parsed.receive_static_mode, 1);
+        assert_eq!(parsed.receive_static_count, 0);
+        assert_eq!(parsed.raw_len, 8);
+        assert_eq!(read_u32(&parsed.raw, 0), Some(CMIF_SFCI));
+    }
+
+    #[test]
+    fn parser_rejects_receive_static_reserved_bits_and_truncated_entries() {
+        let mut reserved = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut reserved, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut reserved, 4, 3 << 10); // One explicit entry.
+        write_u32(&mut reserved, 8, 0x50_000);
+        write_u32(&mut reserved, 12, 0x1_0000 | (1 << 7));
+        assert!(parse_hipc_request(0x1000, &reserved).is_none());
+
+        let mut truncated = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut truncated, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut truncated, 4, (3 << 10) | 0x3E);
+        assert!(parse_hipc_request(0x1000, &truncated).is_none());
     }
 
     #[test]
@@ -1899,6 +2012,9 @@ mod copy_handle_descriptor_tests {
             receive_count: 0,
             exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             exchange_count: 0,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
         };
         request.raw[..8].copy_from_slice(b"hid\0\0\0\0\0");
 
@@ -1927,6 +2043,50 @@ mod copy_handle_descriptor_tests {
             .expect("TIPC command data is placed immediately after the HIPC header");
         assert_eq!(parsed.raw_len, 8);
         assert_eq!(&parsed.raw[..8], b"hid\0\0\0\0\0");
+    }
+
+    #[test]
+    fn receive_static_buffers_require_a_writable_guest_range() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        memory.map(0x50_000, PAGE_SIZE, Permissions::READ, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+
+        let mut request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: 0,
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
+            receive_static_mode: 3,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 1,
+        };
+        request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: 0x40_000,
+            size: 0x100,
+        };
+        assert!(validate_receive_static_buffers(&process, &request).is_ok());
+
+        request.receive_static_buffers[0].address = 0x50_000;
+        assert!(matches!(
+            validate_receive_static_buffers(&process, &request),
+            Err(HorizonIpcError::InvalidPointer),
+        ));
     }
 
     #[test]
@@ -1961,6 +2121,9 @@ mod copy_handle_descriptor_tests {
             receive_count: 0,
             exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             exchange_count: 1,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
         };
         request.exchange_buffers[0] = GuestIpcMappedBuffer {
             address: 0x40_000,
@@ -2056,6 +2219,9 @@ mod copy_handle_descriptor_tests {
             receive_count: 0,
             exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             exchange_count: 0,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
         };
 
         let reply = runtime.dispatch_tipc(&mut process, session_index, &request).unwrap();
@@ -2117,6 +2283,9 @@ mod copy_handle_descriptor_tests {
             receive_count: 0,
             exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             exchange_count: 0,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
         };
         let mut runtime = GuestIpcRuntime::new();
         let mut gpu_memory_map = GuestGpuMemoryMap::new();
@@ -2186,6 +2355,9 @@ mod copy_handle_descriptor_tests {
             receive_count: 0,
             exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
             exchange_count: 0,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
         };
         request.pointer_buffers[0] = GuestIpcPointerBuffer {
             index: 0,
@@ -2266,6 +2438,45 @@ fn parse_hipc_mapped_buffer(
         return None;
     }
     Some(GuestIpcMappedBuffer { address, size })
+}
+
+fn parse_hipc_receive_static(
+    bytes: &[u8; HIPC_MESSAGE_SIZE],
+    offset: usize,
+) -> Option<GuestIpcReceiveStatic> {
+    let address_low = u64::from(read_u32(bytes, offset)?);
+    let descriptor = read_u32(bytes, offset.checked_add(4)?)?;
+    // ReceiveListData: address[32:38] in bits[0:6], bits[7:15]
+    // reserved, and a 16-bit size in bits[16:31].
+    if descriptor & 0x0000_FF80 != 0 {
+        return None;
+    }
+    let address = address_low | (u64::from(descriptor & 0x7F) << 32);
+    let size = u64::from(descriptor >> 16);
+    if (address == 0) != (size == 0) || address.checked_add(size).is_none() {
+        return None;
+    }
+    Some(GuestIpcReceiveStatic { address, size })
+}
+
+fn validate_receive_static_buffers(
+    process: &GuestProcessSession,
+    request: &ParsedHipcMessage,
+) -> Result<(), HorizonIpcError> {
+    if request.receive_static_count == 0 {
+        return Ok(());
+    }
+    let memory = process.address_space().ok_or(HorizonIpcError::InvalidState)?;
+    for buffer in request.receive_static_buffers.iter().take(request.receive_static_count) {
+        if buffer.size == 0 {
+            continue;
+        }
+        let length = usize::try_from(buffer.size).map_err(|_| HorizonIpcError::InvalidPointer)?;
+        if buffer.address == 0 || !memory.validate_write(buffer.address, length) {
+            return Err(HorizonIpcError::InvalidPointer);
+        }
+    }
+    Ok(())
 }
 
 fn read_guest_mapped_buffer(
