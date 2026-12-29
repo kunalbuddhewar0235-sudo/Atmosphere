@@ -5623,7 +5623,10 @@ impl GuestIpcRuntime {
         sync_runtime: &mut GuestSyncRuntime,
         fd: u32,
     ) {
-        if self.nvdrv.device_for_fd(fd) != Some(NvDrvDevice::NvHostGpu) {
+        if self.nvdrv.device_for_fd(fd) != Some(NvDrvDevice::NvHostGpu)
+            || self.nvdrv.nvhost_gpu_error_notifier_enabled(fd) != Some(true)
+            || self.nvdrv.nvhost_gpu_event_id_enabled(fd, 3) != Some(true)
+        {
             return;
         }
         let nvdrv = &self.nvdrv;
@@ -5635,6 +5638,27 @@ impl GuestIpcRuntime {
                 )
         }) {
             let _ = sync_runtime.signal_event(process, event.write_handle);
+        }
+    }
+
+    fn clear_nvdrv_gpu_error_events(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+        fd: u32,
+    ) {
+        if self.nvdrv.device_for_fd(fd) != Some(NvDrvDevice::NvHostGpu) {
+            return;
+        }
+        let nvdrv = &self.nvdrv;
+        for event in self.nvdrv_events.iter().filter(|event| {
+            event.kind == NvDrvEventKind::GpuErrorNotifier
+                && (
+                    event.fd == fd
+                    || nvdrv.device_for_fd(event.fd) == Some(NvDrvDevice::NvHostCtrlGpu)
+                )
+        }) {
+            let _ = sync_runtime.clear_event(process, event.write_handle);
         }
     }
 
@@ -5740,6 +5764,19 @@ impl GuestIpcRuntime {
                     self.nvdrv.ioctl(fd, command, &input, &mut memory)
                 };
                 if reply.result == NvResultCode::Success
+                    && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostGpu)
+                    && command == crate::nvdrv::NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL
+                    && read_u32(&input, 0) == Ok(2)
+                    && read_u32(&input, 4) == Ok(3)
+                {
+                    self.clear_nvdrv_gpu_error_events(process, sync_runtime, fd);
+                } else if reply.result == NvResultCode::Success
+                    && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostGpu)
+                    && command == crate::nvdrv::NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER
+                    && read_u32(&input, 16) == Ok(0)
+                {
+                    self.clear_nvdrv_gpu_error_events(process, sync_runtime, fd);
+                } else if reply.result == NvResultCode::Success
                     && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostCtrl)
                     && (
                         command == crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_SYNCPT_INCR
