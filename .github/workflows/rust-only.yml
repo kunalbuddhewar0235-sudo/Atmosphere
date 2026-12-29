@@ -70,44 +70,95 @@ jobs:
         env:
           CARGO_NDK_PLATFORM: "26"
         run: cargo ndk -t arm64-v8a build --package peanuts-android-shell --release
-      - name: Install Rust-only APK packager
-        run: cargo install cargo-apk2 --version 1.7.0 --locked
-      - name: Package Rust NativeActivity APK
-        working-directory: rust/peanuts-android-shell
-        run: cargo apk2 build --target aarch64-linux-android --lib
-      - name: Verify APK contains only the Rust ARM64 application library
+      - name: Package APK directly as NativeActivity without JVM code
+        shell: bash
+        env:
+          ANDROID_MIN_SDK: "26"
+          ANDROID_TARGET_SDK: "35"
+          ANDROID_BUILD_TOOLS: "35.0.0"
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$SDK_ROOT" ]]; then
+            echo "Android SDK path is not configured."
+            exit 1
+          fi
+          TOOLS="$SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS"
+          PLATFORM="$SDK_ROOT/platforms/android-$ANDROID_TARGET_SDK/android.jar"
+          WORK="$RUNNER_TEMP/peanuts-rust-apk"
+          APK="$WORK/peanuts-atmosphere-rust-only.apk"
+          mkdir -p "$WORK/staging/lib/arm64-v8a"
+          test -x "$TOOLS/aapt2"
+          test -x "$TOOLS/zipalign"
+          test -x "$TOOLS/apksigner"
+          test -f "$PLATFORM"
+          test -f target/aarch64-linux-android/release/libpeanuts_android_shell.so
+          cp target/aarch64-linux-android/release/libpeanuts_android_shell.so "$WORK/staging/lib/arm64-v8a/"
+          "$TOOLS/aapt2" link \
+            -o "$WORK/unsigned.apk" \
+            -I "$PLATFORM" \
+            --manifest android/AndroidManifest.xml \
+            --min-sdk-version "$ANDROID_MIN_SDK" \
+            --target-sdk-version "$ANDROID_TARGET_SDK" \
+            --version-code 1 \
+            --version-name "0.1.0-rust-beta"
+          (
+            cd "$WORK/staging"
+            zip -q -X -r "$WORK/unsigned.apk" lib
+          )
+          "$TOOLS/zipalign" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
+          KEYSTORE="$WORK/debug.keystore"
+          keytool -genkeypair -noprompt \
+            -keystore "$KEYSTORE" \
+            -storepass android \
+            -keypass android \
+            -alias androiddebugkey \
+            -dname "CN=Android Debug,O=Android,C=US" \
+            -keyalg RSA -keysize 2048 -validity 10000
+          "$TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$APK" "$WORK/aligned.apk"
+          echo "RUST_ONLY_APK=$APK" >> "$GITHUB_ENV"
+      - name: Verify APK contains only Rust NativeActivity code
         shell: bash
         run: |
           set -euo pipefail
-          APK="$(find target/debug/apk -maxdepth 1 -type f -name '*.apk' -print -quit)"
-          test -n "$APK"
+          APK="$RUST_ONLY_APK"
+          test -f "$APK"
           python3 - "$APK" <<'PY'
           import sys
           import zipfile
 
           apk = sys.argv[1]
+          expected = "lib/arm64-v8a/libpeanuts_android_shell.so"
           with zipfile.ZipFile(apk) as archive:
               names = archive.namelist()
               dex = [name for name in names if name.endswith(".dex")]
               jvm = [name for name in names if name.endswith((".class", ".jar"))]
-              expected = "lib/arm64-v8a/libpeanuts_android_shell.so"
+              native = [name for name in names if name.startswith("lib/") and name.endswith(".so")]
               if dex or jvm:
-                  raise SystemExit(f"JVM payload found: {dex + jvm}")
+                  raise SystemExit(f"JVM payload is forbidden: {dex + jvm}")
               if expected not in names:
                   raise SystemExit(f"Missing Rust NativeActivity library: {expected}")
               if "AndroidManifest.xml" not in names:
                   raise SystemExit("APK AndroidManifest.xml is missing")
-              native = [name for name in names if name.startswith("lib/") and name.endswith(".so")]
-              unexpected = [name for name in native if name != expected]
-              if unexpected:
-                  raise SystemExit(f"Unexpected native libraries: {unexpected}")
+              if native != [expected]:
+                  raise SystemExit(f"Unexpected native libraries: {native}")
+              if archive.testzip() is not None:
+                  raise SystemExit("APK archive CRC check failed")
               print(f"Verified Rust-only ARM64 APK: {apk}")
               print(f"Native libraries: {native}")
           PY
-          apksigner verify --verbose "$APK"
+          TOOLS="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/35.0.0"
+          "$TOOLS/zipalign" -c -v 4 "$APK"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$TOOLS/aapt2" dump badging "$APK"
       - name: Upload verified Rust-only APK
         uses: actions/upload-artifact@v4
         with:
           name: peanuts-atmosphere-rust-beta-arm64
-          path: target/debug/apk/*.apk
+          path: ${{ env.RUST_ONLY_APK }}
           if-no-files-found: error

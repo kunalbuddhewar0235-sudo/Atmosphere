@@ -14,34 +14,3 @@ peanuts-graphics-core = { path = "../peanuts-graphics-core" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "=0.6.2", default-features = false, features = ["native-activity"] }
-
-[package.metadata.android]
-package = "com.peanuts.atmosphere"
-apk_name = "peanuts-atmosphere"
-build_targets = ["aarch64-linux-android"]
-use_aapt2 = true
-
-[package.metadata.android.sdk]
-min_sdk_version = 26
-target_sdk_version = 35
-
-[package.metadata.android.application]
-label = "Peanuts Atmosphere"
-debuggable = true
-theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
-
-[[package.metadata.android.application.activity]]
-name = "android.app.NativeActivity"
-label = "Peanuts Atmosphere"
-orientation = "landscape"
-launch_mode = "singleTop"
-config_changes = "orientation|keyboardHidden|screenSize"
-exported = true
-
-[[package.metadata.android.application.activity.meta_data]]
-name = "android.app.lib_name"
-value = "peanuts_android_shell"
-
-[[package.metadata.android.application.activity.intent_filter]]
-actions = ["android.intent.action.MAIN"]
-categories = ["android.intent.category.LAUNCHER"]
