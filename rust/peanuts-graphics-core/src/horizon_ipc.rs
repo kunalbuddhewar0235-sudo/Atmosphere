@@ -10131,6 +10131,123 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
+    fn nvhost_ctrl_user_event_query_handle_tracks_signal_and_kill_ioctls() {
+        const PROCESS_ID: u64 = 0xA4F2;
+        const INPUT_ADDRESS: u64 = 0x90_000;
+        const OUTPUT_ADDRESS: u64 = 0x91_000;
+        const EVENT_ID: u32 = 9;
+
+        let mut process = process_with_ipc_thread(PROCESS_ID);
+        process.address_space_mut().unwrap()
+            .map(INPUT_ADDRESS, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        process.address_space_mut().unwrap()
+            .map(OUTPUT_ADDRESS, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let ctrl_fd = runtime.nvdrv.open(NvDrvDevice::NvHostCtrl).unwrap();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+
+        // Register the user event through the real CMIF Ioctl path.
+        process.address_space_mut().unwrap()
+            .write(INPUT_ADDRESS, &EVENT_ID.to_le_bytes()).unwrap();
+        let mut register_payload = [0u8; 12];
+        write_u32(&mut register_payload, 0, ctrl_fd);
+        write_u32(
+            &mut register_payload, 4,
+            crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_REGISTER,
+        );
+        write_u16(&mut register_payload, 8, 4);
+        let mut register_request = cmif_request(1, &register_payload);
+        register_request.pointer_count = 1;
+        register_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: INPUT_ADDRESS, size: 4,
+        };
+        register_request.send_count = 1;
+        register_request.receive_count = 1;
+        register_request.receive_static_count = 1;
+        register_request.receive_static_mode = 3;
+        register_request.receive_static_buffers[0] = GuestIpcReceiveStatic {
+            address: OUTPUT_ADDRESS, size: 4,
+        };
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &register_request, 1, &register_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert_eq!(runtime.nvdrv.ctrl_user_event_state(ctrl_fd, EVENT_ID), Some(false));
+
+        // QueryEvent returns a receiver-local kernel event representing that
+        // exact registered user-event slot.
+        let mut query_payload = [0u8; 8];
+        write_u32(&mut query_payload, 0, ctrl_fd);
+        write_u32(&mut query_payload, 4, EVENT_ID);
+        let query_request = cmif_request(4, &query_payload);
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &query_request, 4, &query_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        let returned = output_handle.take().unwrap();
+        assert!(returned.1);
+        let event_handle = returned.0;
+        assert!(!sync_runtime.export_event_handle(&process, event_handle)
+            .unwrap().signaled.load(Ordering::Acquire));
+
+        // EVENT_SIGNAL must update both the NvDrv slot and the QueryEvent
+        // kernel handle, through the same CMIF Ioctl path used by guest code.
+        let mut signal_payload = register_payload;
+        write_u32(
+            &mut signal_payload, 4,
+            crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_SIGNAL,
+        );
+        let signal_request = cmif_request(1, &signal_payload);
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &signal_request, 1, &signal_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert!(sync_runtime.export_event_handle(&process, event_handle)
+            .unwrap().signaled.load(Ordering::Acquire));
+
+        // EVENT_KILL removes the slot and resets any QueryEvent alias that
+        // was created for it.
+        let mut kill_payload = [0u8; 12];
+        write_u32(&mut kill_payload, 0, ctrl_fd);
+        write_u32(
+            &mut kill_payload, 4,
+            crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_KILL,
+        );
+        write_u16(&mut kill_payload, 8, 0);
+        process.address_space_mut().unwrap()
+            .write(INPUT_ADDRESS, &(1u64 << EVENT_ID).to_le_bytes()).unwrap();
+        let mut kill_request = cmif_request(1, &kill_payload);
+        kill_request.pointer_count = 1;
+        kill_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            index: 0, address: INPUT_ADDRESS, size: 8,
+        };
+        kill_request.send_count = 1;
+        kill_request.receive_count = 1;
+        kill_request.receive_static_count = 1;
+        kill_request.receive_static_mode = 3;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &kill_request, 1, &kill_payload, &mut sync_runtime,
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+            &mut output_handle,
+        ).unwrap();
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert_eq!(runtime.nvdrv.ctrl_user_event_state(ctrl_fd, EVENT_ID), None);
+        assert!(!sync_runtime.export_event_handle(&process, event_handle)
+            .unwrap().signaled.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn server_c_descriptor_pointer_buffer_is_decoded_and_bounded() {
         const ADDRESS: u64 = 0x90_000;
         const SIZE: usize = 0x80;
