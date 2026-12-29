@@ -87,7 +87,7 @@ const MAXIMUM_RECEIVE_STATIC_BUFFERS: usize = 13;
 const MAXIMUM_COPY_HANDLES: usize = 4;
 const MAXIMUM_MOVE_HANDLES: usize = 4;
 const MAXIMUM_SUPPORTED_NPAD_IDS: usize = 9;
-const MAXIMUM_NVDRV_IOCTL_BYTES: usize = 64;
+const MAXIMUM_NVDRV_IOCTL_BYTES: usize = 256;
 const MAX_KERNEL_SHARED_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_KERNEL_SHARED_MEMORY_BYTES_TOTAL: usize = 256 * 1024 * 1024;
 const HIPC_MESSAGE_SIZE: usize = 0x100;
@@ -5680,6 +5680,7 @@ impl GuestIpcRuntime {
                     b"/dev/nvhost-as-gpu" => self.nvdrv.open(NvDrvDevice::NvHostAsGpu),
                     b"/dev/nvhost-gpu" => self.nvdrv.open(NvDrvDevice::NvHostGpu),
                     b"/dev/nvhost-ctrl" => self.nvdrv.open(NvDrvDevice::NvHostCtrl),
+                    b"/dev/nvhost-ctrl-gpu" => self.nvdrv.open(NvDrvDevice::NvHostCtrlGpu),
                     _ => Err(NvDrvError::Unsupported),
                 };
                 let (fd, nv_result) = match result {
