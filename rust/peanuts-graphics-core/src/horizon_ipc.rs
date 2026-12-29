@@ -6711,7 +6711,14 @@ mod registered_service_request_reply_tests {
             u32::from(HIPC_CMIF_RESPONSE),
         );
         assert!(client_runtime.acknowledge_ipc_completion(client_wakeup.sequence));
-        assert!(sm_service_registry_lock().messages.iter().all(Option::is_none));
+        {
+            let registry = sm_service_registry_lock();
+            assert!(
+                !registry.messages.iter().flatten()
+                    .any(|message| message.connection_id == connection_id),
+                "this test's completed IPC connection must release its message",
+            );
+        }
 
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
@@ -6758,6 +6765,12 @@ mod registered_service_request_reply_tests {
         );
         assert_eq!(get_result, RESULT_SUCCESS);
         let client_handle = client_handle.unwrap();
+        let client_session_index = client_runtime.session_index_for_handle(
+            &client_process,
+            client_handle,
+        ).unwrap();
+        let connection_id = client_runtime.sessions[client_session_index].unwrap()
+            .registered_service_connection_id.unwrap();
 
         let mut accept = svc_context(
             1,
@@ -7018,7 +7031,14 @@ mod registered_service_request_reply_tests {
             server_mapped_before_request,
             "all receiver-side IPC staging mappings must be reclaimed after the reply",
         );
-        assert!(sm_service_registry_lock().messages.iter().all(Option::is_none));
+        {
+            let registry = sm_service_registry_lock();
+            assert!(
+                !registry.messages.iter().flatten()
+                    .any(|message| message.connection_id == connection_id),
+                "this test's completed IPC connection must release its message",
+            );
+        }
 
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
@@ -7083,6 +7103,12 @@ mod registered_service_request_reply_tests {
         );
         assert_eq!(get_result, RESULT_SUCCESS);
         let client_handle = client_handle.unwrap();
+        let client_session_index = client_runtime.session_index_for_handle(
+            &client_process,
+            client_handle,
+        ).unwrap();
+        let connection_id = client_runtime.sessions[client_session_index].unwrap()
+            .registered_service_connection_id.unwrap();
 
         let accept_wakeup = owner_runtime.peek_ipc_completion(&mut owner_process).unwrap();
         assert_eq!(accept_wakeup.result, GuestSyncSvcResult::Success as u32);
@@ -7201,7 +7227,14 @@ mod registered_service_request_reply_tests {
             u32::from(HIPC_CMIF_RESPONSE),
         );
         assert!(client_runtime.acknowledge_ipc_completion(client_wakeup.sequence));
-        assert!(sm_service_registry_lock().messages.iter().all(Option::is_none));
+        {
+            let registry = sm_service_registry_lock();
+            assert!(
+                !registry.messages.iter().flatten()
+                    .any(|message| message.connection_id == connection_id),
+                "this test's completed IPC connection must release its message",
+            );
+        }
 
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
