@@ -456,7 +456,10 @@ impl GuestRoundRobinScheduler {
         }
 
         if let Some(runtime) = ipc_services.as_deref_mut() {
-            if let Err(disposition) = self.drain_ipc_completions(process, runtime) {
+            let sync_runtime = sync_services.as_deref_mut();
+            if let Err(disposition) =
+                self.drain_ipc_completions(process, runtime, sync_runtime)
+            {
                 return GuestSchedulerStep::idle(disposition);
             }
         }
@@ -1280,9 +1283,14 @@ impl GuestRoundRobinScheduler {
         &mut self,
         process: &mut GuestProcessSession,
         runtime: &mut GuestIpcRuntime,
+        mut sync_runtime: Option<&mut GuestSyncRuntime>,
     ) -> Result<(), GuestSchedulerDisposition> {
         loop {
-            let Some(completion) = runtime.peek_ipc_completion(process) else {
+            let completion = match sync_runtime.as_deref_mut() {
+                Some(sync) => runtime.peek_ipc_completion_with_sync(process, sync),
+                None => runtime.peek_ipc_completion(process),
+            };
+            let Some(completion) = completion else {
                 return Ok(());
             };
             let Some(record) = process.thread(completion.thread_id) else {
