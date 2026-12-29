@@ -7809,6 +7809,8 @@ mod registered_service_request_reply_tests {
         );
         assert_eq!(client_sync.is_signaled(&client_process, client_process_wait_handle), Ok(false));
 
+        // The host termination API accepts only quiescent threads.
+        wait_target.block_thread(1).unwrap();
         wait_target.terminate_thread(1).unwrap();
         wait_target_sync.notify_thread_terminal(&wait_target, 1);
         assert!(owner_sync.notify_thread_wait_terminal_identity(
