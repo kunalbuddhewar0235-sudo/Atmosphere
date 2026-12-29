@@ -1384,20 +1384,22 @@ impl GuestIpcRuntime {
         if matches!(parsed.message_type, HIPC_CMIF_CLOSE_SESSION | HIPC_TIPC_CLOSE) {
             return None;
         }
-        // The first transport slice moves descriptor-free HIPC messages. Buffer
-        // descriptors and handle transfer remain fail-closed until the receiver
-        // can translate their process-local addresses and typed handle rights.
-        if parsed.pointer_count != 0
-            || parsed.send_count != 0
-            || parsed.receive_count != 0
-            || parsed.exchange_count != 0
-            || parsed.receive_static_mode != 0
-            || parsed.receive_static_count != 0
-            || parsed.copy_count != 0
-            || parsed.move_count != 0
-        {
+        // Buffer descriptors are snapshotted into bounded message-owned staging
+        // data and translated to receiver-local guest addresses on delivery.
+        // Typed copy/move handle transfer remains fail-closed.
+        if parsed.copy_count != 0 || parsed.move_count != 0 {
             return Some(Err(GuestSyncSvcResult::InvalidState));
         }
+        let buffer_transfers = match capture_ipc_buffer_transfers(process, &parsed) {
+            Ok(transfers) => transfers,
+            Err(error) => return Some(Err(error)),
+        };
+        let client_tls_identity = match process.address_space()
+            .and_then(|memory| memory.mapped_region_identity(tls_address, HIPC_MESSAGE_SIZE).ok())
+        {
+            Some(identity) => identity,
+            None => return Some(Err(GuestSyncSvcResult::InvalidPointer)),
+        };
 
         let client_process_id = process.address_space_owner_process_id();
         let client_process_generation = process.process_object_generation();
@@ -1444,8 +1446,10 @@ impl GuestIpcRuntime {
             client_thread_id: thread_id,
             client_thread_incarnation: thread.incarnation,
             client_tls_address: tls_address,
+            client_tls_identity,
             request,
             reply: None,
+            buffer_transfers,
         });
         registry.next_message_sequence = next_sequence;
         if let Some(entry) = registry.connections[connection_slot].as_mut() {
