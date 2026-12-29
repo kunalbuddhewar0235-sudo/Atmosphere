@@ -2514,14 +2514,35 @@ mod transfer_memory_initialization_tests {
             ).result,
             NvResultCode::Success,
         );
-        let mut allocate_gpfifo = [0u8; 8];
+        let mut allocate_gpfifo = [0u8; 32];
         write_u32(&mut allocate_gpfifo, 0, 1).unwrap();
+        write_u32(&mut allocate_gpfifo, 4, 1).unwrap();
+        let allocated = manager.ioctl(
+            gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2,
+            &allocate_gpfifo, &mut memory_api,
+        );
+        assert_eq!(allocated.result, NvResultCode::Success);
+        assert_eq!(allocated.output.len(), 32);
+        assert_eq!(read_u32(&allocated.output, 12), Ok(0));
+        assert_eq!(read_u32(&allocated.output, 16), Ok(0));
         assert_eq!(
             manager.ioctl(
-                gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO,
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2,
                 &allocate_gpfifo, &mut memory_api,
             ).result,
-            NvResultCode::Success,
+            NvResultCode::AlreadyAllocated,
+        );
+        let mut unsupported_flags = [0u8; 32];
+        write_u32(&mut unsupported_flags, 0, 1).unwrap();
+        write_u32(&mut unsupported_flags, 4, 0).unwrap();
+        // An already allocated ring cannot be silently replaced, even when
+        // a different allocation flag set is requested.
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2,
+                &unsupported_flags, &mut memory_api,
+            ).result,
+            NvResultCode::AlreadyAllocated,
         );
 
         // One GPFIFO entry makes the dynamic ioctl structure 32 bytes.
