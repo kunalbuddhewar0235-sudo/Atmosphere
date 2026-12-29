@@ -5551,12 +5551,14 @@ impl GuestIpcRuntime {
             if size != shared.size() {
                 return ((101 << 9) | 1) as u32;
             }
+            let process_id = process.address_space_owner_process_id();
+            let process_generation = process.process_object_generation();
             let Some(memory) = process.address_space_mut() else {
                 return GuestSyncSvcResult::InvalidState as u32;
             };
             return match shared.map_into_for_process(
-                process.address_space_owner_process_id(),
-                process.process_object_generation(),
+                process_id,
+                process_generation,
                 memory, address, size, permission,
             ) {
                 Ok(()) => 0,
@@ -7984,8 +7986,6 @@ fn capture_ipc_handle_values(
                     port_object_id: object_id,
                 }
             }
-            // Unmodeled service/kernel objects remain fail-closed.
-            _ => return Err(GuestSyncSvcResult::InvalidHandle),
         };
         transfers.push(SmServiceHandleTransfer {
             handle_index,
