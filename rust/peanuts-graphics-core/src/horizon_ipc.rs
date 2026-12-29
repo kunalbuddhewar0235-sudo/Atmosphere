@@ -770,7 +770,7 @@ impl GuestIpcRuntime {
             HIPC_CMIF_CONTROL | HIPC_CMIF_CONTROL_WITH_CONTEXT => {
                 if request.pointer_count != 0 || request.send_count != 0
                     || request.receive_count != 0 || request.exchange_count != 0
-                || request.copy_count != 0
+                    || request.copy_count != 0
                     || request.move_count != 0
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
@@ -824,7 +824,7 @@ impl GuestIpcRuntime {
         }
         if request.pointer_count != 0 || request.send_count != 0
             || request.receive_count != 0 || request.exchange_count != 0
-                || request.copy_count != 0
+            || request.copy_count != 0
             || request.move_count != 0
         {
             return Err(HorizonIpcError::UnsupportedMessage);
