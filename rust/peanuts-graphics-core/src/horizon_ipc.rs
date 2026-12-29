@@ -1252,6 +1252,649 @@ impl GuestIpcRuntime {
         self.prune_orphaned_sm_services(process);
     }
 
+
+    fn queue_registered_sync_request(
+        &mut self,
+        process: &GuestProcessSession,
+        thread_id: u64,
+        context: &GuestSvcContext,
+    ) -> Option<Result<(), GuestSyncSvcResult>> {
+        let handle = match u32::try_from(context.x[0]) {
+            Ok(handle) => handle,
+            Err(_) => return Some(Err(GuestSyncSvcResult::InvalidHandle)),
+        };
+        let session_index = match self.session_index_for_handle(process, handle) {
+            Ok(index) => index,
+            Err(_) => return Some(Err(GuestSyncSvcResult::InvalidHandle)),
+        };
+        let session = match self.sessions.get(session_index).and_then(Option::as_ref) {
+            Some(session) => *session,
+            None => return Some(Err(GuestSyncSvcResult::InvalidHandle)),
+        };
+        if session.service != IpcServiceKind::Registered {
+            return None;
+        }
+        if session.registered_server_side {
+            return Some(Err(GuestSyncSvcResult::InvalidHandle));
+        }
+        if matches!(context.x[0] as u16, HIPC_CMIF_CLOSE_SESSION | HIPC_TIPC_CLOSE) {
+            return None;
+        }
+        let Some(connection_id) = session.registered_service_connection_id else {
+            return Some(Err(GuestSyncSvcResult::InvalidState));
+        };
+        let Some(thread) = process.thread(thread_id) else {
+            return Some(Err(GuestSyncSvcResult::InvalidState));
+        };
+        let Some(tls_address) = process.thread_local_region(thread_id)
+            .and_then(|address| address.checked_add(TLS_IPC_BUFFER_OFFSET))
+        else {
+            return Some(Err(GuestSyncSvcResult::InvalidState));
+        };
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        if process.address_space().is_none_or(|memory| {
+            memory.read(tls_address, &mut request).is_err()
+        }) {
+            return Some(Err(GuestSyncSvcResult::InvalidPointer));
+        }
+        let Some(parsed) = parse_hipc_request(tls_address, &request) else {
+            return Some(Err(GuestSyncSvcResult::InvalidState));
+        };
+        if matches!(parsed.message_type, HIPC_CMIF_CLOSE_SESSION | HIPC_TIPC_CLOSE) {
+            return None;
+        }
+        // The first transport slice moves descriptor-free HIPC messages. Buffer
+        // descriptors and handle transfer remain fail-closed until the receiver
+        // can translate their process-local addresses and typed handle rights.
+        if parsed.pointer_count != 0
+            || parsed.send_count != 0
+            || parsed.receive_count != 0
+            || parsed.exchange_count != 0
+            || parsed.receive_static_count != 0
+            || parsed.copy_count != 0
+            || parsed.move_count != 0
+        {
+            return Some(Err(GuestSyncSvcResult::InvalidState));
+        }
+
+        let client_process_id = process.address_space_owner_process_id();
+        let client_process_generation = process.process_object_generation();
+        if client_process_id == 0 || client_process_generation == 0 {
+            return Some(Err(GuestSyncSvcResult::InvalidState));
+        }
+        let mut registry = sm_service_registry_lock();
+        let Some(connection_slot) = registry.connections.iter().position(|entry| {
+            entry.is_some_and(|connection| {
+                connection.connection_id == connection_id
+                    && connection.client_process_id == client_process_id
+                    && connection.client_process_generation == client_process_generation
+                    && connection.client_session_object_id == session.object_id
+            })
+        }) else {
+            return Some(Err(GuestSyncSvcResult::InvalidHandle));
+        };
+        let connection = registry.connections[connection_slot].as_ref().copied()?;
+        if !connection.client_open || !connection.server_open {
+            return Some(Err(GuestSyncSvcResult::SessionClosed));
+        }
+        if connection.pending_request_sequence.is_some()
+            || connection.in_flight_request_sequence.is_some()
+            || connection.pending_reply_sequence.is_some()
+        {
+            return Some(Err(GuestSyncSvcResult::InvalidState));
+        }
+        let Some(message_slot) = registry.messages.iter().position(Option::is_none) else {
+            return Some(Err(GuestSyncSvcResult::LimitReached));
+        };
+        let sequence = registry.next_message_sequence;
+        let Some(next_sequence) = sequence.checked_add(1) else {
+            return Some(Err(GuestSyncSvcResult::OutOfResource));
+        };
+        if sequence == 0 {
+            return Some(Err(GuestSyncSvcResult::OutOfResource));
+        }
+        registry.messages[message_slot] = Some(SmServiceMessage {
+            sequence,
+            connection_id,
+            client_process_id,
+            client_process_generation,
+            client_session_object_id: session.object_id,
+            client_thread_id: thread_id,
+            client_thread_incarnation: thread.incarnation,
+            client_tls_address: tls_address,
+            request,
+            reply: None,
+        });
+        registry.next_message_sequence = next_sequence;
+        if let Some(entry) = registry.connections[connection_slot].as_mut() {
+            entry.pending_request_sequence = Some(sequence);
+        }
+        Some(Ok(()))
+    }
+
+    fn queue_registered_reply(
+        &self,
+        process: &GuestProcessSession,
+        reply_target_handle: u32,
+        tls_address: u64,
+    ) -> Result<(), GuestSyncSvcResult> {
+        let session_index = self.session_index_for_handle(process, reply_target_handle)
+            .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
+        let session = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .copied()
+            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        if session.service != IpcServiceKind::Registered || !session.registered_server_side {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+        let connection_id = session.registered_service_connection_id
+            .ok_or(GuestSyncSvcResult::InvalidState)?;
+        let mut reply = [0u8; HIPC_MESSAGE_SIZE];
+        process.address_space().ok_or(GuestSyncSvcResult::InvalidState)?
+            .read(tls_address, &mut reply)
+            .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+        let word0 = read_u32(&reply, 0).ok_or(GuestSyncSvcResult::InvalidState)?;
+        let word1 = read_u32(&reply, 4).ok_or(GuestSyncSvcResult::InvalidState)?;
+        if (word0 & 0xFFFF) != u32::from(HIPC_CMIF_RESPONSE)
+            || (word0 & 0xFFFF_0000) != 0
+            || (word1 & (1 << 31)) != 0
+            || ((word1 & 0x3FF) as usize) > (HIPC_MESSAGE_SIZE - 16) / 4
+        {
+            return Err(GuestSyncSvcResult::InvalidState);
+        }
+
+        let owner_process_id = process.address_space_owner_process_id();
+        let owner_process_generation = process.process_object_generation();
+        let mut registry = sm_service_registry_lock();
+        let Some(connection_slot) = registry.connections.iter().position(|entry| {
+            entry.is_some_and(|connection| {
+                connection.connection_id == connection_id
+                    && connection.owner_process_id == owner_process_id
+                    && connection.owner_process_generation == owner_process_generation
+                    && connection.server_session_object_id == Some(session.object_id)
+            })
+        }) else {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        };
+        let connection = registry.connections[connection_slot]
+            .as_ref().copied().ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        if !connection.server_open || !connection.client_open {
+            return Err(GuestSyncSvcResult::SessionClosed);
+        }
+        let sequence = connection.in_flight_request_sequence
+            .ok_or(GuestSyncSvcResult::InvalidState)?;
+        let Some(message_slot) = registry.messages.iter().position(|entry| {
+            entry.is_some_and(|message| {
+                message.sequence == sequence && message.connection_id == connection_id
+            })
+        }) else {
+            return Err(GuestSyncSvcResult::InvalidState);
+        };
+        let message = registry.messages[message_slot]
+            .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
+        if message.reply.is_some() {
+            return Err(GuestSyncSvcResult::InvalidState);
+        }
+        message.reply = Some(reply);
+        registry.connections[connection_slot]
+            .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?
+            .pending_reply_sequence = Some(sequence);
+        Ok(())
+    }
+
+    fn try_receive_registered_request(
+        &self,
+        process: &mut GuestProcessSession,
+        tls_address: u64,
+        connection_ids: &[u64],
+    ) -> Result<Option<(u32, u32)>, GuestSyncSvcResult> {
+        let owner_process_id = process.address_space_owner_process_id();
+        let owner_process_generation = process.process_object_generation();
+        if owner_process_id == 0 || owner_process_generation == 0 {
+            return Err(GuestSyncSvcResult::InvalidState);
+        }
+        for (index, connection_id) in connection_ids.iter().copied().enumerate() {
+            let mut registry = sm_service_registry_lock();
+            let Some(connection_slot) = registry.connections.iter().position(|entry| {
+                entry.is_some_and(|connection| {
+                    connection.connection_id == connection_id
+                        && connection.owner_process_id == owner_process_id
+                        && connection.owner_process_generation == owner_process_generation
+                })
+            }) else {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            };
+            let connection = registry.connections[connection_slot]
+                .as_ref().copied().ok_or(GuestSyncSvcResult::InvalidHandle)?;
+            if !connection.client_open || !connection.server_open {
+                return Ok(Some((index as u32, GuestSyncSvcResult::SessionClosed as u32)));
+            }
+            let Some(sequence) = connection.pending_request_sequence else {
+                continue;
+            };
+            let Some(message_slot) = registry.messages.iter().position(|entry| {
+                entry.is_some_and(|message| {
+                    message.sequence == sequence && message.connection_id == connection_id
+                })
+            }) else {
+                return Err(GuestSyncSvcResult::InvalidState);
+            };
+            let message = registry.messages[message_slot]
+                .as_ref().copied().ok_or(GuestSyncSvcResult::InvalidState)?;
+            if process.address_space_mut().is_none_or(|memory| {
+                memory.write(tls_address, &message.request).is_err()
+            }) {
+                return Err(GuestSyncSvcResult::InvalidPointer);
+            }
+            let entry = registry.connections[connection_slot]
+                .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
+            entry.pending_request_sequence = None;
+            entry.in_flight_request_sequence = Some(sequence);
+            return Ok(Some((index as u32, GuestSyncSvcResult::Success as u32)));
+        }
+        Ok(None)
+    }
+
+    fn reply_and_receive(
+        &mut self,
+        process: &mut GuestProcessSession,
+        thread_id: u64,
+        context: &mut GuestSvcContext,
+    ) -> GuestSvcResult {
+        let svc_number = SVC_REPLY_AND_RECEIVE;
+        let handles_pointer = context.x[1];
+        let handle_count = match u32::try_from(context.x[2]) {
+            Ok(count) => count as usize,
+            Err(_) => {
+                context.x[0] = GuestSyncSvcResult::OutOfRange as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+        };
+        if handle_count == 0 || handle_count > MAXIMUM_SESSIONS {
+            context.x[0] = GuestSyncSvcResult::OutOfRange as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+        }
+        let Some(tls_address) = process.thread_local_region(thread_id)
+            .and_then(|address| address.checked_add(TLS_IPC_BUFFER_OFFSET))
+        else {
+            context.x[0] = GuestSyncSvcResult::InvalidState as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+        };
+        let handle_bytes = match handle_count.checked_mul(core::mem::size_of::<u32>()) {
+            Some(bytes) => bytes,
+            None => {
+                context.x[0] = GuestSyncSvcResult::OutOfRange as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+        };
+        if handles_pointer == 0 || process.address_space().is_none_or(|memory| {
+            !memory.validate_read(handles_pointer, handle_bytes)
+        }) || process.address_space().is_none_or(|memory| {
+            !memory.validate_write(tls_address, HIPC_MESSAGE_SIZE)
+        }) {
+            context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+        }
+        let mut handles = [0u32; MAXIMUM_SESSIONS];
+        let mut handle_bytes_buffer = [0u8; MAXIMUM_SESSIONS * 4];
+        if process.address_space().is_none_or(|memory| {
+            memory.read(handles_pointer, &mut handle_bytes_buffer[..handle_bytes]).is_err()
+        }) {
+            context.x[0] = GuestSyncSvcResult::InvalidPointer as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+        }
+
+        let mut connection_ids = [0u64; MAXIMUM_SESSIONS];
+        for index in 0..handle_count {
+            handles[index] = read_u32(&handle_bytes_buffer, index * 4).unwrap_or(0);
+            let session_index = match self.session_index_for_handle(process, handles[index]) {
+                Ok(index) => index,
+                Err(_) => {
+                    context.x[0] = GuestSyncSvcResult::InvalidHandle as u64;
+                    return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+                }
+            };
+            let Some(session) = self.sessions.get(session_index).and_then(Option::as_ref) else {
+                context.x[0] = GuestSyncSvcResult::InvalidHandle as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            };
+            if session.service != IpcServiceKind::Registered || !session.registered_server_side {
+                context.x[0] = GuestSyncSvcResult::InvalidHandle as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+            let Some(connection_id) = session.registered_service_connection_id else {
+                context.x[0] = GuestSyncSvcResult::InvalidState as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            };
+            if connection_ids[..index].contains(&connection_id) {
+                context.x[0] = GuestSyncSvcResult::InvalidHandle as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+            connection_ids[index] = connection_id;
+        }
+
+        let reply_target = match u32::try_from(context.x[3]) {
+            Ok(handle) => handle,
+            Err(_) => {
+                context.x[0] = GuestSyncSvcResult::InvalidHandle as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+        };
+        if reply_target != 0 {
+            if let Err(result) = self.queue_registered_reply(process, reply_target, tls_address) {
+                context.x[0] = result as u32 as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+        }
+
+        match self.try_receive_registered_request(
+            process, tls_address, &connection_ids[..handle_count],
+        ) {
+            Ok(Some((index, result))) => {
+                context.x[0] = u64::from(result);
+                context.x[1] = u64::from(index);
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+            Err(result) => {
+                context.x[0] = result as u32 as u64;
+                return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+            }
+            Ok(None) => {}
+        }
+
+        let timeout_ns = context.x[4];
+        if timeout_ns == 0 {
+            context.x[0] = GuestSyncSvcResult::TimedOut as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+        }
+        let Some(thread) = process.thread(thread_id) else {
+            context.x[0] = GuestSyncSvcResult::InvalidState as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+        };
+        if self.pending_reply_and_receive.iter().any(|wait| {
+            wait.thread_id == thread_id
+                || wait.connection_ids[..wait.handle_count]
+                    .iter().any(|connection_id| connection_ids[..handle_count].contains(connection_id))
+        }) {
+            context.x[0] = GuestSyncSvcResult::InvalidState as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+        }
+        if self.pending_reply_and_receive.len() >= MAXIMUM_SESSIONS
+            || self.pending_reply_and_receive.try_reserve(1).is_err()
+        {
+            context.x[0] = GuestSyncSvcResult::OutOfResource as u64;
+            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
+        }
+        let deadline = if timeout_ns == u64::MAX {
+            None
+        } else {
+            Instant::now().checked_add(Duration::from_nanos(timeout_ns))
+        };
+        self.pending_reply_and_receive.push(PendingReplyAndReceive {
+            thread_id,
+            thread_incarnation: thread.incarnation,
+            tls_address,
+            connection_ids,
+            handle_count,
+            deadline,
+        });
+        context.x[0] = GuestSyncSvcResult::Success as u64;
+        GuestSvcResult { disposition: GuestSvcDisposition::Blocked, svc_number }
+    }
+
+    fn queue_ipc_wakeup(
+        &mut self,
+        thread_id: u64,
+        thread_incarnation: u64,
+        result: u32,
+        handle_index: Option<u32>,
+        connection_id: u64,
+        message_sequence: Option<u64>,
+        kind: GuestIpcWakeKind,
+    ) -> bool {
+        if self.pending_ipc_wakeups.try_reserve(1).is_err() {
+            return false;
+        }
+        let sequence = self.next_ipc_wakeup_sequence;
+        let Some(next_sequence) = sequence.checked_add(1) else {
+            return false;
+        };
+        if sequence == 0 {
+            return false;
+        }
+        self.next_ipc_wakeup_sequence = next_sequence;
+        self.pending_ipc_wakeups.push_back(PendingIpcWake {
+            completion: GuestIpcCompletion {
+                sequence,
+                thread_id,
+                thread_incarnation,
+                result,
+                handle_index,
+            },
+            connection_id,
+            message_sequence,
+            kind,
+        });
+        true
+    }
+
+    /// Peek an IPC wakeup after materializing its message into the blocked
+    /// thread's TLS. The scheduler acknowledges it only after ready-queue
+    /// admission succeeds, so allocation failure cannot strand the thread.
+    pub fn peek_ipc_completion(
+        &mut self,
+        process: &mut GuestProcessSession,
+    ) -> Option<GuestIpcCompletion> {
+        if let Some(wakeup) = self.pending_ipc_wakeups.front() {
+            return Some(wakeup.completion);
+        }
+        let process_id = process.address_space_owner_process_id();
+        let process_generation = process.process_object_generation();
+        if process_id == 0 || process_generation == 0 {
+            return None;
+        }
+
+        // Client side: a server has completed the request, or the server
+        // endpoint closed while this client was blocked in SendSyncRequest.
+        {
+            let mut registry = sm_service_registry_lock();
+            for connection_slot in 0..registry.connections.len() {
+                let Some(connection) = registry.connections[connection_slot] else { continue; };
+                if connection.client_process_id != process_id
+                    || connection.client_process_generation != process_generation
+                {
+                    continue;
+                }
+                let sequence = connection.pending_reply_sequence
+                    .or_else(|| (!connection.server_open).then_some(
+                        connection.in_flight_request_sequence
+                            .or(connection.pending_request_sequence)
+                    ).flatten());
+                let Some(message_sequence) = sequence else { continue; };
+                let Some(message_slot) = registry.messages.iter().position(|entry| {
+                    entry.is_some_and(|message| {
+                        message.sequence == message_sequence
+                            && message.connection_id == connection.connection_id
+                            && message.client_process_id == process_id
+                            && message.client_process_generation == process_generation
+                    })
+                }) else { continue; };
+                let message = registry.messages[message_slot].as_ref().copied()?;
+                let Some(thread) = process.thread(message.client_thread_id) else { continue; };
+                if thread.incarnation != message.client_thread_incarnation
+                    || thread.state != crate::guest_process::GuestThreadState::Blocked
+                {
+                    continue;
+                }
+                let closed = !connection.server_open || !connection.client_open;
+                let mut result = if closed {
+                    GuestSyncSvcResult::SessionClosed as u32
+                } else {
+                    GuestSyncSvcResult::Success as u32
+                };
+                if !closed {
+                    let Some(reply) = message.reply else { continue; };
+                    if process.address_space_mut().is_none_or(|memory| {
+                        memory.write(message.client_tls_address, &reply).is_err()
+                    }) {
+                        result = GuestSyncSvcResult::InvalidPointer as u32;
+                    }
+                }
+                let queued = self.queue_ipc_wakeup(
+                    message.client_thread_id,
+                    message.client_thread_incarnation,
+                    result,
+                    None,
+                    connection.connection_id,
+                    Some(message_sequence),
+                    if closed { GuestIpcWakeKind::ClientClosed } else { GuestIpcWakeKind::ClientReply },
+                );
+                if queued {
+                    return self.pending_ipc_wakeups.front().map(|wake| wake.completion);
+                }
+                return None;
+            }
+        }
+
+        // Server side: resolve the first signaled endpoint in the original
+        // ReplyAndReceive handle-array order, or complete a finite timeout.
+        let now = Instant::now();
+        for wait_index in 0..self.pending_reply_and_receive.len() {
+            let wait = self.pending_reply_and_receive[wait_index];
+            let Some(thread) = process.thread(wait.thread_id) else { continue; };
+            if thread.incarnation != wait.thread_incarnation
+                || thread.state != crate::guest_process::GuestThreadState::Blocked
+            {
+                continue;
+            }
+            let mut ready: Option<(u32, u32, u64, Option<u64>, GuestIpcWakeKind)> = None;
+            {
+                let mut registry = sm_service_registry_lock();
+                for (handle_index, connection_id) in
+                    wait.connection_ids[..wait.handle_count].iter().copied().enumerate()
+                {
+                    let Some(connection) = registry.connections.iter()
+                        .flatten()
+                        .find(|connection| {
+                            connection.connection_id == connection_id
+                                && connection.owner_process_id == process_id
+                                && connection.owner_process_generation == process_generation
+                        }).copied()
+                    else { continue; };
+                    if !connection.client_open || !connection.server_open {
+                        ready = Some((
+                            handle_index as u32,
+                            GuestSyncSvcResult::SessionClosed as u32,
+                            connection_id,
+                            connection.in_flight_request_sequence
+                                .or(connection.pending_request_sequence),
+                            GuestIpcWakeKind::ServerClosed,
+                        ));
+                        break;
+                    }
+                    let Some(message_sequence) = connection.pending_request_sequence else {
+                        continue;
+                    };
+                    let Some(message) = registry.messages.iter().flatten()
+                        .find(|message| {
+                            message.sequence == message_sequence
+                                && message.connection_id == connection_id
+                        }).copied()
+                    else { continue; };
+                    if process.address_space_mut().is_none_or(|memory| {
+                        memory.write(wait.tls_address, &message.request).is_err()
+                    }) {
+                        ready = Some((
+                            handle_index as u32,
+                            GuestSyncSvcResult::InvalidPointer as u32,
+                            connection_id,
+                            None,
+                            GuestIpcWakeKind::ServerRequest,
+                        ));
+                    } else {
+                        if let Some(entry) = registry.connections.iter_mut().flatten()
+                            .find(|entry| entry.connection_id == connection_id)
+                        {
+                            entry.pending_request_sequence = None;
+                            entry.in_flight_request_sequence = Some(message_sequence);
+                        }
+                        ready = Some((
+                            handle_index as u32,
+                            GuestSyncSvcResult::Success as u32,
+                            connection_id,
+                            Some(message_sequence),
+                            GuestIpcWakeKind::ServerRequest,
+                        ));
+                    }
+                    break;
+                }
+            }
+            if ready.is_none() && wait.deadline.is_some_and(|deadline| deadline <= now) {
+                ready = Some((
+                    u32::MAX,
+                    GuestSyncSvcResult::TimedOut as u32,
+                    0,
+                    None,
+                    GuestIpcWakeKind::ServerTimeout,
+                ));
+            }
+            if let Some((index, result, connection_id, message_sequence, kind)) = ready {
+                if self.queue_ipc_wakeup(
+                    wait.thread_id,
+                    wait.thread_incarnation,
+                    result,
+                    (kind != GuestIpcWakeKind::ServerTimeout).then_some(index),
+                    connection_id,
+                    message_sequence,
+                    kind,
+                ) {
+                    self.pending_reply_and_receive.remove(wait_index);
+                    return self.pending_ipc_wakeups.front().map(|wake| wake.completion);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    pub fn acknowledge_ipc_completion(&mut self, sequence: u64) -> bool {
+        let Some(front) = self.pending_ipc_wakeups.front() else { return false; };
+        if front.completion.sequence != sequence {
+            return false;
+        }
+        let wakeup = self.pending_ipc_wakeups.pop_front().unwrap_or(*front);
+        match wakeup.kind {
+            GuestIpcWakeKind::ClientReply | GuestIpcWakeKind::ClientClosed
+            | GuestIpcWakeKind::ServerClosed => {
+                if wakeup.connection_id != 0 {
+                    let mut registry = sm_service_registry_lock();
+                    if let Some(connection) = registry.connections.iter_mut().flatten()
+                        .find(|connection| connection.connection_id == wakeup.connection_id)
+                    {
+                        if let Some(message_sequence) = wakeup.message_sequence {
+                            if connection.pending_request_sequence == Some(message_sequence) {
+                                connection.pending_request_sequence = None;
+                            }
+                            if connection.in_flight_request_sequence == Some(message_sequence) {
+                                connection.in_flight_request_sequence = None;
+                            }
+                            if connection.pending_reply_sequence == Some(message_sequence) {
+                                connection.pending_reply_sequence = None;
+                            }
+                            if let Some(slot) = registry.messages.iter_mut()
+                                .find(|slot| slot.is_some_and(|message| message.sequence == message_sequence))
+                            {
+                                *slot = None;
+                            }
+                        }
+                    }
+                }
+            }
+            GuestIpcWakeKind::ServerRequest | GuestIpcWakeKind::ServerTimeout => {}
+        }
+        true
+    }
+
     pub fn dispatch_svc(
         &mut self,
         process: &mut GuestProcessSession,
