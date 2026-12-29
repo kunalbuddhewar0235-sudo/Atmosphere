@@ -72,13 +72,79 @@ pub(crate) struct GuestProcessWaitTransfer {
     pub(crate) state: Arc<GuestProcessWaitState>,
 }
 
+/// Terminal state shared by process-qualified remote thread wait handles.
+#[derive(Debug)]
+pub(crate) struct GuestThreadWaitState {
+    pub(crate) exited: AtomicBool,
+}
+
+#[derive(Clone, Debug)]
+struct GuestThreadWaitObject {
+    process_id: u64,
+    process_generation: u64,
+    thread_id: u64,
+    thread_incarnation: u64,
+    state: Arc<GuestThreadWaitState>,
+}
+
+/// A generation-qualified thread wait capability retained while HIPC carries it.
+#[derive(Clone)]
+pub(crate) struct GuestThreadWaitTransfer {
+    pub(crate) process_id: u64,
+    pub(crate) process_generation: u64,
+    pub(crate) thread_id: u64,
+    pub(crate) thread_incarnation: u64,
+    pub(crate) state: Arc<GuestThreadWaitState>,
+}
+
 static PROCESS_WAIT_STATE_REGISTRY: OnceLock<
     Mutex<HashMap<(u64, u64), Weak<GuestProcessWaitState>>>,
+> = OnceLock::new();
+
+type GuestThreadWaitIdentity = (u64, u64, u64, u64);
+
+static THREAD_WAIT_STATE_REGISTRY: OnceLock<
+    Mutex<HashMap<GuestThreadWaitIdentity, Weak<GuestThreadWaitState>>>,
 > = OnceLock::new();
 
 /// Return the single shared wait-state backing for one process incarnation.
 /// The registry stores Weak references so it never keeps an otherwise
 /// unreferenced process object alive merely because it was once waited on.
+fn shared_thread_wait_state(
+    identity: GuestThreadWaitIdentity,
+    exited: bool,
+) -> Result<Arc<GuestThreadWaitState>, GuestSyncSvcResult> {
+    let (process_id, process_generation, thread_id, thread_incarnation) = identity;
+    if process_id == 0 || process_generation == 0
+        || thread_id == 0 || thread_incarnation == 0
+    {
+        return Err(GuestSyncSvcResult::InvalidHandle);
+    }
+    let registry = THREAD_WAIT_STATE_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut states = registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    states.retain(|_, state| state.strong_count() != 0);
+    if let Some(state) = states.get(&identity).and_then(Weak::upgrade) {
+        if exited {
+            state.exited.store(true, Ordering::Release);
+        }
+        return Ok(state);
+    }
+    states.try_reserve(1).map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+    let state = Arc::new(GuestThreadWaitState {
+        exited: AtomicBool::new(exited),
+    });
+    states.insert(identity, Arc::downgrade(&state));
+    Ok(state)
+}
+
+fn publish_shared_thread_terminal(identity: GuestThreadWaitIdentity) {
+    let Some(registry) = THREAD_WAIT_STATE_REGISTRY.get() else { return; };
+    let states = registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(state) = states.get(&identity).and_then(Weak::upgrade) {
+        state.exited.store(true, Ordering::Release);
+    }
+}
+
 fn shared_process_wait_state(
     process_id: u64,
     process_generation: u64,
@@ -121,6 +187,12 @@ enum GuestWaitTarget {
     Empty,
     Event { signal_id: u64 },
     Thread { thread_id: u64, incarnation: u64 },
+    ThreadWait {
+        process_id: u64,
+        process_generation: u64,
+        thread_id: u64,
+        thread_incarnation: u64,
+    },
     Process { process_id: u64, process_generation: u64 },
 }
 
@@ -152,6 +224,7 @@ pub struct GuestSyncRuntime {
     endpoints: Vec<GuestEventEndpoint>,
     signals: Vec<GuestEventSignal>,
     process_wait_objects: Vec<GuestProcessWaitObject>,
+    thread_wait_objects: Vec<GuestThreadWaitObject>,
     pending_waits: Vec<PendingWait>,
     completions: VecDeque<GuestSyncCompletion>,
     cancellation_pending: Vec<u64>,
@@ -173,6 +246,7 @@ impl GuestSyncRuntime {
             endpoints: Vec::new(),
             signals: Vec::new(),
             process_wait_objects: Vec::new(),
+            thread_wait_objects: Vec::new(),
             pending_waits: Vec::new(),
             completions: VecDeque::new(),
             cancellation_pending: Vec::new(),
@@ -278,6 +352,16 @@ impl GuestSyncRuntime {
         })
     }
 
+    fn thread_wait_object_index(
+        &self,
+        identity: GuestThreadWaitIdentity,
+    ) -> Option<usize> {
+        self.thread_wait_objects.iter().position(|object| {
+            (object.process_id, object.process_generation, object.thread_id,
+                object.thread_incarnation) == identity
+        })
+    }
+
     /// Create one writable and one readable endpoint sharing a single signal.
     /// Returns handles in native ABI order: write handle first, read handle second.
     pub fn create_event_pair(
@@ -372,6 +456,179 @@ impl GuestSyncRuntime {
             process_generation: object.process_generation,
             state: Arc::clone(&object.state),
         })
+    }
+
+    /// Export a local thread or an already imported thread-wait alias.
+    /// The state is shared by process identity and thread incarnation.
+    pub(crate) fn export_thread_wait_handle(
+        &self,
+        process: &GuestProcessSession,
+        handle: GuestHandle,
+    ) -> Result<GuestThreadWaitTransfer, GuestSyncSvcResult> {
+        self.validate_owner(process)?;
+        let identity = match process.handle_object(handle)
+            .map_err(Self::map_process_error)?
+        {
+            GuestHandleObject::Thread { thread_id, thread_incarnation } => {
+                let record = process.thread(thread_id)
+                    .filter(|record| record.incarnation == thread_incarnation)
+                    .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+                (
+                    process.address_space_owner_process_id(),
+                    process.process_object_generation(),
+                    thread_id,
+                    thread_incarnation,
+                    matches!(record.state, GuestThreadState::Exited | GuestThreadState::Faulted),
+                )
+            }
+            GuestHandleObject::ThreadWait {
+                process_id, process_generation, thread_id, thread_incarnation,
+            } => {
+                let identity = (process_id, process_generation, thread_id, thread_incarnation);
+                let index = self.thread_wait_object_index(identity)
+                    .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+                return Ok(GuestThreadWaitTransfer {
+                    process_id,
+                    process_generation,
+                    thread_id,
+                    thread_incarnation,
+                    state: Arc::clone(&self.thread_wait_objects[index].state),
+                });
+            }
+            _ => return Err(GuestSyncSvcResult::InvalidHandle),
+        };
+        let (process_id, process_generation, thread_id, thread_incarnation, exited) = identity;
+        let state = shared_thread_wait_state(
+            (process_id, process_generation, thread_id, thread_incarnation),
+            exited,
+        )?;
+        Ok(GuestThreadWaitTransfer {
+            process_id, process_generation, thread_id, thread_incarnation, state,
+        })
+    }
+
+    /// Import a batch of generation-qualified remote thread handles atomically.
+    pub(crate) fn import_thread_wait_handles(
+        &mut self,
+        process: &mut GuestProcessSession,
+        transfers: &[GuestThreadWaitTransfer],
+    ) -> Result<Vec<GuestHandle>, GuestSyncSvcResult> {
+        self.bind_or_validate_owner(process)?;
+        if transfers.is_empty() {
+            return Ok(Vec::new());
+        }
+        if transfers.len() > GUEST_HANDLE_TABLE_CAPACITY.saturating_sub(process.handle_count()) {
+            return Err(GuestSyncSvcResult::OutOfHandles);
+        }
+
+        let mut new_object_count = 0usize;
+        for (index, transfer) in transfers.iter().enumerate() {
+            let identity = (
+                transfer.process_id,
+                transfer.process_generation,
+                transfer.thread_id,
+                transfer.thread_incarnation,
+            );
+            if identity.0 == 0 || identity.1 == 0 || identity.2 == 0 || identity.3 == 0 {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            let canonical = shared_thread_wait_state(
+                identity,
+                transfer.state.exited.load(Ordering::Acquire),
+            )?;
+            if !Arc::ptr_eq(&canonical, &transfer.state) {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            if transfers[..index].iter().any(|prior| {
+                (prior.process_id, prior.process_generation, prior.thread_id,
+                    prior.thread_incarnation) == identity
+                    && !Arc::ptr_eq(&prior.state, &transfer.state)
+            }) {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            if let Some(existing) = self.thread_wait_object_index(identity) {
+                if !Arc::ptr_eq(&self.thread_wait_objects[existing].state, &transfer.state) {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+            } else if !transfers[..index].iter().any(|prior| {
+                (prior.process_id, prior.process_generation, prior.thread_id,
+                    prior.thread_incarnation) == identity
+            }) {
+                new_object_count = new_object_count.checked_add(1)
+                    .ok_or(GuestSyncSvcResult::OutOfResource)?;
+            }
+        }
+
+        self.thread_wait_objects.try_reserve(new_object_count)
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        let mut handles = Vec::new();
+        handles.try_reserve_exact(transfers.len())
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+
+        for transfer in transfers {
+            let handle = process.insert_thread_wait_handle_identity(
+                transfer.process_id,
+                transfer.process_generation,
+                transfer.thread_id,
+                transfer.thread_incarnation,
+            ).map_err(Self::map_process_error)?;
+            handles.push(handle);
+            let identity = (
+                transfer.process_id,
+                transfer.process_generation,
+                transfer.thread_id,
+                transfer.thread_incarnation,
+            );
+            if self.thread_wait_object_index(identity).is_none() {
+                self.thread_wait_objects.push(GuestThreadWaitObject {
+                    process_id: transfer.process_id,
+                    process_generation: transfer.process_generation,
+                    thread_id: transfer.thread_id,
+                    thread_incarnation: transfer.thread_incarnation,
+                    state: Arc::clone(&transfer.state),
+                });
+            }
+        }
+        Ok(handles)
+    }
+
+    /// Thread identities retained here are mirrored by the process coordinator.
+    pub(crate) fn thread_wait_targets(
+        &self,
+    ) -> impl Iterator<Item = GuestThreadWaitIdentity> + '_ {
+        self.thread_wait_objects.iter().map(|object| (
+            object.process_id,
+            object.process_generation,
+            object.thread_id,
+            object.thread_incarnation,
+        ))
+    }
+
+    /// Complete waits in this runtime after the coordinator observes that the
+    /// exact target process/thread incarnation has exited or faulted.
+    pub(crate) fn notify_thread_wait_terminal_identity(
+        &mut self,
+        process: &GuestProcessSession,
+        identity: GuestThreadWaitIdentity,
+    ) -> bool {
+        if self.validate_owner(process).is_err() {
+            return false;
+        }
+        let Some(index) = self.thread_wait_object_index(identity) else {
+            return false;
+        };
+        self.thread_wait_objects[index].state.exited.store(true, Ordering::Release);
+        self.complete_waiters_for_target(
+            GuestWaitTarget::ThreadWait {
+                process_id: identity.0,
+                process_generation: identity.1,
+                thread_id: identity.2,
+                thread_incarnation: identity.3,
+            },
+            GuestSyncSvcResult::Success,
+        );
+        self.prune_orphan_thread_wait_objects(process);
+        true
     }
 
     /// Import a batch of event endpoints atomically. All endpoint/signal
@@ -749,6 +1006,15 @@ impl GuestSyncRuntime {
                     return Err(GuestSyncSvcResult::InvalidHandle);
                 }
             }
+            GuestHandleObject::ThreadWait {
+                process_id, process_generation, thread_id, thread_incarnation,
+            } => {
+                if self.thread_wait_object_index((
+                    process_id, process_generation, thread_id, thread_incarnation,
+                )).is_none() {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+            }
             GuestHandleObject::Session { .. }
             | GuestHandleObject::SharedMemory { .. }
             | GuestHandleObject::TransferMemory { .. }
@@ -848,6 +1114,7 @@ impl GuestSyncRuntime {
             }
             Ok(
                 GuestHandleObject::Thread { .. }
+                | GuestHandleObject::ThreadWait { .. }
                 | GuestHandleObject::Session { .. }
                 | GuestHandleObject::SharedMemory { .. }
                 | GuestHandleObject::TransferMemory { .. }
@@ -880,6 +1147,14 @@ impl GuestSyncRuntime {
                     state.exited.load(Ordering::Acquire)
                         || state.state_change_signaled.load(Ordering::Acquire),
                 )
+            }
+            GuestHandleObject::ThreadWait {
+                process_id, process_generation, thread_id, thread_incarnation,
+            } => {
+                let index = self.thread_wait_object_index((
+                    process_id, process_generation, thread_id, thread_incarnation,
+                )).ok_or(GuestSyncSvcResult::InvalidHandle)?;
+                Ok(self.thread_wait_objects[index].state.exited.load(Ordering::Acquire))
             }
             GuestHandleObject::Thread { .. }
             | GuestHandleObject::Session { .. }
@@ -940,6 +1215,7 @@ impl GuestSyncRuntime {
             }
         }
         self.prune_orphan_process_wait_objects(process);
+        self.prune_orphan_thread_wait_objects(process);
         GuestSyncSvcResult::Success
     }
 
@@ -972,6 +1248,15 @@ impl GuestSyncRuntime {
                         return GuestSyncSvcResult::InvalidHandle;
                     }
                 }
+                Ok(GuestHandleObject::ThreadWait {
+                    process_id, process_generation, thread_id, thread_incarnation,
+                }) => {
+                    if self.thread_wait_object_index((
+                        process_id, process_generation, thread_id, thread_incarnation,
+                    )).is_none() {
+                        return GuestSyncSvcResult::InvalidHandle;
+                    }
+                }
                 _ => return GuestSyncSvcResult::InvalidHandle,
             }
         }
@@ -994,6 +1279,7 @@ impl GuestSyncRuntime {
         }
         self.prune_orphan_signals();
         self.prune_orphan_process_wait_objects(process);
+        self.prune_orphan_thread_wait_objects(process);
         GuestSyncSvcResult::Success
     }
 
@@ -1067,6 +1353,34 @@ impl GuestSyncRuntime {
             });
             if !has_handle && !has_wait {
                 self.process_wait_objects.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn prune_orphan_thread_wait_objects(&mut self, process: &GuestProcessSession) {
+        let mut index = 0;
+        while index < self.thread_wait_objects.len() {
+            let object = &self.thread_wait_objects[index];
+            let identity = GuestHandleObject::ThreadWait {
+                process_id: object.process_id,
+                process_generation: object.process_generation,
+                thread_id: object.thread_id,
+                thread_incarnation: object.thread_incarnation,
+            };
+            let target = GuestWaitTarget::ThreadWait {
+                process_id: object.process_id,
+                process_generation: object.process_generation,
+                thread_id: object.thread_id,
+                thread_incarnation: object.thread_incarnation,
+            };
+            let has_handle = process.handle_object_reference_count(identity) != 0;
+            let has_wait = self.pending_waits.iter().any(|wait| {
+                wait.targets[..wait.object_count].contains(&target)
+            });
+            if !has_handle && !has_wait {
+                self.thread_wait_objects.remove(index);
             } else {
                 index += 1;
             }
@@ -1383,6 +1697,17 @@ impl GuestSyncRuntime {
                     incarnation: thread_incarnation,
                 })
             }
+            GuestHandleObject::ThreadWait {
+                process_id, process_generation, thread_id, thread_incarnation,
+            } => {
+                let identity = (process_id, process_generation, thread_id, thread_incarnation);
+                if self.thread_wait_object_index(identity).is_none() {
+                    return Err(GuestSyncSvcResult::InvalidHandle);
+                }
+                Ok(GuestWaitTarget::ThreadWait {
+                    process_id, process_generation, thread_id, thread_incarnation,
+                })
+            }
             GuestHandleObject::Process { process_id, process_generation } => {
                 if self.process_wait_object_index(process_id, process_generation).is_none() {
                     return Err(GuestSyncSvcResult::InvalidHandle);
@@ -1417,6 +1742,13 @@ impl GuestSyncRuntime {
                         )
                 })
             }
+            GuestWaitTarget::ThreadWait {
+                process_id, process_generation, thread_id, thread_incarnation,
+            } => self.thread_wait_object_index((
+                process_id, process_generation, thread_id, thread_incarnation,
+            )).is_some_and(|index| {
+                self.thread_wait_objects[index].state.exited.load(Ordering::Acquire)
+            }),
             GuestWaitTarget::Process { process_id, process_generation } => {
                 self.process_wait_object_index(process_id, process_generation)
                     .is_some_and(|index| {
@@ -1443,6 +1775,12 @@ impl GuestSyncRuntime {
             return;
         }
         let incarnation = record.incarnation;
+        publish_shared_thread_terminal((
+            process.address_space_owner_process_id(),
+            process.process_object_generation(),
+            thread_id,
+            incarnation,
+        ));
 
         // A terminal thread can no longer consume a pending wait result.
         // Drop its own pending registration, any completion already queued for
