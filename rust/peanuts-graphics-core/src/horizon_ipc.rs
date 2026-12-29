@@ -9496,6 +9496,8 @@ mod registered_service_request_reply_tests {
             true,
         ).unwrap();
         let copied_handle = copied[0];
+        let transfer_object_id = target_process.transfer_memory_info(copied_handle)
+            .unwrap().object_id;
         assert!(source_process.handle_object(source_handle).is_ok());
         target_process.map_transfer_memory(
             copied_handle, 0x70_000, PAGE_SIZE as u64, 3,
@@ -9542,6 +9544,11 @@ mod registered_service_request_reply_tests {
         );
         assert!(source_process.handle_object(moved_source_handle).is_err());
         assert!(source_process.handle_object(source_handle).is_ok());
+        assert_eq!(
+            source_sync.close_ipc_handles_batch(&mut source_process, &[source_handle]),
+            GuestSyncSvcResult::Success,
+        );
+        assert!(source_process.handle_object(source_handle).is_err());
 
         source_process.address_space_mut().unwrap().unmap(0x60_000).unwrap();
         target_process.address_space_mut().unwrap()
@@ -9559,10 +9566,7 @@ mod registered_service_request_reply_tests {
         assert!(target_process.handle_object(copied_handle).is_err());
         assert!(target_process.handle_object(moved_handle).is_err());
         assert_eq!(
-            target_process.transfer_memory_reference_count(
-                target_process.transfer_memory_info(moved_handle)
-                    .map_or(0, |info| info.object_id),
-            ),
+            target_process.transfer_memory_reference_count(transfer_object_id),
             0,
         );
     }
