@@ -6353,16 +6353,26 @@ mod registered_service_request_reply_tests {
             CLIENT_SEND_BUFFER,
             CLIENT_RECEIVE_BUFFER,
         );
+        let mut encoded_request = [0u8; HIPC_MESSAGE_SIZE];
+        client_process.address_space().unwrap()
+            .read(TEST_IPC_BUFFER, &mut encoded_request).unwrap();
+        let decoded_request = parse_hipc_request(TEST_IPC_BUFFER, &encoded_request)
+            .expect("SendBuffer/ReceiveBuffer test request must be well-formed HIPC");
+        assert_eq!(decoded_request.send_count, 1);
+        assert_eq!(decoded_request.receive_count, 1);
         let mut send = svc_context(1, [u64::from(client_handle), 0, 0, 0, 0, 0, 0, 0]);
+        let send_result = dispatch(
+            &mut client_runtime,
+            &mut client_process,
+            SVC_SEND_SYNC_REQUEST,
+            &mut send,
+            &mut client_sync,
+        );
         assert_eq!(
-            dispatch(
-                &mut client_runtime,
-                &mut client_process,
-                SVC_SEND_SYNC_REQUEST,
-                &mut send,
-                &mut client_sync,
-            ).disposition,
+            send_result.disposition,
             GuestSvcDisposition::Blocked,
+            "SendSyncRequest result code was {:#x}",
+            send.x[0],
         );
         block_thread(&mut client_process);
 
