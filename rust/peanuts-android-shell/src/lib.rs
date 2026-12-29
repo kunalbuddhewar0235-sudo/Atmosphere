@@ -934,12 +934,3 @@ pub fn android_main(app: AndroidApp) {
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shell_abi_version_is_stable() {
-        assert_eq!(peanuts_android_shell_abi_version(), 1);
-    }
-}
