@@ -6233,9 +6233,8 @@ fn capture_ipc_handle_values(
         .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
 
     for (index, source_handle) in copy_handles.iter().copied().enumerate() {
-        if copy_handles[..index].contains(&source_handle) {
-            return Err(GuestSyncSvcResult::InvalidHandle);
-        }
+        // Copy descriptors may intentionally duplicate the same source handle;
+        // each descriptor produces a distinct receiver-local alias.
         let event = sync_runtime.export_event_handle(process, source_handle)?;
         transfers.push(SmServiceHandleTransfer {
             handle_index: index,
@@ -6245,7 +6244,7 @@ fn capture_ipc_handle_values(
         });
     }
     for (index, source_handle) in move_handles.iter().copied().enumerate() {
-        if transfers.iter().any(|prior| prior.source_handle == source_handle) {
+        if move_handles[..index].contains(&source_handle) {
             return Err(GuestSyncSvcResult::InvalidHandle);
         }
         let event = sync_runtime.export_event_handle(process, source_handle)?;
