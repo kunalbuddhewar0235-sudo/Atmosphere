@@ -1901,6 +1901,59 @@ impl GuestProcessSessionCoordinator {
             }
         }
 
+        // Discover process-wait objects imported through HIPC as well as
+        // those registered through import_process_wait_handle(). Their runtime
+        // metadata already contains the target process ID/generation; mirror it
+        // into the coordinator's lifecycle fan-out table before notifications.
+        let mut discovered_subscriptions = Vec::new();
+        for waiter in self.processes.iter().flatten() {
+            let waiter_id = waiter.process_id;
+            for (target_id, target_generation, start_state, terminal_state)
+                in waiter.sync_runtime.process_wait_targets()
+            {
+                if target_id == waiter_id {
+                    continue;
+                }
+                let Some(target_index) = self.process_indices.get(&target_id).copied() else {
+                    // A handle can outlive the manager-owned process registry.
+                    // It stays generation-qualified but cannot receive new host
+                    // lifecycle notifications until its target is managed.
+                    continue;
+                };
+                let Some(target) = self.processes[target_index].as_ref() else {
+                    continue;
+                };
+                if target.session.process_object_generation() != target_generation {
+                    continue;
+                }
+                let already_registered = self.subscriptions.iter().any(|subscription| {
+                    subscription.waiter_process_id == waiter_id
+                        && subscription.target_process_id == target_id
+                        && subscription.target_generation == target_generation
+                }) || discovered_subscriptions.iter().any(|subscription: &ProcessWaitSubscription| {
+                    subscription.waiter_process_id == waiter_id
+                        && subscription.target_process_id == target_id
+                        && subscription.target_generation == target_generation
+                });
+                if !already_registered {
+                    let target_started = target.session.has_started();
+                    let target_terminal = Self::is_terminal(target.session.state());
+                    discovered_subscriptions.try_reserve(1)
+                        .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+                    discovered_subscriptions.push(ProcessWaitSubscription {
+                        waiter_process_id: waiter_id,
+                        target_process_id: target_id,
+                        target_generation,
+                        start_notified: target_started && start_state,
+                        terminal_notified: target_terminal && terminal_state,
+                    });
+                }
+            }
+        }
+        self.subscriptions.try_reserve(discovered_subscriptions.len())
+            .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+        self.subscriptions.extend(discovered_subscriptions);
+
         // Notify each imported target/generation once. If the waiter is
         // currently executing, leave the subscription pending until its next
         // coordinated turn returns to Ready. If its handle was closed, retire
