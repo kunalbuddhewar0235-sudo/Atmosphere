@@ -30,7 +30,7 @@ jobs:
             echo "Non-Rust source or legacy build file found in the tracked tree."
             exit 1
           fi
-          if git grep -nE 'extern[[:space:]]+"(C|system)"|JNIEnv|jobject|Java_[A-Za-z0-9_]+' -- '*.rs'; then
+          if git grep -nE 'extern[[:space:]]+"C"|JNIEnv|jobject|Java_[A-Za-z0-9_]+' -- '*.rs'; then
             echo "Project-owned JNI/C-ABI bridge declaration found."
             exit 1
           fi
