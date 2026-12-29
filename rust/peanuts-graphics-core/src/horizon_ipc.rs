@@ -1328,7 +1328,9 @@ impl GuestIpcRuntime {
         match command_id {
             // INvDrvServices::Open(path) -> (fd, nv_result).
             0 => {
-                if request.copy_count != 0 || request.move_count != 0 {
+                if request.copy_count != 0 || request.move_count != 0
+                    || request.receive_static_mode != 0 || request.receive_static_count != 0
+                {
                     return Err(HorizonIpcError::UnsupportedMessage);
                 }
                 let path = read_nvdrv_open_path(process, request)?;
@@ -1403,7 +1405,8 @@ impl GuestIpcRuntime {
             2 => {
                 validate_nvdrv_payload(payload, 4)?;
                 if request.send_count != 0 || request.receive_count != 0
-                    || request.exchange_count != 0
+                    || request.exchange_count != 0 || request.receive_static_mode != 0
+                    || request.receive_static_count != 0
                     || request.pointer_count != 0 || request.copy_count != 0
                     || request.move_count != 0
                 {
@@ -1879,9 +1882,9 @@ mod copy_handle_descriptor_tests {
     fn parser_decodes_one_explicit_receive_static_entry_from_mode_three() {
         let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
         write_u32(&mut bytes, 0, HIPC_CMIF_REQUEST as u32);
-        write_u32(&mut bytes, 4, 3 << 10); // Mode 3 encodes one entry.
-        write_u32(&mut bytes, 8, 0x50_000);
-        write_u32(&mut bytes, 12, 0x40 << 16);
+        write_u32(&mut bytes, 4, (3 << 10) | 4); // One entry follows four raw data words.
+        write_u32(&mut bytes, 24, 0x50_000);
+        write_u32(&mut bytes, 28, 0x40 << 16);
 
         let parsed = parse_hipc_request(0x1000, &bytes)
             .expect("mode 3 encodes one receive-static entry");
@@ -2633,6 +2636,9 @@ fn read_nvdrv_open_path(
     process: &GuestProcessSession,
     request: &ParsedHipcMessage,
 ) -> Result<Vec<u8>, HorizonIpcError> {
+    if request.receive_static_mode != 0 || request.receive_static_count != 0 {
+        return Err(HorizonIpcError::UnsupportedMessage);
+    }
     if request.send_count == 0 && request.pointer_count == 1
         && request.receive_count == 0 && request.exchange_count == 0 {
         let pointer = request.pointer_buffers[0];
