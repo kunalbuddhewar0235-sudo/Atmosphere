@@ -2642,8 +2642,7 @@ mod copy_handle_descriptor_tests {
             GuestSyncSvcResult::Success as u32,
         );
 
-        let read_event = process.address_space().unwrap()
-            .read_u32(output_handle_address).unwrap();
+        let read_event = read_process_u32(&process, output_handle_address);
         assert!(matches!(
             process.handle_object(read_event),
             Ok(GuestHandleObject::Event { .. })
@@ -2699,13 +2698,19 @@ mod copy_handle_descriptor_tests {
             ),
             GuestSyncSvcResult::Success as u32,
         );
-        let read_event = process.address_space().unwrap().read_u32(0x50_200).unwrap();
+        let read_event = read_process_u32(&process, 0x50_200);
         assert_eq!(sync_runtime.event_is_signaled_for_test(&process, read_event), Ok(true));
         assert_eq!(
-            process.address_space().unwrap().read_u32(0x50_008),
-            Ok(GuestSyncSvcResult::InvalidState as u32),
+            read_process_u32(&process, 0x50_008),
+            GuestSyncSvcResult::InvalidState as u32,
         );
         assert_eq!(runtime.sessions[session_index].unwrap().kernel.pending_request_count(), 0);
+    }
+
+    fn read_process_u32(process: &GuestProcessSession, address: u64) -> u32 {
+        let mut bytes = [0u8; 4];
+        process.address_space().unwrap().read(address, &mut bytes).unwrap();
+        u32::from_le_bytes(bytes)
     }
 
     fn memory_write_bad_path(process: &mut GuestProcessSession, address: u64, bytes: &[u8]) {
