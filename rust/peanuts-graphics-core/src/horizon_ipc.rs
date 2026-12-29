@@ -10448,17 +10448,17 @@ mod registered_service_request_reply_tests {
         // Ioctl3 GET_CHARACTERISTICS: 16-byte argument output plus 160-byte
         // inline characteristics output.
         let mut characteristics_args = [0u8; 16];
-        write_u64(&mut characteristics_args, 0, CHARACTERISTICS_SIZE as u64).unwrap();
-        write_u64(&mut characteristics_args, 8, 1).unwrap();
+        write_u64(&mut characteristics_args, 0, CHARACTERISTICS_SIZE as u64);
+        write_u64(&mut characteristics_args, 8, 1);
         process.address_space_mut().unwrap()
             .write(INPUT_ADDRESS, &characteristics_args).unwrap();
 
         let mut characteristics_payload = [0u8; 8];
-        write_u32(&mut characteristics_payload, 0, fd).unwrap();
+        write_u32(&mut characteristics_payload, 0, fd);
         write_u32(
             &mut characteristics_payload, 4,
             crate::nvdrv::NVHOST_CTRL_GPU_GET_CHARACTERISTICS,
-        ).unwrap();
+        );
         let mut characteristics_request = cmif_request(12, &characteristics_payload);
         characteristics_request.pointer_count = 1;
         characteristics_request.pointer_buffers[0] = GuestIpcPointerBuffer {
@@ -10496,15 +10496,15 @@ mod registered_service_request_reply_tests {
         // Ioctl3 GET_TPC_MASKS: the argument struct receives tcp_mask and
         // the second output buffer receives the first GPC's mask.
         let mut tpc_args = [0u8; 24];
-        write_u32(&mut tpc_args, 0, 4).unwrap();
-        write_u64(&mut tpc_args, 8, 1).unwrap();
+        write_u32(&mut tpc_args, 0, 4);
+        write_u64(&mut tpc_args, 8, 1);
         process.address_space_mut().unwrap().write(INPUT_ADDRESS, &tpc_args).unwrap();
         let mut tpc_payload = [0u8; 8];
-        write_u32(&mut tpc_payload, 0, fd).unwrap();
+        write_u32(&mut tpc_payload, 0, fd);
         write_u32(
             &mut tpc_payload, 4,
             crate::nvdrv::NVHOST_CTRL_GPU_GET_TPC_MASKS,
-        ).unwrap();
+        );
         let mut tpc_request = cmif_request(12, &tpc_payload);
         tpc_request.pointer_count = 1;
         tpc_request.pointer_buffers[0] = GuestIpcPointerBuffer {
@@ -10546,7 +10546,9 @@ mod registered_service_request_reply_tests {
         );
     }
 
-n nvhost_ctrl_user_event_query_handle_tracks_signal_and_kill_ioctls() {
+
+    #[test]
+    fn nvhost_ctrl_user_event_query_handle_tracks_signal_and_kill_ioctls() {
         const PROCESS_ID: u64 = 0xA4F2;
         const INPUT_ADDRESS: u64 = 0x90_000;
         const OUTPUT_ADDRESS: u64 = 0x91_000;
