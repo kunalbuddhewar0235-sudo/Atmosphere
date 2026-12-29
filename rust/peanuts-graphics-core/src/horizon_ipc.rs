@@ -1737,9 +1737,6 @@ impl GuestIpcRuntime {
             let Some(session) = slot.as_ref().copied() else { continue; };
             let object = GuestHandleObject::Session { object_id: session.object_id };
             if process.handle_object_reference_count(object) == 0 {
-                if let Some(port_object_id) = session.registered_service_port_object_id {
-                    Self::release_sm_service_session(port_object_id);
-                }
                 if let Some(connection_id) = session.registered_service_connection_id {
                     self.session_leases.retain(|lease| lease.object_id != session.object_id);
                     Self::close_sm_service_connection(
@@ -1751,6 +1748,127 @@ impl GuestIpcRuntime {
             }
         }
         self.prune_orphaned_sm_services(process);
+        self.prune_orphaned_shared_memories(process);
+    }
+
+    fn export_session_handle(
+        &self,
+        process: &GuestProcessSession,
+        handle: u32,
+        move_handle: bool,
+    ) -> Result<(IpcSession, SmServiceSessionLease), GuestSyncSvcResult> {
+        let session_index = self.session_index_for_handle(process, handle)
+            .map_err(|_| GuestSyncSvcResult::InvalidHandle)?;
+        let session = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .copied()
+            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        let connection_id = session.registered_service_connection_id
+            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        if session.service != IpcServiceKind::Registered
+            || (session.registered_server_side && !move_handle)
+        {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+        let lease = self.session_leases.iter()
+            .find(|lease| {
+                lease.object_id == session.object_id
+                    && lease.connection_id == connection_id
+                    && lease.server_side == session.registered_server_side
+            })
+            .cloned()
+            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        let registry = sm_service_registry_lock();
+        let connection = registry.connections.iter().flatten()
+            .find(|connection| connection.connection_id == connection_id)
+            .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+        let endpoint_matches = if session.registered_server_side {
+            connection.server_session_object_id == Some(session.object_id)
+        } else {
+            connection.client_session_object_id == session.object_id
+        };
+        if !endpoint_matches
+            || !connection.client_open
+            || !connection.server_open
+            || connection.pending_request_sequence.is_some()
+            || connection.in_flight_request_sequence.is_some()
+            || connection.pending_reply_sequence.is_some()
+            || registry.messages.iter().flatten()
+                .any(|message| message.connection_id == connection_id)
+        {
+            return Err(GuestSyncSvcResult::InvalidState);
+        }
+        Ok((session, lease))
+    }
+
+    fn import_session_handle(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session: IpcSession,
+        lease: &SmServiceSessionLease,
+    ) -> Result<u32, GuestSyncSvcResult> {
+        if session.service != IpcServiceKind::Registered
+            || session.object_id == 0
+            || session.registered_service_connection_id != Some(lease.connection_id)
+            || session.registered_server_side != lease.server_side
+            || lease.object_id != session.object_id
+        {
+            return Err(GuestSyncSvcResult::InvalidHandle);
+        }
+        let process_id = process.address_space_owner_process_id();
+        let process_generation = process.process_object_generation();
+        if process_id == 0 || process_generation == 0 {
+            return Err(GuestSyncSvcResult::InvalidState);
+        }
+        if let Some(existing) = self.sessions.iter().flatten()
+            .find(|existing| existing.object_id == session.object_id)
+        {
+            if existing.registered_service_connection_id != session.registered_service_connection_id
+                || existing.registered_server_side != session.registered_server_side
+            {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
+            return process.insert_session_handle(session.object_id)
+                .map_err(|_| GuestSyncSvcResult::OutOfHandles);
+        }
+        let Some(slot) = self.sessions.iter().position(Option::is_none) else {
+            return Err(GuestSyncSvcResult::OutOfHandles);
+        };
+        self.session_leases.try_reserve(1)
+            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+
+        {
+            let mut registry = sm_service_registry_lock();
+            let connection = registry.connections.iter_mut().flatten()
+                .find(|connection| connection.connection_id == lease.connection_id)
+                .ok_or(GuestSyncSvcResult::InvalidHandle)?;
+            let endpoint_matches = if session.registered_server_side {
+                connection.server_session_object_id == Some(session.object_id)
+                    && sm_service_session_reference_count(lease.connection_id, true) != 0
+            } else {
+                connection.client_session_object_id == session.object_id
+                    && sm_service_session_reference_count(lease.connection_id, false) != 0
+            };
+            if !endpoint_matches
+                || !connection.client_open
+                || !connection.server_open
+                || connection.pending_request_sequence.is_some()
+                || connection.in_flight_request_sequence.is_some()
+                || connection.pending_reply_sequence.is_some()
+            {
+                return Err(GuestSyncSvcResult::InvalidState);
+            }
+            let handle = process.insert_session_handle(session.object_id)
+                .map_err(|_| GuestSyncSvcResult::OutOfHandles)?;
+            if session.registered_server_side {
+                connection.server_process_id = process_id;
+                connection.server_process_generation = process_generation;
+            }
+            drop(registry);
+            self.sessions[slot] = Some(session);
+            self.session_leases.push(lease.clone());
+            return Ok(handle);
+        }
     }
 
 
