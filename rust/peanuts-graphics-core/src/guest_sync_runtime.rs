@@ -725,6 +725,51 @@ impl GuestSyncRuntime {
         GuestSyncSvcResult::Success
     }
 
+    /// Close an entire set of event handles transactionally. All handles
+    /// and event metadata are checked before the process handle table changes;
+    /// metadata cleanup after that point is allocation-free and infallible.
+    pub(crate) fn close_event_handles_batch(
+        &mut self,
+        process: &mut GuestProcessSession,
+        handles: &[GuestHandle],
+    ) -> GuestSyncSvcResult {
+        if self.validate_owner(process).is_err() {
+            return GuestSyncSvcResult::InvalidState;
+        }
+        for (index, handle) in handles.iter().copied().enumerate() {
+            if handles[..index].contains(&handle) {
+                return GuestSyncSvcResult::InvalidHandle;
+            }
+            let Ok(GuestHandleObject::Event { object_id }) = process.handle_object(handle) else {
+                return GuestSyncSvcResult::InvalidHandle;
+            };
+            if !self.endpoints.iter().any(|endpoint| endpoint.object_id == object_id) {
+                return GuestSyncSvcResult::InvalidHandle;
+            }
+        }
+
+        let removed = match process.close_handles_batch(handles) {
+            Ok(objects) => objects,
+            Err(_) => return GuestSyncSvcResult::InvalidHandle,
+        };
+        for object in removed {
+            if process.handle_object_reference_count(object) != 0 {
+                continue;
+            }
+            let GuestHandleObject::Event { object_id } = object else {
+                // The preflight above makes this unreachable.
+                continue;
+            };
+            if let Some(position) = self.endpoints.iter()
+                .position(|endpoint| endpoint.object_id == object_id)
+            {
+                self.endpoints.remove(position);
+            }
+        }
+        self.prune_orphan_signals();
+        GuestSyncSvcResult::Success
+    }
+
     pub fn prune_orphan_process_wait_objects(
         &mut self,
         process: &GuestProcessSession,
