@@ -1359,7 +1359,7 @@ impl NvHostCtrlDevice {
         require_len(input, 16)?;
         let syncpoint_id = read_u32(input, 0)?;
         let threshold = read_u32(input, 4)?;
-        let _timeout_us = read_u32(input, 8)? as i32;
+        let timeout_us = read_u32(input, 8)? as i32;
         let requested_event_id = read_u32(input, 12)?;
         NvHostSyncpointTable::validate_id(syncpoint_id)
             .map_err(|_| NvDrvError::InvalidArgument)?;
@@ -1371,6 +1371,11 @@ impl NvHostCtrlDevice {
         let mut output = input.to_vec();
         self.last_wait_timed_out = !reached;
         if reached {
+            return Ok(output);
+        }
+        // A zero timeout is a pure poll. Do not reserve a user-event slot:
+        // libnx does not QueryEvent on this path, so such a slot would leak.
+        if timeout_us == 0 {
             return Ok(output);
         }
 
@@ -2720,6 +2725,23 @@ mod transfer_memory_initialization_tests {
         let mut manager = NvDrvManager::new();
         let ctrl_fd = manager.open(NvDrvDevice::NvHostCtrl).unwrap();
         let mut memory_api = TestNvDrvMemoryApi::default();
+
+        let mut poll = [0u8; 16];
+        write_u32(&mut poll, 0, 3).unwrap();
+        write_u32(&mut poll, 4, 2).unwrap();
+        write_u32(&mut poll, 8, 0).unwrap();
+        write_u32(&mut poll, 12, 0).unwrap();
+        let polled = manager.ioctl(
+            ctrl_fd, NVHOST_IOCTL_CTRL_EVENT_WAIT, &poll, &mut memory_api,
+        );
+        assert_eq!(polled.result, NvResultCode::Timeout);
+        assert_eq!(polled.output.len(), 16);
+        assert_eq!(read_u32(&polled.output, 12), Ok(0));
+        assert_eq!(
+            manager.ctrl_user_event_state(ctrl_fd, 0),
+            None,
+            "zero-timeout polling must not allocate a query event",
+        );
 
         let mut wait = [0u8; 16];
         write_u32(&mut wait, 0, 3).unwrap();
