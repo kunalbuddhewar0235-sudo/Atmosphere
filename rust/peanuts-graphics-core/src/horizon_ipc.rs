@@ -47,6 +47,7 @@ const SVC_UNMAP_TRANSFER_MEMORY: u32 = 0x52;
 const CUR_PROCESS_HANDLE: u32 = 0xFFFF_8001;
 const SVC_CONNECT_TO_NAMED_PORT: u32 = 0x1F;
 const SVC_SEND_SYNC_REQUEST: u32 = 0x21;
+const SVC_SEND_SYNC_REQUEST_WITH_USER_BUFFER: u32 = 0x22;
 const SVC_ACCEPT_SESSION: u32 = 0x41;
 const SVC_REPLY_AND_RECEIVE: u32 = 0x43;
 const SVC_REPLY_AND_RECEIVE_WITH_USER_BUFFER: u32 = 0x44;
@@ -350,8 +351,9 @@ struct SmServiceMessage {
     client_session_object_id: u64,
     client_thread_id: u64,
     client_thread_incarnation: u64,
-    client_tls_address: u64,
-    client_tls_identity: GuestMemoryRegionIdentity,
+    client_message_buffer_address: u64,
+    client_message_buffer_size: usize,
+    client_message_buffer_identity: GuestMemoryRegionIdentity,
     request: [u8; HIPC_MESSAGE_SIZE],
     reply: Option<[u8; HIPC_MESSAGE_SIZE]>,
     buffer_transfers: Vec<SmServiceBufferTransfer>,
@@ -1489,7 +1491,7 @@ impl GuestIpcRuntime {
             Ok(transfers) => transfers,
             Err(error) => return Some(Err(error)),
         };
-        let client_tls_identity = match process.address_space()
+        let client_message_buffer_identity = match process.address_space()
             .and_then(|memory| memory.mapped_region_identity(tls_address, HIPC_MESSAGE_SIZE).ok())
         {
             Some(identity) => identity,
@@ -1540,8 +1542,8 @@ impl GuestIpcRuntime {
             client_session_object_id: session.object_id,
             client_thread_id: thread_id,
             client_thread_incarnation: thread.incarnation,
-            client_tls_address: tls_address,
-            client_tls_identity,
+            client_message_buffer_address: tls_address,
+            client_message_buffer_identity,
             request,
             reply: None,
             buffer_transfers,
@@ -2205,10 +2207,13 @@ impl GuestIpcRuntime {
                     let Some(reply) = message.reply else { continue; };
                     let outputs_valid = process.address_space().is_some_and(|memory| {
                         memory.mapped_region_identity(
-                            message.client_tls_address,
-                            HIPC_MESSAGE_SIZE,
-                        ).ok() == Some(message.client_tls_identity)
-                            && memory.validate_write(message.client_tls_address, HIPC_MESSAGE_SIZE)
+                            message.client_message_buffer_address,
+                            message.client_message_buffer_size,
+                        ).ok() == Some(message.client_message_buffer_identity)
+                            && memory.validate_write(
+                                message.client_message_buffer_address,
+                                message.client_message_buffer_size,
+                            )
                             && message.buffer_transfers.iter().all(|transfer| {
                                 if !transfer.kind.writes_client() {
                                     return true;
@@ -2254,7 +2259,7 @@ impl GuestIpcRuntime {
                             }
                         }
                         if !copyback_failed
-                            && memory.write(message.client_tls_address, &reply).is_err()
+                            && memory.write(message.client_message_buffer_address, &reply).is_err()
                         {
                             copyback_failed = true;
                         }
