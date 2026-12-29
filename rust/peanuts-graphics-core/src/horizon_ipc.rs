@@ -2566,6 +2566,34 @@ mod copy_handle_descriptor_tests {
         payload
     }
 
+    fn register_tipc_sm_client(
+        runtime: &mut GuestIpcRuntime,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+    ) {
+        let mut request = sm_tipc_request(0, &[]);
+        request.has_pid = true;
+        let reply = runtime.dispatch_tipc(process, session_index, &request).unwrap();
+        assert_eq!(read_u32(&reply.raw, 0), Some(RESULT_SUCCESS as u32));
+    }
+
+    fn register_cmif_sm_client(
+        runtime: &mut GuestIpcRuntime,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+    ) {
+        let mut request = sm_cmif_request(0, &[]);
+        request.has_pid = true;
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let reply = runtime.dispatch_cmif(
+            process, session_index, &request,
+            &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+        ).unwrap();
+        assert_eq!(read_u32(&reply.raw, CMIF_HEADER_SIZE + 8), Some(RESULT_SUCCESS as u32));
+    }
+
     #[test]
     fn tipc_sm_registry_enforces_owner_uniqueness_quota_and_unregister() {
         let mut owner_process = ready_process_for_control_tests();
