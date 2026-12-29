@@ -3105,10 +3105,10 @@ mod tests {
         let identity = source.mapped_region_identity(0x20000, PAGE_SIZE).unwrap();
         source.unmap(0x20000).unwrap();
         source.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
-        assert_eq!(
+        assert!(matches!(
             source.export_shared_region(0x20000, PAGE_SIZE, identity),
             Err(MemoryError::StaleMappingIdentity),
-        );
+        ));
     }
 
 }
