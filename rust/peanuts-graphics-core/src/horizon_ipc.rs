@@ -752,13 +752,18 @@ impl GuestIpcRuntime {
         } else {
             connection.client_open = false;
         }
-        if !connection.client_open && !connection.server_open {
-            registry.connections[index] = None;
+        if !server_side || (!connection.client_open && !connection.server_open) {
+            connection.pending_request_sequence = None;
+            connection.in_flight_request_sequence = None;
+            connection.pending_reply_sequence = None;
             for message in &mut registry.messages {
                 if message.is_some_and(|message| message.connection_id == connection_id) {
                     *message = None;
                 }
             }
+        }
+        if !connection.client_open && !connection.server_open {
+            registry.connections[index] = None;
         } else {
             registry.connections[index] = Some(connection);
         }
@@ -1336,6 +1341,7 @@ impl GuestIpcRuntime {
             || parsed.send_count != 0
             || parsed.receive_count != 0
             || parsed.exchange_count != 0
+            || parsed.receive_static_mode != 0
             || parsed.receive_static_count != 0
             || parsed.copy_count != 0
             || parsed.move_count != 0
@@ -1847,12 +1853,15 @@ impl GuestIpcRuntime {
         // Server side: resolve the first signaled endpoint in the original
         // ReplyAndReceive handle-array order, or complete a finite timeout.
         let now = Instant::now();
-        for wait_index in 0..self.pending_reply_and_receive.len() {
+        let mut wait_index = 0usize;
+        while wait_index < self.pending_reply_and_receive.len() {
             let wait = self.pending_reply_and_receive[wait_index];
-            let Some(thread) = process.thread(wait.thread_id) else { continue; };
-            if thread.incarnation != wait.thread_incarnation
-                || thread.state != crate::guest_process::GuestThreadState::Blocked
-            {
+            let thread_is_waiting = process.thread(wait.thread_id).is_some_and(|thread| {
+                thread.incarnation == wait.thread_incarnation
+                    && thread.state == crate::guest_process::GuestThreadState::Blocked
+            });
+            if !thread_is_waiting {
+                self.pending_reply_and_receive.remove(wait_index);
                 continue;
             }
             let mut ready: Option<(u32, u32, u64, Option<u64>, GuestIpcWakeKind)> = None;
@@ -1967,6 +1976,7 @@ impl GuestIpcRuntime {
                 }
                 return None;
             }
+            wait_index += 1;
         }
         None
     }
