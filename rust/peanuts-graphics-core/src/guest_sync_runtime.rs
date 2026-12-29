@@ -2445,6 +2445,18 @@ mod tests {
             .export_process_wait_handle(&sender, sender_handle)
             .unwrap();
 
+        // An independent process runtime registering the same target
+        // incarnation must resolve the identical shared kernel wait state.
+        let mut independent_waiter = ready_process_with_owner_id(0x47);
+        let mut independent_runtime = GuestSyncRuntime::new();
+        let independent_handle = independent_runtime
+            .register_process_wait_handle(&mut independent_waiter, &target)
+            .unwrap();
+        let independent_transfer = independent_runtime
+            .export_process_wait_handle(&independent_waiter, independent_handle)
+            .unwrap();
+        assert!(Arc::ptr_eq(&transfer.state, &independent_transfer.state));
+
         let mut receiver_runtime = GuestSyncRuntime::new();
         let imported = receiver_runtime.import_process_wait_handles(
             &mut receiver,
