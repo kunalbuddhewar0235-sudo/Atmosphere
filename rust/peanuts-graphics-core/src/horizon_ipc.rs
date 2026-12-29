@@ -6110,9 +6110,10 @@ impl GuestIpcRuntime {
                 let reply = if is_ctrl_gpu
                     && command == crate::nvdrv::NVHOST_CTRL_GPU_GET_CHARACTERISTICS
                 {
-                    // Ioctl3 splits the 16-byte argp structure from the 160-byte
-                    // GM20B characteristics structure returned through inline_output.
-                    if command_size != 16 || input.len() != 16
+                    // Ioctl3 keeps the full 176-byte argp structure in its
+                    // primary input/output buffers and duplicates the 160-byte
+                    // GM20B characteristics payload into inline_output.
+                    if command_size != 176 || input.len() != 176
                         || extra_output.is_none_or(|buffer| buffer.size != 160)
                     {
                         NvDrvReply {
@@ -6120,27 +6121,23 @@ impl GuestIpcRuntime {
                             output: Vec::new(),
                         }
                     } else {
-                        let mut combined = Vec::new();
-                        combined.try_reserve_exact(176)
-                            .map_err(|_| HorizonIpcError::OutOfResource)?;
-                        combined.extend_from_slice(&input);
-                        combined.resize(176, 0);
                         let mut memory = ProcessNvDrvMemoryApi::new(
                             process, gpu_memory_map, maxwell,
                         );
-                        let mut raw = self.nvdrv.ioctl(fd, command, &combined, &mut memory);
+                        let raw = self.nvdrv.ioctl(fd, command, &input, &mut memory);
                         if raw.result == NvResultCode::Success && raw.output.len() == 176 {
                             inline_reply.try_reserve_exact(160)
                                 .map_err(|_| HorizonIpcError::OutOfResource)?;
                             inline_reply.extend_from_slice(&raw.output[16..176]);
-                            raw.output.truncate(16);
+                            raw
                         } else if raw.result == NvResultCode::Success {
-                            raw = NvDrvReply {
+                            NvDrvReply {
                                 result: NvResultCode::InvalidSize,
                                 output: Vec::new(),
-                            };
+                            }
+                        } else {
+                            raw
                         }
-                        raw
                     }
                 } else if is_ctrl_gpu
                     && command == crate::nvdrv::NVHOST_CTRL_GPU_GET_TPC_MASKS
@@ -10429,6 +10426,7 @@ mod registered_service_request_reply_tests {
         const OUTPUT_ADDRESS: u64 = 0x95_000;
         const INLINE_ADDRESS: u64 = 0x96_000;
         const CHARACTERISTICS_SIZE: usize = 0xA0;
+        const CHARACTERISTICS_ARGS_SIZE: usize = 16 + CHARACTERISTICS_SIZE;
 
         let mut process = process_with_ipc_thread(PROCESS_ID);
         for address in [INPUT_ADDRESS, OUTPUT_ADDRESS, INLINE_ADDRESS] {
@@ -10447,7 +10445,7 @@ mod registered_service_request_reply_tests {
 
         // Ioctl3 GET_CHARACTERISTICS: 16-byte argument output plus 160-byte
         // inline characteristics output.
-        let mut characteristics_args = [0u8; 16];
+        let mut characteristics_args = [0u8; CHARACTERISTICS_ARGS_SIZE];
         write_u64(&mut characteristics_args, 0, CHARACTERISTICS_SIZE as u64);
         write_u64(&mut characteristics_args, 8, 1);
         process.address_space_mut().unwrap()
@@ -10462,14 +10460,14 @@ mod registered_service_request_reply_tests {
         let mut characteristics_request = cmif_request(12, &characteristics_payload);
         characteristics_request.pointer_count = 1;
         characteristics_request.pointer_buffers[0] = GuestIpcPointerBuffer {
-            index: 0, address: INPUT_ADDRESS, size: 16,
+            index: 0, address: INPUT_ADDRESS, size: CHARACTERISTICS_ARGS_SIZE as u64,
         };
         characteristics_request.send_count = 1;
         characteristics_request.receive_count = 2;
         characteristics_request.receive_static_count = 2;
         characteristics_request.receive_static_mode = 4;
         characteristics_request.receive_static_buffers[0] = GuestIpcReceiveStatic {
-            address: OUTPUT_ADDRESS, size: 16,
+            address: OUTPUT_ADDRESS, size: CHARACTERISTICS_ARGS_SIZE as u64,
         };
         characteristics_request.receive_static_buffers[1] = GuestIpcReceiveStatic {
             address: INLINE_ADDRESS, size: CHARACTERISTICS_SIZE as u64,
@@ -10481,11 +10479,13 @@ mod registered_service_request_reply_tests {
         ).unwrap();
         assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
 
-        let mut characteristics_output = [0u8; 16];
+        let mut characteristics_output = [0u8; CHARACTERISTICS_ARGS_SIZE];
         process.address_space().unwrap()
             .read(OUTPUT_ADDRESS, &mut characteristics_output).unwrap();
         assert_eq!(read_u64(&characteristics_output, 0), Ok(160));
         assert_eq!(read_u64(&characteristics_output, 8), Ok(0xDEAD_BEEF));
+        assert_eq!(read_u32(&characteristics_output, 16), Ok(0x120));
+        assert_eq!(read_u32(&characteristics_output, 20), Ok(0x0B));
         let mut characteristics_inline = [0u8; CHARACTERISTICS_SIZE];
         process.address_space().unwrap()
             .read(INLINE_ADDRESS, &mut characteristics_inline).unwrap();
