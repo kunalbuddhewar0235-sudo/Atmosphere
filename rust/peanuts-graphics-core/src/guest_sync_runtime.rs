@@ -47,22 +47,29 @@ pub(crate) struct GuestEventTransfer {
     pub(crate) signaled: Arc<AtomicBool>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Shared process wait state. A copied process handle is an alias to this
+/// state, not a snapshot: ResetSignal and terminal notification are visible
+/// through every process-local handle table importing the object.
+#[derive(Debug)]
+pub(crate) struct GuestProcessWaitState {
+    pub(crate) state_change_signaled: AtomicBool,
+    pub(crate) start_published: AtomicBool,
+    pub(crate) exited: AtomicBool,
+}
+
+#[derive(Clone, Debug)]
 struct GuestProcessWaitObject {
     process_id: u64,
     process_generation: u64,
-    state_change_signaled: bool,
-    exited: bool,
+    state: Arc<GuestProcessWaitState>,
 }
 
-/// Snapshot of a generation-qualified process wait object while it is carried
-/// by a HIPC copy/move handle descriptor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Shared backing retained while a process wait handle is carried by HIPC.
+#[derive(Clone)]
 pub(crate) struct GuestProcessWaitTransfer {
     pub(crate) process_id: u64,
     pub(crate) process_generation: u64,
-    pub(crate) state_change_signaled: bool,
-    pub(crate) exited: bool,
+    pub(crate) state: Arc<GuestProcessWaitState>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,12 +322,11 @@ impl GuestSyncRuntime {
             .map_err(Self::map_process_error)?;
         let index = self.process_wait_object_index(process_id, process_generation)
             .ok_or(GuestSyncSvcResult::InvalidHandle)?;
-        let object = self.process_wait_objects[index];
+        let object = &self.process_wait_objects[index];
         Ok(GuestProcessWaitTransfer {
             process_id: object.process_id,
             process_generation: object.process_generation,
-            state_change_signaled: object.state_change_signaled,
-            exited: object.exited,
+            state: Arc::clone(&object.state),
         })
     }
 
@@ -453,6 +459,13 @@ impl GuestSyncRuntime {
             if transfer.process_id == 0 || transfer.process_generation == 0 {
                 return Err(GuestSyncSvcResult::InvalidHandle);
             }
+            if transfers[..index].iter().any(|prior| {
+                prior.process_id == transfer.process_id
+                    && prior.process_generation == transfer.process_generation
+                    && !Arc::ptr_eq(&prior.state, &transfer.state)
+            }) {
+                return Err(GuestSyncSvcResult::InvalidHandle);
+            }
             if self.process_wait_object_index(
                 transfer.process_id,
                 transfer.process_generation,
@@ -485,15 +498,25 @@ impl GuestSyncRuntime {
                 transfer.process_id,
                 transfer.process_generation,
             ) {
-                self.process_wait_objects[index].state_change_signaled |=
-                    transfer.state_change_signaled;
-                self.process_wait_objects[index].exited |= transfer.exited;
+                let existing = &mut self.process_wait_objects[index];
+                transfer.state.state_change_signaled.fetch_or(
+                    existing.state.state_change_signaled.load(Ordering::Acquire),
+                    Ordering::AcqRel,
+                );
+                transfer.state.start_published.fetch_or(
+                    existing.state.start_published.load(Ordering::Acquire),
+                    Ordering::AcqRel,
+                );
+                transfer.state.exited.fetch_or(
+                    existing.state.exited.load(Ordering::Acquire),
+                    Ordering::AcqRel,
+                );
+                existing.state = Arc::clone(&transfer.state);
             } else {
                 self.process_wait_objects.push(GuestProcessWaitObject {
                     process_id: transfer.process_id,
                     process_generation: transfer.process_generation,
-                    state_change_signaled: transfer.state_change_signaled,
-                    exited: transfer.exited,
+                    state: Arc::clone(&transfer.state),
                 });
             }
         }
@@ -509,8 +532,8 @@ impl GuestSyncRuntime {
         self.process_wait_objects.iter().map(|object| (
             object.process_id,
             object.process_generation,
-            object.state_change_signaled,
-            object.exited,
+            object.state.start_published.load(Ordering::Acquire),
+            object.state.exited.load(Ordering::Acquire),
         ))
     }
 
@@ -547,14 +570,23 @@ impl GuestSyncRuntime {
             .map_err(Self::map_process_error)?;
         match existing {
             Some(index) => {
-                self.process_wait_objects[index].state_change_signaled |= state_change_signaled;
-                self.process_wait_objects[index].exited |= exited;
+                let state = &self.process_wait_objects[index].state;
+                if state_change_signaled {
+                    state.state_change_signaled.store(true, Ordering::Release);
+                    state.start_published.store(true, Ordering::Release);
+                }
+                if exited {
+                    state.exited.store(true, Ordering::Release);
+                }
             }
             None => self.process_wait_objects.push(GuestProcessWaitObject {
                 process_id,
                 process_generation,
-                state_change_signaled,
-                exited,
+                state: Arc::new(GuestProcessWaitState {
+                    state_change_signaled: AtomicBool::new(state_change_signaled),
+                    start_published: AtomicBool::new(state_change_signaled),
+                    exited: AtomicBool::new(exited),
+                }),
             }),
         }
         Ok(handle)
@@ -579,11 +611,16 @@ impl GuestSyncRuntime {
         let Some(index) = self.process_wait_object_index(process_id, process_generation) else {
             return false;
         };
-        if self.process_wait_objects[index].exited {
+        let state = &self.process_wait_objects[index].state;
+        if state.exited.load(Ordering::Acquire) {
             return false;
         }
-        if !self.process_wait_objects[index].state_change_signaled {
-            self.process_wait_objects[index].state_change_signaled = true;
+        if !state.start_published.swap(true, Ordering::AcqRel) {
+            state.state_change_signaled.store(true, Ordering::Release);
+        }
+        // Every process-local runtime sharing this state must complete its own
+        // pending waits when the first publication becomes visible.
+        if state.state_change_signaled.load(Ordering::Acquire) {
             self.complete_waiters_for_target(
                 GuestWaitTarget::Process {
                     process_id,
@@ -616,7 +653,7 @@ impl GuestSyncRuntime {
         let Some(index) = self.process_wait_object_index(process_id, process_generation) else {
             return false;
         };
-        self.process_wait_objects[index].exited = true;
+        self.process_wait_objects[index].state.exited.store(true, Ordering::Release);
         self.complete_waiters_for_target(
             GuestWaitTarget::Process {
                 process_id,
@@ -740,11 +777,13 @@ impl GuestSyncRuntime {
                 let Some(index) = self.process_wait_object_index(process_id, process_generation) else {
                     return GuestSyncSvcResult::InvalidHandle;
                 };
-                let object = &mut self.process_wait_objects[index];
-                if object.exited || !object.state_change_signaled {
+                let state = &self.process_wait_objects[index].state;
+                if state.exited.load(Ordering::Acquire)
+                    || !state.state_change_signaled.load(Ordering::Acquire)
+                {
                     return GuestSyncSvcResult::InvalidState;
                 }
-                object.state_change_signaled = false;
+                state.state_change_signaled.store(false, Ordering::Release);
                 GuestSyncSvcResult::Success
             }
             Ok(
@@ -776,8 +815,11 @@ impl GuestSyncRuntime {
             GuestHandleObject::Process { process_id, process_generation } => {
                 let index = self.process_wait_object_index(process_id, process_generation)
                     .ok_or(GuestSyncSvcResult::InvalidHandle)?;
-                let object = self.process_wait_objects[index];
-                Ok(object.exited || object.state_change_signaled)
+                let state = &self.process_wait_objects[index].state;
+                Ok(
+                    state.exited.load(Ordering::Acquire)
+                        || state.state_change_signaled.load(Ordering::Acquire),
+                )
             }
             GuestHandleObject::Thread { .. }
             | GuestHandleObject::Session { .. }
@@ -1318,8 +1360,9 @@ impl GuestSyncRuntime {
             GuestWaitTarget::Process { process_id, process_generation } => {
                 self.process_wait_object_index(process_id, process_generation)
                     .is_some_and(|index| {
-                        let object = self.process_wait_objects[index];
-                        object.exited || object.state_change_signaled
+                        let state = &self.process_wait_objects[index].state;
+                        state.exited.load(Ordering::Acquire)
+                            || state.state_change_signaled.load(Ordering::Acquire)
                     })
             }
         }
