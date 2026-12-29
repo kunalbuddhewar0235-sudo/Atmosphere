@@ -2970,6 +2970,59 @@ mod copy_handle_descriptor_tests {
             runtime.sessions[0].unwrap().service_for_domain_object(object_id),
             Some(IpcServiceKind::Hid),
         );
+
+        // Exchange buffers are descriptors too; reject them before removing
+        // the domain object even when no copy/move handles are present.
+        malformed.copy_count = 0;
+        malformed.exchange_count = 1;
+        assert!(matches!(
+            runtime.dispatch_cmif(
+                &mut process, 0, &malformed, &mut sync_runtime,
+                &mut gpu_memory_map, &mut maxwell,
+            ),
+            Err(HorizonIpcError::UnsupportedMessage),
+        ));
+        assert_eq!(
+            runtime.sessions[0].unwrap().service_for_domain_object(object_id),
+            Some(IpcServiceKind::Hid),
+        );
+
+        // Receive-list descriptors must also be rejected for compact
+        // CloseObject messages.
+        malformed.exchange_count = 0;
+        malformed.receive_list_type = 2;
+        malformed.receive_list_entry_count = 1;
+        malformed.receive_list_entries[0] = GuestIpcReceiveListEntry {
+            address: 0x40_000,
+            size: 0x100,
+        };
+        assert!(matches!(
+            runtime.dispatch_cmif(
+                &mut process, 0, &malformed, &mut sync_runtime,
+                &mut gpu_memory_map, &mut maxwell,
+            ),
+            Err(HorizonIpcError::UnsupportedMessage),
+        ));
+        assert_eq!(
+            runtime.sessions[0].unwrap().service_for_domain_object(object_id),
+            Some(IpcServiceKind::Hid),
+        );
+
+        malformed.receive_list_type = 0;
+        malformed.receive_list_entry_count = 0;
+        malformed.receive_list_entries[0] = GuestIpcReceiveListEntry::default();
+        malformed.receive_list_offset = 8;
+        assert!(matches!(
+            runtime.dispatch_cmif(
+                &mut process, 0, &malformed, &mut sync_runtime,
+                &mut gpu_memory_map, &mut maxwell,
+            ),
+            Err(HorizonIpcError::UnsupportedMessage),
+        ));
+        assert_eq!(
+            runtime.sessions[0].unwrap().service_for_domain_object(object_id),
+            Some(IpcServiceKind::Hid),
+        );
     }
 
     fn ready_process(owner: u64) -> GuestProcessSession {
