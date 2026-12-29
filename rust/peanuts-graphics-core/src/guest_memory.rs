@@ -3074,4 +3074,41 @@ mod tests {
         drop(second);
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn shared_region_alias_preserves_cross_address_space_page_identity() {
+        let mut source = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        let mut target = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        source.map(0x10000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        source.write(0x10000, &[1, 2, 3, 4]).unwrap();
+        let identity = source.mapped_region_identity(0x10000, PAGE_SIZE).unwrap();
+        let shared = source.export_shared_region(0x10000, PAGE_SIZE, identity).unwrap();
+
+        target.map_shared_region_alias(0x30000, &shared, Permissions::READ_WRITE).unwrap();
+        let mut observed = [0u8; 4];
+        target.read(0x30000, &mut observed).unwrap();
+        assert_eq!(observed, [1, 2, 3, 4]);
+
+        target.write(0x30000, &[9, 8, 7, 6]).unwrap();
+        source.read(0x10000, &mut observed).unwrap();
+        assert_eq!(observed, [9, 8, 7, 6]);
+
+        source.write(0x10000, &[5, 4, 3, 2]).unwrap();
+        target.read(0x30000, &mut observed).unwrap();
+        assert_eq!(observed, [5, 4, 3, 2]);
+    }
+
+    #[test]
+    fn shared_region_export_rejects_stale_source_mapping_identity() {
+        let mut source = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        source.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let identity = source.mapped_region_identity(0x20000, PAGE_SIZE).unwrap();
+        source.unmap(0x20000).unwrap();
+        source.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        assert_eq!(
+            source.export_shared_region(0x20000, PAGE_SIZE, identity),
+            Err(MemoryError::StaleMappingIdentity),
+        );
+    }
+
 }
