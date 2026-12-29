@@ -4263,13 +4263,13 @@ mod copy_handle_descriptor_tests {
         assert!(quota_handle.is_none());
 
         client_process.close_handle(first_client_handle).unwrap();
-        client_runtime.prune_orphaned_sessions(&client_process);
+        client_runtime.prune_orphaned_sessions(&mut client_process);
         let (released_quota_result, second_client_handle) =
             owner_runtime.get_sm_service_handle(&mut owner_process, owner_sm_index, name);
         assert_eq!(released_quota_result, RESULT_SUCCESS);
         let second_client_handle = second_client_handle.unwrap();
         owner_process.close_handle(second_client_handle).unwrap();
-        owner_runtime.prune_orphaned_sessions(&owner_process);
+        owner_runtime.prune_orphaned_sessions(&mut owner_process);
 
         let unregister = owner_runtime.dispatch_tipc(
             &mut owner_process,
@@ -4388,7 +4388,7 @@ mod copy_handle_descriptor_tests {
         );
 
         client_process.close_handle(client_handle).unwrap();
-        client_runtime.prune_orphaned_sessions(&client_process);
+        client_runtime.prune_orphaned_sessions(&mut client_process);
         let half_closed = sm_service_registry_lock().connections.iter()
             .flatten()
             .find(|entry| entry.connection_id == connection_id)
@@ -4397,7 +4397,7 @@ mod copy_handle_descriptor_tests {
         assert!(!half_closed.client_open && half_closed.server_open);
 
         owner_process.close_handle(server_handle).unwrap();
-        owner_runtime.prune_orphaned_sessions(&owner_process);
+        owner_runtime.prune_orphaned_sessions(&mut owner_process);
         assert!(!sm_service_registry_lock().connections.iter()
             .flatten()
             .any(|entry| entry.connection_id == connection_id));
