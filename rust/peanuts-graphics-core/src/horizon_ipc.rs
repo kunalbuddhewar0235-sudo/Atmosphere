@@ -3444,6 +3444,7 @@ impl GuestIpcRuntime {
         timeout_ns: u64,
         sync_runtime: &mut GuestSyncRuntime,
     ) -> GuestSvcResult {
+        #[cfg(test)] eprintln!("DIAG RAI00 buffer={:#x} size_raw={:#x} reply_target_raw={:#x}", message_buffer_address, message_buffer_size_raw, reply_target_raw);
         let message_buffer_size = match usize::try_from(message_buffer_size_raw) {
             Ok(size) => size,
             Err(_) => {
@@ -3468,6 +3469,7 @@ impl GuestIpcRuntime {
         } else {
             HIPC_MESSAGE_SIZE
         };
+        #[cfg(test)] eprintln!("DIAG RAI01 size checks passed mapped_size={} user_buffer={}", mapped_buffer_size, user_buffer);
         let message_buffer_identity = match process.address_space().and_then(|memory| {
             (memory.validate_read(message_buffer_address, mapped_buffer_size)
                 && memory.validate_write(message_buffer_address, mapped_buffer_size))
@@ -3480,6 +3482,7 @@ impl GuestIpcRuntime {
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
         };
+        #[cfg(test)] eprintln!("DIAG RAI02 message buffer identity acquired");
         let handles_pointer = handles_pointer;
         let handle_count = match u32::try_from(handle_count_raw) {
             Ok(count) => count as usize,
@@ -3514,6 +3517,7 @@ impl GuestIpcRuntime {
             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
         }
 
+        #[cfg(test)] eprintln!("DIAG RAI03 handles decoded count={}", handle_count);
         let mut targets = [PendingIpcWaitTarget::Empty; MAXIMUM_SESSIONS];
         for index in 0..handle_count {
             handles[index] = read_u32(&handle_bytes_buffer, index * 4).unwrap_or(0);
@@ -3578,6 +3582,7 @@ impl GuestIpcRuntime {
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
         };
+        #[cfg(test)] eprintln!("DIAG RAI04 before read_server_pointer_buffer");
         let pointer_buffer = match read_server_pointer_buffer(
             process, message_buffer_address,
         ) {
@@ -3594,6 +3599,7 @@ impl GuestIpcRuntime {
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
         };
+        #[cfg(test)] eprintln!("DIAG RAI05 pointer buffer read result present={}", pointer_buffer.is_some());
         if reply_target != 0 {
             if let Err(result) = self.queue_registered_reply(
                 process, reply_target, message_buffer_address, sync_runtime,
@@ -3603,10 +3609,12 @@ impl GuestIpcRuntime {
             }
         }
 
+        #[cfg(test)] eprintln!("DIAG RAI07 reply processing complete; before receive loop");
         for (handle_index, target) in targets[..handle_count].iter().copied().enumerate() {
             match target {
                 PendingIpcWaitTarget::Empty => {}
                 PendingIpcWaitTarget::ServerSession { connection_id } => {
+                    #[cfg(test)] eprintln!("DIAG RAI08 try receive connection={}", connection_id);
                     match self.try_receive_registered_request(
                         process,
                         message_buffer_address,
@@ -3615,11 +3623,13 @@ impl GuestIpcRuntime {
                         Some(sync_runtime),
                     ) {
                         Ok(Some((_, result))) => {
+                            #[cfg(test)] eprintln!("DIAG RAI09 try receive returned ready result={}", result);
                             context.x[0] = u64::from(result);
                             context.x[1] = handle_index as u64;
                             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
                         }
                         Err(result) => {
+                            #[cfg(test)] eprintln!("DIAG RAI10 try receive returned error={}", result as u32);
                             context.x[0] = result as u32 as u64;
                             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
                         }
