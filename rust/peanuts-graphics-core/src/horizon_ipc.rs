@@ -2835,25 +2835,6 @@ impl GuestIpcRuntime {
             }
             descriptor_end = offset;
         }
-        if receive_static_mode == 2 && parsed_reply.pointer_count != 0 {
-            descriptor_end = descriptor_end.checked_add(pointer_count.checked_mul(8)
-                .ok_or(GuestSyncSvcResult::InvalidState)?)
-                .ok_or(GuestSyncSvcResult::InvalidState)?;
-            let raw_size = raw_words.checked_mul(4)
-                .ok_or(GuestSyncSvcResult::InvalidState)?;
-            let minimum_receive_static_offset = descriptor_end.checked_add(raw_size)
-                .ok_or(GuestSyncSvcResult::InvalidState)?;
-            let receive_static_offset = hipc_receive_list_offset(
-                &reply, minimum_receive_static_offset,
-            ).ok_or(GuestSyncSvcResult::InvalidState)?;
-            let receive_static = parse_hipc_receive_static(&reply, receive_static_offset)
-                .ok_or(GuestSyncSvcResult::InvalidState)?;
-            if server_pointer_buffer.is_none_or(|buffer| {
-                buffer.address != receive_static.address || buffer.size as u64 != receive_static.size
-            }) {
-                return Err(GuestSyncSvcResult::InvalidPointer);
-            }
-        }
         let reply_handle_transfers = capture_ipc_handle_values(
             self,
             process,
