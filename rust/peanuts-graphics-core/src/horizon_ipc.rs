@@ -2794,10 +2794,8 @@ impl GuestIpcRuntime {
         // Horizon replies may carry PointerData, but not Send/Receive/Exchange
         // map buffers. Parse the complete response before transferring any
         // source handle so descriptor bounds and its ReceiveList index are known.
-        #[cfg(test)] eprintln!("DIAG QRP00 parsed reply begin");
         let parsed_reply = parse_hipc_request(tls_address, &reply)
             .ok_or(GuestSyncSvcResult::InvalidState)?;
-        #[cfg(test)] eprintln!("DIAG QRP01 parsed pointer_count={} raw_words={} mode={}", parsed_reply.pointer_count, raw_words, receive_static_mode);
         if parsed_reply.message_type != HIPC_CMIF_RESPONSE
             || parsed_reply.pointer_count != pointer_count
             || parsed_reply.send_count != 0
@@ -2835,7 +2833,6 @@ impl GuestIpcRuntime {
                 return Err(GuestSyncSvcResult::InvalidState);
             }
         }
-        #[cfg(test)] eprintln!("DIAG QRP02 before capture handle values");
         let reply_handle_transfers = capture_ipc_handle_values(
             self,
             process,
@@ -2844,7 +2841,6 @@ impl GuestIpcRuntime {
             &move_handles[..move_count],
         )?;
 
-        #[cfg(test)] eprintln!("DIAG QRP03 handle capture complete");
         let server_process_id = process.address_space_owner_process_id();
         let server_process_generation = process.process_object_generation();
         let mut registry = sm_service_registry_lock();
@@ -2874,7 +2870,6 @@ impl GuestIpcRuntime {
         }) else {
             return Err(GuestSyncSvcResult::InvalidState);
         };
-        #[cfg(test)] eprintln!("DIAG QRP04 found in-flight request sequence={}", sequence);
         let message = registry.messages[message_slot]
             .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
         if message.reply.is_some() {
@@ -2887,17 +2882,14 @@ impl GuestIpcRuntime {
         // ReceiveIndex to select independent ReceiveListData entries.
         let mut inline_pointer_outputs: Vec<(usize, Vec<u8>)> = Vec::new();
         if parsed_reply.pointer_count != 0 {
-            #[cfg(test)] eprintln!("DIAG QRP05 before client receive parsing message_buffer_size={}", message.client_message_buffer_size);
             let client_word1 = read_u32(&message.request, 4)
                 .ok_or(GuestSyncSvcResult::InvalidState)?;
             let client_receive_mode = ((client_word1 >> 10) & 0xF) as usize;
-            #[cfg(test)] eprintln!("DIAG QRP06 client_receive_mode={}", client_receive_mode);
             if client_receive_mode == 0 {
                 return Err(GuestSyncSvcResult::InvalidPointer);
             }
             let client_message_size = hipc_message_size_bytes(&message.request)
                 .ok_or(GuestSyncSvcResult::InvalidState)?;
-            #[cfg(test)] eprintln!("DIAG QRP07 client_message_size={}", client_message_size);
             let client_receive_offset = hipc_receive_list_offset(
                 &message.request,
                 client_message_size,
@@ -2905,7 +2897,6 @@ impl GuestIpcRuntime {
             if client_receive_offset > message.client_message_buffer_size {
                 return Err(GuestSyncSvcResult::InvalidPointer);
             }
-            #[cfg(test)] eprintln!("DIAG QRP08 client_receive_offset={}", client_receive_offset);
             let reply_message_size = hipc_message_size_bytes(&reply)
                 .ok_or(GuestSyncSvcResult::InvalidState)?;
             if reply_message_size > message.client_message_buffer_size {
@@ -2922,14 +2913,12 @@ impl GuestIpcRuntime {
             let memory = process.address_space()
                 .ok_or(GuestSyncSvcResult::InvalidState)?;
             let mut total_pointer_bytes = 0usize;
-            #[cfg(test)] eprintln!("DIAG QRP09 reply_message_size={} client_buffer_size={}", reply_message_size, message.client_message_buffer_size);
             let mut packed_receive_offset = 0usize;
             for (pointer_index, pointer) in parsed_reply.pointer_buffers
                 [..parsed_reply.pointer_count].iter().copied().enumerate()
             {
                 pointer.address.checked_add(pointer.size)
                     .ok_or(GuestSyncSvcResult::InvalidPointer)?;
-                #[cfg(test)] eprintln!("DIAG QRP10 pointer addr={:#x} size={} index={}", pointer.address, pointer.size, pointer.index);
                 let source_size = usize::try_from(pointer.size)
                     .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
                 total_pointer_bytes = total_pointer_bytes.checked_add(source_size)
@@ -2948,10 +2937,8 @@ impl GuestIpcRuntime {
                     }
                     memory.read(pointer.address, &mut data)
                         .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
-                    #[cfg(test)] eprintln!("DIAG QRP11 server pointer source read passed");
                 }
 
-                #[cfg(test)] eprintln!("DIAG QRP12 before destination route mode={}", client_receive_mode);
                 let client_destination = match client_receive_mode {
                     1 => {
                         // Inline ReceiveListData starts after the reply message,
@@ -2978,7 +2965,6 @@ impl GuestIpcRuntime {
                         if source_size != 0 {
                             inline_pointer_outputs.push((relative, data));
                         }
-                        #[cfg(test)] eprintln!("DIAG QRP13 inline destination={:#x} relative={} end={} packed={}", destination, relative, end, packed_receive_offset);
                         destination
                     }
                     2 => {
@@ -3052,13 +3038,11 @@ impl GuestIpcRuntime {
                     }
                 };
 
-                #[cfg(test)] eprintln!("DIAG QRP14 before pointer address rewrite dest={:#x}", client_destination);
                 rewrite_hipc_pointer_address(
                     &mut reply,
                     pointer_index,
                     client_destination,
                 )?;
-                #[cfg(test)] eprintln!("DIAG QRP15 pointer descriptor rewritten");
             }
 
             if !pointer_outputs.is_empty() {
@@ -3082,7 +3066,6 @@ impl GuestIpcRuntime {
         // Snapshot every output staging buffer before releasing the receiver's
         // temporary mappings. The client copies these bytes back only after its
         // original mapping identity has been revalidated.
-        #[cfg(test)] eprintln!("DIAG QRP16 before output staging snapshot transfers={}", message.buffer_transfers.len());
         {
             let memory = process.address_space_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
             for transfer in &mut message.buffer_transfers {
@@ -3097,10 +3080,8 @@ impl GuestIpcRuntime {
                 output.try_reserve_exact(transfer.size)
                     .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
                 output.resize(transfer.size, 0);
-                #[cfg(test)] eprintln!("DIAG QRP17 snapshot transfer kind={:?} server={:#x} size={}", transfer.kind, server_address, transfer.size);
                 memory.read_kernel(server_address, &mut output)
                     .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
-                #[cfg(test)] eprintln!("DIAG QRP18 output snapshot read passed");
                 transfer.output_data = output;
                 memory.unmap_ipc_staging_buffer(identity, mapped_size)
                     .map_err(|_| GuestSyncSvcResult::InvalidState)?;
@@ -3124,7 +3105,6 @@ impl GuestIpcRuntime {
             moved_handles[moved_count] = transfer.source_handle;
             moved_count += 1;
         }
-        #[cfg(test)] eprintln!("DIAG QRP19 output staging snapshot complete");
         let close_result = sync_runtime.close_ipc_handles_batch(
             process, &moved_handles[..moved_count],
         );
@@ -3148,7 +3128,6 @@ impl GuestIpcRuntime {
             let word1 = read_u32(&reply, 4).ok_or(GuestSyncSvcResult::InvalidState)?;
             write_u32(&mut reply, 4, word1 & !((0xF << 10) | (0x7FF << 20)));
         }
-        #[cfg(test)] eprintln!("DIAG QRP20 reply commit begins");
         message.reply_handle_transfers = reply_handle_transfers;
         message.reply_inline_pointer_outputs = inline_pointer_outputs;
         message.reply = Some(reply);
@@ -3444,7 +3423,6 @@ impl GuestIpcRuntime {
         timeout_ns: u64,
         sync_runtime: &mut GuestSyncRuntime,
     ) -> GuestSvcResult {
-        #[cfg(test)] eprintln!("DIAG RAI00 buffer={:#x} size_raw={:#x} reply_target_raw={:#x}", message_buffer_address, message_buffer_size_raw, reply_target_raw);
         let message_buffer_size = match usize::try_from(message_buffer_size_raw) {
             Ok(size) => size,
             Err(_) => {
@@ -3469,7 +3447,6 @@ impl GuestIpcRuntime {
         } else {
             HIPC_MESSAGE_SIZE
         };
-        #[cfg(test)] eprintln!("DIAG RAI01 size checks passed mapped_size={} user_buffer={}", mapped_buffer_size, user_buffer);
         let message_buffer_identity = match process.address_space().and_then(|memory| {
             (memory.validate_read(message_buffer_address, mapped_buffer_size)
                 && memory.validate_write(message_buffer_address, mapped_buffer_size))
@@ -3482,7 +3459,6 @@ impl GuestIpcRuntime {
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
         };
-        #[cfg(test)] eprintln!("DIAG RAI02 message buffer identity acquired");
         let handles_pointer = handles_pointer;
         let handle_count = match u32::try_from(handle_count_raw) {
             Ok(count) => count as usize,
@@ -3517,7 +3493,6 @@ impl GuestIpcRuntime {
             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
         }
 
-        #[cfg(test)] eprintln!("DIAG RAI03 handles decoded count={}", handle_count);
         let mut targets = [PendingIpcWaitTarget::Empty; MAXIMUM_SESSIONS];
         for index in 0..handle_count {
             handles[index] = read_u32(&handle_bytes_buffer, index * 4).unwrap_or(0);
@@ -3582,7 +3557,6 @@ impl GuestIpcRuntime {
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
         };
-        #[cfg(test)] eprintln!("DIAG RAI04 before read_server_pointer_buffer");
         let pointer_buffer = match read_server_pointer_buffer(
             process, message_buffer_address,
         ) {
@@ -3599,7 +3573,6 @@ impl GuestIpcRuntime {
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
         };
-        #[cfg(test)] eprintln!("DIAG RAI05 pointer buffer read result present={}", pointer_buffer.is_some());
         if reply_target != 0 {
             if let Err(result) = self.queue_registered_reply(
                 process, reply_target, message_buffer_address, sync_runtime,
@@ -3609,12 +3582,10 @@ impl GuestIpcRuntime {
             }
         }
 
-        #[cfg(test)] eprintln!("DIAG RAI07 reply processing complete; before receive loop");
         for (handle_index, target) in targets[..handle_count].iter().copied().enumerate() {
             match target {
                 PendingIpcWaitTarget::Empty => {}
                 PendingIpcWaitTarget::ServerSession { connection_id } => {
-                    #[cfg(test)] eprintln!("DIAG RAI08 try receive connection={}", connection_id);
                     match self.try_receive_registered_request(
                         process,
                         message_buffer_address,
@@ -3623,13 +3594,11 @@ impl GuestIpcRuntime {
                         Some(sync_runtime),
                     ) {
                         Ok(Some((_, result))) => {
-                            #[cfg(test)] eprintln!("DIAG RAI09 try receive returned ready result={}", result);
                             context.x[0] = u64::from(result);
                             context.x[1] = handle_index as u64;
                             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
                         }
                         Err(result) => {
-                            #[cfg(test)] eprintln!("DIAG RAI10 try receive returned error={}", result as u32);
                             context.x[0] = result as u32 as u64;
                             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
                         }
@@ -11875,8 +11844,12 @@ mod registered_service_request_reply_tests {
     fn reply_pointer_data_uses_inline_receive_list_and_packs_outputs() {
         const CLIENT_USER_BUFFER: u64 = 0xA000;
         const CLIENT_POINTER_BUFFER: u64 = 0xB000;
+        const SERVER_POINTER_BUFFER: u64 = 0xC0000;
         const INLINE_OUTPUT: &[u8] = b"reply-inline-output";
         let mut owner_process = process_with_ipc_thread(0xA601);
+        owner_process.address_space_mut().unwrap().map(
+            SERVER_POINTER_BUFFER, PAGE_SIZE, Permissions::READ_WRITE, None,
+        ).unwrap();
         let mut client_process = process_with_ipc_thread(0xA602);
         let mut owner_runtime = GuestIpcRuntime::new();
         let mut client_runtime = GuestIpcRuntime::new();
@@ -11923,6 +11896,11 @@ mod registered_service_request_reply_tests {
         let server_handle = u32::from_le_bytes(server_handle_bytes);
         owner_process.address_space_mut().unwrap()
             .write(TEST_HANDLES_ARRAY, &server_handle.to_le_bytes()).unwrap();
+        // The server C descriptor receives incoming PointerData. The client-side
+        // inline ReceiveList below is a separate buffer used for the reply.
+        write_server_pointer_buffer_descriptor(
+            &mut owner_process, TEST_IPC_BUFFER, SERVER_POINTER_BUFFER, PAGE_SIZE as u32,
+        );
         let mut server_wait = svc_context(
             1, [0, TEST_HANDLES_ARRAY, 1, 0, u64::MAX, 0, 0, 0],
         );
