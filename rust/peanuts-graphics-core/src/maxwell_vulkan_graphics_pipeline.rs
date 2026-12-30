@@ -965,6 +965,7 @@ pub enum VulkanGraphicsExecutorError {
     MissingGuestShaderForDraw,
     MissingNativeResourceBinding,
     InvalidNativeResourceBinding,
+    InvalidPipelineCreationResult,
 }
 
 impl From<vk::Result> for VulkanGraphicsExecutorError {
@@ -1387,16 +1388,35 @@ impl VulkanGraphicsDrawExecutor {
             .layout(layout)
             .render_pass(render_pass)
             .subpass(0)];
-        let pipeline = match unsafe {
+        let mut created_pipelines = match unsafe {
             self.device
                 .create_graphics_pipelines(vk::PipelineCache::null(), &pipeline_info, None)
         } {
-            Ok(mut created) => created.remove(0),
-            Err((_, error)) => {
+            Ok(created) => created,
+            Err((created, error)) => {
+                // Vulkan may return handles for pipelines created before a
+                // later pipeline in the batch failed. Destroy every partial
+                // result before releasing the layout.
+                for pipeline in created {
+                    if pipeline != vk::Pipeline::null() {
+                        unsafe { self.device.destroy_pipeline(pipeline, None); }
+                    }
+                }
                 unsafe { self.device.destroy_pipeline_layout(layout, None); }
                 return Err(error.into());
             }
         };
+        let Some(pipeline) = created_pipelines.pop() else {
+            unsafe { self.device.destroy_pipeline_layout(layout, None); }
+            return Err(VulkanGraphicsExecutorError::InvalidPipelineCreationResult);
+        };
+        // One create-info is supplied above. Treat unexpected extra handles as
+        // driver output that must not leak, while retaining the matching first.
+        for extra in created_pipelines {
+            if extra != vk::Pipeline::null() {
+                unsafe { self.device.destroy_pipeline(extra, None); }
+            }
+        }
         self.pipelines.insert(
             key,
             OwnedGraphicsPipeline {
