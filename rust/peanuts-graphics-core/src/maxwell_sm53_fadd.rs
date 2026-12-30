@@ -291,14 +291,18 @@ fn lower_source1(
     block: &mut BasicBlock,
     next: &mut u32,
 ) -> ValueId {
-    let mut value = push_value(
-        block,
-        next,
-        ScalarKind::F32,
-        Operation::GuestRegisterLoad {
-            register: decoded.source1,
-        },
-    );
+    let mut value = if decoded.source1 == 255 {
+        push_f32_constant(block, next, 0)
+    } else {
+        push_value(
+            block,
+            next,
+            ScalarKind::F32,
+            Operation::GuestRegisterLoad {
+                register: decoded.source1,
+            },
+        )
+    };
     if decoded.source1_modifiers.absolute {
         value = push_value(
             block,
@@ -330,6 +334,9 @@ fn lower_source2(
     next: &mut u32,
 ) -> ValueId {
     let mut value = match decoded.source2 {
+        MaxwellSm53FAddSource2::Register { register: 255 } => {
+            push_f32_constant(block, next, 0)
+        }
         MaxwellSm53FAddSource2::Register { register } => push_value(
             block,
             next,
@@ -915,6 +922,34 @@ mod tests {
         let imm32 = decode(FADD32I_VALUE | (0x4000_0000u64 << 20) | (1u64 << 16) | (1u64 << 8) | 5);
         execute_sm53_fadd(&imm32, MaxwellSm53FAddOptions::default(), &mut state).unwrap();
         assert_eq!(state.registers[5], 3.0f32.to_bits());
+    }
+
+    #[test]
+    fn lowers_rz_source_registers_as_constant_zero() {
+        let decoded = decode(
+            FADD_REGISTER_VALUE
+                | (255u64 << 20)
+                | (255u64 << 8)
+                | (7u64 << 16)
+                | 3,
+        );
+        let mut block = BasicBlock {
+            id: BlockId(0),
+            parameters: Vec::new(),
+            instructions: Vec::new(),
+            terminator: Terminator::Return,
+        };
+        let mut next_value = 0;
+        let source1 = lower_source1(&decoded, &mut block, &mut next_value);
+        let source2 = lower_source2(&decoded, &mut block, &mut next_value);
+        assert_ne!(source1, source2);
+        assert_eq!(block.instructions.len(), 2);
+        for instruction in &block.instructions {
+            assert!(matches!(
+                instruction.operation,
+                Operation::Constant { bits: [0, 0, 0, 0] }
+            ));
+        }
     }
 
     #[test]
