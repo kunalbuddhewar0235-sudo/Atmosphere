@@ -8666,6 +8666,27 @@ fn read_server_pointer_buffer(
     Ok(Some(GuestIpcPointerBufferRegion { address, size, identity }))
 }
 
+fn validate_no_reply_buffer(
+    process: &GuestProcessSession,
+    tls_address: u64,
+) -> Result<(), GuestSyncSvcResult> {
+    let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
+    process.address_space().ok_or(GuestSyncSvcResult::InvalidState)?
+        .read(tls_address, &mut bytes)
+        .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+    let parsed = parse_hipc_request(tls_address, &bytes)
+        .ok_or(GuestSyncSvcResult::InvalidState)?;
+    if parsed.message_type != HIPC_CMIF_RESPONSE
+        || parsed.pointer_count != 0 || parsed.send_count != 0
+        || parsed.receive_count != 0 || parsed.exchange_count != 0
+        || parsed.raw_len != 0 || parsed.has_pid
+        || parsed.copy_count != 0 || parsed.move_count != 0
+    {
+        return Err(GuestSyncSvcResult::InvalidState);
+    }
+    Ok(())
+}
+
 fn validate_receive_static_buffers(
     process: &GuestProcessSession,
     request: &ParsedHipcMessage,
