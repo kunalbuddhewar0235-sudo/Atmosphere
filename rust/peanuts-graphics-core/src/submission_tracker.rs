@@ -1,8 +1,8 @@
 //! Thread-safe fence/submission lifecycle state for the Vulkan resource manager.
 //!
-//! Rust owns serial reservations and completion-watermark decisions. The C++
-//! Vulkan layer continues to own Vk handles and the leases retained by each
-//! accepted submission; it asks this tracker when those leases may be released.
+//! Rust owns serial reservations, completion-watermark decisions, and the
+//! lifetime protocol used by Rust Vulkan memory/execution managers. The tracker
+//! determines when accepted submission references may be safely released.
 
 use std::alloc::{alloc, Layout};
 use std::collections::HashSet;
