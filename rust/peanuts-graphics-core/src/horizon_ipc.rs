@@ -284,7 +284,7 @@ struct GuestIpcReceiveStatic {
 struct GuestIpcPointerBufferRegion {
     address: u64,
     size: usize,
-    identity: GuestMemoryRegionIdentity,
+    identity: Option<GuestMemoryRegionIdentity>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2796,10 +2796,6 @@ impl GuestIpcRuntime {
         // source handle so descriptor bounds and its ReceiveList index are known.
         let parsed_reply = parse_hipc_request(tls_address, &reply)
             .ok_or(GuestSyncSvcResult::InvalidState)?;
-        let server_pointer_buffer = read_server_pointer_buffer(process, tls_address)?;
-        if parsed_reply.pointer_count != 0 && server_pointer_buffer.is_none() {
-            return Err(GuestSyncSvcResult::InvalidPointer);
-        }
         if parsed_reply.message_type != HIPC_CMIF_RESPONSE
             || parsed_reply.pointer_count != pointer_count
             || parsed_reply.send_count != 0
@@ -2944,17 +2940,6 @@ impl GuestIpcRuntime {
             {
                 let pointer_end = pointer.address.checked_add(pointer.size)
                     .ok_or(GuestSyncSvcResult::InvalidPointer)?;
-                let Some(server_pointer_buffer) = server_pointer_buffer else {
-                    return Err(GuestSyncSvcResult::InvalidPointer);
-                };
-                let pointer_buffer_end = server_pointer_buffer.address
-                    .checked_add(server_pointer_buffer.size as u64)
-                    .ok_or(GuestSyncSvcResult::InvalidPointer)?;
-                if pointer.address < server_pointer_buffer.address
-                    || pointer_end > pointer_buffer_end
-                {
-                    return Err(GuestSyncSvcResult::InvalidPointer);
-                }
                 let source_size = usize::try_from(pointer.size)
                     .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
                 total_pointer_bytes = total_pointer_bytes.checked_add(source_size)
@@ -3244,16 +3229,6 @@ impl GuestIpcRuntime {
             {
                 let memory = process.address_space_mut()
                     .ok_or(GuestSyncSvcResult::InvalidState)?;
-                if let Some(pointer_buffer) = pointer_buffer {
-                    if memory.mapped_region_identity(
-                        pointer_buffer.address, pointer_buffer.size,
-                    ).ok() != Some(pointer_buffer.identity)
-                        || !memory.validate_read(pointer_buffer.address, pointer_buffer.size)
-                        || !memory.validate_write(pointer_buffer.address, pointer_buffer.size)
-                    {
-                        stage_error = Some(GuestSyncSvcResult::InvalidPointer);
-                    }
-                }
                 let mut pointer_offset = 0usize;
                 for transfer in &mut message.buffer_transfers {
                     if stage_error.is_some() { break; }
@@ -3262,6 +3237,18 @@ impl GuestIpcRuntime {
                             stage_error = Some(GuestSyncSvcResult::InvalidPointer);
                             break;
                         };
+                        let mapping_is_current = pointer_buffer.identity.is_some_and(|identity| {
+                            memory.mapped_region_identity(
+                                pointer_buffer.address, pointer_buffer.size,
+                            ).ok() == Some(identity)
+                        });
+                        if !mapping_is_current
+                            || !memory.validate_read(pointer_buffer.address, pointer_buffer.size)
+                            || !memory.validate_write(pointer_buffer.address, pointer_buffer.size)
+                        {
+                            stage_error = Some(GuestSyncSvcResult::InvalidPointer);
+                            break;
+                        }
                         let Some(aligned) = pointer_offset.checked_add(15)
                             .map(|value| value & !15usize) else {
                             stage_error = Some(GuestSyncSvcResult::OutOfResource);
@@ -8665,6 +8652,9 @@ fn decode_server_pointer_buffer(
                 .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
             let end = descriptor.address.checked_add(descriptor.size)
                 .ok_or(GuestSyncSvcResult::InvalidPointer)?;
+            if descriptor.address == 0 && descriptor.size == 0 {
+                return Ok(None);
+            }
             if descriptor.address == 0 || descriptor.size == 0
                 || descriptor.address & 0xF != 0
                 || size > POINTER_BUFFER_SIZE as usize
@@ -8690,11 +8680,9 @@ fn read_server_pointer_buffer(
         return Ok(None);
     };
     let memory = process.address_space().ok_or(GuestSyncSvcResult::InvalidState)?;
-    if !memory.validate_read(address, size) || !memory.validate_write(address, size) {
-        return Err(GuestSyncSvcResult::InvalidPointer);
-    }
-    let identity = memory.mapped_region_identity(address, size)
-        .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
+    let identity = (memory.validate_read(address, size) && memory.validate_write(address, size))
+        .then(|| memory.mapped_region_identity(address, size).ok())
+        .flatten();
     Ok(Some(GuestIpcPointerBufferRegion { address, size, identity }))
 }
 
