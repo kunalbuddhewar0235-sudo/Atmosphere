@@ -4175,7 +4175,7 @@ impl GuestIpcRuntime {
             | GuestIpcWakeKind::ServerTimeout => false,
         };
         if remove_message && wakeup.connection_id != 0 {
-            let registry = sm_service_registry_lock();
+            let mut registry = sm_service_registry_lock();
             if let Some(message_sequence) = wakeup.message_sequence {
                 if let Some(connection) = registry.connections.iter_mut().flatten()
                     .find(|connection| connection.connection_id == wakeup.connection_id)
