@@ -184,7 +184,8 @@ pub fn dispatch_sm53_fadd_once(
             .create_descriptor_pool(&descriptor_pool_info, None)
             .map_err(|error| format!("compute descriptor-pool creation: {error:?}"))?
     });
-    let descriptor_pool = objects.descriptor_pool.expect("descriptor pool created");
+    let descriptor_pool = objects.descriptor_pool
+        .ok_or_else(|| "compute descriptor pool missing after successful creation".to_owned())?;
     let set_layouts = [pipeline.descriptor_set_layout()];
     let set_allocate_info = vk::DescriptorSetAllocateInfo::default()
         .descriptor_pool(descriptor_pool)
@@ -239,7 +240,8 @@ pub fn dispatch_sm53_fadd_once(
             .create_command_pool(&command_pool_info, None)
             .map_err(|error| format!("compute command-pool creation: {error:?}"))?
     });
-    let command_pool = objects.command_pool.expect("command pool created");
+    let command_pool = objects.command_pool
+        .ok_or_else(|| "compute command pool missing after successful creation".to_owned())?;
     let command_allocate_info = vk::CommandBufferAllocateInfo::default()
         .command_pool(command_pool)
         .level(vk::CommandBufferLevel::PRIMARY)
@@ -344,7 +346,8 @@ pub fn dispatch_sm53_fadd_once(
             .create_fence(&fence_info, None)
             .map_err(|error| format!("compute fence creation: {error:?}"))?
     });
-    let fence = objects.fence.expect("compute fence created");
+    let fence = objects.fence
+        .ok_or_else(|| "compute fence missing after successful creation".to_owned())?;
     let command_buffers = [command_buffer];
     let submit_infos = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
     if let Err(submit_error) = unsafe {
