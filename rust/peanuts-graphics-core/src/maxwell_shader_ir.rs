@@ -485,7 +485,7 @@ fn validate_operation(
                 ResourceKind::SampledImageFloat => ScalarKind::F32,
                 ResourceKind::SampledImageSint => ScalarKind::I32,
                 ResourceKind::SampledImageUint => ScalarKind::U32,
-                _ => unreachable!(),
+                _ => return Err(ValidationError::ResourceKindMismatch(*texture)),
             };
             if result_type != ValueType::vector(expected_scalar, 4) {
                 return Err(ValidationError::TypeMismatch);
