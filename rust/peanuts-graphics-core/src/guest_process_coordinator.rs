@@ -178,7 +178,9 @@ pub struct GuestThreadResourceSnapshot {
 /// space generations are separate identities and are never conflated.
 pub struct GuestProcessSessionCoordinator {
     manager: GuestProcessManager,
-    processes: Vec<Option<ManagedGuestProcess>>,
+    // Each process owns a large IPC/NvDrv runtime. Keep that state on the
+    // heap rather than constructing a several-hundred-kilobyte stack local.
+    processes: Vec<Option<Box<ManagedGuestProcess>>>,
     process_indices: HashMap<u64, usize>,
     free_slots: Vec<usize>,
     subscriptions: Vec<ProcessWaitSubscription>,
@@ -242,7 +244,7 @@ impl GuestProcessSessionCoordinator {
         }
 
         let slot = self.free_slots.pop().unwrap_or(self.processes.len());
-        let record = ManagedGuestProcess {
+        let record = Box::new(ManagedGuestProcess {
             process_id,
             session,
             scheduler: GuestRoundRobinScheduler::new(),
@@ -254,7 +256,7 @@ impl GuestProcessSessionCoordinator {
             maxwell_command_processor: MaxwellCommandProcessorState::default(),
             next_maxwell_shader_context_id: 1,
             main_thread_policy: None,
-        };
+        });
 
         if slot == self.processes.len() {
             self.processes.push(Some(record));
