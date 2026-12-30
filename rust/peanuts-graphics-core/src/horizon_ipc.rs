@@ -2808,7 +2808,6 @@ impl GuestIpcRuntime {
         let mut move_handles = [0u32; MAXIMUM_MOVE_HANDLES];
         let mut copy_count = 0usize;
         let mut move_count = 0usize;
-        let mut descriptor_end = 8usize;
         if has_handle_descriptor {
             let header = read_u32(&reply, 8).ok_or(GuestSyncSvcResult::InvalidState)?;
             let has_pid = (header & 1) != 0;
@@ -2833,7 +2832,6 @@ impl GuestIpcRuntime {
             if offset > HIPC_MESSAGE_SIZE {
                 return Err(GuestSyncSvcResult::InvalidState);
             }
-            descriptor_end = offset;
         }
         let reply_handle_transfers = capture_ipc_handle_values(
             self,
