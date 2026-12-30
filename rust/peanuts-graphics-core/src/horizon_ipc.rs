@@ -393,6 +393,13 @@ impl GuestIpcRuntime {
         self.nvdrv.complete_gpu_submission(submission_id)
     }
 
+    pub fn nvdrv_complete_gpu_submissions(
+        &mut self,
+        submission_ids: &[u64],
+    ) -> Result<Vec<crate::nvhost_syncpoint::NvHostFence>, crate::nvhost_syncpoint::NvHostSyncpointError> {
+        self.nvdrv.complete_gpu_submissions(submission_ids)
+    }
+
     pub fn nvdrv_fail_gpu_submission(&mut self, submission_id: u64) -> usize {
         self.nvdrv.fail_gpu_submission(submission_id)
     }

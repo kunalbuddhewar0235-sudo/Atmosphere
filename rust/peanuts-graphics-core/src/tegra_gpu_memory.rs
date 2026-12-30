@@ -80,6 +80,7 @@ pub trait GpuMemoryBackend: Send + Sync {
     fn backing_pool_stats(&self) -> Option<GpuBackingPoolStats> {
         None
     }
+
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,6 +162,16 @@ struct AllocationRecord<T> {
     /// Prepared GPU writes block CPU reads before queue submission is committed.
     pending_gpu_write_serials: HashSet<u64>,
     last_gpu_write_serial: u64,
+    // Release is a resumable transaction. Each ownership bit is cleared only
+    // after its corresponding subsystem confirms teardown, so a transient
+    // cleanup failure can be retried without replaying completed steps.
+    mapped: bool,
+    mapping_pin_held: bool,
+    reservation_owned: bool,
+    memory_registered: bool,
+    resource_registered: bool,
+    accounting_tracked: bool,
+    release_started: bool,
 }
 struct SubmissionRecord {
     resource_ids: Vec<u64>,
@@ -213,6 +224,7 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         identity.validate().map_err(|_| GpuMemoryError::InvalidAllocation)?;
         let record = state.allocations.get_mut(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
         if record.identity != identity { return Err(GpuMemoryError::StaleAllocation); }
+        if record.release_started { return Err(GpuMemoryError::AllocationInUse); }
         Ok(record)
     }
 
@@ -229,6 +241,9 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             .ok_or(GpuMemoryError::StaleAllocation)?;
         if record.identity != identity {
             return Err(GpuMemoryError::StaleAllocation);
+        }
+        if record.release_started || !record.mapped {
+            return Err(GpuMemoryError::AllocationInUse);
         }
         Ok(self.backend.native_resource_info(&record.backing))
     }
@@ -392,6 +407,13 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             dirty_cpu_ranges: Vec::new(), invalid_cpu_ranges: Vec::new(),
             pending_gpu_access_serials: HashSet::new(),
             pending_gpu_write_serials: HashSet::new(), last_gpu_write_serial: 0,
+            mapped: true,
+            mapping_pin_held: true,
+            reservation_owned: true,
+            memory_registered: true,
+            resource_registered: true,
+            accounting_tracked: true,
+            release_started: false,
         });
         Ok(identity)
     }
@@ -413,6 +435,9 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             .ok_or(GpuMemoryError::StaleAllocation)?;
         if u64::from(record.identity.generation) != mapping.allocation_generation {
             return Err(GpuMemoryError::StaleAllocation);
+        }
+        if record.release_started || !record.mapped {
+            return Err(GpuMemoryError::AllocationInUse);
         }
         if !record.identity.access.permits(requested_access) { return Err(GpuMemoryError::AccessDenied); }
         let allocation_end = mapping.buffer_offset.checked_add(size)
@@ -640,6 +665,9 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         // first flush, pin, or tracker mutation. Subsequent inserts are allocation-free.
         for id in &resource_ids {
             let record = state.allocations.get_mut(id).ok_or(GpuMemoryError::StaleAllocation)?;
+            if record.release_started || !record.mapped {
+                return Err(GpuMemoryError::AllocationInUse);
+            }
             if !record.invalid_cpu_ranges.is_empty() {
                 return Err(GpuMemoryError::IncompleteUpload);
             }
@@ -817,31 +845,25 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         Ok(watermark)
     }
 
-    /// Destroy all native backings during device teardown after the owner has
-    /// successfully waited for vkDeviceWaitIdle. This must run before
-    /// vkDestroyDevice; it is intentionally separate from ordinary release,
-    /// which still checks mapping and submission pins.
-    pub fn abandon_backings_for_device_teardown(&mut self) {
+    /// Retire every manager-owned backing after vkDeviceWaitIdle succeeds or
+    /// returns VK_ERROR_DEVICE_LOST. Both outcomes prove that submitted work no
+    /// longer references these buffers; Vulkan child objects must still be
+    /// explicitly destroyed before vkDestroyDevice.
+    pub fn destroy_backings_after_quiescence(&mut self) {
         let state = self.state.get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let allocations = core::mem::take(&mut state.allocations);
         for (_, allocation) in allocations {
+            let _ = self.vram.forget(allocation.accounting_id);
             self.backend.release(allocation.backing);
         }
         state.submissions.clear();
     }
 
-    /// Forget native backing wrappers when VkDevice is already lost and Vulkan
-    /// dispatch calls are no longer safe. vkDestroyDevice performs final native
-    /// reclamation; this intentionally leaks only the short-lived Ash wrappers.
-    pub fn forget_backings_after_device_loss(&mut self) {
-        let state = self.state.get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let allocations = core::mem::take(&mut state.allocations);
-        for (_, allocation) in allocations {
-            core::mem::forget(allocation.backing);
-        }
-        state.submissions.clear();
+    /// Compatibility entry point for the FFI teardown path after device idle.
+    /// Every child backing is explicitly released while the VkDevice is alive.
+    pub fn abandon_backings_for_device_teardown(&mut self) {
+        self.destroy_backings_after_quiescence();
     }
 
     fn retire_completed_submissions(
@@ -883,24 +905,71 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
     /// It is rejected while any prepared or submitted workload references the ID.
     pub fn release(&self, identity: GpuAllocationIdentity) -> Result<(), GpuMemoryError<B::Error>> {
         let mut state = self.lock();
-        let record = state.allocations.get(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
-        if record.identity != identity { return Err(GpuMemoryError::StaleAllocation); }
-        if state.submissions.values().any(|s| s.resource_ids.contains(&identity.resource_id)) {
+        {
+            let record = state.allocations.get(&identity.resource_id)
+                .ok_or(GpuMemoryError::StaleAllocation)?;
+            if record.identity != identity {
+                return Err(GpuMemoryError::StaleAllocation);
+            }
+        }
+        if state.submissions.values().any(|submission| {
+            submission.resource_ids.contains(&identity.resource_id)
+        }) {
             return Err(GpuMemoryError::AllocationInUse);
         }
-        let memory_handle = record.memory_handle;
-        let page_count = record.page_count;
-        let accounting_id = record.accounting_id;
-        self.address_space.unmap_buffer(identity.gpu_virtual_address).map_err(GpuMemoryError::AddressSpace)?;
-        let status = self.resource_registry.unpin_many(&[identity.resource_id], PIN_KIND_GPU_MAPPING);
-        if status != crate::resource_registry::STATUS_OK { return Err(GpuMemoryError::ResourceRegistry(status)); }
-        self.address_space.free_space(identity.gpu_virtual_address, page_count, self.page_size)
-            .map_err(GpuMemoryError::AddressSpace)?;
-        self.address_space.unregister_memory(memory_handle).map_err(GpuMemoryError::AddressSpace)?;
-        let status = self.resource_registry.release(identity.resource_id);
-        if status != crate::resource_registry::STATUS_OK { return Err(GpuMemoryError::ResourceRegistry(status)); }
-        let removed = state.allocations.remove(&identity.resource_id).ok_or(GpuMemoryError::StaleAllocation)?;
-        let _ = self.vram.forget(accounting_id);
+
+        let record = state.allocations.get_mut(&identity.resource_id)
+            .ok_or(GpuMemoryError::StaleAllocation)?;
+        if record.identity != identity {
+            return Err(GpuMemoryError::StaleAllocation);
+        }
+        // Once teardown begins, every public access path rejects the identity.
+        // A failed subsystem operation leaves its ownership bit set so a later
+        // release call resumes exactly at that step.
+        record.release_started = true;
+
+        if record.mapped {
+            self.address_space.unmap_buffer(identity.gpu_virtual_address)
+                .map_err(GpuMemoryError::AddressSpace)?;
+            record.mapped = false;
+        }
+        if record.mapping_pin_held {
+            let status = self.resource_registry.unpin_many(
+                &[identity.resource_id], PIN_KIND_GPU_MAPPING,
+            );
+            if status != crate::resource_registry::STATUS_OK {
+                return Err(GpuMemoryError::ResourceRegistry(status));
+            }
+            record.mapping_pin_held = false;
+        }
+        if record.reservation_owned {
+            self.address_space.free_space(
+                identity.gpu_virtual_address, record.page_count, self.page_size,
+            ).map_err(GpuMemoryError::AddressSpace)?;
+            record.reservation_owned = false;
+        }
+        if record.memory_registered {
+            self.address_space.unregister_memory(record.memory_handle)
+                .map_err(GpuMemoryError::AddressSpace)?;
+            record.memory_registered = false;
+        }
+        if record.resource_registered {
+            let status = self.resource_registry.release(identity.resource_id);
+            if status != crate::resource_registry::STATUS_OK {
+                return Err(GpuMemoryError::ResourceRegistry(status));
+            }
+            record.resource_registered = false;
+        }
+        if record.accounting_tracked {
+            let status = self.vram.forget(record.accounting_id);
+            if status != crate::memory::STATUS_OK {
+                return Err(GpuMemoryError::VramAccounting(status));
+            }
+            record.accounting_tracked = false;
+        }
+
+        let removed = state.allocations.remove(&identity.resource_id)
+            .ok_or(GpuMemoryError::StaleAllocation)?;
         self.backend.release(removed.backing);
         Ok(())
     }
@@ -1173,6 +1242,25 @@ mod tests {
     }
 
     #[test]
+    fn device_loss_teardown_destroys_live_backings_and_reconciles_accounting() {
+        let backend = TestBackend::default();
+        let backend_state = Arc::clone(&backend.state);
+        let manager = manager(backend);
+        let allocation = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        manager.prepare_submission(&submission(1, vec![allocation.resource_id]), &[]).unwrap();
+        manager.commit_submission(1).unwrap();
+
+        // VK_ERROR_DEVICE_LOST proves the device can no longer access resources;
+        // the Vulkan backend must still explicitly destroy all child handles.
+        let mut manager = manager;
+        manager.destroy_backings_after_quiescence();
+
+        assert_eq!(manager.stats().allocation_count, 0);
+        assert_eq!(manager.stats().used_bytes, 0);
+        assert_eq!(backend_state.lock().unwrap().allocations.len(), 0);
+    }
+
+    #[test]
     fn vram_budget_charges_padded_backend_allocation_and_rolls_back_over_budget() {
         let backend = TestBackend::with_allocation_granularity(0x1000);
         let space = TegraGpuAddressSpace::new();
@@ -1388,6 +1476,49 @@ mod tests {
         manager.complete_submission(1).unwrap();
         manager.write_cpu(allocation, 0, &[5, 4, 3, 2]).unwrap();
         manager.release(allocation).unwrap();
+    }
+
+    #[test]
+    fn release_resumes_after_cleanup_failure_without_replaying_unmap() {
+        let mut manager = manager(TestBackend::default());
+        let identity = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+
+        // Inject a stale mapping-pin count. Release unmaps successfully, then
+        // receives an error from the registry. The per-step ownership ledger
+        // must retain the backing and remember that the mapping is already gone.
+        assert_eq!(
+            manager.resource_registry.unpin_many(
+                &[identity.resource_id],
+                PIN_KIND_GPU_MAPPING,
+            ),
+            crate::resource_registry::STATUS_OK,
+        );
+        assert_eq!(
+            manager.release(identity),
+            Err(GpuMemoryError::ResourceRegistry(
+                crate::resource_registry::STATUS_PIN_NOT_HELD,
+            )),
+        );
+        assert_eq!(manager.address_space.mapping_count(), 0);
+        assert_eq!(
+            manager.native_resource_info(identity),
+            Err(GpuMemoryError::AllocationInUse),
+        );
+
+        // Restore the injected pin and retry. Teardown must continue at unpin,
+        // not call unmap a second time and strand the allocation.
+        assert_eq!(
+            manager.resource_registry.pin_many(
+                &[identity.resource_id],
+                PIN_KIND_GPU_MAPPING,
+            ),
+            crate::resource_registry::STATUS_OK,
+        );
+        manager.release(identity).unwrap();
+        assert_eq!(manager.stats().allocation_count, 0);
+        assert_eq!(manager.address_space.mapping_count(), 0);
+        assert_eq!(manager.address_space.reservation_count(), 0);
+        assert_eq!(manager.backend.allocation_count(), 0);
     }
 
     #[test]

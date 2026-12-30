@@ -41,6 +41,7 @@ std::array<uint8_t, 0x400> valid() {
     put32(bytes.data() + 0x240, 6);
     put32(bytes.data() + 0x244, 16);
     put32(bytes.data() + 0x248, 1);
+    put32(bytes.data() + 0x24C, 0xA1B2C3D4u);
     return bytes;
 }
 
@@ -65,6 +66,7 @@ void testValidFieldsAndAllFormatVersions() {
     assert(metadata.fileSystems[0].startSector == 6);
     assert(metadata.fileSystems[0].endSector == 16);
     assert(metadata.fileSystems[0].hashSectors == 1);
+    assert(metadata.fileSystems[0].reserved == 0xA1B2C3D4u);
 
     for (uint8_t version = 0; version < 4; ++version) {
         bytes[0x203] = static_cast<uint8_t>('0' + version);

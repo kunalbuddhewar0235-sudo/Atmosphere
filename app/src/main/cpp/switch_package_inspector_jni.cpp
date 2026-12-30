@@ -27,6 +27,8 @@ using peanuts::util::jsonQuoteUtf8;
 
 constexpr std::size_t kRustNcaHeaderKeyBytes = 32u;
 constexpr std::size_t kRustKeyAreaKeyBytes = 16u;
+constexpr std::size_t kNcaEncryptedKeyAreaBytes = 0x100u;
+constexpr std::size_t kNcaAesCtrUpperIvOffset = 0x140u;
 
 const char* rustHeaderKeyErrorName(std::int32_t status) {
     switch (status) {
@@ -297,11 +299,19 @@ const char* cnmtExtendedHeaderErrorName(
 bool readNcaEntryExact(void* context, uint64_t offset,
                        uint8_t* destination, size_t size) {
     auto* source = static_cast<peanuts::content::ReadOnlyByteSource*>(context);
-    if (source == nullptr || destination == nullptr || !source->isStable())
+    if (destination == nullptr)
         return false;
-    if (!source->readAt(offset, destination, size))
+    if (source == nullptr || !source->isStable()) {
+        peanuts_nca_secure_clear_key(destination, size);
         return false;
-    return source->isStable();
+    }
+    if (!source->readAt(offset, destination, size) || !source->isStable()) {
+        // A failed ReadAt may already have copied a prefix. Never let a
+        // partially filled block escape to the integrity verifier's caller.
+        peanuts_nca_secure_clear_key(destination, size);
+        return false;
+    }
+    return true;
 }
 
 uint64_t readLittleEndianU64(const uint8_t* bytes) {
@@ -316,6 +326,9 @@ struct NcaAesCtrReadContext {
     const uint8_t* key = nullptr;
     uint64_t upperIv = 0;
     bool decryptPerformed = false;
+    uint64_t firstReadAbsoluteOffsetBytes = std::numeric_limits<uint64_t>::max();
+    uint64_t successfulReadCount = 0;
+    uint64_t successfulBytesDecrypted = 0;
 };
 
 bool readNcaEntryAesCtrPlaintext(void* context, uint64_t offset,
@@ -328,16 +341,30 @@ bool readNcaEntryAesCtrPlaintext(void* context, uint64_t offset,
     }
     if (!readContext->source->readAt(offset, destination, size) ||
         !readContext->source->isStable()) {
+        peanuts_nca_secure_clear_key(destination, size);
         return false;
     }
-    const auto decrypted =
-        peanuts::content::NcaAesCtrSectionDecryptor::decryptAtOffset(
+    const std::int32_t decryptStatus =
+        peanuts_nca_aes_ctr_decrypt_at_offset(
             destination, size, readContext->key,
-            peanuts::content::NcaAesCtrSectionDecryptor::kKeyBytes,
-            readContext->upperIv, offset);
-    if (!decrypted.ok() || !readContext->source->isStable())
+            kRustKeyAreaKeyBytes, readContext->upperIv, offset);
+    if (decryptStatus != 0 || !readContext->source->isStable()) {
+        // The decryptor may have transformed some bytes before reporting an
+        // error; clear the entire caller-provided destination range.
+        peanuts_nca_secure_clear_key(destination, size);
         return false;
-    readContext->decryptPerformed = readContext->decryptPerformed || size != 0;
+    }
+    if (size != 0) {
+        if (readContext->firstReadAbsoluteOffsetBytes == std::numeric_limits<uint64_t>::max())
+            readContext->firstReadAbsoluteOffsetBytes = offset;
+        if (readContext->successfulReadCount != std::numeric_limits<uint64_t>::max())
+            ++readContext->successfulReadCount;
+        if (size <= std::numeric_limits<uint64_t>::max() - readContext->successfulBytesDecrypted)
+            readContext->successfulBytesDecrypted += static_cast<uint64_t>(size);
+        else
+            readContext->successfulBytesDecrypted = std::numeric_limits<uint64_t>::max();
+        readContext->decryptPerformed = true;
+    }
     return readContext->source->isStable();
 }
 }
@@ -753,13 +780,13 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             if (accessKeyStatus != 0) {
                 ncaAesCtrKeyStatus = rustKeyAreaKeyErrorName(accessKeyStatus);
             } else {
-                const auto unwrapResult = NcaKeyAreaDecryptor::decryptAesCtrKey(
+                const std::int32_t unwrapStatus = peanuts_nca_aes_ctr_key_unwrap(
                     plaintext.data() + 0x300u,
-                    NcaKeyAreaDecryptor::kEncryptedKeyAreaSize,
+                    kNcaEncryptedKeyAreaBytes,
                     keyAreaAccessKey.data(), keyAreaAccessKey.size(),
                     ncaAesCtrKey.data(), ncaAesCtrKey.size());
-                ncaAesCtrKeyUnwrapCompleted = unwrapResult.ok();
-                ncaAesCtrKeyStatus = unwrapResult.ok()
+                ncaAesCtrKeyUnwrapCompleted = unwrapStatus == 0;
+                ncaAesCtrKeyStatus = ncaAesCtrKeyUnwrapCompleted
                     ? "unwrappedUnverified"
                     : "keyAreaUnwrapFailed";
             }
@@ -815,7 +842,14 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
             const bool aesCtrSection =
                 fsHeader[4] == NcaSectionIntegrityVerifier::kEncryptionAesCtr;
             bool aesCtrDecryptUsed = false;
+            uint64_t aesCtrUpperIv = 0;
+            uint64_t aesCtrFirstAbsoluteCounterOffsetBytes =
+                std::numeric_limits<uint64_t>::max();
+            uint64_t aesCtrSuccessfulReadCount = 0;
+            uint64_t aesCtrSuccessfulBytesDecrypted = 0;
             if (aesCtrSection) {
+                aesCtrUpperIv = readLittleEndianU64(
+                    fsHeader + kNcaAesCtrUpperIvOffset);
                 if (sign1Status != NcaSign1VerificationStatus::Verified) {
                     result.error = NcaSectionIntegrityError::HeaderSignatureUnverified;
                 } else if (!ncaAesCtrKeyUnwrapCompleted) {
@@ -824,13 +858,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                     NcaAesCtrReadContext readContext{};
                     readContext.source = ncaSource;
                     readContext.key = ncaAesCtrKey.data();
-                    readContext.upperIv = readLittleEndianU64(
-                        fsHeader + NcaAesCtrSectionDecryptor::kUpperIvOffset);
+                    readContext.upperIv = aesCtrUpperIv;
                     result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
                         fsHeader, NcaSectionIntegrityVerifier::kFsHeaderSize,
                         fsInfo, ncaSource->size(),
                         readNcaEntryAesCtrPlaintext, &readContext, true);
                     aesCtrDecryptUsed = readContext.decryptPerformed;
+                    aesCtrFirstAbsoluteCounterOffsetBytes =
+                        readContext.firstReadAbsoluteOffsetBytes;
+                    aesCtrSuccessfulReadCount = readContext.successfulReadCount;
+                    aesCtrSuccessfulBytesDecrypted = readContext.successfulBytesDecrypted;
                 }
             } else {
                 result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
@@ -865,7 +902,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                     cnmtReadContext.source = ncaSource;
                     cnmtReadContext.key = ncaAesCtrKey.data();
                     cnmtReadContext.upperIv = readLittleEndianU64(
-                        fsHeader + NcaAesCtrSectionDecryptor::kUpperIvOffset);
+                        fsHeader + kNcaAesCtrUpperIvOffset);
                     cnmtExtractionResult = NcaMetaNcaReader::extractCnmt(
                         metadata.contentType, fsHeader,
                         NcaSectionIntegrityVerifier::kFsHeaderSize,
@@ -906,6 +943,49 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                 sectionIntegrityReport
                     << ",\"mismatchBlockIndex\":"
                     << result.mismatchBlockIndex;
+            }
+            if (result.hasLayoutDiagnostics()) {
+                sectionIntegrityReport
+                    << ",\"sectionOffsetBytes\":" << result.sectionOffsetBytes
+                    << ",\"hashRegionOffsetBytes\":" << result.hashRegionOffsetBytes
+                    << ",\"hashRegionSizeBytes\":" << result.hashRegionSizeBytes
+                    << ",\"dataRegionOffsetBytes\":" << result.dataOffsetBytes
+                    << ",\"dataRegionSizeBytes\":" << result.dataSizeBytes;
+            }
+            if (result.hasMasterHashDiagnostics()) {
+                sectionIntegrityReport
+                    << ",\"expectedMasterHash\":"
+                    << jsonQuoteUtf8(hexBytes(result.expectedMasterHash.data(),
+                                               result.expectedMasterHash.size()))
+                    << ",\"calculatedMasterHash\":"
+                    << jsonQuoteUtf8(hexBytes(result.calculatedMasterHash.data(),
+                                               result.calculatedMasterHash.size()));
+            }
+            if (aesCtrSection) {
+                sectionIntegrityReport
+                    << ",\"aesCtrUpperIv\":" << jsonQuoteUtf8(hexU64(aesCtrUpperIv))
+                    << ",\"aesCtrKeyGeneration\":"
+                    << static_cast<unsigned>(metadata.properKeyGeneration)
+                    << ",\"aesCtrKeyIndex\":"
+                    << static_cast<unsigned>(metadata.keyIndex)
+                    << ",\"aesCtrFirstAbsoluteCounterOffsetBytes\":";
+                if (aesCtrFirstAbsoluteCounterOffsetBytes ==
+                    std::numeric_limits<uint64_t>::max()) {
+                    sectionIntegrityReport << "null";
+                } else {
+                    sectionIntegrityReport << aesCtrFirstAbsoluteCounterOffsetBytes;
+                }
+                sectionIntegrityReport
+                    << ",\"aesCtrFirstCounterBlockIndex\":";
+                if (aesCtrFirstAbsoluteCounterOffsetBytes ==
+                    std::numeric_limits<uint64_t>::max()) {
+                    sectionIntegrityReport << "null";
+                } else {
+                    sectionIntegrityReport << (aesCtrFirstAbsoluteCounterOffsetBytes / 16u);
+                }
+                sectionIntegrityReport
+                    << ",\"aesCtrSuccessfulReadCount\":" << aesCtrSuccessfulReadCount
+                    << ",\"aesCtrBytesDecrypted\":" << aesCtrSuccessfulBytesDecrypted;
             }
             sectionIntegrityReport << '}';
         }
@@ -1047,6 +1127,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"ncaAesCtrKeyStatus\":" << jsonQuoteUtf8(ncaAesCtrKeyStatus)
                 << ",\"ncaAesCtrKeyUnwrapCompleted\":" << (ncaAesCtrKeyUnwrapCompleted ? "true" : "false")
                 << ",\"ncaAesCtrSectionDecryptionPerformed\":" << (ncaAesCtrSectionDecryptionPerformed ? "true" : "false")
+                << ",\"ncaAesCtrKeyUnwrapBackend\":\"RustCrypto AES-128 / Atmosphere SPL GenerateAesKey\""
+                << ",\"ncaAesCtrSectionCryptoBackend\":\"RustCrypto ctr::Ctr128BE / AES-128\""
                 << ",\"fileSystemTable\":[";
         for (size_t i = 0; i < metadata.fileSystems.size(); ++i) {
             if (i != 0) report << ',';

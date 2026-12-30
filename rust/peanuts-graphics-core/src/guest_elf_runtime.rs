@@ -70,6 +70,9 @@ impl Default for RustGuestElfRunReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OneRun {
     status: i32,
+    /// True only after the ELF loader returned a complete guest address space.
+    /// A rejected image did not start a cycle and must not inflate the counter.
+    loaded: bool,
     exit_kind: u32,
     svc_immediate: u32,
     error_code: u32,
@@ -117,6 +120,7 @@ fn execute_one(image: &[u8], memory_budget: u64, instruction_budget: u64) -> One
         Err(error) => {
             return OneRun {
                 status: STATUS_LOAD_FAILED,
+                loaded: false,
                 exit_kind: EXIT_NONE,
                 svc_immediate: u32::MAX,
                 error_code: elf_error_code(&error),
@@ -141,6 +145,7 @@ fn execute_one(image: &[u8], memory_budget: u64, instruction_budget: u64) -> One
 
     let mut result = OneRun {
         status: STATUS_UNEXPECTED_EXIT,
+        loaded: true,
         exit_kind: EXIT_NONE,
         svc_immediate: u32::MAX,
         error_code: 0,
@@ -205,7 +210,9 @@ pub fn run_static_elf_aarch64(
     for cycle in 0..cycles {
         // execute_one creates and drops a fresh GuestMemory on each iteration.
         let current = execute_one(image, memory_budget, instruction_budget);
-        report.cycles_completed = cycle + 1;
+        if current.loaded {
+            report.cycles_completed = cycle + 1;
+        }
         if cycle == 0 {
             baseline = Some(current);
             report.status = current.status;
@@ -343,6 +350,23 @@ mod tests {
         assert_eq!(report.cycles_completed, 100);
         assert_eq!(report.first_guest_result_x0, 42);
         assert_eq!(report.last_guest_result_x0, 42);
+    }
+
+    #[test]
+    fn rejected_elf_does_not_count_as_a_completed_execution_cycle() {
+        let mut image = fixture(&[0xD280_0540, 0xD400_0001]);
+        image[0] = 0;
+        let report = run_static_elf_aarch64(
+            &image,
+            DEFAULT_MEMORY_BUDGET,
+            100,
+            100,
+        );
+        assert_eq!(report.status, STATUS_LOAD_FAILED);
+        assert_eq!(report.error_code, 2);
+        assert_eq!(report.cycles_requested, 100);
+        assert_eq!(report.cycles_completed, 0);
+        assert_eq!(report.executed_instructions, 0);
     }
 
     #[test]

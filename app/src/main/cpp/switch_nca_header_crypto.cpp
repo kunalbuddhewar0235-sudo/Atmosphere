@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <limits>
 
 #include <vapours/crypto/crypto_sha256_generator.hpp>
 
@@ -259,85 +258,6 @@ NcaKeyAreaKeyParseResult NcaKeyAreaKeyParser::parseProdKeys(
         return {static_cast<NcaKeyAreaKeyParseError>(status)};
     }
     return {NcaKeyAreaKeyParseError::InvalidInput};
-}
-
-NcaKeyAreaDecryptResult NcaKeyAreaDecryptor::decryptAesCtrKey(
-    const uint8_t* encryptedKeyArea, size_t encryptedKeyAreaSize,
-    const uint8_t* keyAreaAccessKey, size_t keyAreaAccessKeySize,
-    uint8_t* keyDestination, size_t keyCapacity) {
-    if (keyDestination != nullptr) secureClear(keyDestination, keyCapacity);
-    if (encryptedKeyArea == nullptr || keyAreaAccessKey == nullptr ||
-        keyDestination == nullptr) {
-        return {NcaKeyAreaDecryptError::InvalidInput};
-    }
-    if (keyAreaAccessKeySize != NcaKeyAreaKeyParser::kKeyBytes)
-        return {NcaKeyAreaDecryptError::InvalidKeySize};
-    if (encryptedKeyAreaSize < kEncryptedKeyAreaSize)
-        return {NcaKeyAreaDecryptError::EncryptedKeyAreaTooSmall};
-    if (keyCapacity < NcaKeyAreaKeyParser::kKeyBytes)
-        return {NcaKeyAreaDecryptError::DestinationTooSmall};
-
-    // NcaReader passes encrypted_key_area + DecryptionKey_AesCtr * 16,
-    // where DecryptionKey_AesCtr is 2, to GenerateAesKey.
-    std::array<uint8_t, NcaKeyAreaKeyParser::kKeyBytes> candidate{};
-    Aes128 cipher(keyAreaAccessKey);
-    cipher.decryptBlock(
-        encryptedKeyArea + kAesCtrKeyOffset, candidate.data());
-    std::memcpy(keyDestination, candidate.data(), candidate.size());
-    secureClear(candidate.data(), candidate.size());
-    return {NcaKeyAreaDecryptError::None};
-}
-
-NcaAesCtrDecryptResult NcaAesCtrSectionDecryptor::decryptAtOffset(
-    uint8_t* bytes, size_t size,
-    const uint8_t* key, size_t keySize,
-    uint64_t upperIv, uint64_t absoluteNcaOffset) {
-    if ((size != 0 && bytes == nullptr) || key == nullptr)
-        return {NcaAesCtrDecryptError::InvalidInput};
-    if (keySize != kKeyBytes)
-        return {NcaAesCtrDecryptError::InvalidKeySize};
-    if (absoluteNcaOffset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
-        size > static_cast<uint64_t>(INT64_MAX) - absoluteNcaOffset) {
-        return {NcaAesCtrDecryptError::OffsetOutOfRange};
-    }
-    if (size == 0) return {NcaAesCtrDecryptError::None};
-
-    Aes128 cipher(key);
-    uint8_t counter[kBlockBytes]{};
-    uint8_t streamBlock[kBlockBytes]{};
-    for (size_t i = 0; i < 8; ++i) {
-        counter[i] = static_cast<uint8_t>(
-            upperIv >> ((7u - i) * 8u));
-    }
-    const uint64_t initialBlock = absoluteNcaOffset / kBlockBytes;
-    for (size_t i = 0; i < 8; ++i) {
-        counter[8u + i] = static_cast<uint8_t>(
-            initialBlock >> ((7u - i) * 8u));
-    }
-
-    size_t position = 0;
-    size_t streamOffset = static_cast<size_t>(
-        absoluteNcaOffset % kBlockBytes);
-    while (position < size) {
-        cipher.encryptBlock(counter, streamBlock);
-        const size_t available = kBlockBytes - streamOffset;
-        const size_t count = std::min(available, size - position);
-        for (size_t i = 0; i < count; ++i) {
-            bytes[position + i] ^= streamBlock[streamOffset + i];
-        }
-        position += count;
-        streamOffset = 0;
-
-        // Atmosphère's CTR storage adds the block number to the entire
-        // 128-bit counter in big-endian order.
-        for (size_t i = kBlockBytes; i > 0; --i) {
-            if (++counter[i - 1u] != 0) break;
-        }
-    }
-
-    secureClear(counter, sizeof(counter));
-    secureClear(streamBlock, sizeof(streamBlock));
-    return {NcaAesCtrDecryptError::None};
 }
 
 NcaSectionHeaderHashVerificationResult NcaSectionHeaderHashVerifier::verify(

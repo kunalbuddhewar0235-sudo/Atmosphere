@@ -110,7 +110,7 @@ fn system_update(data:&[u8],out:&mut CnmtExtendedMetadataSummaryFfi)->i32 {
         return OK;
     }
     if version!=2{return UNSUPPORTED_UPDATE_VERSION;}
-    let start=infos_start.unwrap();
+    let start=match infos_start { Some(value)=>value, None=>return LAYOUT_OUT_OF_BOUNDS };
     let mut total=0u64;
     for index in 0..n {
         let offset=match index.checked_mul(VARIATION_INFO).and_then(|v|start.checked_add(v)) {

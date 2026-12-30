@@ -36,6 +36,7 @@ object NativeVulkanProbe {
     external fun runGuestServiceIpcProductionRegression(): String
     external fun runGuestSchedulerBlockWake(): String
     external fun runGuestSchedulerSyncHandoff(): String
+    external fun validateStaticElfInput(image: ByteArray): String
     external fun runGuestElf(image: ByteArray): String
     external fun runGuestElfLifecycle(image: ByteArray): String
     external fun runRustGuestElf(image: ByteArray): String

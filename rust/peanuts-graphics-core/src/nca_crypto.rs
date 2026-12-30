@@ -9,6 +9,10 @@ use aes::{
     cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit},
     Aes128,
 };
+use ctr::{
+    cipher::{KeyIvInit, StreamCipher, StreamCipherSeek},
+    Ctr128BE,
+};
 use zeroize::Zeroize;
 
 use crate::{
@@ -77,9 +81,18 @@ pub(crate) fn aes128_decrypt_block(key: &[u8; AES_BLOCK_SIZE], input: &[u8; AES_
     output
 }
 
-/// Decrypt the software AES-CTR key from encrypted_key_area + 2 * 16.
-/// This is a single AES-128-ECB block unwrap; it does not derive key-area
-/// access keys, resolve title keys, or handle rights-ID tickets.
+/// Atmosphère SPL's AES key-generation source used by GenerateAesKey.
+const KEY_GENERATION_SOURCE: [u8; AES_BLOCK_SIZE] = [
+    0x89, 0x61, 0x5e, 0xe0, 0x5c, 0x31, 0xb6, 0x80,
+    0x5f, 0xe5, 0x8f, 0x3d, 0xa2, 0x4f, 0x7a, 0xa8,
+];
+
+/// Reproduce Atmosphère's GenerateAesKey operation for the NCA AES-CTR slot.
+///
+/// GenerateAesKey first loads the supplied key-area access key with
+/// KeyGenerationSource, then decrypts the selected encrypted key-area block.
+/// This is two AES-128-ECB decryptions; treating the prod.keys access key as
+/// the final AES key (one direct decrypt) is incorrect.
 pub fn decrypt_aes_ctr_key(
     encrypted_key_area: &[u8],
     key_area_access_key: &[u8],
@@ -91,7 +104,7 @@ pub fn decrypt_aes_ctr_key(
         return Err(NcaCryptoError::InvalidKeySize);
     }
 
-    let key: &[u8; AES_BLOCK_SIZE] = key_area_access_key
+    let access_key: &[u8; AES_BLOCK_SIZE] = key_area_access_key
         .try_into()
         .map_err(|_| NcaCryptoError::InvalidKeySize)?;
     let encrypted_key: &[u8; AES_BLOCK_SIZE] = encrypted_key_area
@@ -100,7 +113,14 @@ pub fn decrypt_aes_ctr_key(
         .try_into()
         .map_err(|_| NcaCryptoError::EncryptedKeyAreaTooSmall)?;
 
-    Ok(SecretKey16(aes128_decrypt_block(key, encrypted_key)))
+    // SPL LoadAesKey(access_key, KeyGenerationSource) derives the actual
+    // AES key; SPL DecryptAes then decrypts the NCA's AES-CTR key slot.
+    let mut derived_key = aes128_decrypt_block(access_key, &KEY_GENERATION_SOURCE);
+    let mut result = aes128_decrypt_block(&derived_key, encrypted_key);
+    derived_key.zeroize();
+    let secret = SecretKey16(result);
+    result.zeroize();
+    Ok(secret)
 }
 
 /// Decrypt an arbitrary byte range of an NCA AES-CTR section in place.
@@ -108,6 +128,7 @@ pub fn decrypt_aes_ctr_key(
 /// The IV is [big-endian upper_iv][big-endian absolute_nca_offset / 16].
 /// The absolute offset is relative to the beginning of the containing NCA
 /// entry, not the section. Unaligned byte ranges are supported.
+#[optimize(speed)]
 pub fn decrypt_aes_ctr_at_offset(
     bytes: &mut [u8],
     key: &[u8],
@@ -131,42 +152,146 @@ pub fn decrypt_aes_ctr_at_offset(
     let key_array: &[u8; AES_BLOCK_SIZE] = key
         .try_into()
         .map_err(|_| NcaCryptoError::InvalidKeySize)?;
-    let mut key_array = Array::from(*key_array);
-    let cipher = Aes128::new(&key_array);
-    key_array.as_mut_slice().zeroize();
 
-    let mut counter = [0u8; AES_BLOCK_SIZE];
-    counter[..8].copy_from_slice(&upper_iv.to_be_bytes());
-    counter[8..].copy_from_slice(&(absolute_nca_offset / AES_BLOCK_SIZE as u64).to_be_bytes());
+    // Atmosphère's AES-CTR storage seeds the 128-bit big-endian counter with
+    // [upper IV][absolute NCA block index]. RustCrypto's maintained ctr crate
+    // owns the counter increment and stream buffering. Seek handles the
+    // byte-within-block offset for random-access reads.
+    let mut initial_counter = [0u8; AES_BLOCK_SIZE];
+    initial_counter[..8].copy_from_slice(&upper_iv.to_be_bytes());
+    initial_counter[8..].copy_from_slice(
+        &(absolute_nca_offset / AES_BLOCK_SIZE as u64).to_be_bytes(),
+    );
+    let mut key_block = Array::from(*key_array);
+    let mut counter_block = Array::from(initial_counter);
+    let mut cipher = Ctr128BE::<Aes128>::new(&key_block, &counter_block);
+    key_block.as_mut_slice().zeroize();
+    counter_block.as_mut_slice().zeroize();
+    initial_counter.zeroize();
 
-    let mut stream_offset = (absolute_nca_offset % AES_BLOCK_SIZE as u64) as usize;
-    let mut consumed = 0usize;
-    let mut stream_block = Array::from([0u8; AES_BLOCK_SIZE]);
+    cipher.seek((absolute_nca_offset % AES_BLOCK_SIZE as u64) as u32);
+    cipher.apply_keystream(bytes);
+    Ok(())
+}
 
-    while consumed < bytes.len() {
-        stream_block.copy_from_slice(&counter);
-        cipher.encrypt_block(&mut stream_block);
-        let amount = core::cmp::min(AES_BLOCK_SIZE - stream_offset, bytes.len() - consumed);
-        for index in 0..amount {
-            bytes[consumed + index] ^= stream_block[stream_offset + index];
-        }
-        consumed += amount;
-        stream_offset = 0;
 
-        // Atmosphère adds the next block number to the complete 128-bit
-        // counter in big-endian order.
-        for counter_index in (0..AES_BLOCK_SIZE).rev() {
-            let (next, carry) = counter[counter_index].overflowing_add(1);
-            counter[counter_index] = next;
-            if !carry {
-                break;
-            }
+/// Bounded C ABI surface for the Android package-integrity adapter.
+pub const NCA_CRYPTO_FFI_OK: i32 = 0;
+pub const NCA_CRYPTO_FFI_INVALID_ARGUMENT: i32 = -1;
+pub const NCA_CRYPTO_FFI_INVALID_KEY_SIZE: i32 = -2;
+pub const NCA_CRYPTO_FFI_OFFSET_OUT_OF_RANGE: i32 = -3;
+pub const NCA_CRYPTO_FFI_READ_TOO_LARGE: i32 = -4;
+pub const NCA_CRYPTO_FFI_DECRYPTION_FAILED: i32 = -5;
+pub const MAX_NCA_CTR_FFI_READ_BYTES: usize = 1024 * 1024;
+
+fn clear_nca_ctr_key_output(output: *mut u8, output_capacity: usize) {
+    if !output.is_null() && output_capacity != 0 {
+        // Clear any writable prefix the caller actually declared, including
+        // short buffers. The safety contract guarantees at least 16 writable
+        // bytes for a non-null output pointer, but never clear beyond the key.
+        let clear_len = output_capacity.min(AES_BLOCK_SIZE);
+        unsafe {
+            core::slice::from_raw_parts_mut(output, clear_len).zeroize();
         }
     }
+}
 
-    counter.zeroize();
-    stream_block.as_mut_slice().zeroize();
-    Ok(())
+/// Unwrap the NCA AES-CTR key slot using Atmosphere SPL GenerateAesKey.
+///
+/// The caller supplies the exact 0x100-byte encrypted NCA key area and the
+/// 16-byte key-area access key parsed from prod.keys. Key bytes are never
+/// returned in diagnostics or persisted. The output is cleared on failure.
+///
+/// # Safety
+/// Non-null input pointers must reference the declared readable spans.
+/// output must reference at least 16 writable bytes. Input and output ranges
+/// must not overlap and must remain valid for this synchronous call.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_nca_aes_ctr_key_unwrap(
+    encrypted_key_area: *const u8,
+    encrypted_key_area_size: usize,
+    key_area_access_key: *const u8,
+    key_area_access_key_size: usize,
+    output_key: *mut u8,
+    output_capacity: usize,
+) -> i32 {
+    clear_nca_ctr_key_output(output_key, output_capacity);
+    if encrypted_key_area.is_null()
+        || key_area_access_key.is_null()
+        || output_key.is_null()
+        || output_capacity < AES_BLOCK_SIZE
+        || encrypted_key_area_size != ENCRYPTED_KEY_AREA_SIZE
+    {
+        return NCA_CRYPTO_FFI_INVALID_ARGUMENT;
+    }
+    if key_area_access_key_size != AES_BLOCK_SIZE {
+        return NCA_CRYPTO_FFI_INVALID_KEY_SIZE;
+    }
+
+    // SAFETY: validated by the caller contract and the exact-size checks.
+    let encrypted = unsafe {
+        core::slice::from_raw_parts(encrypted_key_area, ENCRYPTED_KEY_AREA_SIZE)
+    };
+    // SAFETY: validated by the caller contract and the exact-size check.
+    let access_key = unsafe {
+        core::slice::from_raw_parts(key_area_access_key, AES_BLOCK_SIZE)
+    };
+
+    match decrypt_aes_ctr_key(encrypted, access_key) {
+        Ok(secret) => {
+            // SAFETY: output_key is writable for at least 16 bytes.
+            let output = unsafe {
+                core::slice::from_raw_parts_mut(output_key, AES_BLOCK_SIZE)
+            };
+            output.copy_from_slice(secret.as_bytes());
+            NCA_CRYPTO_FFI_OK
+        }
+        Err(NcaCryptoError::InvalidKeySize) => NCA_CRYPTO_FFI_INVALID_KEY_SIZE,
+        Err(_) => NCA_CRYPTO_FFI_DECRYPTION_FAILED,
+    }
+}
+
+/// Decrypt one bounded random-access range from an NCA AES-CTR section.
+///
+/// The counter is derived from the absolute NCA-entry offset, exactly as in
+/// Atmosphere's AesCtrStorage. The input buffer is decrypted in place.
+///
+/// # Safety
+/// bytes must reference byte_len writable bytes (or be null when byte_len is
+/// zero); key must reference 16 readable bytes. The ranges must not overlap
+/// and must remain valid for this synchronous call.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_nca_aes_ctr_decrypt_at_offset(
+    bytes: *mut u8,
+    byte_len: usize,
+    key: *const u8,
+    key_len: usize,
+    upper_iv: u64,
+    absolute_nca_offset: u64,
+) -> i32 {
+    if key.is_null() || (byte_len != 0 && bytes.is_null()) {
+        return NCA_CRYPTO_FFI_INVALID_ARGUMENT;
+    }
+    if key_len != AES_BLOCK_SIZE {
+        return NCA_CRYPTO_FFI_INVALID_KEY_SIZE;
+    }
+    if byte_len > MAX_NCA_CTR_FFI_READ_BYTES {
+        return NCA_CRYPTO_FFI_READ_TOO_LARGE;
+    }
+    // SAFETY: key is required to reference exactly 16 readable bytes.
+    let key_bytes = unsafe { core::slice::from_raw_parts(key, AES_BLOCK_SIZE) };
+    // SAFETY: bytes is required to reference byte_len writable bytes.
+    let output = if byte_len == 0 {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(bytes, byte_len) }
+    };
+    match decrypt_aes_ctr_at_offset(output, key_bytes, upper_iv, absolute_nca_offset) {
+        Ok(()) => NCA_CRYPTO_FFI_OK,
+        Err(NcaCryptoError::InvalidKeySize) => NCA_CRYPTO_FFI_INVALID_KEY_SIZE,
+        Err(NcaCryptoError::OffsetOutOfRange) => NCA_CRYPTO_FFI_OFFSET_OUT_OF_RANGE,
+        Err(_) => NCA_CRYPTO_FFI_DECRYPTION_FAILED,
+    }
 }
 
 fn multiply_xts_tweak(tweak: &mut [u8; AES_BLOCK_SIZE]) {
@@ -618,22 +743,29 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_aes_ctr_key_with_fips_197_known_answer() {
+    fn unwraps_aes_ctr_key_using_atmosphere_generate_aes_key_sequence() {
+        // OpenSSL AES-128-ECB reference fixture. Atmosphere's SPL operation
+        // first decrypts KeyGenerationSource under the key-area access key,
+        // then decrypts the NCA AES-CTR slot under that derived AES key.
+        const ACCESS_KEY: [u8; 16] = [
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+            0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+        ];
         const CIPHERTEXT: [u8; 16] = [
-            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
-            0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a,
+            0xf0,0x82,0x7b,0x20,0x5a,0xe9,0xcc,0xf0,
+            0x1b,0x82,0xca,0xdd,0xf2,0x18,0x69,0x48,
         ];
         const EXPECTED: [u8; 16] = [
-            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+            0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+            0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,
         ];
         let mut encrypted = [0u8; ENCRYPTED_KEY_AREA_SIZE];
         encrypted[AES_CTR_KEY_OFFSET..AES_CTR_KEY_OFFSET + AES_BLOCK_SIZE]
             .copy_from_slice(&CIPHERTEXT);
-        let output = decrypt_aes_ctr_key(&encrypted, &aes_key()).unwrap();
+        let output = decrypt_aes_ctr_key(&encrypted, &ACCESS_KEY).unwrap();
         assert_eq!(output.as_bytes(), &EXPECTED);
         assert_eq!(
-            decrypt_aes_ctr_key(&encrypted[..ENCRYPTED_KEY_AREA_SIZE - 1], &aes_key())
+            decrypt_aes_ctr_key(&encrypted[..ENCRYPTED_KEY_AREA_SIZE - 1], &ACCESS_KEY)
                 .err(),
             Some(NcaCryptoError::EncryptedKeyAreaTooSmall)
         );
@@ -683,6 +815,106 @@ mod tests {
             decrypt_aes_ctr_at_offset(&mut partial, &key, upper_iv, i64::MAX as u64 + 1),
             Err(NcaCryptoError::OffsetOutOfRange)
         );
+    }
+
+    #[test]
+    fn rustcrypto_ctr_matches_openssl_absolute_nca_offset_vector() {
+        const KEY: [u8; 16] = [
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+            0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+        ];
+        const UPPER_IV: u64 = 0x5566_7788_1122_3344;
+        const ABSOLUTE_NCA_OFFSET: u64 = 0x0C00;
+        const PLAINTEXT: [u8; 64] = [
+            0x0b,0x30,0x55,0x7a,0x9f,0xc4,0xe9,0x0e,
+            0x33,0x58,0x7d,0xa2,0xc7,0xec,0x11,0x36,
+            0x5b,0x80,0xa5,0xca,0xef,0x14,0x39,0x5e,
+            0x83,0xa8,0xcd,0xf2,0x17,0x3c,0x61,0x86,
+            0xab,0xd0,0xf5,0x1a,0x3f,0x64,0x89,0xae,
+            0xd3,0xf8,0x1d,0x42,0x67,0x8c,0xb1,0xd6,
+            0xfb,0x20,0x45,0x6a,0x8f,0xb4,0xd9,0xfe,
+            0x23,0x48,0x6d,0x92,0xb7,0xdc,0x01,0x26,
+        ];
+        const CIPHERTEXT: [u8; 64] = [
+            0xbc,0xf3,0x81,0xd0,0xa6,0x78,0x2b,0xf4,
+            0x37,0x2b,0x46,0x82,0x80,0xbf,0x75,0x24,
+            0x36,0xb4,0x14,0x63,0x3e,0x48,0x27,0x93,
+            0x30,0xf7,0x83,0xb4,0x18,0x10,0xdd,0x94,
+            0x3b,0x28,0xb7,0x4c,0x3f,0x9e,0x5d,0x67,
+            0x17,0x8b,0xbb,0x3d,0xa9,0xec,0x9e,0x7e,
+            0xbb,0xec,0xbe,0xcf,0x10,0x1d,0xb5,0xdd,
+            0x57,0x82,0x64,0x83,0xb2,0xac,0x04,0xd3,
+        ];
+
+        let mut whole = CIPHERTEXT;
+        decrypt_aes_ctr_at_offset(
+            &mut whole, &KEY, UPPER_IV, ABSOLUTE_NCA_OFFSET,
+        ).unwrap();
+        assert_eq!(whole, PLAINTEXT);
+
+        let mut ffi_whole = CIPHERTEXT;
+        // SAFETY: the FFI buffers are distinct, fixed-size local arrays which
+        // remain valid and writable for this synchronous call.
+        let ffi_status = unsafe {
+            peanuts_nca_aes_ctr_decrypt_at_offset(
+                ffi_whole.as_mut_ptr(),
+                ffi_whole.len(),
+                KEY.as_ptr(),
+                KEY.len(),
+                UPPER_IV,
+                ABSOLUTE_NCA_OFFSET,
+            )
+        };
+        assert_eq!(ffi_status, NCA_CRYPTO_FFI_OK);
+        assert_eq!(ffi_whole, PLAINTEXT);
+
+        let mut partial = CIPHERTEXT[7..31].to_vec();
+        decrypt_aes_ctr_at_offset(
+            &mut partial, &KEY, UPPER_IV, ABSOLUTE_NCA_OFFSET + 7,
+        ).unwrap();
+        assert_eq!(partial, PLAINTEXT[7..31]);
+    }
+
+    #[test]
+    fn rust_nca_crypto_ffi_unwraps_and_clears_failed_output() {
+        const ACCESS_KEY: [u8; 16] = [
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+            0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+        ];
+        const CIPHERTEXT: [u8; 16] = [
+            0xf0,0x82,0x7b,0x20,0x5a,0xe9,0xcc,0xf0,
+            0x1b,0x82,0xca,0xdd,0xf2,0x18,0x69,0x48,
+        ];
+        const EXPECTED: [u8; 16] = [
+            0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+            0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,
+        ];
+        let mut encrypted_area = [0u8; ENCRYPTED_KEY_AREA_SIZE];
+        encrypted_area[AES_CTR_KEY_OFFSET..AES_CTR_KEY_OFFSET + AES_BLOCK_SIZE]
+            .copy_from_slice(&CIPHERTEXT);
+        let mut output = [0xa5u8; AES_BLOCK_SIZE];
+        // SAFETY: all slices remain valid and non-overlapping for this call.
+        let status = unsafe {
+            peanuts_nca_aes_ctr_key_unwrap(
+                encrypted_area.as_ptr(), encrypted_area.len(),
+                ACCESS_KEY.as_ptr(), ACCESS_KEY.len(),
+                output.as_mut_ptr(), output.len(),
+            )
+        };
+        assert_eq!(status, NCA_CRYPTO_FFI_OK);
+        assert_eq!(output, EXPECTED);
+
+        output.fill(0xa5);
+        // SAFETY: pointers and capacities satisfy the FFI contract.
+        let status = unsafe {
+            peanuts_nca_aes_ctr_key_unwrap(
+                encrypted_area.as_ptr(), encrypted_area.len(),
+                ACCESS_KEY.as_ptr(), ACCESS_KEY.len() - 1,
+                output.as_mut_ptr(), output.len(),
+            )
+        };
+        assert_eq!(status, NCA_CRYPTO_FFI_INVALID_KEY_SIZE);
+        assert_eq!(output, [0; AES_BLOCK_SIZE]);
     }
 
     #[test]

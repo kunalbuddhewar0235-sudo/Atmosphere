@@ -176,44 +176,89 @@ impl NvHostSyncpointTable {
         Ok(next)
     }
 
-    /// Record real GPU completion for `submission_id`. Advances `min_value`
-    /// only across the contiguous completed prefix of each affected syncpoint.
+    /// Record real GPU completion for one fenced submission. Unfenced
+    /// submissions are handled by NvDrvDevice and do not call this method.
     pub fn complete_submission(
         &mut self,
         submission_id: u64,
     ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
-        let mut completed = Vec::new();
-        let mut remaining = Vec::with_capacity(self.pending.len());
-        let mut affected_ids = [false; MAX_NVHOST_SYNCPOINTS];
-        let mut matched = false;
+        if !self.pending.iter().any(|entry| entry.submission_id == submission_id) {
+            return Err(NvHostSyncpointError::SubmissionNotFound);
+        }
+        self.complete_submissions(&[submission_id])
+    }
 
-        for entry in self.pending.drain(..) {
-            if entry.submission_id == submission_id {
-                matched = true;
+    /// Atomically retire IDs from a mixed frame. Unfenced IDs are allowed;
+    /// only matching fence records are removed from this table.
+    pub fn complete_submissions(
+        &mut self,
+        submission_ids: &[u64],
+    ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
+        self.complete_submissions_inner(submission_ids, false)
+    }
+
+    /// Atomically retire a set of submissions that are known to have reserved
+    /// syncpoint fences. Every supplied ID must have a pending fence; a missing
+    /// entry indicates ledger corruption and must not be mistaken for unfenced
+    /// work.
+    pub fn complete_fenced_submissions(
+        &mut self,
+        submission_ids: &[u64],
+    ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
+        self.complete_submissions_inner(submission_ids, true)
+    }
+
+    fn complete_submissions_inner(
+        &mut self,
+        submission_ids: &[u64],
+        require_every_id_fenced: bool,
+    ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
+        if submission_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (index, &submission_id) in submission_ids.iter().enumerate() {
+            if submission_ids[..index].contains(&submission_id) {
+                return Err(NvHostSyncpointError::LimitExceeded);
+            }
+        }
+
+        let matching_count = self.pending.iter()
+            .filter(|entry| submission_ids.contains(&entry.submission_id))
+            .count();
+        if require_every_id_fenced && matching_count != submission_ids.len() {
+            return Err(NvHostSyncpointError::SubmissionNotFound);
+        }
+        if matching_count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut completed = Vec::new();
+        completed.try_reserve_exact(matching_count)
+            .map_err(|_| NvHostSyncpointError::LimitExceeded)?;
+        let mut remaining = Vec::new();
+        remaining.try_reserve_exact(self.pending.len().saturating_sub(matching_count))
+            .map_err(|_| NvHostSyncpointError::LimitExceeded)?;
+
+        let mut affected_ids = [false; MAX_NVHOST_SYNCPOINTS];
+        for &entry in &self.pending {
+            if submission_ids.contains(&entry.submission_id) {
                 affected_ids[entry.fence.id as usize] = true;
                 completed.push(entry.fence);
             } else {
                 remaining.push(entry);
             }
         }
-        self.pending = remaining;
-        if !matched {
-            return Err(NvHostSyncpointError::SubmissionNotFound);
-        }
 
-        // Advance each affected syncpoint up to the value just before its
-        // oldest still-pending increment, or to max_value if none remain.
+        self.pending = remaining;
         for (index, &affected) in affected_ids.iter().enumerate() {
             if !affected {
                 continue;
             }
             let syncpt_id = index as u32;
-            let oldest_pending = self
-                .pending
-                .iter()
+            let oldest_pending = self.pending.iter()
                 .find(|entry| entry.fence.id == syncpt_id)
                 .map(|entry| entry.fence.value.wrapping_sub(1));
-            self.slots[index].min_value = oldest_pending.unwrap_or(self.slots[index].max_value);
+            self.slots[index].min_value =
+                oldest_pending.unwrap_or(self.slots[index].max_value);
         }
         Ok(completed)
     }
@@ -222,24 +267,34 @@ impl NvHostSyncpointTable {
     /// `min_value`. Rewinds `max_value` only when removing the tail entry.
     pub fn cancel_submission(&mut self, submission_id: u64) -> usize {
         let before = self.pending.len();
+        let max_values = self.slots.map(|slot| slot.max_value);
         let mut affected_ids = [false; MAX_NVHOST_SYNCPOINTS];
+        let mut removed_max_values = [false; MAX_NVHOST_SYNCPOINTS];
         self.pending.retain(|entry| {
             if entry.submission_id == submission_id {
-                affected_ids[entry.fence.id as usize] = true;
+                let index = entry.fence.id as usize;
+                affected_ids[index] = true;
+                if entry.fence.value == max_values[index] {
+                    removed_max_values[index] = true;
+                }
                 false
             } else {
                 true
             }
         });
         for (index, &affected) in affected_ids.iter().enumerate() {
-            if !affected {
+            if !affected || !removed_max_values[index] {
                 continue;
             }
-            let syncpt_id = index as u32;
-            let has_pending = self.pending.iter().any(|entry| entry.fence.id == syncpt_id);
-            if !has_pending {
-                self.slots[index].max_value = self.slots[index].min_value;
-            }
+            // Rewind only when the canceled increment owned max_value. If
+            // earlier increments remain, max_value returns to the newest one
+            // rather than leaving a false fence threshold behind.
+            let newest_pending = self.pending.iter()
+                .rev()
+                .find(|entry| entry.fence.id == index as u32)
+                .map(|entry| entry.fence.value);
+            self.slots[index].max_value =
+                newest_pending.unwrap_or(self.slots[index].min_value);
         }
         before - self.pending.len()
     }
@@ -320,6 +375,72 @@ mod tests {
         table.complete_submission(s1).unwrap();
         assert_eq!(table.read_min(3), Ok(2));
         assert_eq!(table.pending_count(), 0);
+    }
+
+    #[test]
+    fn batch_completion_is_atomic_and_retires_multiple_syncpoints() {
+        let mut table = NvHostSyncpointTable::new();
+        let first = table.allocate_submission_id().unwrap();
+        let second = table.allocate_submission_id().unwrap();
+        let first_fence = table.reserve_increment(3, first).unwrap();
+        let second_fence = table.reserve_increment(3, second).unwrap();
+        let other_fence = table.reserve_increment(9, second).unwrap();
+
+        // Input order does not affect pending-fence order or the contiguous
+        // completion result. Both syncpoints advance only after the full batch.
+        let completed = table.complete_submissions(&[second, first]).unwrap();
+        assert_eq!(completed, vec![first_fence, second_fence, other_fence]);
+        assert_eq!(table.read_min(3), Ok(2));
+        assert_eq!(table.read_min(9), Ok(1));
+        assert_eq!(table.pending_count(), 0);
+    }
+
+    #[test]
+    fn canceling_reserved_tail_rewinds_max_to_previous_pending_fence() {
+        let mut table = NvHostSyncpointTable::new();
+        let first = table.allocate_submission_id().unwrap();
+        let second = table.allocate_submission_id().unwrap();
+        let first_fence = table.reserve_increment(6, first).unwrap();
+        let second_fence = table.reserve_increment(6, second).unwrap();
+        assert_eq!((first_fence.value, second_fence.value), (1, 2));
+        assert_eq!(table.cancel_submission(second), 1);
+        assert_eq!(table.read_min(6), Ok(0));
+        assert_eq!(table.read_max(6), Ok(1));
+        assert_eq!(table.complete_submission(first).unwrap(), vec![first_fence]);
+        assert_eq!(table.read_min(6), Ok(1));
+        assert_eq!(table.read_max(6), Ok(1));
+    }
+
+    #[test]
+    fn duplicate_batch_ids_fail_without_mutating_syncpoint_state() {
+        let mut table = NvHostSyncpointTable::new();
+        let submission = table.allocate_submission_id().unwrap();
+        let fence = table.reserve_increment(4, submission).unwrap();
+
+        assert_eq!(
+            table.complete_submissions(&[submission, submission]),
+            Err(NvHostSyncpointError::LimitExceeded)
+        );
+        assert_eq!(table.pending_count(), 1);
+        assert_eq!(table.read_min(4), Ok(0));
+        assert_eq!(table.read_max(4), Ok(fence.value));
+
+        assert_eq!(table.complete_submissions(&[submission]).unwrap(), vec![fence]);
+        assert_eq!(table.read_min(4), Ok(1));
+        assert_eq!(table.pending_count(), 0);
+    }
+
+    #[test]
+    fn completing_unfenced_submission_leaves_other_pending_fences_unchanged() {
+        let mut table = NvHostSyncpointTable::new();
+        let fenced = table.allocate_submission_id().unwrap();
+        let unfenced = table.allocate_submission_id().unwrap();
+        let fence = table.reserve_increment(5, fenced).unwrap();
+
+        assert!(table.complete_submissions(&[unfenced]).unwrap().is_empty());
+        assert_eq!(table.pending_count(), 1);
+        assert_eq!(table.read_min(5), Ok(0));
+        assert_eq!(table.read_max(5), Ok(fence.value));
     }
 
     #[test]

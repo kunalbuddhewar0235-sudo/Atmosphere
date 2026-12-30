@@ -2,7 +2,7 @@
 name = "peanuts-graphics-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.101.0"
 license = "GPL-2.0-only"
 description = "Rust-native guest memory, executable loading, AArch64 execution and graphics runtime core for Peanuts Atmosphere"
 
@@ -22,7 +22,9 @@ codegen-units = 1
 [dependencies]
 aes = { version = "0.9.4", features = ["zeroize"] }
 ash = { version = "0.38.0", default-features = false, features = ["debug", "std"] }
+ctr = { version = "0.10.1", default-features = false }
 rsa = { version = "0.10.0", default-features = false, features = ["getrandom"] }
+sha2 = { version = "0.11.3", default-features = false }
 zeroize = "1.9.2"
 
 [target.'cfg(target_os = "android")'.dependencies]

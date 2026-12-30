@@ -449,6 +449,21 @@ std::int32_t peanuts_nca_key_area_key_parse_prod_keys(
 void peanuts_nca_secure_clear_key(
     std::uint8_t* output,
     std::size_t capacity) noexcept;
+// RustCrypto-owned NCA AES key-area unwrap and absolute-offset AES-CTR.
+std::int32_t peanuts_nca_aes_ctr_key_unwrap(
+    const std::uint8_t* encrypted_key_area,
+    std::size_t encrypted_key_area_size,
+    const std::uint8_t* key_area_access_key,
+    std::size_t key_area_access_key_size,
+    std::uint8_t* output_key,
+    std::size_t output_capacity) noexcept;
+std::int32_t peanuts_nca_aes_ctr_decrypt_at_offset(
+    std::uint8_t* bytes,
+    std::size_t byte_len,
+    const std::uint8_t* key,
+    std::size_t key_len,
+    std::uint64_t upper_iv,
+    std::uint64_t absolute_nca_offset) noexcept;
 
 // Rust-owned static ELF64/AArch64 PT_LOAD validation and mapping plan.
 // C++ remains the adapter that materializes these descriptors into its

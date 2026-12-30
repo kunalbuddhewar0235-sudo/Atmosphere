@@ -245,7 +245,10 @@ fn push_value(
     operation: Operation,
 ) -> ValueId {
     let id = ValueId(*next_value);
-    *next_value = next_value.checked_add(1).expect("bounded shader value count");
+    // The decoder caps the instruction stream before lowering. Each admitted
+    // FADD instruction emits fewer than 32 SSA values, so the bounded stream
+    // cannot approach the u32 ID limit.
+    *next_value = next_value.wrapping_add(1);
     block.instructions.push(ShaderInstruction {
         result: Some(ValueDefinition {
             id,

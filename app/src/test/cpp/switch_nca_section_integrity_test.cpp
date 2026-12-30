@@ -109,9 +109,56 @@ void testVerifiesValidSectionAndPartialFinalBlock() {
     assert(result.ok());
     assert(result.blocksVerified == 3);
     assert(result.mismatchBlockIndex == std::numeric_limits<uint64_t>::max());
+    assert(result.hasLayoutDiagnostics());
+    assert(result.hasMasterHashDiagnostics());
     assert(result.sectionOffsetBytes == kSectionOffset);
+    assert(result.hashRegionOffsetBytes == kSectionOffset + kHashOffset);
+    assert(result.hashRegionSizeBytes == kHashBytes);
     assert(result.dataOffsetBytes == kSectionOffset + kDataOffset);
     assert(result.dataSizeBytes == kDataSize);
+    assert(result.expectedMasterHash == result.calculatedMasterHash);
+}
+
+void testVerifiesOneSectorSectionWithDistinctFsInfoFields() {
+    constexpr uint64_t sectionOffset = 0xC00;
+    constexpr uint64_t entrySize = 0xE00;
+    constexpr size_t sectionSize = 0x200;
+    constexpr size_t hashSize = NcaSectionIntegrityVerifier::kHashSize;
+    std::vector<uint8_t> nca(static_cast<size_t>(entrySize), 0);
+    std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> header{};
+    header[2] = 1;
+    header[3] = NcaSectionIntegrityVerifier::kHierarchicalSha256Hash;
+    header[4] = NcaSectionIntegrityVerifier::kEncryptionNone;
+    putU32(header.data() + NcaSectionIntegrityVerifier::kHashBlockSizeOffset,
+           static_cast<uint32_t>(sectionSize));
+    putU32(header.data() + NcaSectionIntegrityVerifier::kHashLayerCountOffset,
+           NcaSectionIntegrityVerifier::kExpectedHashLayerCount);
+    uint8_t* const region0 = header.data() + NcaSectionIntegrityVerifier::kHashLayerRegionOffset;
+    putU64(region0, 0);
+    putU64(region0 + 8, hashSize);
+    uint8_t* const region1 = region0 + NcaSectionIntegrityVerifier::kRegionSize;
+    putU64(region1, hashSize);
+    putU64(region1 + 8, sectionSize - hashSize);
+
+    NcaFileSystemInfo info{6, 7, 1, 0xA1B2C3D4u};
+    uint8_t* const section = nca.data() + sectionOffset;
+    for (size_t i = hashSize; i < sectionSize; ++i)
+        section[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    hashBytes(section + hashSize, sectionSize - hashSize, section);
+    hashBytes(section, hashSize, header.data() + NcaSectionIntegrityVerifier::kHashDataOffset);
+
+    const auto result = NcaSectionIntegrityVerifier::verifyHierarchicalSha256(
+        header.data(), header.size(), info, entrySize, readAt, &nca);
+    assert(result.ok());
+    assert(result.blocksVerified == 1);
+    assert(info.startSector == 6 && info.endSector == 7);
+    assert(info.hashSectors == 1 && info.reserved == 0xA1B2C3D4u);
+    assert(result.sectionOffsetBytes == sectionOffset);
+    assert(result.hashRegionOffsetBytes == sectionOffset);
+    assert(result.hashRegionSizeBytes == hashSize);
+    assert(result.dataOffsetBytes == sectionOffset + hashSize);
+    assert(result.dataSizeBytes == sectionSize - hashSize);
+    assert(result.expectedMasterHash == result.calculatedMasterHash);
 }
 
 void testVerifiesAesCtrSectionFromPlaintextReadCallback() {
@@ -151,6 +198,8 @@ void testRejectsCorruptDataAndIdentifiesBlock() {
     assert(result.error == NcaSectionIntegrityError::DataHashMismatch);
     assert(result.blocksVerified == 1);
     assert(result.mismatchBlockIndex == 1);
+    assert(result.hasMasterHashDiagnostics());
+    assert(result.expectedMasterHash == result.calculatedMasterHash);
 }
 
 void testRejectsCorruptMasterHashLayer() {
@@ -161,6 +210,14 @@ void testRejectsCorruptMasterHashLayer() {
         fixture.nca.size(), readAt, &fixture.nca);
     assert(result.error == NcaSectionIntegrityError::MasterHashMismatch);
     assert(result.blocksVerified == 0);
+    assert(result.hasLayoutDiagnostics());
+    assert(result.hasMasterHashDiagnostics());
+    assert(result.sectionOffsetBytes == kSectionOffset);
+    assert(result.hashRegionOffsetBytes == kSectionOffset + kHashOffset);
+    assert(result.hashRegionSizeBytes == kHashBytes);
+    assert(result.dataOffsetBytes == kSectionOffset + kDataOffset);
+    assert(result.dataSizeBytes == kDataSize);
+    assert(result.expectedMasterHash != result.calculatedMasterHash);
 }
 
 void testRejectsUnsupportedOrMalformedHeaders() {
@@ -270,6 +327,7 @@ void testRejectsInvalidRangesAndReadFailures() {
 
 int main() {
     testVerifiesValidSectionAndPartialFinalBlock();
+    testVerifiesOneSectorSectionWithDistinctFsInfoFields();
     testVerifiesAesCtrSectionFromPlaintextReadCallback();
     testRejectsCorruptDataAndIdentifiesBlock();
     testRejectsCorruptMasterHashLayer();

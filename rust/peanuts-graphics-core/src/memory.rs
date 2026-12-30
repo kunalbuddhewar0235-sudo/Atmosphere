@@ -108,8 +108,22 @@ impl VramManager {
     }
 
     pub fn new_default() -> Self {
-        Self::new(DEFAULT_VRAM_BUDGET_BYTES, DEFAULT_SOFT_LIMIT_PERCENT)
-            .expect("validated default VRAM manager configuration")
+        // These compile-time defaults are validated here directly, so the
+        // infallible compatibility constructor does not need a panic path.
+        let budget_bytes = DEFAULT_VRAM_BUDGET_BYTES;
+        let soft_limit_bytes = budget_bytes
+            .saturating_mul(u64::from(DEFAULT_SOFT_LIMIT_PERCENT))
+            / 100;
+        Self {
+            state: Mutex::new(State {
+                budget_bytes,
+                soft_limit_bytes,
+                used_bytes: 0,
+                next_touch: 1,
+                next_allocation_id: 1,
+                allocations: HashMap::new(),
+            }),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

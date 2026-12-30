@@ -20,6 +20,12 @@ struct PeanutsNcaSectionIntegrityResultFfi {
     std::uint64_t section_offset_bytes;
     std::uint64_t data_offset_bytes;
     std::uint64_t data_size_bytes;
+    std::uint64_t hash_region_offset_bytes;
+    std::uint64_t hash_region_size_bytes;
+    std::uint8_t expected_master_hash[32];
+    std::uint8_t calculated_master_hash[32];
+    std::uint32_t diagnostic_flags;
+    std::uint32_t reserved_diagnostics;
 };
 
 struct PeanutsNcaMainHeaderMetadataFfi {
@@ -86,7 +92,32 @@ void peanuts_nca_secure_clear_key(
 
 static_assert(sizeof(PeanutsNcaFileSystemInfoFfi) == 16,
               "Rust NCA filesystem-info ABI mismatch");
-static_assert(sizeof(PeanutsNcaSectionIntegrityResultFfi) == 48,
+static_assert(offsetof(PeanutsNcaFileSystemInfoFfi, start_sector) == 0);
+static_assert(offsetof(PeanutsNcaFileSystemInfoFfi, end_sector) == 4);
+static_assert(offsetof(PeanutsNcaFileSystemInfoFfi, hash_sectors) == 8);
+static_assert(offsetof(PeanutsNcaFileSystemInfoFfi, reserved) == 12);
+static_assert(sizeof(PeanutsNcaSectionIntegrityResultFfi) == 136,
               "Rust NCA section-integrity result ABI mismatch");
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, error) == 0);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, blocks_verified) == 8);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, mismatch_block_index) == 16);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, section_offset_bytes) == 24);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, data_offset_bytes) == 32);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, data_size_bytes) == 40);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, hash_region_offset_bytes) == 48);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, hash_region_size_bytes) == 56);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, expected_master_hash) == 64);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, calculated_master_hash) == 96);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, diagnostic_flags) == 128);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, reserved_diagnostics) == 132);
+static_assert(offsetof(PeanutsNcaSectionIntegrityResultFfi, reserved) == 4);
 static_assert(sizeof(PeanutsNcaMainHeaderMetadataFfi) == 120,
               "Rust NCA main-header metadata ABI mismatch");
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, content_size) == 8);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, program_id) == 16);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, content_index) == 24);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, sdk_addon_version) == 28);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, has_rights_id) == 32);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, section_count) == 36);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, rights_id) == 40);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, file_systems) == 56);

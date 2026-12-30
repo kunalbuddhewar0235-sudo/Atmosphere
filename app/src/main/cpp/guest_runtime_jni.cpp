@@ -44,6 +44,52 @@ std::vector<uint8_t> makeControlledStaticElf() {
     put32(elf, 0x1004, 0xd4000141); // SVC #0x0A: Horizon ExitThread
     return elf;
 }
+const char* staticElfPlanStatusDetail(std::int32_t status) noexcept {
+    switch (status) {
+        case PEANUTS_STATIC_ELF_PLAN_OK:
+            return "Static ELF64/AArch64 ET_EXEC image is valid.";
+        case PEANUTS_STATIC_ELF_PLAN_INVALID_ARGUMENT:
+            return "ELF validator received an invalid input contract.";
+        case PEANUTS_STATIC_ELF_PLAN_INVALID_IMAGE:
+            return "Selected document is not a valid ELF image.";
+        case PEANUTS_STATIC_ELF_PLAN_SEGMENT_CAPACITY_TOO_SMALL:
+        case PEANUTS_STATIC_ELF_PLAN_CAPACITY_EXCEEDED:
+            return "ELF program contains more load segments than the supported limit.";
+        case PEANUTS_STATIC_ELF_PLAN_INVALID_IMAGE_SIZE:
+            return "ELF image size is outside the supported 64-byte to 32-MiB range.";
+        case PEANUTS_STATIC_ELF_PLAN_INVALID_IDENTIFICATION:
+            return "Input is not a little-endian ELF64 image.";
+        case PEANUTS_STATIC_ELF_PLAN_UNSUPPORTED_HEADER:
+            return "ELF header is unsupported: expected static AArch64 ET_EXEC; ET_DYN/PIE and dynamically linked images are not accepted.";
+        case PEANUTS_STATIC_ELF_PLAN_INVALID_PROGRAM_HEADER_COUNT:
+            return "ELF program-header count is zero or exceeds the supported limit.";
+        case PEANUTS_STATIC_ELF_PLAN_PROGRAM_HEADER_TABLE_OUT_OF_BOUNDS:
+            return "ELF program-header table is outside the selected file.";
+        case PEANUTS_STATIC_ELF_PLAN_UNSUPPORTED_SEGMENT_TYPE:
+            return "ELF uses unsupported PT_INTERP, PT_DYNAMIC, PT_TLS or executable-stack metadata.";
+        case PEANUTS_STATIC_ELF_PLAN_INVALID_SEGMENT_FLAGS_OR_SIZE:
+            return "ELF PT_LOAD segment has invalid size, flags, or writable-executable permissions.";
+        case PEANUTS_STATIC_ELF_PLAN_SEGMENT_RANGE_OR_ALIGNMENT_INVALID:
+            return "ELF PT_LOAD segment exceeds the image range or violates alignment.";
+        case PEANUTS_STATIC_ELF_PLAN_PAGE_RANGE_OVERFLOW:
+            return "ELF PT_LOAD page range overflows.";
+        case PEANUTS_STATIC_ELF_PLAN_IMAGE_MEMORY_BUDGET_EXCEEDED:
+            return "ELF mapped image exceeds the loader's 64-MiB image cap.";
+        case PEANUTS_STATIC_ELF_PLAN_OVERLAPPING_SEGMENTS:
+            return "ELF PT_LOAD segments overlap after page alignment.";
+        case PEANUTS_STATIC_ELF_PLAN_INVALID_ENTRY_POINT:
+            return "ELF entry point is not aligned inside an executable PT_LOAD segment.";
+        case PEANUTS_STATIC_ELF_PLAN_STACK_OVERLAP:
+            return "ELF image overlaps the reserved guest stack range.";
+        case PEANUTS_STATIC_ELF_PLAN_PROCESS_MEMORY_BUDGET_EXCEEDED:
+            return "ELF image plus guest stack exceeds the process memory budget.";
+        case PEANUTS_STATIC_ELF_PLAN_INTERNAL_MEMORY_ERROR:
+            return "Rust ELF planner encountered an internal guest-memory error.";
+        default:
+            return "Rust ELF planner returned an unknown validation status.";
+    }
+}
+
 }
 
 
@@ -744,6 +790,67 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestSvcIntegration(
         << ",\"horizonKernelSemantics\":false"
         << ",\"parallelScheduler\":false}";
     return env->NewStringUTF(out.str().c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_validateStaticElfInput(
+    JNIEnv* env, jobject, jbyteArray input) {
+    auto report = [&](bool ok, std::int32_t status, jsize imageBytes,
+                      const char* detail, const PeanutsStaticElfLoadPlan* plan) {
+        std::ostringstream out;
+        out << "{\"ok\":" << (ok ? "true" : "false")
+            << ",\"stage\":\"" << (ok ? "validated" : "input-validation") << "\""
+            << ",\"status\":" << status
+            << ",\"imageBytes\":" << imageBytes
+            << ",\"detail\":\"" << detail << "\"";
+        if (plan != nullptr && ok) {
+            out << ",\"entryPoint\":" << plan->entryPoint
+                << ",\"segmentCount\":" << plan->segmentCount
+                << ",\"mappedImageBytes\":" << plan->mappedImageBytes;
+        }
+        out << "}";
+        return env->NewStringUTF(out.str().c_str());
+    };
+
+    if (input == nullptr) {
+        return report(false, PEANUTS_STATIC_ELF_PLAN_INVALID_ARGUMENT, 0,
+                      "No external ELF document was supplied.", nullptr);
+    }
+    const jsize length = env->GetArrayLength(input);
+    if (length < 64 || length > 32 * 1024 * 1024) {
+        return report(false, PEANUTS_STATIC_ELF_PLAN_INVALID_IMAGE_SIZE, length,
+                      "Select a static ELF64/AArch64 ET_EXEC file between 64 bytes and 32 MiB.", nullptr);
+    }
+
+    jboolean isCopy = JNI_FALSE;
+    jbyte* image = env->GetByteArrayElements(input, &isCopy);
+    if (image == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return report(false, PEANUTS_STATIC_ELF_PLAN_INVALID_ARGUMENT, length,
+                      "Could not access the selected document bytes.", nullptr);
+    }
+
+    PeanutsStaticElfLoadPlan plan{};
+    std::array<PeanutsStaticElfLoadSegment, 16> segments{};
+    const std::int32_t status = peanuts_elf64_aarch64_plan(
+        reinterpret_cast<const std::uint8_t*>(image),
+        static_cast<std::size_t>(length),
+        64 * 1024 * 1024,
+        &plan,
+        segments.data(),
+        segments.size());
+    env->ReleaseByteArrayElements(input, image, JNI_ABORT);
+
+    if (status != PEANUTS_STATIC_ELF_PLAN_OK) {
+        return report(false, status, length, staticElfPlanStatusDetail(status), nullptr);
+    }
+    if (plan.abiVersion != 1 || plan.segmentCount == 0 ||
+        plan.segmentCount > segments.size()) {
+        return report(false, PEANUTS_STATIC_ELF_PLAN_INVALID_IMAGE, length,
+                      "Rust ELF planner returned an invalid plan descriptor.", nullptr);
+    }
+    return report(true, PEANUTS_STATIC_ELF_PLAN_OK, length,
+                  staticElfPlanStatusDetail(PEANUTS_STATIC_ELF_PLAN_OK), &plan);
 }
 
 extern "C" JNIEXPORT jstring JNICALL

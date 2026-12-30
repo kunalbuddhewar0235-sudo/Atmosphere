@@ -2,6 +2,7 @@
 
 #include "switch_nca_main_header.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -33,15 +34,27 @@ enum class NcaSectionIntegrityError : uint8_t {
 };
 
 struct NcaSectionIntegrityResult {
+    static constexpr uint32_t kLayoutDiagnosticAvailable = 1u << 0;
+    static constexpr uint32_t kMasterHashesDiagnosticAvailable = 1u << 1;
+
     NcaSectionIntegrityError error = NcaSectionIntegrityError::None;
     uint64_t blocksVerified = 0;
     uint64_t mismatchBlockIndex = std::numeric_limits<uint64_t>::max();
-    // Absolute NCA-entry byte ranges are populated only after every required
-    // hierarchical hash has verified successfully.
     uint64_t sectionOffsetBytes = 0;
+    uint64_t hashRegionOffsetBytes = 0;
+    uint64_t hashRegionSizeBytes = 0;
     uint64_t dataOffsetBytes = 0;
     uint64_t dataSizeBytes = 0;
+    std::array<uint8_t, 32> expectedMasterHash{};
+    std::array<uint8_t, 32> calculatedMasterHash{};
+    uint32_t diagnosticFlags = 0;
 
+    bool hasLayoutDiagnostics() const {
+        return (diagnosticFlags & kLayoutDiagnosticAvailable) != 0;
+    }
+    bool hasMasterHashDiagnostics() const {
+        return (diagnosticFlags & kMasterHashesDiagnosticAvailable) != 0;
+    }
     bool ok() const { return error == NcaSectionIntegrityError::None; }
 };
 

@@ -335,14 +335,18 @@ impl GuestThreadLocalRegionRegistry {
         let mut index = 0usize;
         while index < self.entries.len() {
             let entry = self.entries[index];
-            if !entry.pending || entry.address.is_none() {
+            if !entry.pending {
                 index += 1;
                 continue;
             }
+            let Some(address) = entry.address else {
+                index += 1;
+                continue;
+            };
             if entry.epoch != epoch {
                 return Err(GuestThreadResourceError::AddressSpaceMismatch);
             }
-            if memory.release_thread_local_region(entry.address.unwrap()) {
+            if memory.release_thread_local_region(address) {
                 self.remove_entry_at(index);
                 released += 1;
             } else {

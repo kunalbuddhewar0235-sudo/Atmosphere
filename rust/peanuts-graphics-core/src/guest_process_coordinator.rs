@@ -1344,6 +1344,22 @@ impl GuestProcessSessionCoordinator {
         Ok(record.ipc_runtime.nvdrv_take_pending_gpu_submission_ids())
     }
 
+    /// Atomically transfer the command processor's pending Maxwell draw events
+    /// and NvDrv GPU submission IDs from one process record. The single mutable
+    /// coordinator borrow prevents either queue from being consumed separately
+    /// if the process token becomes invalid between two independent lookups.
+    pub fn take_pending_maxwell_gpu_work(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<(Vec<MaxwellDrawEvent>, Vec<u64>), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let draw_events = record.maxwell_command_processor.take_draw_events();
+        let submission_ids = record.ipc_runtime.nvdrv_take_pending_gpu_submission_ids();
+        Ok((draw_events, submission_ids))
+    }
+
     pub fn complete_gpu_submission(
         &mut self,
         token: &GuestProcessToken,
@@ -1354,6 +1370,25 @@ impl GuestProcessSessionCoordinator {
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         record.ipc_runtime.nvdrv_complete_gpu_submission(submission_id)
             .map_err(|_| GuestProcessCoordinatorError::NvDrv(crate::nvdrv::NvDrvError::InvalidState))
+    }
+
+    /// Atomically acknowledge all submission IDs attached to one signaled
+    /// Vulkan frame fence. No syncpoint or pending-ID state changes if any ID
+    /// is stale, duplicated, or the completion metadata cannot be allocated.
+    pub fn complete_gpu_submissions(
+        &mut self,
+        token: &GuestProcessToken,
+        submission_ids: &[u64],
+    ) -> Result<Vec<crate::nvhost_syncpoint::NvHostFence>, GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.nvdrv_complete_gpu_submissions(submission_ids)
+            .map_err(|error| GuestProcessCoordinatorError::NvDrv(match error {
+                crate::nvhost_syncpoint::NvHostSyncpointError::LimitExceeded =>
+                    crate::nvdrv::NvDrvError::AllocationFailure,
+                _ => crate::nvdrv::NvDrvError::InvalidState,
+            }))
     }
 
     pub fn fail_gpu_submission(

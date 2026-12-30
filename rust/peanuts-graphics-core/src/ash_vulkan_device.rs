@@ -7,6 +7,16 @@
 
 use ash::vk;
 
+/// Result of a device-wide and queue-wide quiescence check.
+/// Device loss is distinguished from an ordinary Vulkan error because Vulkan
+/// guarantees that submitted work is no longer using resources after loss.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VulkanDeviceIdleError {
+    DeviceLost,
+    Vulkan(vk::Result),
+}
+
+
 pub fn queue_supports_graphics_compute_present(
     flags: vk::QueueFlags,
     supports_present: bool,
@@ -129,6 +139,8 @@ pub struct SwapchainPresentOutcome {
 pub struct SwapchainPresentError {
     pub error: vk::Result,
     pub submitted: bool,
+    /// The caller must recreate the swapchain before acquiring another image.
+    pub recreate_swapchain: bool,
 }
 
 pub fn abi_self_check() -> bool {
@@ -201,6 +213,7 @@ mod android {
         NoCompatiblePhysicalDevice,
         MemoryBackend(AshVulkanMemoryError),
         MetadataAllocationFailure,
+        InitializationInvariantViolation,
         NoSurfaceFormats,
         NoFifoPresentMode,
         NoColorAttachmentUsage,
@@ -391,6 +404,9 @@ mod android {
         command_buffer: vk::CommandBuffer,
         image_available: vk::Semaphore,
         in_flight_fence: vk::Fence,
+        /// A successful acquire was not followed by a successful present.
+        /// Do not acquire more images until this swapchain is replaced.
+        swapchain_recreation_required: bool,
     }
 
     impl AndroidFrameSync {
@@ -430,13 +446,30 @@ mod android {
                 }
             };
             Ok(Self {
-                device, command_pool, command_buffer, image_available, in_flight_fence,
+                device,
+                command_pool,
+                command_buffer,
+                image_available,
+                in_flight_fence,
+                swapchain_recreation_required: false,
             })
         }
 
-        /// Recover after a successful acquire that could not be submitted.
-        /// The acquire semaphore may remain signaled and the fence may already
-        /// have been reset, so both objects are replaced only after device idle.
+        /// Mark an acquired image as abandoned by a pre-submit failure.
+        /// The swapchain must be destroyed/recreated before another acquire, or
+        /// repeated failures can consume every image and stall the acquire path.
+        fn acquired_image_failure(&mut self, error: vk::Result) -> super::SwapchainPresentError {
+            self.swapchain_recreation_required = true;
+            super::SwapchainPresentError {
+                error,
+                submitted: false,
+                recreate_swapchain: true,
+            }
+        }
+
+        /// Recover synchronization objects after an acquired image could not
+        /// be submitted. Replacing semaphores does not release the image; the
+        /// caller must also recreate the old swapchain before the next acquire.
         fn recover_after_acquire_failure(&mut self) -> Result<(), vk::Result> {
             unsafe { self.device.device_wait_idle()?; }
 
@@ -526,6 +559,10 @@ mod android {
         gpu_memory_manager: Option<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
         swapchain: Option<AndroidVulkanSwapchain>,
         frame_sync: Option<AndroidFrameSync>,
+        /// A caller could not prove queue quiescence before its other child
+        /// wrappers were dropped. In that case this entire native device graph
+        /// must be retained rather than destroying parents with live children.
+        preserve_device_graph: bool,
     }
 
     impl VulkanAndroidDevice {
@@ -572,7 +609,8 @@ mod android {
                 entry.create_instance(&instance_info, None)?
             });
 
-            let instance = cleanup.instance.as_ref().expect("instance was created");
+            let instance = cleanup.instance.as_ref()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
             let surface_loader = ash::khr::surface::Instance::new(&entry, instance);
             let android_surface_loader =
                 ash::khr::android_surface::Instance::new(&entry, instance);
@@ -583,11 +621,11 @@ mod android {
             cleanup.surface = Some(unsafe {
                 android_surface_loader.create_android_surface(&surface_info, None)?
             });
-            let surface = cleanup.surface.expect("surface was created");
-            let surface_loader = cleanup
-                .surface_loader
+            let surface = cleanup.surface
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
+            let surface_loader = cleanup.surface_loader
                 .as_ref()
-                .expect("surface loader was created");
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
 
             let choice = choose_physical_device(instance, surface_loader, surface)?;
             // Two stack slots cover the graphics/present queue families.
@@ -616,7 +654,8 @@ mod android {
             cleanup.device = Some(Arc::new(unsafe {
                 instance.create_device(choice.physical_device, &device_info, None)?
             }));
-            let device = Arc::clone(cleanup.device.as_ref().expect("device was created"));
+            let device = Arc::clone(cleanup.device.as_ref()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?);
             let graphics_queue =
                 unsafe { device.get_device_queue(choice.graphics_family, 0) };
             let present_queue =
@@ -652,13 +691,14 @@ mod android {
                 .map_err(|_| VulkanAndroidBootstrapError::MetadataAllocationFailure)?;
             physical_device_name.push_str(&device_name);
 
-            let instance = cleanup.instance.take().expect("instance was created");
-            let surface_loader = cleanup
-                .surface_loader
-                .take()
-                .expect("surface loader was created");
-            let surface = cleanup.surface.take().expect("surface was created");
-            let device = cleanup.device.take().expect("device was created");
+            let instance = cleanup.instance.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
+            let surface_loader = cleanup.surface_loader.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
+            let surface = cleanup.surface.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
+            let device = cleanup.device.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariantViolation)?;
 
             Ok(Self {
                 _entry: entry,
@@ -680,6 +720,7 @@ mod android {
                 gpu_memory_manager: None,
                 swapchain: None,
                 frame_sync: Some(frame_sync),
+                preserve_device_graph: false,
             })
         }
 
@@ -1025,6 +1066,9 @@ mod android {
                 info,
             };
             self.swapchain = Some(replacement);
+            if let Some(frame_sync) = self.frame_sync.as_mut() {
+                frame_sync.swapchain_recreation_required = false;
+            }
             Ok(info)
         }
 
@@ -1055,12 +1099,57 @@ mod android {
                 self.memory_properties,
                 self.non_coherent_atom_size,
                 initial_upload_capacity,
+                self.graphics_limits,
             )
         }
 
         /// Waits until the single in-flight frame fence has signaled on the GPU.
         /// Callers must call this before retiring any `nvdrv` syncpoints tied
         /// to the last submitted draw batch.
+        /// Wait for every queue submission using this device to become idle.
+        ///
+        /// Must run before dropping device-owned pipelines, shader modules,
+        /// buffers, or other children. On ERROR_DEVICE_LOST, execution has
+        /// terminated and the device teardown path abandons native wrappers.
+        /// Waits until all queue work is quiescent. VK_ERROR_DEVICE_LOST is
+        /// returned unchanged; Vulkan defines it as equivalent to success when
+        /// deciding whether resources remain in use, but child objects still
+        /// require explicit destruction before vkDestroyDevice.
+        pub fn wait_for_device_idle(&self) -> Result<(), super::VulkanDeviceIdleError> {
+            match unsafe { self.device.device_wait_idle() } {
+                Ok(()) => Ok(()),
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    Err(super::VulkanDeviceIdleError::DeviceLost)
+                }
+                Err(device_error) => {
+                    // A device-wide wait may fail for reasons other than device
+                    // loss. Queue-idle waits independently prove quiescence for
+                    // every queue this adapter created.
+                    let graphics = unsafe { self.device.queue_wait_idle(self.graphics_queue) };
+                    let present = if self.present_queue == self.graphics_queue {
+                        Ok(())
+                    } else {
+                        unsafe { self.device.queue_wait_idle(self.present_queue) }
+                    };
+                    if graphics == Err(vk::Result::ERROR_DEVICE_LOST)
+                        || present == Err(vk::Result::ERROR_DEVICE_LOST)
+                    {
+                        return Err(super::VulkanDeviceIdleError::DeviceLost);
+                    }
+                    if graphics.is_ok() && present.is_ok() {
+                        return Ok(());
+                    }
+                    Err(super::VulkanDeviceIdleError::Vulkan(device_error))
+                }
+            }
+        }
+
+        /// Prevents Drop from destroying the native device graph after another
+        /// owner had to abandon a child wrapper without a quiescence proof.
+        pub fn preserve_device_graph_after_failed_idle(&mut self) {
+            self.preserve_device_graph = true;
+        }
+
         pub fn wait_for_in_flight_frame(&self) -> Result<(), vk::Result> {
             let frame_sync = self.frame_sync.as_ref()
                 .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
@@ -1092,6 +1181,7 @@ mod android {
             let unsubmitted = |error: vk::Result| super::SwapchainPresentError {
                 error,
                 submitted: false,
+                recreate_swapchain: false,
             };
             if clear_color.iter().any(|component| !component.is_finite()) {
                 return Err(unsubmitted(vk::Result::ERROR_VALIDATION_FAILED_EXT));
@@ -1100,6 +1190,12 @@ mod android {
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
             if frame_sync.in_flight_fence == vk::Fence::null() {
                 return Err(unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED));
+            }
+            if frame_sync.swapchain_recreation_required {
+                return Ok(super::SwapchainPresentOutcome {
+                    status: super::SwapchainPresentStatus::OutOfDate,
+                    submitted: false,
+                });
             }
             let swapchain = self.swapchain.as_ref()
                 .ok_or_else(|| unsubmitted(vk::Result::ERROR_INITIALIZATION_FAILED))?;
@@ -1132,7 +1228,7 @@ mod android {
                 Some(framebuffer) => framebuffer,
                 None => {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(
+                    return Err(frame_sync.acquired_image_failure(
                         recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT),
                     ));
                 }
@@ -1156,7 +1252,7 @@ mod android {
                 )
             } {
                 let recovery = frame_sync.recover_after_acquire_failure();
-                return Err(unsubmitted(recovery.err().unwrap_or(error)));
+                return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(error)));
             }
             if let Err(error) = unsafe {
                 self.device.begin_command_buffer(
@@ -1165,7 +1261,7 @@ mod android {
                 )
             } {
                 let recovery = frame_sync.recover_after_acquire_failure();
-                return Err(unsubmitted(recovery.err().unwrap_or(error)));
+                return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(error)));
             }
 
             unsafe {
@@ -1195,15 +1291,15 @@ mod android {
                 if let Err(record_error) = record_result {
                     let _ = self.device.end_command_buffer(frame_sync.command_buffer);
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(record_error)));
+                    return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(record_error)));
                 }
                 if let Err(error) = self.device.end_command_buffer(frame_sync.command_buffer) {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(error)));
+                    return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(error)));
                 }
                 if let Err(error) = self.device.reset_fences(&[frame_sync.in_flight_fence]) {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(error)));
+                    return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(error)));
                 }
 
                 let wait_semaphores = [frame_sync.image_available];
@@ -1221,7 +1317,7 @@ mod android {
                     frame_sync.in_flight_fence,
                 ) {
                     let recovery = frame_sync.recover_after_acquire_failure();
-                    return Err(unsubmitted(recovery.err().unwrap_or(submit_error)));
+                    return Err(frame_sync.acquired_image_failure(recovery.err().unwrap_or(submit_error)));
                 }
 
                 // From this point on, `in_flight_fence` tracks live GPU work.
@@ -1238,15 +1334,18 @@ mod android {
                 ) {
                     Ok(suboptimal) => suboptimal,
                     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                        frame_sync.swapchain_recreation_required = true;
                         return Ok(super::SwapchainPresentOutcome {
                             status: super::SwapchainPresentStatus::OutOfDate,
                             submitted: true,
                         });
                     }
                     Err(error) => {
+                        frame_sync.swapchain_recreation_required = true;
                         return Err(super::SwapchainPresentError {
                             error,
                             submitted: true,
+                            recreate_swapchain: true,
                         });
                     }
                 };
@@ -1334,11 +1433,13 @@ mod android {
                     Err(super::SwapchainPresentError {
                         error,
                         submitted: false,
+                        recreate_swapchain: true,
                     })
                 }
                 (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
                     error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
                     submitted: false,
+                    recreate_swapchain: true,
                 }),
             }
         }
@@ -1373,11 +1474,12 @@ mod android {
                 (Ok(outcome), None) => Ok(outcome),
                 (Err(err), _) => Err(err),
                 (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
-                    Err(super::SwapchainPresentError { error, submitted: false })
+                    Err(super::SwapchainPresentError { error, submitted: false, recreate_swapchain: true })
                 }
                 (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
                     error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
                     submitted: false,
+                    recreate_swapchain: true,
                 }),
             }
         }
@@ -1400,22 +1502,49 @@ mod android {
     impl Drop for VulkanAndroidDevice {
         fn drop(&mut self) {
             unsafe {
-                let device_idle = self.device.device_wait_idle().is_ok();
-                // Retire the device-owned native guest resources before destroying
-                // their VkDevice. On device loss, abandon wrappers without issuing
-                // further dispatch calls; VkDevice teardown reclaims native memory.
-                if let Some(manager) = self.gpu_memory_manager.as_mut() {
-                    if device_idle {
-                        let _ = manager.complete_all_after_device_idle();
-                        manager.abandon_backings_for_device_teardown();
-                    } else {
-                        manager.forget_backings_after_device_loss();
+                let wait = if self.preserve_device_graph {
+                    None
+                } else {
+                    Some(self.wait_for_device_idle())
+                };
+                let quiescent = matches!(
+                    wait,
+                    Some(Ok(())) | Some(Err(super::VulkanDeviceIdleError::DeviceLost))
+                );
+
+                if !quiescent {
+                    // A non-device-loss wait error is not proof that submitted
+                    // work has stopped. If an earlier owner also abandoned a
+                    // child wrapper, or queue-idle fallback failed, preserve the
+                    // entire graph and intentionally leak the raw native handles.
+                    // Destroying a parent while child objects might still be in
+                    // use would violate Vulkan lifetime and synchronization rules.
+                    if let Some(manager) = self.gpu_memory_manager.take() {
+                        core::mem::forget(manager);
                     }
+                    if let Some(swapchain) = self.swapchain.take() {
+                        core::mem::forget(swapchain);
+                    }
+                    if let Some(backend) = self.buffer_memory_backend.take() {
+                        core::mem::forget(backend);
+                    }
+                    if let Some(frame_sync) = self.frame_sync.take() {
+                        core::mem::forget(frame_sync);
+                    }
+                    eprintln!(
+                        "Peanuts Vulkan teardown preserved the device graph because queue quiescence was not proven"
+                    );
+                    return;
+                }
+
+                // Both VK_SUCCESS and VK_ERROR_DEVICE_LOST prove no resource
+                // remains in use. Lost-device children still have valid handles
+                // and must be explicitly destroyed before their parent device.
+                if let Some(manager) = self.gpu_memory_manager.as_mut() {
+                    manager.destroy_backings_after_quiescence();
                 }
                 drop(self.gpu_memory_manager.take());
-                // Swapchain views and the swapchain itself are device children.
                 drop(self.swapchain.take());
-                // All Vulkan children must be destroyed before VkDevice.
                 drop(self.buffer_memory_backend.take());
                 drop(self.frame_sync.take());
                 self.surface_loader.destroy_surface(self.surface, None);
@@ -1423,8 +1552,7 @@ mod android {
                 self.instance.destroy_instance(None);
             }
         }
-    }
-}
+    }}
 
 #[cfg(target_os = "android")]
 pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager};

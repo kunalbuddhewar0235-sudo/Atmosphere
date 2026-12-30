@@ -15,6 +15,19 @@ NcaMainHeaderError translateMainHeaderError(std::int32_t status) {
 } // namespace
 
 static_assert(sizeof(NcaFileSystemInfo) == sizeof(PeanutsNcaFileSystemInfoFfi));
+static_assert(offsetof(NcaFileSystemInfo, startSector) == offsetof(PeanutsNcaFileSystemInfoFfi, start_sector));
+static_assert(offsetof(NcaFileSystemInfo, endSector) == offsetof(PeanutsNcaFileSystemInfoFfi, end_sector));
+static_assert(offsetof(NcaFileSystemInfo, hashSectors) == offsetof(PeanutsNcaFileSystemInfoFfi, hash_sectors));
+static_assert(offsetof(NcaFileSystemInfo, reserved) == offsetof(PeanutsNcaFileSystemInfoFfi, reserved));
+static_assert(sizeof(PeanutsNcaMainHeaderMetadataFfi) == 120);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, content_size) == 8);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, program_id) == 16);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, content_index) == 24);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, sdk_addon_version) == 28);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, has_rights_id) == 32);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, section_count) == 36);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, rights_id) == 40);
+static_assert(offsetof(PeanutsNcaMainHeaderMetadataFfi, file_systems) == 56);
 static_assert(static_cast<int>(NcaMainHeaderError::OverlappingSections) == 13);
 
 NcaMainHeaderParseResult NcaMainHeaderParser::parseDecryptedHeader(

@@ -137,9 +137,26 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferLeaseLifeti
     titleALease.reset();
     titleBHitLease.reset();
     titleBLease.reset();
+
+    // Invalidating title A must not evict title B. Once isolation has been
+    // demonstrated, invalidate title B explicitly before asserting that both
+    // retired namespaces can be collected.
+    size_t secondNamespaceInvalidated = 0;
+    if (!cache->invalidateAllocation(secondTitleIdentity,
+                                     secondNamespaceInvalidated, error) ||
+        secondNamespaceInvalidated != 1) {
+        return finish(leaseReport(false, "titleNamespaceInvalidationCleanup",
+                                  error.c_str()));
+    }
+    if (cache->liveCount() != 0 || cache->retiredCount() != 2) {
+        return finish(leaseReport(false, "titleNamespaceInvalidationCleanup",
+                                  "bothTitleNamespacesWereNotRetired"));
+    }
+
     cache->collect(0);
     if (cache->liveCount() != 0 || cache->retiredCount() != 0) {
-        return finish(leaseReport(false, "titleNamespaceInvalidationCleanup"));
+        return finish(leaseReport(false, "titleNamespaceInvalidationCleanup",
+                                  "retiredTitleNamespacesWereNotCollected"));
     }
 
     if (!cache->acquireLease(allocationIdentity, 1, first.data(), first.size(),

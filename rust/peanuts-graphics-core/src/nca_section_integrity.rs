@@ -2,6 +2,8 @@
 //! Storage reads use a narrow host callback; SHA-256 is computed in Rust.
 use core::{ffi::c_void, mem, ptr};
 
+pub use crate::nca_main_header::NcaFileSystemInfoFfi;
+
 const FS_HEADER_SIZE: usize = 0x200;
 const HASH_SIZE: usize = 0x20;
 const SECTOR_SIZE: u64 = 0x200;
@@ -30,16 +32,10 @@ const ERROR_SOURCE_READ_FAILURE: i32 = 18;
 const ERROR_MASTER_HASH_MISMATCH: i32 = 19;
 const ERROR_DATA_HASH_MISMATCH: i32 = 20;
 const NO_MISMATCH: u64 = u64::MAX;
+const DIAGNOSTIC_LAYOUT_AVAILABLE: u32 = 1 << 0;
+const DIAGNOSTIC_MASTER_HASHES_AVAILABLE: u32 = 1 << 1;
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct NcaFileSystemInfoFfi {
-    pub start_sector: u32,
-    pub end_sector: u32,
-    pub hash_sectors: u32,
-    pub reserved: u32,
-}
-
+/// Append-only diagnostic fields; the original 48-byte prefix is unchanged.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NcaSectionIntegrityResultFfi {
@@ -50,6 +46,12 @@ pub struct NcaSectionIntegrityResultFfi {
     pub section_offset_bytes: u64,
     pub data_offset_bytes: u64,
     pub data_size_bytes: u64,
+    pub hash_region_offset_bytes: u64,
+    pub hash_region_size_bytes: u64,
+    pub expected_master_hash: [u8; HASH_SIZE],
+    pub calculated_master_hash: [u8; HASH_SIZE],
+    pub diagnostic_flags: u32,
+    pub reserved_diagnostics: u32,
 }
 
 impl Default for NcaSectionIntegrityResultFfi {
@@ -62,6 +64,12 @@ impl Default for NcaSectionIntegrityResultFfi {
             section_offset_bytes: 0,
             data_offset_bytes: 0,
             data_size_bytes: 0,
+            hash_region_offset_bytes: 0,
+            hash_region_size_bytes: 0,
+            expected_master_hash: [0; HASH_SIZE],
+            calculated_master_hash: [0; HASH_SIZE],
+            diagnostic_flags: 0,
+            reserved_diagnostics: 0,
         }
     }
 }
@@ -238,6 +246,30 @@ fn failure(error: i32, blocks_verified: u64, mismatch_block_index: u64) -> NcaSe
     }
 }
 
+fn attach_layout(
+    mut result: NcaSectionIntegrityResultFfi,
+    layout: &Layout,
+) -> NcaSectionIntegrityResultFfi {
+    result.section_offset_bytes = layout.section_offset;
+    result.hash_region_offset_bytes = layout.hash_offset;
+    result.hash_region_size_bytes = layout.hash_size as u64;
+    result.data_offset_bytes = layout.data_offset;
+    result.data_size_bytes = layout.data_size;
+    result.diagnostic_flags |= DIAGNOSTIC_LAYOUT_AVAILABLE;
+    result
+}
+
+fn attach_master_hashes(
+    mut result: NcaSectionIntegrityResultFfi,
+    expected: &[u8; HASH_SIZE],
+    calculated: &[u8; HASH_SIZE],
+) -> NcaSectionIntegrityResultFfi {
+    result.expected_master_hash = *expected;
+    result.calculated_master_hash = *calculated;
+    result.diagnostic_flags |= DIAGNOSTIC_MASTER_HASHES_AVAILABLE;
+    result
+}
+
 fn constant_time_equal(lhs: &[u8; HASH_SIZE], rhs: &[u8]) -> bool {
     if rhs.len() != HASH_SIZE {
         return false;
@@ -270,41 +302,48 @@ where
 
     let mut hash_bytes = Vec::new();
     if hash_bytes.try_reserve_exact(layout.hash_size).is_err() {
-        return failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH);
+        return attach_layout(failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH), &layout);
     }
     hash_bytes.resize(layout.hash_size, 0);
 
     let mut block_bytes = Vec::new();
     if block_bytes.try_reserve_exact(layout.block_size).is_err() {
-        return failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH);
+        return attach_layout(failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH), &layout);
     }
     block_bytes.resize(layout.block_size, 0);
 
     if !read_exact(layout.hash_offset, &mut hash_bytes) {
-        return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
+        return attach_layout(failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH), &layout);
     }
-    let master_hash = hash(&hash_bytes);
-    if !constant_time_equal(&master_hash, &header[0x08..0x28]) {
-        return failure(ERROR_MASTER_HASH_MISMATCH, 0, NO_MISMATCH);
+
+    let calculated_master_hash = hash(&hash_bytes);
+    let mut expected_master_hash = [0u8; HASH_SIZE];
+    expected_master_hash.copy_from_slice(&header[0x08..0x28]);
+    let with_master_diagnostics = |result| {
+        attach_master_hashes(
+            attach_layout(result, &layout),
+            &expected_master_hash,
+            &calculated_master_hash,
+        )
+    };
+    if !constant_time_equal(&calculated_master_hash, &expected_master_hash) {
+        return with_master_diagnostics(failure(ERROR_MASTER_HASH_MISMATCH, 0, NO_MISMATCH));
     }
 
     let mut blocks_verified = 0u64;
     for block_index in 0..layout.block_count {
         let block_offset = match block_index.checked_mul(layout.block_size as u64) {
             Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            None => return with_master_diagnostics(failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH)),
         };
         let absolute_block_offset = match layout.data_offset.checked_add(block_offset) {
             Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            None => return with_master_diagnostics(failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH)),
         };
         let remaining = layout.data_size - block_offset;
         let current_size = core::cmp::min(remaining, layout.block_size as u64) as usize;
-        if !read_exact(
-            absolute_block_offset,
-            &mut block_bytes[..current_size],
-        ) {
-            return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
+        if !read_exact(absolute_block_offset, &mut block_bytes[..current_size]) {
+            return with_master_diagnostics(failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH));
         }
 
         let calculated_hash = hash(&block_bytes[..current_size]);
@@ -313,29 +352,21 @@ where
             .and_then(|index| index.checked_mul(HASH_SIZE))
         {
             Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            None => return with_master_diagnostics(failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH)),
         };
         let expected_end = match expected_offset.checked_add(HASH_SIZE) {
             Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            None => return with_master_diagnostics(failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH)),
         };
         if expected_end > hash_bytes.len()
             || !constant_time_equal(&calculated_hash, &hash_bytes[expected_offset..expected_end])
         {
-            return failure(ERROR_DATA_HASH_MISMATCH, blocks_verified, block_index);
+            return with_master_diagnostics(failure(ERROR_DATA_HASH_MISMATCH, blocks_verified, block_index));
         }
         blocks_verified += 1;
     }
 
-    NcaSectionIntegrityResultFfi {
-        error: ERROR_NONE,
-        reserved: 0,
-        blocks_verified,
-        mismatch_block_index: NO_MISMATCH,
-        section_offset_bytes: layout.section_offset,
-        data_offset_bytes: layout.data_offset,
-        data_size_bytes: layout.data_size,
-    }
+    with_master_diagnostics(failure(ERROR_NONE, blocks_verified, NO_MISMATCH))
 }
 
 /// Verify a HierarchicalSha256Hash section through a section-relative source.
@@ -430,11 +461,16 @@ pub unsafe extern "C" fn peanuts_nca_section_integrity_verify(
     }
     unsafe { ptr::write(output, NcaSectionIntegrityResultFfi::default()) };
 
-    if fs_header.is_null() || fs_info.is_null() || read_at.is_none() {
+    if fs_header.is_null() || fs_info.is_null() {
         let result = failure(ERROR_INVALID_INPUT, 0, NO_MISMATCH);
         unsafe { ptr::write(output, result) };
         return result.error;
     }
+    let Some(callback) = read_at else {
+        let result = failure(ERROR_INVALID_INPUT, 0, NO_MISMATCH);
+        unsafe { ptr::write(output, result) };
+        return result.error;
+    };
     if fs_header_size < FS_HEADER_SIZE {
         let result = failure(ERROR_HEADER_TOO_SMALL, 0, NO_MISMATCH);
         unsafe { ptr::write(output, result) };
@@ -443,7 +479,6 @@ pub unsafe extern "C" fn peanuts_nca_section_integrity_verify(
 
     let header = unsafe { core::slice::from_raw_parts(fs_header, FS_HEADER_SIZE) };
     let info = unsafe { ptr::read(fs_info) };
-    let callback = read_at.unwrap();
     let result = verify_inner_with_reader(
         header,
         info,
@@ -465,7 +500,22 @@ pub unsafe extern "C" fn peanuts_nca_section_integrity_verify(
 pub fn abi_self_check() -> bool {
     mem::size_of::<usize>() == 8
         && mem::size_of::<NcaFileSystemInfoFfi>() == 16
-        && mem::size_of::<NcaSectionIntegrityResultFfi>() == 48
+        && mem::offset_of!(NcaFileSystemInfoFfi, start_sector) == 0
+        && mem::offset_of!(NcaFileSystemInfoFfi, end_sector) == 4
+        && mem::offset_of!(NcaFileSystemInfoFfi, hash_sectors) == 8
+        && mem::offset_of!(NcaFileSystemInfoFfi, reserved) == 12
+        && mem::size_of::<NcaSectionIntegrityResultFfi>() == 136
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, error) == 0
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, blocks_verified) == 8
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, mismatch_block_index) == 16
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, section_offset_bytes) == 24
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, data_offset_bytes) == 32
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, data_size_bytes) == 40
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, hash_region_offset_bytes) == 48
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, expected_master_hash) == 64
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, calculated_master_hash) == 96
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, diagnostic_flags) == 128
+        && mem::offset_of!(NcaSectionIntegrityResultFfi, reserved_diagnostics) == 132
         && HASH_SIZE == 32
 }
 
@@ -621,8 +671,16 @@ mod tests {
         assert_eq!(result.blocks_verified, layout.block_count);
         assert_eq!(result.mismatch_block_index, NO_MISMATCH);
         assert_eq!(result.section_offset_bytes, layout.section_offset);
+        assert_eq!(result.hash_region_offset_bytes, layout.hash_offset);
+        assert_eq!(result.hash_region_size_bytes, layout.hash_size as u64);
         assert_eq!(result.data_offset_bytes, layout.data_offset);
         assert_eq!(result.data_size_bytes, layout.data_size);
+        assert_eq!(result.expected_master_hash, header[0x08..0x28]);
+        assert_eq!(result.calculated_master_hash, header[0x08..0x28]);
+        assert_eq!(
+            result.diagnostic_flags,
+            DIAGNOSTIC_LAYOUT_AVAILABLE | DIAGNOSTIC_MASTER_HASHES_AVAILABLE,
+        );
     }
 
     #[test]
@@ -638,6 +696,16 @@ mod tests {
         );
         assert_eq!(master_failure.error, ERROR_MASTER_HASH_MISMATCH);
         assert_eq!(master_failure.blocks_verified, 0);
+        assert_eq!(master_failure.section_offset_bytes, 0xC00);
+        assert_eq!(master_failure.hash_region_offset_bytes, 0xE00);
+        assert_eq!(master_failure.hash_region_size_bytes, 0x60);
+        assert_eq!(master_failure.data_offset_bytes, 0x1C00);
+        assert_eq!(master_failure.data_size_bytes, 0x805);
+        assert_ne!(master_failure.expected_master_hash, master_failure.calculated_master_hash);
+        assert_eq!(
+            master_failure.diagnostic_flags,
+            DIAGNOSTIC_LAYOUT_AVAILABLE | DIAGNOSTIC_MASTER_HASHES_AVAILABLE,
+        );
 
         let (header, info, mut storage, layout) = valid_section_fixture();
         storage[layout.data_offset as usize] ^= 0x80;
@@ -651,6 +719,10 @@ mod tests {
         assert_eq!(data_failure.error, ERROR_DATA_HASH_MISMATCH);
         assert_eq!(data_failure.mismatch_block_index, 0);
         assert_eq!(data_failure.blocks_verified, 0);
+        assert_eq!(data_failure.hash_region_offset_bytes, layout.hash_offset);
+        assert_eq!(data_failure.hash_region_size_bytes, layout.hash_size as u64);
+        assert_eq!(data_failure.expected_master_hash, header[0x08..0x28]);
+        assert_eq!(data_failure.calculated_master_hash, header[0x08..0x28]);
     }
 
     #[test]
@@ -705,6 +777,146 @@ mod tests {
         assert_eq!(short.error, ERROR_SOURCE_READ_FAILURE);
     }
 
+    fn atmosphere_reference_ctr_at_offset(
+        bytes: &mut [u8],
+        key: &[u8; 16],
+        upper_iv: u64,
+        absolute_nca_offset: u64,
+    ) {
+        use aes::{
+            cipher::{Array, BlockCipherEncrypt, KeyInit},
+            Aes128,
+        };
+
+        let key_array = Array::from(*key);
+        let cipher = Aes128::new(&key_array);
+        let mut counter = [0u8; 16];
+        counter[..8].copy_from_slice(&upper_iv.to_be_bytes());
+        counter[8..].copy_from_slice(&(absolute_nca_offset / 16).to_be_bytes());
+        let mut stream_offset = (absolute_nca_offset % 16) as usize;
+        let mut consumed = 0usize;
+        while consumed < bytes.len() {
+            let mut stream_block = Array::from(counter);
+            cipher.encrypt_block(&mut stream_block);
+            let count = core::cmp::min(16 - stream_offset, bytes.len() - consumed);
+            for index in 0..count {
+                bytes[consumed + index] ^= stream_block[stream_offset + index];
+            }
+            consumed += count;
+            stream_offset = 0;
+            // Atmosphère increments the entire 128-bit counter in big-endian order.
+            for counter_index in (0..16).rev() {
+                let (next, carry) = counter[counter_index].overflowing_add(1);
+                counter[counter_index] = next;
+                if !carry { break; }
+            }
+        }
+    }
+
+    #[test]
+    fn matches_independent_openssl_aes_ctr_vector_at_absolute_nca_offset() {
+        let key: [u8; 16] = core::array::from_fn(|index| index as u8);
+        const UPPER_IV: u64 = 0x5566_7788_1122_3344;
+        const ABSOLUTE_OFFSET: u64 = 0xC00;
+        const PLAINTEXT: [u8; 64] = [
+            0x0b,0x30,0x55,0x7a,0x9f,0xc4,0xe9,0x0e,
+            0x33,0x58,0x7d,0xa2,0xc7,0xec,0x11,0x36,
+            0x5b,0x80,0xa5,0xca,0xef,0x14,0x39,0x5e,
+            0x83,0xa8,0xcd,0xf2,0x17,0x3c,0x61,0x86,
+            0xab,0xd0,0xf5,0x1a,0x3f,0x64,0x89,0xae,
+            0xd3,0xf8,0x1d,0x42,0x67,0x8c,0xb1,0xd6,
+            0xfb,0x20,0x45,0x6a,0x8f,0xb4,0xd9,0xfe,
+            0x23,0x48,0x6d,0x92,0xb7,0xdc,0x01,0x26,
+        ];
+        // Produced independently with OpenSSL EVP AES-128-CTR using IV
+        // BE64(upper IV) || BE64(absolute NCA offset / 16).
+        const CIPHERTEXT: [u8; 64] = [
+            0xbc,0xf3,0x81,0xd0,0xa6,0x78,0x2b,0xf4,
+            0x37,0x2b,0x46,0x82,0x80,0xbf,0x75,0x24,
+            0x36,0xb4,0x14,0x63,0x3e,0x48,0x27,0x93,
+            0x30,0xf7,0x83,0xb4,0x18,0x10,0xdd,0x94,
+            0x3b,0x28,0xb7,0x4c,0x3f,0x9e,0x5d,0x67,
+            0x17,0x8b,0xbb,0x3d,0xa9,0xec,0x9e,0x7e,
+            0xbb,0xec,0xbe,0xcf,0x10,0x1d,0xb5,0xdd,
+            0x57,0x82,0x64,0x83,0xb2,0xac,0x04,0xd3,
+        ];
+
+        let mut atmosphere_reference = CIPHERTEXT;
+        atmosphere_reference_ctr_at_offset(
+            &mut atmosphere_reference, &key, UPPER_IV, ABSOLUTE_OFFSET,
+        );
+        assert_eq!(atmosphere_reference, PLAINTEXT);
+
+        let mut production = CIPHERTEXT;
+        crate::nca_crypto::decrypt_aes_ctr_at_offset(
+            &mut production, &key, UPPER_IV, ABSOLUTE_OFFSET,
+        ).expect("valid reference vector");
+        assert_eq!(production, atmosphere_reference);
+
+        let mut partial_reference = CIPHERTEXT[7..31].to_vec();
+        atmosphere_reference_ctr_at_offset(
+            &mut partial_reference, &key, UPPER_IV, ABSOLUTE_OFFSET + 7,
+        );
+        assert_eq!(&partial_reference, &PLAINTEXT[7..31]);
+
+        let mut partial_production = CIPHERTEXT[7..31].to_vec();
+        crate::nca_crypto::decrypt_aes_ctr_at_offset(
+            &mut partial_production, &key, UPPER_IV, ABSOLUTE_OFFSET + 7,
+        ).expect("valid partial reference vector");
+        assert_eq!(partial_production, partial_reference);
+    }
+
+    #[test]
+    fn verifies_one_sector_metadata_section_layout_and_hash_regions() {
+        let mut header = [0u8; FS_HEADER_SIZE];
+        header[2] = 1;
+        header[3] = HASH_TYPE_HIERARCHICAL_SHA256;
+        header[4] = ENCRYPTION_NONE;
+        header[0x28..0x2c].copy_from_slice(&0x200u32.to_le_bytes());
+        header[0x2c..0x30].copy_from_slice(&EXPECTED_LAYER_COUNT.to_le_bytes());
+        header[0x30..0x38].copy_from_slice(&0u64.to_le_bytes());
+        header[0x38..0x40].copy_from_slice(&(HASH_SIZE as u64).to_le_bytes());
+        header[0x40..0x48].copy_from_slice(&(HASH_SIZE as u64).to_le_bytes());
+        header[0x48..0x50].copy_from_slice(&((0x200 - HASH_SIZE) as u64).to_le_bytes());
+
+        let info = NcaFileSystemInfoFfi {
+            start_sector: 6,
+            end_sector: 7,
+            hash_sectors: 1,
+            reserved: 0xA1B2_C3D4,
+        };
+        let entry_size = 0xE00;
+        let mut section = vec![0u8; 0x200];
+        for (index, byte) in section[HASH_SIZE..].iter_mut().enumerate() {
+            *byte = (index.wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+        }
+        let data_hash = crate::sha256::digest(&section[HASH_SIZE..]);
+        section[..HASH_SIZE].copy_from_slice(&data_hash);
+        let master_hash = crate::sha256::digest(&section[..HASH_SIZE]);
+        header[0x08..0x28].copy_from_slice(&master_hash);
+
+        let layout = parse_layout(&header, info, entry_size, false).unwrap();
+        assert_eq!(layout.section_offset, 0xC00);
+        assert_eq!(layout.hash_offset, 0xC00);
+        assert_eq!(layout.hash_size, HASH_SIZE);
+        assert_eq!(layout.data_offset, 0xC20);
+        assert_eq!(layout.data_size, 0x1E0);
+
+        let source = SliceSource::new(&section);
+        let result = verify_nca_section_integrity_from_source(
+            &header, info, entry_size, &source, false,
+        );
+        assert_eq!(result.error, ERROR_NONE);
+        assert_eq!(result.blocks_verified, 1);
+        assert_eq!(result.section_offset_bytes, 0xC00);
+        assert_eq!(result.hash_region_offset_bytes, 0xC00);
+        assert_eq!(result.hash_region_size_bytes, HASH_SIZE as u64);
+        assert_eq!(result.data_offset_bytes, 0xC20);
+        assert_eq!(result.data_size_bytes, 0x1E0);
+        assert_eq!(info.hash_sectors, 1);
+        assert_eq!(info.reserved, 0xA1B2_C3D4);
+    }
+
     fn make_ctr_test_key() -> crate::nca_crypto::SecretKey16 {
         const ENCRYPTED_BLOCK: [u8; 16] = [
             0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
@@ -736,12 +948,14 @@ mod tests {
         let mut encrypted_nca = storage;
         let section_start = layout.section_offset as usize;
         let section_end = section_start + 0x5000;
-        crate::nca_crypto::decrypt_aes_ctr_at_offset(
+        let mut reference_key = [0u8; 16];
+        reference_key.copy_from_slice(key.as_bytes());
+        atmosphere_reference_ctr_at_offset(
             &mut encrypted_nca[section_start..section_end],
-            key.as_bytes(),
+            &reference_key,
             upper_iv,
             layout.section_offset,
-        ).unwrap();
+        );
 
         let encrypted_source = SliceSource::new(&encrypted_nca);
         let mut main_header = crate::nca_main_header::NcaMainHeaderMetadataFfi::default();
@@ -822,11 +1036,20 @@ mod tests {
         assert_eq!(output.section_offset_bytes, layout.section_offset);
         assert_eq!(output.data_offset_bytes, layout.data_offset);
         assert_eq!(output.data_size_bytes, layout.data_size);
+        assert_eq!(output.hash_region_offset_bytes, layout.hash_offset);
+        assert_eq!(output.hash_region_size_bytes, layout.hash_size as u64);
+        assert_eq!(output.expected_master_hash, header[0x08..0x28]);
+        assert_eq!(output.calculated_master_hash, header[0x08..0x28]);
+        assert_eq!(
+            output.diagnostic_flags,
+            DIAGNOSTIC_LAYOUT_AVAILABLE | DIAGNOSTIC_MASTER_HASHES_AVAILABLE,
+        );
     }
 
     #[test]
     fn stable_ffi_layout() {
         assert!(abi_self_check());
-        assert_eq!(core::mem::size_of::<NcaSectionIntegrityResultFfi>(), 48);
+        assert_eq!(core::mem::size_of::<NcaFileSystemInfoFfi>(), 16);
+        assert_eq!(core::mem::size_of::<NcaSectionIntegrityResultFfi>(), 136);
     }
 }

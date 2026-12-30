@@ -553,9 +553,23 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "Phase 0.90 · real graphics draw lease lifecycle" to {NativeVulkanProbe.runGuestBufferRendererLifecycleTest()}
   )
   val inputSkipped=mutableListOf<Pair<String,String>>()
+  val invalidInputSkipped=mutableListOf<Pair<String,String>>()
   val packageUri=if(skipSavedPackageForUnifiedRun)null else selectedPackageUri
   val keysUri=if(skipSavedKeysForUnifiedRun)null else selectedHeaderKeysUri
   val elfBytes=lastSelectedElfBytes
+  // CNMT verification depends on successful section authentication in Phase 2.06.
+  // Keep the dependency result explicit instead of reporting the same integrity
+  // failure twice as two independent test failures.
+  val ncaSectionIntegrityVerifiedForCnmt=AtomicBoolean(false)
+  // Run the same Rust-owned ELF planner used by both loaders before scheduling
+  // any execution test. Arbitrary SAF documents must not become four failures.
+  val elfValidation=if(elfBytes!=null&&NativeVulkanProbe.isLoaded){
+   try{JSONObject(NativeVulkanProbe.validateStaticElfInput(elfBytes))}
+   catch(error:Throwable){
+    JSONObject().put("ok",false).put("stage","input-validation")
+     .put("detail",error.message?: "Rust ELF preflight failed unexpectedly.")
+   }
+  }else null
   if(packageUri!=null){
    checks.add("NSP/XCI · PFS0/HFS0 package inspection" to {
     contentResolver.openFileDescriptor(packageUri,"r")?.use{descriptor->
@@ -577,16 +591,29 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
        val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,false,null))
-       if(parsed.optInt("sectionIntegrityFailedCount")>0||parsed.optString("sectionIntegrityStatus")=="failed"){
+       val sectionIntegrityVerified=
+        parsed.optBoolean("headerSignatureVerified")&&
+        parsed.optBoolean("sectionHeaderHashesVerified")&&
+        parsed.optBoolean("sectionIntegrityVerified")&&
+        parsed.optInt("sectionIntegrityFailedCount")==0&&
+        parsed.optInt("sectionIntegrityUnsupportedCount")==0
+       ncaSectionIntegrityVerifiedForCnmt.set(sectionIntegrityVerified)
+       if(!sectionIntegrityVerified){
         parsed.put("ok",false)
          .put("failureStage","ncaSectionIntegrity")
-         .put("failureDetail","NCA main-header parsing completed, but one or more decrypted filesystem sections failed hierarchical integrity verification.")
+         .put("failureDetail","NCA section integrity is not fully verified. CNMT content parsing and content-hash verification are blocked until every supported section passes.")
        }
        parsed.toString()
       }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
      }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
     })
     checks.add("CNMT · complete referenced-content SHA-256 verification" to {
+     if(!ncaSectionIntegrityVerifiedForCnmt.get()){
+      JSONObject().put("ok",false).put("blocked",true)
+       .put("stage","dependencyNotVerified")
+       .put("detail","Blocked because Phase 2.06 did not authenticate every NCA filesystem section. This is a dependency block, not a second independent integrity failure.")
+       .toString()
+     }else{
      val progressBytes=AtomicLong(0L)
      val progressRecord=AtomicInteger(0)
      val listener=object:NativeVulkanProbe.ContentVerificationListener{
@@ -604,11 +631,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
        val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener))
-       val fullyVerified=parsed.optBoolean("cnmtParsed")&&
+       val fullyVerified=parsed.optBoolean("headerSignatureVerified")&&
+        parsed.optBoolean("sectionHeaderHashesVerified")&&
+        parsed.optBoolean("sectionIntegrityVerified")&&
+        parsed.optInt("sectionIntegrityFailedCount")==0&&
+        parsed.optInt("sectionIntegrityUnsupportedCount")==0&&
+        parsed.optBoolean("cnmtParsed")&&
         parsed.optBoolean("cnmtTrailingDigestVerified")&&
         parsed.optBoolean("cnmtContentCatalogVerified")&&
-        parsed.optBoolean("cnmtContentHashVerificationPassed")&&
-        parsed.optInt("sectionIntegrityFailedCount")==0
+        parsed.optBoolean("cnmtContentHashVerificationPassed")
        if(!fullyVerified){
         parsed.put("ok",false)
          .put("failureStage","cnmtVerification")
@@ -617,6 +648,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        parsed.toString()
       }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
      }?:JSONObject().put("ok",false).put("stage","packageOpen").put("detail","Package document could not be opened").toString()
+     }
     })
    }else{
     inputSkipped.add("Phase 2.06 · NCA header decryption" to "Select your own prod.keys document to run this check.")
@@ -628,11 +660,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    inputSkipped.add("Phase 2.06 · NCA header decryption" to "Select an NSP/XCI package and your own prod.keys document.")
    inputSkipped.add("CNMT · complete referenced-content SHA-256 verification" to "Select an NSP/XCI package and your own prod.keys document.")
   }
-  if(elfBytes!=null){
+  if(elfBytes!=null&&(elfValidation==null||elfValidation.optBoolean("ok"))){
    checks.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to {NativeVulkanProbe.runGuestElf(elfBytes)})
    checks.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to {NativeVulkanProbe.runGuestElfLifecycle(elfBytes)})
    checks.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to {NativeVulkanProbe.runRustGuestElf(elfBytes)})
    checks.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to {NativeVulkanProbe.runRustGuestElfLifecycle(elfBytes)})
+  }else if(elfBytes!=null){
+   val reason=elfValidation?.optString("detail")?.takeIf{it.isNotBlank()}
+    ?: "The selected document could not be validated as a static ELF64 little-endian AArch64 ET_EXEC image."
+   invalidInputSkipped.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to reason)
+   invalidInputSkipped.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to reason)
+   invalidInputSkipped.add("External ARM64 static ELF · Rust A64 interpreter smoke test" to reason)
+   invalidInputSkipped.add("External ARM64 static ELF · Rust A64 interpreter 100-cycle lifecycle" to reason)
   }else{
    inputSkipped.add("External ARM64 static ELF · execution smoke test (Dynarmic)" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
    inputSkipped.add("External ARM64 static ELF · 100-cycle lifecycle (Dynarmic)" to "Select a legally obtained homebrew/own ARM64 ELF to run this optional test.")
@@ -648,7 +687,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   exportButton.isEnabled=false
   unifiedCancelButton.visibility=android.view.View.VISIBLE
   unifiedCancelButton.isEnabled=true
-  status.text="Starting unified suite · "+checks.size+" executable checks. Missing-input checks will be recorded as skipped."
+  status.text="Starting unified suite · "+checks.size+" executable checks. Missing or invalid optional inputs will be recorded as skipped."
 
   thread(name="Peanuts-Unified-Diagnostic-Suite"){
    val startedAt=System.currentTimeMillis()
@@ -703,12 +742,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      ).any{it.contains("cancel",ignoreCase=true)}
      val itemStatus=when{
       ok->"PASS"
+      result.optBoolean("blocked")->"BLOCKED_DEPENDENCY"
       unifiedSuiteCancelRequested&&cancellationReported->"CANCELLED"
       else->"FAIL"
      }
      results.put(JSONObject().put("name",check.first).put("status",itemStatus)
       .put("elapsedMs",System.currentTimeMillis()-testStartedAt).put("report",result))
-     when(itemStatus){"PASS"->passed++;"CANCELLED"->skippedForCancel++;else->failed++}
+     when(itemStatus){
+      "PASS"->passed++
+      "CANCELLED"->skippedForCancel++
+      "BLOCKED_DEPENDENCY"->blocked++
+      else->failed++
+     }
      val pm=getSystemService(POWER_SERVICE) as? PowerManager
      val thermal=if(android.os.Build.VERSION.SDK_INT>=29)pm?.currentThermalStatus?:PowerManager.THERMAL_STATUS_NONE else PowerManager.THERMAL_STATUS_NONE
      peakThermalStatus=maxOf(peakThermalStatus,thermal)
@@ -724,6 +769,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    inputSkipped.forEach{(name,reason)->
     results.put(JSONObject().put("name",name).put("status","SKIPPED_INPUT_REQUIRED").put("elapsedMs",0)
      .put("report",JSONObject().put("ok",false).put("detail",reason)))
+    skippedForInput++
+   }
+   invalidInputSkipped.forEach{(name,reason)->
+    results.put(JSONObject().put("name",name).put("status","SKIPPED_INVALID_INPUT").put("elapsedMs",0)
+     .put("report",JSONObject().put("ok",false).put("stage","input-validation").put("detail",reason)))
     skippedForInput++
    }
    val finishedAt=System.currentTimeMillis()
@@ -754,6 +804,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     .put("nativeLibraryLoadFailure",NativeVulkanProbe.loadFailure?:JSONObject.NULL)
     .put("packageSelected",packageUri!=null).put("prodKeysSelected",keysUri!=null)
     .put("prodKeysSkippedForThisRun",skipSavedKeysForUnifiedRun).put("externalElfSelected",elfBytes!=null)
+    .put("externalElfValidation",elfValidation?:JSONObject.NULL)
+    .put("externalElfValidated",elfValidation?.optBoolean("ok")?:false)
     .put("totalChecks",results.length()).put("checksAttempted",passed+failed)
     .put("passed",passed).put("failed",failed).put("blocked",blocked)
     .put("skippedForThermal",skippedForThermal).put("skippedForInput",skippedForInput)

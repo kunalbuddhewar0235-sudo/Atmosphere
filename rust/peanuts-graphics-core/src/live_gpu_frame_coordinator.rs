@@ -9,9 +9,10 @@
 //! - `min_value` advances ONLY when `retire_in_flight` confirms that the
 //!   Vulkan fence signaled (`vkWaitForFences` returned `Ok(())`).
 //! - Pre-submit `OutOfDate` preserves the queued batch for retry after
-//!   swapchain recreation; unrecoverable record errors, fence errors, stale
-//!   sessions, and window teardown cancel uncompleted submissions without
-//!   advancing `min_value`.
+//!   swapchain recreation; unrecoverable pre-submit record errors, stale
+//!   queued sessions, and window teardown cancel only work that was never
+//!   submitted. A failed fence wait retains in-flight IDs and resource pins
+//!   until a later successful wait or confirmed device-loss teardown.
 
 use crate::authenticated_title_runtime::PendingGpuDrawBatch;
 use crate::maxwell_vulkan_graphics_pipeline::{GraphicsDeviceLimits, StagedGraphicsDrawBatch};
@@ -20,6 +21,7 @@ use crate::nvhost_syncpoint::NvHostFence;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveFrameCoordinatorError {
     PreviousFrameStillInFlight,
+    SubmissionCancellationFailed,
 }
 
 #[derive(Clone, Debug)]
@@ -28,10 +30,14 @@ pub struct PendingTitleDrawSubmission {
     pub batch: PendingGpuDrawBatch,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct InFlightTitleSubmissions {
     pub session_handle: u64,
     pub submission_ids: Vec<u64>,
+    /// Keep the exact staged snapshot and guest shader Arcs alive until the
+    /// submitted command buffer has completed and NvDrv acknowledges retirement.
+    /// Native VkBuffer backing is pinned independently by the GPU memory manager.
+    pub retained_batch: StagedGraphicsDrawBatch,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +53,10 @@ pub enum FrameRetireOutcome {
         error: String,
     },
     BackendError {
+        session_handle: u64,
+        error: String,
+    },
+    CancellationFailed {
         session_handle: u64,
         error: String,
     },
@@ -143,11 +153,18 @@ impl LiveTitleFrameCoordinator {
                 },
             },
             Err(fence_error) => {
-                let _ = backend
-                    .fail_submissions(in_flight.session_handle, &in_flight.submission_ids);
+                // A failed wait does not prove that the GPU stopped using the
+                // submitted resources. In particular, timeouts and transient
+                // driver errors must not cancel guest submissions or release
+                // their resource pins. Keep the exact submission IDs in flight
+                // so the caller can retry the wait or explicitly abandon them
+                // only after a confirmed device-loss teardown.
+                let session_handle = in_flight.session_handle;
+                let submission_count = in_flight.submission_ids.len();
+                self.in_flight = Some(in_flight);
                 FrameRetireOutcome::FenceFailed {
-                    session_handle: in_flight.session_handle,
-                    submission_count: in_flight.submission_ids.len(),
+                    session_handle,
+                    submission_count,
                     error: format!("{fence_error:?}"),
                 }
             }
@@ -161,14 +178,15 @@ impl LiveTitleFrameCoordinator {
         &mut self,
         limits: &GraphicsDeviceLimits,
         backend: &mut B,
-    ) -> Result<Option<&StagedGraphicsDrawBatch>, B::Error> {
+    ) -> Result<Option<(u64, &StagedGraphicsDrawBatch)>, B::Error> {
         let active = backend.active_session_handle();
-        if let Some(queued) = &self.queued {
+        if let Some(queued) = self.queued.as_ref() {
             if Some(queued.session_handle) != active {
-                if let Some(stale) = self.queued.take() {
-                    let _ = backend
-                        .fail_submissions(stale.session_handle, &stale.batch.submission_ids);
-                }
+                // Do not drop queued IDs until the owning runtime confirms their
+                // cancellation. A transient backend error must leave the exact
+                // batch available for a later retry.
+                backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids)?;
+                self.queued = None;
             }
         }
         if self.queued.is_none() {
@@ -181,7 +199,7 @@ impl LiveTitleFrameCoordinator {
                 }
             }
         }
-        Ok(self.queued.as_ref().map(|entry| &entry.batch.batch))
+        Ok(self.queued.as_ref().map(|entry| (entry.session_handle, &entry.batch.batch)))
     }
 
     /// Record the exact outcome of presenting the queued live batch.
@@ -209,19 +227,23 @@ impl LiveTitleFrameCoordinator {
                 return Err(LiveFrameCoordinatorError::PreviousFrameStillInFlight);
             }
             if let Some(queued) = self.queued.take() {
+                let PendingGpuDrawBatch { batch, submission_ids } = queued.batch;
                 self.in_flight = Some(InFlightTitleSubmissions {
                     session_handle: queued.session_handle,
-                    submission_ids: queued.batch.submission_ids,
+                    submission_ids,
+                    retained_batch: batch,
                 });
             }
             Ok(())
         } else if retry_if_unsubmitted {
             Ok(())
         } else {
-            if let Some(queued) = self.queued.take() {
-                let _ = backend
-                    .fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+            if let Some(queued) = self.queued.as_ref() {
+                if backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids).is_err() {
+                    return Err(LiveFrameCoordinatorError::SubmissionCancellationFailed);
+                }
             }
+            self.queued = None;
             Ok(())
         }
     }
@@ -239,8 +261,14 @@ impl LiveTitleFrameCoordinator {
         B: LiveTitleDrawBackend,
     {
         let retired = self.retire_in_flight(wait_for_fence, backend);
-        if let Some(queued) = self.queued.take() {
-            let _ = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+        if let Some(queued) = self.queued.as_ref() {
+            if let Err(error) = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids) {
+                return FrameRetireOutcome::CancellationFailed {
+                    session_handle: queued.session_handle,
+                    error: format!("queued submission cancellation failed: {error:?}"),
+                };
+            }
+            self.queued = None;
         }
         retired
     }
@@ -278,6 +306,7 @@ mod tests {
         runtime: AuthenticatedTitleRuntime,
         cancelled_calls: Vec<(u64, Vec<u64>)>,
         fail_next_completion: bool,
+        fail_next_cancel: bool,
     }
 
     impl LiveTitleDrawBackend for SingleRuntimeBackend {
@@ -324,6 +353,10 @@ mod tests {
         ) -> Result<(), Self::Error> {
             self.cancelled_calls
                 .push((session_handle, submission_ids.to_vec()));
+            if self.fail_next_cancel {
+                self.fail_next_cancel = false;
+                return Err("injected_cancellation_failure".to_owned());
+            }
             if session_handle != self.handle {
                 return Err("session_not_found".to_owned());
             }
@@ -474,6 +507,7 @@ mod tests {
                 runtime,
                 cancelled_calls: Vec::new(),
                 fail_next_completion: false,
+                fail_next_cancel: false,
             },
             gpu_fd,
             inline_entry,
@@ -499,7 +533,7 @@ mod tests {
         let mut coord = LiveTitleFrameCoordinator::new();
 
         assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
-        let batch = coord.prepare_next_batch(&limits, &mut backend).unwrap().unwrap();
+        let (_, batch) = coord.prepare_next_batch(&limits, &mut backend).unwrap().unwrap();
         assert_eq!(batch.draws.len(), 1);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
@@ -581,6 +615,61 @@ mod tests {
     }
 
     #[test]
+    fn submitted_batch_retains_staging_and_guest_shader_until_fence_completion() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+
+        // Attach an independently tracked guest shader pair to prove the
+        // coordinator owns its Arc after the queued batch is submitted.
+        let (vertex_program, fragment_program) =
+            crate::maxwell_gm20b_graphics::build_gm20b_passthrough_program_pair();
+        let shader_pair = std::sync::Arc::new(
+            crate::maxwell_vulkan_graphics_pipeline::CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+                &vertex_program,
+                &fragment_program,
+            ).unwrap(),
+        );
+        let shader_weak = std::sync::Arc::downgrade(&shader_pair);
+        let queued = coord.queued.as_mut().expect("prepared batch");
+        assert!(!queued.batch.batch.staging_bytes.is_empty());
+        queued.batch.batch.draws[0].guest_shaders = Some(std::sync::Arc::clone(&shader_pair));
+        let staging_len = queued.batch.batch.staging_bytes.len();
+        drop(shader_pair);
+
+        coord.record_present_result(true, false, &mut backend).unwrap();
+        assert!(!coord.has_queued());
+        assert!(coord.has_in_flight());
+        assert!(shader_weak.upgrade().is_some());
+        assert_eq!(
+            coord.in_flight.as_ref().unwrap().retained_batch.staging_bytes.len(),
+            staging_len,
+        );
+
+        // A failed fence wait must retain both CPU-side staging and shader refs.
+        let failed = coord.retire_in_flight(|| Err("TIMEOUT"), &mut backend);
+        assert!(matches!(failed, FrameRetireOutcome::FenceFailed { .. }));
+        assert!(coord.has_in_flight());
+        assert!(shader_weak.upgrade().is_some());
+        assert_eq!(
+            coord.in_flight.as_ref().unwrap().retained_batch.staging_bytes.len(),
+            staging_len,
+        );
+
+        // Only after a successful fence wait and NvDrv acknowledgement may the
+        // in-flight batch and its last shader Arc be released.
+        let completed = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(completed, FrameRetireOutcome::Completed { .. }));
+        assert!(!coord.has_in_flight());
+        assert!(shader_weak.upgrade().is_none());
+
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
     fn out_of_date_before_submit_preserves_batch_and_errors_cancel_without_advancing() {
         let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
         let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
@@ -596,21 +685,78 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Submit succeeds, then fence wait fails -> cancels without advancing min_value.
+        // A transient fence timeout does not prove GPU completion. Keep the
+        // submission in flight and preserve max_value until a later wait succeeds.
         coord.record_present_result(true, false, &mut backend).unwrap();
-        let failed = coord.retire_in_flight(|| Err("ERROR_DEVICE_LOST"), &mut backend);
+        let failed = coord.retire_in_flight(|| Err("TIMEOUT"), &mut backend);
         assert!(matches!(failed, FrameRetireOutcome::FenceFailed { submission_count: 1, .. }));
+        assert!(coord.has_in_flight());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // Retry the same fence; only confirmed completion retires the submission.
+        let completed = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(completed, FrameRetireOutcome::Completed { .. }));
+        assert!(!coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
         // Unrecoverable record error cancels queued batch without wedging the loop.
-        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
         assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
         coord.record_present_result(false, false, &mut backend).unwrap();
         assert!(!coord.has_queued());
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        // Cancelling the second, unsubmitted tail must preserve the first
+        // submission's already-completed syncpoint watermark.
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn stale_queued_submission_is_retained_when_backend_cancellation_fails() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        backend.active = false;
+        backend.fail_next_cancel = true;
+
+        assert!(coord.prepare_next_batch(&limits, &mut backend).is_err());
+        assert!(coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // Retrying the same stale entry after the transient error commits its
+        // cancellation before dropping the staged bytes and submission IDs.
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_none());
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        backend.runtime.stop_and_release().unwrap();
+    }
+
+    #[test]
+    fn explicit_pre_submit_cancel_keeps_batch_when_backend_ack_fails() {
+        let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let mut coord = LiveTitleFrameCoordinator::new();
+
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
+        backend.fail_next_cancel = true;
+
+        assert_eq!(
+            coord.record_present_result(false, false, &mut backend),
+            Err(LiveFrameCoordinatorError::SubmissionCancellationFailed)
+        );
+        assert!(coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        coord.record_present_result(false, false, &mut backend).unwrap();
+        assert!(!coord.has_queued());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
         backend.runtime.stop_and_release().unwrap();
     }
 
