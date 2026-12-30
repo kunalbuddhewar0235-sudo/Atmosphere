@@ -2477,16 +2477,26 @@ impl NvDrvManager {
                 require_len(input, 12)?;
                 let id = read_u32(input, 0)?;
                 let thresh = read_u32(input, 4)?;
-                let _timeout = read_u32(input, 8)? as i32;
-                syncpoints.poll_wait(id, thresh).map_err(map_err)?;
+                let timeout = read_u32(input, 8)? as i32;
+                let wait = if timeout == 0 {
+                    syncpoints.poll_wait_zero_timeout(id, thresh)
+                } else {
+                    syncpoints.poll_wait(id, thresh)
+                };
+                wait.map_err(map_err)?;
                 Ok(input.to_vec())
             }
             NVHOST_IOCTL_CTRL_SYNCPT_WAITEX => {
                 require_len(input, 16)?;
                 let id = read_u32(input, 0)?;
                 let thresh = read_u32(input, 4)?;
-                let _timeout = read_u32(input, 8)? as i32;
-                let value = syncpoints.poll_wait(id, thresh).map_err(map_err)?;
+                let timeout = read_u32(input, 8)? as i32;
+                let wait = if timeout == 0 {
+                    syncpoints.poll_wait_zero_timeout(id, thresh)
+                } else {
+                    syncpoints.poll_wait(id, thresh)
+                };
+                let value = wait.map_err(map_err)?;
                 let mut output = input.to_vec();
                 write_u32(&mut output, 12, value)?;
                 Ok(output)
