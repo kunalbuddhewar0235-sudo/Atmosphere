@@ -12057,6 +12057,7 @@ mod registered_service_request_reply_tests {
 
     #[test]
     fn reply_and_receive_with_user_buffer_uses_custom_buffer_and_register_abi() {
+        eprintln!("DIAG RAR44 00 start");
         const USER_IPC_BUFFER: u64 = 0x4000;
         const SERVER_POINTER_BUFFER: u64 = 0xC0000;
         const CLIENT_SEND_BUFFER: u64 = 0x8000;
@@ -12107,6 +12108,7 @@ mod registered_service_request_reply_tests {
         let connection_id = client_runtime.sessions[client_session_index].unwrap()
             .registered_service_connection_id.unwrap();
 
+        eprintln!("DIAG RAR44 01 before accept");
         let mut accept = svc_context(
             1,
             [TEST_ACCEPT_OUTPUT, u64::from(port_handle), 0, 0, 0, 0, 0, 0],
@@ -12121,6 +12123,7 @@ mod registered_service_request_reply_tests {
             ).disposition,
             GuestSvcDisposition::Handled,
         );
+        eprintln!("DIAG RAR44 02 accept returned");
         let mut server_handle_bytes = [0u8; 4];
         owner_process.address_space().unwrap()
             .read(TEST_ACCEPT_OUTPUT, &mut server_handle_bytes).unwrap();
@@ -12132,6 +12135,7 @@ mod registered_service_request_reply_tests {
 
         // The X1/X2 user-buffer range is page aligned and writable/readable.
         // An unaligned range must fail before the wait is registered.
+        eprintln!("DIAG RAR44 03 before invalid-range check");
         let mut invalid_buffer = svc_context(
             1,
             [0, USER_IPC_BUFFER + 1, PAGE_SIZE as u64, TEST_HANDLES_ARRAY,
@@ -12150,6 +12154,7 @@ mod registered_service_request_reply_tests {
         assert_eq!(invalid_buffer.x[0], GuestSyncSvcResult::InvalidPointer as u32 as u64);
         assert!(owner_runtime.pending_reply_and_receive.is_empty());
 
+        eprintln!("DIAG RAR44 04 invalid-range check returned");
         // Arm the service-owned ReceiveList pointer buffer. The request will
         // overwrite the command bytes, so each subsequent ReplyAndReceive
         // call must supply the server C descriptor again.
@@ -12163,6 +12168,7 @@ mod registered_service_request_reply_tests {
             [0, USER_IPC_BUFFER, PAGE_SIZE as u64, TEST_HANDLES_ARRAY,
                 1, 0, u64::MAX, 0],
         );
+        eprintln!("DIAG RAR44 05 before initial wait");
         let wait_result = dispatch(
             &mut owner_runtime,
             &mut owner_process,
@@ -12170,6 +12176,7 @@ mod registered_service_request_reply_tests {
             &mut wait,
             &mut owner_sync,
         );
+        eprintln!("DIAG RAR44 06 initial wait returned");
         assert_eq!(
             wait_result.disposition,
             GuestSvcDisposition::Blocked,
@@ -12203,6 +12210,7 @@ mod registered_service_request_reply_tests {
         const CLIENT_POINTER_BASE: u64 = 0xA0000;
         const CLIENT_POINTER_BUFFER: u64 = CLIENT_POINTER_BASE + 0x123;
         const CLIENT_STATIC_BUFFER: u64 = 0xB0000;
+        eprintln!("DIAG RAR44 07 before client request setup");
         write_pointer_send_receive_exchange_static_request(
             &mut client_process,
             CLIENT_POINTER_BUFFER,
@@ -12223,6 +12231,7 @@ mod registered_service_request_reply_tests {
         assert_eq!(decoded_request.receive_static_mode, 2);
         assert_eq!(decoded_request.receive_static_count, 1);
         let mut send = svc_context(1, [u64::from(client_handle), 0, 0, 0, 0, 0, 0, 0]);
+        eprintln!("DIAG RAR44 08 before client send");
         let send_result = dispatch(
             &mut client_runtime,
             &mut client_process,
@@ -12238,6 +12247,7 @@ mod registered_service_request_reply_tests {
         );
         block_thread(&mut client_process);
 
+        eprintln!("DIAG RAR44 09 client send returned");
         let stale_buffer_wakeup = owner_runtime.peek_ipc_completion(&mut owner_process).unwrap();
         assert_eq!(stale_buffer_wakeup.result, GuestSyncSvcResult::InvalidPointer as u32);
         assert_eq!(stale_buffer_wakeup.handle_index, Some(0));
@@ -12248,6 +12258,7 @@ mod registered_service_request_reply_tests {
             stale_buffer_wakeup.handle_index,
         );
 
+        eprintln!("DIAG RAR44 10 stale wakeup consumed");
         // Reissue ReplyAndReceiveWithUserBuffer with the new mapping. The
         // still-pending request is now delivered to the replacement region.
         write_server_pointer_buffer_descriptor(
@@ -12271,6 +12282,7 @@ mod registered_service_request_reply_tests {
         assert_eq!(retry_wait.x[0], GuestSyncSvcResult::Success as u32 as u64);
         assert_eq!(retry_wait.x[1], 0);
 
+        eprintln!("DIAG RAR44 11 retry wait returned");
         let mut server_request = [0u8; HIPC_MESSAGE_SIZE];
         owner_process.address_space().unwrap()
             .read(USER_IPC_BUFFER, &mut server_request).unwrap();
@@ -12343,11 +12355,13 @@ mod registered_service_request_reply_tests {
             .write(USER_IPC_BUFFER, &response).unwrap();
 
         // A nonzero reply target sends the response from the custom buffer.
+        eprintln!("DIAG RAR44 12 request staging validated");
         let mut reply_and_wait = svc_context(
             1,
             [0, USER_IPC_BUFFER, PAGE_SIZE as u64, TEST_HANDLES_ARRAY,
                 1, u64::from(server_handle), u64::MAX, 0],
         );
+        eprintln!("DIAG RAR44 13 before server reply");
         let reply_result = dispatch(
             &mut owner_runtime,
             &mut owner_process,
@@ -12363,6 +12377,7 @@ mod registered_service_request_reply_tests {
         );
         block_thread(&mut owner_process);
 
+        eprintln!("DIAG RAR44 14 server reply returned");
         let client_wakeup = client_runtime.peek_ipc_completion(&mut client_process).unwrap();
         assert_eq!(client_wakeup.result, GuestSyncSvcResult::Success as u32);
         let mut client_response = [0u8; HIPC_MESSAGE_SIZE];
@@ -12410,6 +12425,7 @@ mod registered_service_request_reply_tests {
             server_mapped_before_request,
             "all receiver-side IPC staging mappings must be reclaimed after the reply",
         );
+        eprintln!("DIAG RAR44 15 client reply validated");
         {
             let registry = sm_service_registry_lock();
             assert!(
@@ -12419,8 +12435,10 @@ mod registered_service_request_reply_tests {
             );
         }
 
+        eprintln!("DIAG RAR44 16 before cleanup");
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
+        eprintln!("DIAG RAR44 17 cleanup complete");
     }
 
     #[test]
