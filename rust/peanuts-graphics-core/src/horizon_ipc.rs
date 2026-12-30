@@ -13963,6 +13963,14 @@ mod registered_service_request_reply_tests {
             GuestHandleObject::ServicePort { object_id } => object_id,
             _ => unreachable!(),
         }));
+
+        // Do not leak the process-global SM registration or connection leases
+        // into later tests. Receiver aliases are released before the client,
+        // and the owner runtime is released last so it revokes the registration.
+        move_runtime.release_process_services(&mut move_process);
+        copy_runtime.release_process_services(&mut copy_process);
+        client_runtime.release_process_services(&mut client_process);
+        owner_runtime.release_process_services(&mut owner_process);
     }
 
 }
