@@ -79,6 +79,32 @@ jobs:
           echo "::notice title=Test isolation::Running package ${{ matrix.package }} separately."
           cargo test --locked --package "${{ matrix.package }}" -- --nocapture --test-threads=1
 
+  graphics-core-test-diagnostics:
+    name: Graphics-core test isolation diagnostics (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+          - after-horizon-ipc
+          - horizon-svc-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@beta
+      - name: Isolate the graphics-core test-runner stall
+        timeout-minutes: 10
+        env:
+          CARGO_TERM_COLOR: never
+          RUST_BACKTRACE: "1"
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.mode }}" == "after-horizon-ipc" ]]; then
+            cargo test --locked --package peanuts-graphics-core -- --nocapture --test-threads=1 --skip horizon_ipc
+          else
+            cargo test --locked --package peanuts-graphics-core horizon_svc::tests:: -- --nocapture --test-threads=1
+          fi
+
   android-arm64:
     name: Rust beta Android ARM64 cross-build
     runs-on: ubuntu-latest
