@@ -3151,7 +3151,8 @@ mod transfer_memory_initialization_tests {
                 &invalid_tpc_pointer,
                 &mut memory_api,
             ).result,
-            NvResultCode::BadValue,
+            NvResultCode::Success,
+            "the TPC-mask pointer is a compatibility token; the mask is returned inline",
         );
 
         // Unmodeled control-GPU ioctls remain explicitly unsupported.
