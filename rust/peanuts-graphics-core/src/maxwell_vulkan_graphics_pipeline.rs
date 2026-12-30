@@ -127,6 +127,7 @@ pub enum VulkanGraphicsPlanError {
     UnsupportedDescriptorBindings,
     GuestMemoryChanged,
     StagingBufferTooSmall,
+    AllocationFailure,
 }
 
 /// Exact generation-qualified slice of guest memory copied into the shared
@@ -378,12 +379,21 @@ pub fn build_vulkan_draw_command_plan(
         return Err(VulkanGraphicsPlanError::DeviceLimitExceeded("maxVertexInputAttributes"));
     }
 
-    let mut sorted_bindings = description.bindings.clone();
+    let mut sorted_bindings = Vec::new();
+    sorted_bindings.try_reserve_exact(description.bindings.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
+    sorted_bindings.extend(description.bindings.iter().cloned());
     sorted_bindings.sort_by_key(|b| b.buffer_id);
-    let mut bindings = Vec::with_capacity(sorted_bindings.len());
-    let mut vertex_uploads = Vec::with_capacity(sorted_bindings.len());
+    let mut bindings = Vec::new();
+    bindings.try_reserve_exact(sorted_bindings.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
+    let mut vertex_uploads = Vec::new();
+    vertex_uploads.try_reserve_exact(sorted_bindings.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
     let mut cursor = 0u64;
-    let mut binding_ids = Vec::with_capacity(sorted_bindings.len());
+    let mut binding_ids = Vec::new();
+    binding_ids.try_reserve_exact(sorted_bindings.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
 
     for binding in &sorted_bindings {
         if binding_ids.last().copied() == Some(binding.buffer_id) {
@@ -427,9 +437,14 @@ pub fn build_vulkan_draw_command_plan(
         cursor = next_cursor;
     }
 
-    let mut sorted_attributes = description.attributes.clone();
+    let mut sorted_attributes = Vec::new();
+    sorted_attributes.try_reserve_exact(description.attributes.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
+    sorted_attributes.extend(description.attributes.iter().cloned());
     sorted_attributes.sort_by_key(|a| a.attribute_index);
-    let mut attributes = Vec::with_capacity(sorted_attributes.len());
+    let mut attributes = Vec::new();
+    attributes.try_reserve_exact(sorted_attributes.len())
+        .map_err(|_| VulkanGraphicsPlanError::AllocationFailure)?;
     let mut last_location: Option<u8> = None;
     for attr in &sorted_attributes {
         if last_location == Some(attr.attribute_index) {
@@ -870,17 +885,23 @@ impl MaxwellBringupTriangleFixture {
             .map_err(|e| format!("draw plan: {e:?}"))?;
         validate_bootstrap_passthrough_inputs(&plan)
             .map_err(|e| format!("shader input contract: {e:?}"))?;
-        let mut staging_bytes = vec![0u8; plan.total_staging_bytes as usize];
+        let staging_len = usize::try_from(plan.total_staging_bytes)
+            .map_err(|_| "draw staging length exceeds host address space".to_owned())?;
+        let mut staging_bytes = Vec::new();
+        staging_bytes.try_reserve_exact(staging_len)
+            .map_err(|_| "draw staging allocation failed".to_owned())?;
+        staging_bytes.resize(staging_len, 0);
         stage_draw_buffers(&plan, &reader, &mut staging_bytes)
             .map_err(|e| format!("stage buffers: {e:?}"))?;
-        Ok(StagedGraphicsDrawBatch {
-            draws: vec![StagedGraphicsDraw {
-                plan,
-                upload_offset: 0,
-                guest_shaders: None,
-            }],
-            staging_bytes,
-        })
+        let mut draws = Vec::new();
+        draws.try_reserve_exact(1)
+            .map_err(|_| "draw descriptor allocation failed".to_owned())?;
+        draws.push(StagedGraphicsDraw {
+            plan,
+            upload_offset: 0,
+            guest_shaders: None,
+        });
+        Ok(StagedGraphicsDrawBatch { draws, staging_bytes })
     }
 }
 
