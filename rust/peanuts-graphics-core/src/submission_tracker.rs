@@ -174,7 +174,7 @@ impl SubmissionTracker {
         if state.prepared.contains(&serial) {
             return Err(STATUS_COMPLETION_FOR_PREPARED);
         }
-        if serial < state.completed_serial || serial > state.last_submitted_serial {
+        if serial == 0 || serial < state.completed_serial || serial > state.last_submitted_serial {
             return Err(STATUS_COMPLETION_OUT_OF_RANGE);
         }
         if serial == state.completed_serial || state.completed_out_of_order.contains(&serial) {
@@ -471,6 +471,7 @@ mod tests {
     #[test]
     fn duplicate_and_unsubmitted_completions_are_rejected_or_idempotent() {
         let tracker = SubmissionTracker::new();
+        assert_eq!(tracker.complete(0), Err(STATUS_COMPLETION_OUT_OF_RANGE));
         assert_eq!(tracker.complete(1), Err(STATUS_COMPLETION_OUT_OF_RANGE));
         prepare_and_commit(&tracker, 1);
         assert_eq!(tracker.complete(1), Ok(1));
