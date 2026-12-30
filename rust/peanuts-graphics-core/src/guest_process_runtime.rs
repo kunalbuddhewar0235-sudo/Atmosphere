@@ -64,7 +64,7 @@ impl GuestProcessRuntime {
     {
         let loaded = load_static_elf64_aarch64(image, process_memory_budget)
             .map_err(GuestProcessRuntimeError::Loader)?;
-        let process_id = NEXT_DIAGNOSTIC_PROCESS_ID.fetch_update(
+        let process_id = NEXT_DIAGNOSTIC_PROCESS_ID.try_update(
             Ordering::Relaxed, Ordering::Relaxed, |current| current.checked_add(1)
         ).map_err(|_| GuestProcessRuntimeError::ProcessIdExhausted)?;
         if process_id == 0 { return Err(GuestProcessRuntimeError::ProcessIdExhausted); }
