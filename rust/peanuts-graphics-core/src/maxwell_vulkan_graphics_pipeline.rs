@@ -1841,8 +1841,8 @@ mod tests {
                 MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 127,
                 MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 127,
                 256,
-            ),
-            Ok(MAX_GRAPHICS_DRAW_UPLOAD_BYTES),
+            ).unwrap(),
+            MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
             "alignment padding may consume the final bytes but must stay within the 16 MiB cap",
         );
         assert!(matches!(
