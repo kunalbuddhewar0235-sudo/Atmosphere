@@ -872,7 +872,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 emit(&mut b.body, OP_STORE, &[var, depth_val]);
             }
         }
-        _ => unreachable!(),
+        _ => return Err(SpirvEmitError::UnsupportedStage(ir.stage)),
     }
 
     // Assemble module strictly in SPIR-V 1.3 Section 2.4 logical order.
@@ -903,7 +903,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     let exec_model = match ir.stage {
         ShaderStage::Vertex => EXECUTION_MODEL_VERTEX,
         ShaderStage::Fragment => EXECUTION_MODEL_FRAGMENT,
-        _ => unreachable!(),
+        _ => return Err(SpirvEmitError::UnsupportedStage(ir.stage)),
     };
     let mut ep_ops = Vec::with_capacity(4 + b.entry_interface.len());
     ep_ops.push(exec_model);
