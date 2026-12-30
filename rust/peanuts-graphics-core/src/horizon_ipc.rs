@@ -3292,10 +3292,9 @@ impl GuestIpcRuntime {
                         };
                         address
                     } else {
-                        let (address, identity, mapped_size) =
-                            {
-                                #[cfg(test)] eprintln!("DIAG RQ10 map staging begin kind={:?}", transfer.kind);
-                            }
+                        let (address, identity, mapped_size) = {
+                            #[cfg(test)]
+                            eprintln!("DIAG RQ10 map staging begin kind={:?}", transfer.kind);
                             match memory.map_ipc_staging_buffer(
                                 transfer.client_address,
                                 transfer.size,
@@ -3313,7 +3312,8 @@ impl GuestIpcRuntime {
                                     stage_error = Some(GuestSyncSvcResult::InvalidPointer);
                                     break;
                                 }
-                            };
+                            }
+                        };
                         #[cfg(test)] eprintln!("DIAG RQ11 map staging complete kind={:?} base={:#x} size={}", transfer.kind, address, mapped_size);
                         transfer.server_mapping_identity = Some(identity);
                         transfer.server_mapping_size = Some(mapped_size);
