@@ -3651,6 +3651,19 @@ impl GuestIpcRuntime {
             context.x[0] = GuestSyncSvcResult::InvalidState as u64;
             return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
         };
+        // A completed wakeup is acknowledged before the scheduler resumes
+        // the guest thread. That thread may re-enter ReplyAndReceive before
+        // peek_ipc_completion gets another opportunity to reap its old wait
+        // record. Drop records whose thread is no longer blocked (or whose
+        // thread ID now names a different incarnation) before duplicate-wait
+        // validation, otherwise a legitimate second wait is rejected as
+        // InvalidState.
+        self.pending_reply_and_receive.retain(|wait| {
+            process.thread(wait.thread_id).is_some_and(|thread| {
+                thread.incarnation == wait.thread_incarnation
+                    && thread.state == crate::guest_process::GuestThreadState::Blocked
+            })
+        });
         if self.pending_reply_and_receive.iter().any(|wait| {
             wait.thread_id == thread_id
                 || wait.targets[..wait.handle_count]
