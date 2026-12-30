@@ -224,6 +224,7 @@ pub enum MaxwellSm53FAddLoweringError {
     ProgramRead(ShaderProgramReadError),
     EmptyInstructionStream,
     TooManyInstructions,
+    AllocationFailure,
     UnsupportedControl {
         instruction: MaxwellShaderInstructionWord,
         rounding_mode: Option<u8>,
@@ -396,6 +397,11 @@ pub fn lower_sm53_fadd_compute_program(
     let mut instruction_count = 0usize;
 
     for instruction in view.instructions() {
+        // One FADD emits at most 15 SSA values. Reserve headroom before any
+        // helper pushes instructions, so metadata growth returns an error
+        // instead of panicking when the allocator is under memory pressure.
+        block.instructions.try_reserve(16)
+            .map_err(|_| MaxwellSm53FAddLoweringError::AllocationFailure)?;
         instruction_count += 1;
         if instruction_count > MAX_SM53_FADD_INSTRUCTIONS {
             return Err(MaxwellSm53FAddLoweringError::TooManyInstructions);
@@ -534,11 +540,15 @@ pub fn lower_sm53_fadd_compute_program(
         return Err(MaxwellSm53FAddLoweringError::EmptyInstructionStream);
     }
 
+    let mut blocks = Vec::new();
+    blocks.try_reserve_exact(1)
+        .map_err(|_| MaxwellSm53FAddLoweringError::AllocationFailure)?;
+    blocks.push(block);
     let module = ShaderModule {
         stage: ShaderStage::Compute,
         entry: BlockId(0),
         resources: Vec::new(),
-        blocks: vec![block],
+        blocks,
     };
     module
         .validate()
