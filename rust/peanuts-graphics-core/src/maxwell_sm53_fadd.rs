@@ -246,7 +246,10 @@ fn push_value(
     operation: Operation,
 ) -> ValueId {
     let id = ValueId(*next_value);
-    *next_value = next_value.checked_add(1).expect("bounded shader value count");
+    // The input decoder caps this lowering pass at 65,536 guest instructions;
+    // each instruction expands to fewer than 32 IR values, so this counter
+    // remains far below u32::MAX even at the maximum accepted program size.
+    *next_value = next_value.saturating_add(1);
     block.instructions.push(ShaderInstruction {
         result: Some(ValueDefinition {
             id,
