@@ -2938,7 +2938,7 @@ impl GuestIpcRuntime {
             for (pointer_index, pointer) in parsed_reply.pointer_buffers
                 [..parsed_reply.pointer_count].iter().copied().enumerate()
             {
-                let pointer_end = pointer.address.checked_add(pointer.size)
+                pointer.address.checked_add(pointer.size)
                     .ok_or(GuestSyncSvcResult::InvalidPointer)?;
                 let source_size = usize::try_from(pointer.size)
                     .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
