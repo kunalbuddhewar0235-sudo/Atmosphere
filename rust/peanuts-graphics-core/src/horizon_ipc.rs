@@ -3183,16 +3183,13 @@ impl GuestIpcRuntime {
         pointer_buffer: Option<GuestIpcPointerBufferRegion>,
         mut sync_runtime: Option<&mut GuestSyncRuntime>,
     ) -> Result<Option<(u32, u32)>, GuestSyncSvcResult> {
-        #[cfg(test)] eprintln!("DIAG RQ00 entered targets={}", connection_ids.len());
         let server_process_id = process.address_space_owner_process_id();
         let server_process_generation = process.process_object_generation();
         if server_process_id == 0 || server_process_generation == 0 {
             return Err(GuestSyncSvcResult::InvalidState);
         }
         for (index, connection_id) in connection_ids.iter().copied().enumerate() {
-            #[cfg(test)] eprintln!("DIAG RQ01 before registry lock");
             let mut registry = sm_service_registry_lock();
-            #[cfg(test)] eprintln!("DIAG RQ02 registry lock acquired");
             let Some(connection_slot) = registry.connections.iter().position(|entry| {
                 entry.is_some_and(|connection| {
                     connection.connection_id == connection_id
@@ -3204,13 +3201,11 @@ impl GuestIpcRuntime {
             };
             let connection = registry.connections[connection_slot]
                 .as_ref().copied().ok_or(GuestSyncSvcResult::InvalidHandle)?;
-            #[cfg(test)] eprintln!("DIAG RQ03 connection matched; checking leases");
             if !connection.client_open || !connection.server_open
                 || sm_service_session_reference_count(connection_id, true) == 0
             {
                 return Ok(Some((index as u32, GuestSyncSvcResult::SessionClosed as u32)));
             }
-            #[cfg(test)] eprintln!("DIAG RQ04 connection/lease check complete");
             let Some(sequence) = connection.pending_request_sequence else {
                 continue;
             };
@@ -3221,7 +3216,6 @@ impl GuestIpcRuntime {
             }) else {
                 return Err(GuestSyncSvcResult::InvalidState);
             };
-            #[cfg(test)] eprintln!("DIAG RQ05 pending request found sequence={}", sequence);
             let request_service_ports_live = registry.messages[message_slot]
                 .as_ref()
                 .is_some_and(|message| {
@@ -3233,7 +3227,6 @@ impl GuestIpcRuntime {
             let message = registry.messages[message_slot]
                 .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
             let mut server_request = message.request;
-            #[cfg(test)] eprintln!("DIAG RQ06 before importing handles count={}", message.request_handle_transfers.len());
             let imported_handles = import_ipc_handle_transfers(
                 self,
                 process,
@@ -3243,14 +3236,12 @@ impl GuestIpcRuntime {
                 request_service_ports_live,
             )?;
 
-            #[cfg(test)] eprintln!("DIAG RQ07 handle import complete");
             // Horizon's C descriptor (ReceiveListCount=2) identifies one
             // service-owned pointer buffer. Incoming PointerData payloads are
             // packed there in descriptor order at 16-byte boundaries; unlike
             // Send/Receive mappings these are not temporary staging mappings.
             let mut stage_error = None;
             {
-                #[cfg(test)] eprintln!("DIAG RQ08 before guest-memory staging");
                 let memory = process.address_space_mut()
                     .ok_or(GuestSyncSvcResult::InvalidState)?;
                 if let Some(pointer_buffer) = pointer_buffer {
@@ -3265,7 +3256,6 @@ impl GuestIpcRuntime {
                 }
                 let mut pointer_offset = 0usize;
                 for transfer in &mut message.buffer_transfers {
-                    #[cfg(test)] eprintln!("DIAG RQ09 transfer kind={:?} addr={:#x} size={}", transfer.kind, transfer.client_address, transfer.size);
                     if stage_error.is_some() { break; }
                     let server_address = if transfer.kind == GuestIpcBufferDescriptorKind::Pointer {
                         let Some(pointer_buffer) = pointer_buffer else {
@@ -3293,8 +3283,6 @@ impl GuestIpcRuntime {
                         address
                     } else {
                         let (address, identity, mapped_size) = {
-                            #[cfg(test)]
-                            eprintln!("DIAG RQ10 map staging begin kind={:?}", transfer.kind);
                             match memory.map_ipc_staging_buffer(
                                 transfer.client_address,
                                 transfer.size,
@@ -3314,12 +3302,10 @@ impl GuestIpcRuntime {
                                 }
                             }
                         };
-                        #[cfg(test)] eprintln!("DIAG RQ11 map staging complete kind={:?} base={:#x} size={}", transfer.kind, address, mapped_size);
                         transfer.server_mapping_identity = Some(identity);
                         transfer.server_mapping_size = Some(mapped_size);
                         address
                     };
-                    #[cfg(test)] eprintln!("DIAG RQ12 resolved server address={:#x}", server_address);
                     transfer.server_address = Some(server_address);
                     if let Err(error) = rewrite_hipc_descriptor_address(
                         &mut server_request, transfer, server_address,
@@ -3328,7 +3314,6 @@ impl GuestIpcRuntime {
                         break;
                     }
                 }
-                #[cfg(test)] eprintln!("DIAG RQ13 descriptor mapping loop complete error={:?}", stage_error);
                 if stage_error.is_none() {
                     let pointer_count = message.buffer_transfers.iter()
                         .filter(|transfer| transfer.kind == GuestIpcBufferDescriptorKind::Pointer)
@@ -3354,7 +3339,6 @@ impl GuestIpcRuntime {
                         }
                     }
                 }
-                #[cfg(test)] eprintln!("DIAG RQ14 pointer payload staging complete error={:?}", stage_error);
                 if stage_error.is_none()
                     && memory.write(message_buffer_address, &server_request).is_err()
                 {
@@ -3375,20 +3359,18 @@ impl GuestIpcRuntime {
                     }
                 }
             }
-            #[cfg(test)] eprintln!("DIAG RQ15 guest-memory staging block complete error={:?}", stage_error);
             if let Some(error) = stage_error {
+                drop(registry);
                 rollback_imported_ipc_handles(
                     self, process, sync_runtime.as_deref_mut(), &imported_handles,
                 );
                 return Err(error);
             }
 
-            #[cfg(test)] eprintln!("DIAG RQ16 before publishing in-flight request");
             let entry = registry.connections[connection_slot]
                 .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
             entry.pending_request_sequence = None;
             entry.in_flight_request_sequence = Some(sequence);
-            #[cfg(test)] eprintln!("DIAG RQ17 request delivered");
             return Ok(Some((index as u32, GuestSyncSvcResult::Success as u32)));
         }
         Ok(None)
@@ -8673,12 +8655,8 @@ fn decode_server_pointer_buffer(
 ) -> Result<Option<(u64, usize)>, GuestSyncSvcResult> {
     let parsed = parse_hipc_request(tls_address, bytes)
         .ok_or(GuestSyncSvcResult::InvalidState)?;
-    // A ReceiveList may be present in a reply even when there are no
-    // PointerData descriptors. It carries no pointer payload in that case,
-    // so do not require a ReceiveListData backing buffer.
-    if parsed.pointer_count == 0 {
-        return Ok(None);
-    }
+    // The server's ReceiveListData buffer is for the next incoming request.
+    // Its presence is independent of PointerData descriptors in this response.
     match parsed.receive_static_mode {
         0 if parsed.receive_static_count == 0 => Ok(None),
         2 if parsed.receive_static_count == 1 => {
@@ -11152,7 +11130,7 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
-    fn no_reply_buffer_ignores_unused_receive_list_without_pointer_data() {
+    fn no_reply_buffer_validation_preserves_server_receive_list_without_pointer_data() {
         let mut process = process_with_ipc_thread(0xA4F0);
         process.address_space_mut().unwrap()
             .map(0x90_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
@@ -11167,7 +11145,7 @@ mod registered_service_request_reply_tests {
             read_server_pointer_buffer(&process, TEST_IPC_BUFFER)
                 .unwrap()
                 .map(|region| (region.address, region.size)),
-            None,
+            Some((0x90_000, 0x100)),
         );
 
         write_u32(&mut command, 0, u32::from(HIPC_CMIF_REQUEST));
@@ -12077,7 +12055,6 @@ mod registered_service_request_reply_tests {
 
     #[test]
     fn reply_and_receive_with_user_buffer_uses_custom_buffer_and_register_abi() {
-        eprintln!("DIAG RAR44 00 start");
         const USER_IPC_BUFFER: u64 = 0x4000;
         const SERVER_POINTER_BUFFER: u64 = 0xC0000;
         const CLIENT_SEND_BUFFER: u64 = 0x8000;
@@ -12128,7 +12105,6 @@ mod registered_service_request_reply_tests {
         let connection_id = client_runtime.sessions[client_session_index].unwrap()
             .registered_service_connection_id.unwrap();
 
-        eprintln!("DIAG RAR44 01 before accept");
         let mut accept = svc_context(
             1,
             [TEST_ACCEPT_OUTPUT, u64::from(port_handle), 0, 0, 0, 0, 0, 0],
@@ -12143,7 +12119,6 @@ mod registered_service_request_reply_tests {
             ).disposition,
             GuestSvcDisposition::Handled,
         );
-        eprintln!("DIAG RAR44 02 accept returned");
         let mut server_handle_bytes = [0u8; 4];
         owner_process.address_space().unwrap()
             .read(TEST_ACCEPT_OUTPUT, &mut server_handle_bytes).unwrap();
@@ -12155,7 +12130,6 @@ mod registered_service_request_reply_tests {
 
         // The X1/X2 user-buffer range is page aligned and writable/readable.
         // An unaligned range must fail before the wait is registered.
-        eprintln!("DIAG RAR44 03 before invalid-range check");
         let mut invalid_buffer = svc_context(
             1,
             [0, USER_IPC_BUFFER + 1, PAGE_SIZE as u64, TEST_HANDLES_ARRAY,
@@ -12174,7 +12148,6 @@ mod registered_service_request_reply_tests {
         assert_eq!(invalid_buffer.x[0], GuestSyncSvcResult::InvalidPointer as u32 as u64);
         assert!(owner_runtime.pending_reply_and_receive.is_empty());
 
-        eprintln!("DIAG RAR44 04 invalid-range check returned");
         // Arm the service-owned ReceiveList pointer buffer. The request will
         // overwrite the command bytes, so each subsequent ReplyAndReceive
         // call must supply the server C descriptor again.
@@ -12188,7 +12161,6 @@ mod registered_service_request_reply_tests {
             [0, USER_IPC_BUFFER, PAGE_SIZE as u64, TEST_HANDLES_ARRAY,
                 1, 0, u64::MAX, 0],
         );
-        eprintln!("DIAG RAR44 05 before initial wait");
         let wait_result = dispatch(
             &mut owner_runtime,
             &mut owner_process,
@@ -12196,7 +12168,6 @@ mod registered_service_request_reply_tests {
             &mut wait,
             &mut owner_sync,
         );
-        eprintln!("DIAG RAR44 06 initial wait returned");
         assert_eq!(
             wait_result.disposition,
             GuestSvcDisposition::Blocked,
@@ -12230,7 +12201,6 @@ mod registered_service_request_reply_tests {
         const CLIENT_POINTER_BASE: u64 = 0xA0000;
         const CLIENT_POINTER_BUFFER: u64 = CLIENT_POINTER_BASE + 0x123;
         const CLIENT_STATIC_BUFFER: u64 = 0xB0000;
-        eprintln!("DIAG RAR44 07 before client request setup");
         write_pointer_send_receive_exchange_static_request(
             &mut client_process,
             CLIENT_POINTER_BUFFER,
@@ -12251,7 +12221,6 @@ mod registered_service_request_reply_tests {
         assert_eq!(decoded_request.receive_static_mode, 2);
         assert_eq!(decoded_request.receive_static_count, 1);
         let mut send = svc_context(1, [u64::from(client_handle), 0, 0, 0, 0, 0, 0, 0]);
-        eprintln!("DIAG RAR44 08 before client send");
         let send_result = dispatch(
             &mut client_runtime,
             &mut client_process,
@@ -12267,7 +12236,6 @@ mod registered_service_request_reply_tests {
         );
         block_thread(&mut client_process);
 
-        eprintln!("DIAG RAR44 09 client send returned");
         let stale_buffer_wakeup = owner_runtime.peek_ipc_completion(&mut owner_process).unwrap();
         assert_eq!(stale_buffer_wakeup.result, GuestSyncSvcResult::InvalidPointer as u32);
         assert_eq!(stale_buffer_wakeup.handle_index, Some(0));
@@ -12278,7 +12246,6 @@ mod registered_service_request_reply_tests {
             stale_buffer_wakeup.handle_index,
         );
 
-        eprintln!("DIAG RAR44 10 stale wakeup consumed");
         // Reissue ReplyAndReceiveWithUserBuffer with the new mapping. The
         // still-pending request is now delivered to the replacement region.
         write_server_pointer_buffer_descriptor(
@@ -12302,7 +12269,6 @@ mod registered_service_request_reply_tests {
         assert_eq!(retry_wait.x[0], GuestSyncSvcResult::Success as u32 as u64);
         assert_eq!(retry_wait.x[1], 0);
 
-        eprintln!("DIAG RAR44 11 retry wait returned");
         let mut server_request = [0u8; HIPC_MESSAGE_SIZE];
         owner_process.address_space().unwrap()
             .read(USER_IPC_BUFFER, &mut server_request).unwrap();
@@ -12375,13 +12341,11 @@ mod registered_service_request_reply_tests {
             .write(USER_IPC_BUFFER, &response).unwrap();
 
         // A nonzero reply target sends the response from the custom buffer.
-        eprintln!("DIAG RAR44 12 request staging validated");
         let mut reply_and_wait = svc_context(
             1,
             [0, USER_IPC_BUFFER, PAGE_SIZE as u64, TEST_HANDLES_ARRAY,
                 1, u64::from(server_handle), u64::MAX, 0],
         );
-        eprintln!("DIAG RAR44 13 before server reply");
         let reply_result = dispatch(
             &mut owner_runtime,
             &mut owner_process,
@@ -12397,7 +12361,6 @@ mod registered_service_request_reply_tests {
         );
         block_thread(&mut owner_process);
 
-        eprintln!("DIAG RAR44 14 server reply returned");
         let client_wakeup = client_runtime.peek_ipc_completion(&mut client_process).unwrap();
         assert_eq!(client_wakeup.result, GuestSyncSvcResult::Success as u32);
         let mut client_response = [0u8; HIPC_MESSAGE_SIZE];
@@ -12445,7 +12408,6 @@ mod registered_service_request_reply_tests {
             server_mapped_before_request,
             "all receiver-side IPC staging mappings must be reclaimed after the reply",
         );
-        eprintln!("DIAG RAR44 15 client reply validated");
         {
             let registry = sm_service_registry_lock();
             assert!(
@@ -12455,10 +12417,8 @@ mod registered_service_request_reply_tests {
             );
         }
 
-        eprintln!("DIAG RAR44 16 before cleanup");
         owner_runtime.release_process_services(&mut owner_process);
         client_runtime.release_process_services(&mut client_process);
-        eprintln!("DIAG RAR44 17 cleanup complete");
     }
 
     #[test]
