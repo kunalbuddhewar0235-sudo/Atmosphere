@@ -2,8 +2,10 @@
 //!
 //! This module owns the Android surface swapchain, Ash buffer-memory backend,
 //! one-frame command/fence/semaphore resources and a FIFO clear-only acquire,
-//! record, submit and present loop. Guest Maxwell/NVN command execution and
-//! game rendering are still separate, unimplemented integration layers.
+//! record, submit and present loop. A bounded Maxwell-to-Vulkan graphics draw
+//! executor exists separately, but it is not yet connected to this live
+//! swapchain loop; full NVN state, textures/samplers and depth/stencil remain
+//! incomplete.
 
 use ash::vk;
 
