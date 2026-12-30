@@ -1365,7 +1365,8 @@ impl GuestProcessSessionCoordinator {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        Ok(record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id))
+        record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id)
+            .map_err(GuestProcessCoordinatorError::NvDrv)
     }
 
     /// Capture one Maxwell shader launch from this exact process's GPU VA
