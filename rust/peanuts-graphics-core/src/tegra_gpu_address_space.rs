@@ -534,6 +534,9 @@ impl TegraGpuAddressSpace {
         mapping_size: u64,
         gpu_va: u64,
     ) -> Result<(), GpuAddressSpaceError> {
+        if mapping_size == 0 {
+            return Err(GpuAddressSpaceError::InvalidBufferMappingRange);
+        }
         let mut state = self.lock();
         let object = state
             .memory_objects
@@ -818,6 +821,18 @@ mod tests {
         assert_eq!(space.unmap_buffer(0x1000_0000), Ok(()));
         assert_eq!(space.free_space(0x1000_0000, 8, 0x1000), Ok(()));
         assert_eq!(space.unregister_memory(7), Ok(()));
+    }
+
+    #[test]
+    fn zero_length_mapping_is_rejected_without_publishing_metadata() {
+        let space = address_space(0x2000_0000, 0x1000, 8);
+        space.register_metadata_memory(8, 0x4000).unwrap();
+        let va = space.allocate_space(4, 0x1000, 0x1000).unwrap();
+        assert_eq!(
+            space.map_buffer_at(8, 0, 0, va),
+            Err(GpuAddressSpaceError::InvalidBufferMappingRange),
+        );
+        assert_eq!(space.mapping_count(), 0);
     }
 
     #[test]
