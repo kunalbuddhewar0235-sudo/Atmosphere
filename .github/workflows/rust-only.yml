@@ -98,6 +98,7 @@ jobs:
         mode:
           - after-horizon-ipc
           - registered-service-only
+          - rar44-exact
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@beta
@@ -110,6 +111,8 @@ jobs:
           set -euo pipefail
           if [[ "${{ matrix.mode }}" == "after-horizon-ipc" ]]; then
             cargo test --locked --package peanuts-graphics-core -- --nocapture --test-threads=1 --skip horizon_ipc
+          elif [[ "${{ matrix.mode }}" == "rar44-exact" ]]; then
+            timeout --signal=TERM --kill-after=15s 3m cargo test --locked --package peanuts-graphics-core horizon_ipc::registered_service_request_reply_tests::reply_and_receive_with_user_buffer_uses_custom_buffer_and_register_abi -- --exact --nocapture --test-threads=1
           else
             cargo test --locked --package peanuts-graphics-core horizon_ipc::registered_service_request_reply_tests:: -- --nocapture --test-threads=1
           fi
