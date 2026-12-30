@@ -1821,32 +1821,32 @@ mod tests {
     #[test]
     fn staging_memory_budget_covers_driver_requirements_and_atom_padding() {
         assert_eq!(
-            checked_staging_allocation_size(1024, 1024, 256),
-            Ok(1024),
+            checked_staging_allocation_size(1024, 1024, 256).unwrap(),
+            1024,
         );
         assert_eq!(
-            checked_staging_allocation_size(1025, 1024, 256),
-            Ok(1280),
+            checked_staging_allocation_size(1025, 1024, 256).unwrap(),
+            1280,
         );
         assert_eq!(
             checked_staging_allocation_size(
                 MAX_GRAPHICS_DRAW_UPLOAD_BYTES + 1,
                 MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
                 256,
-            ),
-            Err(VulkanGraphicsExecutorError::UploadBudgetExceeded),
+            ).unwrap_err(),
+            VulkanGraphicsExecutorError::UploadBudgetExceeded,
         );
         assert_eq!(
             checked_staging_allocation_size(
                 MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 127,
                 MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 127,
                 256,
-            ),
-            Err(VulkanGraphicsExecutorError::UploadBudgetExceeded),
+            ).unwrap_err(),
+            VulkanGraphicsExecutorError::UploadBudgetExceeded,
         );
         assert_eq!(
-            checked_staging_allocation_size(1, 1, 0),
-            Err(VulkanGraphicsExecutorError::ArithmeticOverflow),
+            checked_staging_allocation_size(1, 1, 0).unwrap_err(),
+            VulkanGraphicsExecutorError::ArithmeticOverflow,
         );
     }
 
