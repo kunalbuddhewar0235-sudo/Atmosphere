@@ -3183,13 +3183,16 @@ impl GuestIpcRuntime {
         pointer_buffer: Option<GuestIpcPointerBufferRegion>,
         mut sync_runtime: Option<&mut GuestSyncRuntime>,
     ) -> Result<Option<(u32, u32)>, GuestSyncSvcResult> {
+        #[cfg(test)] eprintln!("DIAG RQ00 entered targets={}", connection_ids.len());
         let server_process_id = process.address_space_owner_process_id();
         let server_process_generation = process.process_object_generation();
         if server_process_id == 0 || server_process_generation == 0 {
             return Err(GuestSyncSvcResult::InvalidState);
         }
         for (index, connection_id) in connection_ids.iter().copied().enumerate() {
+            #[cfg(test)] eprintln!("DIAG RQ01 before registry lock");
             let mut registry = sm_service_registry_lock();
+            #[cfg(test)] eprintln!("DIAG RQ02 registry lock acquired");
             let Some(connection_slot) = registry.connections.iter().position(|entry| {
                 entry.is_some_and(|connection| {
                     connection.connection_id == connection_id
@@ -3201,11 +3204,13 @@ impl GuestIpcRuntime {
             };
             let connection = registry.connections[connection_slot]
                 .as_ref().copied().ok_or(GuestSyncSvcResult::InvalidHandle)?;
+            #[cfg(test)] eprintln!("DIAG RQ03 connection matched; checking leases");
             if !connection.client_open || !connection.server_open
                 || sm_service_session_reference_count(connection_id, true) == 0
             {
                 return Ok(Some((index as u32, GuestSyncSvcResult::SessionClosed as u32)));
             }
+            #[cfg(test)] eprintln!("DIAG RQ04 connection/lease check complete");
             let Some(sequence) = connection.pending_request_sequence else {
                 continue;
             };
@@ -3216,6 +3221,7 @@ impl GuestIpcRuntime {
             }) else {
                 return Err(GuestSyncSvcResult::InvalidState);
             };
+            #[cfg(test)] eprintln!("DIAG RQ05 pending request found sequence={}", sequence);
             let request_service_ports_live = registry.messages[message_slot]
                 .as_ref()
                 .is_some_and(|message| {
@@ -3227,6 +3233,7 @@ impl GuestIpcRuntime {
             let message = registry.messages[message_slot]
                 .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
             let mut server_request = message.request;
+            #[cfg(test)] eprintln!("DIAG RQ06 before importing handles count={}", message.request_handle_transfers.len());
             let imported_handles = import_ipc_handle_transfers(
                 self,
                 process,
@@ -3236,12 +3243,14 @@ impl GuestIpcRuntime {
                 request_service_ports_live,
             )?;
 
+            #[cfg(test)] eprintln!("DIAG RQ07 handle import complete");
             // Horizon's C descriptor (ReceiveListCount=2) identifies one
             // service-owned pointer buffer. Incoming PointerData payloads are
             // packed there in descriptor order at 16-byte boundaries; unlike
             // Send/Receive mappings these are not temporary staging mappings.
             let mut stage_error = None;
             {
+                #[cfg(test)] eprintln!("DIAG RQ08 before guest-memory staging");
                 let memory = process.address_space_mut()
                     .ok_or(GuestSyncSvcResult::InvalidState)?;
                 if let Some(pointer_buffer) = pointer_buffer {
@@ -3256,6 +3265,7 @@ impl GuestIpcRuntime {
                 }
                 let mut pointer_offset = 0usize;
                 for transfer in &mut message.buffer_transfers {
+                    #[cfg(test)] eprintln!("DIAG RQ09 transfer kind={:?} addr={:#x} size={}", transfer.kind, transfer.client_address, transfer.size);
                     if stage_error.is_some() { break; }
                     let server_address = if transfer.kind == GuestIpcBufferDescriptorKind::Pointer {
                         let Some(pointer_buffer) = pointer_buffer else {
@@ -3283,6 +3293,9 @@ impl GuestIpcRuntime {
                         address
                     } else {
                         let (address, identity, mapped_size) =
+                            {
+                                #[cfg(test)] eprintln!("DIAG RQ10 map staging begin kind={:?}", transfer.kind);
+                            }
                             match memory.map_ipc_staging_buffer(
                                 transfer.client_address,
                                 transfer.size,
@@ -3301,10 +3314,12 @@ impl GuestIpcRuntime {
                                     break;
                                 }
                             };
+                        #[cfg(test)] eprintln!("DIAG RQ11 map staging complete kind={:?} base={:#x} size={}", transfer.kind, address, mapped_size);
                         transfer.server_mapping_identity = Some(identity);
                         transfer.server_mapping_size = Some(mapped_size);
                         address
                     };
+                    #[cfg(test)] eprintln!("DIAG RQ12 resolved server address={:#x}", server_address);
                     transfer.server_address = Some(server_address);
                     if let Err(error) = rewrite_hipc_descriptor_address(
                         &mut server_request, transfer, server_address,
@@ -3313,6 +3328,7 @@ impl GuestIpcRuntime {
                         break;
                     }
                 }
+                #[cfg(test)] eprintln!("DIAG RQ13 descriptor mapping loop complete error={:?}", stage_error);
                 if stage_error.is_none() {
                     let pointer_count = message.buffer_transfers.iter()
                         .filter(|transfer| transfer.kind == GuestIpcBufferDescriptorKind::Pointer)
@@ -3338,6 +3354,7 @@ impl GuestIpcRuntime {
                         }
                     }
                 }
+                #[cfg(test)] eprintln!("DIAG RQ14 pointer payload staging complete error={:?}", stage_error);
                 if stage_error.is_none()
                     && memory.write(message_buffer_address, &server_request).is_err()
                 {
@@ -3358,6 +3375,7 @@ impl GuestIpcRuntime {
                     }
                 }
             }
+            #[cfg(test)] eprintln!("DIAG RQ15 guest-memory staging block complete error={:?}", stage_error);
             if let Some(error) = stage_error {
                 rollback_imported_ipc_handles(
                     self, process, sync_runtime.as_deref_mut(), &imported_handles,
@@ -3365,10 +3383,12 @@ impl GuestIpcRuntime {
                 return Err(error);
             }
 
+            #[cfg(test)] eprintln!("DIAG RQ16 before publishing in-flight request");
             let entry = registry.connections[connection_slot]
                 .as_mut().ok_or(GuestSyncSvcResult::InvalidState)?;
             entry.pending_request_sequence = None;
             entry.in_flight_request_sequence = Some(sequence);
+            #[cfg(test)] eprintln!("DIAG RQ17 request delivered");
             return Ok(Some((index as u32, GuestSyncSvcResult::Success as u32)));
         }
         Ok(None)
