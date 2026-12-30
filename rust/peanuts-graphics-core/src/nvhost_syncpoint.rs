@@ -52,6 +52,7 @@ pub enum NvHostSyncpointError {
     Busy,
     Timeout,
     SubmissionNotFound,
+    AllocationFailure,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -212,8 +213,14 @@ impl NvHostSyncpointTable {
         &mut self,
         submission_id: u64,
     ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
+        // Reserve both outputs before draining the live ledger. OOM must
+        // leave the exact pending-fence state intact so completion can retry.
         let mut completed = Vec::new();
-        let mut remaining = Vec::with_capacity(self.pending.len());
+        completed.try_reserve_exact(self.pending.len())
+            .map_err(|_| NvHostSyncpointError::AllocationFailure)?;
+        let mut remaining = Vec::new();
+        remaining.try_reserve_exact(self.pending.len())
+            .map_err(|_| NvHostSyncpointError::AllocationFailure)?;
         let mut affected_ids = [false; MAX_NVHOST_SYNCPOINTS];
         let mut matched = false;
 
@@ -278,14 +285,16 @@ impl NvHostSyncpointTable {
         self.pending.len()
     }
 
-    pub fn pending_submission_ids(&self) -> Vec<u64> {
-        let mut ids = Vec::with_capacity(self.pending.len());
+    pub fn pending_submission_ids(&self) -> Result<Vec<u64>, NvHostSyncpointError> {
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(self.pending.len())
+            .map_err(|_| NvHostSyncpointError::AllocationFailure)?;
         for entry in &self.pending {
             if !ids.contains(&entry.submission_id) {
                 ids.push(entry.submission_id);
             }
         }
-        ids
+        Ok(ids)
     }
 
     pub fn clear(&mut self) {
