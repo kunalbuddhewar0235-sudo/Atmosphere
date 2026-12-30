@@ -1836,14 +1836,15 @@ mod tests {
             ).unwrap_err(),
             VulkanGraphicsExecutorError::UploadBudgetExceeded,
         ));
-        assert!(matches!(
+        assert_eq!(
             checked_staging_allocation_size(
                 MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 127,
                 MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 127,
                 256,
-            ).unwrap_err(),
-            VulkanGraphicsExecutorError::UploadBudgetExceeded,
-        ));
+            ),
+            Ok(MAX_GRAPHICS_DRAW_UPLOAD_BYTES),
+            "alignment padding may consume the final bytes but must stay within the 16 MiB cap",
+        );
         assert!(matches!(
             checked_staging_allocation_size(1, 1, 0).unwrap_err(),
             VulkanGraphicsExecutorError::ArithmeticOverflow,
