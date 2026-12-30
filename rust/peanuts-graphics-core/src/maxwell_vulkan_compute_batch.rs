@@ -193,7 +193,8 @@ pub fn dispatch_sm53_fadd_batch(
                 .min(total_words.max(1));
             let words_per_chunk = (total_words + workers - 1) / workers;
             std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
+                let mut handles = Vec::new();
+                handles.try_reserve_exact(workers).map_err(|_| -3)?;
                 for (chunk_index, chunk) in bytes
                     .chunks_mut(words_per_chunk * core::mem::size_of::<u32>())
                     .enumerate()
@@ -398,12 +399,18 @@ pub fn dispatch_sm53_fadd_batch(
             .map_err(|error| format!("compute command-buffer end: {error:?}"))?;
     }
 
+    let mut resource_ids = Vec::new();
+    resource_ids.try_reserve_exact(3)
+        .map_err(|_| "compute submission resource-list allocation failed".to_owned())?;
+    resource_ids.extend_from_slice(&[
+        gprs.resource_id, predicates.resource_id, constant_buffers.resource_id,
+    ]);
     let submission = PreparedGpuSubmission {
         serial: SUBMISSION_SERIAL,
         frame_sequence: 1,
         kind: GpuWorkKind::Dispatch,
         command_count: 1,
-        resource_ids: vec![gprs.resource_id, predicates.resource_id, constant_buffers.resource_id],
+        resource_ids,
     };
     manager
         .prepare_submission(&submission, &[gprs.resource_id])
