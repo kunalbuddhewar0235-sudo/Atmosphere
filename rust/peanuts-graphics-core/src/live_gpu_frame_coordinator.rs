@@ -483,7 +483,7 @@ mod tests {
                 runtime.nvdrv_ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc).unwrap().result,
                 NvResultCode::Success
             );
-            let mut map = [0u8; 40];
+            let mut map = [0u8; 56];
             map[0..4].copy_from_slice(&NVGPU_AS_FLAG_FIXED_OFFSET.to_le_bytes());
             map[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
             map[8..12].copy_from_slice(&handle.to_le_bytes());
