@@ -83,7 +83,7 @@ impl GuestProcessManager {
     /// exhausted allocator and causes the new manager to fail closed.
     fn allocate_identity() -> u64 {
         NEXT_MANAGER_IDENTITY
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 if current == 0 {
                     None
                 } else {
