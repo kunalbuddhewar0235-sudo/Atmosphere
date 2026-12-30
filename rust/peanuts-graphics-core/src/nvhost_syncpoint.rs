@@ -273,10 +273,15 @@ impl NvHostSyncpointTable {
                 continue;
             }
             let syncpt_id = index as u32;
-            let has_pending = self.pending.iter().any(|entry| entry.fence.id == syncpt_id);
-            if !has_pending {
-                self.slots[index].max_value = self.slots[index].min_value;
-            }
+            // max_value represents the newest still-live increment. If a
+            // submission cancelled the tail while older work remains, rewind
+            // to that older fence rather than leaving a ghost threshold that
+            // would be reported reached when the older fence completes.
+            let latest_pending = self.pending.iter().rev()
+                .find(|entry| entry.fence.id == syncpt_id)
+                .map(|entry| entry.fence.value);
+            self.slots[index].max_value =
+                latest_pending.unwrap_or(self.slots[index].min_value);
         }
         before - self.pending.len()
     }
@@ -329,6 +334,39 @@ pub const fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_tail_fence_rewinds_max_to_remaining_pending_value() {
+        let mut table = NvHostSyncpointTable::new();
+        let first = table.reserve_increment(3, 10).unwrap();
+        let second = table.reserve_increment(3, 11).unwrap();
+        assert_eq!(first.value, 1);
+        assert_eq!(second.value, 2);
+        assert_eq!(table.read_max(3), Ok(2));
+
+        assert_eq!(table.cancel_submission(11), 1);
+        assert_eq!(table.read_max(3), Ok(1));
+        assert_eq!(table.read_min(3), Ok(0));
+        assert_eq!(table.complete_submission(10), Ok(vec![first]));
+        assert_eq!(table.read_min(3), Ok(1));
+        assert_eq!(table.read_max(3), Ok(1));
+        assert!(!table.is_reached(NvHostFence { id: 3, value: 2 }).unwrap());
+    }
+
+    #[test]
+    fn cancelling_middle_fence_preserves_later_pending_threshold() {
+        let mut table = NvHostSyncpointTable::new();
+        let first = table.reserve_increment(4, 20).unwrap();
+        let middle = table.reserve_increment(4, 21).unwrap();
+        let last = table.reserve_increment(4, 22).unwrap();
+        assert_eq!(table.cancel_submission(21), 1);
+        assert_eq!(table.read_max(4), Ok(last.value));
+        assert_eq!(table.complete_submission(20), Ok(vec![first]));
+        assert_eq!(table.read_min(4), Ok(middle.value));
+        assert_eq!(table.read_max(4), Ok(last.value));
+        assert_eq!(table.complete_submission(22), Ok(vec![last]));
+        assert_eq!(table.read_min(4), Ok(last.value));
+    }
 
     #[test]
     fn zero_timeout_wait_distinguishes_pending_gpu_work_from_missing_producer() {
