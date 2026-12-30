@@ -2648,9 +2648,14 @@ impl NvDrvManager {
         })
     }
 
-    pub fn fail_gpu_submission(&mut self, submission_id: u64) -> usize {
+    pub fn fail_gpu_submission(&mut self, submission_id: u64) -> Result<usize, NvDrvError> {
+        let cancelled = self.syncpoints.cancel_submission(submission_id)
+            .map_err(|error| match error {
+                NvHostSyncpointError::AllocationFailure => NvDrvError::AllocationFailure,
+                _ => NvDrvError::InvalidState,
+            })?;
         self.pending_submissions.retain(|&id| id != submission_id);
-        self.syncpoints.cancel_submission(submission_id)
+        Ok(cancelled)
     }
 
     fn ioctl_nvhost_as_gpu<M: NvDrvMemoryApi>(
