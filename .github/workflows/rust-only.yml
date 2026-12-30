@@ -82,6 +82,10 @@ jobs:
         run: |
           set -euo pipefail
           echo "::notice title=Test isolation::Running package ${{ matrix.package }} separately."
+          if [[ "${{ matrix.package }}" == "peanuts-graphics-core" ]]; then
+            echo "::notice title=Graphics-core isolation::Run Horizon SVC unit tests independently before the full suite."
+            timeout --signal=TERM --kill-after=15s 5m cargo test --locked --package peanuts-graphics-core horizon_svc::tests:: -- --nocapture --test-threads=1
+          fi
           cargo test --locked --package "${{ matrix.package }}" -- --nocapture --test-threads=1
 
   graphics-core-test-diagnostics:
