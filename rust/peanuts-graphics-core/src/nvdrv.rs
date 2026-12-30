@@ -661,10 +661,11 @@ impl NvMapDevice {
     fn identity_and_size(&self, handle: u32) -> Result<(GuestGpuMemoryObjectIdentity, u32, u32, u8), NvDrvError> {
         let object = self.objects.get(self.object_index_by_handle(handle)?)
             .ok_or(NvDrvError::InvalidHandle)?;
-        if object.address == 0 || object.identity.is_none() {
+        if object.address == 0 {
             return Err(NvDrvError::InvalidState);
         }
-        Ok((object.identity.unwrap(), object.size, object.align, object.kind))
+        let identity = object.identity.ok_or(NvDrvError::InvalidState)?;
+        Ok((identity, object.size, object.align, object.kind))
     }
 }
 
