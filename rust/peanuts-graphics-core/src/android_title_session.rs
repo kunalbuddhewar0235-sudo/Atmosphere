@@ -779,7 +779,7 @@ pub fn title_guest_gpu_memory_revision(
 
 fn next_session_handle() -> Option<u64> {
     NEXT_SESSION_HANDLE
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1).filter(|next| *next != 0)
         })
         .ok()
