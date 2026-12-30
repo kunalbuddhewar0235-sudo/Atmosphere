@@ -15,6 +15,9 @@ use crate::maxwell_shader_ir::{
 };
 use std::collections::BTreeMap;
 
+/// Maximum words accepted from a single SPIR-V module (16 MiB).
+pub const MAXIMUM_SPIRV_MODULE_WORDS: usize = 4 * 1024 * 1024;
+
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
 const SPIRV_GENERATOR: u32 = 0x5045_4101;
@@ -93,6 +96,9 @@ impl SpirvShaderModule {
     /// Performs bounded structural checks before handing the words to Vulkan.
     /// Full target-environment validation is performed by SPIRV-Tools in CI.
     pub fn validate(&self) -> Result<(), SpirvEmitError> {
+        if self.words.len() > MAXIMUM_SPIRV_MODULE_WORDS {
+            return Err(SpirvEmitError::ModuleTooLarge);
+        }
         if self.words.len() < 5 || self.words[0] != SPIRV_MAGIC {
             return Err(SpirvEmitError::InvalidHeader);
         }
@@ -107,13 +113,13 @@ impl SpirvShaderModule {
         while cursor < self.words.len() {
             let instruction = self.words[cursor];
             let word_count = (instruction >> 16) as usize;
-            if word_count == 0
-                || cursor.checked_add(word_count).is_none()
-                || cursor + word_count > self.words.len()
-            {
+            let Some(instruction_end) = cursor.checked_add(word_count) else {
+                return Err(SpirvEmitError::MalformedInstruction { word_offset: cursor });
+            };
+            if word_count == 0 || instruction_end > self.words.len() {
                 return Err(SpirvEmitError::MalformedInstruction { word_offset: cursor });
             }
-            cursor += word_count;
+            cursor = instruction_end;
         }
         if cursor != self.words.len() {
             return Err(SpirvEmitError::MalformedInstruction { word_offset: cursor });
@@ -176,6 +182,7 @@ pub enum SpirvEmitError {
     ConstantBufferOutOfRange { index: u8, byte_offset: i32 },
     TooManyIds,
     InvalidHeader,
+    ModuleTooLarge,
     UnsupportedVersion(u32),
     MalformedInstruction { word_offset: usize },
 }
@@ -846,6 +853,15 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_module_size_before_parsing_instruction_stream() {
+        let oversized = SpirvShaderModule {
+            words: vec![0; MAXIMUM_SPIRV_MODULE_WORDS + 1],
+            batch_lane_count: None,
+        };
+        assert_eq!(oversized.validate(), Err(SpirvEmitError::ModuleTooLarge));
+    }
     use crate::maxwell_sm53_fadd::{
         lower_sm53_fadd_compute_program, MaxwellSm53FAddOptions,
     };
