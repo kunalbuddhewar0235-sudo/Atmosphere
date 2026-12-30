@@ -17,17 +17,40 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <!-- Parallel Rust-only preview. MainActivity remains the installed
-             launcher until the NativeActivity UI and SAF path are complete. -->
+        <!-- Rust NativeActivity package-import entry. The legacy MainActivity
+             remains the launcher until the Rust-owned library UI and title
+             session flow are complete. Files are opened through content URIs;
+             no filesystem-path or broad-storage permission is requested. -->
         <activity
             android:name="android.app.NativeActivity"
-            android:label="Peanuts Atmosphere Rust Shell (Preview)"
+            android:label="Peanuts Atmosphere (Rust package import)"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:screenOrientation="landscape"
-            android:exported="false">
+            android:exported="true">
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="peanuts_android_shell" />
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data
+                    android:scheme="content"
+                    android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data
+                    android:scheme="content"
+                    android:mimeType="application/x-nintendo-switch-nsp" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data
+                    android:scheme="content"
+                    android:mimeType="application/x-nintendo-switch-xci" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>

@@ -1,8 +1,12 @@
 //! Experimental Rust-only Android NativeActivity entry point.
 //!
-//! This shell owns Activity lifecycle, the native window and the Vulkan
-//! instance/surface/device. Swapchain creation, UI, rendering and SAF remain
-//! separate integration stages.
+//! This shell owns Activity lifecycle, the native window, Vulkan bootstrap,
+//! and a Rust-only ContentResolver ingress for files opened from Android's file
+//! manager. The production launcher/UI and authenticated title launch remain
+//! separate migration stages.
+
+#[cfg(target_os = "android")]
+mod package_intent;
 
 #[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
@@ -587,7 +591,7 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
             error,
         } => {
             eprintln!(
-                "Peanuts Vulkan fence wait failed for session {session_handle} ({submission_count} submissions cancelled without advancing syncpoints): {error}"
+                "Peanuts Vulkan fence wait failed for session {session_handle} ({submission_count} submissions retained and still pinned; guest syncpoints remain unadvanced): {error}"
             );
         }
         FrameRetireOutcome::BackendError {
@@ -611,6 +615,26 @@ fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>)
     drop(active_vulkan_window.take());
 }
 
+#[cfg(target_os = "android")]
+fn inspect_external_package_on_worker(app: &AndroidApp) {
+    let worker_app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rust-package-intent".to_owned())
+        .spawn(move || {
+            match package_intent::inspect_launch_package(&worker_app) {
+                Ok(Some(result)) => package_intent::log_launch_package_result(result),
+                Ok(None) => {}
+                Err(error) => {
+                    // Do not include the URI or any provider-specific path in logs.
+                    eprintln!("Rust package ingress could not open the supplied content: {error}");
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("Rust package ingress worker could not start: {error}");
+    }
+}
+
 /// Android NativeActivity calls this exported Rust-ABI entry point on its
 /// dedicated app thread. Rendering is initialized only while a native window
 /// is available; Vulkan objects are destroyed on TerminateWindow before the
@@ -618,6 +642,10 @@ fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>)
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
+    // External ACTION_VIEW content URIs are parsed off the NativeActivity
+    // event/render thread, using the Rust core's bounded descriptor reader.
+    inspect_external_package_on_worker(&app);
+
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
