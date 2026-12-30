@@ -237,8 +237,10 @@ impl XciReader {
             return Err(XciError::InvalidCardHeaderMagic);
         }
 
-        let root_address_pages = read_u64_le(&card_header[0x130..0x138]);
-        let header_size = read_u64_le(&card_header[0x138..0x140]);
+        let root_address_pages = read_u64_le(&card_header, 0x130)
+            .ok_or(XciError::CardHeaderReadFailed)?;
+        let header_size = read_u64_le(&card_header, 0x138)
+            .ok_or(XciError::CardHeaderReadFailed)?;
         if root_address_pages != EXPECTED_ROOT_HFS0_OFFSET / GAMECARD_PAGE_SIZE {
             return Err(XciError::UnsupportedPartitionOffset);
         }
@@ -357,9 +359,8 @@ impl XciReader {
             return Err(XciError::SourceChanged);
         }
 
-        let package_id = card_header[0x110..0x118]
-            .try_into()
-            .expect("fixed-size package identifier");
+        let mut package_id = [0u8; 8];
+        package_id.copy_from_slice(&card_header[0x110..0x118]);
         Ok(XciInspection {
             source,
             source_len,
@@ -377,8 +378,11 @@ impl XciReader {
     }
 }
 
-fn read_u64_le(bytes: &[u8]) -> u64 {
-    u64::from_le_bytes(bytes.try_into().expect("eight-byte little-endian value"))
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let chunk = bytes.get(offset..end)?;
+    let value: [u8; 8] = chunk.try_into().ok()?;
+    Some(u64::from_le_bytes(value))
 }
 
 fn constant_time_equal(lhs: &[u8; 32], rhs: &[u8; 32]) -> bool {
@@ -440,6 +444,16 @@ fn map_hash_error(error: Hfs0Error, fallback: XciError) -> XciError {
 mod tests {
     use super::*;
     use crate::{package::SliceSource, sha256::digest};
+
+    #[test]
+    fn read_u64_helper_rejects_short_and_overflowing_ranges() {
+        assert_eq!(
+            read_u64_le(&[1, 2, 3, 4, 5, 6, 7, 8], 0),
+            Some(0x0807_0605_0403_0201),
+        );
+        assert_eq!(read_u64_le(&[1, 2, 3, 4, 5, 6, 7], 0), None);
+        assert_eq!(read_u64_le(&[0; 8], usize::MAX), None);
+    }
 
     fn make_hfs0(entries: &[(&str, &[u8], usize)]) -> Vec<u8> {
         let mut strings = Vec::new();
