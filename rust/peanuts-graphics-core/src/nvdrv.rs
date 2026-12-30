@@ -3079,8 +3079,8 @@ mod transfer_memory_initialization_tests {
         assert_eq!(read_u32(&reply.output, 20), Ok(0x0B)); // GM20B implementation
         assert_eq!(read_u32(&reply.output, 28), Ok(1)); // one GPC
         assert_eq!(read_u64(&reply.output, 32), Ok(0x40000)); // 256 KiB L2
-        assert_eq!(read_u32(&reply.output, 48), Ok(0x2_0000)); // big page
-        assert_eq!(read_u32(&reply.output, 52), Ok(0x2_0000)); // compression page
+        assert_eq!(read_u32(&reply.output, 56), Ok(0x2_0000)); // big page
+        assert_eq!(read_u32(&reply.output, 60), Ok(0x2_0000)); // compression page
         assert_eq!(read_u32(&reply.output, 88), Ok(0x902D)); // 2D class
         assert_eq!(read_u32(&reply.output, 92), Ok(0xB197)); // 3D class
         assert_eq!(read_u64(&reply.output, 160), Ok(0x6230326D67)); // "gm20b"
@@ -3659,6 +3659,18 @@ mod transfer_memory_initialization_tests {
             manager.ctrl_user_event_state(ctrl_fd, 0),
             None,
             "zero-timeout polling must not allocate a query event",
+        );
+
+        let event_id = 11u32;
+        let registration = event_id.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                ctrl_fd,
+                NVHOST_IOCTL_CTRL_EVENT_REGISTER,
+                &registration,
+                &mut memory_api,
+            ).result,
+            NvResultCode::Success,
         );
 
         let mut wait = [0u8; 16];
