@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# Keep only the newest validation run for this branch. Both push and PR events
+# target the same ref, so superseded test matrices do not occupy runner slots.
+concurrency:
+  group: rust-only-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust-only-host:
     name: Rust beta host source audit and formatting
