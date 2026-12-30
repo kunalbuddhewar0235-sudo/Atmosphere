@@ -1,14 +1,10 @@
-//! Rust-owned emulator runtime foundation.
+//! Rust-only emulator runtime core.
 //!
-//! Guest virtual memory, executable loading, and the first AArch64 interpreter
-//! are Rust modules with no native implementation bridge. Remaining application
-//! and upstream native components are migration work, not part of this crate's
-//! completed Rust surface.
-//! Rust support core for the existing Android/C++ graphics runtime.
-//!
-//! This crate owns bounded policies and data structures migrated from the
-//! native runtime. Vulkan handles and remaining upstream compatibility
-//! boundaries stay in their existing owners until migrated deliberately.
+//! This crate owns guest memory, package and executable loading, Horizon
+//! process/IPC services, AArch64 execution, Maxwell command and shader
+//! translation, Vulkan memory management, and graphics execution foundations.
+//! The application consumes it as a Rust library; it does not require a
+//! Kotlin, Java, C++, JNI, or project-owned native-language bridge.
 
 pub mod graphics_batch;
 pub mod memory;
