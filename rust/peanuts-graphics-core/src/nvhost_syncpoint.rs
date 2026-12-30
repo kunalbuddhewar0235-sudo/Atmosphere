@@ -439,6 +439,55 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_tail_fence_rewinds_max_to_remaining_pending_value() {
+        let mut table = NvHostSyncpointTable::new();
+        let first = table.reserve_increment(3, 10).unwrap();
+        let second = table.reserve_increment(3, 11).unwrap();
+        assert_eq!((first.value, second.value), (1, 2));
+        assert_eq!(table.cancel_submission(11), Ok(1));
+        assert_eq!(table.read_max(3), Ok(1));
+        assert_eq!(table.read_min(3), Ok(0));
+        assert_eq!(table.complete_submission(10), Ok(vec![first]));
+        assert_eq!((table.read_min(3), table.read_max(3)), (Ok(1), Ok(1)));
+        assert!(!table.is_reached(NvHostFence { id: 3, value: 2 }).unwrap());
+    }
+
+    #[test]
+    fn cancelling_middle_fence_closes_gap_when_earlier_fence_completes() {
+        let mut table = NvHostSyncpointTable::new();
+        let first = table.reserve_increment(4, 20).unwrap();
+        let middle = table.reserve_increment(4, 21).unwrap();
+        let last = table.reserve_increment(4, 22).unwrap();
+        assert_eq!(table.cancel_submission(21), Ok(1));
+        assert_eq!(table.read_max(4), Ok(last.value));
+        assert_eq!(table.complete_submission(20), Ok(vec![first]));
+        assert_eq!(table.read_min(4), Ok(middle.value));
+        assert_eq!(table.read_max(4), Ok(last.value));
+        assert_eq!(table.complete_submission(22), Ok(vec![last]));
+        assert_eq!((table.read_min(4), table.read_max(4)), (Ok(last.value), Ok(last.value)));
+    }
+
+    #[test]
+    fn cancelling_gap_preserves_a_later_fence_that_completed_out_of_order() {
+        let mut table = NvHostSyncpointTable::new();
+        let first = table.reserve_increment(5, 30).unwrap();
+        let middle = table.reserve_increment(5, 31).unwrap();
+        let last = table.reserve_increment(5, 32).unwrap();
+
+        assert_eq!(table.complete_submission(32), Ok(vec![last]));
+        assert_eq!(table.read_min(5), Ok(0));
+        assert_eq!(table.complete_submission(30), Ok(vec![first]));
+        assert_eq!(table.read_min(5), Ok(first.value));
+
+        // Cancelling the remaining middle gap must advance through the
+        // already-completed later fence instead of rewinding max to min.
+        assert_eq!(table.cancel_submission(31), Ok(1));
+        assert_eq!((table.read_min(5), table.read_max(5)), (Ok(last.value), Ok(last.value)));
+        assert!(table.is_reached(last).unwrap());
+        assert_eq!(table.pending_count(), 0);
+    }
+
+    #[test]
     fn zero_timeout_wait_distinguishes_pending_gpu_work_from_missing_producer() {
         let mut table = NvHostSyncpointTable::new();
         assert_eq!(table.poll_wait_zero_timeout(0, 1), Err(NvHostSyncpointError::Timeout));
