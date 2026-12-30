@@ -509,18 +509,26 @@ struct PendingIpcWake {
 }
 
 struct SmServiceRegistry {
-    entries: [Option<SmRegisteredService>; MAXIMUM_REGISTERED_SERVICES],
-    connections: [Option<SmServiceConnection>; MAXIMUM_REGISTERED_CONNECTIONS],
-    messages: [Option<SmServiceMessage>; MAXIMUM_PENDING_IPC_MESSAGES],
+    // These bounded tables live on the heap: the message ledger contains
+    // fixed-size HIPC buffers and is too large for Android thread stacks.
+    entries: Vec<Option<SmRegisteredService>>,
+    connections: Vec<Option<SmServiceConnection>>,
+    messages: Vec<Option<SmServiceMessage>>,
     next_message_sequence: u64,
 }
 
 impl Default for SmServiceRegistry {
     fn default() -> Self {
+        let mut entries = Vec::new();
+        entries.resize_with(MAXIMUM_REGISTERED_SERVICES, || None);
+        let mut connections = Vec::new();
+        connections.resize_with(MAXIMUM_REGISTERED_CONNECTIONS, || None);
+        let mut messages = Vec::new();
+        messages.resize_with(MAXIMUM_PENDING_IPC_MESSAGES, || None);
         Self {
-            entries: [None; MAXIMUM_REGISTERED_SERVICES],
-            connections: [None; MAXIMUM_REGISTERED_CONNECTIONS],
-            messages: std::array::from_fn(|_| None),
+            entries,
+            connections,
+            messages,
             next_message_sequence: 1,
         }
     }
@@ -701,7 +709,7 @@ fn allocate_sm_service_connection_id() -> Option<u64> {
 /// A copied service-port handle is valid only while its SM registration remains
 /// live. UnregisterService and owner teardown revoke all imported aliases.
 fn sm_service_port_is_live_in_entries(
-    entries: &[Option<SmRegisteredService>; MAXIMUM_REGISTERED_SERVICES],
+    entries: &[Option<SmRegisteredService>],
     port_object_id: u64,
 ) -> bool {
     port_object_id != 0
