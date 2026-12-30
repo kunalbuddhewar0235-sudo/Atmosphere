@@ -328,12 +328,18 @@ pub fn dispatch_sm53_fadd_once(
             .map_err(|error| format!("compute command-buffer end: {error:?}"))?;
     }
 
+    let mut resource_ids = Vec::new();
+    resource_ids.try_reserve_exact(3)
+        .map_err(|_| "compute submission resource-list allocation failed".to_owned())?;
+    resource_ids.extend_from_slice(&[
+        gprs.resource_id, predicates.resource_id, constant_buffers.resource_id,
+    ]);
     let submission = PreparedGpuSubmission {
         serial: SUBMISSION_SERIAL,
         frame_sequence: 1,
         kind: GpuWorkKind::Dispatch,
         command_count: 1,
-        resource_ids: vec![gprs.resource_id, predicates.resource_id, constant_buffers.resource_id],
+        resource_ids,
     };
     manager
         .prepare_submission(&submission, &[gprs.resource_id])
