@@ -422,17 +422,27 @@ fn settle_native_gpu_submission(
     if !submitted && retry_unsubmitted {
         return;
     }
+    let pending_session_handle = active.pending_gpu_memory_session_handle;
     let Some(serial) = active.pending_gpu_memory_submission_serial.take() else {
         active.pending_gpu_memory_session_handle = None;
         return;
     };
-    active.pending_gpu_memory_session_handle = None;
     let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
         eprintln!("Native GPU manager disappeared with a prepared submission {serial}");
-        active.in_flight_gpu_memory_submission_serial = Some(serial);
+        if submitted {
+            active.pending_gpu_memory_session_handle = None;
+            active.in_flight_gpu_memory_submission_serial = Some(serial);
+        } else {
+            // This serial was prepared but never submitted. Keep it in the
+            // pending slot so reconciliation/teardown retries cancellation;
+            // it must never be mistaken for committed in-flight GPU work.
+            active.pending_gpu_memory_submission_serial = Some(serial);
+            active.pending_gpu_memory_session_handle = pending_session_handle;
+        }
         return;
     };
     if submitted {
+        active.pending_gpu_memory_session_handle = None;
         match manager.commit_submission(serial) {
             Ok(()) => {
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
@@ -443,9 +453,17 @@ fn settle_native_gpu_submission(
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
             }
         }
-    } else if let Err(error) = manager.cancel_submission(serial) {
-        eprintln!("Unsubmitted native GPU submission {serial} cancellation failed: {error:?}");
-        active.in_flight_gpu_memory_submission_serial = Some(serial);
+    } else {
+        match manager.cancel_submission(serial) {
+            Ok(_) => {
+                active.pending_gpu_memory_session_handle = None;
+            }
+            Err(error) => {
+                eprintln!("Unsubmitted native GPU submission {serial} cancellation failed: {error:?}");
+                active.pending_gpu_memory_submission_serial = Some(serial);
+                active.pending_gpu_memory_session_handle = pending_session_handle;
+            }
+        }
     }
 }
 
@@ -539,12 +557,21 @@ fn finish_active_frame(
             }
         }
     }
-    if let Some(serial) = active.pending_gpu_memory_submission_serial.take() {
-        active.pending_gpu_memory_session_handle = None;
+    if let Some(serial) = active.pending_gpu_memory_submission_serial {
         if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-            if let Err(error) = manager.cancel_submission(serial) {
-                eprintln!("Queued native GPU submission {serial} shutdown cancellation failed: {error:?}");
+            match manager.cancel_submission(serial) {
+                Ok(_) => {
+                    active.pending_gpu_memory_submission_serial = None;
+                    active.pending_gpu_memory_session_handle = None;
+                }
+                Err(error) => {
+                    // Keep the prepared serial visible to the session
+                    // reconciler; never drop the only cancellation retry handle.
+                    eprintln!("Queued native GPU submission {serial} shutdown cancellation failed: {error:?}");
+                }
             }
+        } else {
+            eprintln!("Native GPU manager disappeared before queued submission {serial} was cancelled");
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
