@@ -238,6 +238,24 @@ pub const fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
     }
 }
 
+/// Compute the actual mapped VkDeviceMemory requirement, not just the logical
+/// VkBuffer capacity. Driver padding and non-coherent atom alignment must remain
+/// inside the same staging-memory budget.
+fn checked_staging_allocation_size(
+    requirements_size: u64,
+    buffer_capacity: u64,
+    atom_size: u64,
+) -> Result<u64, VulkanGraphicsExecutorError> {
+    let allocation_size = align_up_u64(
+        requirements_size.max(buffer_capacity),
+        atom_size,
+    ).ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+    if allocation_size > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
+        return Err(VulkanGraphicsExecutorError::UploadBudgetExceeded);
+    }
+    Ok(allocation_size)
+}
+
 pub fn map_backend_topology_to_vk(
     topology: BackendTopology,
     supports_triangle_fan: bool,
@@ -1059,11 +1077,15 @@ impl StagingUploadBuffer {
             unsafe { device.destroy_buffer(buffer, None); }
             return Err(VulkanGraphicsExecutorError::NoHostVisibleMemoryType);
         };
-        let alloc_size = align_up_u64(requirements.size.max(capacity), atom)
-            .ok_or_else(|| {
+        let alloc_size = match checked_staging_allocation_size(
+            requirements.size, capacity, atom,
+        ) {
+            Ok(size) => size,
+            Err(error) => {
                 unsafe { device.destroy_buffer(buffer, None); }
-                VulkanGraphicsExecutorError::ArithmeticOverflow
-            })?;
+                return Err(error);
+            }
+        };
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(alloc_size)
             .memory_type_index(memory_type_index);
@@ -1729,6 +1751,38 @@ mod tests {
             Err(VulkanGraphicsPlanError::UnsupportedVertexFormat(
                 BackendVertexFormat::Unsupported
             ))
+        );
+    }
+
+    #[test]
+    fn staging_memory_budget_covers_driver_requirements_and_atom_padding() {
+        assert_eq!(
+            checked_staging_allocation_size(1024, 1024, 256),
+            Ok(1024),
+        );
+        assert_eq!(
+            checked_staging_allocation_size(1025, 1024, 256),
+            Ok(1280),
+        );
+        assert_eq!(
+            checked_staging_allocation_size(
+                MAX_GRAPHICS_DRAW_UPLOAD_BYTES + 1,
+                MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
+                256,
+            ),
+            Err(VulkanGraphicsExecutorError::UploadBudgetExceeded),
+        );
+        assert_eq!(
+            checked_staging_allocation_size(
+                MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 128,
+                MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 128,
+                256,
+            ),
+            Err(VulkanGraphicsExecutorError::UploadBudgetExceeded),
+        );
+        assert_eq!(
+            checked_staging_allocation_size(1, 1, 0),
+            Err(VulkanGraphicsExecutorError::ArithmeticOverflow),
         );
     }
 
