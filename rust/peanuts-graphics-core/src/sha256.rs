@@ -66,8 +66,9 @@ impl Sha256 {
         }
 
         while input.len() >= 64 {
-            let block: &[u8; 64] = input[..64].try_into().expect("64-byte block");
-            self.compress(block);
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&input[..64]);
+            self.compress(&block);
             input = &input[64..];
         }
 
@@ -105,7 +106,9 @@ impl Sha256 {
     fn compress(&mut self, block: &[u8; 64]) {
         let mut schedule = [0u32; 64];
         for (index, chunk) in block.chunks_exact(4).enumerate() {
-            schedule[index] = u32::from_be_bytes(chunk.try_into().expect("four-byte word"));
+            schedule[index] = u32::from_be_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3],
+            ]);
         }
         for index in 16..64 {
             let x = schedule[index - 15];
