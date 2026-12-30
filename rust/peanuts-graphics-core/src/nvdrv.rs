@@ -1528,6 +1528,7 @@ impl NvHostGpuDevice {
                     NvHostSyncpointError::Busy => NvDrvError::Busy,
                     NvHostSyncpointError::Timeout => NvDrvError::Timeout,
                     NvHostSyncpointError::SubmissionNotFound => NvDrvError::InvalidState,
+                    NvHostSyncpointError::AllocationFailure => NvDrvError::AllocationFailure,
                 })?;
             write_u32(&mut output, 16, fence.id)?;
             write_u32(&mut output, 20, fence.value)?;
@@ -2617,19 +2618,33 @@ impl NvDrvManager {
 
     /// Advance syncpoints only after the downstream Vulkan executor finishes
     /// executing the work associated with `submission_id`.
+    fn complete_gpu_submission_with(
+        &mut self,
+        submission_id: u64,
+        complete: impl FnOnce(
+            &mut NvHostSyncpointTable,
+            u64,
+        ) -> Result<Vec<NvHostFence>, NvHostSyncpointError>,
+    ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
+        let completed = match complete(&mut self.syncpoints, submission_id) {
+            Ok(fences) => fences,
+            // Unfenced submissions have no syncpoint increment to retire.
+            Err(NvHostSyncpointError::SubmissionNotFound) => Vec::new(),
+            // Keep the pending submission ID so a failed completion can retry.
+            Err(err) => return Err(err),
+        };
+        self.pending_submissions.retain(|&id| id != submission_id);
+        self.refresh_ctrl_user_events();
+        Ok(completed)
+    }
+
     pub fn complete_gpu_submission(
         &mut self,
         submission_id: u64,
     ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
-        self.pending_submissions.retain(|&id| id != submission_id);
-        let completed = match self.syncpoints.complete_submission(submission_id) {
-            Ok(fences) => fences,
-            // Unfenced submissions have no syncpoint increment to retire.
-            Err(NvHostSyncpointError::SubmissionNotFound) => Vec::new(),
-            Err(err) => return Err(err),
-        };
-        self.refresh_ctrl_user_events();
-        Ok(completed)
+        self.complete_gpu_submission_with(submission_id, |syncpoints, id| {
+            syncpoints.complete_submission(id)
+        })
     }
 
     pub fn fail_gpu_submission(&mut self, submission_id: u64) -> usize {
@@ -2792,6 +2807,17 @@ mod transfer_memory_initialization_tests {
             -> Result<MaxwellCommandProcessorReport, NvDrvError> {
             Ok(MaxwellCommandProcessorReport::default())
         }
+    }
+
+    #[test]
+    fn failed_syncpoint_completion_keeps_submission_id_retryable() {
+        let mut manager = NvDrvManager::new();
+        manager.pending_submissions.push(41);
+        let result = manager.complete_gpu_submission_with(41, |_syncpoints, _id| {
+            Err(NvHostSyncpointError::AllocationFailure)
+        });
+        assert_eq!(result, Err(NvHostSyncpointError::AllocationFailure));
+        assert_eq!(manager.pending_submissions, vec![41]);
     }
 
     #[test]
