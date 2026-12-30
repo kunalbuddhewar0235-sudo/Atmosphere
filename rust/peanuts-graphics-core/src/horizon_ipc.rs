@@ -3582,6 +3582,13 @@ impl GuestIpcRuntime {
             process, message_buffer_address,
         ) {
             Ok(pointer_buffer) => pointer_buffer,
+            // With no reply target, TLS is not necessarily a prepared
+            // response yet (for example, the first wait on a service port).
+            // An unparseable/empty TLS buffer therefore means there is no
+            // receive-side PointerData buffer configured. If a request later
+            // carries PointerData, try_receive_registered_request still
+            // rejects it unless a valid buffer was supplied.
+            Err(GuestSyncSvcResult::InvalidState) if reply_target == 0 => None,
             Err(error) => {
                 context.x[0] = error as u32 as u64;
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
@@ -8622,7 +8629,10 @@ fn decode_server_pointer_buffer(
 ) -> Result<Option<(u64, usize)>, GuestSyncSvcResult> {
     let parsed = parse_hipc_request(tls_address, bytes)
         .ok_or(GuestSyncSvcResult::InvalidState)?;
-    if parsed.pointer_count == 0 && parsed.receive_static_count == 0 {
+    // A ReceiveList may be present in a reply even when there are no
+    // PointerData descriptors. It carries no pointer payload in that case,
+    // so do not require a ReceiveListData backing buffer.
+    if parsed.pointer_count == 0 {
         return Ok(None);
     }
     match parsed.receive_static_mode {
