@@ -311,7 +311,8 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             .descriptor_set_layout();
         let layouts = vec![layout; SLOT_COUNT];
         let set_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(self.descriptor_pool.expect("descriptor pool created"))
+            .descriptor_pool(self.descriptor_pool
+                .ok_or_else(|| "persistent descriptor pool missing after successful creation".to_owned())?)
             .set_layouts(&layouts);
         let descriptor_sets = unsafe {
             self.device
@@ -349,7 +350,8 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
                 .map_err(|error| format!("persistent command-pool creation: {error:?}"))?
         });
         let command_allocate_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.command_pool.expect("command pool created"))
+            .command_pool(self.command_pool
+                .ok_or_else(|| "persistent command pool missing after successful creation".to_owned())?)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(SLOT_COUNT as u32);
         let command_buffers = unsafe {
