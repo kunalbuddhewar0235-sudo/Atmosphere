@@ -77,6 +77,7 @@ pub const fn syncpoint_value_reached(current: u32, threshold: u32) -> bool {
 pub struct NvHostSyncpointTable {
     slots: [SyncpointSlot; MAX_NVHOST_SYNCPOINTS],
     pending: Vec<PendingSyncpointFence>,
+    completed_out_of_order: Vec<NvHostFence>,
     next_submission_id: u64,
 }
 
@@ -91,6 +92,7 @@ impl NvHostSyncpointTable {
         Self {
             slots: [SyncpointSlot::default(); MAX_NVHOST_SYNCPOINTS],
             pending: Vec::new(),
+            completed_out_of_order: Vec::new(),
             next_submission_id: 1,
         }
     }
@@ -142,6 +144,8 @@ impl NvHostSyncpointTable {
         }
         let has_pending_producer = self.pending.iter().any(|entry| {
             entry.fence.id == id && syncpoint_value_reached(entry.fence.value, threshold)
+        }) || self.completed_out_of_order.iter().any(|fence| {
+            fence.id == id && syncpoint_value_reached(fence.value, threshold)
         });
         if has_pending_producer {
             Err(NvHostSyncpointError::Busy)
@@ -163,7 +167,8 @@ impl NvHostSyncpointTable {
     }
 
     pub fn can_reserve_increment(&self) -> bool {
-        self.pending.len() < MAX_PENDING_SYNCPOINT_FENCES
+        self.pending.len().saturating_add(self.completed_out_of_order.len())
+            < MAX_PENDING_SYNCPOINT_FENCES
     }
 
     /// Reserve one future syncpoint increment for a queued GPU submission.
@@ -175,11 +180,13 @@ impl NvHostSyncpointTable {
         submission_id: u64,
     ) -> Result<NvHostFence, NvHostSyncpointError> {
         let index = Self::validate_id(id)?;
-        if self.pending.len() >= MAX_PENDING_SYNCPOINT_FENCES
-            || self.pending.try_reserve(1).is_err()
+        if self.pending.len().saturating_add(self.completed_out_of_order.len())
+            >= MAX_PENDING_SYNCPOINT_FENCES
         {
             return Err(NvHostSyncpointError::LimitExceeded);
         }
+        self.pending.try_reserve(1)
+            .map_err(|_| NvHostSyncpointError::AllocationFailure)?;
         let next_max = self.slots[index].max_value.wrapping_add(1);
         self.slots[index].max_value = next_max;
         let fence = NvHostFence {
@@ -198,7 +205,9 @@ impl NvHostSyncpointTable {
     /// this syncpoint so CPU increments cannot falsely retire in-flight GPU work.
     pub fn increment_cpu(&mut self, id: u32) -> Result<u32, NvHostSyncpointError> {
         let index = Self::validate_id(id)?;
-        if self.pending.iter().any(|entry| entry.fence.id == id) {
+        if self.pending.iter().any(|entry| entry.fence.id == id)
+            || self.completed_out_of_order.iter().any(|fence| fence.id == id)
+        {
             return Err(NvHostSyncpointError::Busy);
         }
         let next = self.slots[index].max_value.wrapping_add(1);
@@ -213,13 +222,15 @@ impl NvHostSyncpointTable {
         &mut self,
         submission_id: u64,
     ) -> Result<Vec<NvHostFence>, NvHostSyncpointError> {
-        // Reserve both outputs before draining the live ledger. OOM must
-        // leave the exact pending-fence state intact so completion can retry.
+        // Reserve every output/ledger slot before draining. An allocation
+        // failure must leave the exact pending state intact so completion retries.
         let mut completed = Vec::new();
         completed.try_reserve_exact(self.pending.len())
             .map_err(|_| NvHostSyncpointError::AllocationFailure)?;
         let mut remaining = Vec::new();
         remaining.try_reserve_exact(self.pending.len())
+            .map_err(|_| NvHostSyncpointError::AllocationFailure)?;
+        self.completed_out_of_order.try_reserve(self.pending.len())
             .map_err(|_| NvHostSyncpointError::AllocationFailure)?;
         let mut affected_ids = [false; MAX_NVHOST_SYNCPOINTS];
         let mut matched = false;
@@ -229,6 +240,7 @@ impl NvHostSyncpointTable {
                 matched = true;
                 affected_ids[entry.fence.id as usize] = true;
                 completed.push(entry.fence);
+                self.completed_out_of_order.push(entry.fence);
             } else {
                 remaining.push(entry);
             }
@@ -238,52 +250,109 @@ impl NvHostSyncpointTable {
             return Err(NvHostSyncpointError::SubmissionNotFound);
         }
 
-        // Advance each affected syncpoint up to the value just before its
-        // oldest still-pending increment, or to max_value if none remain.
         for (index, &affected) in affected_ids.iter().enumerate() {
-            if !affected {
-                continue;
+            if affected {
+                self.advance_contiguous(index);
+                self.recompute_max(index);
             }
-            let syncpt_id = index as u32;
-            let oldest_pending = self
-                .pending
-                .iter()
-                .find(|entry| entry.fence.id == syncpt_id)
-                .map(|entry| entry.fence.value.wrapping_sub(1));
-            self.slots[index].min_value = oldest_pending.unwrap_or(self.slots[index].max_value);
         }
         Ok(completed)
     }
 
-    /// Drop pending fences for a failed/cancelled submission without advancing
-    /// `min_value`. Rewinds `max_value` only when removing the tail entry.
-    pub fn cancel_submission(&mut self, submission_id: u64) -> usize {
-        let before = self.pending.len();
+    /// Cancel one submission. A cancelled middle increment is retained as a
+    /// completed gap so the contiguous watermark can pass it after earlier
+    /// work completes. A cancelled tail is removed and rewinds max_value.
+    pub fn cancel_submission(
+        &mut self,
+        submission_id: u64,
+    ) -> Result<usize, NvHostSyncpointError> {
+        let cancelled_count = self.pending.iter()
+            .filter(|entry| entry.submission_id == submission_id)
+            .count();
+        if cancelled_count == 0 {
+            return Ok(0);
+        }
+
+        // Reserve both the local cancellation list and every possible gap
+        // marker before mutating the pending ledger.
+        let mut cancelled = Vec::new();
+        cancelled.try_reserve_exact(cancelled_count)
+            .map_err(|_| NvHostSyncpointError::AllocationFailure)?;
+        self.completed_out_of_order.try_reserve(cancelled_count)
+            .map_err(|_| NvHostSyncpointError::AllocationFailure)?;
+
         let mut affected_ids = [false; MAX_NVHOST_SYNCPOINTS];
         self.pending.retain(|entry| {
             if entry.submission_id == submission_id {
                 affected_ids[entry.fence.id as usize] = true;
+                cancelled.push(entry.fence);
                 false
             } else {
                 true
             }
         });
-        for (index, &affected) in affected_ids.iter().enumerate() {
-            if !affected {
-                continue;
+
+        for fence in cancelled {
+            let index = fence.id as usize;
+            let minimum = self.slots[index].min_value;
+            let distance = fence.value.wrapping_sub(minimum);
+            let has_later_pending = self.pending.iter().any(|entry| {
+                entry.fence.id == fence.id
+                    && entry.fence.value.wrapping_sub(minimum) > distance
+                    && entry.fence.value.wrapping_sub(minimum) < 0x8000_0000
+            });
+            let has_later_completed = self.completed_out_of_order.iter().any(|other| {
+                other.id == fence.id
+                    && other.value.wrapping_sub(minimum) > distance
+                    && other.value.wrapping_sub(minimum) < 0x8000_0000
+            });
+            if has_later_pending || has_later_completed {
+                self.completed_out_of_order.push(fence);
             }
-            let syncpt_id = index as u32;
-            // max_value represents the newest still-live increment. If a
-            // submission cancelled the tail while older work remains, rewind
-            // to that older fence rather than leaving a ghost threshold that
-            // would be reported reached when the older fence completes.
-            let latest_pending = self.pending.iter().rev()
-                .find(|entry| entry.fence.id == syncpt_id)
-                .map(|entry| entry.fence.value);
-            self.slots[index].max_value =
-                latest_pending.unwrap_or(self.slots[index].min_value);
         }
-        before - self.pending.len()
+
+        for (index, &affected) in affected_ids.iter().enumerate() {
+            if affected {
+                self.advance_contiguous(index);
+                self.recompute_max(index);
+            }
+        }
+        Ok(cancelled_count)
+    }
+
+    fn advance_contiguous(&mut self, index: usize) {
+        let syncpoint_id = index as u32;
+        loop {
+            let next = self.slots[index].min_value.wrapping_add(1);
+            let Some(position) = self.completed_out_of_order.iter()
+                .position(|fence| fence.id == syncpoint_id && fence.value == next)
+            else {
+                break;
+            };
+            self.completed_out_of_order.swap_remove(position);
+            self.slots[index].min_value = next;
+        }
+    }
+
+    fn recompute_max(&mut self, index: usize) {
+        let syncpoint_id = index as u32;
+        let minimum = self.slots[index].min_value;
+        let mut latest_value = minimum;
+        let mut latest_distance = 0u32;
+        for value in self.pending.iter()
+            .filter(|entry| entry.fence.id == syncpoint_id)
+            .map(|entry| entry.fence.value)
+            .chain(self.completed_out_of_order.iter()
+                .filter(|fence| fence.id == syncpoint_id)
+                .map(|fence| fence.value))
+        {
+            let distance = value.wrapping_sub(minimum);
+            if distance > latest_distance && distance < 0x8000_0000 {
+                latest_distance = distance;
+                latest_value = value;
+            }
+        }
+        self.slots[index].max_value = latest_value;
     }
 
     pub fn pending_count(&self) -> usize {
@@ -305,6 +374,7 @@ impl NvHostSyncpointTable {
     pub fn clear(&mut self) {
         self.slots = [SyncpointSlot::default(); MAX_NVHOST_SYNCPOINTS];
         self.pending.clear();
+        self.completed_out_of_order.clear();
         self.next_submission_id = 1;
     }
 }
