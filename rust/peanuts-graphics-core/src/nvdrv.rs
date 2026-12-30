@@ -3081,8 +3081,8 @@ mod transfer_memory_initialization_tests {
         assert_eq!(read_u64(&reply.output, 32), Ok(0x40000)); // 256 KiB L2
         assert_eq!(read_u32(&reply.output, 56), Ok(0x2_0000)); // big page
         assert_eq!(read_u32(&reply.output, 60), Ok(0x2_0000)); // compression page
-        assert_eq!(read_u32(&reply.output, 88), Ok(0x902D)); // 2D class
-        assert_eq!(read_u32(&reply.output, 92), Ok(0xB197)); // 3D class
+        assert_eq!(read_u32(&reply.output, 104), Ok(0x902D)); // 2D class
+        assert_eq!(read_u32(&reply.output, 108), Ok(0xB197)); // 3D class
         assert_eq!(read_u64(&reply.output, 160), Ok(0x6230326D67)); // "gm20b"
 
         let mut null_compatibility_pointer = characteristics.clone();
@@ -3700,16 +3700,20 @@ mod transfer_memory_initialization_tests {
         assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 11), Some(false));
 
         manager.syncpoints.reserve_increment(3, 0x501).unwrap();
-        manager.syncpoints.reserve_increment(4, 0x502).unwrap();
+        manager.syncpoints.reserve_increment(3, 0x502).unwrap();
+        manager.syncpoints.reserve_increment(4, 0x503).unwrap();
         assert_eq!(manager.syncpoint_read(3), Ok(0));
-        assert_eq!(manager.syncpoint_read_max(3), Ok(1));
+        assert_eq!(manager.syncpoint_read_max(3), Ok(2));
         assert_eq!(manager.complete_gpu_submission(0x501).unwrap(),
             vec![NvHostFence { id: 3, value: 1 }]);
         assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 11), Some(false));
         assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 0), Some(false));
         assert_eq!(manager.complete_gpu_submission(0x502).unwrap(),
-            vec![NvHostFence { id: 4, value: 1 }]);
+            vec![NvHostFence { id: 3, value: 2 }]);
         assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 11), Some(true));
+        assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 0), Some(false));
+        assert_eq!(manager.complete_gpu_submission(0x503).unwrap(),
+            vec![NvHostFence { id: 4, value: 1 }]);
         assert_eq!(manager.ctrl_user_event_state(ctrl_fd, 0), Some(true));
 
         let completed_event_id = 12u32;
