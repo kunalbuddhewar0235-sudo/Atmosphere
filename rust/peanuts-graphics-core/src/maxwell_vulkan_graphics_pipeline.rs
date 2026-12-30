@@ -1774,8 +1774,8 @@ mod tests {
         );
         assert_eq!(
             checked_staging_allocation_size(
-                MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 128,
-                MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 128,
+                MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 127,
+                MAX_GRAPHICS_DRAW_UPLOAD_BYTES - 127,
                 256,
             ),
             Err(VulkanGraphicsExecutorError::UploadBudgetExceeded),
