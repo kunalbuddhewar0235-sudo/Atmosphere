@@ -590,6 +590,15 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
                 "Peanuts live draw retirement backend error for session {session_handle}: {error}"
             );
         }
+        FrameRetireOutcome::CancellationError {
+            session_handle,
+            submission_count,
+            error,
+        } => {
+            eprintln!(
+                "Peanuts live draw cancellation failed for session {session_handle} ({submission_count} submissions retained for retry): {error}"
+            );
+        }
     }
 }
 
