@@ -89,17 +89,17 @@ impl DeviceShaderModuleCache {
         if words.is_empty() {
             return Err(VulkanShaderModuleError::InvalidSpirv(SpirvEmitError::InvalidHeader));
         }
-        let next_word_count = check_cache_capacity(
-            self.entries.len(),
-            self.cached_word_count,
-            words.len(),
-        )?;
         let digest = Self::digest_words(words);
         if let Some(entry) = self.entries.iter().find(|entry| {
             entry.digest == digest && entry.words.as_slice() == words
         }) {
             return Ok(entry.module.raw_handle());
         }
+        let next_word_count = check_cache_capacity(
+            self.entries.len(),
+            self.cached_word_count,
+            words.len(),
+        )?;
 
         // Reserve both host-side containers and copy the SPIR-V before
         // creating a Vulkan handle. Allocation failure therefore cannot leak
