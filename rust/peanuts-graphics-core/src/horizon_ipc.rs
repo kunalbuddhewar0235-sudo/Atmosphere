@@ -557,7 +557,7 @@ struct SmServiceSessionLease {
 
 impl Clone for SmServiceSessionLease {
     fn clone(&self) -> Self {
-        let incremented = self.references.fetch_update(
+        let incremented = self.references.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |current| current.checked_add(1).filter(|next| *next <= isize::MAX as usize),
@@ -624,7 +624,7 @@ fn create_sm_service_session_lease(
         let counts = references.get(&connection_id)?;
         Arc::clone(if server_side { &counts.server } else { &counts.client })
     };
-    counter.fetch_update(
+    counter.try_update(
         Ordering::AcqRel,
         Ordering::Acquire,
         |current| current.checked_add(1).filter(|next| *next <= isize::MAX as usize),
@@ -683,7 +683,7 @@ fn sm_service_registry_lock() -> MutexGuard<'static, SmServiceRegistry> {
 }
 
 fn allocate_sm_service_port_object_id() -> Option<u64> {
-    NEXT_SM_SERVICE_PORT_OBJECT_ID.fetch_update(
+    NEXT_SM_SERVICE_PORT_OBJECT_ID.try_update(
         Ordering::Relaxed,
         Ordering::Relaxed,
         |current| current.checked_add(1),
@@ -691,7 +691,7 @@ fn allocate_sm_service_port_object_id() -> Option<u64> {
 }
 
 fn allocate_sm_service_connection_id() -> Option<u64> {
-    NEXT_SM_SERVICE_CONNECTION_ID.fetch_update(
+    NEXT_SM_SERVICE_CONNECTION_ID.try_update(
         Ordering::Relaxed,
         Ordering::Relaxed,
         |current| current.checked_add(1),
