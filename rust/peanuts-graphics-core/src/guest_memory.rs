@@ -59,7 +59,7 @@ impl<T> FallibleShared<T> {
 impl<T> Clone for FallibleShared<T> {
     fn clone(&self) -> Self {
         // SAFETY: self owns a live reference; atomic count protects concurrent clones/drops.
-        let count = unsafe { self.pointer.as_ref().strong.fetch_update(
+        let count = unsafe { self.pointer.as_ref().strong.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |current| current.checked_add(1).filter(|next| *next <= isize::MAX as usize),
