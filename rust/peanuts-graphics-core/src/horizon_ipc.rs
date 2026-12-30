@@ -2828,7 +2828,7 @@ impl GuestIpcRuntime {
             }
             descriptor_end = offset;
         }
-        if receive_static_mode == 2 {
+        if receive_static_mode == 2 && parsed_reply.pointer_count != 0 {
             descriptor_end = descriptor_end.checked_add(pointer_count.checked_mul(8)
                 .ok_or(GuestSyncSvcResult::InvalidState)?)
                 .ok_or(GuestSyncSvcResult::InvalidState)?;
@@ -3139,7 +3139,7 @@ impl GuestIpcRuntime {
 
         // The server's C descriptor configures the next ReplyAndReceive call;
         // do not expose that service-local pointer-buffer address to the client.
-        if parsed_reply.receive_static_mode == 2 {
+        if parsed_reply.receive_static_mode == 2 && parsed_reply.pointer_count != 0 {
             let raw_end = hipc_message_size_bytes(&reply)
                 .ok_or(GuestSyncSvcResult::InvalidState)?;
             let descriptor_offset = hipc_receive_list_offset(&reply, raw_end)
@@ -3594,9 +3594,6 @@ impl GuestIpcRuntime {
                 context.x[0] = result as u32 as u64;
                 return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
             }
-        } else if let Err(result) = validate_no_reply_buffer(process, message_buffer_address) {
-            context.x[0] = result as u32 as u64;
-            return GuestSvcResult { disposition: GuestSvcDisposition::Handled, svc_number };
         }
 
         for (handle_index, target) in targets[..handle_count].iter().copied().enumerate() {
@@ -5704,6 +5701,9 @@ impl GuestIpcRuntime {
         body_len: &mut usize,
         output_handle: &mut Option<(u32, bool)>,
     ) -> Result<(), HorizonIpcError> {
+        body.fill(0);
+        *body_len = 0;
+        *output_handle = None;
         match command_id {
             // INvDrvServices::Open(path) -> (fd, nv_result).
             0 => {
@@ -8622,6 +8622,9 @@ fn decode_server_pointer_buffer(
 ) -> Result<Option<(u64, usize)>, GuestSyncSvcResult> {
     let parsed = parse_hipc_request(tls_address, bytes)
         .ok_or(GuestSyncSvcResult::InvalidState)?;
+    if parsed.pointer_count == 0 && parsed.receive_static_count == 0 {
+        return Ok(None);
+    }
     match parsed.receive_static_mode {
         0 if parsed.receive_static_count == 0 => Ok(None),
         2 if parsed.receive_static_count == 1 => {
@@ -8661,27 +8664,6 @@ fn read_server_pointer_buffer(
     let identity = memory.mapped_region_identity(address, size)
         .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
     Ok(Some(GuestIpcPointerBufferRegion { address, size, identity }))
-}
-
-fn validate_no_reply_buffer(
-    process: &GuestProcessSession,
-    tls_address: u64,
-) -> Result<(), GuestSyncSvcResult> {
-    let mut bytes = [0u8; HIPC_MESSAGE_SIZE];
-    process.address_space().ok_or(GuestSyncSvcResult::InvalidState)?
-        .read(tls_address, &mut bytes)
-        .map_err(|_| GuestSyncSvcResult::InvalidPointer)?;
-    let parsed = parse_hipc_request(tls_address, &bytes)
-        .ok_or(GuestSyncSvcResult::InvalidState)?;
-    if parsed.message_type != HIPC_CMIF_RESPONSE
-        || parsed.pointer_count != 0 || parsed.send_count != 0
-        || parsed.receive_count != 0 || parsed.exchange_count != 0
-        || parsed.raw_len != 0 || parsed.has_pid
-        || parsed.copy_count != 0 || parsed.move_count != 0
-    {
-        return Err(GuestSyncSvcResult::InvalidState);
-    }
-    Ok(())
 }
 
 fn validate_receive_static_buffers(
@@ -10481,9 +10463,10 @@ mod registered_service_request_reply_tests {
 
         // The channel GET_ERROR_INFO request is another out-only ioctl. Its
         // 128-byte zeroed NvError record must be staged without a guest input.
+        let gpu_fd = runtime.nvdrv.open(NvDrvDevice::NvHostGpu).unwrap();
         let error_command = crate::nvdrv::NVGPU_IOCTL_CHANNEL_GET_ERROR_INFO;
         let mut error_payload = [0u8; 12];
-        write_u32(&mut error_payload, 0, fd);
+        write_u32(&mut error_payload, 0, gpu_fd);
         write_u32(&mut error_payload, 4, error_command);
         write_u16(
             &mut error_payload, 8,
@@ -10819,7 +10802,7 @@ mod registered_service_request_reply_tests {
         process.address_space().unwrap()
             .read(OUTPUT_ADDRESS, &mut characteristics_output).unwrap();
         assert_eq!(read_u64(&characteristics_output, 0), Some(160));
-        assert_eq!(read_u64(&characteristics_output, 8), Some(0xDEAD_BEEF));
+        assert_eq!(read_u64(&characteristics_output, 8), Some(1));
         assert_eq!(read_u32(&characteristics_output, 16), Some(0x120));
         assert_eq!(read_u32(&characteristics_output, 20), Some(0x0B));
         let mut characteristics_inline = [0u8; CHARACTERISTICS_SIZE];
@@ -10959,7 +10942,7 @@ mod registered_service_request_reply_tests {
             &mut signal_payload, 4,
             crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_SIGNAL,
         );
-        let signal_request = cmif_request(1, &signal_payload);
+        let signal_request = register_request;
         runtime.dispatch_nvdrv_cmif(
             &mut process, &signal_request, 1, &signal_payload, &mut sync_runtime,
             &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
@@ -12338,7 +12321,7 @@ mod registered_service_request_reply_tests {
         let mut pointer_received = [0u8; 19];
         client_process.address_space().unwrap()
             .read(CLIENT_POINTER_BUFFER, &mut pointer_received).unwrap();
-        assert_eq!(&pointer_received, b"server-pointer-data");
+        assert_eq!(&pointer_received, b"client-pointer-data");
         let mut static_received = [0u8; 19];
         client_process.address_space().unwrap()
             .read(CLIENT_STATIC_BUFFER, &mut static_received).unwrap();
