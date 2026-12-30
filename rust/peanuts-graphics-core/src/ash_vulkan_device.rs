@@ -404,12 +404,16 @@ mod android {
                 .command_pool(command_pool)
                 .level(vk::CommandBufferLevel::PRIMARY)
                 .command_buffer_count(1);
-            let command_buffer = match unsafe { device.allocate_command_buffers(&allocate_info) } {
-                Ok(commands) => commands[0],
+            let command_buffers = match unsafe { device.allocate_command_buffers(&allocate_info) } {
+                Ok(commands) => commands,
                 Err(error) => {
                     unsafe { device.destroy_command_pool(command_pool, None); }
                     return Err(error);
                 }
+            };
+            let Some(command_buffer) = command_buffers.first().copied() else {
+                unsafe { device.destroy_command_pool(command_pool, None); }
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
             };
             let semaphore_info = vk::SemaphoreCreateInfo::default();
             let image_available = match unsafe { device.create_semaphore(&semaphore_info, None) } {
