@@ -707,7 +707,14 @@ impl LiveTitleDrawBackend for AndroidTitleSessionDrawBackend {
         session_handle: u64,
         submission_ids: &[u64],
     ) -> Result<(), Self::Error> {
-        fail_title_gpu_submissions(session_handle, submission_ids)
+        match fail_title_gpu_submissions(session_handle, submission_ids) {
+            // A missing session has already passed through successful
+            // stop_and_release, which destroys its guest submission state.
+            // Treat that terminal cleanup as an idempotent cancellation so a
+            // stale batch cannot block the next authenticated title.
+            Err(TitleDrawSessionError::SessionNotFound) => Ok(()),
+            result => result,
+        }
     }
 }
 
