@@ -1,7 +1,8 @@
 //! Generation-safe metadata registry for device-scoped Vulkan resources.
 //!
-//! This registry owns only resource identities and dependency metadata. Vulkan
-//! handles, shared_ptr leases, queue submissions and destruction stay in C++.
+//! This registry owns resource identities, dependency metadata, and GPU
+//! lifetime pins. Vulkan handles and backing allocations remain with the Rust
+//! Vulkan memory and execution backends.
 
 use std::alloc::{alloc, Layout};
 use std::collections::VecDeque;
@@ -225,6 +226,12 @@ impl ResourceRegistry {
         if record.gpu_mapping_pin_count != 0 || record.in_flight_pin_count != 0 {
             return STATUS_RESOURCE_PINNED;
         }
+        if state.active_resources == 0 {
+            // A live slot with a zero global count means registry bookkeeping
+            // is inconsistent. Fail closed instead of silently saturating the
+            // count and publishing a partially retired graph.
+            return STATUS_STALE_ID;
+        }
         // Validate every outgoing edge before mutating the graph. No temporary
         // allocation is needed: the immutable dependency list remains in the
         // record until the validation pass completes.
@@ -248,7 +255,7 @@ impl ResourceRegistry {
                 .expect("dependency remains registered under the registry lock")
                 .dependent_count -= 1;
         }
-        state.active_resources = state.active_resources.saturating_sub(1);
+        state.active_resources -= 1;
 
         // Never wrap a generation. A slot at u32::MAX is retired permanently.
         if state.slots[index].generation != u32::MAX {
