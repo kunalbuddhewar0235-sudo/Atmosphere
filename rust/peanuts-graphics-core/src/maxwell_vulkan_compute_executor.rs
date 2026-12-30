@@ -205,7 +205,8 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
                     .min(total_words.max(1));
                 let words_per_chunk = (total_words + workers - 1) / workers;
                 std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(workers);
+                    let mut handles = Vec::new();
+                    handles.try_reserve_exact(workers).map_err(|_| -3)?;
                     for (chunk_index, chunk) in mapped
                         .chunks_mut(words_per_chunk * core::mem::size_of::<u32>())
                         .enumerate()
@@ -600,12 +601,18 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             (slot.gprs, slot.predicates, slot.command_buffer, slot.fence)
         };
         let constant_buffers = self.slots[slot_index].constant_buffers;
+        let mut resource_ids = Vec::new();
+        resource_ids.try_reserve_exact(3)
+            .map_err(|_| "persistent submission resource-list allocation failed".to_owned())?;
+        resource_ids.extend_from_slice(&[
+            gprs.resource_id, predicates.resource_id, constant_buffers.resource_id,
+        ]);
         let submission = PreparedGpuSubmission {
             serial,
             frame_sequence: serial,
             kind: GpuWorkKind::Dispatch,
             command_count: 1,
-            resource_ids: vec![gprs.resource_id, predicates.resource_id, constant_buffers.resource_id],
+            resource_ids,
         };
         let manager = self.manager.as_ref()
             .ok_or_else(|| "persistent manager is unavailable during submit".to_owned())?;
