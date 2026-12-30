@@ -47,6 +47,8 @@ jobs:
           test -f rust-toolchain.toml
       - name: Format Rust workspace in the isolated CI checkout
         run: cargo fmt --all
+      - name: Clippy production graphics-core code
+        run: cargo clippy --locked --package peanuts-graphics-core --lib -- -D warnings -D clippy::unwrap_used
 
   rust-package-tests:
     name: Rust tests (${{ matrix.package }})
