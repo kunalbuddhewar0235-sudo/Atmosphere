@@ -127,6 +127,28 @@ impl NvHostSyncpointTable {
         }
     }
 
+    /// Non-blocking zero-timeout wait. Distinguish a threshold that is
+    /// currently owned by an in-flight GPU fence (Busy) from a threshold
+    /// for which this runtime has no pending producer (Timeout).
+    pub fn poll_wait_zero_timeout(
+        &self,
+        id: u32,
+        threshold: u32,
+    ) -> Result<u32, NvHostSyncpointError> {
+        let current = self.read_min(id)?;
+        if syncpoint_value_reached(current, threshold) {
+            return Ok(current);
+        }
+        let has_pending_producer = self.pending.iter().any(|entry| {
+            entry.fence.id == id && syncpoint_value_reached(entry.fence.value, threshold)
+        });
+        if has_pending_producer {
+            Err(NvHostSyncpointError::Busy)
+        } else {
+            Err(NvHostSyncpointError::Timeout)
+        }
+    }
+
     pub fn can_allocate_submission_id(&self) -> bool {
         self.next_submission_id.checked_add(1).is_some()
     }
@@ -298,6 +320,17 @@ pub const fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_timeout_wait_distinguishes_pending_gpu_work_from_missing_producer() {
+        let mut table = NvHostSyncpointTable::new();
+        assert_eq!(table.poll_wait_zero_timeout(0, 1), Err(NvHostSyncpointError::Timeout));
+        let submission = table.allocate_submission_id().unwrap();
+        let fence = table.reserve_increment(0, submission).unwrap();
+        assert_eq!(table.poll_wait_zero_timeout(0, fence.value), Err(NvHostSyncpointError::Busy));
+        table.complete_submission(submission).unwrap();
+        assert_eq!(table.poll_wait_zero_timeout(0, fence.value), Ok(fence.value));
+    }
 
     #[test]
     fn reserving_increment_does_not_fabricate_completion() {
