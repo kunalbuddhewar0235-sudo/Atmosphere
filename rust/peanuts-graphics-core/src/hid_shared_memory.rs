@@ -403,7 +403,8 @@ impl HidSharedMemory {
         for &base in &self.mapped_bases[..self.mapped_count] {
             if publish_touch {
                 let ring = HID_TOUCH_RING_OFFSET;
-                let target = read_u64(&self.bytes, ring + 16) as usize;
+                let target = read_ring_target(&self.bytes, ring)
+                    .ok_or(HidSharedMemoryError::InvalidMapping)?;
                 let entry = ring + RING_HEADER_SIZE + target * TOUCH_STORAGE_SIZE;
                 memory.initialize(
                     base + entry as u64,
@@ -430,7 +431,8 @@ impl HidSharedMemory {
 
                 for npad_index in output_indices[..output_count].iter().flatten().copied() {
                     for ring in Self::npad_rings_for_index(npad_index) {
-                        let target = read_u64(&self.bytes, ring + 16) as usize;
+                        let target = read_ring_target(&self.bytes, ring)
+                            .ok_or(HidSharedMemoryError::InvalidMapping)?;
                         let entry = ring + RING_HEADER_SIZE + target * NPAD_STORAGE_SIZE;
                         memory.initialize(
                             base + entry as u64,
@@ -471,6 +473,9 @@ impl HidSharedMemory {
         ) else {
             return;
         };
+        if index >= RING_CAPACITY || count >= RING_CAPACITY {
+            return;
+        }
         let target = (index + 1) % RING_CAPACITY;
         let storage = ring + RING_HEADER_SIZE + target as usize * TOUCH_STORAGE_SIZE;
 
@@ -565,6 +570,9 @@ impl HidSharedMemory {
         ) else {
             return;
         };
+        if index >= RING_CAPACITY || count >= RING_CAPACITY {
+            return;
+        }
         let target = (index + 1) % RING_CAPACITY;
         let storage = ring + RING_HEADER_SIZE + target as usize * NPAD_STORAGE_SIZE;
         let state = storage + 8;
@@ -634,6 +642,12 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes(value))
 }
 
+fn read_ring_target(bytes: &[u8], ring_offset: usize) -> Option<usize> {
+    let index_offset = ring_offset.checked_add(16)?;
+    let index = usize::try_from(read_u64(bytes, index_offset)?).ok()?;
+    (index < RING_CAPACITY as usize).then_some(index)
+}
+
 fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
@@ -658,17 +672,17 @@ mod tests {
         let ring = HID_TOUCH_RING_OFFSET;
         let snapshot = HidInputSnapshot::default();
 
-        assert_eq!(read_u64(&shared.bytes, ring + 8), 16);
+        assert_eq!(read_u64(&shared.bytes, ring + 8).unwrap(), 16);
         for sample in 1..=20u64 {
             shared.write_touch_sample(&snapshot, sample);
-            assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
-            assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(15));
+            assert_eq!(read_u64(&shared.bytes, ring + 16).unwrap(), sample % 16);
+            assert_eq!(read_u64(&shared.bytes, ring + 24).unwrap(), sample.min(15));
         }
 
         let storage = ring + RING_HEADER_SIZE;
-        assert_eq!(read_u64(&shared.bytes, storage), 16);
-        assert_eq!(read_u64(&shared.bytes, storage + 4 * TOUCH_STORAGE_SIZE), 20);
-        assert_eq!(read_u64(&shared.bytes, storage + 16 * TOUCH_STORAGE_SIZE), 0);
+        assert_eq!(read_u64(&shared.bytes, storage).unwrap(), 16);
+        assert_eq!(read_u64(&shared.bytes, storage + 4 * TOUCH_STORAGE_SIZE).unwrap(), 20);
+        assert_eq!(read_u64(&shared.bytes, storage + 16 * TOUCH_STORAGE_SIZE).unwrap(), 0);
     }
 
     #[test]
@@ -677,17 +691,17 @@ mod tests {
         let ring = HID_NPAD_FULL_KEY_RING_OFFSET;
         let snapshot = HidInputSnapshot::default();
 
-        assert_eq!(read_u64(&shared.bytes, ring + 8), 16);
+        assert_eq!(read_u64(&shared.bytes, ring + 8).unwrap(), 16);
         for sample in 1..=20u64 {
             shared.write_npad_ring(ring, &snapshot, 0, sample, true);
-            assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
-            assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(15));
+            assert_eq!(read_u64(&shared.bytes, ring + 16).unwrap(), sample % 16);
+            assert_eq!(read_u64(&shared.bytes, ring + 24).unwrap(), sample.min(15));
         }
 
         let storage = ring + RING_HEADER_SIZE;
-        assert_eq!(read_u64(&shared.bytes, storage), 16);
-        assert_eq!(read_u64(&shared.bytes, storage + 4 * NPAD_STORAGE_SIZE), 20);
-        assert_eq!(read_u64(&shared.bytes, storage + 16 * NPAD_STORAGE_SIZE), 0);
+        assert_eq!(read_u64(&shared.bytes, storage).unwrap(), 16);
+        assert_eq!(read_u64(&shared.bytes, storage + 4 * NPAD_STORAGE_SIZE).unwrap(), 20);
+        assert_eq!(read_u64(&shared.bytes, storage + 16 * NPAD_STORAGE_SIZE).unwrap(), 0);
     }
 
     #[test]
