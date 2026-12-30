@@ -44,7 +44,7 @@ use peanuts_graphics_core::parallel_runtime_contracts::{
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::tegra_gpu_memory::{
-    GpuMemoryError, TegraGpuMemoryManager,
+    GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
 #[cfg(target_os = "android")]
 use std::time::Duration;
@@ -498,6 +498,21 @@ fn reconcile_guest_gpu_cache_session(
 }
 
 #[cfg(target_os = "android")]
+fn retire_native_gpu_memory_submission<B: GpuMemoryBackend>(
+    manager: &TegraGpuMemoryManager<B>,
+    serial: u64,
+) -> Result<(), GpuMemoryError<B::Error>> {
+    // Queue acceptance can precede a transient host-side commit failure. The
+    // resources stayed pinned from prepare_submission, so after the Vulkan
+    // fence signals it is safe to retry commit immediately before completion.
+    match manager.commit_submission(serial) {
+        Ok(()) | Err(GpuMemoryError::SubmissionAlreadyCommitted) => {}
+        Err(error) => return Err(error),
+    }
+    manager.complete_submission(serial).map(|_| ())
+}
+
+#[cfg(target_os = "android")]
 fn retire_active_frame(
     active: &mut ActiveVulkanWindow,
     backend: &mut AndroidTitleSessionDrawBackend,
@@ -512,12 +527,9 @@ fn retire_active_frame(
     ) {
         if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
             if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} fence retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
-                    }
+                if let Err(error) = retire_native_gpu_memory_submission(manager, serial) {
+                    eprintln!("Native GPU submission {serial} fence retirement failed: {error:?}");
+                    active.in_flight_gpu_memory_submission_serial = Some(serial);
                 }
             } else {
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
@@ -545,12 +557,9 @@ fn finish_active_frame(
     ) {
         if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
             if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} shutdown retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
-                    }
+                if let Err(error) = retire_native_gpu_memory_submission(manager, serial) {
+                    eprintln!("Native GPU submission {serial} shutdown retirement failed: {error:?}");
+                    active.in_flight_gpu_memory_submission_serial = Some(serial);
                 }
             } else {
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
