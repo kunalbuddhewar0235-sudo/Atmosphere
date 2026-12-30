@@ -1833,7 +1833,10 @@ impl GuestIpcRuntime {
         Ok(completed)
     }
 
-    pub fn nvdrv_fail_gpu_submission(&mut self, submission_id: u64) -> usize {
+    pub fn nvdrv_fail_gpu_submission(
+        &mut self,
+        submission_id: u64,
+    ) -> Result<usize, NvDrvError> {
         self.nvdrv.fail_gpu_submission(submission_id)
     }
 
