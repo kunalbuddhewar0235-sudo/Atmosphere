@@ -38,7 +38,7 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Hard upper bound for transient vertex/index staging per draw batch (16 MiB)
@@ -51,6 +51,8 @@ pub const DRAW_STAGING_ALIGNMENT_BYTES: u64 = 16;
 pub const MAX_CACHED_GRAPHICS_PIPELINES: usize = 64;
 /// Upper bound on cached translated guest `VkShaderModule`s per device.
 pub const MAX_CACHED_GUEST_SHADER_MODULES: usize = 128;
+/// Total retained guest SPIR-V words per device (16 MiB).
+pub const MAX_CACHED_GUEST_SHADER_WORDS: usize = 4 * 1024 * 1024;
 
 const PIPELINE_CACHE_KEY_SCHEMA: u32 = 1;
 
@@ -956,6 +958,7 @@ pub enum VulkanGraphicsExecutorError {
     UploadBudgetExceeded,
     PipelineCacheFull,
     ShaderModuleCacheFull,
+    AllocationFailure,
     Plan(VulkanGraphicsPlanError),
     InvalidViewportExtent,
     ArithmeticOverflow,
@@ -1176,8 +1179,9 @@ pub struct VulkanGraphicsDrawExecutor {
     fragment_module: vk::ShaderModule,
     vertex_digest: [u8; 32],
     fragment_digest: [u8; 32],
-    guest_shader_modules: BTreeMap<[u8; 32], OwnedCachedShaderModule>,
-    pipelines: BTreeMap<[u8; 32], OwnedGraphicsPipeline>,
+    guest_shader_modules: HashMap<[u8; 32], OwnedCachedShaderModule>,
+    cached_guest_shader_words: usize,
+    pipelines: HashMap<[u8; 32], OwnedGraphicsPipeline>,
     upload_buffer: StagingUploadBuffer,
 }
 
@@ -1228,8 +1232,9 @@ impl VulkanGraphicsDrawExecutor {
             fragment_module,
             vertex_digest,
             fragment_digest,
-            guest_shader_modules: BTreeMap::new(),
-            pipelines: BTreeMap::new(),
+            guest_shader_modules: HashMap::new(),
+            cached_guest_shader_words: 0,
+            pipelines: HashMap::new(),
             upload_buffer,
         })
     }
@@ -1253,6 +1258,7 @@ impl VulkanGraphicsDrawExecutor {
     pub fn clear_guest_caches(&mut self) {
         self.pipelines.clear();
         self.guest_shader_modules.clear();
+        self.cached_guest_shader_words = 0;
     }
 
     fn get_or_create_guest_shader_module(
@@ -1274,16 +1280,31 @@ impl VulkanGraphicsDrawExecutor {
         if self.guest_shader_modules.len() >= MAX_CACHED_GUEST_SHADER_MODULES {
             return Err(VulkanGraphicsExecutorError::ShaderModuleCacheFull);
         }
+        let next_word_count = self.cached_guest_shader_words
+            .checked_add(spirv.words().len())
+            .filter(|count| *count <= MAX_CACHED_GUEST_SHADER_WORDS)
+            .ok_or(VulkanGraphicsExecutorError::ShaderModuleCacheFull)?;
+
+        // Reserve every fallible host allocation before creating the Vulkan
+        // object. No OOM path may leave a driver shader module unpublished.
+        self.guest_shader_modules.try_reserve(1)
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        let mut words = Vec::new();
+        words.try_reserve_exact(spirv.words().len())
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        words.extend_from_slice(spirv.words());
+
         let info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
         let module = unsafe { self.device.create_shader_module(&info, None)? };
         self.guest_shader_modules.insert(
             digest,
             OwnedCachedShaderModule {
                 device: Arc::clone(&self.device),
-                words: spirv.words().to_vec(),
+                words,
                 module,
             },
         );
+        self.cached_guest_shader_words = next_word_count;
         Ok((module, digest))
     }
 
@@ -1310,6 +1331,8 @@ impl VulkanGraphicsDrawExecutor {
         if self.pipelines.len() >= MAX_CACHED_GRAPHICS_PIPELINES {
             return Err(VulkanGraphicsExecutorError::PipelineCacheFull);
         }
+        self.pipelines.try_reserve(1)
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
 
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
