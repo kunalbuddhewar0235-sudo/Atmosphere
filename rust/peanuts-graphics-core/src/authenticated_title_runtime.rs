@@ -1581,10 +1581,9 @@ pub(crate) mod tests {
         let mut wait_req = [0u8; 12];
         wait_req[0..4].copy_from_slice(&0u32.to_le_bytes());
         wait_req[4..8].copy_from_slice(&1u32.to_le_bytes());
-        // SYNCPT_WAIT is a non-blocking poll in this runtime. An
-        // unreached threshold is Timeout; Busy is reserved for operations
-        // that conflict with pending work (for example CPU SYNCPT_INCR).
-        assert_eq!(runtime.nvdrv_ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAIT, &wait_req).unwrap().result, NvResultCode::Timeout);
+        // A zero-timeout poll distinguishes a missing producer (Timeout)
+        // from a threshold owned by an in-flight GPU fence (Busy).
+        assert_eq!(runtime.nvdrv_ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAIT, &wait_req).unwrap().result, NvResultCode::Busy);
         assert_eq!(runtime.pending_gpu_submission_count().unwrap(), 1);
 
         // Drain & stage directly from AuthenticatedTitleRuntime's GuestMemory.
