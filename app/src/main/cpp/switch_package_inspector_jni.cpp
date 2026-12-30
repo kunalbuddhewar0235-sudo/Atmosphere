@@ -269,7 +269,22 @@ const char* ncaMetaNcaErrorName(
     case Error::CnmtReadFailed: return "cnmtReadFailed";
     case Error::CnmtParseFailed: return "cnmtParseFailed";
     case Error::CnmtDigestMismatch: return "cnmtDigestMismatch";
+    case Error::CnmtDigestInvalid: return "cnmtDigestInvalid";
     case Error::CnmtExtendedMetadataInvalid: return "cnmtExtendedMetadataInvalid";
+    }
+    return "unknown";
+}
+
+const char* cnmtDigestStatusName(
+    peanuts::content::CnmtDigestStatus status) {
+    using Status = peanuts::content::CnmtDigestStatus;
+    switch (status) {
+    case Status::NotChecked: return "notChecked";
+    case Status::Verified: return "verified";
+    case Status::Mismatch: return "mismatch";
+    case Status::InheritedDevelopmentDigest:
+        return "inheritedDevelopmentDigest";
+    case Status::Invalid: return "invalid";
     }
     return "unknown";
 }
@@ -871,14 +886,16 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                         NcaSectionIntegrityVerifier::kFsHeaderSize,
                         result, *ncaSource,
                         readNcaEntryAesCtrPlaintext, &cnmtReadContext,
-                        cnmtSummary, cnmtContents, cnmtContentMeta);
+                        cnmtSummary, cnmtContents, cnmtContentMeta,
+                        CnmtDigestPolicy::AllowProductionInheritedDevelopmentDigest);
                 } else {
                     cnmtExtractionResult = NcaMetaNcaReader::extractCnmt(
                         metadata.contentType, fsHeader,
                         NcaSectionIntegrityVerifier::kFsHeaderSize,
                         result, *ncaSource,
                         readNcaEntryExact, ncaSource,
-                        cnmtSummary, cnmtContents, cnmtContentMeta);
+                        cnmtSummary, cnmtContents, cnmtContentMeta,
+                        CnmtDigestPolicy::AllowProductionInheritedDevelopmentDigest);
                 }
             } else if (!cnmtExtractionAttempted &&
                        metadata.contentType == NcaMetaNcaReader::kMetaContentType &&
@@ -1042,7 +1059,17 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"keyGeneration\":" << static_cast<unsigned>(metadata.keyGeneration)
                << ",\"keyGeneration2\":" << static_cast<unsigned>(metadata.keyGeneration2)
                << ",\"properKeyGeneration\":" << static_cast<unsigned>(metadata.properKeyGeneration)
-               << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
+               << ",\"keyAreaKeySlot\":";
+        if (metadata.properKeyGeneration < 32u) {
+            const unsigned masterKeyRevision =
+                metadata.properKeyGeneration <= 1u
+                    ? 0u
+                    : static_cast<unsigned>(metadata.properKeyGeneration - 1u);
+            report << masterKeyRevision;
+        } else {
+            report << "null";
+        }
+        report << ",\"keyIndex\":" << static_cast<unsigned>(metadata.keyIndex)
                << ",\"rightsId\":" << jsonQuoteUtf8(hexBytes(metadata.rightsId.data(), metadata.rightsId.size()))
                << ",\"ncaAesCtrKeyStatus\":" << jsonQuoteUtf8(ncaAesCtrKeyStatus)
                 << ",\"ncaAesCtrKeyUnwrapCompleted\":" << (ncaAesCtrKeyUnwrapCompleted ? "true" : "false")
@@ -1082,7 +1109,25 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtStatus\":" << jsonQuoteUtf8(ncaMetaNcaErrorName(cnmtExtractionResult.error))
                << ",\"cnmtEntryName\":" << jsonQuoteUtf8(cnmtExtractionResult.cnmtEntryName)
                << ",\"cnmtEntrySize\":" << cnmtExtractionResult.cnmtEntrySize
-               << ",\"cnmtTitleId\":" << jsonQuoteUtf8(hexU64(cnmtSummary.titleId))
+               << ",\"cnmtSectionDataOffsetBytes\":"
+                << cnmtExtractionResult.ncaSectionDataOffsetBytes
+                << ",\"cnmtSectionDataSizeBytes\":"
+                << cnmtExtractionResult.ncaSectionDataSizeBytes
+                << ",\"cnmtPfs0DataRegionOffsetBytes\":"
+                << cnmtExtractionResult.pfs0DataRegionOffsetBytes
+                << ",\"cnmtPfs0EntryOffsetBytes\":"
+                << cnmtExtractionResult.cnmtEntryOffsetBytes
+                << ",\"cnmtHashedPrefixBytes\":"
+                << cnmtExtractionResult.cnmtHashedPrefixBytes
+                << ",\"cnmtCalculatedSha256\":"
+                << jsonQuoteUtf8(hexBytes(
+                    cnmtExtractionResult.cnmtCalculatedDigest.data(),
+                    cnmtExtractionResult.cnmtCalculatedDigest.size()))
+                << ",\"cnmtStoredSha256\":"
+                << jsonQuoteUtf8(hexBytes(
+                    cnmtExtractionResult.cnmtStoredDigest.data(),
+                    cnmtExtractionResult.cnmtStoredDigest.size()))
+                << ",\"cnmtTitleId\":" << jsonQuoteUtf8(hexU64(cnmtSummary.titleId))
                << ",\"cnmtVersion\":" << cnmtSummary.version
                << ",\"cnmtType\":" << static_cast<unsigned>(cnmtSummary.contentMetaType)
                << ",\"cnmtContentCount\":" << cnmtSummary.contentCount
@@ -1109,6 +1154,8 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << ",\"cnmtTrailingDigestPresent\":" << (cnmtSummary.trailingDigestPresent ? "true" : "false")
                << ",\"cnmtTrailingDigestVerified\":"
                << (cnmtSummary.trailingDigestVerified ? "true" : "false")
+               << ",\"cnmtTrailingDigestStatus\":"
+               << jsonQuoteUtf8(cnmtDigestStatusName(cnmtExtractionResult.cnmtDigestStatus))
                << ",\"cnmtExtendedHeaderError\":"
                << jsonQuoteUtf8(cnmtExtendedHeaderErrorName(
                     cnmtExtractionResult.extendedHeaderError))
@@ -1158,7 +1205,7 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_decryptFirstNcaHeaderRegi
                << cnmtExtractionResult.extendedMetadata.patchFragmentIndicatorCount
                << ",\"exefsExtracted\":false"
                << ",\"titleLaunched\":false"
-               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed. Supported unencrypted and zero-rights-ID AES-CTR sections use the HierarchicalSha256Hash verifier; AES-CTR reads are decrypted per requested range before the hash layer is checked. Production RSA-PSS Sign1 is required before CNMT extraction. The Meta NCA is selected from the package's .cnmt.nca catalog and its verified PartitionFS data is parsed for a single .cnmt entry; the trailing CNMT SHA-256 is verified over all bytes preceding its final 0x20-byte digest. Sign2, ticket/rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The NCA key-area AES-CTR key is reported as unwrapped only when the rights ID is zero and the matching key-area access key is available, and is upgraded to validatedBySectionHash only after supported decrypted section data passes its hierarchical SHA-256 checks. prod.keys contents and intermediate keys are wiped from working buffers and are not persisted by the app. The NCA entry is viewed directly from PFS0 data or the validated XCI secure HFS0 partition without materializing the package or NCA.\"}";
+               << ",\"note\":\"AES-XTS header decryption and structural main-header parsing passed. Every present 0x200-byte FsHeader matched its stored SHA-256 digest. Each present section is reported as verified, unsupported or failed. Supported unencrypted and zero-rights-ID AES-CTR sections use the HierarchicalSha256Hash verifier; AES-CTR reads are decrypted per requested range before the hash layer is checked. Production RSA-PSS Sign1 is required before CNMT extraction. The Meta NCA is selected from the package's .cnmt.nca catalog and its verified PartitionFS data is parsed for a single .cnmt entry; the trailing CNMT SHA-256 is compared against the preceding bytes and reported separately; production CNMT may carry the digest inherited from its development counterpart, so a local mismatch is not fatal after production Sign1 and section integrity have passed. Sign2, ticket/rights processing, ExeFS/RomFS extraction and title launch remain unimplemented. The NCA key-area AES-CTR key is reported as unwrapped only when the rights ID is zero and the matching key-area access key is available, and is upgraded to validatedBySectionHash only after supported decrypted section data passes its hierarchical SHA-256 checks. prod.keys contents and intermediate keys are wiped from working buffers and are not persisted by the app. The NCA entry is viewed directly from PFS0 data or the validated XCI secure HFS0 partition without materializing the package or NCA.\"}";
         return makeString(env, report.str());
     } catch (...) {
         return makeString(env,

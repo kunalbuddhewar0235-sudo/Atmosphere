@@ -411,6 +411,8 @@ fn with_verified_nca_filesystem_inner<R>(
                         .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
                 }
             } else {
+                // The parser converts this effective NCA generation to
+                // the master-key revision used in the prod.keys suffix.
                 let key_area_access_key = parse_key_area_access_key_safe(
                     prod_keys_contents,
                     metadata.key_index,
@@ -787,8 +789,12 @@ mod tests {
         plaintext_header[0x200..0x204].copy_from_slice(b"NCA2");
         plaintext_header[0x204] = 0;
         plaintext_header[0x205] = 0;
-        plaintext_header[0x206] = 3;
+        // Match the real Meta NCA header observed on-device: the legacy
+        // generation field is 2, the newer field is 8, and the effective
+        // NCA generation therefore resolves to master-key revision 7.
+        plaintext_header[0x206] = 2;
         plaintext_header[0x207] = 0;
+        plaintext_header[0x220] = 8;
         put64(&mut plaintext_header, 0x208, nca_size as u64);
         put64(&mut plaintext_header, 0x210, 0x0100_0000_0000_1000);
         if rights_id {
@@ -876,7 +882,10 @@ mod tests {
         }
         output.push('\n');
         if include_key_area {
-            output.push_str("key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n");
+            // Generation 8 must use master-key revision 7. Keep a distinct
+            // revision-8 value in the same document to catch off-by-one bugs.
+            output.push_str("key_area_key_application_07 = 000102030405060708090a0b0c0d0e0f\n");
+            output.push_str("key_area_key_application_08 = 101112131415161718191a1b1c1d1e1f\n");
         }
         output
     }

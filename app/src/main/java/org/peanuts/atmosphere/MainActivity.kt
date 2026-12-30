@@ -604,15 +604,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
        val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener))
-       val fullyVerified=parsed.optBoolean("cnmtParsed")&&
-        parsed.optBoolean("cnmtTrailingDigestVerified")&&
+       val cnmtDigestAccepted=
+        parsed.optBoolean("cnmtTrailingDigestVerified")||
+        parsed.optString("cnmtTrailingDigestStatus")=="inheritedDevelopmentDigest"
+       val fullyVerified=
+        parsed.optBoolean("headerSignatureVerified")&&
+        parsed.optBoolean("sectionIntegrityVerified")&&
+        parsed.optInt("sectionIntegrityFailedCount")==0&&
+        parsed.optBoolean("cnmtParsed")&&
+        cnmtDigestAccepted&&
         parsed.optBoolean("cnmtContentCatalogVerified")&&
-        parsed.optBoolean("cnmtContentHashVerificationPassed")&&
-        parsed.optInt("sectionIntegrityFailedCount")==0
+        parsed.optBoolean("cnmtContentHashVerificationPassed")
        if(!fullyVerified){
         parsed.put("ok",false)
          .put("failureStage","cnmtVerification")
-         .put("failureDetail","CNMT verification is incomplete: the meta section, CNMT trailing digest, package content catalog and every requested referenced-content SHA-256 check must all pass.")
+         .put("failureDetail","CNMT verification is incomplete: production NCA signature and section integrity, CNMT structure and digest policy, package content catalog, and every requested referenced-content SHA-256 check must pass.")
        }
        parsed.toString()
       }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()

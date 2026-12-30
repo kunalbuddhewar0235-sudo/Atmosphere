@@ -6,12 +6,29 @@
 #include "switch_nca_section_integrity.h"
 #include "switch_pfs0_reader.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace peanuts::content {
+
+enum class CnmtDigestPolicy : uint8_t {
+    // Require a byte-for-byte SHA-256 match. Use for development CNMT inputs.
+    RequireMatch,
+    // Production-signed NCA sections may contain the digest inherited from
+    // their development CNMT counterpart. The mismatch is reported, not hidden.
+    AllowProductionInheritedDevelopmentDigest,
+};
+
+enum class CnmtDigestStatus : uint8_t {
+    NotChecked,
+    Verified,
+    Mismatch,
+    InheritedDevelopmentDigest,
+    Invalid,
+};
 
 enum class NcaMetaNcaError : uint8_t {
     None,
@@ -30,6 +47,7 @@ enum class NcaMetaNcaError : uint8_t {
     CnmtReadFailed,
     CnmtParseFailed,
     CnmtDigestMismatch,
+    CnmtDigestInvalid,
     CnmtExtendedMetadataInvalid,
 };
 
@@ -41,6 +59,14 @@ struct NcaMetaNcaResult {
     CnmtExtendedMetadataSummary extendedMetadata{};
     std::string cnmtEntryName;
     uint64_t cnmtEntrySize = 0;
+    uint64_t ncaSectionDataOffsetBytes = 0;
+    uint64_t ncaSectionDataSizeBytes = 0;
+    uint64_t pfs0DataRegionOffsetBytes = 0;
+    uint64_t cnmtEntryOffsetBytes = 0;
+    size_t cnmtHashedPrefixBytes = 0;
+    std::array<uint8_t, CnmtReader::kDigestSize> cnmtCalculatedDigest{};
+    std::array<uint8_t, CnmtReader::kDigestSize> cnmtStoredDigest{};
+    CnmtDigestStatus cnmtDigestStatus = CnmtDigestStatus::NotChecked;
 
     NcaMetaNcaResult() = default;
     NcaMetaNcaResult(
@@ -83,9 +109,11 @@ private:
 };
 
 // Extracts and structurally parses the single .cnmt file from a verified
-// Meta NCA PartitionFS section. It verifies the trailing CNMT SHA-256 digest
-// before publishing parsed records. It does not interpret patch/delta extended
-// data, resolve tickets or launch content. NCA section integrity must pass first.
+// Meta NCA PartitionFS section. Digest policy is explicit: strict mode requires
+// a local trailing SHA-256 match; production mode reports a mismatch as the
+// inherited development digest, relying on production NCA Sign1 and verified
+// section integrity for byte authenticity. Structural and extended metadata
+// validation remain mandatory in both modes.
 class NcaMetaNcaReader {
 public:
     static constexpr uint8_t kMetaContentType = 1;
@@ -103,7 +131,8 @@ public:
         NcaSectionReadAt plaintextReadAt, void* readContext,
         CnmtSummary& summary,
         std::vector<CnmtContentRecord>& contents,
-        std::vector<CnmtContentMetaRecord>& contentMeta);
+        std::vector<CnmtContentMetaRecord>& contentMeta,
+        CnmtDigestPolicy digestPolicy = CnmtDigestPolicy::RequireMatch);
 };
 
 } // namespace peanuts::content
