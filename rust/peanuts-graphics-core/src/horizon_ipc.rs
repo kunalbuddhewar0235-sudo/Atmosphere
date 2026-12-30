@@ -11132,7 +11132,7 @@ mod registered_service_request_reply_tests {
     }
 
     #[test]
-    fn no_reply_buffer_accepts_only_empty_response_with_server_pointer_buffer() {
+    fn no_reply_buffer_ignores_unused_receive_list_without_pointer_data() {
         let mut process = process_with_ipc_thread(0xA4F0);
         process.address_space_mut().unwrap()
             .map(0x90_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
@@ -11147,7 +11147,7 @@ mod registered_service_request_reply_tests {
             read_server_pointer_buffer(&process, TEST_IPC_BUFFER)
                 .unwrap()
                 .map(|region| (region.address, region.size)),
-            Some((0x90_000, 0x100)),
+            None,
         );
 
         write_u32(&mut command, 0, u32::from(HIPC_CMIF_REQUEST));
