@@ -224,7 +224,7 @@ impl GuestProcessSession {
             return Err(GuestProcessError::InvalidState);
         }
         let identity = NEXT_GUEST_ADDRESS_SPACE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| GuestProcessError::InvalidProcessId)?;
@@ -654,7 +654,7 @@ impl GuestProcessSession {
         let backing = memory.export_shared_region(address, length, region)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let object_id = NEXT_GUEST_TRANSFER_MEMORY_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
