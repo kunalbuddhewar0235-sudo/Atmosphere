@@ -465,8 +465,12 @@ impl HidSharedMemory {
 
     fn write_touch_sample(&mut self, snapshot: &HidInputSnapshot, sample_number: u64) {
         let ring = HID_TOUCH_RING_OFFSET;
-        let index = read_u64(&self.bytes, ring + 16);
-        let count = read_u64(&self.bytes, ring + 24);
+        let (Some(index), Some(count)) = (
+            read_u64(&self.bytes, ring + 16),
+            read_u64(&self.bytes, ring + 24),
+        ) else {
+            return;
+        };
         let target = (index + 1) % RING_CAPACITY;
         let storage = ring + RING_HEADER_SIZE + target as usize * TOUCH_STORAGE_SIZE;
 
@@ -555,8 +559,12 @@ impl HidSharedMemory {
         sample_number: u64,
         connected: bool,
     ) {
-        let index = read_u64(&self.bytes, ring + 16);
-        let count = read_u64(&self.bytes, ring + 24);
+        let (Some(index), Some(count)) = (
+            read_u64(&self.bytes, ring + 16),
+            read_u64(&self.bytes, ring + 24),
+        ) else {
+            return;
+        };
         let target = (index + 1) % RING_CAPACITY;
         let storage = ring + RING_HEADER_SIZE + target as usize * NPAD_STORAGE_SIZE;
         let state = storage + 8;
@@ -608,8 +616,6 @@ impl HidSharedMemory {
             && TOUCH_STATE_SIZE == 0x28
             && RING_CAPACITY == 16
             && RING_STORAGE_SLOT_COUNT == 17
-            && RING_CAPACITY == 16
-            && RING_STORAGE_SLOT_COUNT == 17
             && HID_NPAD_COUNT == 10
             && NPAD_COMMON_RING_OFFSETS[0] == 0x0028
             && NPAD_COMMON_RING_OFFSETS[1] == 0x0378
@@ -621,8 +627,11 @@ impl HidSharedMemory {
     }
 }
 
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let value = bytes.get(offset..end)?;
+    let value: [u8; 8] = value.try_into().ok()?;
+    Some(u64::from_le_bytes(value))
 }
 
 fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
