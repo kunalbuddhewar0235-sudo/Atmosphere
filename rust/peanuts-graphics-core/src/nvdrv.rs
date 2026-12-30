@@ -18,6 +18,7 @@ use crate::nvhost_syncpoint::{
     NVGPU_SUBMIT_GPFIFO_SUPPORTED_FLAGS, MAX_NVHOST_USER_EVENTS,
     NVHOST_IOCTL_CTRL_EVENT_KILL, NVHOST_IOCTL_CTRL_EVENT_REGISTER,
     NVHOST_IOCTL_CTRL_EVENT_SIGNAL, NVHOST_IOCTL_CTRL_EVENT_UNREGISTER,
+    NVHOST_IOCTL_CTRL_EVENT_WAIT, NVHOST_IOCTL_CTRL_EVENT_WAIT_ASYNC,
     NVHOST_IOCTL_CTRL_GET_MAX_EVENT_FIFO_CHANNEL, NVHOST_IOCTL_CTRL_SYNCPT_INCR,
     NVHOST_IOCTL_CTRL_SYNCPT_READ, NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX,
     NVHOST_IOCTL_CTRL_SYNCPT_WAIT, NVHOST_IOCTL_CTRL_SYNCPT_WAITEX,
@@ -1551,10 +1552,18 @@ struct NvHostUserEvent {
     wait: Option<NvHostUserEventWait>,
 }
 
-#[derive(Default)]
 struct NvHostCtrlDevice {
     user_events: [NvHostUserEvent; MAX_NVHOST_USER_EVENTS],
     last_wait_timed_out: bool,
+}
+
+impl Default for NvHostCtrlDevice {
+    fn default() -> Self {
+        Self {
+            user_events: [NvHostUserEvent::default(); MAX_NVHOST_USER_EVENTS],
+            last_wait_timed_out: false,
+        }
+    }
 }
 
 impl NvHostCtrlDevice {
@@ -1875,6 +1884,15 @@ impl NvDrvManager {
                 device.user_event_state(event_id),
             _ => None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_syncpoint_increment_for_test(
+        &mut self,
+        id: u32,
+        submission_id: u64,
+    ) -> Result<NvHostFence, NvHostSyncpointError> {
+        self.syncpoints.reserve_increment(id, submission_id)
     }
 
     fn refresh_ctrl_user_events(&mut self) {
@@ -2654,7 +2672,8 @@ impl NvDrvManager {
         self.files.iter().map(|file| match file {
             NvDrvOpenFile::NvMap { .. }
             | NvDrvOpenFile::NvHostGpu { .. }
-            | NvDrvOpenFile::NvHostCtrl { .. } => 0,
+            | NvDrvOpenFile::NvHostCtrl { .. }
+            | NvDrvOpenFile::NvHostCtrlGpu { .. } => 0,
             NvDrvOpenFile::NvHostAsGpu { device, .. } => device.mappings.len(),
         }).sum()
     }
