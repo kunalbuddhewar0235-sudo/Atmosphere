@@ -88,6 +88,7 @@ jobs:
       matrix:
         mode:
           - after-horizon-ipc
+          - registered-service-only
           - skip-copy-handle-descriptor
           - skip-registered-service-reply
           - horizon-svc-only
@@ -103,6 +104,8 @@ jobs:
           set -euo pipefail
           if [[ "${{ matrix.mode }}" == "after-horizon-ipc" ]]; then
             cargo test --locked --package peanuts-graphics-core -- --nocapture --test-threads=1 --skip horizon_ipc
+          elif [[ "${{ matrix.mode }}" == "registered-service-only" ]]; then
+            cargo test --locked --package peanuts-graphics-core horizon_ipc::registered_service_request_reply_tests:: -- --nocapture --test-threads=1
           elif [[ "${{ matrix.mode }}" == "skip-copy-handle-descriptor" ]]; then
             cargo test --locked --package peanuts-graphics-core -- --nocapture --test-threads=1 --skip horizon_ipc::copy_handle_descriptor_tests
           elif [[ "${{ matrix.mode }}" == "skip-registered-service-reply" ]]; then
