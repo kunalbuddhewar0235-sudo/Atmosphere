@@ -44,6 +44,9 @@ pub enum VulkanShaderModuleError {
     InvalidSpirv(SpirvEmitError),
     DriverError(VkResult),
     NullShaderModule,
+    ShaderTooLarge,
+    CacheFull,
+    AllocationFailure,
 }
 
 /// Creates a Vulkan shader module. The supplied VkDevice and PFN must belong to
