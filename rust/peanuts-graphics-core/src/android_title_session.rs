@@ -2105,6 +2105,15 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_for_a_removed_title_session_is_idempotent() {
+        let mut backend = AndroidTitleSessionDrawBackend;
+        assert!(matches!(
+            backend.fail_submissions(u64::MAX, &[1, 2, 3]),
+            Ok(())
+        ));
+    }
+
+    #[test]
     fn status_mapping_keeps_terminal_and_loader_failures_distinct() {
         assert_eq!(
             runtime_error_status(&AuthenticatedTitleRuntimeError::Released),
