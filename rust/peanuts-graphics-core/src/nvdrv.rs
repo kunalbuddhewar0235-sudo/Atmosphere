@@ -3157,7 +3157,7 @@ mod transfer_memory_initialization_tests {
 
         // Unmodeled control-GPU ioctls remain explicitly unsupported.
         assert_eq!(
-            manager.ioctl(ctrl_gpu_fd, 0x8004_4701, &[0; 4], &mut memory_api).result,
+            manager.ioctl(ctrl_gpu_fd, 0x8004_47FF, &[0; 4], &mut memory_api).result,
             NvResultCode::NotImplemented,
         );
     }
