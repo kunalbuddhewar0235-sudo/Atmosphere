@@ -10,8 +10,9 @@ permissions:
 
 jobs:
   rust-only-host:
-    name: Rust beta host tests and source audit
+    name: Rust beta host source audit and formatting
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@beta
@@ -42,15 +43,40 @@ jobs:
             exit 1
           fi
           test -f Cargo.toml
+          test -f Cargo.lock
           test -f rust-toolchain.toml
-      - name: Format Rust workspace in the isolated CI checkout
-        run: cargo fmt --all
-      - name: Run workspace tests
-        run: cargo test --workspace
+      - name: Check Rust workspace formatting
+        run: cargo fmt --all -- --check
+
+  rust-package-tests:
+    name: Rust tests (${{ matrix.package }})
+    needs: rust-only-host
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - peanuts-graphics-core
+          - peanuts-android-shell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@beta
+      - name: Test package with live per-test output and deterministic ordering
+        timeout-minutes: 40
+        env:
+          CARGO_TERM_COLOR: never
+          RUST_BACKTRACE: "1"
+          RUST_TEST_THREADS: "1"
+        run: |
+          set -euo pipefail
+          echo "::notice title=Test isolation::Running package ${{ matrix.package }} separately."
+          cargo test --locked --package "${{ matrix.package }}" -- --nocapture --test-threads=1
 
   android-arm64:
     name: Rust beta Android ARM64 cross-build
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@beta
