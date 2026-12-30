@@ -3772,7 +3772,7 @@ impl GuestIpcRuntime {
         // Client side: a server has completed the request, or the server
         // endpoint closed while this client was blocked in SendSyncRequest.
         {
-            let mut registry = sm_service_registry_lock();
+            let registry = sm_service_registry_lock();
             for connection_slot in 0..registry.connections.len() {
                 let Some(connection) = registry.connections[connection_slot] else { continue; };
                 if connection.client_process_id != process_id
@@ -4175,7 +4175,7 @@ impl GuestIpcRuntime {
             | GuestIpcWakeKind::ServerTimeout => false,
         };
         if remove_message && wakeup.connection_id != 0 {
-            let mut registry = sm_service_registry_lock();
+            let registry = sm_service_registry_lock();
             if let Some(message_sequence) = wakeup.message_sequence {
                 if let Some(connection) = registry.connections.iter_mut().flatten()
                     .find(|connection| connection.connection_id == wakeup.connection_id)
@@ -6630,8 +6630,8 @@ fn parse_hipc_request(
         let word0 = u64::from(read_u32(bytes, cursor)?);
         let word1 = u64::from(read_u32(bytes, cursor.checked_add(4)?)?);
         let address = word1
-            | ((word0 << 20) & 0x0F00_0000_00)
-            | ((word0 << 30) & 0x7000_0000_00);
+            | ((word0 << 20) & 0x000F_0000_0000)
+            | ((word0 << 30) & 0x0070_0000_0000);
         // Pointer0: 4-bit index, reserved bits 4..5 and 9..11,
         // 7 high address bits, and a 16-bit size.
         if (word0 as u32) & 0x0E30 != 0 {
