@@ -188,7 +188,7 @@ mod android {
         VulkanGraphicsExecutorError,
     };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
-    use ash::{vk, vk::Handle, Device, Entry, Instance};
+    use ash::{vk, Device, Entry, Instance};
     use core::ffi::c_void;
     use std::ffi::CStr;
     use std::marker::PhantomData;
