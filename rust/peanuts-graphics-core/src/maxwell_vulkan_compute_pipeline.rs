@@ -44,6 +44,7 @@ pub enum VulkanComputePipelineError {
     UnsupportedSm53FaddComputeAbi,
     Vulkan(vk::Result),
     EmptyPipelineResult,
+    AllocationFailure,
 }
 
 fn validate_sm53_fadd_compute_abi(
@@ -270,7 +271,9 @@ fn validate_sm53_fadd_compute_abi(
         }
     }
 
-    let mut bindings = Vec::with_capacity(SM53_FADD_STORAGE_BUFFER_BINDINGS as usize);
+    let mut bindings = Vec::new();
+    bindings.try_reserve_exact(SM53_FADD_STORAGE_BUFFER_BINDINGS as usize)
+        .map_err(|_| VulkanComputePipelineError::AllocationFailure)?;
     let mut shared_block_type = None;
     for (variable_id, binding) in &descriptor_bindings {
         let set = descriptor_sets.get(variable_id).copied();
