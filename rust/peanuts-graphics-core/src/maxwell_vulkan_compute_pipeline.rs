@@ -436,8 +436,15 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
                 return Err(VulkanComputePipelineError::Vulkan(error));
             }
         };
-        partial.pipeline = pipelines.pop()
-            .ok_or(VulkanComputePipelineError::EmptyPipelineResult)?;
+        let Some(pipeline) = pipelines.pop() else {
+            return Err(VulkanComputePipelineError::EmptyPipelineResult);
+        };
+        for extra in pipelines {
+            if extra != vk::Pipeline::null() {
+                unsafe { device.destroy_pipeline(extra, None); }
+            }
+        }
+        partial.pipeline = pipeline;
 
         // Vulkan permits shader modules to be destroyed after pipeline creation.
         // Release it now; only the pipeline and layout objects remain owned.
