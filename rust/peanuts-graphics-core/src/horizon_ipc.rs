@@ -5768,14 +5768,14 @@ impl GuestIpcRuntime {
                 if reply.result == NvResultCode::Success
                     && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostGpu)
                     && command == crate::nvdrv::NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL
-                    && read_u32(&input, 0) == Ok(2)
-                    && read_u32(&input, 4) == Ok(3)
+                    && read_u32(&input, 0) == Some(2)
+                    && read_u32(&input, 4) == Some(3)
                 {
                     self.clear_nvdrv_gpu_error_events(process, sync_runtime, fd);
                 } else if reply.result == NvResultCode::Success
                     && self.nvdrv.device_for_fd(fd) == Some(NvDrvDevice::NvHostGpu)
                     && command == crate::nvdrv::NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER
-                    && read_u32(&input, 16) == Ok(0)
+                    && read_u32(&input, 16) == Some(0)
                 {
                     self.clear_nvdrv_gpu_error_events(process, sync_runtime, fd);
                 } else if reply.result == NvResultCode::Success
@@ -10124,10 +10124,10 @@ mod registered_service_request_reply_tests {
         let mut output_handle = None;
 
         let mut wait_input = [0u8; 16];
-        write_u32(&mut wait_input, 0, SYNCPOINT_ID).unwrap();
-        write_u32(&mut wait_input, 4, 1).unwrap();
-        write_u32(&mut wait_input, 8, 50_000).unwrap();
-        write_u32(&mut wait_input, 12, 0).unwrap();
+        write_u32(&mut wait_input, 0, SYNCPOINT_ID);
+        write_u32(&mut wait_input, 4, 1);
+        write_u32(&mut wait_input, 8, 50_000);
+        write_u32(&mut wait_input, 12, 0);
         process.address_space_mut().unwrap().write(INPUT_ADDRESS, &wait_input).unwrap();
 
         let wait_command = crate::nvhost_syncpoint::NVHOST_IOCTL_CTRL_EVENT_WAIT;
@@ -10180,7 +10180,7 @@ mod registered_service_request_reply_tests {
 
         // A non-zero EventWait ID must already belong to this control
         // descriptor. It cannot claim or overwrite another slot.
-        write_u32(&mut wait_input, 12, event_id + 1).unwrap();
+        write_u32(&mut wait_input, 12, event_id + 1);
         process.address_space_mut().unwrap().write(INPUT_ADDRESS, &wait_input).unwrap();
         runtime.dispatch_nvdrv_cmif(
             &mut process, &wait_request, 1, &wait_payload, &mut sync_runtime,
@@ -10476,8 +10476,8 @@ mod registered_service_request_reply_tests {
         assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
         let mut output = [0u8; 8];
         process.address_space().unwrap().read(OUTPUT_ADDRESS, &mut output).unwrap();
-        assert_eq!(read_u32(&output, 0), Ok(7));
-        assert_eq!(read_u32(&output, 4), Ok(1));
+        assert_eq!(read_u32(&output, 0), Some(7));
+        assert_eq!(read_u32(&output, 4), Some(1));
 
         // The channel GET_ERROR_INFO request is another out-only ioctl. Its
         // 128-byte zeroed NvError record must be staged without a guest input.
@@ -10749,10 +10749,10 @@ mod registered_service_request_reply_tests {
         assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
         let mut output = vec![0u8; IOCTL_SIZE];
         process.address_space().unwrap().read(OUTPUT_ADDRESS, &mut output).unwrap();
-        assert_eq!(read_u64(&output, 0), Ok(CHARACTERISTICS_SIZE as u64));
-        assert_eq!(read_u32(&output, 16), Ok(0x120));
-        assert_eq!(read_u32(&output, 20), Ok(0x0B));
-        assert_eq!(read_u64(&output, 160), Ok(0x6230326D67));
+        assert_eq!(read_u64(&output, 0), Some(CHARACTERISTICS_SIZE as u64));
+        assert_eq!(read_u32(&output, 16), Some(0x120));
+        assert_eq!(read_u32(&output, 20), Some(0x0B));
+        assert_eq!(read_u64(&output, 160), Some(0x6230326D67));
     }
 
     #[test]
@@ -10818,16 +10818,16 @@ mod registered_service_request_reply_tests {
         let mut characteristics_output = [0u8; CHARACTERISTICS_ARGS_SIZE];
         process.address_space().unwrap()
             .read(OUTPUT_ADDRESS, &mut characteristics_output).unwrap();
-        assert_eq!(read_u64(&characteristics_output, 0), Ok(160));
-        assert_eq!(read_u64(&characteristics_output, 8), Ok(0xDEAD_BEEF));
-        assert_eq!(read_u32(&characteristics_output, 16), Ok(0x120));
-        assert_eq!(read_u32(&characteristics_output, 20), Ok(0x0B));
+        assert_eq!(read_u64(&characteristics_output, 0), Some(160));
+        assert_eq!(read_u64(&characteristics_output, 8), Some(0xDEAD_BEEF));
+        assert_eq!(read_u32(&characteristics_output, 16), Some(0x120));
+        assert_eq!(read_u32(&characteristics_output, 20), Some(0x0B));
         let mut characteristics_inline = [0u8; CHARACTERISTICS_SIZE];
         process.address_space().unwrap()
             .read(INLINE_ADDRESS, &mut characteristics_inline).unwrap();
-        assert_eq!(read_u32(&characteristics_inline, 0), Ok(0x120));
-        assert_eq!(read_u32(&characteristics_inline, 4), Ok(0x0B));
-        assert_eq!(read_u64(&characteristics_inline, 144), Ok(0x6230326D67));
+        assert_eq!(read_u32(&characteristics_inline, 0), Some(0x120));
+        assert_eq!(read_u32(&characteristics_inline, 4), Some(0x0B));
+        assert_eq!(read_u64(&characteristics_inline, 144), Some(0x6230326D67));
 
         // Ioctl3 GET_TPC_MASKS: the argument struct receives tcp_mask and
         // the second output buffer receives the first GPC's mask.
@@ -10864,10 +10864,10 @@ mod registered_service_request_reply_tests {
         assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
         let mut tpc_output = [0u8; 24];
         process.address_space().unwrap().read(OUTPUT_ADDRESS, &mut tpc_output).unwrap();
-        assert_eq!(read_u32(&tpc_output, 16), Ok(3));
+        assert_eq!(read_u32(&tpc_output, 16), Some(3));
         let mut tpc_inline = [0u8; 4];
         process.address_space().unwrap().read(INLINE_ADDRESS, &mut tpc_inline).unwrap();
-        assert_eq!(read_u32(&tpc_inline, 0), Ok(3));
+        assert_eq!(read_u32(&tpc_inline, 0), Some(3));
 
         // The two outputs must not alias; reject the request before either
         // destination is written.
@@ -11012,7 +11012,7 @@ mod registered_service_request_reply_tests {
         assert!(!sync_runtime.export_event_handle(&process, event_handle)
             .unwrap().signaled.load(Ordering::Acquire));
 
-        runtime.nvdrv.syncpoints.reserve_increment(2, 0xABCD).unwrap();
+        runtime.nvdrv.reserve_syncpoint_increment_for_test(2, 0xABCD).unwrap();
         let retired = runtime.nvdrv_complete_gpu_submission(
             &mut process, &mut sync_runtime, 0xABCD,
         ).unwrap();
