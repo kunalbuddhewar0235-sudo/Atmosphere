@@ -2450,6 +2450,7 @@ impl NvDrvManager {
             NvHostSyncpointError::Busy => NvDrvError::Busy,
             NvHostSyncpointError::Timeout => NvDrvError::Timeout,
             NvHostSyncpointError::SubmissionNotFound => NvDrvError::InvalidState,
+            NvHostSyncpointError::AllocationFailure => NvDrvError::AllocationFailure,
         };
         match command {
             NVHOST_IOCTL_CTRL_SYNCPT_READ => {
