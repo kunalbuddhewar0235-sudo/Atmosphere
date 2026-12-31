@@ -1187,6 +1187,9 @@ fn build_guest_uniform_descriptor_layout_bindings(
     let vertex_bank_count = u32::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS);
     let maximum_binding = vertex_bank_count.checked_mul(2)
         .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+    if constant_buffers.keys().any(|binding| *binding >= maximum_binding) {
+        return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+    }
     let mut stage_counts = [0u32; 2];
     let mut layout_bindings = Vec::new();
     layout_bindings.try_reserve_exact(constant_buffers.len())
