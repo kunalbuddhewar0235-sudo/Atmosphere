@@ -6,29 +6,172 @@ use std::collections::{BTreeMap, HashMap};
 use std::ptr::NonNull;
 use std::sync::RwLock;
 use crate::fallible_shared::FallibleShared;
+use crate::guest_memory_compression::{
+    CompressedGuestPage, PageCompressionError, PageCompressionTier,
+};
 use crate::guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation};
 
 pub const PAGE_SIZE: usize = 4096;
 
 #[derive(Debug)]
+enum GuestBackingStorage {
+    Resident(Box<[u8; PAGE_SIZE]>),
+    Compressed(CompressedGuestPage),
+}
+
+#[derive(Debug)]
 struct GuestBackingPage {
-    bytes: Box<[u8; PAGE_SIZE]>,
-    _reservation: Option<PoolReservation>,
+    storage: GuestBackingStorage,
+    application_reservation: Option<PoolReservation>,
+    compressed_reservation: Option<PoolReservation>,
+    memory_pools: Option<GuestMemoryPools>,
 }
 
 impl GuestBackingPage {
-    fn new(bytes: Box<[u8; PAGE_SIZE]>, reservation: Option<PoolReservation>) -> Self {
-        Self { bytes, _reservation: reservation }
+    fn new(
+        bytes: Box<[u8; PAGE_SIZE]>,
+        application_reservation: Option<PoolReservation>,
+        memory_pools: Option<GuestMemoryPools>,
+    ) -> Self {
+        Self {
+            storage: GuestBackingStorage::Resident(bytes),
+            application_reservation,
+            compressed_reservation: None,
+            memory_pools,
+        }
     }
+
+    fn is_compressed(&self) -> bool {
+        matches!(self.storage, GuestBackingStorage::Compressed(_))
+    }
+
+    fn ensure_resident(&mut self) -> Result<(), MemoryError> {
+        let GuestBackingStorage::Compressed(compressed) = &self.storage else {
+            return Ok(());
+        };
+        let mut restored = [0u8; PAGE_SIZE];
+        compressed.decompress_into(&mut restored).map_err(map_compression_error)?;
+        let application_reservation = self.memory_pools.as_ref()
+            .map(|pools| pools.reserve_application_page(PAGE_SIZE as u64))
+            .transpose()
+            .map_err(map_pool_error)?;
+        let bytes = allocate_page_box(&restored, |layout| unsafe { alloc(layout) })?;
+        self.storage = GuestBackingStorage::Resident(bytes);
+        self.application_reservation = application_reservation;
+        // The compressed lease is released only after the resident allocation
+        // and Application quota are fully established.
+        self.compressed_reservation = None;
+        Ok(())
+    }
+
+    fn compress(
+        &mut self,
+        tier: PageCompressionTier,
+    ) -> Result<Option<usize>, MemoryError> {
+        let GuestBackingStorage::Resident(bytes) = &self.storage else {
+            return Ok(None);
+        };
+        let Some(compressed) = CompressedGuestPage::compress(&bytes[..], tier)
+            .map_err(map_compression_error)?
+        else {
+            return Ok(None);
+        };
+        let compressed_bytes = compressed.compressed_len();
+        let compressed_reservation = if let Some(pools) = &self.memory_pools {
+            match pools.reserve_compressed_backing(compressed_bytes as u64) {
+                Ok(reservation) => Some(reservation),
+                Err(GuestMemoryPoolError::PoolExhausted) => return Ok(None),
+                Err(error) => return Err(map_pool_error(error)),
+            }
+        } else {
+            None
+        };
+        self.storage = GuestBackingStorage::Compressed(compressed);
+        self.compressed_reservation = compressed_reservation;
+        // Releasing the resident lease is the point at which 4 KiB of
+        // Application residency is returned to the fixed guest budget.
+        self.application_reservation = None;
+        Ok(Some(compressed_bytes))
+    }
+
+    fn try_clone_page(&self) -> Result<Self, MemoryError> {
+        let storage = match &self.storage {
+            GuestBackingStorage::Resident(bytes) => {
+                GuestBackingStorage::Resident(allocate_page_box(
+                    &bytes[..],
+                    |layout| unsafe { alloc(layout) },
+                )?)
+            }
+            GuestBackingStorage::Compressed(compressed) => {
+                GuestBackingStorage::Compressed(
+                    compressed.try_clone().map_err(map_compression_error)?,
+                )
+            }
+        };
+        let application_reservation = self.application_reservation.as_ref()
+            .map(PoolReservation::try_clone)
+            .transpose()
+            .map_err(map_pool_error)?;
+        let compressed_reservation = self.compressed_reservation.as_ref()
+            .map(PoolReservation::try_clone)
+            .transpose()
+            .map_err(map_pool_error)?;
+        Ok(Self {
+            storage,
+            application_reservation,
+            compressed_reservation,
+            memory_pools: self.memory_pools.clone(),
+        })
+    }
+
+    fn zero_for_reuse(&mut self) -> Result<bool, MemoryError> {
+        if self.is_compressed() {
+            return Ok(false);
+        }
+        self.deref_mut().fill(0);
+        Ok(true)
+    }
+}
+
+fn allocate_page_box(
+    source: &[u8; PAGE_SIZE],
+    allocate: impl FnOnce(Layout) -> *mut u8,
+) -> Result<Box<[u8; PAGE_SIZE]>, MemoryError> {
+    let layout = Layout::new::<[u8; PAGE_SIZE]>();
+    let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
+        .ok_or(MemoryError::AllocationFailure)?;
+    // SAFETY: pointer is fresh, correctly aligned and initialized before Box owns it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(source.as_ptr(), pointer.as_ptr().cast::<u8>(), PAGE_SIZE);
+        Ok(Box::from_raw(pointer.as_ptr()))
+    }
+}
+
+fn map_compression_error(_error: PageCompressionError) -> MemoryError {
+    MemoryError::CompressionFailure
 }
 
 impl std::ops::Deref for GuestBackingPage {
     type Target = [u8; PAGE_SIZE];
-    fn deref(&self) -> &Self::Target { &self.bytes }
+    fn deref(&self) -> &Self::Target {
+        match &self.storage {
+            GuestBackingStorage::Resident(bytes) => bytes,
+            GuestBackingStorage::Compressed(_) => {
+                panic!("compressed guest page must be restored before access")
+            }
+        }
+    }
 }
 
 impl std::ops::DerefMut for GuestBackingPage {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.bytes }
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.storage {
+            GuestBackingStorage::Resident(bytes) => bytes,
+            GuestBackingStorage::Compressed(_) => {
+                panic!("compressed guest page must be restored before access")
+            }
+        }
+    }
 }
 
 fn map_pool_error(error: GuestMemoryPoolError) -> MemoryError {
@@ -190,6 +333,7 @@ pub enum MemoryError {
     PermissionDenied,
     InvalidInput,
     AllocationFailure,
+    CompressionFailure,
     VersionExhausted,
     MappingGenerationExhausted,
     StaleMappingIdentity,
@@ -289,28 +433,19 @@ fn try_clone_vec<T: Copy>(source: &[T]) -> Result<Vec<T>, MemoryError> {
 fn try_clone_backing_page_with(
     source: &[u8; PAGE_SIZE],
     reservation: Option<PoolReservation>,
+    memory_pools: Option<GuestMemoryPools>,
     allocate: impl FnOnce(Layout) -> *mut u8,
 ) -> Result<GuestBackingPage, MemoryError> {
-    let layout = Layout::new::<[u8; PAGE_SIZE]>();
-    let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
-        .ok_or(MemoryError::AllocationFailure)?;
-    // SAFETY: pointer has the correct layout and source is a valid 4 KiB page.
-    unsafe {
-        std::ptr::copy_nonoverlapping(source.as_ptr(), pointer.as_ptr().cast::<u8>(), PAGE_SIZE);
-        Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation))
-    }
+    let bytes = allocate_page_box(source, allocate)?;
+    Ok(GuestBackingPage::new(bytes, reservation, memory_pools))
 }
 
 fn try_clone_backing_page(source: &GuestBackingPage) -> Result<GuestBackingPage, MemoryError> {
-    let reservation = source._reservation.as_ref()
-        .map(PoolReservation::try_clone)
-        .transpose()
-        .map_err(map_pool_error)?;
-    try_clone_backing_page_with(source, reservation, |layout| unsafe { alloc(layout) })
+    source.try_clone_page()
 }
 
 fn try_copy_page_bytes(source: &[u8; PAGE_SIZE]) -> Result<GuestBackingPage, MemoryError> {
-    try_clone_backing_page_with(source, None, |layout| unsafe { alloc(layout) })
+    try_clone_backing_page_with(source, None, None, |layout| unsafe { alloc(layout) })
 }
 
 
