@@ -112,6 +112,30 @@ pub struct MaxwellVulkanDrawDescription {
     pub compatibility_key: u64,
 }
 
+
+impl MaxwellVulkanDrawDescription {
+    /// Resolve a draw's B197 texture-header and sampler indices against the
+    /// immutable render-state snapshot captured at its trigger. This validates
+    /// descriptor-pool bounds, reads both 32-byte descriptors with revision
+    /// checks, and verifies that the image data range is mapped in guest GPU VA.
+    pub fn resolve_texture_binding<R: GuestGpuMemoryReader>(
+        &self,
+        texture_index: u32,
+        sampler_index: u32,
+        reader: &R,
+    ) -> Result<
+        crate::maxwell_texture_state::ResolvedMaxwellTextureBinding,
+        crate::maxwell_texture_state::TexturePoolError,
+    > {
+        crate::maxwell_texture_state::resolve_texture_sampler(
+            &self.render_state,
+            texture_index,
+            sampler_index,
+            reader,
+        )
+    }
+}
+
 fn index_element_bytes(size: IndexElementSize) -> u8 {
     match size {
         IndexElementSize::UInt8 => 1,
