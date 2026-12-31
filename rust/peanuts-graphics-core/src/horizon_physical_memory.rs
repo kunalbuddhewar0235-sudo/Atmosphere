@@ -5,6 +5,11 @@
 //! Page runs are logical guest-physical allocations; host backing is supplied
 //! lazily by the existing guest-memory/Vulkan backends.
 
+use crate::fallible_shared::FallibleShared;
+use std::sync::{Mutex, MutexGuard};
+
+pub(crate) type SharedHorizonPhysicalMemory = FallibleShared<Mutex<HorizonPhysicalMemory>>;
+
 pub const HORIZON_PAGE_SIZE: u64 = 0x1000;
 pub const SWITCH_1_GUEST_PHYSICAL_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT: u64 =
