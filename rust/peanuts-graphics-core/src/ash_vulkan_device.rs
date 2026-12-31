@@ -558,6 +558,43 @@ mod android {
     }
 
 
+    /// Transfer resources held until the dedicated upload fence signals.
+    /// This object deliberately has no Drop implementation: its owner decides
+    /// whether queue completion is known before freeing Vulkan resources.
+    struct PendingTextureUpload<'manager> {
+        device: Arc<Device>,
+        memory_manager: &'manager TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        accounting_id: u64,
+        staging_buffer: vk::Buffer,
+        staging_memory: vk::DeviceMemory,
+        command_pool: vk::CommandPool,
+        fence: vk::Fence,
+    }
+
+    impl PendingTextureUpload<'_> {
+        fn wait(&self) -> Result<(), vk::Result> {
+            unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX) }
+        }
+
+        fn destroy(self) {
+            unsafe {
+                if self.fence != vk::Fence::null() {
+                    self.device.destroy_fence(self.fence, None);
+                }
+                if self.command_pool != vk::CommandPool::null() {
+                    self.device.destroy_command_pool(self.command_pool, None);
+                }
+                if self.staging_buffer != vk::Buffer::null() {
+                    self.device.destroy_buffer(self.staging_buffer, None);
+                }
+                if self.staging_memory != vk::DeviceMemory::null() {
+                    self.device.free_memory(self.staging_memory, None);
+                }
+            }
+            let _ = self.memory_manager.release_external_backing(self.accounting_id);
+        }
+    }
+
     /// One real Vulkan image allocated for a Switch guest texture/surface.
     /// Tegra-private compression tags are never attached to the Adreno image;
     /// guest COMPRESSIBLE intent remains in layout metadata and uses an
@@ -578,6 +615,7 @@ mod android {
         mip_levels: u32,
         array_layers: u32,
         current_layout: vk::ImageLayout,
+        pending_upload: Option<PendingTextureUpload<'manager>>,
     }
 
     impl VulkanGuestSurfaceImage<'_> {
@@ -590,10 +628,47 @@ mod android {
         pub fn mip_levels(&self) -> u32 { self.mip_levels }
         pub fn extent(&self) -> vk::Extent2D { self.extent }
         pub fn current_layout(&self) -> vk::ImageLayout { self.current_layout }
+        pub fn upload_pending(&self) -> bool { self.pending_upload.is_some() }
+        pub fn ready_image_view(&self) -> Option<vk::ImageView> {
+            if self.pending_upload.is_none()
+                && self.current_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            {
+                Some(self.image_view)
+            } else {
+                None
+            }
+        }
+
+        /// Wait for this image's outstanding transfer. Returns true once the
+        /// image is ready for sampled-image use.
+        pub fn retire_texture_upload(&mut self) -> Result<bool, VulkanAndroidBootstrapError> {
+            let Some(pending) = self.pending_upload.take() else {
+                return Ok(self.current_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            };
+            if let Err(error) = pending.wait() {
+                self.pending_upload = Some(pending);
+                return Err(VulkanAndroidBootstrapError::Vulkan(error));
+            }
+            pending.destroy();
+            self.current_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            Ok(true)
+        }
     }
 
     impl Drop for VulkanGuestSurfaceImage<'_> {
         fn drop(&mut self) {
+            if let Some(pending) = self.pending_upload.take() {
+                // A lost/unresponsive device must not lead to freeing an image
+                // or staging allocation that may still be referenced by work
+                // accepted by vkQueueSubmit. Prefer a bounded-resource leak in
+                // this fatal path to use-after-free of driver-visible handles.
+                if pending.wait().is_err() && self.device.device_wait_idle().is_err() {
+                    core::mem::forget(pending);
+                    return;
+                }
+                pending.destroy();
+                self.current_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            }
             unsafe {
                 if self.image_view != vk::ImageView::null() {
                     self.device.destroy_image_view(self.image_view, None);
@@ -941,6 +1016,7 @@ mod android {
                 mip_levels: 1,
                 array_layers: request.layers,
                 current_layout: vk::ImageLayout::UNDEFINED,
+                pending_upload: None,
             })
         }
 
