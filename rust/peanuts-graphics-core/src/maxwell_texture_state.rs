@@ -9,8 +9,8 @@ use crate::maxwell_render_state::{MaxwellRenderStateSnapshot, RawTextureDescript
 use crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
 
 pub const B197_TEXTURE_DESCRIPTOR_BYTES: u64 = 32;
-pub const MAX_B197_TEXTURE_POOL_INDEX: u32 = (1 << 22) - 1;
-pub const MAX_B197_SAMPLER_POOL_INDEX: u32 = (1 << 20) - 1;
+pub const MAX_B197_TEXTURE_POOL_INDEX: u32 = (1 << 20) - 1;
+pub const MAX_B197_SAMPLER_POOL_INDEX: u32 = (1 << 12) - 1;
 pub const MAX_GUEST_GPU_VA: u64 = (1u64 << 40) - 1;
 pub const MAX_TEXTURE_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_TEXTURE_MIP_LEVELS: usize = 16;
@@ -20,6 +20,23 @@ const TEGRA_GOB_BYTES: u64 = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TexturePoolKind { Header, Sampler }
+
+/// NVN packs a descriptor handle as TIC index in bits 0..19 and TSC index
+/// in bits 20..31. This is the guest shader handle value stored in c[2] or
+/// another guest buffer; it is not a host pointer or GPU virtual address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaxwellTextureHandle {
+    pub texture_index: u32,
+    pub sampler_index: u32,
+}
+
+pub const fn decode_nvn_texture_handle(raw: u32) -> MaxwellTextureHandle {
+    MaxwellTextureHandle {
+        texture_index: raw & 0x000f_ffff,
+        sampler_index: raw >> 20,
+    }
+}
+
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TexturePoolError {
@@ -975,6 +992,14 @@ mod tests {
             address_lower: RawMethodValue { raw: base as u32, valid: 1 },
             maximum_index: RawMethodValue { raw: max_index, valid: 1 },
         }
+    }
+
+
+    #[test]
+    fn decodes_packed_nvn_tic_tsc_handle_fields() {
+        let handle = decode_nvn_texture_handle(0xabc5_4321);
+        assert_eq!(handle.texture_index, 0x54321);
+        assert_eq!(handle.sampler_index, 0xabc);
     }
 
     #[test]
