@@ -944,6 +944,143 @@ mod android {
             })
         }
 
+
+        /// Allocate an optimal-tiled Vulkan image matching the validated
+        /// single-layer 2D Switch texture header. The image is created with all
+        /// declared mips and transfer-destination/sample usage; data remains
+        /// UNDEFINED until a fence-owned upload ticket completes.
+        pub fn create_guest_texture_image<'manager>(
+            &self,
+            memory_manager: &'manager TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+            header: MaxwellTextureHeader,
+        ) -> Result<VulkanGuestSurfaceImage<'manager>, VulkanAndroidBootstrapError> {
+            if header.texture_type != crate::maxwell_texture_state::MaxwellTextureType::TwoD
+                && header.texture_type != crate::maxwell_texture_state::MaxwellTextureType::TwoDNoMipmap
+            {
+                return Err(VulkanAndroidBootstrapError::UnsupportedGuestTextureLayout);
+            }
+            if header.depth_or_layers != 1
+                || header.width == 0
+                || header.height == 0
+                || header.storage_byte_len == 0
+                || header.storage_byte_len > crate::maxwell_texture_state::MAX_TEXTURE_UPLOAD_BYTES
+            {
+                return Err(VulkanAndroidBootstrapError::UnsupportedGuestTextureLayout);
+            }
+            let mip_levels = u32::from(header.max_mip_level) + 1;
+            if header.texture_type == crate::maxwell_texture_state::MaxwellTextureType::TwoDNoMipmap
+                && mip_levels != 1
+            {
+                return Err(VulkanAndroidBootstrapError::UnsupportedGuestTextureLayout);
+            }
+            let format = header.format.vk_format;
+            let properties = unsafe {
+                self.instance.get_physical_device_format_properties(self.physical_device, format)
+            };
+            let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::TRANSFER_DST;
+            if !properties.optimal_tiling_features.contains(required) {
+                return Err(VulkanAndroidBootstrapError::UnsupportedGuestSurfaceFormat);
+            }
+            let image_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D { width: header.width, height: header.height, depth: 1 })
+                .mip_levels(mip_levels)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            let image = unsafe { self.device.create_image(&image_info, None)? };
+            let requirements = unsafe { self.device.get_image_memory_requirements(image) };
+            let memory_type_index = (0..self.memory_properties.memory_type_count)
+                .filter(|index| requirements.memory_type_bits & (1u32 << index) != 0)
+                .find(|index| self.memory_properties.memory_types[*index as usize]
+                    .property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                .or_else(|| (0..self.memory_properties.memory_type_count)
+                    .find(|index| requirements.memory_type_bits & (1u32 << index) != 0));
+            let Some(memory_type_index) = memory_type_index else {
+                unsafe { self.device.destroy_image(image, None); }
+                return Err(VulkanAndroidBootstrapError::NoCompatibleImageMemoryType);
+            };
+            let accounting_id = match memory_manager.charge_external_backing(requirements.size) {
+                Ok(id) => id,
+                Err(_) => {
+                    unsafe { self.device.destroy_image(image, None); }
+                    return Err(VulkanAndroidBootstrapError::GuestGpuMemoryBudgetExceeded);
+                }
+            };
+            let allocation_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(memory_type_index);
+            let memory = match unsafe { self.device.allocate_memory(&allocation_info, None) } {
+                Ok(memory) => memory,
+                Err(error) => {
+                    let _ = memory_manager.release_external_backing(accounting_id);
+                    unsafe { self.device.destroy_image(image, None); }
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            if let Err(error) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+                unsafe {
+                    self.device.free_memory(memory, None);
+                    self.device.destroy_image(image, None);
+                }
+                let _ = memory_manager.release_external_backing(accounting_id);
+                return Err(VulkanAndroidBootstrapError::Vulkan(error));
+            }
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: mip_levels,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            let image_view = match unsafe { self.device.create_image_view(&view_info, None) } {
+                Ok(view) => view,
+                Err(error) => {
+                    unsafe {
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(memory, None);
+                    }
+                    let _ = memory_manager.release_external_backing(accounting_id);
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            let layout = GuestSurfaceLayout {
+                compression_requested: false,
+                hardware_compression_eligible: false,
+                compression_kind: crate::switch1_gpu_compression::TegraCompressionKind::Generic16Bx2,
+                storage_alignment_bytes: crate::switch1_gpu_compression::HORIZON_TEXTURE_DEFAULT_ALIGNMENT_BYTES,
+                uncompressed_storage_bytes: header.level_zero_byte_len,
+                allocated_storage_bytes: header.storage_byte_len,
+                layer_stride_bytes: 0,
+                zcull_bytes: 0,
+            };
+            Ok(VulkanGuestSurfaceImage {
+                device: Arc::clone(&self.device),
+                memory_manager,
+                accounting_id,
+                accounted_bytes: requirements.size,
+                image,
+                image_view,
+                memory,
+                format,
+                layout,
+                representation: HostSurfaceRepresentation::UncompressedFallback,
+                extent: vk::Extent2D { width: header.width, height: header.height },
+                mip_levels,
+                array_layers: 1,
+                current_layout: vk::ImageLayout::UNDEFINED,
+            })
+        }
+
         pub fn physical_device_name(&self) -> &str {
             &self.physical_device_name
         }
