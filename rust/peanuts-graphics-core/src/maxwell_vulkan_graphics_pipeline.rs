@@ -2675,6 +2675,151 @@ mod tests {
         ));
     }
 
+
+    struct TestGuestTextureImage {
+        identity: GuestGpuBufferIdentity,
+        revision: u64,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+        ready: bool,
+    }
+
+    impl GuestTextureImageOwner for TestGuestTextureImage {
+        fn guest_resource_identity(&self) -> Option<GuestGpuBufferIdentity> {
+            Some(self.identity)
+        }
+        fn guest_content_revision(&self) -> Option<u64> { Some(self.revision) }
+        fn image_view(&self) -> vk::ImageView { self.view }
+        fn image_layout(&self) -> vk::ImageLayout { self.layout }
+        fn is_ready_for_sampling(&self) -> bool { self.ready }
+    }
+
+    fn sampled_texture_shader_pair() -> CompiledGuestGraphicsShaderPair {
+        let modules = emit_bootstrap_graphics_shader_pair().unwrap();
+        let vertex_digest = spirv_digest(&modules.vertex);
+        let fragment_digest = spirv_digest(&modules.fragment);
+        CompiledGuestGraphicsShaderPair {
+            vertex_spirv: modules.vertex,
+            fragment_spirv: modules.fragment,
+            vertex_digest,
+            fragment_digest,
+            vertex_inputs: HashMap::new(),
+            constant_buffers: HashMap::new(),
+            texture_bindings: vec![GuestTextureDescriptorBinding {
+                stage: ShaderStage::Fragment,
+                texture_index: 7,
+                descriptor_binding: 68,
+            }],
+        }
+    }
+
+    #[test]
+    fn builds_sampled_image_layout_and_validates_tic_owner_identity_revision_and_layout() {
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let pair = sampled_texture_shader_pair();
+        let layout = build_guest_descriptor_layout_bindings(&pair, &limits)
+            .expect("sampled image descriptor layout");
+        assert_eq!(layout.len(), 1);
+        assert_eq!(layout[0].binding, 68);
+        assert_eq!(layout[0].descriptor_type, vk::DescriptorType::SAMPLED_IMAGE);
+        assert_eq!(layout[0].stage_flags, vk::ShaderStageFlags::FRAGMENT);
+
+        let identity = GuestGpuBufferIdentity {
+            memory_handle: 91,
+            allocation_generation: 5,
+            allocation_offset: 0x200,
+        };
+        let owner = TestGuestTextureImage {
+            identity,
+            revision: 42,
+            view: vk::ImageView::from_raw(17),
+            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ready: true,
+        };
+        let binding = NativeGuestTextureBinding::new(7, identity, 42, &owner)
+            .expect("revision-qualified ready TIC image");
+        let native = [binding];
+        let descriptors = VulkanGraphicsDrawExecutor::build_guest_sampled_image_descriptor_bindings(
+            &pair, Some(&native), &limits,
+        ).expect("validated TIC view");
+        assert_eq!(descriptors.len(), 1);
+        assert_eq!(descriptors[0].binding, 68);
+        assert_eq!(descriptors[0].image_info.image_view, owner.view);
+        assert_eq!(descriptors[0].image_info.image_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert!(core::ptr::eq(descriptors[0].owner, &owner));
+
+        let stale = [NativeGuestTextureBinding {
+            texture_index: 7,
+            guest_identity: identity,
+            content_revision: 41,
+            owner: &owner,
+        }];
+        assert_eq!(
+            VulkanGraphicsDrawExecutor::build_guest_sampled_image_descriptor_bindings(
+                &pair, Some(&stale), &limits,
+            ).err(),
+            Some(VulkanGraphicsExecutorError::InvalidNativeTextureBinding),
+        );
+        let duplicate = [binding, binding];
+        assert_eq!(
+            VulkanGraphicsDrawExecutor::build_guest_sampled_image_descriptor_bindings(
+                &pair, Some(&duplicate), &limits,
+            ).err(),
+            Some(VulkanGraphicsExecutorError::InvalidNativeTextureBinding),
+        );
+        assert_eq!(
+            VulkanGraphicsDrawExecutor::build_guest_sampled_image_descriptor_bindings(
+                &pair, None, &limits,
+            ).err(),
+            Some(VulkanGraphicsExecutorError::MissingNativeTextureBinding),
+        );
+    }
+
+    #[test]
+    fn rejects_unretired_texture_upload_and_wrong_image_layout_before_descriptor_write() {
+        let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        let pair = sampled_texture_shader_pair();
+        let identity = GuestGpuBufferIdentity {
+            memory_handle: 92,
+            allocation_generation: 6,
+            allocation_offset: 0,
+        };
+        let not_ready = TestGuestTextureImage {
+            identity,
+            revision: 1,
+            view: vk::ImageView::from_raw(18),
+            layout: vk::ImageLayout::UNDEFINED,
+            ready: false,
+        };
+        assert!(NativeGuestTextureBinding::new(7, identity, 1, &not_ready).is_none());
+        let wrong_layout = TestGuestTextureImage {
+            layout: vk::ImageLayout::GENERAL,
+            ready: true,
+            ..not_ready
+        };
+        assert!(NativeGuestTextureBinding::new(7, identity, 1, &wrong_layout).is_none());
+        let mismatched_identity = TestGuestTextureImage {
+            identity: GuestGpuBufferIdentity {
+                memory_handle: 93,
+                allocation_generation: 6,
+                allocation_offset: 0,
+            },
+            revision: 1,
+            view: vk::ImageView::from_raw(19),
+            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ready: true,
+        };
+        assert!(NativeGuestTextureBinding::new(7, identity, 1, &mismatched_identity).is_none());
+
+        assert!(build_guest_descriptor_layout_bindings(
+            &pair,
+            &GraphicsDeviceLimits {
+                max_per_stage_descriptor_sampled_images: 0,
+                ..limits
+            },
+        ).is_err());
+    }
+
     #[test]
     fn validates_stage_distinct_native_uniform_buffer_descriptor_bindings() {
         let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
