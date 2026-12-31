@@ -37,6 +37,9 @@ pub enum SphType {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SphShaderType {
+    /// First Maxwell vertex slot (VERTEX_CULL_BEFORE_FETCH), SPH shader_type 0.
+    VertexA = 0,
+    /// Second/ordinary Maxwell vertex slot, SPH shader_type 1.
     Vertex = 1,
     TessellationInit = 2,
     Tessellation = 3,
@@ -47,7 +50,7 @@ pub enum SphShaderType {
 impl SphShaderType {
     pub const fn to_shader_stage(self) -> ShaderStage {
         match self {
-            Self::Vertex => ShaderStage::Vertex,
+            Self::VertexA | Self::Vertex => ShaderStage::Vertex,
             Self::TessellationInit => ShaderStage::TessellationControl,
             Self::Tessellation => ShaderStage::TessellationEvaluation,
             Self::Geometry => ShaderStage::Geometry,
@@ -208,6 +211,7 @@ pub fn parse_maxwell_sph_v3(bytes: &[u8]) -> Result<MaxwellSphHeader, SphError> 
 
     let raw_shader_type = read_mw(&words, 10, 13);
     let shader_type = match raw_shader_type {
+        0 => SphShaderType::VertexA,
         1 => SphShaderType::Vertex,
         2 => SphShaderType::TessellationInit,
         3 => SphShaderType::Tessellation,
@@ -220,7 +224,8 @@ pub fn parse_maxwell_sph_v3(bytes: &[u8]) -> Result<MaxwellSphHeader, SphError> 
         (SphType::Pixel, SphShaderType::Pixel) => {}
         (
             SphType::Vtg,
-            SphShaderType::Vertex
+            SphShaderType::VertexA
+            | SphShaderType::Vertex
             | SphShaderType::TessellationInit
             | SphShaderType::Tessellation
             | SphShaderType::Geometry,
@@ -553,6 +558,45 @@ mod tests {
 
         let decoded = parse_maxwell_sph_v3_for_stage(&encoded, ShaderStage::Vertex).unwrap();
         assert_eq!(decoded, header);
+    }
+
+    #[test]
+    fn round_trips_vertex_a_sph_type_zero_as_the_vertex_stage() {
+        let mut header = MaxwellSphHeader::vertex_with_io(
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            [true; 4],
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+        );
+        header.shader_type = SphShaderType::VertexA;
+
+        let encoded = header.encode();
+        let first_word = u32::from_le_bytes(encoded[0..4].try_into().unwrap());
+        assert_eq!((first_word >> 10) & 0x0f, 0);
+
+        let decoded = parse_maxwell_sph_v3_for_stage(&encoded, ShaderStage::Vertex).unwrap();
+        assert_eq!(decoded, header);
+        assert_eq!(decoded.stage(), ShaderStage::Vertex);
+    }
+
+    #[test]
+    fn rejects_vertex_a_shader_type_zero_in_a_pixel_sph() {
+        let mut encoded = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            [[true; 4]; MAXWELL_COLOR_TARGET_COUNT],
+            false,
+        ).encode();
+        let mut first_word = u32::from_le_bytes(encoded[0..4].try_into().unwrap());
+        first_word &= !(0x0f << 10);
+        encoded[0..4].copy_from_slice(&first_word.to_le_bytes());
+
+        assert_eq!(
+            parse_maxwell_sph_v3(&encoded),
+            Err(SphError::TypeShaderMismatch {
+                sph_type: SphType::Pixel,
+                shader_type: SphShaderType::VertexA,
+            })
+        );
     }
 
     #[test]
