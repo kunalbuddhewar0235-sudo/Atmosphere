@@ -316,7 +316,7 @@ impl GuestMemorySharedRegion {
             let page_offset = absolute % PAGE_SIZE;
             let amount = (PAGE_SIZE - page_offset).min(output.len() - copied);
             let slot = self.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-            let page = {
+            let mut page = {
                 let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
                 if let Some(page) = guard.as_mut() {
                     page.ensure_resident()?;
@@ -3254,8 +3254,10 @@ mod tests {
 
         // Both the release path and the acquire path preserve zero-fill
         // semantics; a recycled page must not expose bytes from its prior owner.
-        let recycled = memory.allocate_backing_page().unwrap();
-        assert!(recycled.iter().all(|byte| *byte == 0));
+        let mut recycled = memory.allocate_backing_page().unwrap();
+        let mut recycled_bytes = [1u8; PAGE_SIZE];
+        recycled.read_all(&mut recycled_bytes).unwrap();
+        assert!(recycled_bytes.iter().all(|byte| *byte == 0));
         assert_eq!(
             memory.cached_backing_pages.len(),
             MAX_CACHED_GUEST_BACKING_PAGES - 1
@@ -3478,7 +3480,9 @@ mod tests {
     #[test]
     fn snapshot_page_copy_reports_allocation_failure_without_losing_source() {
         let source = Box::new([0x5au8; PAGE_SIZE]);
-        let result = try_clone_backing_page_with(&source, None, |_layout| core::ptr::null_mut());
+        let result = try_clone_backing_page_with(
+            &source, None, None, |_layout| core::ptr::null_mut(),
+        );
         assert!(matches!(result, Err(MemoryError::AllocationFailure)));
         assert_eq!(source[0], 0x5a);
         assert_eq!(source[PAGE_SIZE - 1], 0x5a);
