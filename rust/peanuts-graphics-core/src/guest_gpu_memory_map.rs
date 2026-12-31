@@ -1205,14 +1205,14 @@ mod tests {
             ResourceAccess::ReadWrite,
             &memory,
         ).expect("register GPU object");
-        gpu_map.reserve_gpu_va_at(0x4100_0000, 1, PAGE_SIZE as u32)
+        gpu_map.reserve_gpu_va_at(0x4000_0000, 1, PAGE_SIZE as u32)
             .expect("reserve GPU VA");
         gpu_map.map_buffer_at_with_memory(
             &mut memory,
             identity,
             0,
             PAGE_SIZE as u64,
-            0x4100_0000,
+            0x4000_0000,
         ).expect("map guest PFN into NvGPU VA");
 
         gpu_map.retain_gpu_submission(77, &memory)
@@ -1226,7 +1226,7 @@ mod tests {
 
         // The guest can unmap its NvGPU VA and CPU mapping, but the queued
         // submission still owns a GPU reference to the committed PFN.
-        gpu_map.unmap_buffer_with_memory(&mut memory, 0x4100_0000)
+        gpu_map.unmap_buffer_with_memory(&mut memory, 0x4000_0000)
             .expect("NVGPU unmap");
         memory.unmap(0x18000).expect("guest CPU unmap");
         memory.trim_cached_backing_pages();
