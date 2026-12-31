@@ -2344,18 +2344,51 @@ pub fn android_main(app: AndroidApp) {
                         } else {
                             match prepare_native_gpu_submission(active, &live_batch) {
                                 Ok(native_bindings) => {
-                                    let result = match active.graphics_executor.as_mut() {
-                                        Some(executor) => Some(
-                                            active._gpu.present_graphics_draws_with_native_buffers_tracked(
-                                                clear, executor, &live_batch, &native_bindings,
-                                            )
-                                        ),
-                                        None if live_batch.draws.is_empty() => {
-                                            Some(active._gpu.present_clear_frame_tracked(clear))
-                                        }
-                                        None => None,
+                                    let session_handle = active.frame_coordinator.queued_session_handle()
+                                        .filter(|handle| *handle != 0)
+                                        .unwrap_or(0);
+                                    let texture_groups_result = {
+                                        let gpu = &active._gpu;
+                                        let texture_resources = &mut active.guest_texture_resources;
+                                        prepare_native_guest_textures(
+                                            gpu,
+                                            texture_resources,
+                                            &live_batch,
+                                            session_handle,
+                                        )
                                     };
-                                    Some(result)
+                                    match texture_groups_result {
+                                        Ok(texture_groups) => {
+                                            let result = match active.graphics_executor.as_mut() {
+                                                Some(executor) => {
+                                                    let tracked = active._gpu
+                                                        .present_graphics_draws_with_native_texture_groups_tracked(
+                                                            clear,
+                                                            executor,
+                                                            &live_batch,
+                                                            &native_bindings,
+                                                            &texture_groups,
+                                                        );
+                                                    let outcome = tracked.outcome;
+                                                    // The ActiveVulkanWindow owns each image independently;
+                                                    // these leases only prevent callers from dropping a
+                                                    // referenced owner before the recorded frame is settled.
+                                                    drop(tracked.texture_leases);
+                                                    Some(outcome)
+                                                }
+                                                None if live_batch.draws.is_empty() => {
+                                                    Some(active._gpu.present_clear_frame_tracked(clear))
+                                                }
+                                                None => None,
+                                            };
+                                            Some(result)
+                                        }
+                                        Err(error) => {
+                                            eprintln!("Peanuts guest texture preparation rejected the draw batch: {error}");
+                                            active.guest_texture_resources.clear();
+                                            Some(None)
+                                        }
+                                    }
                                 }
                                 Err(error) => {
                                     eprintln!("Peanuts native guest GPU preparation rejected the draw batch: {error}");
