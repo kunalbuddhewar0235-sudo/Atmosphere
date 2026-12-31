@@ -17,6 +17,19 @@ std::string report(bool ok, const char* stage, const char* detail = "") {
     if (detail && *detail) out << ",\"detail\":\"" << detail << "\"";
     return out.str() + "}";
 }
+
+// Preserve the Rust pool metrics even when the device-side allocation,
+// readback, fragmentation or reclamation check fails. The caller can then
+// distinguish an allocation failure from a cleanup/accounting mismatch.
+std::string reportWithPool(
+    bool ok, const char* stage, const char* detail,
+    const std::string& poolReport) {
+    std::string json = report(ok, stage, detail);
+    if (poolReport.empty()) return json;
+    json.pop_back();
+    json += ",\"rustVulkanPoolReclamation\":" + poolReport + "}";
+    return json;
+}
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -121,7 +134,9 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     stage = "rustVulkanPoolReclamation";
     std::string rustPoolReclamationReport;
     if (!cachePtr->runRustMemoryReclamationTest(rustPoolReclamationReport, failure))
-        return finish(false, report(false, "rustVulkanPoolReclamation", failure.c_str()));
+        return finish(false, reportWithPool(
+            false, "rustVulkanPoolReclamation", failure.c_str(),
+            rustPoolReclamationReport));
 
     stage = "cacheHit";
     peanuts::vulkan::GuestBuffer* reused = nullptr;

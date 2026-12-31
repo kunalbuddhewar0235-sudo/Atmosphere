@@ -105,6 +105,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
  private lateinit var headerKeysSelectionStatus: TextView
  private lateinit var liveStats: TextView
  private var vulkanDiagnosticJson: String = ""
+ @Volatile private var latestPhase083Json: String = ""
  private var latestBenchmarkJson: String = ""
  private lateinit var saveBenchmarkButton: Button
  private var latestRetirementJson: String = ""
@@ -2230,30 +2231,56 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
   root.addView(guestDrawIntegrationStatus)
   root.addView(label("Buffer-cache reuse is exercised by reacquiring both guest buffers in the same diagnostic run. This validates the bridge and indexed-draw path with a synthetic fixture, not arbitrary game memory or live Switch commands.",13f))
   root.addView(label("PHASE 0.83 · REAL VULKAN BUFFER-CACHE LIFECYCLE",18f,true))
-  val guestBufferCacheStatus=label("Device-side revision replacement and fence-retirement test not run yet.",13f)
+  val guestBufferCacheStatus=label("Device-side pool allocation, fragmentation, reclamation and fence-retirement test not run yet.",13f)
+  val guestBufferCacheCopyButton=Button(this).apply {
+   text="COPY PHASE 0.83 + MEMORY-POOL JSON"
+   isEnabled=false
+   setOnClickListener {
+    val json=latestPhase083Json
+    if(json.isBlank()){
+     guestBufferCacheStatus.text="No completed Phase 0.83 report is available yet."
+    }else{
+     val clipboard=getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+     clipboard.setPrimaryClip(ClipData.newPlainText("Peanuts Atmosphere Phase 0.83 Vulkan pool report",json))
+     guestBufferCacheStatus.text=guestBufferCacheStatus.text.toString()+"\nFull Phase 0.83 JSON copied to clipboard."
+    }
+   }
+  }
   root.addView(Button(this).apply {
-   text="RUN PHASE 0.83 · BUFFER CACHE LIFECYCLE"
+   text="RUN PHASE 0.83 · BUFFER CACHE + VULKAN POOL"
    setOnClickListener {
     isEnabled=false
     val button=this
-    guestBufferCacheStatus.text="Uploading guest buffers, submitting GPU use, replacing revision and checking fence retirement…"
+    latestPhase083Json=""
+    guestBufferCacheCopyButton.isEnabled=false
+    guestBufferCacheStatus.text="Running real Vulkan pool allocation, fragmentation, mapped write/readback, reclamation and fence-retirement checks…"
     thread(name="Peanuts-Buffer-Cache-Device") {
      val result=try{JSONObject(NativeVulkanProbe.runGuestBufferCacheDeviceTest())}
       catch(error:Throwable){JSONObject().put("ok",false).put("stage","bufferCacheDeviceJNI").put("detail",error.message?:error.javaClass.simpleName)}
      runOnUiThread {
-      guestBufferCacheStatus.text=if(result.optBoolean("ok")){
-       val pool=result.optJSONObject("rustVulkanPoolReclamation")
-       val poolSummary=if(pool!=null&&pool.optBoolean("ok"))
-        " · Vulkan pool blocks "+pool.optInt("poolBlocksBefore")+"/"+pool.optInt("peakPoolBlocks")+"/"+pool.optInt("poolBlocksAfter")+" (before/peak/after), bytes "+pool.optLong("poolBytesBefore")+"/"+pool.optLong("peakPoolBytes")+"/"+pool.optLong("poolBytesAfter")
-       else " · Vulkan pool reclamation report missing"
-       "PASS · "+result.optString("deviceName")+" · upload/cache hit/revision replacement verified · old buffer retained before fence and released after fence"+poolSummary
-      }else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
+      latestPhase083Json=result.toString(2)
+      guestBufferCacheCopyButton.isEnabled=true
+      val pool=result.optJSONObject("rustVulkanPoolReclamation")
+      val poolSummary=if(pool!=null)
+       " · pool allocations="+pool.optInt("allocationsTested")+
+        "; blocks(before/peak/after)="+pool.optInt("poolBlocksBefore")+"/"+pool.optInt("peakPoolBlocks")+"/"+pool.optInt("poolBlocksAfter")+
+        "; bytes(before/peak/after)="+pool.optLong("poolBytesBefore")+"/"+pool.optLong("peakPoolBytes")+"/"+pool.optLong("poolBytesAfter")+
+        "; live(before/after)="+pool.optLong("liveBytesBefore")+"/"+pool.optLong("liveBytesAfter")
+      else " · pool report unavailable"
+      val poolPassed=pool!=null&&pool.optBoolean("ok")&&
+       pool.optLong("poolBytesBefore")==pool.optLong("poolBytesAfter")&&
+       pool.optInt("poolBlocksBefore")==pool.optInt("poolBlocksAfter")&&
+       pool.optLong("liveBytesBefore")==pool.optLong("liveBytesAfter")
+      guestBufferCacheStatus.text=if(result.optBoolean("ok")&&poolPassed)
+       "PASS · "+result.optString("deviceName")+" · pool growth, fragmented reuse, baseline reclamation and live accounting verified · old buffer retained until fence completion"+poolSummary
+      else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")+poolSummary
       button.isEnabled=true
      }
     }
    }
   })
   root.addView(guestBufferCacheStatus)
+  root.addView(guestBufferCacheCopyButton)
   root.addView(label("Uses a real Vulkan transfer submission against the old cached buffer. The old resource must remain retired until its submission fence completes; the updated revision must upload independently.",12f))
   root.addView(label("PHASE 0.84 · MULTI-SUBMISSION CACHE STRESS",18f,true))
   val cacheStressStatus=label("Multi-allocation stress and serial-ordered retirement test not run yet.",13f)
