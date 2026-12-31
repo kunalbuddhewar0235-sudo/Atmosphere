@@ -2087,16 +2087,23 @@ impl VulkanGraphicsDrawExecutor {
             return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor);
         }
 
-        let unique_tics = pair.texture_bindings.iter()
-            .map(|binding| binding.texture_index)
-            .collect::<BTreeSet<_>>();
-        if unique_tics.len() != native_textures.len() {
+        let mut unique_tic_count = 0usize;
+        for (index, descriptor) in pair.texture_bindings.iter().enumerate() {
+            if !pair.texture_bindings[..index].iter()
+                .any(|previous| previous.texture_index == descriptor.texture_index)
+            {
+                unique_tic_count = unique_tic_count.checked_add(1)
+                    .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+            }
+        }
+        if unique_tic_count != native_textures.len() {
             return Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding);
         }
         for (index, texture) in native_textures.iter().enumerate() {
             if native_textures[..index].iter()
                 .any(|previous| previous.texture_index == texture.texture_index)
-                || !unique_tics.contains(&texture.texture_index)
+                || !pair.texture_bindings.iter()
+                    .any(|descriptor| descriptor.texture_index == texture.texture_index)
                 || !texture.owner.is_ready_for_sampling()
                 || texture.owner.image_view() == vk::ImageView::null()
                 || texture.owner.image_layout() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
@@ -2113,9 +2120,9 @@ impl VulkanGraphicsDrawExecutor {
         let mut stage_counts = [0u32; 2];
         let mut previous_binding = None;
         for descriptor in &pair.texture_bindings {
-            let (stage_index, stage_flags) = match descriptor.stage {
-                ShaderStage::Vertex => (0usize, vk::ShaderStageFlags::VERTEX),
-                ShaderStage::Fragment => (1usize, vk::ShaderStageFlags::FRAGMENT),
+            let stage_index = match descriptor.stage {
+                ShaderStage::Vertex => 0usize,
+                ShaderStage::Fragment => 1usize,
                 _ => return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor),
             };
             stage_counts[stage_index] = stage_counts[stage_index].checked_add(1)
@@ -2134,7 +2141,6 @@ impl VulkanGraphicsDrawExecutor {
             let native = native_textures.iter()
                 .find(|binding| binding.texture_index == descriptor.texture_index)
                 .ok_or(VulkanGraphicsExecutorError::MissingNativeTextureBinding)?;
-            let _ = stage_flags;
             descriptors.push(GuestSampledImageDescriptorBinding {
                 binding: descriptor.descriptor_binding,
                 image_info: vk::DescriptorImageInfo::default()
