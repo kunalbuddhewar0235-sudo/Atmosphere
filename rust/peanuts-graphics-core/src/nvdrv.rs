@@ -2425,13 +2425,10 @@ impl NvDrvManager {
                 write_u32(&mut output, 4, 1)?;
                 Ok(output)
             }
-            NVHOST_CTRL_GPU_PMU_GET_LOAD => {
-                let mut output = ioctl_fixed_output(input, 4)?;
-                // Switch libnx/Yuzu compatibility reports a full load when
-                // no Tegra PMU load counter is available.
-                write_u32(&mut output, 0, 100)?;
-                Ok(output)
-            }
+            // This ioctl reports a live Tegra PMU counter on Switch. The
+            // Android backend has no equivalent counter; never publish a
+            // synthetic utilization percentage.
+            NVHOST_CTRL_GPU_PMU_GET_LOAD => Err(NvDrvError::NotSupported),
             NVHOST_CTRL_GPU_GET_GPU_TIME => {
                 require_len(input, 16)?;
                 let mut output = input.to_vec();
@@ -3126,8 +3123,8 @@ mod transfer_memory_initialization_tests {
         let pmu_load = manager.ioctl(
             fd, NVHOST_CTRL_GPU_PMU_GET_LOAD, &[], &mut memory_api,
         );
-        assert_eq!(pmu_load.result, NvResultCode::Success);
-        assert_eq!(read_u32(&pmu_load.output, 0), Ok(100));
+        assert_eq!(pmu_load.result, NvResultCode::NotImplemented);
+        assert!(pmu_load.output.is_empty());
 
         let gpu_time_input = [0u8; 16];
         let first_gpu_time = manager.ioctl(
