@@ -699,7 +699,15 @@ pub fn decode_and_lower_gm20b_graphics_program(
             return Err(Gm20bDecodeError::UnsupportedSphFeature("omap_sample_mask"));
         }
         fragment_color_outputs = *omap_color;
-        fragment_color_registers = sph.pixel_color_output_registers().unwrap_or_default();
+        fragment_color_registers.try_reserve_exact(MAXWELL_COLOR_TARGET_COUNT * 4)
+            .map_err(|_| Gm20bDecodeError::AllocationFailure)?;
+        for (render_target, components) in omap_color.iter().enumerate() {
+            for (component, &enabled) in components.iter().enumerate() {
+                if enabled {
+                    fragment_color_registers.push((render_target as u8, component as u8));
+                }
+            }
+        }
         if *omap_depth {
             let depth_gpr = fragment_color_registers.len();
             if depth_gpr >= usize::from(MAXWELL_RZ) {
