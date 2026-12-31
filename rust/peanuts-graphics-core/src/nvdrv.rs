@@ -412,6 +412,15 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
         drop(batch);
         Ok(report)
     }
+
+    fn retain_gpu_submission(&mut self, submission_id: u64) -> Result<(), NvDrvError> {
+        AuthenticatedTitleRuntime::retain_gpu_submission(self, submission_id)
+            .map_err(|_| NvDrvError::AddressSpace)
+    }
+
+    fn release_gpu_submission(&mut self, submission_id: u64) {
+        let _ = AuthenticatedTitleRuntime::retire_gpu_submission(self, submission_id);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
