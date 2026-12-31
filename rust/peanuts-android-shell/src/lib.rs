@@ -1188,7 +1188,7 @@ fn read_bounded_key_file(path: &std::path::Path, maximum_bytes: usize, required:
 #[cfg(target_os = "android")]
 fn launch_selected_package(app: &AndroidApp, launcher: &mut crate::launcher::LauncherState) -> Result<(), String> {
     let Some(selected) = launcher.selected_game() else {
-        return Err("Select an NSP package first.".to_owned());
+        return Err("Select an NSP or XCI package first.".to_owned());
     };
     let container = selected.container;
     let package_path = selected.path.clone();
