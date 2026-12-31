@@ -68,6 +68,81 @@ pub struct RawScissorState {
     pub vertical: RawMethodValue,
 }
 
+/// ZETA (depth/stencil attachment) registers documented by
+/// envytools/envytools rnndb/graph/gf100_3d.xml.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawDepthTargetState {
+    pub address_upper: RawMethodValue,
+    pub address_lower: RawMethodValue,
+    pub format: RawMethodValue,
+    pub block_dimensions: RawMethodValue,
+    pub layer_stride: RawMethodValue,
+    pub horizontal: RawMethodValue,
+    pub vertical: RawMethodValue,
+    pub array_mode: RawMethodValue,
+    pub enable: RawMethodValue,
+}
+
+/// Fixed-function depth and front/back stencil registers. Values remain raw
+/// until the renderer validates each guest enum and attachment capability.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawDepthStencilState {
+    pub depth_test_enable: RawMethodValue,
+    pub depth_write_enable: RawMethodValue,
+    pub depth_test_function: RawMethodValue,
+    pub depth_bounds_min: RawMethodValue,
+    pub depth_bounds_max: RawMethodValue,
+    pub stencil_enable: RawMethodValue,
+    pub stencil_front_op_fail: RawMethodValue,
+    pub stencil_front_op_depth_fail: RawMethodValue,
+    pub stencil_front_op_depth_pass: RawMethodValue,
+    pub stencil_front_function: RawMethodValue,
+    pub stencil_front_reference: RawMethodValue,
+    pub stencil_front_function_mask: RawMethodValue,
+    pub stencil_front_write_mask: RawMethodValue,
+    pub stencil_two_side_enable: RawMethodValue,
+    pub stencil_back_op_fail: RawMethodValue,
+    pub stencil_back_op_depth_fail: RawMethodValue,
+    pub stencil_back_op_depth_pass: RawMethodValue,
+    pub stencil_back_function: RawMethodValue,
+    pub stencil_back_reference: RawMethodValue,
+    pub stencil_back_function_mask: RawMethodValue,
+    pub stencil_back_write_mask: RawMethodValue,
+}
+
+/// Blend state common to the eight Maxwell render-target slots.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawBlendState {
+    pub independent: RawMethodValue,
+    pub color: [RawMethodValue; 4],
+    pub separate_alpha: RawMethodValue,
+    pub equation_rgb: RawMethodValue,
+    pub source_rgb: RawMethodValue,
+    pub destination_rgb: RawMethodValue,
+    pub equation_alpha: RawMethodValue,
+    pub source_alpha: RawMethodValue,
+    pub destination_alpha: RawMethodValue,
+    pub common_enable: RawMethodValue,
+    pub target_enable: [RawMethodValue; 8],
+    pub color_mask_common: RawMethodValue,
+}
+
+/// Per-target IBLEND register bank (0x20-byte stride, eight targets).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawIndependentBlendState {
+    pub separate_alpha: RawMethodValue,
+    pub equation_rgb: RawMethodValue,
+    pub source_rgb: RawMethodValue,
+    pub destination_rgb: RawMethodValue,
+    pub equation_alpha: RawMethodValue,
+    pub source_alpha: RawMethodValue,
+    pub destination_alpha: RawMethodValue,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellRenderStateSnapshot {
@@ -82,6 +157,10 @@ pub struct MaxwellRenderStateSnapshot {
     pub viewport_pixel: RawMethodValue,
     pub viewport_scale_offset: RawMethodValue,
     pub viewport_clip_control: RawMethodValue,
+    pub depth_target: RawDepthTargetState,
+    pub depth_stencil: RawDepthStencilState,
+    pub blend: RawBlendState,
+    pub independent_blend: [RawIndependentBlendState; 8],
 }
 
 #[repr(C)]
@@ -217,11 +296,91 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
         return true;
     }
 
+    // Blend constant is a four-word float register bank.
+    if (0x131c..0x132c).contains(&method) {
+        let index = usize::from(method - 0x131c) / 4;
+        let Some(field) = state.blend.color.get_mut(index) else { return false; };
+        assign(field, value);
+        return true;
+    }
+    // Eight common blend-enable booleans.
+    if (0x1360..0x1380).contains(&method) {
+        let index = usize::from(method - 0x1360) / 4;
+        let Some(field) = state.blend.target_enable.get_mut(index) else { return false; };
+        assign(field, value);
+        return true;
+    }
+    // Eight independent IBLEND banks, each with a 0x20-byte stride.
+    if (0x1e00..0x1f00).contains(&method) {
+        let relative = usize::from(method - 0x1e00);
+        let index = relative / 0x20;
+        let slot = relative % 0x20;
+        let Some(blend) = state.independent_blend.get_mut(index) else { return false; };
+        let field = match slot {
+            0x00 => &mut blend.separate_alpha,
+            0x04 => &mut blend.equation_rgb,
+            0x08 => &mut blend.source_rgb,
+            0x0c => &mut blend.destination_rgb,
+            0x10 => &mut blend.equation_alpha,
+            0x14 => &mut blend.source_alpha,
+            0x18 => &mut blend.destination_alpha,
+            _ => return false,
+        };
+        assign(field, value);
+        return true;
+    }
+
+    // Special viewport controls.
     let field = match method {
         0x0d7c => &mut state.viewport_z_clip,
         0x1924 => &mut state.viewport_pixel,
         0x192c => &mut state.viewport_scale_offset,
         0x193c => &mut state.viewport_clip_control,
+        // ZETA target address/format/layout and enable.
+        0x0fe0 => &mut state.depth_target.address_upper,
+        0x0fe4 => &mut state.depth_target.address_lower,
+        0x0fe8 => &mut state.depth_target.format,
+        0x0fec => &mut state.depth_target.block_dimensions,
+        0x0ff0 => &mut state.depth_target.layer_stride,
+        0x1228 => &mut state.depth_target.horizontal,
+        0x122c => &mut state.depth_target.vertical,
+        0x1230 => &mut state.depth_target.array_mode,
+        0x1538 => &mut state.depth_target.enable,
+        // Depth test and write controls.
+        0x12cc => &mut state.depth_stencil.depth_test_enable,
+        0x12e8 => &mut state.depth_stencil.depth_write_enable,
+        0x130c => &mut state.depth_stencil.depth_test_function,
+        0x0f9c => &mut state.depth_stencil.depth_bounds_min,
+        0x0fa0 => &mut state.depth_stencil.depth_bounds_max,
+        // Front stencil test and operations.
+        0x1380 => &mut state.depth_stencil.stencil_enable,
+        0x1384 => &mut state.depth_stencil.stencil_front_op_fail,
+        0x1388 => &mut state.depth_stencil.stencil_front_op_depth_fail,
+        0x138c => &mut state.depth_stencil.stencil_front_op_depth_pass,
+        0x1390 => &mut state.depth_stencil.stencil_front_function,
+        0x1394 => &mut state.depth_stencil.stencil_front_reference,
+        0x1398 => &mut state.depth_stencil.stencil_front_function_mask,
+        0x139c => &mut state.depth_stencil.stencil_front_write_mask,
+        // Back stencil reference/masks and two-sided operation bank.
+        0x0f54 => &mut state.depth_stencil.stencil_back_reference,
+        0x0f58 => &mut state.depth_stencil.stencil_back_write_mask,
+        0x0f5c => &mut state.depth_stencil.stencil_back_function_mask,
+        0x1594 => &mut state.depth_stencil.stencil_two_side_enable,
+        0x1598 => &mut state.depth_stencil.stencil_back_op_fail,
+        0x159c => &mut state.depth_stencil.stencil_back_op_depth_fail,
+        0x15a0 => &mut state.depth_stencil.stencil_back_op_depth_pass,
+        0x15a4 => &mut state.depth_stencil.stencil_back_function,
+        // Common blend registers.
+        0x12e4 => &mut state.blend.independent,
+        0x133c => &mut state.blend.separate_alpha,
+        0x1340 => &mut state.blend.equation_rgb,
+        0x1344 => &mut state.blend.source_rgb,
+        0x1348 => &mut state.blend.destination_rgb,
+        0x134c => &mut state.blend.equation_alpha,
+        0x1350 => &mut state.blend.source_alpha,
+        0x1358 => &mut state.blend.destination_alpha,
+        0x135c => &mut state.blend.common_enable,
+        0x0f90 => &mut state.blend.color_mask_common,
         _ => return false,
     };
     assign(field, value);
@@ -392,9 +551,9 @@ pub fn abi_self_check() -> bool {
             == RawMethodValue { raw: 0x7fc0_1234, valid: 1 }
         && core::mem::size_of::<RawMethodValue>() == 8
         && core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets) == 4
-        && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 2660
-        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 21_280
-        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 21_288
+        && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 3524
+        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 28_192
+        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 28_200
 }
 
 #[cfg(test)]
@@ -453,6 +612,106 @@ mod tests {
         assert_eq!(snapshot.viewport_pixel.raw, 0x77);
         assert_eq!(snapshot.viewport_scale_offset.raw, 0x88);
         assert_eq!(snapshot.viewport_clip_control.raw, 0x99);
+    }
+
+    #[test]
+    fn captures_zeta_target_depth_and_stencil_registers() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        bind_class(&mut state, 0);
+        let writes = [
+            write(0, 0x0fe0, 0x11),
+            write(0, 0x0fe4, 0x22),
+            write(0, 0x0fe8, 0x33),
+            write(0, 0x0fec, 0x44),
+            write(0, 0x0ff0, 0x55),
+            write(0, 0x1228, 640),
+            write(0, 0x122c, 480),
+            write(0, 0x1230, 0x1234),
+            write(0, 0x1538, 1),
+            write(0, 0x12cc, 1),
+            write(0, 0x12e8, 1),
+            write(0, 0x130c, 3),
+            write(0, 0x1380, 1),
+            write(0, 0x1384, 0x1e),
+            write(0, 0x1388, 0x1f),
+            write(0, 0x138c, 0x1a),
+            write(0, 0x1390, 0x0203),
+            write(0, 0x1394, 7),
+            write(0, 0x1398, 0xff),
+            write(0, 0x139c, 0x7f),
+            write(0, 0x0f54, 8),
+            write(0, 0x0f58, 0xaa),
+            write(0, 0x0f5c, 0x55),
+            write(0, 0x1594, 1),
+            write(0, 0x1598, 0x1e),
+            write(0, 0x159c, 0x1f),
+            write(0, 0x15a0, 0x1a),
+            write(0, 0x15a4, 0x0203),
+        ];
+        for item in writes {
+            assert_eq!(apply_one(&mut state, item).unwrap().recognized_render_writes, 1);
+        }
+        let snapshot = state.subchannels[0];
+        assert_eq!(snapshot.depth_target.address_upper.raw, 0x11);
+        assert_eq!(snapshot.depth_target.address_lower.raw, 0x22);
+        assert_eq!(snapshot.depth_target.format.raw, 0x33);
+        assert_eq!(snapshot.depth_target.horizontal.raw, 640);
+        assert_eq!(snapshot.depth_target.vertical.raw, 480);
+        assert_eq!(snapshot.depth_target.enable.raw, 1);
+        assert_eq!(snapshot.depth_stencil.depth_test_enable.raw, 1);
+        assert_eq!(snapshot.depth_stencil.depth_write_enable.raw, 1);
+        assert_eq!(snapshot.depth_stencil.depth_test_function.raw, 3);
+        assert_eq!(snapshot.depth_stencil.stencil_front_op_fail.raw, 0x1e);
+        assert_eq!(snapshot.depth_stencil.stencil_back_reference.raw, 8);
+        assert_eq!(snapshot.depth_stencil.stencil_back_write_mask.raw, 0xaa);
+        assert_eq!(snapshot.depth_stencil.stencil_back_function_mask.raw, 0x55);
+        assert_eq!(snapshot.depth_stencil.stencil_back_function.raw, 0x0203);
+    }
+
+    #[test]
+    fn captures_common_and_independent_blend_register_banks() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        bind_class(&mut state, 0);
+        for item in [
+            write(0, 0x12e4, 1),
+            write(0, 0x131c, 0x3f80_0000),
+            write(0, 0x1320, 0x4000_0000),
+            write(0, 0x1324, 0x4040_0000),
+            write(0, 0x1328, 0x4080_0000),
+            write(0, 0x133c, 1),
+            write(0, 0x1340, 0x8006),
+            write(0, 0x1344, 1),
+            write(0, 0x1348, 0),
+            write(0, 0x134c, 0x8006),
+            write(0, 0x1350, 1),
+            write(0, 0x1358, 0),
+            write(0, 0x135c, 1),
+            write(0, 0x1360, 1),
+            write(0, 0x137c, 0),
+            write(0, 0x0f90, 1),
+            write(0, 0x1e00, 1),
+            write(0, 0x1e04, 0x8006),
+            write(0, 0x1e08, 1),
+            write(0, 0x1e0c, 0),
+            write(0, 0x1e10, 0x8006),
+            write(0, 0x1e14, 1),
+            write(0, 0x1e18, 0),
+            write(0, 0x1ee0, 0),
+        ] {
+            assert_eq!(apply_one(&mut state, item).unwrap().recognized_render_writes, 1);
+        }
+
+        let snapshot = state.subchannels[0];
+        assert_eq!(snapshot.blend.independent.raw, 1);
+        assert_eq!(snapshot.blend.color[0].raw, 0x3f80_0000);
+        assert_eq!(snapshot.blend.color[3].raw, 0x4080_0000);
+        assert_eq!(snapshot.blend.common_enable.raw, 1);
+        assert_eq!(snapshot.blend.target_enable[0].raw, 1);
+        assert_eq!(snapshot.blend.target_enable[7].raw, 0);
+        assert_eq!(snapshot.blend.color_mask_common.raw, 1);
+        assert_eq!(snapshot.independent_blend[0].separate_alpha.raw, 1);
+        assert_eq!(snapshot.independent_blend[0].equation_rgb.raw, 0x8006);
+        assert_eq!(snapshot.independent_blend[7].destination_alpha.raw, 0);
     }
 
     #[test]
@@ -615,12 +874,12 @@ mod tests {
         assert_eq!(core::mem::size_of::<RawViewportClipState>(), 32);
         assert_eq!(core::mem::size_of::<RawWindowClipState>(), 16);
         assert_eq!(core::mem::size_of::<RawScissorState>(), 24);
-        assert_eq!(core::mem::size_of::<MaxwellRenderStateSnapshot>(), 2660);
+        assert_eq!(core::mem::size_of::<MaxwellRenderStateSnapshot>(), 3524);
         assert_eq!(core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets), 4);
-        assert_eq!(core::mem::size_of::<MaxwellRenderStateCaptureState>(), 21288);
+        assert_eq!(core::mem::size_of::<MaxwellRenderStateCaptureState>(), 28200);
         assert_eq!(
             core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count),
-            21_280
+            28_192
         );
         assert!(abi_self_check());
     }
