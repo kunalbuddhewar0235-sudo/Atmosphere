@@ -419,8 +419,8 @@ pub fn abi_self_check() -> bool {
         && core::mem::size_of::<RawMethodValue>() == 8
         && core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets) == 4
         && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 2708
-        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 21_280
-        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 21_288
+        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 21_664
+        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 21_672
 }
 
 #[cfg(test)]
