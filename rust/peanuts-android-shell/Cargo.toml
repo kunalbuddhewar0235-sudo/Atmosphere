@@ -7,7 +7,7 @@ description = "Experimental pure-Rust NativeActivity entry shell for Peanuts Atm
 
 [features]
 default = []
-bringup-diagnostics = []
+bringup-diagnostics = ["peanuts-graphics-core/bringup-diagnostics"]
 
 [lib]
 name = "peanuts_android_shell"
