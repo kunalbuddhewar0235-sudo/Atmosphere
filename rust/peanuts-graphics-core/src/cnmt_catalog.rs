@@ -12,6 +12,7 @@ use crate::{
     cnmt_title_loader::VerifiedCnmt,
     package::{
         pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
+        xci::{XciContentSource, XciError, XciInspection},
         ReadAt, SourceReadError,
     },
     sha256::Sha256,
@@ -221,6 +222,7 @@ pub enum CatalogValidationError {
     },
     AllocationFailure,
     PackageSource(Pfs0Error),
+    XciSource(XciError),
     PackageEntryChanged,
 }
 
@@ -286,6 +288,25 @@ impl VerifiedPackageCatalog {
         package
             .entry_source(&entry.name)
             .map_err(CatalogValidationError::PackageSource)
+    }
+
+    /// Opens a catalogued NCA entry from the XCI secure HFS0 partition.
+    /// The immutable metadata snapshot is rechecked before returning a view.
+    pub fn open_xci_entry<'source>(
+        &self,
+        package: &XciInspection<'source>,
+        content_id: &[u8; 16],
+    ) -> Result<XciContentSource<'source>, CatalogValidationError> {
+        let matched = self.find_content(content_id)
+            .ok_or(CatalogValidationError::PackageEntryChanged)?;
+        let entry = package.secure_entries.get(matched.package_entry_index)
+            .ok_or(CatalogValidationError::PackageEntryChanged)?;
+        if entry.size != matched.size
+            || decode_canonical_nca_name(entry.name.as_bytes()) != Some(matched.content_id)
+        {
+            return Err(CatalogValidationError::PackageEntryChanged);
+        }
+        package.content_source(&entry.name).map_err(CatalogValidationError::XciSource)
     }
 
     /// Uses a bounded 1 MiB default for sequential NCA hashing. This is a
@@ -381,7 +402,74 @@ impl VerifiedPackageCatalog {
         }
 
         Ok(CnmtHashMatchedNcaEntry {
-            source,
+            source: PackageNcaSource::Pfs0(source),
+            content_id: matched.content_id,
+            size: matched.size,
+            expected_hash: matched.expected_hash,
+        })
+    }
+}
+
+    /// Stream-verify a complete XCI secure-partition NCA against its CNMT hash.
+    pub fn verify_xci_nca_content_hash_default<'source>(
+        &self,
+        package: &XciInspection<'source>,
+        content_id: &[u8; 16],
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        self.verify_xci_nca_content_hash(
+            package, content_id, DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES,
+        )
+    }
+
+    pub fn verify_xci_nca_content_hash<'source>(
+        &self,
+        package: &XciInspection<'source>,
+        content_id: &[u8; 16],
+        chunk_bytes: usize,
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        if chunk_bytes == 0 || chunk_bytes > MAXIMUM_NCA_CONTENT_HASH_CHUNK_BYTES {
+            return Err(NcaContentHashError::InvalidChunkSize);
+        }
+        let matched = self.find_content(content_id).ok_or(
+            NcaContentHashError::Catalog(CatalogValidationError::PackageEntryChanged),
+        )?;
+        let source = self.open_xci_entry(package, content_id)
+            .map_err(NcaContentHashError::Catalog)?;
+        let source_size = source.len();
+        if source_size == 0 || source_size != matched.size {
+            return Err(NcaContentHashError::SourceChanged);
+        }
+        let buffer_size = usize::try_from(source_size.min(chunk_bytes as u64))
+            .map_err(|_| NcaContentHashError::AllocationFailure)?;
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(buffer_size)
+            .map_err(|_| NcaContentHashError::AllocationFailure)?;
+        buffer.resize(buffer_size, 0);
+        let mut hasher = Sha256::new();
+        let mut offset = 0u64;
+        while offset < source_size {
+            let amount = usize::try_from((source_size - offset).min(chunk_bytes as u64))
+                .map_err(|_| NcaContentHashError::AllocationFailure)?;
+            source.read_at(offset, &mut buffer[..amount])
+                .map_err(|error| match error {
+                    SourceReadError::SourceChanged => NcaContentHashError::SourceChanged,
+                    other => NcaContentHashError::SourceRead(other),
+                })?;
+            hasher.update(&buffer[..amount]);
+            offset = offset.checked_add(amount as u64)
+                .ok_or(NcaContentHashError::SourceChanged)?;
+        }
+        if !source.is_stable() {
+            return Err(NcaContentHashError::SourceChanged);
+        }
+        let actual_hash = hasher.finalize();
+        if !constant_time_hash_equal(&matched.expected_hash, &actual_hash) {
+            return Err(NcaContentHashError::HashMismatch {
+                expected: matched.expected_hash, actual: actual_hash,
+            });
+        }
+        Ok(CnmtHashMatchedNcaEntry {
+            source: PackageNcaSource::Xci(source),
             content_id: matched.content_id,
             size: matched.size,
             expected_hash: matched.expected_hash,
@@ -407,8 +495,43 @@ pub enum NcaContentHashError {
 /// digest-verified CNMT record. This proves hash consistency only: it does not
 /// establish the authenticity of the CNMT/NCA signatures or decrypt content.
 #[derive(Clone, Copy)]
+enum PackageNcaSource<'source> {
+    Pfs0(Pfs0EntrySource<'source>),
+    Xci(XciContentSource<'source>),
+}
+
+impl ReadAt for PackageNcaSource<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Pfs0(source) => source.len(),
+            Self::Xci(source) => source.len(),
+        }
+    }
+    fn is_stable(&self) -> bool {
+        match self {
+            Self::Pfs0(source) => source.is_stable(),
+            Self::Xci(source) => source.is_stable(),
+        }
+    }
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        match self {
+            Self::Pfs0(source) => source.read_at(offset, output),
+            Self::Xci(source) => source.read_at(offset, output),
+        }
+    }
+    fn read_exact_at(
+        &self, offset: u64, output: &mut [u8], expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        match self {
+            Self::Pfs0(source) => source.read_exact_at(offset, output, expected_source_len),
+            Self::Xci(source) => source.read_exact_at(offset, output, expected_source_len),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct CnmtHashMatchedNcaEntry<'source> {
-    source: Pfs0EntrySource<'source>,
+    source: PackageNcaSource<'source>,
     content_id: [u8; 16],
     size: u64,
     expected_hash: [u8; 32],
@@ -672,6 +795,90 @@ pub unsafe fn peanuts_cnmt_verify_package_catalog(
     let result = verify_catalog(entries, records);
     unsafe { ptr::write(output, result) };
     result.error
+}
+
+/// Reconcile digest-verified CNMT records against XCI secure HFS0 NCA
+/// entries. The XCI reader has already bounded and validated the secure index.
+pub fn reconcile_verified_cnmt_with_xci(
+    package: &XciInspection<'_>,
+    cnmt: &VerifiedCnmt,
+) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
+    if cnmt.summary().trailing_digest_present != 1
+        || cnmt.summary().trailing_digest_verified != 1
+    {
+        return Err(CatalogValidationError::UnverifiedCnmt);
+    }
+    if cnmt.content_records().len() != cnmt.summary().content_count {
+        return Err(CatalogValidationError::MetadataRecordCountMismatch);
+    }
+    if package.secure_entries.len() > CATALOG_MAXIMUM_PACKAGE_ENTRIES {
+        return Err(CatalogValidationError::TooManyPackageEntries);
+    }
+    if cnmt.content_records().len() > CATALOG_MAXIMUM_CONTENT_RECORDS {
+        return Err(CatalogValidationError::TooManyContentRecords);
+    }
+
+    let mut content_by_id: HashMap<[u8; 16], SafeContentState> = HashMap::new();
+    content_by_id.try_reserve(cnmt.content_records().len())
+        .map_err(|_| CatalogValidationError::AllocationFailure)?;
+    for (index, record) in cnmt.content_records().iter().enumerate() {
+        content_by_id.entry(record.content_id).or_insert(SafeContentState {
+            first_record_index: index,
+            package_entry_index: None,
+            duplicate_package_entry: false,
+        });
+    }
+    for (entry_index, entry) in package.secure_entries.iter().enumerate() {
+        if entry.size == 0 || entry.name.len() != CATALOG_NCA_NAME_BYTES {
+            continue;
+        }
+        let Some(content_id) = decode_canonical_nca_name(entry.name.as_bytes()) else {
+            continue;
+        };
+        if let Some(state) = content_by_id.get_mut(&content_id) {
+            if state.package_entry_index.is_some() {
+                state.duplicate_package_entry = true;
+            } else {
+                state.package_entry_index = Some(entry_index);
+            }
+        }
+    }
+
+    let mut verified_entries = Vec::new();
+    verified_entries.try_reserve_exact(cnmt.content_records().len())
+        .map_err(|_| CatalogValidationError::AllocationFailure)?;
+    for (record_index, record) in cnmt.content_records().iter().enumerate() {
+        if record.size == 0 || record.size > CATALOG_MAXIMUM_CONTENT_SIZE {
+            return Err(CatalogValidationError::InvalidRecordSize { record_index });
+        }
+        let state = content_by_id.get(&record.content_id)
+            .ok_or(CatalogValidationError::ContentNotFound { record_index })?;
+        if state.first_record_index != record_index {
+            return Err(CatalogValidationError::DuplicateContentRecord { record_index });
+        }
+        let package_entry_index = state.package_entry_index
+            .ok_or(CatalogValidationError::ContentNotFound { record_index })?;
+        if state.duplicate_package_entry {
+            return Err(CatalogValidationError::DuplicatePackageEntry { record_index });
+        }
+        let entry = package.secure_entries.get(package_entry_index)
+            .ok_or(CatalogValidationError::PackageEntryChanged)?;
+        if entry.size != record.size {
+            return Err(CatalogValidationError::ContentSizeMismatch {
+                record_index, expected: record.size, actual: entry.size,
+            });
+        }
+        package.content_source(&entry.name)
+            .map_err(CatalogValidationError::XciSource)?;
+        verified_entries.push(VerifiedPackageContentEntry {
+            record_index,
+            content_id: record.content_id,
+            expected_hash: record.hash,
+            package_entry_index,
+            size: entry.size,
+        });
+    }
+    Ok(VerifiedPackageCatalog { entries: verified_entries })
 }
 
 pub fn abi_self_check() -> bool {
