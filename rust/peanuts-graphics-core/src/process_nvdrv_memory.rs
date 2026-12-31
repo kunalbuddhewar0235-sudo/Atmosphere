@@ -335,11 +335,12 @@ mod tests {
         assert_eq!(gpu_memory_map.pending_gpu_submission_count(), 1);
 
         gpu_memory_map.retire_gpu_submission(41, memory);
+        memory.trim_cached_backing_pages();
         assert_eq!(
             physical.lock().unwrap_or_else(|error| error.into_inner())
                 .pool_stats(HorizonMemoryPool::Application).allocated_pages,
             0,
-            "the PFN is reclaimed only after fence retirement",
+            "the PFN is reclaimed only after fence retirement and cache trim",
         );
     }
 }
