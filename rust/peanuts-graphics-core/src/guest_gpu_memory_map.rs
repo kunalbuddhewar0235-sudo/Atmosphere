@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use crate::guest_memory::{GuestMemory, GuestMemoryRegionIdentity, MemoryError};
-use crate::horizon_physical_memory::{PhysicalPageReferenceLease, PhysicalReferenceKind};
+use crate::horizon_physical_memory::PhysicalPageReferenceLease;
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::tegra_gpu_address_space::{
     AddressSpaceStats, GpuAddressSpaceError, ResolvedGpuMapping, TegraGpuAddressSpace,
@@ -492,8 +492,8 @@ impl GuestGpuMemoryMap {
     ) -> Result<(), GuestGpuMemoryMapError> {
         self.address_space.unmap_buffer(gpu_va)?;
         if let Some(pins) = self.mapping_pins.remove(&gpu_va) {
-            guest_memory.release_device_mapping(pins.guest_mapping_id)?;
             drop(pins.physical_pages);
+            guest_memory.release_device_mapping(pins.guest_mapping_id)?;
         }
         Ok(())
     }
