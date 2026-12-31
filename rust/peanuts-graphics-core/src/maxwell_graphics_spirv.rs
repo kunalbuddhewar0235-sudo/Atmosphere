@@ -1,10 +1,10 @@
 //! SPIR-V 1.3 vertex and fragment shader emitters for Maxwell-to-Vulkan graphics.
 //!
 //! Includes:
-//! 1. The bootstrap passthrough shader pair (`emit_bootstrap_*`), used ONLY
-//!    when no guest Maxwell shaders are attached to the draw.
-//! 2. `emit_gm20b_graphics_spirv`, emitting validated SPIR-V 1.3 for verified
-//!    single-block Switch GM20B Vertex and Fragment IR produced by
+//! 1. A bootstrap passthrough pair (`emit_bootstrap_*`) available only to unit
+//!    tests and the explicit `bringup-diagnostics` feature; it is not a guest shader.
+//! 2. `emit_gm20b_graphics_spirv`, emitting validated SPIR-V 1.3 for the supported
+//!    Switch GM20B Vertex and Fragment IR subset produced by
 //!    `maxwell_gm20b_graphics::decode_and_lower_gm20b_graphics_program`.
 //!
 //! Bootstrap interface contract:
