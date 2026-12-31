@@ -316,7 +316,7 @@ impl PoolLease {
                 Ok(clone) => Some(clone),
                 Err(error) => {
                     lock_ledger(&self.ledger).release(self.class, self.bytes);
-                    return Err(GuestMemoryPoolError::PhysicalMemory(error));
+                    return Err(map_physical_pool_error(error));
                 }
             },
             None => None,
@@ -794,6 +794,66 @@ mod tests {
         drop(temporary);
         drop(system_reservation);
         drop(cloned_reservation);
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::System).allocated_pages,
+            0,
+        );
+    }
+
+    #[test]
+    fn physical_pool_exhaustion_rolls_back_applet_and_system_quota() {
+        let mut physical = HorizonPhysicalMemory::new(4, &[
+            crate::horizon_physical_memory::HorizonPoolRegion {
+                pool: HorizonMemoryPool::Application,
+                range: crate::horizon_physical_memory::PhysicalPageRange { start_page: 0, page_count: 2 },
+            },
+            crate::horizon_physical_memory::HorizonPoolRegion {
+                pool: HorizonMemoryPool::Applet,
+                range: crate::horizon_physical_memory::PhysicalPageRange { start_page: 2, page_count: 1 },
+            },
+            crate::horizon_physical_memory::HorizonPoolRegion {
+                pool: HorizonMemoryPool::System,
+                range: crate::horizon_physical_memory::PhysicalPageRange { start_page: 3, page_count: 1 },
+            },
+        ]).expect("small test PFN layout");
+        for (pool, maximum_pages) in [
+            (HorizonMemoryPool::Application, 2),
+            (HorizonMemoryPool::Applet, 1),
+            (HorizonMemoryPool::System, 1),
+        ] {
+            physical.set_process_limit(crate::horizon_physical_memory::ProcessPoolLimit {
+                process_id: 78,
+                pool,
+                maximum_pages,
+            }).expect("small test pool limit");
+        }
+        let physical = physical.into_shared().expect("shared test PFNs");
+        let mut pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        pools.attach_horizon_physical_memory(physical.clone(), 78).unwrap();
+
+        let applet = pools.allocate_applet_buffer(4096).unwrap();
+        assert_eq!(
+            pools.allocate_applet_buffer(1).err(),
+            Some(GuestMemoryPoolError::PoolExhausted),
+        );
+        assert_eq!(pools.snapshot().applet_used_bytes, 4096);
+        drop(applet);
+        assert_eq!(pools.snapshot().applet_used_bytes, 0);
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Applet).allocated_pages,
+            0,
+        );
+
+        let system_reservation = pools.reserve_system_temporary(4096).unwrap();
+        assert_eq!(
+            system_reservation.try_clone().err(),
+            Some(GuestMemoryPoolError::PoolExhausted),
+        );
+        assert_eq!(pools.snapshot().system_core_used_bytes, 4096);
+        drop(system_reservation);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
         assert_eq!(
             physical.lock().unwrap_or_else(|error| error.into_inner())
                 .pool_stats(HorizonMemoryPool::System).allocated_pages,
