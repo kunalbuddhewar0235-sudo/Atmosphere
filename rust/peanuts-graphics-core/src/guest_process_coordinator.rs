@@ -1461,9 +1461,8 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         // The caller reaches this method only after the Vulkan frame fence has
-        // signaled. Release PFNs first; a syncpoint bookkeeping failure can
-        // then be retried without keeping already-safe physical pages pinned.
-        record.gpu_memory_map.retire_gpu_submission(submission_id);
+        // signaled. Release backing slots/PFNs first; a syncpoint acknowledgement
+        // failure can then be retried without retaining already-safe pages.
         let ManagedGuestProcess {
             session, sync_runtime, ipc_runtime, gpu_memory_map, ..
         } = record.as_mut();
