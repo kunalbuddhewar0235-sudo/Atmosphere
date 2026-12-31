@@ -21,6 +21,7 @@ mod launcher_framebuffer;
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
     peanuts_title_session_create_from_pfs0_owned_fd,
+    peanuts_title_session_create_from_xci_owned_fd,
     peanuts_title_session_run_slice, peanuts_title_session_stop_and_release,
     PeanutsTitleSessionCreateReport, PeanutsTitleSessionStepReport,
     MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE, TITLE_SESSION_OK,
@@ -1185,13 +1186,11 @@ fn read_bounded_key_file(path: &std::path::Path, maximum_bytes: usize, required:
 }
 
 #[cfg(target_os = "android")]
-fn launch_selected_nsp(app: &AndroidApp, launcher: &mut crate::launcher::LauncherState) -> Result<(), String> {
+fn launch_selected_package(app: &AndroidApp, launcher: &mut crate::launcher::LauncherState) -> Result<(), String> {
     let Some(selected) = launcher.selected_game() else {
         return Err("Select an NSP package first.".to_owned());
     };
-    if !selected.container.can_launch_with_current_loader() {
-        return Err("XCI inspection is available, but XCI title startup is not implemented yet.".to_owned());
-    }
+    let container = selected.container;
     let package_path = selected.path.clone();
     let internal_root = app.internal_data_path()
         .ok_or_else(|| "Android internal app-data path is unavailable.".to_owned())?;
@@ -1219,20 +1218,31 @@ fn launch_selected_nsp(app: &AndroidApp, launcher: &mut crate::launcher::Launche
     let title_keys_len = title_keys.as_ref().map_or(0, Vec::len);
     let mut report = PeanutsTitleSessionCreateReport::default();
     let status = unsafe {
-        peanuts_title_session_create_from_pfs0_owned_fd(
-            owned_fd,
-            prod_keys.as_ptr(),
-            prod_keys.len(),
-            title_keys_ptr,
-            title_keys_len,
-            plan.guest_memory_budget_bytes,
-            &mut report,
-        )
+        match container {
+            crate::launcher::TitleContainer::Nsp => peanuts_title_session_create_from_pfs0_owned_fd(
+                owned_fd,
+                prod_keys.as_ptr(),
+                prod_keys.len(),
+                title_keys_ptr,
+                title_keys_len,
+                plan.guest_memory_budget_bytes,
+                &mut report,
+            ),
+            crate::launcher::TitleContainer::Xci => peanuts_title_session_create_from_xci_owned_fd(
+                owned_fd,
+                prod_keys.as_ptr(),
+                prod_keys.len(),
+                title_keys_ptr,
+                title_keys_len,
+                plan.guest_memory_budget_bytes,
+                &mut report,
+            ),
+        }
     };
     if status != TITLE_SESSION_OK {
-        return Err(format!("Authenticated NSP title load failed (status {status})."));
+        return Err(format!("{container:?} title load failed (status {status})."));
     }
-    launcher.set_status(format!("Loaded title {:016X}; preparing Vulkan.", report.program_id));
+    launcher.set_status(format!("Loaded {:?} title {:016X}; preparing Vulkan.", container, report.program_id));
     Ok(())
 }
 
@@ -1467,7 +1477,7 @@ pub fn android_main(app: AndroidApp) {
                         }
                     }
                     if launch_requested && active_title_session_handle().is_none() {
-                        if let Err(error) = launch_selected_nsp(&app, &mut launcher) {
+                        if let Err(error) = launch_selected_package(&app, &mut launcher) {
                             launcher.set_status(error);
                         } else {
                             frame_pacer.set_target_fps(launcher.target_fps());
