@@ -75,6 +75,8 @@ pub mod nso_loader;
 pub mod nso_title_loader;
 pub mod nso_mod0;
 pub mod mod0;
+mod fallible_shared;
+pub mod guest_memory_pools;
 pub mod guest_memory;
 pub mod guest_memory_budget;
 pub mod guest_gpu_memory_map;
