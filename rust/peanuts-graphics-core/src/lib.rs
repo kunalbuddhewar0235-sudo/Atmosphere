@@ -16,6 +16,7 @@ pub mod submission_tracker;
 pub mod resource_registry;
 pub mod maxwell_pushbuffer;
 pub mod maxwell_render_state;
+pub mod maxwell_texture_state;
 pub mod maxwell_b_state_core;
 pub mod maxwell_command_processor;
 pub mod maxwell_draw_validation;
