@@ -1,9 +1,9 @@
 //! Hard-capped Vulkan/guest-GPU allocation accounting with safe LRU eviction planning.
 //!
-//! The manager deliberately does not destroy Vulkan objects. The C++ Vulkan owner
-//! must first prove that an allocation has no outstanding lease and that its last
-//! submission has completed, then destroy the object and call `forget`. This keeps
-//! Vulkan lifetime rules on the side that owns VkDevice and submission fences.
+//! The manager deliberately does not destroy Vulkan objects. The Rust Vulkan
+//! device owner must first prove that an allocation has no outstanding lease and
+//! that its last submission has completed, then destroy the object and call
+//! `forget`. Vulkan lifetime rules stay with the owner of VkDevice and its fences.
 
 use std::alloc::{alloc, Layout};
 use std::collections::HashMap;
