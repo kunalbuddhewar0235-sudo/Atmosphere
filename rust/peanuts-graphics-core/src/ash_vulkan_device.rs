@@ -223,6 +223,8 @@ mod android {
         VulkanGraphicsDrawExecutor, VulkanGraphicsExecutorError,
     };
     use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+    use crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
+    use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
     use crate::maxwell_texture_state::{
         MaxwellTextureHeader, MaxwellTextureSampler, DeswizzledTexturePayload,
@@ -742,6 +744,15 @@ mod android {
                 unsafe { self.device.destroy_sampler(self.sampler, None); }
             }
         }
+    }
+
+    /// Resolved Switch 2D texture image plus the decoded guest sampler state.
+    /// The image's upload remains pending until its fence is retired.
+    pub struct VulkanGuestTextureResource<'manager> {
+        pub image: VulkanGuestSurfaceImage<'manager>,
+        pub texture_index: u32,
+        pub sampler_index: u32,
+        pub sampler_state: MaxwellTextureSampler,
     }
 
 
@@ -1517,6 +1528,42 @@ mod android {
                 source_revision: payload.source.content_revision,
             });
             Ok(())
+        }
+
+        /// Resolve the captured TIC/TSC descriptors through guest GPU memory,
+        /// revision-check and deswizzle the Switch texture allocation, allocate
+        /// the matching Vulkan image and submit its fence-owned upload.
+        ///
+        /// The returned image is not yet ready for sampled-image binding. The
+        /// caller must call `image.retire_texture_upload()` and retain the
+        /// resource through every draw submission fence that samples it.
+        pub fn create_and_upload_guest_texture<'manager, R: GuestGpuMemoryReader>(
+            &self,
+            memory_manager: &'manager TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+            snapshot: &MaxwellRenderStateSnapshot,
+            texture_index: u32,
+            sampler_index: u32,
+            reader: &R,
+        ) -> Result<VulkanGuestTextureResource<'manager>, VulkanAndroidBootstrapError> {
+            let (binding, payload) =
+                crate::maxwell_texture_state::read_and_deswizzle_texture(
+                    snapshot,
+                    texture_index,
+                    sampler_index,
+                    reader,
+                )
+                .map_err(|_| VulkanAndroidBootstrapError::InvalidGuestTexturePayload)?;
+            let mut image = self.create_guest_texture_image(
+                memory_manager,
+                binding.image_header,
+            )?;
+            self.upload_guest_texture(&mut image, &payload)?;
+            Ok(VulkanGuestTextureResource {
+                image,
+                texture_index,
+                sampler_index,
+                sampler_state: binding.sampler,
+            })
         }
 
         /// Create a VkSampler only when the guest filtering modes and feature
@@ -2408,7 +2455,7 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager, VulkanGuestSurfaceImage, VulkanGuestTextureSampler};
+pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager, VulkanGuestSurfaceImage, VulkanGuestTextureSampler, VulkanGuestTextureResource};
 
 #[cfg(test)]
 mod tests {
