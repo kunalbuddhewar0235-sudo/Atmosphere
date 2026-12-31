@@ -4107,6 +4107,19 @@ mod transfer_memory_initialization_tests {
             ).result,
             NvResultCode::BadValue,
         );
+        // Mapping requires the guest NvHost address space to be initialized.
+        let mut initialize = [0u8; 40];
+        write_u32(&mut initialize, 0, DEFAULT_BIG_PAGE_SIZE).unwrap();
+        write_u64(&mut initialize, 16, 0x1000_0000).unwrap();
+        write_u64(&mut initialize, 24, 0x3000_0000).unwrap();
+        write_u64(&mut initialize, 32, 0x2000_0000).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                address_space_fd, NVGPU_AS_IOCTL_ALLOC_AS_EX, &initialize, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
         let mut invalid_page_size = map;
         write_u32(&mut invalid_page_size, 12, 1).unwrap();
         assert_eq!(
