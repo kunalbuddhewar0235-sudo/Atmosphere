@@ -12,6 +12,11 @@ pub const B197_TEXTURE_DESCRIPTOR_BYTES: u64 = 32;
 pub const MAX_B197_TEXTURE_POOL_INDEX: u32 = (1 << 22) - 1;
 pub const MAX_B197_SAMPLER_POOL_INDEX: u32 = (1 << 20) - 1;
 pub const MAX_GUEST_GPU_VA: u64 = (1u64 << 40) - 1;
+pub const MAX_TEXTURE_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_TEXTURE_MIP_LEVELS: usize = 16;
+const TEGRA_GOB_WIDTH_BYTES: u64 = 64;
+const TEGRA_GOB_HEIGHT_BYTES: u64 = 8;
+const TEGRA_GOB_BYTES: u64 = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TexturePoolKind { Header, Sampler }
@@ -41,6 +46,9 @@ pub enum TexturePoolError {
     UnsupportedSamplerReduction(u8),
     InvalidSamplerLodRange,
     InvalidSamplerBorderColor,
+    UnsupportedTextureLayout,
+    TexturePayloadTooLarge,
+    TexturePayloadTooSmall,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,6 +200,8 @@ pub struct MaxwellTextureHeader {
     pub tile_width_in_gobs_log2: u8,
     pub depth_texture: bool,
     pub level_zero_byte_len: u64,
+    pub level_zero_storage_byte_len: u64,
+    pub storage_byte_len: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -233,12 +243,19 @@ pub struct MaxwellTextureSampler {
     pub min_lod: f32,
     pub max_lod: f32,
     pub border_color: [f32; 4],
+    pub force_unnormalized_coordinates: bool,
+    pub min_lod_integer_only: bool,
+    pub cube_map_interface_filtering: u8,
+    pub trilinear_optimization: u8,
 }
 
 impl MaxwellTextureSampler {
     /// Vulkan core only exposes three standard float border colors. A custom
     /// guest color requires VK_EXT_custom_border_color and is rejected here.
-    pub fn to_vk_create_info(self) -> Option<vk::SamplerCreateInfo<'static>> {
+    pub fn to_vk_create_info(
+        self,
+        header_normalized_coordinates: bool,
+    ) -> Option<vk::SamplerCreateInfo<'static>> {
         let border = if self.border_color == [0.0, 0.0, 0.0, 0.0] {
             vk::BorderColor::FLOAT_TRANSPARENT_BLACK
         } else if self.border_color == [0.0, 0.0, 0.0, 1.0] {
@@ -248,6 +265,23 @@ impl MaxwellTextureSampler {
         } else {
             return None;
         };
+        if self.cube_map_interface_filtering != 0 {
+            return None;
+        }
+        let unnormalized = self.force_unnormalized_coordinates || !header_normalized_coordinates;
+        if unnormalized
+            && (self.min_filter != self.mag_filter
+                || self.mipmap_mode != vk::SamplerMipmapMode::NEAREST
+                || self.min_lod != 0.0
+                || self.max_lod != 0.0
+                || self.compare_enable
+                || self.anisotropy > 1.0
+                || !matches!(self.address_u, MaxwellTextureAddressMode::ClampToEdge | MaxwellTextureAddressMode::ClampToBorder)
+                || !matches!(self.address_v, MaxwellTextureAddressMode::ClampToEdge | MaxwellTextureAddressMode::ClampToBorder))
+        {
+            return None;
+        }
+        let min_lod = if self.min_lod_integer_only { self.min_lod.ceil() } else { self.min_lod };
         Some(
             vk::SamplerCreateInfo::default()
                 .mag_filter(self.mag_filter)
@@ -261,10 +295,10 @@ impl MaxwellTextureSampler {
                 .max_anisotropy(self.anisotropy)
                 .compare_enable(self.compare_enable)
                 .compare_op(self.compare_op)
-                .min_lod(self.min_lod)
+                .min_lod(min_lod)
                 .max_lod(self.max_lod)
                 .border_color(border)
-                .unnormalized_coordinates(false)
+                .unnormalized_coordinates(unnormalized)
         )
     }
 }
@@ -539,7 +573,8 @@ pub fn decode_texture_sampler(raw: RawTextureDescriptor) -> Result<MaxwellTextur
     let address_w = MaxwellTextureAddressMode::from_raw(((word0 >> 6) & 0x7) as u8)?;
     let compare_enable = ((word0 >> 9) & 1) != 0;
     let compare_raw = ((word0 >> 10) & 0x7) as u8;
-    let anisotropy = (1u32 << ((word0 >> 20) & 0x7)) as f32;
+    let anisotropy = [1.0f32, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0]
+        [((word0 >> 20) & 0x7) as usize];
     let mag_filter = match word1 & 0x7 {
         1 => vk::Filter::NEAREST,
         2 => vk::Filter::LINEAR,
@@ -583,6 +618,10 @@ pub fn decode_texture_sampler(raw: RawTextureDescriptor) -> Result<MaxwellTextur
         address_u, address_v, address_w, mag_filter, min_filter, mipmap_mode,
         compare_enable, compare_op: compare_op(compare_raw), anisotropy,
         lod_bias: lod_bias_signed as f32 / 256.0, min_lod, max_lod, border_color,
+        min_lod_integer_only: ((word1 >> 3) & 1) != 0,
+        cube_map_interface_filtering: ((word1 >> 8) & 0x3) as u8,
+        force_unnormalized_coordinates: ((word1 >> 25) & 1) != 0,
+        trilinear_optimization: ((word1 >> 26) & 0x1f) as u8,
     })
 }
 
@@ -737,7 +776,7 @@ mod tests {
         assert_eq!(sampler.lod_bias, 0.5);
         assert_eq!(sampler.max_lod, 2.0);
         assert_eq!(sampler.border_color, [0.25, 0.5, 0.75, 1.0]);
-        assert!(sampler.to_vk_create_info().is_none());
+        assert!(sampler.to_vk_create_info(true).is_none());
     }
 
     #[test]
