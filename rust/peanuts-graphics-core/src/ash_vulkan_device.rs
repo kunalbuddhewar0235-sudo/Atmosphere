@@ -592,7 +592,7 @@ mod android {
         source_revision: u64,
     }
 
-    impl PendingTextureUpload<'_> {
+    impl PendingTextureUpload {
         fn wait(&self) -> Result<(), vk::Result> {
             unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX) }
         }
