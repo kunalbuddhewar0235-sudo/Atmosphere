@@ -1184,9 +1184,15 @@ impl GuestProcessSessionCoordinator {
         gpu_va: u64,
     ) -> Result<(), GuestProcessCoordinatorError> {
         let slot = self.process_slot_for_token(token)?;
-        let record = self.processes[slot].as_ref()
+        let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        record.gpu_memory_map.map_buffer_at(identity, buffer_offset, mapping_size, gpu_va)?;
+        let memory = record.session.address_space()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        record.gpu_memory_map.map_buffer_at_with_memory(
+            memory, identity, buffer_offset, mapping_size, gpu_va,
+        )?;
         Ok(())
     }
 
@@ -1196,7 +1202,7 @@ impl GuestProcessSessionCoordinator {
         gpu_va: u64,
     ) -> Result<(), GuestProcessCoordinatorError> {
         let slot = self.process_slot_for_token(token)?;
-        let record = self.processes[slot].as_ref()
+        let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         record.gpu_memory_map.unmap_buffer(gpu_va)?;
         Ok(())
