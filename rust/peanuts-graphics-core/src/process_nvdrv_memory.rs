@@ -70,7 +70,7 @@ impl NvDrvMemoryApi for ProcessNvDrvMemoryApi<'_> {
         length: u64,
         access: ResourceAccess,
     ) -> Result<GuestGpuMemoryObjectIdentity, NvDrvError> {
-        let process = self.process;
+        let process: &GuestProcessSession = &*self.process;
         let gpu_memory_map = &mut *self.gpu_memory_map;
         let memory = process.address_space().ok_or(NvDrvError::AddressSpace)?;
         gpu_memory_map.register_guest_memory(
