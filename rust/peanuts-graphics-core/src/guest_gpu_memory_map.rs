@@ -1266,6 +1266,9 @@ mod tests {
         assert!(gpu_map.retire_gpu_submission(77, &mut memory));
         assert!(!gpu_map.retire_gpu_submission(77, &mut memory));
         assert_eq!(gpu_map.pending_gpu_submission_count(), 0);
+        // The now-unmapped page is eligible for the bounded GuestMemory reuse
+        // cache. Trimming that cache releases its Switch PFN owner.
+        memory.trim_cached_backing_pages();
         assert_eq!(
             physical.lock().unwrap_or_else(|error| error.into_inner())
                 .pool_stats(HorizonMemoryPool::Application).allocated_pages,
