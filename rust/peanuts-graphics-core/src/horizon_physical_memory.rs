@@ -243,7 +243,7 @@ impl HorizonPhysicalMemory {
         self.allocations.try_reserve(1)
             .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
         let pool = &mut self.pools[pool_kind.index()];
-        pool.free_ranges.try_reserve(self.allocations.len() + 1)
+        pool.free_ranges.try_reserve(self.allocations.len() + 2)
             .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
 
         let mut chosen = None;
@@ -262,6 +262,8 @@ impl HorizonPhysicalMemory {
         let (index, old, start, allocation_end, old_end) =
             chosen.ok_or(PhysicalMemoryError::PoolExhausted)?;
 
+        let new_allocated_pages = pool.allocated_pages.checked_add(page_count)
+            .ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
         let prefix = start - old.start_page;
         let suffix = old_end - allocation_end;
         match (prefix != 0, suffix != 0) {
@@ -296,8 +298,7 @@ impl HorizonPhysicalMemory {
         };
         self.next_allocation_id = self.next_allocation_id.checked_add(1).unwrap_or(0);
         self.next_generation = self.next_generation.checked_add(1).unwrap_or(0);
-        pool.allocated_pages = pool.allocated_pages.checked_add(page_count)
-            .ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
+        pool.allocated_pages = new_allocated_pages;
         self.allocations.push(AllocationRecord {
             handle,
             process_id,
