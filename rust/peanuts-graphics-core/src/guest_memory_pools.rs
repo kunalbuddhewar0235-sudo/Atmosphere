@@ -601,7 +601,10 @@ mod tests {
         }
         barrier.wait();
         assert!(pools.snapshot().applet_used_bytes <= APPLET_GAMEPLAY_DEFAULT_BYTES);
-        let successes = workers.into_iter().filter(|worker| worker.join().unwrap()).count();
+        let successes = workers.into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|succeeded| *succeeded)
+            .count();
         assert!(successes <= 2);
         assert_eq!(pools.snapshot().applet_used_bytes, 0);
     }
