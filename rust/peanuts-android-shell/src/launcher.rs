@@ -31,7 +31,7 @@ impl TitleContainer {
     }
 
     pub const fn can_launch_with_current_loader(self) -> bool {
-        matches!(self, Self::Nsp)
+        matches!(self, Self::Nsp | Self::Xci)
     }
 }
 
