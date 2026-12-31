@@ -127,12 +127,12 @@ fn verify_program_nca<'source>(
         .map_err(ProgramNsoLoadError::ContentHash)
 }
 
-fn verify_program_nca_from_xci(
-    package: &XciInspection<'_>,
+fn verify_program_nca_from_xci<'source>(
+    package: &XciInspection<'source>,
     cnmt: &VerifiedCnmt,
     catalog: &VerifiedPackageCatalog,
     program_id_offset: u8,
-) -> Result<CnmtHashMatchedNcaEntry<'_>, ProgramNsoLoadError> {
+) -> Result<CnmtHashMatchedNcaEntry<'source>, ProgramNsoLoadError> {
     let program_record = select_program_record(cnmt, program_id_offset)?;
     let catalog_entry = catalog
         .find_content(&program_record.content_id)
@@ -523,7 +523,7 @@ pub fn load_program_nso_with_authenticated_npdm_from_verified_xci_title(
         })
     };
 
-    match title_keys_contents {
+    let loaded = match title_keys_contents {
         Some(title_keys) => with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header(
             &matched,
             prod_keys_contents,
@@ -542,7 +542,8 @@ pub fn load_program_nso_with_authenticated_npdm_from_verified_xci_title(
             },
         ),
     }
-    .map_err(AuthenticatedProgramNsoLoadError::NcaFilesystem)
+    .map_err(AuthenticatedProgramNsoLoadError::NcaFilesystem)?;
+    loaded
 }
 
 pub fn abi_self_check() -> bool {
