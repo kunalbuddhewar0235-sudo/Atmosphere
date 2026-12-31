@@ -310,6 +310,38 @@ impl NativeGpuBufferBinding {
     }
 }
 
+
+/// Host image view corresponding to one compile-time guest TIC index.
+/// Callers may publish only images whose transfer fence has retired and whose
+/// layout is SHADER_READ_ONLY_OPTIMAL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeGpuTextureBinding {
+    pub texture_index: u32,
+    pub image_view: vk::ImageView,
+    pub image_layout: vk::ImageLayout,
+}
+
+impl NativeGpuTextureBinding {
+    pub fn from_ready_image_view(
+        texture_index: u32,
+        image_view: vk::ImageView,
+        image_layout: vk::ImageLayout,
+    ) -> Option<Self> {
+        if image_view == vk::ImageView::null()
+            || image_layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        {
+            return None;
+        }
+        Some(Self { texture_index, image_view, image_layout })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GuestSampledImageDescriptorBinding {
+    binding: u32,
+    image_info: vk::DescriptorImageInfo,
+}
+
 /// Aligns `value` up to `alignment` (must be non-zero). Returns `None` on overflow.
 pub const fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
     if alignment == 0 {
@@ -1179,6 +1211,9 @@ pub enum VulkanGraphicsExecutorError {
     ArithmeticOverflow,
     MissingGuestShaderForDraw,
     MissingNativeResourceBinding,
+    MissingNativeTextureBinding,
+    InvalidNativeTextureBinding,
+    InvalidSampledImageDescriptor,
     InvalidNativeResourceBinding,
     DescriptorSetCacheFull,
     InvalidUniformBufferDescriptor,
