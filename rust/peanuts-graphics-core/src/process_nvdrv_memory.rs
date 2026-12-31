@@ -17,14 +17,14 @@ use crate::nvdrv::{NvDrvError, NvDrvMemoryApi};
 use crate::parallel_runtime_contracts::ResourceAccess;
 
 pub struct ProcessNvDrvMemoryApi<'a> {
-    process: &'a GuestProcessSession,
+    process: &'a mut GuestProcessSession,
     gpu_memory_map: &'a mut GuestGpuMemoryMap,
     maxwell: &'a mut MaxwellCommandProcessorState,
 }
 
 impl<'a> ProcessNvDrvMemoryApi<'a> {
     pub fn new(
-        process: &'a GuestProcessSession,
+        process: &'a mut GuestProcessSession,
         gpu_memory_map: &'a mut GuestGpuMemoryMap,
         maxwell: &'a mut MaxwellCommandProcessorState,
     ) -> Self {
@@ -33,6 +33,10 @@ impl<'a> ProcessNvDrvMemoryApi<'a> {
 
     fn memory(&self) -> Result<&GuestMemory, NvDrvError> {
         self.process.address_space().ok_or(NvDrvError::AddressSpace)
+    }
+
+    fn memory_mut(&mut self) -> Result<&mut GuestMemory, NvDrvError> {
+        self.process.address_space_mut().ok_or(NvDrvError::AddressSpace)
     }
 
     fn map_error(error: GuestGpuMemoryMapError) -> NvDrvError {
@@ -153,12 +157,19 @@ impl NvDrvMemoryApi for ProcessNvDrvMemoryApi<'_> {
         mapping_size: u64,
         gpu_va: u64,
     ) -> Result<(), NvDrvError> {
-        self.gpu_memory_map.map_buffer_at(identity, buffer_offset, mapping_size, gpu_va)
-            .map_err(Self::map_error)
+        let process = &mut *self.process;
+        let gpu_memory_map = &mut *self.gpu_memory_map;
+        let memory = process.address_space_mut().ok_or(NvDrvError::AddressSpace)?;
+        gpu_memory_map.map_buffer_at_with_memory(
+            memory, identity, buffer_offset, mapping_size, gpu_va,
+        ).map_err(Self::map_error)
     }
 
     fn unmap_gpu_buffer(&mut self, gpu_va: u64) -> Result<(), NvDrvError> {
-        self.gpu_memory_map.unmap_buffer(gpu_va).map_err(Self::map_error)
+        let process = &mut *self.process;
+        let gpu_memory_map = &mut *self.gpu_memory_map;
+        let memory = process.address_space_mut().ok_or(NvDrvError::AddressSpace)?;
+        gpu_memory_map.unmap_buffer_with_memory(memory, gpu_va).map_err(Self::map_error)
     }
 
     fn read_guest_gpu_memory(
