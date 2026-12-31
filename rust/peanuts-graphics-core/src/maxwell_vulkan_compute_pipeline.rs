@@ -11,7 +11,8 @@
 
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use ash::{vk, Device};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::Arc;
 
 pub const SM53_FADD_STORAGE_BUFFER_BINDINGS: u32 = 3;
@@ -47,6 +48,31 @@ pub enum VulkanComputePipelineError {
     AllocationFailure,
 }
 
+
+fn try_insert_map<K: Eq + Hash, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    value: V,
+) -> Result<Option<V>, VulkanComputePipelineError> {
+    if !map.contains_key(&key) {
+        map.try_reserve(1)
+            .map_err(|_| VulkanComputePipelineError::AllocationFailure)?;
+    }
+    Ok(map.insert(key, value))
+}
+
+fn try_insert_set<K: Eq + Hash>(
+    set: &mut HashSet<K>,
+    value: K,
+) -> Result<bool, VulkanComputePipelineError> {
+    if set.contains(&value) {
+        return Ok(false);
+    }
+    set.try_reserve(1)
+        .map_err(|_| VulkanComputePipelineError::AllocationFailure)?;
+    Ok(set.insert(value))
+}
+
 fn validate_sm53_fadd_compute_abi(
     spirv: &SpirvShaderModule,
 ) -> Result<(u32, Option<u32>), VulkanComputePipelineError> {
@@ -58,21 +84,21 @@ fn validate_sm53_fadd_compute_abi(
     let mut cursor = 5usize;
     let mut compute_entry_id = None;
     let mut entry_count = 0usize;
-    let mut entry_interfaces = BTreeSet::<u32>::new();
+    let mut entry_interfaces = HashSet::<u32>::new();
     let mut local_size_count = 0usize;
     let mut local_size_x = None;
-    let mut descriptor_sets = BTreeMap::<u32, u32>::new();
-    let mut descriptor_bindings = BTreeMap::<u32, u32>::new();
-    let mut pointer_types = BTreeMap::<u32, (u32, u32)>::new();
-    let mut vector_types = BTreeMap::<u32, (u32, u32)>::new();
-    let mut builtins = BTreeMap::<u32, u32>::new();
-    let mut structure_members = BTreeMap::<u32, Vec<u32>>::new();
-    let mut runtime_array_elements = BTreeMap::<u32, u32>::new();
-    let mut array_strides = BTreeMap::<u32, u32>::new();
-    let mut member_offsets = BTreeMap::<(u32, u32), u32>::new();
-    let mut unsigned_u32_types = BTreeSet::<u32>::new();
-    let mut block_structs = BTreeSet::<u32>::new();
-    let mut variables = BTreeMap::<u32, (u32, u32)>::new();
+    let mut descriptor_sets = HashMap::<u32, u32>::new();
+    let mut descriptor_bindings = HashMap::<u32, u32>::new();
+    let mut pointer_types = HashMap::<u32, (u32, u32)>::new();
+    let mut vector_types = HashMap::<u32, (u32, u32)>::new();
+    let mut builtins = HashMap::<u32, u32>::new();
+    let mut structure_members = HashMap::<u32, Vec<u32>>::new();
+    let mut runtime_array_elements = HashMap::<u32, u32>::new();
+    let mut array_strides = HashMap::<u32, u32>::new();
+    let mut member_offsets = HashMap::<(u32, u32), u32>::new();
+    let mut unsigned_u32_types = HashSet::<u32>::new();
+    let mut block_structs = HashSet::<u32>::new();
+    let mut variables = HashMap::<u32, (u32, u32)>::new();
 
     while cursor < words.len() {
         let first = words[cursor];
@@ -97,7 +123,7 @@ fn validate_sm53_fadd_compute_abi(
                 {
                     entry_count += 1;
                     compute_entry_id = Some(operands[1]);
-                    if operands.len() == 5 && !entry_interfaces.insert(operands[4]) {
+                    if operands.len() == 5 && !try_insert_set(&mut entry_interfaces, operands[4])? {
                         return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                     }
                 } else {
@@ -127,33 +153,33 @@ fn validate_sm53_fadd_compute_abi(
                 match operands[1] {
                     SPIRV_DECORATION_DESCRIPTOR_SET => {
                         if operands.len() != 3
-                            || descriptor_sets.insert(operands[0], operands[2]).is_some()
+                            || try_insert_map(&mut descriptor_sets, operands[0], operands[2])?.is_some()
                         {
                             return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                         }
                     }
                     SPIRV_DECORATION_BINDING => {
                         if operands.len() != 3
-                            || descriptor_bindings.insert(operands[0], operands[2]).is_some()
+                            || try_insert_map(&mut descriptor_bindings, operands[0], operands[2])?.is_some()
                         {
                             return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                         }
                     }
                     SPIRV_DECORATION_BLOCK => {
-                        if operands.len() != 2 || !block_structs.insert(operands[0]) {
+                        if operands.len() != 2 || !try_insert_set(&mut block_structs, operands[0])? {
                             return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                         }
                     }
                     SPIRV_DECORATION_ARRAY_STRIDE => {
                         if operands.len() != 3
-                            || array_strides.insert(operands[0], operands[2]).is_some()
+                            || try_insert_map(&mut array_strides, operands[0], operands[2])?.is_some()
                         {
                             return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                         }
                     }
                     SPIRV_DECORATION_BUILT_IN => {
                         if operands.len() != 3
-                            || builtins.insert(operands[0], operands[2]).is_some()
+                            || try_insert_map(&mut builtins, operands[0], operands[2])?.is_some()
                         {
                             return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                         }
@@ -167,9 +193,11 @@ fn validate_sm53_fadd_compute_abi(
                 }
                 if operands[2] == SPIRV_DECORATION_OFFSET {
                     if operands.len() != 4
-                        || member_offsets
-                            .insert((operands[0], operands[1]), operands[3])
-                            .is_some()
+                        || try_insert_map(
+                            &mut member_offsets,
+                            (operands[0], operands[1]),
+                            operands[3],
+                        )?.is_some()
                     {
                         return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                     }
@@ -180,48 +208,45 @@ fn validate_sm53_fadd_compute_abi(
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
                 if operands[1] == 32 && operands[2] == 0 {
-                    unsigned_u32_types.insert(operands[0]);
+                    try_insert_set(&mut unsigned_u32_types, operands[0])?;
                 }
             }
             SPIRV_OP_TYPE_VECTOR => {
                 if operands.len() != 3
-                    || vector_types
-                        .insert(operands[0], (operands[1], operands[2]))
-                        .is_some()
+                    || try_insert_map(&mut vector_types, operands[0], (operands[1], operands[2]))?.is_some()
                 {
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
             }
             SPIRV_OP_TYPE_RUNTIME_ARRAY => {
                 if operands.len() != 2
-                    || runtime_array_elements.insert(operands[0], operands[1]).is_some()
+                    || try_insert_map(&mut runtime_array_elements, operands[0], operands[1])?.is_some()
                 {
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
             }
             SPIRV_OP_TYPE_STRUCT => {
-                if operands.len() < 2
-                    || structure_members
-                        .insert(operands[0], operands[1..].to_vec())
-                        .is_some()
-                {
+                if operands.len() < 2 {
+                    return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
+                }
+                let mut members = Vec::new();
+                members.try_reserve_exact(operands.len() - 1)
+                    .map_err(|_| VulkanComputePipelineError::AllocationFailure)?;
+                members.extend_from_slice(&operands[1..]);
+                if try_insert_map(&mut structure_members, operands[0], members)?.is_some() {
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
             }
             SPIRV_OP_TYPE_POINTER => {
                 if operands.len() != 3
-                    || pointer_types
-                        .insert(operands[0], (operands[1], operands[2]))
-                        .is_some()
+                    || try_insert_map(&mut pointer_types, operands[0], (operands[1], operands[2]))?.is_some()
                 {
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
             }
             SPIRV_OP_VARIABLE => {
                 if (operands.len() != 3 && operands.len() != 4)
-                    || variables
-                        .insert(operands[1], (operands[0], operands[2]))
-                        .is_some()
+                    || try_insert_map(&mut variables, operands[1], (operands[0], operands[2]))?.is_some()
                 {
                     return Err(VulkanComputePipelineError::UnsupportedSm53FaddComputeAbi);
                 }
@@ -241,10 +266,11 @@ fn validate_sm53_fadd_compute_abi(
         || local_size_count != 1
         || descriptor_sets.len() != 3
         || descriptor_bindings.len() != 3
-        || descriptor_sets.keys().ne(descriptor_bindings.keys())
+        || descriptor_sets.len() != descriptor_bindings.len()
+        || descriptor_sets.keys().any(|key| !descriptor_bindings.contains_key(key))
         || builtins.len() > 1
         || entry_interfaces.len() != builtins.len()
-        || entry_interfaces.iter().ne(builtins.keys())
+        || entry_interfaces.iter().any(|id| !builtins.contains_key(id))
         || variables.len() != 3 + builtins.len()
         || (batched && local_size_x.unwrap_or(0) <= 1)
         || (!batched && local_size_x != Some(1))
