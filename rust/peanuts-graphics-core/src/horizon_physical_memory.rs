@@ -94,7 +94,6 @@ pub struct ProcessPoolLimit {
 
 #[derive(Debug)]
 struct PoolLedger {
-    pool: HorizonMemoryPool,
     free_ranges: Vec<PhysicalPageRange>,
     total_pages: u64,
     allocated_pages: u64,
@@ -134,7 +133,10 @@ impl HorizonPhysicalMemory {
         physical_page_count: u64,
         regions: &[HorizonPoolRegion],
     ) -> Result<Self, PhysicalMemoryError> {
-        if physical_page_count == 0 || regions.is_empty() {
+        if physical_page_count == 0
+            || physical_page_count > SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT
+            || regions.is_empty()
+        {
             return Err(PhysicalMemoryError::InvalidLayout);
         }
 
@@ -145,11 +147,11 @@ impl HorizonPhysicalMemory {
         ordered.sort_unstable_by_key(|region| region.range.start_page);
 
         let mut pools = [
-            PoolLedger { pool: HorizonMemoryPool::Application, free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
-            PoolLedger { pool: HorizonMemoryPool::Applet, free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
-            PoolLedger { pool: HorizonMemoryPool::System, free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
-            PoolLedger { pool: HorizonMemoryPool::SecureSystem, free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
-            PoolLedger { pool: HorizonMemoryPool::NonSecureSystem, free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
+            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
+            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
+            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
+            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
+            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
         ];
 
         let mut previous_end = 0u64;
