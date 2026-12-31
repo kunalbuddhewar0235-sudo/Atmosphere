@@ -906,10 +906,14 @@ fn prepare_native_guest_textures<'a>(
         }
         if resource.image.guest_resource_identity() != Some(key.image_identity)
             || resource.image.guest_content_revision() != Some(key.image_revision)
+            || resource.header_identity != key.header_identity
+            || resource.header_revision != key.header_revision
+            || resource.sampler_identity != key.sampler_identity
+            || resource.sampler_revision != key.sampler_revision
         {
             return Err(format!(
-                "guest TIC {} changed allocation identity or revision during upload",
-                key.texture_index,
+                "guest TIC {}/TSC {} changed descriptor identity/revision during upload",
+                key.texture_index, key.sampler_index,
             ));
         }
 
