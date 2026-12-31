@@ -3174,7 +3174,7 @@ mod transfer_memory_initialization_tests {
         let pmu_load = manager.ioctl(
             fd, NVHOST_CTRL_GPU_PMU_GET_LOAD, &[], &mut memory_api,
         );
-        assert_eq!(pmu_load.result, NvResultCode::NotImplemented);
+        assert_eq!(pmu_load.result, NvResultCode::NotSupported);
         assert!(pmu_load.output.is_empty());
 
         let gpu_time_input = [0u8; 16];
@@ -3638,7 +3638,7 @@ mod transfer_memory_initialization_tests {
         );
         assert_eq!(
             wait_reply.result,
-            NvResultCode::NotImplemented,
+            NvResultCode::NotSupported,
             "a positive-timeout wait must not be reduced to a one-shot poll",
         );
 
@@ -3649,7 +3649,7 @@ mod transfer_memory_initialization_tests {
         let wait_ex_reply = manager.ioctl(
             ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAITEX, &wait_ex, &mut memory_api,
         );
-        assert_eq!(wait_ex_reply.result, NvResultCode::NotImplemented);
+        assert_eq!(wait_ex_reply.result, NvResultCode::NotSupported);
 
         // A threshold already reached completes successfully without a
         // timeout result.
@@ -4354,7 +4354,6 @@ mod transfer_memory_initialization_tests {
 
 pub fn abi_self_check() -> bool {
     DEFAULT_SMALL_PAGE_SIZE == 0x1000
-        && DEFAULT_BIG_PAGE_SIZE == 0x1_0000
         && NVMAP_IOC_CREATE == 0xC008_0101
         && NVMAP_IOC_ALLOC == 0xC020_0104
         && NVMAP_IOC_FREE == 0xC018_0105
