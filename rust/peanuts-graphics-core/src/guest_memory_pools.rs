@@ -462,3 +462,160 @@ pub fn abi_self_check() -> bool {
         && SYSTEM_MOD_ASSET_HEAP_BYTES == 32 * MIB
         && SYSTEM_CORE_DISCIPLINE_BYTES == 12_478_874
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    fn four_gib_plan() -> GuestMemoryPoolPlan {
+        GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).expect("4 GiB plan must be valid")
+    }
+
+    #[test]
+    fn fixed_four_gib_plan_preserves_application_applet_and_system_limits() {
+        let plan = four_gib_plan();
+        assert_eq!(plan.guest_physical_limit_bytes, 4 * GIB);
+        assert_eq!(plan.application_pool_bytes, APPLICATION_POOL_4GB_BYTES);
+        assert_eq!(plan.application_emergency_borrow_bytes, 10 * MIB);
+        assert_eq!(
+            plan.application_gameplay_bytes + plan.application_emergency_borrow_bytes,
+            plan.application_pool_bytes,
+        );
+        assert_eq!(plan.applet_gameplay_bytes, 40 * MIB);
+        assert_eq!(plan.system_core_bytes, SYSTEM_CORE_DISCIPLINE_BYTES);
+        assert_eq!(plan.system_mod_asset_heap_bytes, 32 * MIB);
+    }
+
+    #[test]
+    fn pool_plan_rejects_invalid_host_budgets_and_applet_limits() {
+        assert_eq!(
+            GuestMemoryPoolPlan::calculate(0, APPLET_GAMEPLAY_DEFAULT_BYTES),
+            Err(GuestMemoryPoolError::InvalidBudget),
+        );
+        assert_eq!(
+            GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_MIN_BYTES - 1),
+            Err(GuestMemoryPoolError::InvalidAppletLimit),
+        );
+        assert_eq!(
+            GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_MAX_BYTES + 1),
+            Err(GuestMemoryPoolError::InvalidAppletLimit),
+        );
+        assert_eq!(
+            GuestMemoryPoolPlan::calculate(64 * MIB, APPLET_GAMEPLAY_DEFAULT_BYTES),
+            Err(GuestMemoryPoolError::BudgetTooSmall),
+        );
+    }
+
+    #[test]
+    fn application_page_reservation_is_charged_until_its_last_lease_drops() {
+        let pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        let first = pools.reserve_application_page(4096).unwrap();
+        let second = first.try_clone().unwrap();
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 8192);
+        drop(first);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 4096);
+        drop(second);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn applet_low_memory_clamps_new_allocations_without_invalidating_live_buffers() {
+        let pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        let live = pools.allocate_applet_buffer(APPLET_GAMEPLAY_MAX_BYTES).unwrap();
+        assert_eq!(live.len() as u64, APPLET_GAMEPLAY_MAX_BYTES);
+        assert_eq!(
+            pools.apply_low_memory_pressure(),
+            Err(GuestMemoryPoolError::PoolExhausted),
+        );
+        assert_eq!(
+            pools.allocate_applet_buffer(1).err(),
+            Some(GuestMemoryPoolError::PoolExhausted),
+        );
+        drop(live);
+        let small = pools.allocate_applet_buffer(APPLET_GAMEPLAY_MIN_BYTES).unwrap();
+        assert_eq!(small.len() as u64, APPLET_GAMEPLAY_MIN_BYTES);
+        pools.restore_applet_gameplay_limit();
+        let remainder = pools.allocate_applet_buffer(
+            APPLET_GAMEPLAY_MAX_BYTES - APPLET_GAMEPLAY_MIN_BYTES,
+        ).unwrap();
+        assert_eq!(
+            pools.snapshot().applet_used_bytes,
+            APPLET_GAMEPLAY_MAX_BYTES,
+        );
+        drop((small, remainder));
+        assert_eq!(pools.snapshot().applet_used_bytes, 0);
+    }
+
+    #[test]
+    fn system_temporary_fatal_and_mod_asset_allocations_have_separate_limits() {
+        let pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        let temporary = pools.borrow_system_temporary(10 * MIB).unwrap();
+        let fatal = pools.allocate_fatal_crash_buffer(2 * MIB);
+        assert_eq!(fatal.err(), Some(GuestMemoryPoolError::PoolExhausted));
+        drop(temporary);
+        let fatal = pools.allocate_fatal_crash_buffer(1024 * 1024).unwrap();
+        let temporary = pools.borrow_system_temporary(10 * MIB).unwrap();
+        assert_eq!(
+            pools.allocate_system_mod_asset_buffer(32 * MIB).unwrap().len() as u64,
+            32 * MIB,
+        );
+        assert_eq!(
+            pools.allocate_system_mod_asset_buffer(1).err(),
+            Some(GuestMemoryPoolError::PoolExhausted),
+        );
+        drop((fatal, temporary));
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+        assert_eq!(pools.snapshot().fatal_crash_buffer_bytes, 0);
+        assert_eq!(pools.snapshot().system_mod_asset_used_bytes, 0);
+    }
+
+    #[test]
+    fn emergency_application_borrow_is_bounded_and_released_on_drop() {
+        let pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        let emergency = pools.borrow_application_emergency(10 * MIB).unwrap();
+        assert_eq!(
+            pools.borrow_application_emergency(1).err(),
+            Some(GuestMemoryPoolError::EmergencyBorrowLimitExceeded),
+        );
+        drop(emergency);
+        assert_eq!(pools.snapshot().application_emergency_borrowed_bytes, 0);
+    }
+
+    #[test]
+    fn concurrent_applet_reservations_never_exceed_the_shared_pool_limit() {
+        let pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        let barrier = Arc::new(Barrier::new(5));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let pools = pools.clone();
+            let barrier = barrier.clone();
+            workers.push(std::thread::spawn(move || {
+                let allocation = pools.allocate_applet_buffer(16 * MIB);
+                barrier.wait();
+                allocation.is_ok()
+            }));
+        }
+        barrier.wait();
+        assert!(pools.snapshot().applet_used_bytes <= APPLET_GAMEPLAY_DEFAULT_BYTES);
+        let successes = workers.into_iter().filter(|worker| worker.join().unwrap()).count();
+        assert!(successes <= 2);
+        assert_eq!(pools.snapshot().applet_used_bytes, 0);
+    }
+
+    #[test]
+    fn failed_host_buffer_allocation_releases_its_pool_lease() {
+        let pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        let failure = PoolBuffer::try_new_with(
+            &pools.ledger,
+            AllocationClass::Applet,
+            1024,
+            |_size| Err(GuestMemoryPoolError::AllocationFailure),
+        );
+        assert_eq!(failure.err(), Some(GuestMemoryPoolError::AllocationFailure));
+        assert_eq!(pools.snapshot().applet_used_bytes, 0);
+    }
+}
