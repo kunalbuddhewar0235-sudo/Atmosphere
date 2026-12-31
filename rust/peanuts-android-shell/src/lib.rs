@@ -724,6 +724,29 @@ fn prepare_native_gpu_submission(
 }
 
 #[cfg(target_os = "android")]
+const MAX_CACHED_GUEST_TEXTURE_IMAGES: usize = 128;
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GuestTextureCacheKey {
+    session_handle: u64,
+    texture_index: u32,
+    sampler_index: u32,
+    header_identity: GuestGpuBufferIdentity,
+    header_revision: u64,
+    sampler_identity: GuestGpuBufferIdentity,
+    sampler_revision: u64,
+    image_identity: GuestGpuBufferIdentity,
+    image_revision: u64,
+}
+
+#[cfg(target_os = "android")]
+struct CachedGuestTextureResource {
+    key: GuestTextureCacheKey,
+    resource: VulkanGuestTextureResource,
+}
+
+#[cfg(target_os = "android")]
 struct AndroidTitleGuestGpuMemoryReader {
     session_handle: u64,
 }
@@ -998,14 +1021,9 @@ fn retire_active_frame(
     // pending frame (Idle), proves these sampled images are no longer in use.
     // BackendError follows a successful fence wait but failed NvDrv bookkeeping;
     // the image owners are still safe to release.
-    if matches!(
-        &outcome,
-        FrameRetireOutcome::Idle
-            | FrameRetireOutcome::Completed { .. }
-            | FrameRetireOutcome::BackendError { .. }
-    ) {
-        active.guest_texture_resources.clear();
-    }
+    // Texture owners remain cached across frames. Their keys include title
+    // session, TIC/TSC, descriptor revisions, image allocation and content
+    // revision; stale entries are replaced only after this fence retires.
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
@@ -1109,7 +1127,7 @@ struct ActiveVulkanWindow {
     in_flight_gpu_memory_submission_serial: Option<u64>,
     // Keep images alive across the draw submission until the real frame fence
     // signals. This field drops before VulkanAndroidDevice destroys VkDevice.
-    guest_texture_resources: Vec<VulkanGuestTextureResource>,
+    guest_texture_resources: Vec<CachedGuestTextureResource>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -2275,6 +2293,16 @@ pub fn android_main(app: AndroidApp) {
             if active._gpu.swapchain_info().is_some() {
                 let clear = [0.012, 0.020, 0.035, 1.0];
                 if active_title_session_handle().is_none() {
+                    let mut backend = AndroidTitleSessionDrawBackend;
+                    let retire = retire_active_frame(active, &mut backend);
+                    if matches!(
+                        retire,
+                        FrameRetireOutcome::Idle
+                            | FrameRetireOutcome::Completed { .. }
+                            | FrameRetireOutcome::BackendError { .. }
+                    ) {
+                        active.guest_texture_resources.clear();
+                    }
                     let extent = active._gpu.swapchain_info()
                         .map(|info| info.extent)
                         .unwrap_or_default();
