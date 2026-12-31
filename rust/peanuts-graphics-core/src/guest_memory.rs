@@ -2102,10 +2102,7 @@ impl GuestMemory {
         address: u64,
         size: usize,
     ) -> Result<(u64, Vec<PhysicalPageReferenceLease>), MemoryError> {
-        if size == 0 || address == 0
-            || address % PAGE_SIZE as u64 != 0
-            || size % PAGE_SIZE != 0
-        {
+        if size == 0 || address == 0 {
             return Err(MemoryError::InvalidInput);
         }
         let identity = self.mapped_region_identity(address, size)?;
@@ -2150,10 +2147,7 @@ impl GuestMemory {
         size: usize,
         kind: PhysicalReferenceKind,
     ) -> Result<Vec<PhysicalPageReferenceLease>, MemoryError> {
-        if size == 0 || address == 0
-            || address % PAGE_SIZE as u64 != 0
-            || size % PAGE_SIZE != 0
-        {
+        if size == 0 || address == 0 {
             return Err(MemoryError::InvalidInput);
         }
         let (&base, region) = self.regions.range(..=address).next_back()
@@ -2164,9 +2158,13 @@ impl GuestMemory {
         if address < base || end > region.size {
             return Err(MemoryError::MissingMapping);
         }
+        // NVGPU mappings can begin/end inside a guest page. Pin every backing
+        // page intersecting the byte interval, without widening the guest VA
+        // mapping guard itself.
         let first_page = offset / PAGE_SIZE;
-        let page_count = size / PAGE_SIZE;
-        let last_page = first_page.checked_add(page_count)
+        let last_page = end.checked_add(PAGE_SIZE - 1)
+            .ok_or(MemoryError::AddressOverflow)? / PAGE_SIZE;
+        let page_count = last_page.checked_sub(first_page)
             .ok_or(MemoryError::AddressOverflow)?;
         let slots = region.pages.get(first_page..last_page)
             .ok_or(MemoryError::MissingMapping)?;
