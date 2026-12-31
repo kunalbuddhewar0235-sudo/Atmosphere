@@ -2487,7 +2487,8 @@ impl VulkanGraphicsDrawExecutor {
             batch,
             None,
             None,
-        )
+            None,
+        ).map(|_| ())
     }
 
     /// Uploads staged vertex/index bytes and records all draws using translated
@@ -2516,7 +2517,8 @@ impl VulkanGraphicsDrawExecutor {
             batch,
             Some(guest_shaders),
             None,
-        )
+            None,
+        ).map(|_| ())
     }
 
     /// Records a production guest draw using generation/revision-qualified
@@ -2542,7 +2544,38 @@ impl VulkanGraphicsDrawExecutor {
             batch,
             None,
             Some(native_buffers),
-        )
+            None,
+        ).map(|_| ())
+    }
+
+    /// Records a production guest draw with native vertex/index/UBO buffers
+    /// and the exact TIC image resources reflected by its compiled shaders.
+    /// Keep the returned lease token alive until the submission fence signals;
+    /// it borrows every image owner used by the command buffer.
+    pub fn record_draws_with_native_resources<'a>(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        native_buffers: &[NativeGpuBufferBinding],
+        native_textures: &'a [NativeGuestTextureBinding<'a>],
+    ) -> Result<RecordedGuestTextureLeases<'a>, VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        let owners = self.record_draws_inner(
+            command_buffer,
+            color_format,
+            render_pass,
+            extent,
+            batch,
+            None,
+            Some(native_buffers),
+            Some(native_textures),
+        )?;
+        Ok(RecordedGuestTextureLeases { owners })
     }
 }
 
