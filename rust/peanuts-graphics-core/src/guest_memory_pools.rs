@@ -110,7 +110,6 @@ impl GuestMemoryPoolPlan {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestMemoryPoolSnapshot {
     pub application_gameplay_used_bytes: u64,
-    pub application_gameplay_limit_bytes: u64,
     pub application_emergency_borrowed_bytes: u64,
     pub applet_used_bytes: u64,
     pub system_core_used_bytes: u64,
@@ -129,7 +128,6 @@ enum AllocationClass {
     Applet,
     SystemCoreTemporary,
     SystemModAsset,
-    CompressedBacking,
     FatalCrash,
 }
 
@@ -137,7 +135,6 @@ enum AllocationClass {
 struct PoolLedger {
     plan: GuestMemoryPoolPlan,
     application_gameplay_used_bytes: u64,
-    application_gameplay_limit_bytes: u64,
     applet_limit_bytes: u64,
     application_emergency_borrowed_bytes: u64,
     applet_used_bytes: u64,
@@ -150,7 +147,6 @@ impl PoolLedger {
     fn snapshot(&self) -> GuestMemoryPoolSnapshot {
         GuestMemoryPoolSnapshot {
             application_gameplay_used_bytes: self.application_gameplay_used_bytes,
-            application_gameplay_limit_bytes: self.application_gameplay_limit_bytes,
             application_emergency_borrowed_bytes: self.application_emergency_borrowed_bytes,
             applet_used_bytes: self.applet_used_bytes,
             system_core_used_bytes: self.system_core_used_bytes,
@@ -179,7 +175,7 @@ impl PoolLedger {
         let (used, limit) = match class {
             AllocationClass::ApplicationGameplay => (
                 &mut self.application_gameplay_used_bytes,
-                self.application_gameplay_limit_bytes,
+                self.plan.application_gameplay_bytes,
             ),
             AllocationClass::ApplicationEmergency => (
                 &mut self.application_emergency_borrowed_bytes,
@@ -190,7 +186,7 @@ impl PoolLedger {
                 &mut self.system_core_used_bytes,
                 self.plan.system_core_bytes,
             ),
-            AllocationClass::SystemModAsset | AllocationClass::CompressedBacking => (
+            AllocationClass::SystemModAsset => (
                 &mut self.system_mod_asset_used_bytes,
                 self.plan.system_mod_asset_heap_bytes,
             ),
@@ -216,8 +212,7 @@ impl PoolLedger {
             AllocationClass::ApplicationEmergency => &mut self.application_emergency_borrowed_bytes,
             AllocationClass::Applet => &mut self.applet_used_bytes,
             AllocationClass::SystemCoreTemporary => &mut self.system_core_used_bytes,
-            AllocationClass::SystemModAsset | AllocationClass::CompressedBacking =>
-                &mut self.system_mod_asset_used_bytes,
+            AllocationClass::SystemModAsset => &mut self.system_mod_asset_used_bytes,
             AllocationClass::FatalCrash => &mut self.fatal_crash_buffer_bytes,
         };
         // A lease can only be released once. Saturating subtraction keeps Drop
@@ -335,7 +330,6 @@ impl GuestMemoryPools {
         let ledger = FallibleShared::try_new_with(Mutex::new(PoolLedger {
             plan,
             application_gameplay_used_bytes: 0,
-            application_gameplay_limit_bytes: plan.application_gameplay_bytes,
             applet_limit_bytes: plan.applet_gameplay_bytes,
             application_emergency_borrowed_bytes: 0,
             applet_used_bytes: 0,
@@ -384,54 +378,17 @@ impl GuestMemoryPools {
         ledger.applet_limit_bytes = ledger.plan.applet_gameplay_bytes;
     }
 
-    /// Set the dynamic Application resident-page cap. Existing live leases are
-    /// never revoked; the cap is clamped to current usage and the fixed plan.
-    pub(crate) fn set_application_gameplay_limit(
-        &self,
-        requested_bytes: u64,
-    ) -> Result<u64, GuestMemoryPoolError> {
-        let mut ledger = lock_ledger(&self.ledger);
-        let aligned = requested_bytes.min(ledger.plan.application_gameplay_bytes)
-            / 4096 * 4096;
-        let applied = aligned.max(ledger.application_gameplay_used_bytes);
-        ledger.application_gameplay_limit_bytes = applied;
-        Ok(applied)
-    }
-
-    pub(crate) fn restore_application_gameplay_limit(&self) {
-        let mut ledger = lock_ledger(&self.ledger);
-        ledger.application_gameplay_limit_bytes = ledger.plan.application_gameplay_bytes;
-    }
-
     /// Charge a lazily committed guest physical page to the Application pool.
     /// The returned lease must live as long as the page, including while cached.
     pub(crate) fn reserve_application_page(
         &self,
         bytes: u64,
     ) -> Result<PoolReservation, GuestMemoryPoolError> {
-        self.reserve_class(AllocationClass::ApplicationGameplay, bytes)
-    }
-
-    /// Charge compressed guest-page bytes to the bounded 32 MiB System mod/asset
-    /// heap. Resident pages hold Application leases; compressed representations
-    /// hold this lease instead, so page migration never becomes unaccounted RSS.
-    pub(crate) fn reserve_compressed_backing(
-        &self,
-        bytes: u64,
-    ) -> Result<PoolReservation, GuestMemoryPoolError> {
-        self.reserve_class(AllocationClass::CompressedBacking, bytes)
-    }
-
-    fn reserve_class(
-        &self,
-        class: AllocationClass,
-        bytes: u64,
-    ) -> Result<PoolReservation, GuestMemoryPoolError> {
-        lock_ledger(&self.ledger).reserve(class, bytes)?;
+        lock_ledger(&self.ledger).reserve(AllocationClass::ApplicationGameplay, bytes)?;
         Ok(PoolReservation {
             _lease: PoolLease {
                 ledger: self.ledger.clone(),
-                class,
+                class: AllocationClass::ApplicationGameplay,
                 bytes,
             },
         })
