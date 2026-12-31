@@ -152,11 +152,22 @@ impl<V> GuestThreadMap<V> {
         Some(&mut self.entries[index].1)
     }
     fn try_insert(&mut self, key: u64, value: V) -> Result<(), GuestProcessError> {
+        self.try_insert_with(key, value, |entries, additional| {
+            entries.try_reserve(additional).map_err(|_| ())
+        })
+    }
+
+    fn try_insert_with(
+        &mut self,
+        key: u64,
+        value: V,
+        reserve: impl FnOnce(&mut Vec<(u64, V)>, usize) -> Result<(), ()>,
+    ) -> Result<(), GuestProcessError> {
         let index = match self.entries.binary_search_by_key(&key, |(id, _)| *id) {
             Ok(_) => return Err(GuestProcessError::DuplicateThreadId),
             Err(index) => index,
         };
-        self.entries.try_reserve(1)
+        reserve(&mut self.entries, 1)
             .map_err(|_| GuestProcessError::AllocationFailure)?;
         self.entries.insert(index, (key, value));
         Ok(())
@@ -2126,3 +2137,34 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod guest_thread_map_tests {
+    use super::*;
+
+    #[test]
+    fn thread_map_keeps_sorted_order_and_duplicate_rejection() {
+        let mut map = GuestThreadMap::new();
+        map.try_insert(30, "third").unwrap();
+        map.try_insert(10, "first").unwrap();
+        map.try_insert(20, "second").unwrap();
+
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec![10, 20, 30]);
+        assert_eq!(map.get(&20), Some(&"second"));
+        assert_eq!(map.remove(&20), Some("second"));
+        assert_eq!(map.get(&20), None);
+        assert_eq!(map.try_insert(10, "duplicate"), Err(GuestProcessError::DuplicateThreadId));
+    }
+
+    #[test]
+    fn thread_map_metadata_failure_does_not_publish_a_thread() {
+        let mut map = GuestThreadMap::new();
+        map.try_insert(20, "existing").unwrap();
+        let result = map.try_insert_with(10, "staged", |_entries, _additional| Err(()));
+        assert_eq!(result, Err(GuestProcessError::AllocationFailure));
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec![20]);
+        assert_eq!(map.get(&10), None);
+        assert_eq!(map.get(&20), Some(&"existing"));
+    }
+}
+
