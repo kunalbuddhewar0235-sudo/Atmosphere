@@ -401,12 +401,6 @@ impl NativeGpuTextureBinding {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct GuestSampledImageDescriptorBinding {
-    binding: u32,
-    image_info: vk::DescriptorImageInfo,
-}
-
 /// Aligns `value` up to `alignment` (must be non-zero). Returns `None` on overflow.
 pub const fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {
     if alignment == 0 {
