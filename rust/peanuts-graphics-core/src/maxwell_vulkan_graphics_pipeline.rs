@@ -76,6 +76,8 @@ pub struct GraphicsDeviceLimits {
     pub max_framebuffer_height: u32,
     pub max_per_stage_descriptor_uniform_buffers: u32,
     pub max_descriptor_set_uniform_buffers: u32,
+    pub max_per_stage_descriptor_sampled_images: u32,
+    pub max_descriptor_set_sampled_images: u32,
     pub max_uniform_buffer_range: u32,
     pub min_uniform_buffer_offset_alignment: u64,
     pub non_coherent_atom_size: u64,
@@ -139,6 +141,8 @@ impl GraphicsDeviceLimits {
             max_framebuffer_height: 4096,
             max_per_stage_descriptor_uniform_buffers: 12,
             max_descriptor_set_uniform_buffers: 72,
+            max_per_stage_descriptor_sampled_images: 16,
+            max_descriptor_set_sampled_images: 96,
             max_uniform_buffer_range: 16_384,
             min_uniform_buffer_offset_alignment: 256,
             non_coherent_atom_size: 256,
@@ -162,6 +166,8 @@ impl GraphicsDeviceLimits {
             max_framebuffer_height: limits.max_framebuffer_height,
             max_per_stage_descriptor_uniform_buffers: limits.max_per_stage_descriptor_uniform_buffers,
             max_descriptor_set_uniform_buffers: limits.max_descriptor_set_uniform_buffers,
+            max_per_stage_descriptor_sampled_images: limits.max_per_stage_descriptor_sampled_images,
+            max_descriptor_set_sampled_images: limits.max_descriptor_set_sampled_images,
             max_uniform_buffer_range: limits.max_uniform_buffer_range,
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment.max(1),
             non_coherent_atom_size: limits.non_coherent_atom_size.max(1),
@@ -2427,6 +2433,7 @@ mod tests {
             fragment_digest: [2; 32],
             vertex_inputs: HashMap::new(),
             constant_buffers: HashMap::from([(1, 48), (19, 80)]),
+            texture_bindings: Vec::new(),
         };
         let native_buffers = [
             NativeGpuBufferBinding::from_native_parts(
