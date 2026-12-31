@@ -559,15 +559,13 @@ mod tests {
         drop(temporary);
         let fatal = pools.allocate_fatal_crash_buffer(1024 * 1024).unwrap();
         let temporary = pools.borrow_system_temporary(10 * MIB).unwrap();
-        assert_eq!(
-            pools.allocate_system_mod_asset_buffer(32 * MIB).unwrap().len() as u64,
-            32 * MIB,
-        );
+        let mod_assets = pools.allocate_system_mod_asset_buffer(32 * MIB).unwrap();
+        assert_eq!(mod_assets.len() as u64, 32 * MIB);
         assert_eq!(
             pools.allocate_system_mod_asset_buffer(1).err(),
             Some(GuestMemoryPoolError::PoolExhausted),
         );
-        drop((fatal, temporary));
+        drop((fatal, temporary, mod_assets));
         assert_eq!(pools.snapshot().system_core_used_bytes, 0);
         assert_eq!(pools.snapshot().fatal_crash_buffer_bytes, 0);
         assert_eq!(pools.snapshot().system_mod_asset_used_bytes, 0);
