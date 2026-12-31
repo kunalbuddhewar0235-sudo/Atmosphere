@@ -2463,6 +2463,63 @@ mod android {
             TrackedGuestTexturePresent { outcome, texture_leases }
         }
 
+        /// Executes guest draws with an independently validated TIC image-owner
+        /// set for every draw. The returned token borrows all image owners until
+        /// the caller observes the in-flight frame fence signal.
+        pub fn present_graphics_draws_with_native_texture_groups_tracked<'a>(
+            &mut self,
+            clear_color: [f32; 4],
+            executor: &mut VulkanGraphicsDrawExecutor,
+            batch: &StagedGraphicsDrawBatch,
+            native_buffers: &[NativeGpuBufferBinding],
+            native_textures_per_draw: &'a [Vec<NativeGuestTextureBinding<'a>>],
+        ) -> TrackedGuestTexturePresent<'a> {
+            let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
+            let mut texture_leases: Option<RecordedGuestTextureLeases<'a>> = None;
+            let status = self.present_frame_with_recorder_tracked(
+                clear_color,
+                |cmd, format, render_pass, extent| {
+                    match executor.record_draws_with_native_texture_groups(
+                        cmd,
+                        format,
+                        render_pass,
+                        extent,
+                        batch,
+                        native_buffers,
+                        native_textures_per_draw,
+                    ) {
+                        Ok(leases) => {
+                            texture_leases = Some(leases);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            let vk_err = match &error {
+                                VulkanGraphicsExecutorError::Vulkan(err) => *err,
+                                _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                            };
+                            executor_error = Some(error);
+                            Err(vk_err)
+                        }
+                    }
+                },
+            );
+            let outcome = match (status, executor_error) {
+                (Ok(outcome), None) => Ok(outcome),
+                (Err(error), _) => Err(error),
+                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
+                    Err(super::SwapchainPresentError {
+                        error,
+                        submitted: false,
+                    })
+                }
+                (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
+                    error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    submitted: false,
+                }),
+            };
+            TrackedGuestTexturePresent { outcome, texture_leases }
+        }
+
         /// Executes one validated, staged Maxwell graphics draw batch inside
         /// the swapchain color render pass and presents via FIFO.
         pub fn present_graphics_draws(
