@@ -260,7 +260,7 @@ struct GuestDeviceMappingRecord {
 struct GuestGpuSubmissionPin {
     id: u64,
     page_slots: Vec<GuestBackingSlot>,
-    physical_pages: Vec<PhysicalPageReferenceLease>,
+    _physical_pages: Vec<PhysicalPageReferenceLease>,
     blocks_cpu_writes: bool,
 }
 
@@ -2226,10 +2226,17 @@ impl GuestMemory {
             .map_err(|_| MemoryError::AllocationFailure)?;
         let id = self.next_gpu_submission_pin_id;
         self.next_gpu_submission_pin_id = id.checked_add(1).unwrap_or(0);
+        // Multiple NvGPU mappings in one submission may alias the same
+        // backing slots. Deduplicate slot owners so final retirement can
+        // account for and recycle each committed host page exactly once.
+        page_slots.sort_unstable_by_key(|slot| FallibleShared::as_ptr(slot) as usize);
+        page_slots.dedup_by(|left, right| {
+            FallibleShared::as_ptr(left) == FallibleShared::as_ptr(right)
+        });
         self.gpu_submission_pins.push(GuestGpuSubmissionPin {
             id,
             page_slots,
-            physical_pages,
+            _physical_pages: physical_pages,
             blocks_cpu_writes,
         });
         Ok(id)
@@ -2242,7 +2249,27 @@ impl GuestMemory {
         let Some(index) = self.gpu_submission_pins.iter().position(|pin| pin.id == id) else {
             return false;
         };
-        self.gpu_submission_pins.remove(index);
+        let pin = self.gpu_submission_pins.remove(index);
+        let mut released_pages = 0u64;
+        // If the guest VMA was already unmapped, this pin may now be the last
+        // owner of one or more slots. Recycle those backing pages here and
+        // reconcile GuestMemory's committed-byte accounting before dropping
+        // the final slot owner. Slots still owned by a VMA/alias are left alone;
+        // their ordinary unmap path will reclaim them later.
+        for slot in &pin.page_slots {
+            if FallibleShared::strong_count(slot) == 1 {
+                let page = slot.write()
+                    .unwrap_or_else(|error| error.into_inner()).take();
+                if let Some(page) = page {
+                    self.release_backing_page(page);
+                    released_pages = released_pages.saturating_add(1);
+                }
+            }
+        }
+        self.committed_bytes = self.committed_bytes.saturating_sub(
+            released_pages.saturating_mul(PAGE_SIZE as u64),
+        );
+        drop(pin);
         true
     }
 
