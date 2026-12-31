@@ -449,9 +449,10 @@ fn run_controlled_process_runtime_smoke() -> RustGuestProcessRuntimeReport {
     report
 }
 
-/// Run a fixed, non-user-title fixture through the persistent process runtime.
-/// The report verifies memory persistence across slices, process termination,
-/// and owner-checked address-space reclamation on the Android JNI path.
+/// Run a fixed, synthetic non-user-title fixture through the persistent
+/// process runtime. The report verifies memory persistence across slices,
+/// process termination and owner-checked address-space reclamation. This is a
+/// Rust diagnostic API, not an Android JNI or C-ABI entry point.
 pub unsafe fn peanuts_rust_guest_process_runtime_smoke(
     output: *mut RustGuestProcessRuntimeReport,
 ) -> i32 {
