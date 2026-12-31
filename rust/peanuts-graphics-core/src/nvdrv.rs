@@ -282,7 +282,9 @@ pub trait NvDrvMemoryApi {
     }
 
     /// Roll back a retained submission when queue submission was not accepted.
-    fn release_gpu_submission(&mut self, _submission_id: u64) {}
+    fn release_gpu_submission(&mut self, _submission_id: u64) -> Result<(), NvDrvError> {
+        Ok(())
+    }
 }
 
 impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
@@ -418,8 +420,9 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
             .map_err(|_| NvDrvError::AddressSpace)
     }
 
-    fn release_gpu_submission(&mut self, submission_id: u64) {
-        let _ = AuthenticatedTitleRuntime::retire_gpu_submission(self, submission_id);
+    fn release_gpu_submission(&mut self, submission_id: u64) -> Result<(), NvDrvError> {
+        AuthenticatedTitleRuntime::retire_gpu_submission(self, submission_id)
+            .map_err(|_| NvDrvError::AddressSpace)
     }
 }
 
@@ -1660,7 +1663,10 @@ impl NvHostGpuDevice {
             let fence = match syncpoints.reserve_increment(requested_fence_id, submission_id) {
                 Ok(fence) => fence,
                 Err(error) => {
-                    memory.release_gpu_submission(submission_id);
+                    // Roll back the GuestMemory slot/PFN pins before returning
+                    // the syncpoint reservation error. If rollback fails, keep
+                    // the caller on an explicit error path instead of hiding it.
+                    memory.release_gpu_submission(submission_id)?;
                     return Err(match error {
                         NvHostSyncpointError::InvalidSyncpointId => NvDrvError::InvalidArgument,
                         NvHostSyncpointError::LimitExceeded => NvDrvError::AllocationFailure,
