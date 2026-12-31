@@ -390,21 +390,20 @@ impl PoolBuffer {
         allocate: impl FnOnce(usize) -> Result<Vec<u8>, GuestMemoryPoolError>,
     ) -> Result<Self, GuestMemoryPoolError> {
         let size = usize::try_from(bytes).map_err(|_| GuestMemoryPoolError::AllocationFailure)?;
-        lock_ledger(ledger).reserve(class, bytes)?;
-        let physical = match physical_memory {
-            Some(memory) => {
-                let pool = match physical_pool_for_class(class) {
-                    Some(pool) => pool,
-                    None => {
-                        lock_ledger(ledger).release(class, bytes);
-                        return Err(GuestMemoryPoolError::PhysicalMemory(
-                            PhysicalMemoryError::InvalidSize,
-                        ));
-                    }
-                };
+        let physical_request = match physical_memory {
+            Some(_) => {
+                let pool = physical_pool_for_class(class)
+                    .ok_or(GuestMemoryPoolError::PhysicalMemory(PhysicalMemoryError::InvalidSize))?;
                 let page_count = bytes.checked_add(crate::horizon_physical_memory::HORIZON_PAGE_SIZE - 1)
                     .ok_or(GuestMemoryPoolError::ArithmeticOverflow)?
                     / crate::horizon_physical_memory::HORIZON_PAGE_SIZE;
+                Some((pool, page_count))
+            }
+            None => None,
+        };
+        lock_ledger(ledger).reserve(class, bytes)?;
+        let physical = match (physical_memory, physical_request) {
+            (Some(memory), Some((pool, page_count))) => {
                 let result = memory.lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .allocate(process_id, pool, page_count, 1);
@@ -418,7 +417,11 @@ impl PoolBuffer {
                     }
                 }
             }
-            None => None,
+            (None, None) => None,
+            _ => {
+                lock_ledger(ledger).release(class, bytes);
+                return Err(GuestMemoryPoolError::PhysicalMemory(PhysicalMemoryError::InvalidState));
+            }
         };
         let lease = PoolLease {
             ledger: ledger.clone(),
