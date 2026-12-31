@@ -659,14 +659,17 @@ impl NvMapDevice {
         Ok(())
     }
 
-    fn identity_and_size(&self, handle: u32) -> Result<(GuestGpuMemoryObjectIdentity, u32, u32, u8), NvDrvError> {
+    fn identity_and_size(
+        &self,
+        handle: u32,
+    ) -> Result<(GuestGpuMemoryObjectIdentity, u32, u32, u8, u64), NvDrvError> {
         let object = self.objects.get(self.object_index_by_handle(handle)?)
             .ok_or(NvDrvError::InvalidHandle)?;
         if object.address == 0 {
             return Err(NvDrvError::InvalidState);
         }
         let identity = object.identity.ok_or(NvDrvError::InvalidState)?;
-        Ok((identity, object.size, object.align, object.kind))
+        Ok((identity, object.size, object.align, object.kind, object.address))
     }
 }
 
@@ -843,27 +846,23 @@ impl NvHostAsGpuDevice {
         if reserved0 != 0 {
             return Err(NvDrvError::InvalidPadding);
         }
-        let (_, _, object_alignment, _) = nvmap.identity_and_size(memory_handle)?;
-        if requested_page_size != 0 && requested_page_size != object_alignment {
-            return Err(NvDrvError::InvalidSize);
-        }
-
-        // MAP_BUFFER returns the selected page size through its in/out word.
-        // The transactional EX implementation derives the actual mapping
-        // granularity from the NvMap object's checked allocation metadata.
+        // MAP_BUFFER's page-size word is a GPU address-space page size, not
+        // the NvMap CPU allocation alignment. Let the common mapper validate
+        // the requested page size against this address space.
         let mut extended = [0u8; 40];
         write_u32(&mut extended, 0, flags)?;
         write_u32(&mut extended, 4, u32::MAX)?;
         write_u32(&mut extended, 8, memory_handle)?;
-        write_u32(&mut extended, 12, 0)?;
+        write_u32(&mut extended, 12, requested_page_size)?;
         write_u64(&mut extended, 16, 0)?;
         write_u64(&mut extended, 24, 0)?;
         write_u64(&mut extended, 32, align_or_offset)?;
 
         let mapped = self.map_buffer_ex(&extended, nvmap, memory)?;
         let gpu_va = read_u64(&mapped, 32)?;
+        let page_size = read_u32(&mapped, 12)?;
         let mut output = input.to_vec();
-        write_u32(&mut output, 12, object_alignment)?;
+        write_u32(&mut output, 12, page_size)?;
         write_u64(&mut output, 16, gpu_va)?;
         Ok(output)
     }
@@ -946,8 +945,11 @@ impl NvHostAsGpuDevice {
         memory: &mut M,
     ) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 40)?;
-        // NVGPU_AS_IOCTL_MAP_BUFFER_EX carries an in/out page_size at offset
-        // 0x0C. Zero asks the driver to choose the default page size.
+        // NVGPU_AS_IOCTL_MAP_BUFFER_EX carries an in/out GPU page_size at
+        // offset 0x0C. Zero lets the driver choose the small-page region.
+        if !self.initialized {
+            return Err(NvDrvError::InvalidState);
+        }
         let flags = read_u32(input, 0)?;
         let kind = read_u32(input, 4)?;
         let memory_handle = read_u32(input, 8)?;
@@ -967,7 +969,7 @@ impl NvHostAsGpuDevice {
             .map_err(|_| NvDrvError::InvalidAddress)?;
         let fixed_offset = u64::try_from(fixed_offset_signed)
             .map_err(|_| NvDrvError::InvalidAddress)?;
-        let (identity, object_size, object_alignment, object_kind) =
+        let (identity, object_size, _object_alignment, object_kind, object_address) =
             nvmap.identity_and_size(memory_handle)?;
         if kind != u32::MAX && kind != u32::from(object_kind) {
             return Err(NvDrvError::InvalidArgument);
@@ -980,14 +982,19 @@ impl NvHostAsGpuDevice {
         // Match the NvMap object's allocation alignment when Switch passes
         // page_size=0; reject explicit page sizes this backing cannot satisfy.
         let page_size = if requested_page_size == 0 {
-            object_alignment
-        } else if requested_page_size == object_alignment {
+            DEFAULT_SMALL_PAGE_SIZE
+        } else if requested_page_size == DEFAULT_SMALL_PAGE_SIZE
+            || requested_page_size == self.big_page_size
+        {
             requested_page_size
         } else {
             return Err(NvDrvError::InvalidSize);
         };
+        let guest_backing_address = object_address.checked_add(buffer_offset)
+            .ok_or(NvDrvError::InvalidAddress)?;
         if page_size < DEFAULT_SMALL_PAGE_SIZE || !page_size.is_power_of_two()
             || mapping_size == 0
+            || guest_backing_address % u64::from(page_size) != 0
             || buffer_offset % u64::from(page_size) != 0
             || mapping_size % u64::from(page_size) != 0
         {
@@ -2726,7 +2733,13 @@ impl NvDrvManager {
             NVGPU_AS_IOCTL_ALLOC_SPACE => device.alloc_space(input, memory),
             NVGPU_AS_IOCTL_FREE_SPACE => device.free_space(input, memory),
             NVGPU_AS_IOCTL_MAP_BUFFER => device.map_buffer(input, nvmap, memory),
-            NVGPU_AS_IOCTL_MODIFY => device.modify_buffer(input),
+            NVGPU_AS_IOCTL_MODIFY => {
+                if read_u32(input, 0)? & NVGPU_AS_FLAG_MODIFY != 0 {
+                    device.modify_buffer(input)
+                } else {
+                    device.map_buffer_ex(input, nvmap, memory)
+                }
+            }
             NVGPU_AS_IOCTL_MAP_BUFFER_EX => device.map_buffer_ex2(input, nvmap, memory),
             NVGPU_AS_IOCTL_UNMAP_BUFFER => device.unmap_buffer(input, nvmap, memory),
             _ => Err(NvDrvError::Unsupported),
@@ -3874,7 +3887,7 @@ mod transfer_memory_initialization_tests {
     #[test]
     fn nvhost_as_gpu_map_buffer_ex_accepts_only_zeroed_unknown_tail() {
         const GUEST_ADDRESS: u64 = 0x50_000;
-        const OBJECT_SIZE: u32 = (PAGE_SIZE * 2) as u32;
+        const OBJECT_SIZE: u32 = (PAGE_SIZE * 32) as u32;
         let mut manager = NvDrvManager::new();
         let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
         let as_fd = manager.open(NvDrvDevice::NvHostAsGpu).unwrap();
@@ -3942,6 +3955,58 @@ mod transfer_memory_initialization_tests {
         assert_eq!(
             manager.ioctl(
                 as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &explicit_unmap, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        // GPU page-size selection is independent of NvMap's 4 KiB allocation
+        // alignment. A 64 KiB-aligned backing can use the configured big-page
+        // region while the NvMap object itself retains 4 KiB alignment.
+        let mut big_page_map = [0u8; 56];
+        write_u32(&mut big_page_map, 8, memory_handle).unwrap();
+        write_u32(&mut big_page_map, 12, DEFAULT_BIG_PAGE_SIZE).unwrap();
+        write_u64(&mut big_page_map, 24, u64::from(DEFAULT_BIG_PAGE_SIZE)).unwrap();
+        let big_page_mapping = manager.ioctl(
+            as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &big_page_map, &mut memory_api,
+        );
+        assert_eq!(big_page_mapping.result, NvResultCode::Success);
+        assert_eq!(
+            read_u32(&big_page_mapping.output, 12),
+            Ok(DEFAULT_BIG_PAGE_SIZE),
+        );
+        let mut big_page_unmap = [0u8; 8];
+        write_u64(
+            &mut big_page_unmap,
+            0,
+            read_u64(&big_page_mapping.output, 32).unwrap(),
+        ).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &big_page_unmap, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        // The 40-byte legacy Linux-compatible command also supports ordinary
+        // mapping when the distinct 0x100 MODIFY flag is absent.
+        let mut legacy_ex_map = [0u8; 40];
+        write_u32(&mut legacy_ex_map, 8, memory_handle).unwrap();
+        write_u32(&mut legacy_ex_map, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        write_u64(&mut legacy_ex_map, 24, u64::from(DEFAULT_SMALL_PAGE_SIZE)).unwrap();
+        write_u64(&mut legacy_ex_map, 32, u64::from(DEFAULT_SMALL_PAGE_SIZE)).unwrap();
+        let legacy_ex_mapping = manager.ioctl(
+            as_fd, NVGPU_AS_IOCTL_MODIFY, &legacy_ex_map, &mut memory_api,
+        );
+        assert_eq!(legacy_ex_mapping.result, NvResultCode::Success);
+        let mut legacy_ex_unmap = [0u8; 8];
+        write_u64(
+            &mut legacy_ex_unmap,
+            0,
+            read_u64(&legacy_ex_mapping.output, 32).unwrap(),
+        ).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &legacy_ex_unmap, &mut memory_api,
             ).result,
             NvResultCode::Success,
         );
@@ -4187,6 +4252,7 @@ pub fn abi_self_check() -> bool {
         && GM20B_GPU_CHARACTERISTICS_SIZE == 0xA0
         && GM20B_GPU_TPC_MASKS == 0x3
         && NVGPU_AS_IOCTL_MODIFY == 0xC028_4106
+        && NVGPU_AS_FLAG_MODIFY == 0x100
         && NVGPU_AS_IOCTL_MAP_BUFFER_EX == 0xC038_410A
         && MAX_NV_MAP_OBJECTS == 65_536
         && MAX_NV_GPU_MAPPINGS == 65_536
