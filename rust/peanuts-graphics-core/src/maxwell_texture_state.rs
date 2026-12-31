@@ -1167,7 +1167,7 @@ mod tests {
         assert_eq!(header.level_zero_storage_byte_len, 1024);
         assert_eq!(header.storage_byte_len, 1536);
 
-        let mut tiled = vec![0u8; 1536];
+        let tiled = vec![0u8; 1536];
         for y in 0..16u64 {
             for x in 0..64u64 {
                 let offset = gob_byte_offset_2d(x, y, 1, 2)
