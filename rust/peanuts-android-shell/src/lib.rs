@@ -10,7 +10,7 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
-    active_title_session_handle, AndroidTitleSessionDrawBackend,
+    active_title_session_handle, apply_title_memory_pressure_sample, AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
@@ -48,7 +48,8 @@ use peanuts_graphics_core::tegra_gpu_memory::{
 };
 use std::time::{Duration, Instant};
 use peanuts_graphics_core::guest_memory_budget::{
-    calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
+    calculate_guest_memory_budget, split_guest_memory_backing_budget,
+    GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
 };
 #[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,27 +139,38 @@ fn meminfo_field_bytes(meminfo: &str, field_name: &str) -> Option<u64> {
     kibibytes.checked_mul(1024)
 }
 
-/// Choose at most 1 GiB of native GPU backing, retaining half of the current
-/// guest budget for CPU-side guest pages and the rest of the Android process.
-/// An 8/12 GiB Phone (3a) is never misclassified as an Android low-RAM device.
-pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
+/// Parse the Linux memory sample used by both the live CPU backing limit
+/// and the native Adreno allocation budget. The Phone (3a)'s 8/12 GiB variants
+/// are not misclassified as Android low-RAM devices.
+pub fn guest_memory_sample_from_meminfo(meminfo: &str) -> Option<GuestMemoryBudgetSample> {
     let total_memory_bytes = meminfo_field_bytes(meminfo, "MemTotal")?;
     let available_memory_bytes = meminfo_field_bytes(meminfo, "MemAvailable")?;
-    let sample = GuestMemoryBudgetSample {
+    Some(GuestMemoryBudgetSample {
         total_memory_bytes,
         available_memory_bytes,
         memory_threshold_bytes: 0,
         low_memory: false,
         low_ram_device: total_memory_bytes < 4 * 1024 * 1024 * 1024,
-    };
+    })
+}
+
+/// Choose at most 1 GiB of native GPU backing from the GPU quarter of the
+/// aggregate guest-memory plan. CPU-side guest pages receive the other 3/4.
+pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
+    let sample = guest_memory_sample_from_meminfo(meminfo)?;
     let plan = calculate_guest_memory_budget(sample);
     if plan.status != GuestMemoryBudgetStatus::Ready.code() {
         return None;
     }
-    let candidate = (plan.guest_memory_budget_bytes / 2)
-        .min(GUEST_GPU_MEMORY_HARD_CAP_BYTES);
+    let (_, gpu_share) = split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
+    let candidate = gpu_share.min(GUEST_GPU_MEMORY_HARD_CAP_BYTES);
     let aligned = candidate - (candidate % DEVICE_GUEST_PAGE_BYTES);
     (aligned >= MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES).then_some(aligned)
+}
+
+fn current_guest_memory_sample() -> Option<GuestMemoryBudgetSample> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    guest_memory_sample_from_meminfo(&meminfo)
 }
 
 fn current_guest_gpu_budget() -> Option<u64> {
@@ -174,11 +186,24 @@ mod device_memory_policy_tests {
     const PHONE_3A_PRESSURE_MEMINFO: &str = "MemTotal: 8388608 kB\nMemAvailable: 3000000 kB\n";
 
     #[test]
-    fn eight_gibibyte_phone_uses_the_one_gibibyte_gpu_cap_when_headroom_is_high() {
-        assert_eq!(
-            guest_gpu_budget_from_meminfo(PHONE_3A_8_GIB_MEMINFO),
-            Some(GUEST_GPU_MEMORY_HARD_CAP_BYTES),
+    fn eight_gibibyte_phone_splits_four_gibibytes_between_cpu_and_gpu() {
+        let sample = guest_memory_sample_from_meminfo(PHONE_3A_8_GIB_MEMINFO).unwrap();
+        let plan = calculate_guest_memory_budget(sample);
+        let (cpu_share, gpu_share) = split_guest_memory_backing_budget(
+            plan.guest_memory_budget_bytes,
         );
+        assert_eq!(cpu_share, 3 * 1024 * 1024 * 1024);
+        assert_eq!(gpu_share, 1024 * 1024 * 1024);
+        assert_eq!(guest_gpu_budget_from_meminfo(PHONE_3A_8_GIB_MEMINFO), Some(gpu_share));
+    }
+
+    #[test]
+    fn meminfo_parser_produces_the_same_sample_used_by_live_title_pressure_updates() {
+        let sample = guest_memory_sample_from_meminfo(PHONE_3A_8_GIB_MEMINFO).unwrap();
+        assert_eq!(sample.total_memory_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(sample.available_memory_bytes, 7_000_000 * 1024);
+        assert!(!sample.low_memory);
+        assert!(!sample.low_ram_device);
     }
 
     #[test]
@@ -849,6 +874,8 @@ pub fn android_main(app: AndroidApp) {
     let mut input_events_seen = 0_u64;
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
     let mut frame_pacer = FramePacer::default();
+    let mut last_memory_policy_update: Option<Instant> = None;
+    let memory_policy_interval = Duration::from_secs(5);
 
     while !destroy_requested {
         let event_wait = frame_pacer.wait_duration(
@@ -1032,6 +1059,43 @@ pub fn android_main(app: AndroidApp) {
         if destroy_requested {
             break;
         }
+
+        // Refresh the process-owned guest backing ceiling after memory pressure
+        // samples. Trimming the small recycle cache is serialized with guest
+        // execution; already committed or GPU-pinned pages are never evicted.
+        let now = Instant::now();
+        let memory_policy_due = last_memory_policy_update.is_none_or(|previous| {
+            now.saturating_duration_since(previous) >= memory_policy_interval
+        });
+        if memory_policy_due {
+            if let (Some(session_handle), Some(sample)) = (
+                active_title_session_handle(),
+                current_guest_memory_sample(),
+            ) {
+                match apply_title_memory_pressure_sample(session_handle, sample) {
+                    Ok((status, released, previous, requested, applied, committed)) => {
+                        if status != GuestMemoryBudgetStatus::Ready.code()
+                            || previous != applied
+                            || released != 0
+                        {
+                            eprintln!(
+                                "Peanuts guest memory pressure update: status={status}, released={} KiB, backing={} -> {} KiB, requested={} KiB, committed={} KiB",
+                                released / 1024,
+                                previous / 1024,
+                                applied / 1024,
+                                requested / 1024,
+                                committed / 1024,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Peanuts guest memory pressure update failed: {error}");
+                    }
+                }
+            }
+            last_memory_policy_update = Some(now);
+        }
+
         if !frame_pacer.should_render(Instant::now()) {
             continue;
         }
