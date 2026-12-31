@@ -47,7 +47,8 @@ impl<'a> ProcessNvDrvMemoryApi<'a> {
             GuestGpuMemoryMapError::StaleMemoryObject
             | GuestGpuMemoryMapError::StaleMappingIdentity => NvDrvError::IdentityMismatch,
             GuestGpuMemoryMapError::AddressSpace(_)
-            | GuestGpuMemoryMapError::GuestMemory(_) => NvDrvError::AddressSpace,
+            | GuestGpuMemoryMapError::GuestMemory(_)
+            | GuestGpuMemoryMapError::DeviceMappingBusy => NvDrvError::AddressSpace,
         }
     }
 }
