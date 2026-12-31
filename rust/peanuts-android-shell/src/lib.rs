@@ -2005,12 +2005,11 @@ pub fn android_main(app: AndroidApp) {
         if memory_policy_due {
             // Reuse one host observation for both CPU and native GPU backing so
             // the two admission limits always derive from the same aggregate plan.
-            let memory_sample = current_guest_memory_sample();
-            if let (Some(session_handle), Some(sample)) = (
-                active_title_session_handle(),
-                memory_sample,
-            ) {
-                match apply_title_memory_pressure_sample(session_handle, sample) {
+            // An unreadable procfs sample is treated as invalid, not as
+            // permission to keep allocating against stale headroom.
+            let memory_sample = current_guest_memory_sample().unwrap_or_default();
+            if let Some(session_handle) = active_title_session_handle() {
+                match apply_title_memory_pressure_sample(session_handle, memory_sample) {
                     Ok((status, released, previous, requested, applied, committed)) => {
                         if status != GuestMemoryBudgetStatus::Ready.code()
                             || previous != applied
@@ -2034,9 +2033,7 @@ pub fn android_main(app: AndroidApp) {
 
             // A missing/invalid/critical sample closes GPU allocation admission.
             // Existing Vulkan allocations stay alive until normal fence-safe release.
-            let requested_gpu_budget = memory_sample
-                .and_then(guest_gpu_budget_from_sample)
-                .unwrap_or(0);
+            let requested_gpu_budget = guest_gpu_budget_from_sample(memory_sample).unwrap_or(0);
             if let Some(active) = active_vulkan_window.as_ref() {
                 let previous_gpu_budget = active._gpu.tegra_gpu_memory_manager()
                     .map(|manager| manager.stats().budget_bytes);
