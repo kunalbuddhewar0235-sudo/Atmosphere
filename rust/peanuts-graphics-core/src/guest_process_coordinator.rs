@@ -857,7 +857,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let mut memory = ProcessNvDrvMemoryApi::new(
-            &record.session,
+            &mut record.session,
             &mut record.gpu_memory_map,
             &mut record.maxwell_command_processor,
         );
@@ -876,7 +876,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let mut memory = ProcessNvDrvMemoryApi::new(
-            &record.session,
+            &mut record.session,
             &mut record.gpu_memory_map,
             &mut record.maxwell_command_processor,
         );
@@ -894,7 +894,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let mut memory = ProcessNvDrvMemoryApi::new(
-            &record.session,
+            &mut record.session,
             &mut record.gpu_memory_map,
             &mut record.maxwell_command_processor,
         );
@@ -1869,7 +1869,7 @@ impl GuestProcessSessionCoordinator {
             // release can be retried without dangling GPU references.
             {
                 let mut memory = ProcessNvDrvMemoryApi::new(
-                    &record.session,
+                    &mut record.session,
                     &mut record.gpu_memory_map,
                     &mut record.maxwell_command_processor,
                 );
