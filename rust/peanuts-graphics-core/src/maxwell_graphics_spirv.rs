@@ -22,7 +22,7 @@ use crate::maxwell_gm20b_graphics::{
 use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_sph::SphInterpMode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
@@ -687,7 +687,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     if texture_indices.len() > 32 {
         return Err(SpirvEmitError::UnsupportedOperation);
     }
-    let texture_binding_base = 36 + if ir.stage == ShaderStage::Fragment { 32 } else { 0 };
+    let texture_binding_base: u32 = 36 + if ir.stage == ShaderStage::Fragment { 32 } else { 0 };
     for (slot, texture_index) in texture_indices.iter().copied().enumerate() {
         let binding = texture_binding_base
             .checked_add(slot as u32)
