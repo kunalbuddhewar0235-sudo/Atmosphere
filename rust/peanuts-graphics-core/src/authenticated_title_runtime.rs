@@ -59,6 +59,7 @@ use crate::guest_thread_create::{
 };
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::horizon_physical_memory::HorizonPhysicalMemory;
+use crate::horizon_physical_memory::HorizonPhysicalMemory;
 use crate::metadata_nca_loader::{
     discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
 };
