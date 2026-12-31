@@ -47,6 +47,9 @@ use peanuts_graphics_core::tegra_gpu_memory::{
     GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
 use std::time::{Duration, Instant};
+use peanuts_graphics_core::guest_memory_budget::{
+    calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
+};
 #[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -114,6 +117,85 @@ impl Default for FramePacer {
             interval: Duration::from_nanos(16_666_666),
             next_frame_at: Instant::now(),
         }
+    }
+}
+
+const GUEST_GPU_MEMORY_HARD_CAP_BYTES: u64 = 1024 * 1024 * 1024;
+const MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const DEVICE_GUEST_PAGE_BYTES: u64 = 4096;
+
+/// Read MemTotal/MemAvailable from Linux procfs without JNI or platform FFI.
+fn meminfo_field_bytes(meminfo: &str, field_name: &str) -> Option<u64> {
+    let value = meminfo.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim() == field_name).then_some(value)
+    })?;
+    let mut fields = value.split_whitespace();
+    let kibibytes = fields.next()?.parse::<u64>().ok()?;
+    if fields.next()? != "kB" {
+        return None;
+    }
+    kibibytes.checked_mul(1024)
+}
+
+/// Choose at most 1 GiB of native GPU backing, retaining half of the current
+/// guest budget for CPU-side guest pages and the rest of the Android process.
+/// An 8/12 GiB Phone (3a) is never misclassified as an Android low-RAM device.
+pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
+    let total_memory_bytes = meminfo_field_bytes(meminfo, "MemTotal")?;
+    let available_memory_bytes = meminfo_field_bytes(meminfo, "MemAvailable")?;
+    let sample = GuestMemoryBudgetSample {
+        total_memory_bytes,
+        available_memory_bytes,
+        memory_threshold_bytes: 0,
+        low_memory: false,
+        low_ram_device: total_memory_bytes < 4 * 1024 * 1024 * 1024,
+    };
+    let plan = calculate_guest_memory_budget(sample);
+    if plan.status != GuestMemoryBudgetStatus::Ready.code() {
+        return None;
+    }
+    let candidate = (plan.guest_memory_budget_bytes / 2)
+        .min(GUEST_GPU_MEMORY_HARD_CAP_BYTES);
+    let aligned = candidate - (candidate % DEVICE_GUEST_PAGE_BYTES);
+    (aligned >= MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES).then_some(aligned)
+}
+
+fn current_guest_gpu_budget() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    guest_gpu_budget_from_meminfo(&meminfo)
+}
+
+#[cfg(test)]
+mod device_memory_policy_tests {
+    use super::*;
+
+    const PHONE_3A_8_GIB_MEMINFO: &str = "MemTotal: 8388608 kB\\nMemAvailable: 7000000 kB\\n";
+    const PHONE_3A_PRESSURE_MEMINFO: &str = "MemTotal: 8388608 kB\\nMemAvailable: 3000000 kB\\n";
+
+    #[test]
+    fn eight_gibibyte_phone_uses_the_one_gibibyte_gpu_cap_when_headroom_is_high() {
+        assert_eq!(
+            guest_gpu_budget_from_meminfo(PHONE_3A_8_GIB_MEMINFO),
+            Some(GUEST_GPU_MEMORY_HARD_CAP_BYTES),
+        );
+    }
+
+    #[test]
+    fn gpu_budget_shrinks_with_available_host_memory() {
+        let budget = guest_gpu_budget_from_meminfo(PHONE_3A_PRESSURE_MEMINFO)
+            .expect("moderate host headroom");
+        assert!(budget < GUEST_GPU_MEMORY_HARD_CAP_BYTES);
+        assert!(budget >= MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES);
+        assert_eq!(budget % DEVICE_GUEST_PAGE_BYTES, 0);
+    }
+
+    #[test]
+    fn malformed_or_critical_meminfo_disables_new_gpu_backing() {
+        assert!(guest_gpu_budget_from_meminfo("MemTotal: invalid kB\\n").is_none());
+        assert!(guest_gpu_budget_from_meminfo(
+            "MemTotal: 8388608 kB\\nMemAvailable: 1800000 kB\\n",
+        ).is_none());
     }
 }
 
@@ -782,16 +864,29 @@ pub fn android_main(app: AndroidApp) {
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
                         match unsafe { VulkanAndroidDevice::create(window.ptr().cast()) } {
                             Ok(mut gpu) => {
-                                // The production guest draw path owns native vertex/index
-                                // VkBuffers here. Its 1 GiB budget is bounded and populated lazily.
-                                let guest_gpu_budget = 1024u64 * 1024 * 1024;
-                                if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
-                                    0x4000_0000,
-                                    4096,
-                                    guest_gpu_budget / 4096,
-                                    guest_gpu_budget,
-                                ) {
-                                    eprintln!("Peanuts native guest GPU memory manager unavailable: {error:?}");
+                                // Adreno shares the phone's system RAM. Derive the
+                                // native GPU backing cap from current host headroom instead
+                                // of committing a fixed 1 GiB allowance on every launch.
+                                match current_guest_gpu_budget() {
+                                    Some(guest_gpu_budget) => {
+                                        eprintln!(
+                                            "Peanuts native GPU backing budget: {} MiB",
+                                            guest_gpu_budget / (1024 * 1024),
+                                        );
+                                        if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
+                                            0x4000_0000,
+                                            4096,
+                                            guest_gpu_budget / 4096,
+                                            guest_gpu_budget,
+                                        ) {
+                                            eprintln!("Peanuts native guest GPU memory manager unavailable: {error:?}");
+                                        }
+                                    }
+                                    None => {
+                                        eprintln!(
+                                            "Peanuts native guest GPU allocations disabled: insufficient or invalid Android memory headroom"
+                                        );
+                                    }
                                 }
                                 match smoke_test_tegra_gpu_memory_ownership(&gpu) {
                                     Ok(()) => eprintln!(
