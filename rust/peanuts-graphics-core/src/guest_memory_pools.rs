@@ -275,6 +275,8 @@ fn physical_pool_for_class(class: AllocationClass) -> Option<HorizonMemoryPool> 
 fn map_physical_pool_error(error: PhysicalMemoryError) -> GuestMemoryPoolError {
     match error {
         PhysicalMemoryError::AllocationFailure => GuestMemoryPoolError::AllocationFailure,
+        PhysicalMemoryError::PoolExhausted | PhysicalMemoryError::ProcessLimitExceeded =>
+            GuestMemoryPoolError::PoolExhausted,
         other => GuestMemoryPoolError::PhysicalMemory(other),
     }
 }
@@ -392,8 +394,15 @@ impl PoolBuffer {
         lock_ledger(ledger).reserve(class, bytes)?;
         let physical = match physical_memory {
             Some(memory) => {
-                let pool = physical_pool_for_class(class)
-                    .ok_or(GuestMemoryPoolError::PhysicalMemory(PhysicalMemoryError::InvalidSize))?;
+                let pool = match physical_pool_for_class(class) {
+                    Some(pool) => pool,
+                    None => {
+                        lock_ledger(ledger).release(class, bytes);
+                        return Err(GuestMemoryPoolError::PhysicalMemory(
+                            PhysicalMemoryError::InvalidSize,
+                        ));
+                    }
+                };
                 let page_count = bytes.checked_add(crate::horizon_physical_memory::HORIZON_PAGE_SIZE - 1)
                     .ok_or(GuestMemoryPoolError::ArithmeticOverflow)?
                     / crate::horizon_physical_memory::HORIZON_PAGE_SIZE;
@@ -773,14 +782,16 @@ mod tests {
         let mod_asset = pools.allocate_system_mod_asset_buffer(4096).unwrap();
         let temporary = pools.borrow_system_temporary(1).unwrap();
         let system_reservation = pools.reserve_system_temporary(4097).unwrap();
+        let cloned_reservation = system_reservation.try_clone().unwrap();
         assert_eq!(
             physical.lock().unwrap_or_else(|error| error.into_inner())
                 .pool_stats(HorizonMemoryPool::System).allocated_pages,
-            4,
+            6,
         );
         drop(mod_asset);
         drop(temporary);
         drop(system_reservation);
+        drop(cloned_reservation);
         assert_eq!(
             physical.lock().unwrap_or_else(|error| error.into_inner())
                 .pool_stats(HorizonMemoryPool::System).allocated_pages,
