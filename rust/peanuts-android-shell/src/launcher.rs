@@ -320,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_finds_only_regular_nsp_and_xci_files_and_sorts_them() {
+    fn scan_finds_regular_nsp_and_xci_files_and_sorts_both_as_launchable_packages() {
         let directory = TestDirectory::new();
         fs::write(directory.path().join("Zelda.NSP"), b"nsp").unwrap();
         fs::write(directory.path().join("mario.xci"), b"xci").unwrap();
@@ -333,7 +333,7 @@ mod tests {
         assert_eq!(games[0].container, TitleContainer::Xci);
         assert_eq!(games[1].container, TitleContainer::Nsp);
         assert!(games[1].container.can_launch_with_current_loader());
-        assert!(!games[0].container.can_launch_with_current_loader());
+        assert!(games[0].container.can_launch_with_current_loader());
     }
 
     #[test]
