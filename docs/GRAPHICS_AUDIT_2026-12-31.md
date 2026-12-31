@@ -19,9 +19,11 @@ No exact `Spanner CG`, `Spanner`, or corresponding module/function name was foun
 - Production guest-buffer recording uses generation/revision-qualified native Vulkan buffers. It rejects missing guest shaders on that path and does not bind the shared bring-up staging buffer.
 - The optional triangle is a synthetic B197 bring-up fixture, not a Switch game draw. It is compiled only for unit tests or the explicit `bringup-diagnostics` feature. That feature is not enabled by default. The NativeActivity shell creates the fixture only when that feature is selected, uses it only as an idle visual, and does not draw it over a live guest batch that failed staging.
 
-## Verified test-only leak fixed in this branch
+## Verified test-fixture leak fixed in this branch
 
-`maxwell_gm20b_graphics::encode` contained instruction encoders described as test fixtures, but the public module was compiled unconditionally. Its observed call sites were test code. The module is now guarded by `#[cfg(test)]`, so synthetic shader encoders are not part of normal library builds or the Android runtime API.
+The original active branch exposed `maxwell_gm20b_graphics::encode` unconditionally and also built a synthetic passthrough VS/FS pair during the production `abi_self_check()`. That made a fake shader fixture part of normal startup validation even though it was not a Switch game shader.
+
+This branch moves both the instruction encoders and `build_gm20b_passthrough_program_pair()` behind `#[cfg(test)]`. The production `abi_self_check()` now checks the fixed GM20B ABI constants without generating or decoding synthetic shader bytes. Unit tests continue to exercise decoder/linkage behavior with the fixture. The separate B197 triangle remains gated behind unit tests or the opt-in `bringup-diagnostics` feature.
 
 ## Switch-fidelity gaps — not yet implemented
 
