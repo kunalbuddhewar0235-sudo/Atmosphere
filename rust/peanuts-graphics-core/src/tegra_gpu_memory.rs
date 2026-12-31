@@ -905,6 +905,13 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         Ok(())
     }
 
+    /// Update the native GPU backing admission limit. Existing resources and
+    /// submission pins remain intact when host pressure lowers the limit.
+    pub fn set_budget_limit(&self, budget_bytes: u64) -> GpuMemoryStats {
+        self.vram.set_budget_limit(budget_bytes);
+        self.stats()
+    }
+
     pub fn backing_pool_stats(&self) -> Option<GpuBackingPoolStats> {
         self.backend.backing_pool_stats()
     }
@@ -1196,6 +1203,29 @@ mod tests {
 
         manager.release(first).unwrap();
         assert_eq!(manager.stats().used_bytes, 0);
+        assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
+    fn budget_pressure_blocks_new_gpu_backings_but_preserves_live_resource_until_release() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        let existing = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+
+        let reduced = manager.set_budget_limit(0);
+        assert_eq!(reduced.budget_bytes, 0);
+        assert_eq!(reduced.used_bytes, 0x1000);
+        assert_eq!(
+            manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite),
+            Err(GpuMemoryError::VramAccounting(crate::memory::STATUS_HARD_CAP_EXCEEDED)),
+        );
+        assert_eq!(backend.allocation_count(), 1);
+        assert_eq!(manager.stats().allocation_count, 1);
+
+        manager.set_budget_limit(0x2000);
+        let replacement = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        manager.release(existing).unwrap();
+        manager.release(replacement).unwrap();
         assert_eq!(backend.allocation_count(), 0);
     }
 
