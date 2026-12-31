@@ -900,7 +900,7 @@ pub(crate) fn create_ash_vulkan_tegra_gpu_memory_manager(
     // suballocation bytes. Since every shared block is bounded by this reserve
     // and dedicated blocks are charged at their exact rounded size, the sum of
     // physical VkDeviceMemory allocations cannot exceed the caller's budget.
-    let (pool_reserve, live_backing_budget) = split_vulkan_memory_budget(budget_bytes)
+    let (pool_reserve, _live_backing_budget) = split_vulkan_memory_budget(budget_bytes)
         .ok_or(AshVulkanMemoryError::InvalidConfiguration)?;
     let backend = AshVulkanBufferMemoryBackend::default_config(
         device, memory_properties, non_coherent_atom_size,
@@ -908,8 +908,9 @@ pub(crate) fn create_ash_vulkan_tegra_gpu_memory_manager(
     let address_space = TegraGpuAddressSpace::new();
     address_space.add_va_region(gpu_va_base, page_size, page_count)
         .map_err(AshVulkanMemoryError::AddressSpace)?;
-    TegraGpuMemoryManager::new(backend, address_space, page_size, live_backing_budget)
-        .ok_or(AshVulkanMemoryError::ManagerInitializationFailed)
+    TegraGpuMemoryManager::new_with_pool_reserve(
+        backend, address_space, page_size, budget_bytes, pool_reserve,
+    ).ok_or(AshVulkanMemoryError::ManagerInitializationFailed)
 }
 
 impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
