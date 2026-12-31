@@ -47,13 +47,24 @@ pub const NVGPU_AS_IOCTL_ALLOC_AS_EX: u32 = 0x4028_4109;
 pub const NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD: u32 = 0x4004_4801;
 pub const NVGPU_IOCTL_CHANNEL_SET_TIMEOUT: u32 = 0x4004_4803;
 pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO: u32 = 0x4008_4805;
+pub const NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX: u32 = 0xC010_4809;
+pub const NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xC018_480C;
+pub const NVGPU_IOCTL_CHANNEL_SET_PRIORITY: u32 = 0x4004_480D;
+pub const NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2: u32 = 0xC020_481A;
 pub const NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2: u32 = 0xC018_481B;
-pub const MAX_NVHOST_GPFIFO_ENTRIES: usize = 1024;
+pub const MAX_NVHOST_GPFIFO_ENTRIES: usize = 0x800;
 pub const MAX_NVHOST_GPFIFO_INLINE_BYTES: usize = MAX_NVHOST_GPFIFO_ENTRIES * 8;
 pub const MAX_NVHOST_SUBMISSION_WORDS: usize = MAX_PUSHBUFFER_WORDS;
-pub const NVGPU_GPFIFO_ENTRY_PUSHBUFFER: u32 = 1 << 9;
+pub const NVGPU_GPFIFO_ENTRY_NOT_MAIN: u32 = 1 << 9;
+pub const NVGPU_GPFIFO_ENTRY_NO_PREFETCH: u32 = 1 << 31;
 pub const NVGPU_GPFIFO_ENTRY_SIZE_SHIFT: u32 = 10;
 pub const NVGPU_GPFIFO_ENTRY_SIZE_MASK: u32 = 0x001F_FFFF;
+pub const NVGPU_CLASS_NUMBER_3D: u32 = 0xB197;
+pub const NVGPU_CHANNEL_PRIORITY_LOW: u32 = 50;
+pub const NVGPU_CHANNEL_PRIORITY_MEDIUM: u32 = 100;
+pub const NVGPU_CHANNEL_PRIORITY_HIGH: u32 = 150;
+pub const NVGPU_KICKOFF_PB_FLAGS_HW_FORMAT: u32 = 1 << 2;
+pub const NVGPU_KICKOFF_PB_FLAGS_FENCE_INCR: u32 = 1 << 8;
 
 pub const NVMAP_ALLOC_FLAG_READ_WRITE: u32 = 1;
 pub const NVMAP_ALLOC_SUPPORTED_FLAGS: u32 =
@@ -957,6 +968,11 @@ struct NvHostGpuDevice {
     nvmap_fd: Option<u32>,
     timeout: u32,
     gpfifo_capacity: usize,
+    gpfifo_fence: NvHostFence,
+    next_object_context_id: u64,
+    object_context_count: usize,
+    error_notifier_enabled: bool,
+    priority: Option<u32>,
     last_decode_report: Option<MaxwellCommandProcessorReport>,
     decoded_submission_count: u64,
 }
@@ -991,13 +1007,106 @@ impl NvHostGpuDevice {
         if entries == 0 || entries > MAX_NVHOST_GPFIFO_ENTRIES {
             return Err(NvDrvError::InvalidSize);
         }
-        // VPR/protected GPFIFO requires protected-content support which this
-        // CPU decode path does not implement.
         if flags != 0 {
             return Err(NvDrvError::NotSupported);
         }
+        if self.gpfifo_capacity != 0 {
+            return Err(NvDrvError::AlreadyAllocated);
+        }
+        let output = try_copy_ioctl_reply(input)?;
         self.gpfifo_capacity = entries;
-        Ok(input.to_vec())
+        Ok(output)
+    }
+
+    /// libnx nvIoctl ABI: AllocGpfifoEx2 has a 32-byte in/out structure and
+    /// returns the current syncpoint-zero fence in the embedded output field.
+    fn alloc_gpfifo_ex2(
+        &mut self,
+        input: &[u8],
+        syncpoint_zero_max: u32,
+    ) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 32)?;
+        let entries = read_u32(input, 0)? as usize;
+        let flags = read_u32(input, 4)?;
+        if entries == 0 || entries > MAX_NVHOST_GPFIFO_ENTRIES {
+            return Err(NvDrvError::InvalidSize);
+        }
+        if flags != 1
+            || read_u32(input, 8)? != 0
+            || read_u32(input, 20)? != 0
+            || read_u32(input, 24)? != 0
+            || read_u32(input, 28)? != 0
+        {
+            return Err(NvDrvError::InvalidFlags);
+        }
+        if self.gpfifo_capacity != 0 {
+            return Err(NvDrvError::AlreadyAllocated);
+        }
+        let mut output = try_copy_ioctl_reply(input)?;
+        write_u32(&mut output, 12, 0)?;
+        write_u32(&mut output, 16, syncpoint_zero_max)?;
+        self.gpfifo_capacity = entries;
+        self.gpfifo_fence = NvHostFence { id: 0, value: syncpoint_zero_max };
+        Ok(output)
+    }
+
+    /// Allocate the bounded Maxwell 3D object context used by libnx titles.
+    fn alloc_obj_ctx(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 16)?;
+        let class_num = read_u32(input, 0)?;
+        let flags = read_u32(input, 4)?;
+        if class_num != NVGPU_CLASS_NUMBER_3D {
+            return Err(NvDrvError::NotSupported);
+        }
+        if flags != 0 {
+            return Err(NvDrvError::InvalidFlags);
+        }
+        if self.object_context_count >= 64 {
+            return Err(NvDrvError::AllocationFailure);
+        }
+        let object_id = if self.next_object_context_id == 0 {
+            1
+        } else {
+            self.next_object_context_id
+        };
+        let next = object_id.checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
+        let mut output = try_copy_ioctl_reply(input)?;
+        write_u64(&mut output, 8, object_id)?;
+        self.next_object_context_id = next;
+        self.object_context_count += 1;
+        Ok(output)
+    }
+
+    fn set_error_notifier(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 24)?;
+        if read_u64(input, 0)? != 0 || read_u64(input, 8)? != 0
+            || read_u32(input, 20)? != 0
+        {
+            return Err(NvDrvError::InvalidPadding);
+        }
+        let enable = read_u32(input, 16)?;
+        if enable > 1 {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        let output = try_copy_ioctl_reply(input)?;
+        self.error_notifier_enabled = enable == 1;
+        Ok(output)
+    }
+
+    fn set_priority(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 4)?;
+        let priority = read_u32(input, 0)?;
+        if !matches!(
+            priority,
+            NVGPU_CHANNEL_PRIORITY_LOW
+                | NVGPU_CHANNEL_PRIORITY_MEDIUM
+                | NVGPU_CHANNEL_PRIORITY_HIGH
+        ) {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        let output = try_copy_ioctl_reply(input)?;
+        self.priority = Some(priority);
+        Ok(output)
     }
 
     fn submit_gpfifo2<M: NvDrvMemoryApi>(
@@ -1020,24 +1129,56 @@ impl NvHostGpuDevice {
         if count == 0 || count > self.gpfifo_capacity || count > MAX_NVHOST_GPFIFO_ENTRIES {
             return Err(NvDrvError::InvalidSize);
         }
-        // Reject HW_FORMAT / SYNC_FENCE and unknown flags fail-closed.
-        if flags & !NVGPU_SUBMIT_GPFIFO_SUPPORTED_FLAGS != 0 {
-            return Err(NvDrvError::NotSupported);
-        }
-        if flags & NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT != 0 {
-            let reached = syncpoints
-                .is_reached(NvHostFence {
-                    id: requested_fence_id,
-                    value: requested_fence_value,
-                })
-                .map_err(|_| NvDrvError::InvalidArgument)?;
-            if !reached {
-                return Err(NvDrvError::Busy);
+        // libnx's KickoffPB path uses HW_FORMAT (bit 2) and an increment
+        // count in fence.value with FENCE_INCR (bit 8). The older SUBMIT_GPFIFO2
+        // path uses the separate WAIT/GET flag pair. Do not conflate the ABIs.
+        let kickoff_pb = flags
+            & (NVGPU_KICKOFF_PB_FLAGS_HW_FORMAT | NVGPU_KICKOFF_PB_FLAGS_FENCE_INCR)
+            != 0;
+        let (fence_id, fence_increments) = if kickoff_pb {
+            if flags & !(NVGPU_KICKOFF_PB_FLAGS_HW_FORMAT
+                | NVGPU_KICKOFF_PB_FLAGS_FENCE_INCR) != 0
+                || flags & NVGPU_KICKOFF_PB_FLAGS_HW_FORMAT == 0
+                || requested_fence_id != 0
+            {
+                return Err(NvDrvError::NotSupported);
             }
-        }
-        let wants_fence_get = flags & NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET != 0;
-        if wants_fence_get {
-            NvHostSyncpointTable::validate_id(requested_fence_id)
+            let increments = if flags & NVGPU_KICKOFF_PB_FLAGS_FENCE_INCR != 0 {
+                if requested_fence_value == 0 {
+                    return Err(NvDrvError::InvalidArgument);
+                }
+                requested_fence_value
+            } else {
+                if requested_fence_value != 0 {
+                    return Err(NvDrvError::InvalidArgument);
+                }
+                0
+            };
+            (0, increments)
+        } else {
+            if flags & !NVGPU_SUBMIT_GPFIFO_SUPPORTED_FLAGS != 0 {
+                return Err(NvDrvError::NotSupported);
+            }
+            if flags & NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT != 0 {
+                let reached = syncpoints
+                    .is_reached(NvHostFence {
+                        id: requested_fence_id,
+                        value: requested_fence_value,
+                    })
+                    .map_err(|_| NvDrvError::InvalidArgument)?;
+                if !reached {
+                    return Err(NvDrvError::Busy);
+                }
+            }
+            let increments = if flags & NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET != 0 {
+                1
+            } else {
+                0
+            };
+            (requested_fence_id, increments)
+        };
+        if fence_increments != 0 {
+            NvHostSyncpointTable::validate_id(fence_id)
                 .map_err(|_| NvDrvError::InvalidArgument)?;
         }
         let expected_inline = count.checked_mul(8).ok_or(NvDrvError::InvalidSize)?;
@@ -1053,13 +1194,7 @@ impl NvHostGpuDevice {
             let offset = index.checked_mul(8).ok_or(NvDrvError::InvalidInputLength)?;
             let entry0 = read_u32(inline_entries, offset)?;
             let entry1 = read_u32(inline_entries, offset + 4)?;
-            let gpu_va = (u64::from(entry1 & 0xff) << 32) | u64::from(entry0);
-            let pushbuffer = (entry1 & NVGPU_GPFIFO_ENTRY_PUSHBUFFER) != 0;
-            let words = ((entry1 >> NVGPU_GPFIFO_ENTRY_SIZE_SHIFT)
-                & NVGPU_GPFIFO_ENTRY_SIZE_MASK) as usize;
-            if !pushbuffer || gpu_va == 0 || gpu_va & 3 != 0 || words == 0 {
-                return Err(NvDrvError::InvalidArgument);
-            }
+            let (gpu_va, words) = decode_gpfifo_entry(entry0, entry1)?;
             total_words = total_words.checked_add(words).ok_or(NvDrvError::InvalidSize)?;
             if total_words > MAX_NVHOST_SUBMISSION_WORDS {
                 return Err(NvDrvError::InvalidSize);
@@ -1105,8 +1240,12 @@ impl NvHostGpuDevice {
         {
             return Err(NvDrvError::AllocationFailure);
         }
-        if wants_fence_get && !syncpoints.can_reserve_increment() {
-            return Err(NvDrvError::AllocationFailure);
+        if fence_increments != 0 {
+            if !syncpoints.can_reserve_increments(fence_increments) {
+                return Err(NvDrvError::AllocationFailure);
+            }
+            syncpoints.prepare_increments(fence_id, fence_increments)
+                .map_err(|_| NvDrvError::AllocationFailure)?;
         }
         if !syncpoints.can_allocate_submission_id() {
             return Err(NvDrvError::CounterExhausted);
@@ -1122,12 +1261,12 @@ impl NvHostGpuDevice {
             .allocate_submission_id()
             .map_err(|_| NvDrvError::CounterExhausted)?;
 
-        if wants_fence_get {
-            // Only `max_value` advances here. `min_value` stays at the last
-            // real GPU-completed threshold until `complete_gpu_submission`
-            // runs after the Vulkan backend finishes this submission.
+        if fence_increments != 0 {
+            // A single GPU submission can own multiple future syncpoint
+            // increments. min_value is not advanced until its real GPU fence
+            // has completed and complete_gpu_submission is called.
             let fence = syncpoints
-                .reserve_increment(requested_fence_id, submission_id)
+                .reserve_increments(fence_id, submission_id, fence_increments)
                 .map_err(|error| match error {
                     NvHostSyncpointError::InvalidSyncpointId => NvDrvError::InvalidArgument,
                     NvHostSyncpointError::LimitExceeded => NvDrvError::AllocationFailure,
@@ -1180,6 +1319,8 @@ pub struct NvDrvManager {
     initialization: Option<NvDrvInitialization>,
     syncpoints: NvHostSyncpointTable,
     pending_submissions: Vec<u64>,
+    /// Applet Resource User ID supplied by libnx SetClientPID (CMIF command 8).
+    client_aruid: Option<u64>,
 }
 
 impl Default for NvDrvManager {
@@ -1191,6 +1332,7 @@ impl Default for NvDrvManager {
             initialization: None,
             syncpoints: NvHostSyncpointTable::new(),
             pending_submissions: Vec::new(),
+            client_aruid: None,
         }
     }
 }
@@ -1236,6 +1378,26 @@ impl NvDrvManager {
 
     pub fn initialization(&self) -> Option<NvDrvInitialization> {
         self.initialization
+    }
+
+    /// Bind the NvDrv service to its applet resource identity. Repeating the
+    /// same ARUID is idempotent; a conflicting value is rejected.
+    pub fn set_client_aruid(&mut self, aruid: u64) -> Result<(), NvDrvError> {
+        if aruid == 0 {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        match self.client_aruid {
+            None => {
+                self.client_aruid = Some(aruid);
+                Ok(())
+            }
+            Some(existing) if existing == aruid => Ok(()),
+            Some(_) => Err(NvDrvError::Busy),
+        }
+    }
+
+    pub fn client_aruid(&self) -> Option<u64> {
+        self.client_aruid
     }
 
     pub fn open(&mut self, device: NvDrvDevice) -> Result<u32, NvDrvError> {
@@ -1313,6 +1475,7 @@ impl NvDrvManager {
                 NvDrvOpenFile::NvMap { fd: existing } if *existing == nvmap_fd
             ))
         }).unwrap_or(false);
+        let syncpoint_zero_max = self.syncpoints.read_max(0).unwrap_or(0);
         let (nvmap, files, syncpoints) = (&mut self.nvmap, &mut self.files, &mut self.syncpoints);
         let result = match &mut files[index] {
             NvDrvOpenFile::NvMap { .. } =>
@@ -1320,7 +1483,9 @@ impl NvDrvManager {
             NvDrvOpenFile::NvHostAsGpu { device, .. } =>
                 Self::ioctl_nvhost_as_gpu(nvmap, device, raw_command, input, memory),
             NvDrvOpenFile::NvHostGpu { device, .. } =>
-                Self::ioctl_nvhost_gpu(device, raw_command, input, nvmap_fd_is_open),
+                Self::ioctl_nvhost_gpu(
+                    device, raw_command, input, nvmap_fd_is_open, syncpoint_zero_max,
+                ),
             NvDrvOpenFile::NvHostCtrl { .. } =>
                 Self::ioctl_nvhost_ctrl(syncpoints, raw_command, input),
         };
@@ -1411,6 +1576,7 @@ impl NvDrvManager {
         self.pending_submissions.clear();
         self.syncpoints.clear();
         self.initialization = None;
+        self.client_aruid = None;
         Ok(())
     }
 
@@ -1465,12 +1631,18 @@ impl NvDrvManager {
         command: u32,
         input: &[u8],
         nvmap_fd_is_open: bool,
+        syncpoint_zero_max: u32,
     ) -> Result<Vec<u8>, NvDrvError> {
         match command {
             NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD =>
                 device.set_nvmap_fd(input, nvmap_fd_is_open),
             NVGPU_IOCTL_CHANNEL_SET_TIMEOUT => device.set_timeout(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO => device.alloc_gpfifo(input),
+            NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2 =>
+                device.alloc_gpfifo_ex2(input, syncpoint_zero_max),
+            NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX => device.alloc_obj_ctx(input),
+            NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER => device.set_error_notifier(input),
+            NVGPU_IOCTL_CHANNEL_SET_PRIORITY => device.set_priority(input),
             _ => Err(NvDrvError::Unsupported),
         }
     }
@@ -1662,6 +1834,22 @@ impl NvDrvManager {
 
     pub fn object_count(&self) -> usize { self.nvmap.objects.len() }
     pub fn open_file_count(&self) -> usize { self.files.len() }
+
+    pub fn is_nvhost_gpu_fd(&self, fd: u32) -> bool {
+        self.files.iter().any(|file| matches!(file, NvDrvOpenFile::NvHostGpu { fd: existing, .. } if *existing == fd))
+    }
+
+    pub fn open_nvhost_gpu_fd_count(&self) -> usize {
+        self.files.iter().filter(|file| matches!(file, NvDrvOpenFile::NvHostGpu { .. })).count()
+    }
+
+    pub fn nvhost_gpu_error_notifier_enabled(&self, fd: u32) -> bool {
+        self.files.iter().any(|file| matches!(
+            file,
+            NvDrvOpenFile::NvHostGpu { fd: existing, device }
+                if *existing == fd && device.error_notifier_enabled
+        ))
+    }
     pub fn mapping_count(&self) -> usize {
         self.files.iter().map(|file| match file {
             NvDrvOpenFile::NvMap { .. }
@@ -1684,6 +1872,83 @@ mod transfer_memory_initialization_tests {
     use super::*;
     use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
     use crate::guest_process::GuestProcessSession;
+
+    #[test]
+    fn libnx_nvhost_gpu_channel_setup_ioctls_use_exact_layouts_and_bounds() {
+        let mut device = NvHostGpuDevice::default();
+        let mut alloc = [0u8; 32];
+        write_u32(&mut alloc, 0, 0x800).unwrap();
+        write_u32(&mut alloc, 4, 1).unwrap();
+        let output = device.alloc_gpfifo_ex2(&alloc, 7).unwrap();
+        assert_eq!(read_u32(&output, 0), Ok(0x800));
+        assert_eq!(read_u32(&output, 12), Ok(0));
+        assert_eq!(read_u32(&output, 16), Ok(7));
+        assert_eq!(device.gpfifo_capacity, 0x800);
+        assert_eq!(device.gpfifo_fence, NvHostFence { id: 0, value: 7 });
+        assert_eq!(device.alloc_gpfifo_ex2(&alloc, 7), Err(NvDrvError::AlreadyAllocated));
+
+        let mut obj = [0u8; 16];
+        write_u32(&mut obj, 0, NVGPU_CLASS_NUMBER_3D).unwrap();
+        write_u32(&mut obj, 4, 0).unwrap();
+        write_u64(&mut obj, 8, 0xDEAD_BEEF).unwrap();
+        let output = device.alloc_obj_ctx(&obj).unwrap();
+        assert_eq!(read_u64(&output, 8), Ok(1));
+
+        let mut notifier = [0u8; 24];
+        write_u32(&mut notifier, 16, 1).unwrap();
+        device.set_error_notifier(&notifier).unwrap();
+        assert!(device.error_notifier_enabled);
+        write_u32(&mut notifier, 16, 0).unwrap();
+        device.set_error_notifier(&notifier).unwrap();
+        assert!(!device.error_notifier_enabled);
+
+        for priority in [
+            NVGPU_CHANNEL_PRIORITY_LOW,
+            NVGPU_CHANNEL_PRIORITY_MEDIUM,
+            NVGPU_CHANNEL_PRIORITY_HIGH,
+        ] {
+            let bytes = priority.to_le_bytes();
+            assert_eq!(device.set_priority(&bytes), Ok(bytes.to_vec()));
+        }
+        assert_eq!(device.set_priority(&99u32.to_le_bytes()), Err(NvDrvError::InvalidArgument));
+    }
+
+    #[test]
+    fn gpfifo_entry_decoder_accepts_libnx_main_and_flagged_descriptors() {
+        let address = 0x12_3456_7000u64;
+        let words = 0x1234u32;
+        let high_address = (address >> 32) as u32;
+        let entry0 = address as u32;
+        let common = (high_address & 0xff) | (words << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
+        assert_eq!(
+            decode_gpfifo_entry(entry0, common),
+            Ok((address, words as usize)),
+        );
+        assert_eq!(
+            decode_gpfifo_entry(
+                entry0,
+                common | NVGPU_GPFIFO_ENTRY_NO_PREFETCH,
+            ),
+            Ok((address, words as usize)),
+        );
+        assert_eq!(
+            decode_gpfifo_entry(entry0, common | NVGPU_GPFIFO_ENTRY_NOT_MAIN),
+            Err(NvDrvError::NotSupported),
+        );
+        assert_eq!(decode_gpfifo_entry(entry0, common | (1 << 8)), Err(NvDrvError::InvalidArgument));
+    }
+
+    #[test]
+    fn client_aruid_is_idempotent_and_rejects_conflicting_identity() {
+        let mut manager = NvDrvManager::new();
+        assert_eq!(manager.client_aruid(), None);
+        assert_eq!(manager.set_client_aruid(0), Err(NvDrvError::InvalidArgument));
+        assert_eq!(manager.set_client_aruid(0x1234_5678), Ok(()));
+        assert_eq!(manager.client_aruid(), Some(0x1234_5678));
+        assert_eq!(manager.set_client_aruid(0x1234_5678), Ok(()));
+        assert_eq!(manager.set_client_aruid(0x8765_4321), Err(NvDrvError::Busy));
+        assert_eq!(manager.client_aruid(), Some(0x1234_5678));
+    }
 
     #[test]
     fn gpfifo_reply_allocation_failure_is_reported_before_command_state_commit() {
@@ -1732,9 +1997,13 @@ pub fn abi_self_check() -> bool {
         && MAX_NV_MAP_OBJECTS == 65_536
         && MAX_NV_GPU_MAPPINGS == 65_536
         && MAX_NVDRV_OPEN_FILES == 256
+        && NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO_EX2 == 0xC020_481A
+        && NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX == 0xC010_4809
+        && NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER == 0xC018_480C
+        && NVGPU_IOCTL_CHANNEL_SET_PRIORITY == 0x4004_480D
         && NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2 == 0xC018_481B
-        && MAX_NVHOST_GPFIFO_ENTRIES == 1024
-        && MAX_NVHOST_GPFIFO_INLINE_BYTES == 8192
+        && MAX_NVHOST_GPFIFO_ENTRIES == 2048
+        && MAX_NVHOST_GPFIFO_INLINE_BYTES == 16_384
         && DEFAULT_SMALL_PAGE_SIZE == PAGE_SIZE as u32
 }
 
@@ -1752,6 +2021,28 @@ fn try_copy_ioctl_reply(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
     try_copy_ioctl_reply_with(input, |output, additional| {
         output.try_reserve_exact(additional).map_err(|_| ())
     })
+}
+
+fn decode_gpfifo_entry(entry0: u32, entry1: u32) -> Result<(u64, usize), NvDrvError> {
+    // Bits 0..7 carry the high GPU address, bit 9 is NOT_MAIN, bits 10..30
+    // carry the word count and bit 31 is NO_PREFETCH. Bit 8 is reserved.
+    // This decoder handles the main FIFO only. Until non-main/chained entry
+    // semantics are implemented, reject NOT_MAIN rather than interpreting a
+    // secondary descriptor as an independent main pushbuffer.
+    if entry1 & (1 << 8) != 0 {
+        return Err(NvDrvError::InvalidArgument);
+    }
+    if entry1 & NVGPU_GPFIFO_ENTRY_NOT_MAIN != 0 {
+        return Err(NvDrvError::NotSupported);
+    }
+    let gpu_va = (u64::from(entry1 & 0xff) << 32) | u64::from(entry0);
+    let words = ((entry1 >> NVGPU_GPFIFO_ENTRY_SIZE_SHIFT)
+        & NVGPU_GPFIFO_ENTRY_SIZE_MASK) as usize;
+    let _no_prefetch = entry1 & NVGPU_GPFIFO_ENTRY_NO_PREFETCH != 0;
+    if gpu_va == 0 || gpu_va & 3 != 0 || words == 0 {
+        return Err(NvDrvError::InvalidArgument);
+    }
+    Ok((gpu_va, words))
 }
 
 fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {

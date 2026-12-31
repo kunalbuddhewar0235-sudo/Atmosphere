@@ -34,8 +34,9 @@ use crate::maxwell_vulkan_draw_description::{
     MaxwellVulkanDrawDescriptionError,
 };
 use crate::maxwell_vulkan_graphics_pipeline::{
-    align_up_u64, build_vulkan_draw_command_plan, stage_draw_buffers, GraphicsDeviceLimits,
-    StagedGraphicsDraw, StagedGraphicsDrawBatch, VulkanGraphicsPlanError,
+    align_up_u64, build_vulkan_draw_command_plan, stage_draw_buffers,
+    stage_guest_constant_buffer_uploads, GraphicsDeviceLimits, GuestConstantBufferUpload,
+    GuestBufferUploadSpec, StagedGraphicsDraw, StagedGraphicsDrawBatch, VulkanGraphicsPlanError,
     CompiledGuestGraphicsShaderPair, Gm20bShaderCompileError,
     DRAW_STAGING_ALIGNMENT_BYTES, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
@@ -1047,10 +1048,81 @@ impl AuthenticatedTitleRuntime {
             &vertex.image,
             &fragment.image,
         ).map_err(PendingDrawStageError::GuestShaderTranslation)?;
-        if !compiled.constant_buffers.is_empty() {
-            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
-        }
         Ok(Some((key, std::sync::Arc::new(compiled))))
+    }
+
+    fn guest_constant_buffer_uploads_for_draw(
+        &self,
+        event: &MaxwellDrawEvent,
+        shaders: &CompiledGuestGraphicsShaderPair,
+        limits: &GraphicsDeviceLimits,
+        initial_offset: u64,
+    ) -> Result<(Vec<GuestConstantBufferUpload>, u64), PendingDrawStageError> {
+        let total_descriptors = shaders.vertex_constant_buffers.len()
+            .checked_add(shaders.fragment_constant_buffers.len())
+            .ok_or(PendingDrawStageError::AllocationFailure)?;
+        if shaders.vertex_constant_buffers.len() as u32 > limits.max_per_stage_descriptor_uniform_buffers
+            || shaders.fragment_constant_buffers.len() as u32 > limits.max_per_stage_descriptor_uniform_buffers
+            || total_descriptors as u32 > limits.max_descriptor_set_uniform_buffers
+        {
+            return Err(PendingDrawStageError::Plan(
+                VulkanGraphicsPlanError::DeviceLimitExceeded("maxDescriptorSetUniformBuffers"),
+            ));
+        }
+        let mut uploads = Vec::new();
+        let total_required = shaders.vertex_constant_buffers.len()
+            .checked_add(shaders.fragment_constant_buffers.len())
+            .ok_or(PendingDrawStageError::AllocationFailure)?;
+        uploads.try_reserve_exact(total_required)
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut cursor = initial_offset;
+        for (descriptor_set, stage_group, reflected) in [
+            (0u32, 0usize, &shaders.vertex_constant_buffers),
+            (1u32, 4usize, &shaders.fragment_constant_buffers),
+        ] {
+            for (&bank_index, &required_bytes) in reflected {
+                let bank = event.shader_state.constant_buffer_banks
+                    .get(stage_group)
+                    .and_then(|stage| stage.get(usize::from(bank_index)))
+                    .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+                let (gpu_address, byte_len) = bank.required_range(required_bytes)
+                    .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+                if byte_len > limits.max_uniform_buffer_range {
+                    return Err(PendingDrawStageError::Plan(
+                        VulkanGraphicsPlanError::DeviceLimitExceeded("maxUniformBufferRange"),
+                    ));
+                }
+                let byte_len_usize = usize::try_from(byte_len)
+                    .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+                let (identity, content_revision) = self.guest_gpu_memory_identity_and_revision(
+                    gpu_address, byte_len_usize,
+                ).map_err(|_| PendingDrawStageError::Plan(
+                    VulkanGraphicsPlanError::GuestMemoryChanged,
+                ))?;
+                let alignment = limits.min_uniform_buffer_offset_alignment.max(1);
+                cursor = align_up_u64(cursor, alignment)
+                    .ok_or(PendingDrawStageError::Plan(
+                        VulkanGraphicsPlanError::ArithmeticOverflow,
+                    ))?;
+                uploads.push(GuestConstantBufferUpload {
+                    descriptor_set,
+                    binding: u32::from(bank_index),
+                    upload: GuestBufferUploadSpec {
+                        binding_id: None,
+                        gpu_address,
+                        byte_len,
+                        staging_offset: cursor,
+                        identity,
+                        content_revision,
+                    },
+                });
+                cursor = cursor.checked_add(byte_len)
+                    .ok_or(PendingDrawStageError::Plan(
+                        VulkanGraphicsPlanError::ArithmeticOverflow,
+                    ))?;
+            }
+        }
+        Ok((uploads, cursor))
     }
 
     /// Atomically validate, plan, and stage every pending Maxwell draw event
@@ -1088,8 +1160,16 @@ impl AuthenticatedTitleRuntime {
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut total_bytes = 0u64;
         let mut offsets = Vec::new();
-        offsets
-            .try_reserve_exact(events.len())
+        offsets.try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut shader_pairs = Vec::new();
+        shader_pairs.try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut constant_buffer_uploads = Vec::new();
+        constant_buffer_uploads.try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut draw_staging_lengths = Vec::new();
+        draw_staging_lengths.try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
         for event in events {
@@ -1097,12 +1177,20 @@ impl AuthenticatedTitleRuntime {
                 .map_err(PendingDrawStageError::DrawDescription)?;
             let plan = build_vulkan_draw_command_plan(&description, limits)
                 .map_err(PendingDrawStageError::Plan)?;
-            let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
+            let shader_pair = self.guest_graphics_shader_pair_for_draw(event)?;
+            let (cbuf_uploads, draw_length) = match shader_pair.as_ref() {
+                Some((_, pair)) => self.guest_constant_buffer_uploads_for_draw(
+                    event, pair, limits, plan.total_staging_bytes,
+                )?,
+                None => (Vec::new(), plan.total_staging_bytes),
+            };
+            let draw_alignment = limits.min_uniform_buffer_offset_alignment
+                .max(DRAW_STAGING_ALIGNMENT_BYTES);
+            let aligned_offset = align_up_u64(total_bytes, draw_alignment)
                 .ok_or(PendingDrawStageError::Plan(
                     VulkanGraphicsPlanError::ArithmeticOverflow,
                 ))?;
-            let next_total = aligned_offset
-                .checked_add(plan.total_staging_bytes)
+            let next_total = aligned_offset.checked_add(draw_length)
                 .ok_or(PendingDrawStageError::Plan(
                     VulkanGraphicsPlanError::ArithmeticOverflow,
                 ))?;
@@ -1112,7 +1200,10 @@ impl AuthenticatedTitleRuntime {
                 ));
             }
             offsets.push(aligned_offset);
+            draw_staging_lengths.push(draw_length);
             plans.push(plan);
+            shader_pairs.push(shader_pair);
+            constant_buffer_uploads.push(cbuf_uploads);
             total_bytes = next_total;
         }
 
@@ -1133,17 +1224,26 @@ impl AuthenticatedTitleRuntime {
             .try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
-        for ((plan, upload_offset), event) in plans
+        for (((((plan, upload_offset), draw_length), guest_shaders), cbuf_uploads), _event) in plans
             .into_iter()
             .zip(offsets.into_iter())
+            .zip(draw_staging_lengths.into_iter())
+            .zip(shader_pairs.into_iter())
+            .zip(constant_buffer_uploads.into_iter())
             .zip(events.iter())
         {
-            let start = upload_offset as usize;
-            let len = plan.total_staging_bytes as usize;
-            let end = start + len;
-            stage_draw_buffers(&plan, self, &mut staging_bytes[start..end])
+            let start = usize::try_from(upload_offset)
+                .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+            let len = usize::try_from(draw_length)
+                .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+            let end = start.checked_add(len)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let draw_staging = staging_bytes.get_mut(start..end)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::StagingBufferTooSmall))?;
+            stage_draw_buffers(&plan, self, draw_staging)
                 .map_err(PendingDrawStageError::Plan)?;
-            let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
+            stage_guest_constant_buffer_uploads(&cbuf_uploads, self, draw_staging)
+                .map_err(PendingDrawStageError::Plan)?;
             if let Some((key, pair)) = guest_shaders.as_ref() {
                 shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
             }
@@ -1151,6 +1251,7 @@ impl AuthenticatedTitleRuntime {
                 plan,
                 upload_offset,
                 guest_shaders: guest_shaders.map(|(_, pair)| pair),
+                guest_constant_buffer_uploads: cbuf_uploads,
             });
         }
 
@@ -1568,14 +1669,15 @@ pub(crate) mod tests {
         use crate::nvdrv::{
             NvResultCode, NVGPU_AS_FLAG_FIXED_OFFSET, NVGPU_AS_IOCTL_ALLOC_AS_EX,
             NVGPU_AS_IOCTL_BIND_CHANNEL, NVGPU_AS_IOCTL_MAP_BUFFER_EX,
-            NVGPU_GPFIFO_ENTRY_PUSHBUFFER, NVGPU_GPFIFO_ENTRY_SIZE_SHIFT,
+            NVGPU_GPFIFO_ENTRY_SIZE_SHIFT,
             NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
-            NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, NVMAP_ALLOC_FLAG_READ_WRITE,
+            NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, NVGPU_KICKOFF_PB_FLAGS_FENCE_INCR,
+            NVGPU_KICKOFF_PB_FLAGS_HW_FORMAT, NVMAP_ALLOC_FLAG_READ_WRITE,
             NVMAP_ALLOC_FLAG_WAS_UNCACHED, NVMAP_IOC_ALLOC, NVMAP_IOC_CREATE,
         };
         use crate::nvhost_syncpoint::{
             NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_WAIT,
-            NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT, NVHOST_IOCTL_CTRL_SYNCPT_READ,
+            NVHOST_IOCTL_CTRL_SYNCPT_READ,
             NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX, NVHOST_IOCTL_CTRL_SYNCPT_WAIT,
         };
 
@@ -1693,16 +1795,16 @@ pub(crate) mod tests {
 
         let entry0 = push_gpu_va as u32;
         let entry1 = ((push_gpu_va >> 32) as u32 & 0xff)
-            | NVGPU_GPFIFO_ENTRY_PUSHBUFFER
             | ((fixture.pushbuffer_words.len() as u32) << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
         let mut inline_entry = [0u8; 8];
         inline_entry[0..4].copy_from_slice(&entry0.to_le_bytes());
         inline_entry[4..8].copy_from_slice(&entry1.to_le_bytes());
 
-        // Unsupported HW_FORMAT flag must still fail closed.
+        // Unknown flags outside both libnx KickoffPB and SUBMIT_GPFIFO2
+        // flag sets must still fail closed without publishing a submission.
         let mut bad_hdr = [0u8; 24];
         bad_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
-        bad_hdr[12..16].copy_from_slice(&NVGPU_SUBMIT_GPFIFO_FLAGS_HW_FORMAT.to_le_bytes());
+        bad_hdr[12..16].copy_from_slice(&(1u32 << 5).to_le_bytes());
         assert_eq!(
             runtime.nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &bad_hdr, &inline_entry).unwrap().result,
             NvResultCode::NotSupported
@@ -1772,6 +1874,50 @@ pub(crate) mod tests {
         assert_eq!(u32::from_le_bytes(waitex_reply.output[12..16].try_into().unwrap()), 1);
         assert!(runtime.drain_and_stage_pending_maxwell_draws(&limits).unwrap().is_none());
 
+        // libnx KickoffPB encodes fence.value as an increment count, not an
+        // absolute threshold. Two increments must reserve thresholds 2 and 3
+        // for this one submission and retire together only after completion.
+        let mut kickoff_hdr = [0u8; 24];
+        kickoff_hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        kickoff_hdr[12..16].copy_from_slice(&(
+            NVGPU_KICKOFF_PB_FLAGS_HW_FORMAT | NVGPU_KICKOFF_PB_FLAGS_FENCE_INCR
+        ).to_le_bytes());
+        kickoff_hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+        kickoff_hdr[20..24].copy_from_slice(&2u32.to_le_bytes());
+        let kickoff_reply = runtime
+            .nvdrv_ioctl2(gpu_fd, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, &kickoff_hdr, &inline_entry)
+            .unwrap();
+        assert_eq!(kickoff_reply.result, NvResultCode::Success);
+        assert_eq!(
+            (
+                u32::from_le_bytes(kickoff_reply.output[16..20].try_into().unwrap()),
+                u32::from_le_bytes(kickoff_reply.output[20..24].try_into().unwrap()),
+            ),
+            (0, 3)
+        );
+        assert_eq!(runtime.nvdrv_syncpoint_read_max(0).unwrap(), 3);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        let kickoff_staged = runtime
+            .drain_and_stage_pending_maxwell_draws(&limits)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kickoff_staged.submission_ids.len(), 1);
+        assert_eq!(kickoff_staged.batch.draws.len(), 1);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        let retired = runtime.complete_gpu_submissions(&kickoff_staged.submission_ids).unwrap();
+        assert_eq!(retired, vec![
+            NvHostFence { id: 0, value: 2 },
+            NvHostFence { id: 0, value: 3 },
+        ]);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 3);
+        let mut kickoff_wait = [0u8; 12];
+        kickoff_wait[0..4].copy_from_slice(&0u32.to_le_bytes());
+        kickoff_wait[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            runtime.nvdrv_ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAIT, &kickoff_wait).unwrap().result,
+            NvResultCode::Success
+        );
+
         runtime.stop_and_release().unwrap();
     }
 
@@ -1782,7 +1928,7 @@ pub(crate) mod tests {
         use crate::nvdrv::{
             NvResultCode, NVGPU_AS_FLAG_FIXED_OFFSET, NVGPU_AS_IOCTL_ALLOC_AS_EX,
             NVGPU_AS_IOCTL_BIND_CHANNEL, NVGPU_AS_IOCTL_MAP_BUFFER_EX,
-            NVGPU_AS_IOCTL_UNMAP_BUFFER, NVGPU_GPFIFO_ENTRY_PUSHBUFFER,
+            NVGPU_AS_IOCTL_UNMAP_BUFFER,
             NVGPU_GPFIFO_ENTRY_SIZE_SHIFT, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO,
             NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD, NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2,
             NVMAP_ALLOC_FLAG_READ_WRITE, NVMAP_ALLOC_FLAG_WAS_UNCACHED,
@@ -1897,7 +2043,6 @@ pub(crate) mod tests {
 
         let entry0 = push_gpu_va as u32;
         let entry1 = ((push_gpu_va >> 32) as u32 & 0xff)
-            | NVGPU_GPFIFO_ENTRY_PUSHBUFFER
             | ((fixture.pushbuffer_words.len() as u32) << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
         let mut inline_entry = [0u8; 8];
         inline_entry[0..4].copy_from_slice(&entry0.to_le_bytes());

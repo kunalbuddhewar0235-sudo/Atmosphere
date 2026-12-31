@@ -206,6 +206,9 @@ pub struct GuestIpcRuntime {
     nvdrv: NvDrvManager,
     /// Copy-handle alias retained by INvDrvServices::Initialize until NvDrv teardown.
     nvdrv_transfer_memory_handle: Option<u32>,
+    /// Hidden writable/readable endpoints for NvDrv's GPU error notifier event.
+    /// The readable endpoint is duplicated to the guest by QueryEvent.
+    nvdrv_gpu_error_event_handles: Option<(u32, u32)>,
     hid_shared_memory: Option<HidSharedMemory>,
     hid_shared_memory_object_id: u64,
     touch_active: bool,
@@ -229,6 +232,7 @@ impl GuestIpcRuntime {
             next_object_id: 1,
             nvdrv: NvDrvManager::new(),
             nvdrv_transfer_memory_handle: None,
+            nvdrv_gpu_error_event_handles: None,
             hid_shared_memory: None,
             hid_shared_memory_object_id: 0,
             touch_active: false,
@@ -264,6 +268,24 @@ impl GuestIpcRuntime {
             .map_err(|_| HorizonIpcError::OutOfResource)?;
         self.sessions[slot] = Some(IpcSession::new(object_id, service));
         Ok((object_id, handle))
+    }
+
+    /// Clone a service session for CMIF control commands 2/4. The cloned
+    /// session receives a distinct typed guest handle but continues to address
+    /// the same process-owned service state (including the shared NvDrv FD table).
+    fn clone_session(
+        &mut self,
+        process: &mut GuestProcessSession,
+        source: IpcSession,
+    ) -> Result<u32, HorizonIpcError> {
+        let Some(slot) = self.sessions.iter().position(Option::is_none) else {
+            return Err(HorizonIpcError::LimitReached);
+        };
+        let object_id = self.allocate_object_id()?;
+        let handle = process.insert_session_handle(object_id)
+            .map_err(|_| HorizonIpcError::OutOfResource)?;
+        self.sessions[slot] = Some(IpcSession { object_id, ..source });
+        Ok(handle)
     }
 
     fn session_index_for_handle(
@@ -358,6 +380,44 @@ impl GuestIpcRuntime {
         memory: &mut M,
     ) -> Result<(), NvDrvError> {
         self.nvdrv.close_all(memory)
+    }
+
+    /// Close NvDrv and its hidden GPU error-event endpoints before the process
+    /// handle table is destroyed. The plain close_all entry point remains for
+    /// callers that do not own the process synchronization runtime.
+    pub fn nvdrv_close_all_with_runtime<M: NvDrvMemoryApi>(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+        memory: &mut M,
+    ) -> Result<(), NvDrvError> {
+        self.nvdrv.close_all(memory)?;
+        self.nvdrv_release_gpu_error_event_handles(process, sync_runtime)
+            .map_err(|_| NvDrvError::InvalidHandle)
+    }
+
+    pub(crate) fn nvdrv_release_gpu_error_event_handles(
+        &mut self,
+        process: &mut GuestProcessSession,
+        sync_runtime: &mut GuestSyncRuntime,
+    ) -> Result<(), HorizonIpcError> {
+        if let Some((write_handle, read_handle)) = self.nvdrv_gpu_error_event_handles {
+            let write_result = sync_runtime.close_handle(process, write_handle);
+            let read_result = sync_runtime.close_handle(process, read_handle);
+            let write_closed = matches!(
+                write_result,
+                GuestSyncSvcResult::Success | GuestSyncSvcResult::InvalidHandle
+            );
+            let read_closed = matches!(
+                read_result,
+                GuestSyncSvcResult::Success | GuestSyncSvcResult::InvalidHandle
+            );
+            if !write_closed || !read_closed {
+                return Err(HorizonIpcError::InvalidHandle);
+            }
+            self.nvdrv_gpu_error_event_handles = None;
+        }
+        Ok(())
     }
 
     pub fn nvdrv_open_file_count(&self) -> usize {
@@ -762,7 +822,7 @@ impl GuestIpcRuntime {
                 {
                     return GuestSyncSvcResult::InvalidState as u32;
                 }
-                self.dispatch_control(session_index, &request)
+                self.dispatch_control(process, session_index, &request)
             }
             HIPC_CMIF_REQUEST | HIPC_CMIF_REQUEST_WITH_CONTEXT => {
                 self.dispatch_cmif(
@@ -792,16 +852,35 @@ impl GuestIpcRuntime {
 
     fn dispatch_control(
         &mut self,
+        process: &mut GuestProcessSession,
         session_index: usize,
         request: &ParsedHipcMessage,
     ) -> Result<CmifReply, HorizonIpcError> {
         if request.raw_len < CMIF_HEADER_SIZE
             || read_u32(&request.raw, 0) != Some(CMIF_SFCI)
+            || request.pointer_count != 0
+            || request.send_count != 0
+            || request.receive_count != 0
+            || request.copy_count != 0
+            || request.move_count != 0
         {
             return Err(HorizonIpcError::InvalidMessage);
         }
         let command_id = read_u32(&request.raw, 8).ok_or(HorizonIpcError::InvalidMessage)?;
+        let expected_len = match command_id {
+            2 | 0 | 3 => CMIF_HEADER_SIZE,
+            4 => CMIF_HEADER_SIZE + 4,
+            _ => return Err(HorizonIpcError::UnsupportedMessage),
+        };
+        if request.raw_len != expected_len {
+            return Err(HorizonIpcError::InvalidMessage);
+        }
+        let source = self.sessions.get(session_index)
+            .and_then(Option::as_ref)
+            .copied()
+            .ok_or(HorizonIpcError::InvalidHandle)?;
         let mut body = [0u8; 8];
+        let mut output_handle = None;
         let body_len = match command_id {
             // ConvertSessionToDomain; the root service is domain object 1.
             0 => {
@@ -812,6 +891,22 @@ impl GuestIpcRuntime {
                 write_u32(&mut body, 0, 1);
                 4
             }
+            // CloneCurrentObject. libnx uses this to obtain independent
+            // service handles while keeping the same process-owned service.
+            2 => {
+                let handle = self.clone_session(process, source)?;
+                output_handle = Some((handle, false));
+                0
+            }
+            // CloneCurrentObjectEx(tag). Current Switch service implementations
+            // do not use the tag for routing; preserve the accepted ABI value.
+            4 => {
+                let _tag = read_u32(&request.raw, CMIF_HEADER_SIZE)
+                    .ok_or(HorizonIpcError::InvalidMessage)?;
+                let handle = self.clone_session(process, source)?;
+                output_handle = Some((handle, false));
+                0
+            }
             // QueryPointerBufferSize
             3 => {
                 write_u32(&mut body, 0, POINTER_BUFFER_SIZE);
@@ -820,6 +915,7 @@ impl GuestIpcRuntime {
             _ => return Err(HorizonIpcError::UnsupportedMessage),
         };
         let mut reply = CmifReply::empty();
+        reply.output_handle = output_handle;
         reply.raw_len = build_cmif_response(false, RESULT_SUCCESS, &body[..body_len], &[], &mut reply.raw)?;
         Ok(reply)
     }
@@ -1167,9 +1263,10 @@ impl GuestIpcRuntime {
                 }
             }
             IpcServiceKind::NvDrv => {
-                self.dispatch_nvdrv_cmif(
+                self.dispatch_nvdrv_cmif_with_runtime(
                     process, request, command_id, payload,
-                    gpu_memory_map, maxwell, &mut body, &mut body_len,
+                    gpu_memory_map, maxwell, sync_runtime, &mut output_handle,
+                    &mut body, &mut body_len,
                 )?;
             }
         }
@@ -1194,6 +1291,27 @@ impl GuestIpcRuntime {
         payload: &[u8],
         gpu_memory_map: &mut GuestGpuMemoryMap,
         maxwell: &mut MaxwellCommandProcessorState,
+        body: &mut [u8; 16],
+        body_len: &mut usize,
+    ) -> Result<(), HorizonIpcError> {
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut output_handle = None;
+        self.dispatch_nvdrv_cmif_with_runtime(
+            process, request, command_id, payload, gpu_memory_map, maxwell,
+            &mut sync_runtime, &mut output_handle, body, body_len,
+        )
+    }
+
+    fn dispatch_nvdrv_cmif_with_runtime(
+        &mut self,
+        process: &mut GuestProcessSession,
+        request: &ParsedHipcMessage,
+        command_id: u32,
+        payload: &[u8],
+        gpu_memory_map: &mut GuestGpuMemoryMap,
+        maxwell: &mut MaxwellCommandProcessorState,
+        sync_runtime: &mut GuestSyncRuntime,
+        output_handle: &mut Option<(u32, bool)>,
         body: &mut [u8; 16],
         body_len: &mut usize,
     ) -> Result<(), HorizonIpcError> {
@@ -1284,14 +1402,59 @@ impl GuestIpcRuntime {
                     return Err(HorizonIpcError::InvalidMessage);
                 }
                 let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let was_gpu_channel = self.nvdrv.is_nvhost_gpu_fd(fd);
                 let result = {
                     let mut memory = ProcessNvDrvMemoryApi::new(
                         process, gpu_memory_map, maxwell,
                     );
                     self.nvdrv.close(fd, &mut memory)
                 };
+                if result.is_ok()
+                    && was_gpu_channel
+                    && self.nvdrv.open_nvhost_gpu_fd_count() == 0
+                {
+                    self.nvdrv_release_gpu_error_event_handles(process, sync_runtime)?;
+                }
                 let code = result.map_or_else(|error| error.result(), |_| NvResultCode::Success);
                 write_u32(body, 0, code as u32);
+                *body_len = 4;
+            }
+            // INvDrvServices::QueryEvent(fd, event_id) -> copy event handle + nv_result.
+            // libnx requests NvEventId_Gpu_ErrorNotifier (3) during GPU channel creation.
+            4 => {
+                validate_nvdrv_payload(payload, 8)?;
+                if request.has_pid
+                    || request.send_count != 0
+                    || request.receive_count != 0
+                    || request.pointer_count != 0
+                    || request.copy_count != 0
+                    || request.move_count != 0
+                {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                let fd = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let event_id = read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?;
+                let result = if event_id != 3 {
+                    NvResultCode::NotSupported
+                } else if !self.nvdrv.is_nvhost_gpu_fd(fd) {
+                    NvResultCode::InvalidState
+                } else {
+                    let read_handle = match self.nvdrv_gpu_error_event_handles {
+                        Some((_, read_handle)) => read_handle,
+                        None => {
+                            let (write_handle, read_handle) = sync_runtime
+                                .create_event_pair(process, false)
+                                .map_err(|_| HorizonIpcError::OutOfResource)?;
+                            self.nvdrv_gpu_error_event_handles = Some((write_handle, read_handle));
+                            read_handle
+                        }
+                    };
+                    let guest_handle = sync_runtime.duplicate_handle(process, read_handle)
+                        .map_err(|_| HorizonIpcError::OutOfResource)?;
+                    *output_handle = Some((guest_handle, true));
+                    NvResultCode::Success
+                };
+                write_u32(body, 0, result as u32);
                 *body_len = 4;
             }
             // INvDrvServices::Initialize(u32 size, copy process, copy transfer-memory).
@@ -1387,6 +1550,13 @@ impl GuestIpcRuntime {
                     );
                     self.nvdrv.ioctl2(fd, command, &header, &inline_input, &mut memory)
                 };
+                if reply.result != NvResultCode::Success
+                    && self.nvdrv.nvhost_gpu_error_notifier_enabled(fd)
+                {
+                    if let Some((write_handle, _)) = self.nvdrv_gpu_error_event_handles {
+                        let _ = sync_runtime.signal_event(process, write_handle);
+                    }
+                }
                 if !reply.output.is_empty() {
                     if reply.output.len() > 24 || reply.output.len() as u64 > output_buffer.size {
                         return Err(HorizonIpcError::InvalidMessage);
@@ -1394,6 +1564,24 @@ impl GuestIpcRuntime {
                     write_nvdrv_output(process, output_buffer, &reply.output)?;
                 }
                 write_u32(body, 0, reply.result as u32);
+                *body_len = 4;
+            }
+            // INvDrvServices::SetClientPID(appletResourceUserId), used by libnx.
+            8 => {
+                if !request.has_pid
+                    || request.pointer_count != 0
+                    || request.send_count != 0
+                    || request.receive_count != 0
+                    || request.copy_count != 0
+                    || request.move_count != 0
+                {
+                    return Err(HorizonIpcError::UnsupportedMessage);
+                }
+                validate_nvdrv_payload(payload, 8)?;
+                let aruid = read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                let result = self.nvdrv.set_client_aruid(aruid)
+                    .map_or_else(|error| error.result(), |_| NvResultCode::Success);
+                write_u32(body, 0, result as u32);
                 *body_len = 4;
             }
             // Ioctl3, QueryEvent, MapSharedMemory, GetStatus, SetAruid and
@@ -1661,6 +1849,527 @@ fn parse_hipc_request(
 #[cfg(test)]
 mod copy_handle_descriptor_tests {
     use super::*;
+
+    fn ready_test_process() -> GuestProcessSession {
+        use crate::guest_memory::{GuestMemory, Permissions};
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x66).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        process
+    }
+
+    fn control_request(command_id: u32, tag: Option<u32>) -> ParsedHipcMessage {
+        let mut raw = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut raw, 0, CMIF_SFCI);
+        write_u32(&mut raw, 8, command_id);
+        if let Some(tag) = tag {
+            write_u32(&mut raw, CMIF_HEADER_SIZE, tag);
+        }
+        ParsedHipcMessage {
+            message_type: HIPC_CMIF_CONTROL,
+            raw,
+            raw_len: CMIF_HEADER_SIZE + if tag.is_some() { 4 } else { 0 },
+            has_pid: false,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        }
+    }
+
+    #[test]
+    fn libnx_control_clone_ex_returns_a_move_handle_and_shares_nvdrv_service_state() {
+        let mut process = ready_test_process();
+        let mut runtime = GuestIpcRuntime::new();
+        let (original_object_id, original_handle) =
+            runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        let original_index = runtime.session_index_for_handle(&process, original_handle).unwrap();
+        let request = control_request(4, Some(1));
+
+        let reply = runtime.dispatch_control(&mut process, original_index, &request).unwrap();
+        let (cloned_handle, is_copy) = reply.output_handle.expect("clone returns a handle");
+        assert!(!is_copy, "CMIF CloneCurrentObjectEx returns a move handle");
+        assert_eq!(reply.raw_len, CMIF_HEADER_SIZE);
+        assert_eq!(read_u32(&reply.raw, 0), Some(CMIF_SFCO));
+
+        let cloned_index = runtime.session_index_for_handle(&process, cloned_handle).unwrap();
+        let cloned = runtime.sessions[cloned_index].expect("cloned session remains live");
+        assert_ne!(cloned.object_id, original_object_id);
+        assert_eq!(cloned.service as u8, IpcServiceKind::NvDrv as u8);
+
+        let fd = runtime.nvdrv.open(NvDrvDevice::NvMap).unwrap();
+        assert_eq!(runtime.nvdrv.open_file_count(), 1);
+        assert_eq!(runtime.nvdrv.open_file_count(), 1, "both sessions share one NvDrv manager");
+        process.close_handle(cloned_handle).unwrap();
+        runtime.prune_orphaned_sessions(&process);
+        assert!(runtime.session_index_for_handle(&process, cloned_handle).is_err());
+        assert_eq!(runtime.nvdrv.open_file_count(), 1, "closing the cloned service handle does not close device FDs");
+        assert!(fd > 0);
+    }
+
+    #[test]
+    fn libnx_control_clone_current_object_returns_a_move_handle() {
+        let mut process = ready_test_process();
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, original_handle) =
+            runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        let index = runtime.session_index_for_handle(&process, original_handle).unwrap();
+        let request = control_request(2, None);
+        let reply = runtime.dispatch_control(&mut process, index, &request).unwrap();
+        assert!(matches!(reply.output_handle, Some((_, false))));
+    }
+
+    #[test]
+    fn libnx_set_client_pid_binds_aruid_only_with_pid_descriptor() {
+        let mut process = ready_test_process();
+        let mut runtime = GuestIpcRuntime::new();
+        let mut request = control_request(8, None);
+        request.message_type = HIPC_CMIF_REQUEST;
+        request.has_pid = true;
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 16];
+        let mut body_len = 0usize;
+        let aruid = 0x1122_3344_5566_7788u64;
+        runtime.dispatch_nvdrv_cmif(
+            &mut process, &request, 8, &aruid.to_le_bytes(),
+            &mut gpu_memory_map, &mut maxwell, &mut body, &mut body_len,
+        ).unwrap();
+        assert_eq!(body_len, 4);
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        assert_eq!(runtime.nvdrv.client_aruid(), Some(aruid));
+
+        request.has_pid = false;
+        let mut rejected_body = [0u8; 16];
+        let mut rejected_len = 0usize;
+        assert_eq!(
+            runtime.dispatch_nvdrv_cmif(
+                &mut process, &request, 8, &aruid.to_le_bytes(),
+                &mut gpu_memory_map, &mut maxwell, &mut rejected_body, &mut rejected_len,
+            ),
+            Err(HorizonIpcError::UnsupportedMessage),
+        );
+        assert_eq!(runtime.nvdrv.client_aruid(), Some(aruid));
+    }
+
+    #[test]
+    fn libnx_query_event_returns_copyable_gpu_error_event() {
+        let mut process = ready_test_process();
+        let mut runtime = GuestIpcRuntime::new();
+        let fd = runtime.nvdrv.open(NvDrvDevice::NvHostGpu).unwrap();
+        let request = ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: CMIF_HEADER_SIZE,
+            has_pid: false,
+            copy_handles: [0; 4],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+        };
+        let payload = [fd.to_le_bytes(), 3u32.to_le_bytes()].concat();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut body = [0u8; 16];
+        let mut body_len = 0usize;
+        let mut output_handle = None;
+
+        runtime.dispatch_nvdrv_cmif_with_runtime(
+            &mut process,
+            &request,
+            4,
+            &payload,
+            &mut gpu_memory_map,
+            &mut maxwell,
+            &mut sync_runtime,
+            &mut output_handle,
+            &mut body,
+            &mut body_len,
+        ).unwrap();
+
+        assert_eq!(body_len, 4);
+        assert_eq!(read_u32(&body, 0), Some(NvResultCode::Success as u32));
+        let (first_read_handle, is_copy) = output_handle.expect("QueryEvent returns a copy handle");
+        assert!(is_copy);
+        let (write_handle, hidden_read_handle) = runtime.nvdrv_gpu_error_event_handles.unwrap();
+        assert_ne!(first_read_handle, hidden_read_handle);
+        assert_eq!(sync_runtime.is_signaled(&process, first_read_handle), Ok(false));
+
+        // Repeated QueryEvent calls return additional aliases to the same event.
+        output_handle = None;
+        runtime.dispatch_nvdrv_cmif_with_runtime(
+            &mut process,
+            &request,
+            4,
+            &payload,
+            &mut gpu_memory_map,
+            &mut maxwell,
+            &mut sync_runtime,
+            &mut output_handle,
+            &mut body,
+            &mut body_len,
+        ).unwrap();
+        let (second_read_handle, is_copy) = output_handle.expect("second copy handle");
+        assert!(is_copy);
+        assert_ne!(first_read_handle, second_read_handle);
+
+        assert_eq!(sync_runtime.signal_event(&process, write_handle), GuestSyncSvcResult::Success);
+        assert_eq!(sync_runtime.is_signaled(&process, first_read_handle), Ok(true));
+        assert_eq!(sync_runtime.is_signaled(&process, second_read_handle), Ok(true));
+
+        assert!(runtime.nvdrv_release_gpu_error_event_handles(
+            &mut process,
+            &mut sync_runtime,
+        ).is_ok());
+        assert!(runtime.nvdrv_gpu_error_event_handles.is_none());
+        assert_eq!(sync_runtime.close_handle(&mut process, first_read_handle), GuestSyncSvcResult::Success);
+        assert_eq!(sync_runtime.close_handle(&mut process, second_read_handle), GuestSyncSvcResult::Success);
+    }
+
+    #[test]
+    fn guest_send_sync_request_svc_routes_nvdrv_ioctl2_gpfifo_submission_from_tls() {
+        use crate::guest_memory::{GuestMemory, MEMORY_ATTRIBUTE_UNCACHED, Permissions};
+        use crate::guest_process::GuestThreadState;
+        use crate::maxwell_vulkan_graphics_pipeline::MaxwellBringupTriangleFixture;
+        use crate::nvdrv::{
+            NVGPU_AS_FLAG_FIXED_OFFSET, NVGPU_AS_IOCTL_ALLOC_AS_EX,
+            NVGPU_AS_IOCTL_BIND_CHANNEL, NVGPU_AS_IOCTL_MAP_BUFFER_EX,
+            NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
+            NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2, NVMAP_ALLOC_FLAG_READ_WRITE,
+            NVMAP_ALLOC_FLAG_WAS_UNCACHED, NVMAP_IOC_ALLOC, NVMAP_IOC_CREATE,
+        };
+        use crate::nvhost_syncpoint::NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET;
+
+        let fixture = MaxwellBringupTriangleFixture::new();
+        let vertex_cpu_va = 0x10_000u64;
+        let index_cpu_va = 0x11_000u64;
+        let push_cpu_va = 0x12_000u64;
+        let push_gpu_va = 0x22_0000u64;
+        let push_bytes: Vec<u8> = fixture.pushbuffer_words.iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+
+        let mut memory = GuestMemory::new(8 * 1024 * 1024).unwrap();
+        const NOP: u32 = 0xD503_201F;
+        let code: Vec<u8> = [NOP].into_iter().flat_map(u32::to_le_bytes).collect();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code)).unwrap();
+        for address in [0x40_000u64, 0x50_000, 0x51_000, 0x52_000] {
+            memory.map(address, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        }
+
+        let mut vertex_page = vec![0u8; PAGE_SIZE];
+        vertex_page[..fixture.vertex_bytes.len()].copy_from_slice(&fixture.vertex_bytes);
+        memory.map(vertex_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&vertex_page)).unwrap();
+        memory.set_memory_attribute(
+            vertex_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED,
+        ).unwrap();
+
+        let mut index_page = vec![0u8; PAGE_SIZE];
+        index_page[..fixture.index_bytes.len()].copy_from_slice(&fixture.index_bytes);
+        memory.map(index_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&index_page)).unwrap();
+        memory.set_memory_attribute(
+            index_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED,
+        ).unwrap();
+
+        let mut push_page = vec![0u8; PAGE_SIZE];
+        push_page[..push_bytes.len()].copy_from_slice(&push_bytes);
+        memory.map(push_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&push_page)).unwrap();
+        memory.set_memory_attribute(
+            push_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED,
+        ).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x77).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let tls_address = process.address_space_mut().unwrap()
+            .allocate_thread_local_region().unwrap();
+        process.add_thread(
+            1, Default::default(), GuestThreadState::Ready, 20, 0,
+        ).unwrap();
+        process.set_thread_resource_lease(1, Some(0), Some(tls_address)).unwrap();
+        let ipc_buffer = tls_address.checked_add(TLS_IPC_BUFFER_OFFSET).unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, session_handle) =
+            runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        let nvmap_fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
+        let as_fd = runtime.nvdrv_open(NvDrvDevice::NvHostAsGpu).unwrap();
+        let gpu_fd = runtime.nvdrv_open(NvDrvDevice::NvHostGpu).unwrap();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+
+        {
+            let mut memory_api = ProcessNvDrvMemoryApi::new(
+                &process, &mut gpu_memory_map, &mut maxwell,
+            );
+            // Configure the same guest address space and mapped pushbuffer,
+            // vertex and index resources used by the NvDrv decoder regression.
+            let mut as_ex = [0u8; 40];
+            write_u32(&mut as_ex, 0, 0x1_0000);
+            write_u64(&mut as_ex, 16, 0x10_0000);
+            write_u64(&mut as_ex, 24, 0x40_0000);
+            write_u64(&mut as_ex, 32, 0x30_0000);
+            assert_eq!(
+                runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_ALLOC_AS_EX, &as_ex, &mut memory_api).result,
+                NvResultCode::Success,
+            );
+
+            let mut map_page = |cpu_va: u64, gpu_va: u64| {
+                let mut create = [0u8; 8];
+                write_u32(&mut create, 0, PAGE_SIZE as u32);
+                let created = runtime.nvdrv_ioctl(nvmap_fd, NVMAP_IOC_CREATE, &create, &mut memory_api);
+                assert_eq!(created.result, NvResultCode::Success);
+                let handle = read_u32(&created.output, 4).unwrap();
+
+                let mut alloc = [0u8; 32];
+                write_u32(&mut alloc, 0, handle);
+                write_u32(
+                    &mut alloc, 8,
+                    NVMAP_ALLOC_FLAG_READ_WRITE | NVMAP_ALLOC_FLAG_WAS_UNCACHED,
+                );
+                write_u32(&mut alloc, 12, PAGE_SIZE as u32);
+                write_u64(&mut alloc, 24, cpu_va);
+                assert_eq!(
+                    runtime.nvdrv_ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc, &mut memory_api).result,
+                    NvResultCode::Success,
+                );
+
+                let mut map = [0u8; 40];
+                write_u32(&mut map, 0, NVGPU_AS_FLAG_FIXED_OFFSET);
+                write_u32(&mut map, 4, u32::MAX);
+                write_u32(&mut map, 8, handle);
+                write_u64(&mut map, 24, PAGE_SIZE as u64);
+                write_u64(&mut map, 32, gpu_va);
+                assert_eq!(
+                    runtime.nvdrv_ioctl(as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map, &mut memory_api).result,
+                    NvResultCode::Success,
+                );
+            };
+            map_page(vertex_cpu_va, fixture.vertex_gpu_va);
+            map_page(index_cpu_va, fixture.index_gpu_va);
+            map_page(push_cpu_va, push_gpu_va);
+
+            assert_eq!(
+                runtime.nvdrv_ioctl(
+                    gpu_fd, NVGPU_IOCTL_CHANNEL_SET_NVMAP_FD,
+                    &nvmap_fd.to_le_bytes(), &mut memory_api,
+                ).result,
+                NvResultCode::Success,
+            );
+            assert_eq!(
+                runtime.nvdrv_ioctl(
+                    as_fd, NVGPU_AS_IOCTL_BIND_CHANNEL,
+                    &gpu_fd.to_le_bytes(), &mut memory_api,
+                ).result,
+                NvResultCode::Success,
+            );
+            let mut alloc_gpfifo = [0u8; 8];
+            write_u32(&mut alloc_gpfifo, 0, 16);
+            assert_eq!(
+                runtime.nvdrv_ioctl(
+                    gpu_fd, NVGPU_IOCTL_CHANNEL_ALLOC_GPFIFO,
+                    &alloc_gpfifo, &mut memory_api,
+                ).result,
+                NvResultCode::Success,
+            );
+        }
+
+        let mut ioctl_header = [0u8; 24];
+        write_u32(&mut ioctl_header, 8, 1);
+        write_u32(&mut ioctl_header, 12, NVGPU_SUBMIT_GPFIFO_FLAGS_FENCE_GET);
+        let mut gpfifo_entry = [0u8; 8];
+        write_u32(&mut gpfifo_entry, 0, push_gpu_va as u32);
+        write_u32(
+            &mut gpfifo_entry,
+            4,
+            (((push_gpu_va >> 32) as u32) & 0xff)
+                | ((fixture.pushbuffer_words.len() as u32) << crate::nvdrv::NVGPU_GPFIFO_ENTRY_SIZE_SHIFT),
+        );
+        process.address_space_mut().unwrap().write(0x50_000, &ioctl_header).unwrap();
+        process.address_space_mut().unwrap().write(0x51_000, &gpfifo_entry).unwrap();
+        process.address_space_mut().unwrap().write(0x52_000, &[0u8; 24]).unwrap();
+
+        // Build a real guest HIPC message: two send Map2 descriptors (ioctl
+        // header and inline GPFIFO entries), one receive Map2 descriptor, then
+        // the NvDrv CMIF Ioctl2(fd, 0xC018481B) request in the TLS payload.
+        let mut request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(
+            &mut request,
+            0,
+            HIPC_CMIF_REQUEST as u32 | (2 << 20) | (1 << 24),
+        );
+        let descriptor_end = 8 + 3 * 12;
+        let raw_start = (((ipc_buffer as usize) + descriptor_end + 15) & !15usize)
+            - ipc_buffer as usize;
+        let raw_padding = raw_start - descriptor_end;
+        let raw_size = raw_padding + CMIF_HEADER_SIZE + 8;
+        assert_eq!(raw_size % 4, 0);
+        write_u32(&mut request, 4, (raw_size / 4) as u32);
+
+        // Map2 entries are {size_low, address_low, attribute/address/size high}.
+        for (offset, address, size) in [
+            (8usize, 0x50_000u64, 24u32),
+            (20usize, 0x51_000u64, 8u32),
+            (32usize, 0x52_000u64, 24u32),
+        ] {
+            write_u32(&mut request, offset, size);
+            write_u32(&mut request, offset + 4, address as u32);
+            write_u32(&mut request, offset + 8, 0);
+        }
+        write_u32(&mut request, raw_start, CMIF_SFCI);
+        write_u32(&mut request, raw_start + 8, 11);
+        write_u32(&mut request, raw_start + CMIF_HEADER_SIZE, gpu_fd);
+        write_u32(
+            &mut request,
+            raw_start + CMIF_HEADER_SIZE + 4,
+            NVGPU_IOCTL_CHANNEL_SUBMIT_GPFIFO2,
+        );
+        process.address_space_mut().unwrap().write(ipc_buffer, &request).unwrap();
+
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut context = GuestSvcContext {
+            thread_id: 1,
+            x: [u64::from(session_handle), 0, 0, 0, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+        let dispatch = runtime.dispatch_svc(
+            &mut process,
+            1,
+            SVC_SEND_SYNC_REQUEST,
+            &mut context,
+            &mut sync_runtime,
+            &mut gpu_memory_map,
+            &mut maxwell,
+        );
+        assert_eq!(
+            dispatch.map(|result| result.disposition),
+            Some(GuestSvcDisposition::Handled),
+        );
+        assert_eq!(context.x[0], GuestSyncSvcResult::Success as u32 as u64);
+
+        let mut response = [0u8; HIPC_MESSAGE_SIZE];
+        process.address_space().unwrap().read(ipc_buffer, &mut response).unwrap();
+        assert_eq!(read_u32(&response, 0), Some(HIPC_CMIF_RESPONSE as u32));
+        assert_eq!(read_u32(&response, 16), Some(CMIF_SFCO));
+        assert_eq!(read_u32(&response, 24), Some(0));
+        assert_eq!(read_u32(&response, 32), Some(NvResultCode::Success as u32));
+
+        let mut ioctl_output = [0u8; 24];
+        process.address_space().unwrap().read(0x52_000, &mut ioctl_output).unwrap();
+        assert_eq!(read_u32(&ioctl_output, 16), Some(0));
+        assert_eq!(read_u32(&ioctl_output, 20), Some(1));
+        assert_eq!(runtime.nvdrv_pending_gpu_submission_count(), 1);
+        assert_eq!(runtime.nvdrv_syncpoint_read_max(0), Ok(1));
+        assert_eq!(runtime.nvdrv_syncpoint_read(0), Ok(0));
+
+        let submission_ids = runtime.nvdrv_take_pending_gpu_submission_ids();
+        assert_eq!(submission_ids.len(), 1);
+        let retired = runtime.nvdrv_complete_gpu_submission(submission_ids[0]).unwrap();
+        assert_eq!(retired, vec![crate::nvhost_syncpoint::NvHostFence { id: 0, value: 1 }]);
+        assert_eq!(runtime.nvdrv_syncpoint_read(0), Ok(1));
+    }
+
+    #[test]
+    fn guest_send_sync_request_svc_clones_nvdrv_and_sets_client_aruid() {
+        use crate::guest_memory::{GuestMemory, Permissions};
+        use crate::guest_process::GuestThreadState;
+
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x66).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+        let tls_address = process.address_space_mut().unwrap()
+            .allocate_thread_local_region().unwrap();
+        process.add_thread(1, Default::default(), GuestThreadState::Ready, 20, 0).unwrap();
+        process.set_thread_resource_lease(1, Some(0), Some(tls_address)).unwrap();
+        let ipc_buffer = tls_address.checked_add(TLS_IPC_BUFFER_OFFSET).unwrap();
+
+        let mut runtime = GuestIpcRuntime::new();
+        let (_, root_handle) = runtime.insert_session(&mut process, IpcServiceKind::NvDrv).unwrap();
+        let mut sync_runtime = GuestSyncRuntime::new();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        let mut maxwell = MaxwellCommandProcessorState::new();
+        let mut context = GuestSvcContext {
+            thread_id: 1,
+            x: [u64::from(root_handle), 0, 0, 0, 0, 0, 0, 0],
+            ..GuestSvcContext::default()
+        };
+
+        // Guest TLS HIPC control request: CloneCurrentObjectEx(tag=1).
+        let mut clone_request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut clone_request, 0, HIPC_CMIF_CONTROL as u32);
+        // TLS-relative alignment adds eight bytes before the CMIF header.
+        write_u32(&mut clone_request, 4, 7);
+        write_u32(&mut clone_request, 16, CMIF_SFCI);
+        write_u32(&mut clone_request, 24, 4);
+        write_u32(&mut clone_request, 32, 1);
+        process.address_space_mut().unwrap().write(ipc_buffer, &clone_request).unwrap();
+
+        let dispatch = runtime.dispatch_svc(
+            &mut process, 1, SVC_SEND_SYNC_REQUEST, &mut context,
+            &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+        );
+        assert_eq!(dispatch.map(|result| result.disposition), Some(GuestSvcDisposition::Handled));
+        assert_eq!(context.x[0], GuestSyncSvcResult::Success as u32 as u64);
+
+        let mut response = [0u8; HIPC_MESSAGE_SIZE];
+        process.address_space().unwrap().read(ipc_buffer, &mut response).unwrap();
+        assert_eq!(read_u32(&response, 0), Some(HIPC_CMIF_RESPONSE as u32));
+        assert_eq!(read_u32(&response, 8), Some(1 << 5), "clone must return one HIPC move handle");
+        let cloned_handle = read_u32(&response, 12).unwrap();
+        let cloned_index = runtime.session_index_for_handle(&process, cloned_handle).unwrap();
+        assert_eq!(
+            runtime.session_object_service(cloned_index, 0),
+            Ok(IpcServiceKind::NvDrv),
+        );
+
+        // libnx SetClientPID request: PID handle descriptor plus ARUID payload.
+        let aruid = 0x1122_3344_5566_7788u64;
+        let mut set_pid_request = [0u8; HIPC_MESSAGE_SIZE];
+        write_u32(&mut set_pid_request, 0, HIPC_CMIF_REQUEST as u32);
+        write_u32(&mut set_pid_request, 4, (1 << 31) | 9);
+        write_u32(&mut set_pid_request, 8, 1); // has PID descriptor
+        write_u64(&mut set_pid_request, 12, 0x66); // guest process ID
+        // Twelve bytes of descriptor/alignment padding place CMIF at offset 32.
+        write_u32(&mut set_pid_request, 32, CMIF_SFCI);
+        write_u32(&mut set_pid_request, 40, 8);
+        write_u64(&mut set_pid_request, 48, aruid);
+        process.address_space_mut().unwrap().write(ipc_buffer, &set_pid_request).unwrap();
+        context.x[0] = u64::from(cloned_handle);
+
+        let dispatch = runtime.dispatch_svc(
+            &mut process, 1, SVC_SEND_SYNC_REQUEST, &mut context,
+            &mut sync_runtime, &mut gpu_memory_map, &mut maxwell,
+        );
+        assert_eq!(dispatch.map(|result| result.disposition), Some(GuestSvcDisposition::Handled));
+        assert_eq!(context.x[0], GuestSyncSvcResult::Success as u32 as u64);
+        process.address_space().unwrap().read(ipc_buffer, &mut response).unwrap();
+        assert_eq!(read_u32(&response, 16), Some(CMIF_SFCO));
+        assert_eq!(read_u32(&response, 32), Some(NvResultCode::Success as u32));
+        assert_eq!(runtime.nvdrv.client_aruid(), Some(aruid));
+    }
 
     #[test]
     fn parser_reads_two_copy_handles_for_nvdrv_initialize() {

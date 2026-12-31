@@ -2,7 +2,7 @@
 name = "peanuts-shader-tool"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.101"
 license = "GPL-2.0-only"
 description = "Rust-native GLSL shader build orchestration with a narrow combined-sampler compatibility fallback"
 

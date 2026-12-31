@@ -1773,6 +1773,35 @@ impl GuestMemory {
         Ok(revision)
     }
 
+    /// Atomically apply a set of aligned 32-bit writes. Every target range is
+    /// permission-checked and every missing backing page is allocated before
+    /// any byte or region revision is changed. This is used for Maxwell CB_DATA
+    /// uploads, whose register writes must not leave a partially updated bank.
+    pub fn write_u32_batch(&mut self, writes: &[(u64, u32)]) -> Result<(), MemoryError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let byte_count = writes.len().checked_mul(4)
+            .ok_or(MemoryError::AllocationFailure)?;
+        let mut input = Vec::new();
+        input.try_reserve_exact(byte_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let mut spans = Vec::<(u64, usize, usize)>::new();
+        spans.try_reserve_exact(writes.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for (address, value) in writes {
+            if address & 3 != 0 {
+                return Err(MemoryError::InvalidInput);
+            }
+            let mut word_spans = self.range_regions(*address, 4, false, true, false)?;
+            spans.try_reserve(word_spans.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            spans.append(&mut word_spans);
+            input.extend_from_slice(&value.to_le_bytes());
+        }
+        self.write_spans(spans, &input)
+    }
+
     pub fn write(&mut self, address: u64, input: &[u8]) -> Result<(), MemoryError> {
         if let Some((base, region_offset)) =
             self.single_span_region(address, input.len(), false, true, false)?

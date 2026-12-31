@@ -796,7 +796,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let mut memory = ProcessNvDrvMemoryApi::new(
-            &record.session,
+            &mut record.session,
             &mut record.gpu_memory_map,
             &mut record.maxwell_command_processor,
         );
@@ -815,7 +815,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let mut memory = ProcessNvDrvMemoryApi::new(
-            &record.session,
+            &mut record.session,
             &mut record.gpu_memory_map,
             &mut record.maxwell_command_processor,
         );
@@ -833,7 +833,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let mut memory = ProcessNvDrvMemoryApi::new(
-            &record.session,
+            &mut record.session,
             &mut record.gpu_memory_map,
             &mut record.maxwell_command_processor,
         );
@@ -1796,12 +1796,19 @@ impl GuestProcessSessionCoordinator {
             // release can be retried without dangling GPU references.
             {
                 let mut memory = ProcessNvDrvMemoryApi::new(
-                    &record.session,
+                    &mut record.session,
                     &mut record.gpu_memory_map,
                     &mut record.maxwell_command_processor,
                 );
                 record.ipc_runtime.nvdrv_close_all(&mut memory)?;
             }
+            // NvDrv close_all bypasses the individual HIPC Close path, so
+            // explicitly retire the hidden notifier event pair before dropping
+            // the process handle table and its synchronization runtime.
+            record.ipc_runtime.nvdrv_release_gpu_error_event_handles(
+                &mut record.session,
+                &mut record.sync_runtime,
+            ).map_err(GuestProcessCoordinatorError::Ipc)?;
             if let Some(handle) = record.ipc_runtime.nvdrv_retained_transfer_memory_handle() {
                 // The NvDrv service-owned copy alias is closed only after every
                 // process-owned driver mapping/allocation has been retired.

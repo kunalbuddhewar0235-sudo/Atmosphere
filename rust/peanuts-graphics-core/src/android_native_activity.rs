@@ -1,49 +1,50 @@
-//! Experimental Rust-only Android NativeActivity entry point.
+//! Rust NativeActivity runtime integrated into the single JNI/Vulkan DSO.
 //!
-//! This shell owns Activity lifecycle, the native window and the Vulkan
-//! instance/surface/device. Swapchain creation, UI, rendering and SAF remain
-//! separate integration stages.
+//! Activity lifecycle, title registry access, Vulkan device, guest draw
+//! coordination and presentation are linked into the same shared object.
+//! JNI title creation and NativeActivity therefore share one process-local
+//! Rust title-session registry.
 
 #[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::android_title_session::{
+use crate::android_title_session::{
     active_title_session_handle, AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
+use crate::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
+use crate::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::guest_gpu_memory_map::{
+use crate::guest_gpu_memory_map::{
     GuestGpuBufferIdentity, GuestGpuUploadCacheKey, GuestGpuUploadRevisionCache,
 };
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::live_gpu_frame_coordinator::{
+use crate::live_gpu_frame_coordinator::{
     FrameRetireOutcome, LiveTitleFrameCoordinator,
 };
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
+use crate::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::maxwell_sm53_fadd::{
+use crate::maxwell_sm53_fadd::{
     lower_sm53_fadd_compute_program, MaxwellSm53FAddOptions,
 };
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
+use crate::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
+use crate::maxwell_vulkan_graphics_pipeline::{
     GuestBufferUploadSpec, MaxwellBringupTriangleFixture, NativeGpuBufferBinding,
     StagedGraphicsDrawBatch, StagedGraphicsDraw, VulkanGraphicsDrawExecutor,
     MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::parallel_runtime_contracts::{
+use crate::parallel_runtime_contracts::{
     GpuAllocationIdentity, GpuWorkKind, PreparedGpuSubmission, ResourceAccess,
 };
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::tegra_gpu_memory::{
+use crate::tegra_gpu_memory::{
     GpuMemoryError, TegraGpuMemoryManager,
 };
 #[cfg(target_os = "android")]
@@ -55,11 +56,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
 
 /// Version of the narrow C ABI used by Android packaging smoke checks.
-pub const ANDROID_SHELL_ABI_VERSION: u32 = 1;
+pub const ANDROID_NATIVE_ACTIVITY_ABI_VERSION: u32 = 1;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn peanuts_android_shell_abi_version() -> u32 {
-    ANDROID_SHELL_ABI_VERSION
+pub extern "C" fn peanuts_android_native_activity_abi_version() -> u32 {
+    ANDROID_NATIVE_ACTIVITY_ABI_VERSION
+}
+
+pub fn abi_self_check() -> bool {
+    peanuts_android_native_activity_abi_version() == ANDROID_NATIVE_ACTIVITY_ABI_VERSION
 }
 
 #[cfg(target_os = "android")]
@@ -122,8 +127,8 @@ fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<()
 #[cfg(target_os = "android")]
 fn smoke_test_sm53_fadd_batched_compute(
     gpu: &VulkanAndroidDevice,
-) -> Result<peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53DispatchSummary, String> {
-    use peanuts_graphics_core::maxwell_vulkan_compute_batch::{
+) -> Result<crate::maxwell_vulkan_compute_executor::PersistentSm53DispatchSummary, String> {
+    use crate::maxwell_vulkan_compute_batch::{
         SM53_BATCH_FADD_INSTRUCTION_COUNT, SM53_BATCH_LANE_COUNT, SM53_BATCH_LOCAL_SIZE_X,
     };
 
@@ -1092,6 +1097,6 @@ mod tests {
 
     #[test]
     fn shell_abi_version_is_stable() {
-        assert_eq!(peanuts_android_shell_abi_version(), 1);
+        assert_eq!(peanuts_android_native_activity_abi_version(), 1);
     }
 }

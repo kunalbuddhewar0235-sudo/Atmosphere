@@ -132,34 +132,73 @@ impl NvHostSyncpointTable {
     }
 
     pub fn can_reserve_increment(&self) -> bool {
-        self.pending.len() < MAX_PENDING_SYNCPOINT_FENCES
+        self.can_reserve_increments(1)
     }
 
-    /// Reserve one future syncpoint increment for a queued GPU submission.
-    /// Only `max_value` advances here; `min_value` remains untouched until
-    /// `complete_submission` runs after the real GPU fence signals.
+    pub fn can_reserve_increments(&self, count: u32) -> bool {
+        let count = count as usize;
+        count <= MAX_PENDING_SYNCPOINT_FENCES.saturating_sub(self.pending.len())
+    }
+
+    /// Ensure the pending vector can hold this reservation before a caller
+    /// executes or publishes command work. The later reserve call will then
+    /// be allocation-free absent concurrent mutation.
+    pub fn prepare_increments(
+        &mut self,
+        id: u32,
+        count: u32,
+    ) -> Result<(), NvHostSyncpointError> {
+        Self::validate_id(id)?;
+        let count = usize::try_from(count).map_err(|_| NvHostSyncpointError::LimitExceeded)?;
+        if count == 0
+            || count > MAX_PENDING_SYNCPOINT_FENCES.saturating_sub(self.pending.len())
+            || self.pending.try_reserve_exact(count).is_err()
+        {
+            return Err(NvHostSyncpointError::LimitExceeded);
+        }
+        Ok(())
+    }
+
+    /// Reserve one or more future increments for a single queued GPU submission.
+    /// Allocation is reserved before the syncpoint maximum is changed, so failure
+    /// leaves both the pending queue and max_value unchanged.
+    pub fn reserve_increments(
+        &mut self,
+        id: u32,
+        submission_id: u64,
+        count: u32,
+    ) -> Result<NvHostFence, NvHostSyncpointError> {
+        let index = Self::validate_id(id)?;
+        let count = usize::try_from(count).map_err(|_| NvHostSyncpointError::LimitExceeded)?;
+        if count == 0
+            || count > MAX_PENDING_SYNCPOINT_FENCES.saturating_sub(self.pending.len())
+            || self.pending.try_reserve_exact(count).is_err()
+        {
+            return Err(NvHostSyncpointError::LimitExceeded);
+        }
+
+        let initial_max = self.slots[index].max_value;
+        let final_value = initial_max.wrapping_add(count as u32);
+        for increment in 1..=count {
+            self.pending.push(PendingSyncpointFence {
+                submission_id,
+                fence: NvHostFence {
+                    id,
+                    value: initial_max.wrapping_add(increment as u32),
+                },
+            });
+        }
+        self.slots[index].max_value = final_value;
+        Ok(NvHostFence { id, value: final_value })
+    }
+
+    /// Compatibility helper for callers that reserve exactly one increment.
     pub fn reserve_increment(
         &mut self,
         id: u32,
         submission_id: u64,
     ) -> Result<NvHostFence, NvHostSyncpointError> {
-        let index = Self::validate_id(id)?;
-        if self.pending.len() >= MAX_PENDING_SYNCPOINT_FENCES
-            || self.pending.try_reserve(1).is_err()
-        {
-            return Err(NvHostSyncpointError::LimitExceeded);
-        }
-        let next_max = self.slots[index].max_value.wrapping_add(1);
-        self.slots[index].max_value = next_max;
-        let fence = NvHostFence {
-            id,
-            value: next_max,
-        };
-        self.pending.push(PendingSyncpointFence {
-            submission_id,
-            fence,
-        });
-        Ok(fence)
+        self.reserve_increments(id, submission_id, 1)
     }
 
     /// Explicit CPU-side syncpoint increment (`/dev/nvhost-ctrl` `SYNCPT_INCR`).
@@ -300,6 +339,35 @@ mod tests {
         assert_eq!(table.read_min(0), Ok(1));
         assert_eq!(table.is_reached(fence), Ok(true));
         assert_eq!(table.poll_wait(0, 1), Ok(1));
+    }
+
+    #[test]
+    fn reserve_multiple_increments_binds_every_threshold_to_one_submission() {
+        let mut table = NvHostSyncpointTable::new();
+        let submission = table.allocate_submission_id().unwrap();
+        let final_fence = table.reserve_increments(0, submission, 3).unwrap();
+        assert_eq!(final_fence, NvHostFence { id: 0, value: 3 });
+        assert_eq!(table.read_max(0), Ok(3));
+        assert_eq!(table.read_min(0), Ok(0));
+        assert_eq!(table.pending_count(), 3);
+        let completed = table.complete_submission(submission).unwrap();
+        assert_eq!(completed.len(), 3);
+        assert_eq!(completed[0].value, 1);
+        assert_eq!(completed[1].value, 2);
+        assert_eq!(completed[2].value, 3);
+        assert_eq!(table.read_min(0), Ok(3));
+    }
+
+    #[test]
+    fn multiple_increment_reservation_rejects_capacity_without_mutation() {
+        let mut table = NvHostSyncpointTable::new();
+        let submission = table.allocate_submission_id().unwrap();
+        assert_eq!(
+            table.reserve_increments(0, submission, (MAX_PENDING_SYNCPOINT_FENCES + 1) as u32),
+            Err(NvHostSyncpointError::LimitExceeded)
+        );
+        assert_eq!(table.pending_count(), 0);
+        assert_eq!(table.read_max(0), Ok(0));
     }
 
     #[test]
