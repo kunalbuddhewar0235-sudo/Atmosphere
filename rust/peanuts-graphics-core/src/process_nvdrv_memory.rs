@@ -198,14 +198,17 @@ impl NvDrvMemoryApi for ProcessNvDrvMemoryApi<'_> {
     }
 
     fn retain_gpu_submission(&mut self, submission_id: u64) -> Result<(), NvDrvError> {
-        let process: &GuestProcessSession = &*self.process;
-        let memory = process.address_space().ok_or(NvDrvError::AddressSpace)?;
+        let process = &mut *self.process;
+        let memory = process.address_space_mut().ok_or(NvDrvError::AddressSpace)?;
         self.gpu_memory_map.retain_gpu_submission(submission_id, memory)
             .map_err(Self::map_error)
     }
 
-    fn release_gpu_submission(&mut self, submission_id: u64) {
-        self.gpu_memory_map.retire_gpu_submission(submission_id);
+    fn release_gpu_submission(&mut self, submission_id: u64) -> Result<(), NvDrvError> {
+        let process = &mut *self.process;
+        let memory = process.address_space_mut().ok_or(NvDrvError::AddressSpace)?;
+        self.gpu_memory_map.retire_gpu_submission(submission_id, memory);
+        Ok(())
     }
 }
 
