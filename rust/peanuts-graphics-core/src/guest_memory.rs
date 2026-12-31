@@ -3547,3 +3547,98 @@ mod fallible_ordered_map_tests {
         assert_eq!(index.get(&0x1000), Some(&"original"));
     }
 }
+
+#[cfg(test)]
+mod horizon_physical_memory_tests {
+    use super::*;
+    use crate::horizon_physical_memory::{
+        HorizonPoolRegion, PhysicalPageRange, HorizonPhysicalMemory,
+    };
+
+    fn test_physical_memory() -> SharedHorizonPhysicalMemory {
+        let physical = HorizonPhysicalMemory::new(16, &[
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Application,
+                range: PhysicalPageRange { start_page: 0, page_count: 8 },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Applet,
+                range: PhysicalPageRange { start_page: 8, page_count: 4 },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::System,
+                range: PhysicalPageRange { start_page: 12, page_count: 4 },
+            },
+        ]).expect("test physical pool map");
+        let shared = physical.into_shared().expect("test shared physical memory");
+        shared.lock().unwrap_or_else(|error| error.into_inner())
+            .set_process_limit(crate::horizon_physical_memory::ProcessPoolLimit {
+                process_id: 77,
+                pool: HorizonMemoryPool::Application,
+                maximum_pages: 8,
+            }).expect("test process page limit");
+        shared
+    }
+
+    #[test]
+    fn guest_memory_commits_application_pfns_lazily_and_returns_them_after_cache_trim() {
+        let physical = test_physical_memory();
+        let mut memory = GuestMemory::new(PAGE_SIZE as u64).expect("guest memory");
+        memory.horizon_physical_memory = Some(physical.clone());
+        memory.horizon_process_id = 77;
+        memory.map(0x10000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .expect("guest mapping");
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+        memory.write(0x10000, &[0xA5]).expect("commit guest page");
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            1,
+        );
+        memory.unmap(0x10000).expect("unmap guest range");
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            1,
+            "recycled backing retains its guest PFN until cache trim",
+        );
+        memory.trim_cached_backing_pages();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+    }
+
+    #[test]
+    fn device_mapping_pin_blocks_guest_unmap_until_mapping_is_released() {
+        let physical = test_physical_memory();
+        let mut memory = GuestMemory::new(PAGE_SIZE as u64).expect("guest memory");
+        memory.horizon_physical_memory = Some(physical.clone());
+        memory.horizon_process_id = 77;
+        memory.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .expect("guest mapping");
+        memory.write(0x20000, &[0x5A]).expect("commit guest page");
+
+        let (mapping_id, pins) = memory.register_device_mapping(0x20000, PAGE_SIZE)
+            .expect("register device mapping");
+        assert_eq!(pins.len(), 1);
+        assert_eq!(memory.active_device_mapping_count(), 1);
+        assert_eq!(memory.unmap(0x20000), Err(MemoryError::DeviceMappingBusy));
+
+        memory.release_device_mapping(mapping_id).expect("release device mapping");
+        drop(pins);
+        assert_eq!(memory.active_device_mapping_count(), 0);
+        memory.unmap(0x20000).expect("unmap after device retirement");
+        memory.trim_cached_backing_pages();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+    }
+}
