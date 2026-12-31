@@ -3339,6 +3339,15 @@ mod transfer_memory_initialization_tests {
             NvResultCode::NotSupported,
         );
 
+        let timeout = 0x8765_4321u32.to_le_bytes();
+        assert_eq!(
+            manager.ioctl(
+                gpu_fd, NVGPU_IOCTL_CHANNEL_SET_TIMEOUT, &timeout, &mut memory_api,
+            ).result,
+            NvResultCode::NotSupported,
+        );
+        assert_eq!(manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().timeout, 0);
+
         let mut notifier = [0u8; 24];
         // The Switch ABI ignores these two words; they are never dereferenced
         // by this Rust implementation.
