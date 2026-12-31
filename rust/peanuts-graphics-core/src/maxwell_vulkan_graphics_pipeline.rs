@@ -2630,10 +2630,11 @@ impl VulkanGraphicsDrawExecutor {
         native_buffers: &[NativeGpuBufferBinding],
         native_textures_per_draw: &'a [Vec<NativeGuestTextureBinding<'a>>],
     ) -> Result<RecordedGuestTextureLeases<'a>, VulkanGraphicsExecutorError> {
-        if extent.width == 0 || extent.height == 0
-            || native_textures_per_draw.len() != batch.draws.len()
-        {
+        if extent.width == 0 || extent.height == 0 {
             return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        if native_textures_per_draw.len() != batch.draws.len() {
+            return Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding);
         }
         let owners = self.record_draws_inner(
             command_buffer,
