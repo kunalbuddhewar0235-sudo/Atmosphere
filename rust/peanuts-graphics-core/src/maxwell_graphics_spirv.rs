@@ -130,6 +130,7 @@ fn finalize_module(bound: u32, body: Vec<u32>) -> Result<SpirvShaderModule, Spir
 /// - `location = 0`: `vec3<f32>` position (`xyz`, extended with `w = 1.0`)
 /// - `location = 1`: `vec4<f32>` RGBA color
 /// and emitting `BuiltIn Position` (`vec4<f32>`) and `location = 0` color.
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub fn emit_bootstrap_passthrough_vertex_spirv() -> Result<SpirvShaderModule, SpirvEmitError> {
     let mut next_id = 1u32;
     let mut alloc = || -> Result<u32, SpirvEmitError> {
@@ -215,6 +216,7 @@ pub fn emit_bootstrap_passthrough_vertex_spirv() -> Result<SpirvShaderModule, Sp
 
 /// Emits a SPIR-V 1.3 fragment shader forwarding interpolated `location = 0`
 /// `vec4<f32>` color directly to color attachment `location = 0`.
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub fn emit_bootstrap_passthrough_fragment_spirv() -> Result<SpirvShaderModule, SpirvEmitError> {
     let mut next_id = 1u32;
     let mut alloc = || -> Result<u32, SpirvEmitError> {
@@ -275,11 +277,13 @@ pub fn emit_bootstrap_passthrough_fragment_spirv() -> Result<SpirvShaderModule, 
 }
 
 /// Paired vertex/fragment SPIR-V modules matching the bootstrap passthrough ABI.
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub struct BootstrapGraphicsShaderPair {
     pub vertex: SpirvShaderModule,
     pub fragment: SpirvShaderModule,
 }
 
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub fn emit_bootstrap_graphics_shader_pair() -> Result<BootstrapGraphicsShaderPair, SpirvEmitError> {
     Ok(BootstrapGraphicsShaderPair {
         vertex: emit_bootstrap_passthrough_vertex_spirv()?,
