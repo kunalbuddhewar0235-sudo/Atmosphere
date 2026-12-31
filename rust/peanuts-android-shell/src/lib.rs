@@ -785,13 +785,10 @@ impl GuestGpuMemoryReader for AndroidTitleGuestGpuMemoryReader {
 #[cfg(target_os = "android")]
 fn prepare_native_guest_textures<'a>(
     gpu: &VulkanAndroidDevice,
-    resources: &'a mut Vec<VulkanGuestTextureResource>,
+    resources: &'a mut Vec<CachedGuestTextureResource>,
     batch: &StagedGraphicsDrawBatch,
     session_handle: u64,
 ) -> Result<Vec<Vec<NativeGuestTextureBinding<'a>>>, String> {
-    if resources.len() != 0 {
-        return Err("prior-frame guest texture owners were not retired".to_owned());
-    }
     if session_handle == 0 {
         return Err("guest texture resolution requires an authenticated title session".to_owned());
     }
@@ -799,11 +796,14 @@ fn prepare_native_guest_textures<'a>(
         .ok_or_else(|| "guest texture resolution has no device-owned GPU memory manager".to_owned())?;
     let reader = AndroidTitleGuestGpuMemoryReader { session_handle };
 
-    let mut requirements = Vec::<(usize, u32, u32)>::new();
+    // Resolve the B197 header, sampler and image allocations against each
+    // draw-time snapshot. All descriptor revisions participate in the key:
+    // a reused TIC/TSC index is not enough to prove identical texture state.
     let total = batch.draws.iter().try_fold(0usize, |count, draw| {
         count.checked_add(draw.guest_shaders.as_ref()
             .map_or(0, |pair| pair.texture_bindings.len()))
     }).ok_or_else(|| "guest texture binding count overflow".to_owned())?;
+    let mut requirements = Vec::<(usize, GuestTextureCacheKey)>::new();
     requirements.try_reserve_exact(total)
         .map_err(|_| "guest texture requirement metadata allocation failed".to_owned())?;
 
@@ -811,45 +811,124 @@ fn prepare_native_guest_textures<'a>(
         let Some(pair) = draw.guest_shaders.as_deref() else {
             continue;
         };
-        for binding in &pair.texture_bindings {
-            if let Some((_, _, prior_sampler)) = requirements.iter()
-                .find(|(prior_draw, texture_index, _)| {
-                    *prior_draw == draw_index && *texture_index == binding.texture_index
-                })
-            {
-                if *prior_sampler != binding.sampler_index {
-                    return Err("one draw uses multiple unsupported samplers for the same TIC".to_owned());
+        for descriptor in &pair.texture_bindings {
+            let resolved = peanuts_graphics_core::maxwell_texture_state::resolve_texture_sampler(
+                &draw.render_state_snapshot,
+                descriptor.texture_index,
+                descriptor.sampler_index,
+                &reader,
+            ).map_err(|error| format!(
+                "guest TIC {}/TSC {} descriptor resolution failed: {error:?}",
+                descriptor.texture_index, descriptor.sampler_index,
+            ))?;
+            let key = GuestTextureCacheKey {
+                session_handle,
+                texture_index: descriptor.texture_index,
+                sampler_index: descriptor.sampler_index,
+                header_identity: resolved.header_descriptor.identity,
+                header_revision: resolved.header_descriptor.content_revision,
+                sampler_identity: resolved.sampler_descriptor.identity,
+                sampler_revision: resolved.sampler_descriptor.content_revision,
+                image_identity: resolved.image_data.identity,
+                image_revision: resolved.image_data.content_revision,
+            };
+
+            if let Some((_, prior)) = requirements.iter().find(|(prior_draw, prior)| {
+                *prior_draw == draw_index
+                    && prior.texture_index == descriptor.texture_index
+                    && prior.sampler_index == descriptor.sampler_index
+            }) {
+                if *prior != key {
+                    return Err("one draw observed changing descriptor identity/revision for the same TIC/TSC".to_owned());
                 }
                 continue;
             }
-            requirements.push((draw_index, binding.texture_index, binding.sampler_index));
+            if requirements.iter().any(|(prior_draw, prior)| {
+                *prior_draw == draw_index
+                    && prior.texture_index == descriptor.texture_index
+                    && prior.sampler_index != descriptor.sampler_index
+            }) {
+                return Err("one draw uses multiple unsupported samplers for the same TIC".to_owned());
+            }
+            requirements.push((draw_index, key));
         }
     }
 
-    resources.try_reserve(requirements.len())
-        .map_err(|_| "guest texture owner vector allocation failed".to_owned())?;
-    let mut resource_indices = Vec::new();
-    resource_indices.try_reserve_exact(requirements.len())
-        .map_err(|_| "guest texture index metadata allocation failed".to_owned())?;
+    // The render loop calls this only after the previous frame's Vulkan fence
+    // has retired. Drop stale versions of a TIC/TSC and resources from a
+    // previous title session before creating replacements.
+    resources.retain(|cached| {
+        cached.key.session_handle == session_handle
+            && !requirements.iter().any(|(_, required)| {
+                required.texture_index == cached.key.texture_index
+                    && required.sampler_index == cached.key.sampler_index
+                    && *required != cached.key
+            })
+    });
 
-    for (draw_index, texture_index, sampler_index) in requirements {
-        let draw = batch.draws.get(draw_index)
-            .ok_or_else(|| "guest texture draw index is out of range".to_owned())?;
+    let mut unique_keys = Vec::<GuestTextureCacheKey>::new();
+    unique_keys.try_reserve_exact(requirements.len())
+        .map_err(|_| "guest texture cache-key metadata allocation failed".to_owned())?;
+    for (_, key) in &requirements {
+        if !unique_keys.contains(key) {
+            unique_keys.push(*key);
+        }
+    }
+    if unique_keys.len() > MAX_CACHED_GUEST_TEXTURE_IMAGES {
+        return Err(format!(
+            "guest texture batch requires {} distinct images; bounded cache limit is {}",
+            unique_keys.len(), MAX_CACHED_GUEST_TEXTURE_IMAGES,
+        ));
+    }
+
+    for key in &unique_keys {
+        if resources.iter().any(|cached| cached.key == *key) {
+            continue;
+        }
+        let draw = requirements.iter()
+            .find(|(_, required)| required == key)
+            .and_then(|(draw_index, _)| batch.draws.get(*draw_index))
+            .ok_or_else(|| "guest texture cache key has no staged draw snapshot".to_owned())?;
         let mut resource = gpu.create_and_upload_guest_texture(
             manager,
             &draw.render_state_snapshot,
-            texture_index,
-            sampler_index,
+            key.texture_index,
+            key.sampler_index,
             &reader,
-        ).map_err(|error| format!("guest TIC {texture_index}/TSC {sampler_index} upload failed: {error:?}"))?;
+        ).map_err(|error| format!(
+            "guest TIC {}/TSC {} upload failed: {error:?}",
+            key.texture_index, key.sampler_index,
+        ))?;
         if !resource.image.retire_texture_upload()
             .map_err(|error| format!("guest texture upload fence retirement failed: {error:?}"))?
         {
-            return Err(format!("guest TIC {texture_index} image did not become sample-ready"));
+            return Err(format!("guest TIC {} image did not become sample-ready", key.texture_index));
         }
-        let resource_index = resources.len();
-        resources.push(resource);
-        resource_indices.push((draw_index, texture_index, resource_index));
+        if resource.image.guest_resource_identity() != Some(key.image_identity)
+            || resource.image.guest_content_revision() != Some(key.image_revision)
+        {
+            return Err(format!(
+                "guest TIC {} changed allocation identity or revision during upload",
+                key.texture_index,
+            ));
+        }
+
+        // Keep the cache bounded. A current batch's required images are never
+        // eviction candidates; oldest unrelated images are retired first.
+        while resources.len() >= MAX_CACHED_GUEST_TEXTURE_IMAGES {
+            let Some(oldest_unused) = resources.iter().position(|cached| {
+                !unique_keys.contains(&cached.key)
+            }) else {
+                return Err("guest texture cache has no safe eviction candidate".to_owned());
+            };
+            resources.remove(oldest_unused);
+        }
+        resources.try_reserve(1)
+            .map_err(|_| "guest texture cache owner allocation failed".to_owned())?;
+        resources.push(CachedGuestTextureResource {
+            key: *key,
+            resource,
+        });
     }
 
     let mut groups = Vec::new();
@@ -858,17 +937,15 @@ fn prepare_native_guest_textures<'a>(
     for _ in &batch.draws {
         groups.push(Vec::<NativeGuestTextureBinding<'a>>::new());
     }
-    for (draw_index, texture_index, resource_index) in resource_indices {
-        let image = &resources.get(resource_index)
-            .ok_or_else(|| "guest texture owner index is invalid".to_owned())?.image;
-        let identity = image.guest_resource_identity()
-            .ok_or_else(|| "guest texture image has no source allocation identity".to_owned())?;
-        let revision = image.guest_content_revision()
-            .ok_or_else(|| "guest texture image has no captured source revision".to_owned())?;
+    for (draw_index, key) in requirements {
+        let image = &resources.iter()
+            .find(|cached| cached.key == key)
+            .ok_or_else(|| "guest texture cache lost a required image owner".to_owned())?
+            .resource.image;
         let binding = NativeGuestTextureBinding::new(
-            texture_index,
-            identity,
-            revision,
+            key.texture_index,
+            key.image_identity,
+            key.image_revision,
             image,
         ).ok_or_else(|| "guest TIC image failed native identity/layout/readiness validation".to_owned())?;
         let group = groups.get_mut(draw_index)
