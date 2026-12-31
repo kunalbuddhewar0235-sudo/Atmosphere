@@ -260,9 +260,14 @@ impl GuestProcessSessionCoordinator {
                 .try_reserve(1)
                 .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
         }
-        // A process rollback may return a popped/new slot to this vector.
+        // Reserve room for every process slot to become free. Releasing a
+        // process is allocation-free and cannot fail halfway through teardown.
+        let required_free_capacity = self.processes.len()
+            .saturating_add(usize::from(self.free_slots.is_empty()));
+        let additional_free_capacity =
+            required_free_capacity.saturating_sub(self.free_slots.len());
         self.free_slots
-            .try_reserve(1)
+            .try_reserve(additional_free_capacity)
             .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
 
         let mut thread_resources = GuestThreadResourceManager::new()
