@@ -22,6 +22,7 @@
 //! translation remain unsupported and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::maxwell_gm20b_graphics::{
     decode_and_lower_gm20b_graphics_program, validate_vertex_fragment_linkage, Gm20bDecodeError,
@@ -30,6 +31,7 @@ use crate::maxwell_gm20b_graphics::{
 use crate::maxwell_graphics_spirv::{
     emit_bootstrap_graphics_shader_pair, emit_gm20b_graphics_spirv,
 };
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 use crate::maxwell_pushbuffer::{PACKET_IMMEDIATE, PACKET_INCREMENTING};
 use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
