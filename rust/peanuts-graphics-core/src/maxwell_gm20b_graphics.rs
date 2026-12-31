@@ -1565,6 +1565,18 @@ pub mod encode {
         with_pt(MOV32I_VALUE | u64::from(dst) | (0xfu64 << 12) | (u64::from(bits) << 20))
     }
 
+    /// Test encoder for the documented GM20B bindless 2D TLD.B.LZ form.
+    pub fn tld_b_2d_lz_rgba(dst: u8, coordinate_register: u8, handle_register: u8) -> u64 {
+        with_pt(
+            TLD_B_VALUE
+                | u64::from(dst)
+                | (u64::from(coordinate_register) << 8)
+                | (u64::from(handle_register) << 20)
+                | (1u64 << 29)
+                | (0xfu64 << 31),
+        )
+    }
+
     pub fn fadd_reg(dst: u8, a: u8, b: u8) -> u64 {
         with_pt(0x5c58_0000_0000_0000 | u64::from(dst) | (u64::from(a) << 8) | (u64::from(b) << 20))
     }
@@ -1655,6 +1667,79 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT;
+
+
+    #[test]
+    fn decodes_static_handle_bindless_tld_b_2d_level_zero_fetch() {
+        let fs_sph = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            {
+                let mut outputs = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+                outputs[0] = [true; 4];
+                outputs
+            },
+            false,
+        );
+        let packed_handle = (0xabcu32 << 20) | 0x54321;
+        let fs = encode::pack_program(
+            &fs_sph,
+            &[
+                encode::mov32i(12, packed_handle),
+                encode::tld_b_2d_lz_rgba(0, 4, 12),
+                encode::exit_al(),
+            ],
+        );
+        let ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs)
+            .expect("static bindless TLD.B should decode");
+        assert_eq!(
+            ir.ops,
+            vec![
+                Gm20bGraphicsOp::Mov {
+                    dst: 12,
+                    src: Gm20bOperand::FloatBits(packed_handle),
+                },
+                Gm20bGraphicsOp::TextureFetch2DLevelZero {
+                    dst: 0,
+                    coordinate_register: 4,
+                    texture_index: 0x54321,
+                    sampler_index: 0xabc,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn rejects_dynamic_or_unsupported_tld_b_handles_and_layouts() {
+        let fs_sph = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            [false; MAXWELL_COLOR_TARGET_COUNT],
+            false,
+        );
+        let dynamic = encode::pack_program(
+            &fs_sph,
+            &[encode::tld_b_2d_lz_rgba(0, 4, 12), encode::exit_al()],
+        );
+        assert!(matches!(
+            decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &dynamic),
+            Err(Gm20bDecodeError::UnsupportedModifier {
+                detail: "tld_b_dynamic_bindless_handle",
+                ..
+            })
+        ));
+
+        let wrong_dimension = encode::tld_b_2d_lz_rgba(0, 4, 12) & !(0x3u64 << 29);
+        let wrong_dimension = wrong_dimension | (2u64 << 29);
+        let invalid = encode::pack_program(&fs_sph, &[encode::mov32i(12, 1), wrong_dimension, encode::exit_al()]);
+        assert!(matches!(
+            decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &invalid),
+            Err(Gm20bDecodeError::UnsupportedModifier {
+                detail: "tld_b_requires_2d_lz_rgba_no_aoffi_no_ms",
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn decodes_passthrough_pair_and_validates_linkage() {
