@@ -64,6 +64,262 @@ pub const fn is_unconditional_exit_word(raw: u64) -> bool {
         && ((raw >> 16) & 0x0f) == (MAXWELL_PT as u64)
 }
 
+/// Classification of the unconditional EXIT terminator supported by the
+/// bounded straight-line graphics translator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bExitInstructionClass {
+    NotExit,
+    Unconditional,
+    /// Documented VertexA-only FCSM_TR guard (condition code 0x1c).
+    VertexAConditionalFcsMTr,
+    Unsupported,
+}
+
+/// Classify EXIT with the same predicate and condition fields enforced by the
+/// full decoder. Predicated or conditional exits remain unsupported.
+pub fn classify_gm20b_exit_instruction(raw: u64) -> Gm20bExitInstructionClass {
+    if (raw & EXIT_MASK) != EXIT_VALUE {
+        return Gm20bExitInstructionClass::NotExit;
+    }
+    let predicate = ((raw >> 16) & 0x7) as u8;
+    let inverted = bit(raw, 19);
+    let condition = (raw & 0x1f) as u8;
+    // FCSM_TR is a hardware condition code that is never taken by the
+    // documented VertexA path; the source format permits any predicate
+    // selector/inversion on that guard.
+    if condition == 0x1c {
+        return Gm20bExitInstructionClass::VertexAConditionalFcsMTr;
+    }
+    if predicate != MAXWELL_PT || inverted {
+        return Gm20bExitInstructionClass::Unsupported;
+    }
+    if condition == COND_AL {
+        Gm20bExitInstructionClass::Unconditional
+    } else {
+        Gm20bExitInstructionClass::Unsupported
+    }
+}
+
+
+/// Errors from composing the two hardware vertex slots into one bounded
+/// straight-line shader image. Other control flow and VertexA outputs that
+/// require inter-stage temporary forwarding are intentionally rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gm20bVertexCompositionError {
+    ProgramRead(ShaderProgramReadError),
+    Sph(SphError),
+    InvalidVertexAHeader,
+    InvalidVertexBHeader,
+    UnsupportedVertexAOutputs,
+    UnsupportedVertexControlFlow,
+    MissingUnconditionalExit,
+    TooManyInstructions,
+    ArithmeticOverflow,
+    AllocationFailure,
+}
+
+/// Compose a GM20B VertexA program (stage ID 0 / SPH shader type 0) followed
+/// by VertexB (stage ID 1 / SPH shader type 1).
+///
+/// The SPH merge follows the verified NVN/Ryujinx layout: B supplies the
+/// shader type and base header; A contributes flags and input/output maps;
+/// local-memory sizes use the larger of the two programs. Only unconditional
+/// EXIT and the documented VertexA FCSM_TR guard are accepted. Both are
+/// neutralized in the composed straight-line subset; scheduler words are
+/// retained and A's final partial scheduler group is padded with NOPs before
+/// B's scheduler stream begins.
+pub fn compose_gm20b_vertex_a_b_program(
+    vertex_a_image: &[u8],
+    vertex_b_image: &[u8],
+) -> Result<Vec<u8>, Gm20bVertexCompositionError> {
+    let a_view = MaxwellShaderProgramView::new(ShaderStage::Vertex, vertex_a_image)
+        .map_err(Gm20bVertexCompositionError::ProgramRead)?;
+    let b_view = MaxwellShaderProgramView::new(ShaderStage::Vertex, vertex_b_image)
+        .map_err(Gm20bVertexCompositionError::ProgramRead)?;
+    let a_header = parse_maxwell_sph_v3_for_stage(
+        a_view.graphics_header().ok_or(Gm20bVertexCompositionError::InvalidVertexAHeader)?,
+        ShaderStage::Vertex,
+    ).map_err(Gm20bVertexCompositionError::Sph)?;
+    let b_header = parse_maxwell_sph_v3_for_stage(
+        b_view.graphics_header().ok_or(Gm20bVertexCompositionError::InvalidVertexBHeader)?,
+        ShaderStage::Vertex,
+    ).map_err(Gm20bVertexCompositionError::Sph)?;
+
+    if a_header.shader_type != SphShaderType::VertexA {
+        return Err(Gm20bVertexCompositionError::InvalidVertexAHeader);
+    }
+    if b_header.shader_type != SphShaderType::Vertex {
+        return Err(Gm20bVertexCompositionError::InvalidVertexBHeader);
+    }
+    let SphStageIo::Vtg {
+        omap_generic: a_generic_outputs,
+        omap_point_size: a_point_size_output,
+        ..
+    } = &a_header.io else {
+        return Err(Gm20bVertexCompositionError::InvalidVertexAHeader);
+    };
+    if a_generic_outputs.iter().flatten().any(|enabled| *enabled) || *a_point_size_output {
+        return Err(Gm20bVertexCompositionError::UnsupportedVertexAOutputs);
+    }
+
+    let (a_exit_offset, a_instructions) = validate_vertex_program_terminator(&a_view, true)?;
+    let (_b_exit_offset, b_instructions) = validate_vertex_program_terminator(&b_view, false)?;
+    let padding_words = (4 - (a_view.word_count() % 4)) % 4;
+    let total_instructions = a_instructions
+        .checked_add(b_instructions)
+        .and_then(|count| count.checked_add(padding_words))
+        .ok_or(Gm20bVertexCompositionError::ArithmeticOverflow)?;
+    if total_instructions > MAX_GM20B_GRAPHICS_INSTRUCTIONS {
+        return Err(Gm20bVertexCompositionError::TooManyInstructions);
+    }
+
+    let a_code = a_view.code_bytes();
+    let b_code = b_view.code_bytes();
+    let padding_bytes = padding_words
+        .checked_mul(core::mem::size_of::<u64>())
+        .ok_or(Gm20bVertexCompositionError::ArithmeticOverflow)?;
+    let combined_code_len = a_code.len()
+        .checked_add(padding_bytes)
+        .and_then(|len| len.checked_add(b_code.len()))
+        .ok_or(Gm20bVertexCompositionError::ArithmeticOverflow)?;
+    let total_len = GRAPHICS_SHADER_HEADER_BYTES
+        .checked_add(combined_code_len)
+        .ok_or(Gm20bVertexCompositionError::ArithmeticOverflow)?;
+    if combined_code_len > MAX_SHADER_PROGRAM_CODE_BYTES {
+        return Err(Gm20bVertexCompositionError::TooManyInstructions);
+    }
+
+    let a_bytes = a_view.graphics_header().ok_or(Gm20bVertexCompositionError::InvalidVertexAHeader)?;
+    let b_bytes = b_view.graphics_header().ok_or(Gm20bVertexCompositionError::InvalidVertexBHeader)?;
+    let mut a_words = [0u32; 20];
+    let mut b_words = [0u32; 20];
+    for index in 0..20 {
+        let start = index * 4;
+        a_words[index] = u32::from_le_bytes(
+            a_bytes[start..start + 4].try_into()
+                .map_err(|_| Gm20bVertexCompositionError::InvalidVertexAHeader)?,
+        );
+        b_words[index] = u32::from_le_bytes(
+            b_bytes[start..start + 4].try_into()
+                .map_err(|_| Gm20bVertexCompositionError::InvalidVertexBHeader)?,
+        );
+    }
+
+    // Match the NVN VertexA/VertexB SPH merge exactly. Word zero keeps B's
+    // stage-type field; words 1..3 use B's high bits and max local sizes;
+    // word four comes from B; feature and I/O words are ORed.
+    let mut merged_words = [0u32; 20];
+    merged_words[0] = b_words[0] | (a_words[0] & !(0x0f << 10));
+    for index in 1..=3 {
+        merged_words[index] = (b_words[index] & 0xff00_0000)
+            | (a_words[index] & 0x00ff_ffff).max(b_words[index] & 0x00ff_ffff);
+    }
+    merged_words[4] = b_words[4];
+    for index in 5..20 {
+        merged_words[index] = a_words[index] | b_words[index];
+    }
+
+    let mut output = Vec::new();
+    output.try_reserve_exact(total_len)
+        .map_err(|_| Gm20bVertexCompositionError::AllocationFailure)?;
+    for word in merged_words {
+        output.extend_from_slice(&word.to_le_bytes());
+    }
+    let combined_code_start = output.len();
+    output.extend_from_slice(a_code);
+
+    // Only A's FCSM_TR guard and final unconditional EXIT are neutralized.
+    // Any other control flow remains a hard error.
+    for word in a_view.words() {
+        if word.kind != ShaderProgramWordKind::Instruction {
+            continue;
+        }
+        match classify_gm20b_exit_instruction(word.raw) {
+            Gm20bExitInstructionClass::VertexAConditionalFcsMTr
+            | Gm20bExitInstructionClass::Unconditional => {
+                let code_offset = word.program_byte_offset
+                    .checked_sub(GRAPHICS_SHADER_HEADER_BYTES)
+                    .ok_or(Gm20bVertexCompositionError::ArithmeticOverflow)?;
+                let patch_start = combined_code_start
+                    .checked_add(code_offset)
+                    .ok_or(Gm20bVertexCompositionError::ArithmeticOverflow)?;
+                let patch_end = patch_start.checked_add(8)
+                    .ok_or(Gm20bVertexCompositionError::ArithmeticOverflow)?;
+                let target = output.get_mut(patch_start..patch_end)
+                    .ok_or(Gm20bVertexCompositionError::ArithmeticOverflow)?;
+                target.copy_from_slice(&vertex_ab_nop().to_le_bytes());
+            }
+            Gm20bExitInstructionClass::NotExit => {}
+            Gm20bExitInstructionClass::Unsupported => {
+                return Err(Gm20bVertexCompositionError::UnsupportedVertexControlFlow);
+            }
+        }
+    }
+    for _ in 0..padding_words {
+        output.extend_from_slice(&vertex_ab_nop().to_le_bytes());
+    }
+    output.extend_from_slice(b_code);
+    if output.len() != total_len {
+        return Err(Gm20bVertexCompositionError::ArithmeticOverflow);
+    }
+    let _ = a_exit_offset;
+    Ok(output)
+}
+
+fn validate_vertex_program_terminator(
+    view: &MaxwellShaderProgramView<'_>,
+    allow_vertex_a_fcsm_tr: bool,
+) -> Result<(usize, usize), Gm20bVertexCompositionError> {
+    let mut final_exit_offset = None;
+    let mut last_instruction_offset = None;
+    let mut instruction_count = 0usize;
+    let mut fcsm_tr_count = 0usize;
+    for word in view.words() {
+        if word.kind != ShaderProgramWordKind::Instruction {
+            continue;
+        }
+        instruction_count = instruction_count.checked_add(1)
+            .ok_or(Gm20bVertexCompositionError::ArithmeticOverflow)?;
+        last_instruction_offset = Some(word.program_byte_offset);
+        match classify_gm20b_exit_instruction(word.raw) {
+            Gm20bExitInstructionClass::NotExit => {
+                if final_exit_offset.is_some() {
+                    return Err(Gm20bVertexCompositionError::UnsupportedVertexControlFlow);
+                }
+            }
+            Gm20bExitInstructionClass::Unconditional => {
+                if final_exit_offset.is_some() {
+                    return Err(Gm20bVertexCompositionError::UnsupportedVertexControlFlow);
+                }
+                final_exit_offset = Some(word.program_byte_offset);
+            }
+            Gm20bExitInstructionClass::VertexAConditionalFcsMTr => {
+                if !allow_vertex_a_fcsm_tr || final_exit_offset.is_some() {
+                    return Err(Gm20bVertexCompositionError::UnsupportedVertexControlFlow);
+                }
+                fcsm_tr_count = fcsm_tr_count.checked_add(1)
+                    .ok_or(Gm20bVertexCompositionError::ArithmeticOverflow)?;
+                if fcsm_tr_count > 1 {
+                    return Err(Gm20bVertexCompositionError::UnsupportedVertexControlFlow);
+                }
+            }
+            Gm20bExitInstructionClass::Unsupported => {
+                return Err(Gm20bVertexCompositionError::UnsupportedVertexControlFlow);
+            }
+        }
+    }
+    let exit_offset = final_exit_offset.ok_or(Gm20bVertexCompositionError::MissingUnconditionalExit)?;
+    if last_instruction_offset != Some(exit_offset) {
+        return Err(Gm20bVertexCompositionError::UnsupportedVertexControlFlow);
+    }
+    Ok((exit_offset, instruction_count))
+}
+
+const fn vertex_ab_nop() -> u64 {
+    NOP_VALUE | ((MAXWELL_PT as u64) << 16)
+}
+
+
 const KIL_VALUE: u64 = 0xe330_0000_0000_0000;
 const KIL_MASK: u64 = 0xfff0_0000_0000_0000;
 
