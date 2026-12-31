@@ -298,8 +298,7 @@ impl GuestMemorySharedRegion {
                     .map_err(|_| MemoryError::InvalidInput)?;
                 *page = Some(try_copy_page_bytes(page_bytes)?);
             } else if let Some(page) = page.as_mut() {
-                page.ensure_resident()?;
-                page.copy_from_slice(chunk);
+                page.write_range(0, chunk)?;
             }
         }
         Ok(())
@@ -324,9 +323,8 @@ impl GuestMemorySharedRegion {
                 }
                 guard
             };
-            if let Some(page) = page.as_ref() {
-                output[copied..copied + amount]
-                    .copy_from_slice(&page[page_offset..page_offset + amount]);
+            if let Some(page) = page.as_mut() {
+                page.read_range(page_offset, &mut output[copied..copied + amount])?;
             } else {
                 output[copied..copied + amount].fill(0);
             }
@@ -796,7 +794,9 @@ impl GuestMemory {
         {
             return;
         }
-        if page.zero_for_reuse().is_ok() && self.cached_backing_pages.try_reserve(1).is_ok() {
+        if matches!(page.zero_for_reuse(), Ok(true))
+            && self.cached_backing_pages.try_reserve(1).is_ok()
+        {
             self.cached_backing_pages.push(page);
         }
     }
@@ -925,8 +925,10 @@ impl GuestMemory {
                         return Err(error);
                     }
                 };
-                page[copy_start - page_start..copy_end - page_start]
-                    .copy_from_slice(&initial_bytes[source_start..source_end]);
+                page.write_range(
+                    copy_start - page_start,
+                    &initial_bytes[source_start..source_end],
+                )?;
                 *pages[page_index].write().unwrap_or_else(|error| error.into_inner()) = Some(page);
             }
         }
@@ -1918,9 +1920,7 @@ impl GuestMemory {
                 let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
                 let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
                 let page = guard.as_mut().ok_or(MemoryError::MissingMapping)?;
-                page.ensure_resident()?;
-                page[page_offset..page_offset + chunk]
-                    .copy_from_slice(&input[input_offset..input_offset + chunk]);
+                page.write_range(page_offset, &input[input_offset..input_offset + chunk])?;
                 cursor += chunk;
                 input_offset += chunk;
                 remaining -= chunk;
@@ -1955,9 +1955,9 @@ impl GuestMemory {
             let chunk = remaining.min(PAGE_SIZE - page_offset);
             let destination = &mut output[output_offset..output_offset + chunk];
             let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-            let guard = self.restore_slot_page(slot)?;
-            if let Some(page) = guard.as_ref() {
-                destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
+            let mut guard = self.restore_slot_page(slot)?;
+            if let Some(page) = guard.as_mut() {
+                page.read_range(page_offset, destination)?;
             } else {
                 destination.fill(0);
             }
@@ -1983,9 +1983,9 @@ impl GuestMemory {
                 let chunk = remaining.min(PAGE_SIZE - page_offset);
                 let destination = &mut output[output_offset..output_offset + chunk];
                 let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-                let guard = self.restore_slot_page(slot)?;
-                if let Some(page) = guard.as_ref() {
-                    destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
+                let mut guard = self.restore_slot_page(slot)?;
+                if let Some(page) = guard.as_mut() {
+                    page.read_range(page_offset, destination)?;
                 } else {
                     destination.fill(0);
                 }
@@ -2020,9 +2020,8 @@ impl GuestMemory {
             let page_slot = region.pages.get(0).ok_or(MemoryError::MissingMapping)?;
             let mut backing_guard = page_slot.write().unwrap_or_else(|error| error.into_inner());
             let backing = backing_guard.as_mut().ok_or(MemoryError::MissingMapping)?;
-            backing.ensure_resident()?;
             let offset = slot * THREAD_LOCAL_REGION_SIZE;
-            backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
+            backing.fill_range(offset, THREAD_LOCAL_REGION_SIZE, 0)?;
             region.write_version += 1;
             self.thread_local_pages[page_index].used[slot] = true;
             return Ok(page.base + offset as u64);
@@ -2125,8 +2124,7 @@ impl GuestMemory {
         let page_slot = region.pages.get(0).ok_or(MemoryError::MissingMapping)?;
         let mut backing_guard = page_slot.write().unwrap_or_else(|error| error.into_inner());
         let backing = backing_guard.as_mut().ok_or(MemoryError::MissingMapping)?;
-        backing.ensure_resident()?;
-        backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
+        backing.fill_range(offset, THREAD_LOCAL_REGION_SIZE, 0)?;
         region.write_version += 1;
         drop(backing_guard);
         self.thread_local_pages[page_index].used[slot] = false;
@@ -2541,9 +2539,7 @@ impl GuestMemory {
                 let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
                 let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
                 let page = guard.as_mut().ok_or(MemoryError::MissingMapping)?;
-                page.ensure_resident()?;
-                page[page_offset..page_offset + chunk]
-                    .copy_from_slice(&input[input_offset..input_offset + chunk]);
+                page.write_range(page_offset, &input[input_offset..input_offset + chunk])?;
                 cursor += chunk;
                 input_offset += chunk;
                 remaining -= chunk;
@@ -3243,7 +3239,7 @@ mod tests {
         // of repeatedly recycling the same page.
         for _ in 0..page_count {
             let mut page = memory.allocate_backing_page().unwrap();
-            page.fill(0xA5);
+            page.fill(0xA5).unwrap();
             pages.push(page);
         }
         for page in pages {
@@ -3382,9 +3378,10 @@ mod tests {
             GuestMemory::zero_page_with(|_layout| core::ptr::null_mut()).err(),
             Some(MemoryError::AllocationFailure),
         );
-        let page = GuestMemory::zero_page().unwrap();
-        assert!(page.iter().all(|byte| *byte == 0));
-        assert_eq!(page.len(), PAGE_SIZE);
+        let mut page = GuestMemory::zero_page().unwrap();
+        let mut restored = [1u8; PAGE_SIZE];
+        page.read_all(&mut restored).unwrap();
+        assert!(restored.iter().all(|byte| *byte == 0));
     }
 
     #[test]
