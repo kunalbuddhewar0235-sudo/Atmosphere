@@ -612,12 +612,19 @@ impl GuestMemoryPools {
         &self,
         bytes: u64,
     ) -> Result<PoolReservation, GuestMemoryPoolError> {
+        let page_count = if self.horizon_physical_memory.is_some() {
+            Some(
+                bytes.checked_add(crate::horizon_physical_memory::HORIZON_PAGE_SIZE - 1)
+                    .ok_or(GuestMemoryPoolError::ArithmeticOverflow)?
+                    / crate::horizon_physical_memory::HORIZON_PAGE_SIZE,
+            )
+        } else {
+            None
+        };
         lock_ledger(&self.ledger).reserve(AllocationClass::SystemCoreTemporary, bytes)?;
         let physical = match self.horizon_physical_memory.as_ref() {
             Some(memory) => {
-                let page_count = bytes.checked_add(crate::horizon_physical_memory::HORIZON_PAGE_SIZE - 1)
-                    .ok_or(GuestMemoryPoolError::ArithmeticOverflow)?
-                    / crate::horizon_physical_memory::HORIZON_PAGE_SIZE;
+                let page_count = page_count.ok_or(GuestMemoryPoolError::ArithmeticOverflow)?;
                 let allocation = memory.lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .allocate(
@@ -697,12 +704,107 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
+    use crate::horizon_physical_memory::{HorizonPhysicalMemory, HorizonMemoryPool};
 
     fn four_gib_plan() -> GuestMemoryPoolPlan {
         GuestMemoryPoolPlan::calculate(
             MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
             APPLET_GAMEPLAY_DEFAULT_BYTES,
         ).expect("4 GiB plan must be valid")
+    }
+
+    fn test_horizon_physical_memory() -> SharedHorizonPhysicalMemory {
+        let mut physical = HorizonPhysicalMemory::new(64, &[
+            crate::horizon_physical_memory::HorizonPoolRegion {
+                pool: HorizonMemoryPool::Application,
+                range: crate::horizon_physical_memory::PhysicalPageRange {
+                    start_page: 0,
+                    page_count: 32,
+                },
+            },
+            crate::horizon_physical_memory::HorizonPoolRegion {
+                pool: HorizonMemoryPool::Applet,
+                range: crate::horizon_physical_memory::PhysicalPageRange {
+                    start_page: 32,
+                    page_count: 16,
+                },
+            },
+            crate::horizon_physical_memory::HorizonPoolRegion {
+                pool: HorizonMemoryPool::System,
+                range: crate::horizon_physical_memory::PhysicalPageRange {
+                    start_page: 48,
+                    page_count: 16,
+                },
+            },
+        ]).expect("test Horizon PFN layout");
+        for (pool, maximum_pages) in [
+            (HorizonMemoryPool::Application, 32),
+            (HorizonMemoryPool::Applet, 16),
+            (HorizonMemoryPool::System, 16),
+        ] {
+            physical.set_process_limit(crate::horizon_physical_memory::ProcessPoolLimit {
+                process_id: 77,
+                pool,
+                maximum_pages,
+            }).expect("test per-process Horizon pool limit");
+        }
+        physical.into_shared().expect("shared test Horizon PFN manager")
+    }
+
+    #[test]
+    fn applet_and_system_pool_buffers_hold_matching_horizon_pfn_leases() {
+        let physical = test_horizon_physical_memory();
+        let mut pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        pools.attach_horizon_physical_memory(physical.clone(), 77).unwrap();
+
+        let applet = pools.allocate_applet_buffer(4097).unwrap();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Applet).allocated_pages,
+            2,
+        );
+        drop(applet);
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Applet).allocated_pages,
+            0,
+        );
+
+        let mod_asset = pools.allocate_system_mod_asset_buffer(4096).unwrap();
+        let temporary = pools.borrow_system_temporary(1).unwrap();
+        let system_reservation = pools.reserve_system_temporary(4097).unwrap();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::System).allocated_pages,
+            4,
+        );
+        drop(mod_asset);
+        drop(temporary);
+        drop(system_reservation);
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::System).allocated_pages,
+            0,
+        );
+    }
+
+    #[test]
+    fn application_emergency_buffer_uses_application_pfns_and_releases_them() {
+        let physical = test_horizon_physical_memory();
+        let mut pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        pools.attach_horizon_physical_memory(physical.clone(), 77).unwrap();
+        let emergency = pools.borrow_application_emergency(8192).unwrap();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            2,
+        );
+        drop(emergency);
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
     }
 
     #[test]
