@@ -272,6 +272,7 @@ impl GuestMemorySharedRegion {
                     .map_err(|_| MemoryError::InvalidInput)?;
                 *page = Some(try_copy_page_bytes(page_bytes)?);
             } else if let Some(page) = page.as_mut() {
+                page.ensure_resident()?;
                 page.copy_from_slice(chunk);
             }
         }
@@ -290,7 +291,13 @@ impl GuestMemorySharedRegion {
             let page_offset = absolute % PAGE_SIZE;
             let amount = (PAGE_SIZE - page_offset).min(output.len() - copied);
             let slot = self.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-            let page = slot.read().unwrap_or_else(|error| error.into_inner());
+            let page = {
+                let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
+                if let Some(page) = guard.as_mut() {
+                    page.ensure_resident()?;
+                }
+                guard
+            };
             if let Some(page) = page.as_ref() {
                 output[copied..copied + amount]
                     .copy_from_slice(&page[page_offset..page_offset + amount]);
@@ -1885,6 +1892,7 @@ impl GuestMemory {
                 let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
                 let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
                 let page = guard.as_mut().ok_or(MemoryError::MissingMapping)?;
+                page.ensure_resident()?;
                 page[page_offset..page_offset + chunk]
                     .copy_from_slice(&input[input_offset..input_offset + chunk]);
                 cursor += chunk;
@@ -1921,7 +1929,7 @@ impl GuestMemory {
             let chunk = remaining.min(PAGE_SIZE - page_offset);
             let destination = &mut output[output_offset..output_offset + chunk];
             let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-            let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+            let guard = self.restore_slot_page(slot)?;
             if let Some(page) = guard.as_ref() {
                 destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
             } else {
@@ -1949,7 +1957,7 @@ impl GuestMemory {
                 let chunk = remaining.min(PAGE_SIZE - page_offset);
                 let destination = &mut output[output_offset..output_offset + chunk];
                 let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-                let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+                let guard = self.restore_slot_page(slot)?;
                 if let Some(page) = guard.as_ref() {
                     destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
                 } else {
@@ -1986,6 +1994,7 @@ impl GuestMemory {
             let page_slot = region.pages.get(0).ok_or(MemoryError::MissingMapping)?;
             let mut backing_guard = page_slot.write().unwrap_or_else(|error| error.into_inner());
             let backing = backing_guard.as_mut().ok_or(MemoryError::MissingMapping)?;
+            backing.ensure_resident()?;
             let offset = slot * THREAD_LOCAL_REGION_SIZE;
             backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
             region.write_version += 1;
@@ -2090,6 +2099,7 @@ impl GuestMemory {
         let page_slot = region.pages.get(0).ok_or(MemoryError::MissingMapping)?;
         let mut backing_guard = page_slot.write().unwrap_or_else(|error| error.into_inner());
         let backing = backing_guard.as_mut().ok_or(MemoryError::MissingMapping)?;
+        backing.ensure_resident()?;
         backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
         region.write_version += 1;
         drop(backing_guard);
@@ -2505,6 +2515,7 @@ impl GuestMemory {
                 let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
                 let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
                 let page = guard.as_mut().ok_or(MemoryError::MissingMapping)?;
+                page.ensure_resident()?;
                 page[page_offset..page_offset + chunk]
                     .copy_from_slice(&input[input_offset..input_offset + chunk]);
                 cursor += chunk;
