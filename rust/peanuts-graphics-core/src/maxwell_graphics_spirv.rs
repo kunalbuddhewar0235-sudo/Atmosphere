@@ -1385,4 +1385,54 @@ mod tests {
     fn abi_self_check_passes() {
         assert!(abi_self_check());
     }
+
+    #[test]
+    fn gm20b_static_tld_b_emits_sampled_image_and_level_zero_image_fetch() {
+        let mut color_outputs = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        color_outputs[0] = [true; 4];
+        let fs_sph = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            color_outputs,
+            false,
+        );
+        let packed_handle = (0xabc_u32 << 20) | 0x54321;
+        let fs_bytes = encode::pack_program(
+            &fs_sph,
+            &[
+                encode::mov32i(12, packed_handle),
+                encode::tld_b_2d_lz_rgba(0, 4, 12),
+                encode::exit_al(),
+            ],
+        );
+        let ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs_bytes)
+            .expect("static handle TLD.B IR");
+        let module = emit_gm20b_graphics_spirv(&ir)
+            .expect("TLD.B SPIR-V lowering");
+        assert_eq!(module.validate(), Ok(()));
+        let image_types = find_opcodes(module.words(), OP_TYPE_IMAGE);
+        assert_eq!(image_types.len(), 1);
+        assert_eq!(image_types[0][2], 1); // Dim=2D
+        assert_eq!(image_types[0][3], 0); // Depth=0
+        assert_eq!(image_types[0][4], 0); // Arrayed=0
+        assert_eq!(image_types[0][5], 0); // Multisampled=0
+        assert_eq!(image_types[0][6], 1); // Sampled image
+        let image_fetches = find_opcodes(module.words(), OP_IMAGE_FETCH);
+        assert_eq!(image_fetches.len(), 1);
+        assert_eq!(image_fetches[0][4], 2); // ImageOperands Lod
+        let decorations = find_opcodes(module.words(), OP_DECORATE);
+        assert!(decorations.iter().any(|decoration| {
+            decoration.len() == 3
+                && decoration[1] == DECORATION_DESCRIPTOR_SET
+                && decoration[2] == 0
+        }));
+        assert!(decorations.iter().any(|decoration| {
+            decoration.len() == 3
+                && decoration[1] == DECORATION_BINDING
+                && decoration[2] == 68
+        }));
+        validate_with_spirv_tools(&module, "gm20b-tld-b-fetch").unwrap();
+    }
+
+
 }
