@@ -8,7 +8,7 @@
 use std::alloc::{alloc, Layout};
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 1_395_864_371; // 1.3 GiB
 pub const DEFAULT_SOFT_LIMIT_PERCENT: u32 = 80;
@@ -405,6 +405,30 @@ impl VramManager {
             used_bytes: state.used_bytes,
             allocation_count: state.allocations.len() as u64,
         }
+    }
+}
+
+/// RAII budget owner for an externally allocated Vulkan resource.
+/// It keeps the shared accounting manager alive after the GPU memory manager
+/// is dropped, and releases the charge only when the resource owner is retired.
+pub(crate) struct VramChargeLease {
+    manager: Arc<VramManager>,
+    allocation_id: u64,
+}
+
+impl VramChargeLease {
+    pub(crate) fn new(manager: Arc<VramManager>, allocation_id: u64) -> Option<Self> {
+        (allocation_id != 0).then_some(Self { manager, allocation_id })
+    }
+}
+
+impl Drop for VramChargeLease {
+    fn drop(&mut self) {
+        let status = self.manager.forget(self.allocation_id);
+        debug_assert!(
+            status == STATUS_OK || status == STATUS_NOT_FOUND,
+            "external Vulkan backing charge could not be retired",
+        );
     }
 }
 
