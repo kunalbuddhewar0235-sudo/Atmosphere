@@ -195,6 +195,7 @@ pub enum GuestGpuMemoryMapError {
     StaleMemoryObject,
     StaleMappingIdentity,
     DeviceMappingBusy,
+    GpuSubmissionBusy,
     AddressSpace(GpuAddressSpaceError),
     GuestMemory(MemoryError),
 }
@@ -221,6 +222,8 @@ struct GuestGpuMemoryObject {
 /// monotonically increasing generation to reject stale mappings.
 struct GuestGpuDeviceMappingPins {
     guest_mapping_id: u64,
+    guest_address: u64,
+    byte_len: usize,
     physical_pages: Vec<PhysicalPageReferenceLease>,
 }
 
@@ -229,6 +232,9 @@ pub struct GuestGpuMemoryMap {
     objects: HashMap<u32, GuestGpuMemoryObject>,
     /// DeviceMapping references and GuestMemory unmap guards per GPU VA.
     mapping_pins: HashMap<u64, GuestGpuDeviceMappingPins>,
+    /// GPU-submission references survive NVGPU unmap until the matching
+    /// Vulkan frame fence is known to have completed.
+    submission_pins: HashMap<u64, Vec<PhysicalPageReferenceLease>>,
     next_generation: u64,
 }
 
@@ -244,6 +250,7 @@ impl GuestGpuMemoryMap {
             address_space: TegraGpuAddressSpace::new(),
             objects: HashMap::new(),
             mapping_pins: HashMap::new(),
+            submission_pins: HashMap::new(),
             next_generation: 1,
         }
     }
@@ -475,9 +482,61 @@ impl GuestGpuMemoryMap {
         }
         self.mapping_pins.insert(gpu_va, GuestGpuDeviceMappingPins {
             guest_mapping_id,
+            guest_address,
+            byte_len: size,
             physical_pages,
         });
         Ok(())
+    }
+
+    /// Retain every committed PFN reachable through a currently mapped
+    /// NvGPU resource for one queued submission. Capturing all active mappings
+    /// is conservative: it prevents unmap/release races even before the draw
+    /// decoder exposes exact per-command resource read/write ranges.
+    ///
+    /// Reserve and acquire references into a private vector first. The map is
+    /// changed only after every reference has been acquired successfully.
+    pub fn retain_gpu_submission(
+        &mut self,
+        submission_id: u64,
+        guest_memory: &GuestMemory,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        if submission_id == 0 || self.submission_pins.contains_key(&submission_id) {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        self.submission_pins.try_reserve(1)
+            .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
+        let mut retained = Vec::new();
+        for mapping in self.mapping_pins.values() {
+            let mut pages = guest_memory.retain_physical_range(
+                mapping.guest_address,
+                mapping.byte_len,
+                crate::horizon_physical_memory::PhysicalReferenceKind::GpuSubmission,
+            )?;
+            retained.try_reserve(pages.len())
+                .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
+            retained.append(&mut pages);
+        }
+        self.submission_pins.insert(submission_id, retained);
+        Ok(())
+    }
+
+    /// Release the submission's physical-page references after its Vulkan
+    /// fence has signaled, or after confirmed device-idle recovery for an
+    /// abandoned submission. Missing IDs are treated as already retired.
+    pub fn retire_gpu_submission(&mut self, submission_id: u64) -> bool {
+        self.submission_pins.remove(&submission_id).is_some()
+    }
+
+    /// Emergency retirement is legal only after vkDeviceWaitIdle succeeds.
+    /// It exists for explicit Android device-teardown recovery, never for a
+    /// failed fence wait or an ordinary NvGPU unmap.
+    pub fn retire_all_gpu_submissions_after_device_idle(&mut self) {
+        self.submission_pins.clear();
+    }
+
+    pub fn pending_gpu_submission_count(&self) -> usize {
+        self.submission_pins.len()
     }
 
     pub fn unmap_buffer(&mut self, gpu_va: u64) -> Result<(), GuestGpuMemoryMapError> {
@@ -724,6 +783,9 @@ impl GuestGpuMemoryMap {
         &mut self,
         guest_memory: &mut GuestMemory,
     ) -> Result<(), GuestGpuMemoryMapError> {
+        if !self.submission_pins.is_empty() {
+            return Err(GuestGpuMemoryMapError::GpuSubmissionBusy);
+        }
         while let Some(gpu_va) = self.mapping_pins.keys().next().copied() {
             self.unmap_buffer_with_memory(guest_memory, gpu_va)?;
         }
@@ -736,6 +798,7 @@ impl GuestGpuMemoryMap {
     /// Process teardown must use clear_with_memory() instead.
     pub fn clear(&mut self) {
         debug_assert!(self.mapping_pins.is_empty());
+        debug_assert!(self.submission_pins.is_empty());
         self.address_space.clear();
         self.objects.clear();
     }
