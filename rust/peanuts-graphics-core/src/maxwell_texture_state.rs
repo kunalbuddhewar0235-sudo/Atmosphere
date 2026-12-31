@@ -485,6 +485,51 @@ fn format_info(code: u8, numeric_type: u8, srgb: bool) -> Result<TextureFormatIn
     })
 }
 
+/// Compute padded GOB storage for a single-layer 2D surface mip chain.
+/// This model supports one GOB per horizontal block and no 3D GOB depth.
+fn block_linear_storage_sizes(
+    width: u32,
+    height: u32,
+    format: TextureFormatInfo,
+    block_height_log2: u8,
+    max_mip_level: u8,
+) -> Result<(u64, u64), TexturePoolError> {
+    if block_height_log2 > 5 || usize::from(max_mip_level) >= MAX_TEXTURE_MIP_LEVELS {
+        return Err(TexturePoolError::UnsupportedBlockGeometry);
+    }
+    let base_block_height = 1u64 << block_height_log2;
+    let mut total = 0u64;
+    let mut level_zero = 0u64;
+    for level in 0..=max_mip_level {
+        let mip_width = (width >> level).max(1);
+        let mip_height = (height >> level).max(1);
+        let blocks_x = div_ceil(u64::from(mip_width), u64::from(format.block_width));
+        let blocks_y = div_ceil(u64::from(mip_height), u64::from(format.block_height));
+        let row_bytes = blocks_x.checked_mul(u64::from(format.bytes_per_block))
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        let gobs_wide = div_ceil(row_bytes, TEGRA_GOB_WIDTH_BYTES);
+        let mut block_height = base_block_height;
+        while block_height > 1
+            && blocks_y <= (block_height / 2) * TEGRA_GOB_HEIGHT_BYTES
+        {
+            block_height /= 2;
+        }
+        let block_rows = block_height.checked_mul(TEGRA_GOB_HEIGHT_BYTES)
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        let level_size = gobs_wide
+            .checked_mul(div_ceil(blocks_y, block_rows))
+            .and_then(|count| count.checked_mul(TEGRA_GOB_BYTES))
+            .and_then(|bytes| bytes.checked_mul(block_height))
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        if level == 0 { level_zero = level_size; }
+        total = total.checked_add(level_size).ok_or(TexturePoolError::AddressOverflow)?;
+    }
+    if total == 0 || total > MAX_TEXTURE_UPLOAD_BYTES {
+        return Err(TexturePoolError::TexturePayloadTooLarge);
+    }
+    Ok((level_zero, total))
+}
+
 pub fn decode_texture_header(raw: RawTextureDescriptor) -> Result<MaxwellTextureHeader, TexturePoolError> {
     let words = raw.words;
     let format_code = (words[0] & 0x7f) as u8;
@@ -535,18 +580,26 @@ pub fn decode_texture_header(raw: RawTextureDescriptor) -> Result<MaxwellTexture
         return Err(TexturePoolError::InvalidMipView);
     }
     let format = format_info(format_code, numeric_type, srgb)?;
-    let level_depth = if texture_type == MaxwellTextureType::ThreeD {
-        depth_or_layers
-    } else {
-        1
-    };
-    let level_zero_byte_len = format.level_zero_byte_len(width, height, level_depth)?;
+    let level_zero_byte_len = format.level_zero_byte_len(width, height, 1)?;
+    let (level_zero_storage_byte_len, storage_byte_len) = block_linear_storage_sizes(
+        width, height, format, gob_height_log2, max_mip_level,
+    )?;
+    if texture_type != MaxwellTextureType::TwoD
+        && texture_type != MaxwellTextureType::TwoDNoMipmap
+    {
+        return Err(TexturePoolError::UnsupportedTextureLayout);
+    }
+    if depth_or_layers != 1 || gob_width_log2 != 0
+        || gob_depth_log2 != 0 || tile_width_in_gobs_log2 != 0
+    {
+        return Err(TexturePoolError::UnsupportedTextureLayout);
+    }
     Ok(MaxwellTextureHeader {
         format_code, format, numeric_type, component_swizzle, data_address,
         texture_type, width, height, depth_or_layers, max_mip_level,
         view_min_mip_level, view_max_mip_level, normalized_coordinates, srgb,
         gob_width_log2, gob_height_log2, gob_depth_log2, tile_width_in_gobs_log2,
-        depth_texture, level_zero_byte_len,
+        depth_texture, level_zero_byte_len, level_zero_storage_byte_len, storage_byte_len,
     })
 }
 
@@ -645,7 +698,7 @@ pub fn resolve_texture_sampler<R: GuestGpuMemoryReader>(
     let sampler = decode_texture_sampler(raw_sampler)?;
     let (image_identity, image_revision) = reader.identity_and_revision(
         image_header.data_address,
-        usize::try_from(image_header.level_zero_byte_len)
+        usize::try_from(image_header.storage_byte_len)
             .map_err(|_| TexturePoolError::AddressOverflow)?,
     ).map_err(|_| TexturePoolError::GuestAddressOutOfRange)?;
     Ok(ResolvedMaxwellTextureBinding {
@@ -655,7 +708,7 @@ pub fn resolve_texture_sampler<R: GuestGpuMemoryReader>(
             identity: image_identity,
             content_revision: image_revision,
             guest_address: image_header.data_address,
-            byte_len: image_header.level_zero_byte_len,
+            byte_len: image_header.storage_byte_len,
         },
     })
 }
