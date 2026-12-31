@@ -38,6 +38,7 @@ use crate::maxwell_pushbuffer::{PACKET_IMMEDIATE, PACKET_INCREMENTING};
 use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
+use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
 use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription, MaxwellVulkanVertexAttribute,
     MaxwellVulkanVertexBinding,
@@ -45,7 +46,7 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Hard upper bound for transient vertex/index staging per draw batch (16 MiB)
@@ -240,6 +241,9 @@ pub struct VulkanDrawCommandPlan {
 pub struct StagedGraphicsDraw {
     pub plan: VulkanDrawCommandPlan,
     pub upload_offset: u64,
+    /// Exact B197 texture/sampler pool state captured when this draw trigger
+    /// was decoded. It must not be replaced by a later pushbuffer's state.
+    pub render_state_snapshot: MaxwellRenderStateSnapshot,
     /// Exact guest shader pair captured for this draw. None is reserved for
     /// explicit bootstrap/bring-up draws with no guest shaders attached.
     pub guest_shaders: Option<Arc<CompiledGuestGraphicsShaderPair>>,
@@ -729,6 +733,7 @@ pub enum Gm20bShaderCompileError {
     Linkage(Gm20bDecodeError),
     VertexSpirv(SpirvEmitError),
     FragmentSpirv(SpirvEmitError),
+    UnsupportedTextureBinding,
     AllocationFailure,
 }
 
@@ -737,6 +742,7 @@ pub enum Gm20bShaderCompileError {
 pub struct GuestTextureDescriptorBinding {
     pub stage: ShaderStage,
     pub texture_index: u32,
+    pub sampler_index: u32,
     pub descriptor_binding: u32,
 }
 
@@ -814,6 +820,16 @@ impl CompiledGuestGraphicsShaderPair {
             ShaderStage::Fragment,
             &mut texture_bindings,
         )?;
+        // Fail closed when the same TIC is paired with different TSC entries
+        // between stages; this bounded translator has one image-owner binding.
+        for (index, binding) in texture_bindings.iter().enumerate() {
+            if texture_bindings[..index].iter().any(|prior| {
+                prior.texture_index == binding.texture_index
+                    && prior.sampler_index != binding.sampler_index
+            }) {
+                return Err(Gm20bShaderCompileError::UnsupportedTextureBinding);
+            }
+        }
 
         Ok(Self {
             vertex_spirv,
@@ -833,10 +849,18 @@ fn collect_guest_texture_bindings(
     stage: ShaderStage,
     output: &mut Vec<GuestTextureDescriptorBinding>,
 ) -> Result<(), Gm20bShaderCompileError> {
-    let mut indices = BTreeSet::new();
+    let mut indices = BTreeMap::<u32, u32>::new();
     for op in &ir.ops {
-        if let Gm20bGraphicsOp::TextureFetch2DLevelZero { texture_index, .. } = op {
-            indices.insert(*texture_index);
+        if let Gm20bGraphicsOp::TextureFetch2DLevelZero {
+            texture_index, sampler_index, ..
+        } = op {
+            if let Some(previous) = indices.insert(*texture_index, *sampler_index) {
+                // The current SPIR-V subset emits one image binding per TIC.
+                // It does not model multiple TSCs aliasing one TIC.
+                if previous != *sampler_index {
+                    return Err(Gm20bShaderCompileError::UnsupportedTextureBinding);
+                }
+            }
         }
     }
     if indices.len() > MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE {
@@ -848,12 +872,13 @@ fn collect_guest_texture_bindings(
             + MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE as u32,
         _ => return Err(Gm20bShaderCompileError::AllocationFailure),
     };
-    for (slot, texture_index) in indices.into_iter().enumerate() {
+    for (slot, (texture_index, sampler_index)) in indices.into_iter().enumerate() {
         let descriptor_binding = stage_base.checked_add(slot as u32)
             .ok_or(Gm20bShaderCompileError::AllocationFailure)?;
         output.push(GuestTextureDescriptorBinding {
             stage,
             texture_index,
+            sampler_index,
             descriptor_binding,
         });
     }
@@ -1187,6 +1212,7 @@ impl MaxwellBringupTriangleFixture {
         draws.push(StagedGraphicsDraw {
             plan,
             upload_offset: 0,
+            render_state_snapshot: events[0].render_state,
             guest_shaders: None,
         });
         Ok(StagedGraphicsDrawBatch { draws, staging_bytes })
@@ -2275,6 +2301,7 @@ impl VulkanGraphicsDrawExecutor {
         default_guest_shaders: Option<&CompiledGuestGraphicsShaderPair>,
         native_buffers: Option<&[NativeGpuBufferBinding]>,
         native_textures: Option<&'a [NativeGuestTextureBinding<'a>]>,
+        native_textures_per_draw: Option<&'a [Vec<NativeGuestTextureBinding<'a>>]>,
     ) -> Result<Vec<&'a dyn GuestTextureImageOwner>, VulkanGraphicsExecutorError> {
         // In normal builds, reject shaderless batches before uploading buffers or
         // recording viewport/scissor state. The bootstrap path exists only for
@@ -2298,6 +2325,9 @@ impl VulkanGraphicsDrawExecutor {
             && batch.draws.iter().any(|draw| draw.guest_shaders.is_none())
         {
             return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
+        }
+        if native_textures_per_draw.is_some_and(|groups| groups.len() != batch.draws.len()) {
+            return Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding);
         }
         // Production guest draws must use the exact native buffers resolved
         // from the guest allocation manager. The shared staging buffer remains
@@ -2332,8 +2362,13 @@ impl VulkanGraphicsDrawExecutor {
         }
 
         let staging_handle = self.upload_buffer.buffer;
-        for draw in &batch.draws {
+        for (draw_index, draw) in batch.draws.iter().enumerate() {
             let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
+            let draw_native_textures = if let Some(groups) = native_textures_per_draw {
+                Some(groups[draw_index].as_slice())
+            } else {
+                native_textures
+            };
             let (vertex_module, vertex_digest, fragment_module, fragment_digest) =
                 if let Some(pair) = guest_pair {
                     validate_draw_inputs_for_guest_shaders(&draw.plan, pair)?;
@@ -2387,7 +2422,7 @@ impl VulkanGraphicsDrawExecutor {
                     pair,
                     &draw.plan,
                     native_buffers,
-                    native_textures,
+                    draw_native_textures,
                     &mut retained_texture_owners,
                 )?;
             } else if !draw.plan.constant_buffer_uploads.is_empty() {
@@ -2488,6 +2523,7 @@ impl VulkanGraphicsDrawExecutor {
             None,
             None,
             None,
+            None,
         ).map(|_| ())
     }
 
@@ -2518,6 +2554,7 @@ impl VulkanGraphicsDrawExecutor {
             Some(guest_shaders),
             None,
             None,
+            None,
         ).map(|_| ())
     }
 
@@ -2544,6 +2581,7 @@ impl VulkanGraphicsDrawExecutor {
             batch,
             None,
             Some(native_buffers),
+            None,
             None,
         ).map(|_| ())
     }
@@ -2574,6 +2612,39 @@ impl VulkanGraphicsDrawExecutor {
             None,
             Some(native_buffers),
             Some(native_textures),
+            None,
+        )?;
+        Ok(RecordedGuestTextureLeases { owners })
+    }
+
+    /// Records a production guest draw with a separate texture-owner set for
+    /// each staged draw. Draw-local texture state is captured from that draw's
+    /// B197 snapshot; this prevents one draw's TIC bindings leaking into another.
+    pub fn record_draws_with_native_texture_groups<'a>(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        native_buffers: &[NativeGpuBufferBinding],
+        native_textures_per_draw: &'a [Vec<NativeGuestTextureBinding<'a>>],
+    ) -> Result<RecordedGuestTextureLeases<'a>, VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0
+            || native_textures_per_draw.len() != batch.draws.len()
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        let owners = self.record_draws_inner(
+            command_buffer,
+            color_format,
+            render_pass,
+            extent,
+            batch,
+            None,
+            Some(native_buffers),
+            None,
+            Some(native_textures_per_draw),
         )?;
         Ok(RecordedGuestTextureLeases { owners })
     }
@@ -2708,6 +2779,7 @@ mod tests {
             texture_bindings: vec![GuestTextureDescriptorBinding {
                 stage: ShaderStage::Fragment,
                 texture_index: 7,
+                sampler_index: 9,
                 descriptor_binding: 68,
             }],
         }
