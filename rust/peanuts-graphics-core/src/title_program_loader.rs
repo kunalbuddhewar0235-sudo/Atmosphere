@@ -28,7 +28,7 @@ use crate::{
         load_nso_entry_with_mod0_from_verified_nca_pfs0,
         NsoTitleLoadError,
     },
-    package::pfs0::Pfs0Archive,
+    package::{pfs0::Pfs0Archive, xci::XciInspection},
 };
 
 #[cfg(test)]
@@ -124,6 +124,28 @@ fn verify_program_nca<'source>(
             package,
             &program_record.content_id,
         )
+        .map_err(ProgramNsoLoadError::ContentHash)
+}
+
+fn verify_program_nca_from_xci(
+    package: &XciInspection<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    program_id_offset: u8,
+) -> Result<CnmtHashMatchedNcaEntry<'_>, ProgramNsoLoadError> {
+    let program_record = select_program_record(cnmt, program_id_offset)?;
+    let catalog_entry = catalog
+        .find_content(&program_record.content_id)
+        .ok_or(ProgramNsoLoadError::PackageCatalogMissingRecord)?;
+    if catalog_entry.record_index >= cnmt.content_records().len()
+        || cnmt.content_records()[catalog_entry.record_index] != *program_record
+        || catalog_entry.size != program_record.size
+        || catalog_entry.expected_hash != program_record.hash
+    {
+        return Err(ProgramNsoLoadError::PackageCatalogRecordMismatch);
+    }
+    catalog
+        .verify_xci_nca_content_hash_default(package, &program_record.content_id)
         .map_err(ProgramNsoLoadError::ContentHash)
 }
 
@@ -446,6 +468,81 @@ pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
         memory,
         module_base,
     )
+}
+
+/// Production XCI secure-partition Program NCA -> authenticated NPDM -> NSO
+/// loader. The secure entry must match the digest-verified CNMT content record,
+/// its full payload hash, NCA Sign1, section integrity, NPDM ACID and NCA Sign2
+/// before MOD0/NSO mapping can mutate guest memory.
+#[allow(clippy::too_many_arguments)]
+pub fn load_program_nso_with_authenticated_npdm_from_verified_xci_title(
+    package: &XciInspection<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+    filesystem_index: usize,
+    npdm_entry_name: &str,
+    nso_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
+    let matched = verify_program_nca_from_xci(package, cnmt, catalog, program_id_offset)
+        .map_err(AuthenticatedProgramNsoLoadError::Program)?;
+
+    let mut load_from_verified_data = |
+        verified_data: &crate::nca_fs_header::NcaVerifiedDataSource<'_>,
+        nca_header: crate::nca_main_header::NcaMainHeaderMetadataFfi,
+        decrypted_main_header: &[u8],
+    | {
+        if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+            return Err(AuthenticatedProgramNsoLoadError::NcaContentTypeMismatch);
+        }
+        let npdm = load_authenticated_npdm_from_verified_exefs(
+            verified_data,
+            nca_header.program_id,
+            npdm_entry_name,
+        )
+        .map_err(AuthenticatedProgramNsoLoadError::Npdm)?;
+        crate::nca_header_signature::verify_nca_header_sign2_for_authenticated_header(
+            decrypted_main_header,
+            &npdm,
+        )
+        .map_err(AuthenticatedProgramNsoLoadError::NcaHeaderSign2)?;
+        let loaded = load_nso_entry_with_mod0_from_verified_nca_pfs0(
+            verified_data,
+            nso_entry_name,
+            memory,
+            module_base,
+        )
+        .map_err(AuthenticatedProgramNsoLoadError::Nso)?;
+        Ok(LoadedAuthenticatedProgramNso {
+            module: loaded.module,
+            npdm,
+        })
+    };
+
+    match title_keys_contents {
+        Some(title_keys) => with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header(
+            &matched,
+            prod_keys_contents,
+            title_keys,
+            filesystem_index,
+            |verified_data, header, _, decrypted_header| {
+                load_from_verified_data(verified_data, header, decrypted_header)
+            },
+        ),
+        None => with_authenticated_nca_filesystem_with_decrypted_header(
+            &matched,
+            prod_keys_contents,
+            filesystem_index,
+            |verified_data, header, _, decrypted_header| {
+                load_from_verified_data(verified_data, header, decrypted_header)
+            },
+        ),
+    }
+    .map_err(AuthenticatedProgramNsoLoadError::NcaFilesystem)
 }
 
 pub fn abi_self_check() -> bool {
