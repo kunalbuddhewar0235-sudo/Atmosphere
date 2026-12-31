@@ -6,7 +6,7 @@
 //! provides the lifecycle contract and deterministic tests; it does not itself
 //! instantiate VkDeviceMemory/VkBuffer or claim a live Android Vulkan adapter.
 
-use crate::memory::{VramManager, DEFAULT_SOFT_LIMIT_PERCENT};
+use crate::memory::{VramChargeLease, VramManager, DEFAULT_SOFT_LIMIT_PERCENT};
 use crate::parallel_runtime_contracts::{GpuAllocationIdentity, PreparedGpuSubmission, ResourceAccess};
 use crate::resource_registry::{ResourceRegistry, PIN_KIND_GPU_MAPPING, PIN_KIND_IN_FLIGHT};
 use crate::submission_tracker::SubmissionTracker;
@@ -14,7 +14,7 @@ use crate::tegra_gpu_address_space::{GpuAddressSpaceError, TegraGpuAddressSpace}
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const GPU_MEMORY_RESOURCE_KIND: u32 = 1;
 pub const MAX_GPU_MEMORY_ALLOCATIONS: usize = 65_536;
@@ -192,7 +192,7 @@ pub struct TegraGpuMemoryManager<B: GpuMemoryBackend> {
     address_space: TegraGpuAddressSpace,
     resource_registry: ResourceRegistry,
     submission_tracker: SubmissionTracker,
-    vram: VramManager,
+    vram: Arc<VramManager>,
     page_size: u32,
     pool_reserve_bytes: u64,
     total_budget_bytes: AtomicU64,
@@ -221,7 +221,7 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             address_space,
             resource_registry: ResourceRegistry::new(),
             submission_tracker: SubmissionTracker::new(),
-            vram: VramManager::new(live_budget_bytes, DEFAULT_SOFT_LIMIT_PERCENT)?,
+            vram: Arc::new(VramManager::new(live_budget_bytes, DEFAULT_SOFT_LIMIT_PERCENT)?),
             page_size,
             pool_reserve_bytes,
             total_budget_bytes: AtomicU64::new(total_budget_bytes),
@@ -242,7 +242,7 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             address_space,
             resource_registry: ResourceRegistry::new(),
             submission_tracker: SubmissionTracker::new(),
-            vram: VramManager::new(budget_bytes, DEFAULT_SOFT_LIMIT_PERCENT)?,
+            vram: Arc::new(VramManager::new(budget_bytes, DEFAULT_SOFT_LIMIT_PERCENT)?),
             page_size,
             pool_reserve_bytes: 0,
             total_budget_bytes: AtomicU64::new(budget_bytes),
@@ -971,6 +971,18 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             return Err(GpuMemoryError::VramAccounting(status));
         }
         Ok(accounting_id)
+    }
+
+    /// Create an owned charge for a Vulkan object whose lifetime may extend
+    /// beyond this manager borrow (for example a cached texture image). The
+    /// charge retains the accounting ledger and returns the budget when dropped.
+    pub(crate) fn charge_external_backing_lease(
+        &self,
+        bytes: u64,
+    ) -> Result<VramChargeLease, GpuMemoryError<B::Error>> {
+        let accounting_id = self.charge_external_backing(bytes)?;
+        VramChargeLease::new(Arc::clone(&self.vram), accounting_id)
+            .ok_or(GpuMemoryError::AccountingIdExhausted)
     }
 
     /// Release the budget charge after the external Vulkan allocation is
