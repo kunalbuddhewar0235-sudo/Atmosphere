@@ -3373,6 +3373,97 @@ mod tests {
     }
 
     #[test]
+    fn lz4_cold_page_compression_moves_quota_and_reads_restore_exact_contents() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB,
+        };
+        let plan = GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_DEFAULT_BYTES).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let mut memory = GuestMemory::new_with_pools((PAGE_SIZE * 2) as u64, pools.clone()).unwrap();
+        let source = [0x5Au8; PAGE_SIZE];
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, Some(&source)).unwrap();
+
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
+        let report = memory.compress_cold_backing_pages(1, PageCompressionTier::FastLz4).unwrap();
+        assert_eq!(report.compressed_pages, 1);
+        assert_eq!(report.released_application_bytes, PAGE_SIZE as u64);
+        assert!(report.consumed_compressed_bytes > 0);
+        assert_eq!(memory.compressed_page_count(), 1);
+        assert_eq!(memory.resident_backing_bytes(), 0);
+        assert_eq!(
+            pools.snapshot().system_mod_asset_used_bytes,
+            report.consumed_compressed_bytes,
+        );
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+
+        let mut restored = [0u8; PAGE_SIZE];
+        memory.read(0x1000, &mut restored).unwrap();
+        assert_eq!(restored, source);
+        assert_eq!(memory.compressed_page_count(), 0);
+        assert_eq!(memory.compressed_backing_bytes(), 0);
+        assert_eq!(pools.snapshot().system_mod_asset_used_bytes, 0);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn zstandard_deep_cold_page_compression_restores_on_guest_write() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB,
+        };
+        let plan = GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_DEFAULT_BYTES).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let mut memory = GuestMemory::new_with_pools((PAGE_SIZE * 2) as u64, pools.clone()).unwrap();
+        let source = [0xC3u8; PAGE_SIZE];
+        memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, Some(&source)).unwrap();
+
+        let report = memory.compress_cold_backing_pages(
+            1,
+            PageCompressionTier::DeepZstandard,
+        ).unwrap();
+        assert_eq!(report.compressed_pages, 1);
+        assert_eq!(memory.compressed_page_count(), 1);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+        assert_eq!(
+            pools.snapshot().system_mod_asset_used_bytes,
+            report.consumed_compressed_bytes,
+        );
+
+        memory.write(0x3000, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+        let mut restored = [0u8; PAGE_SIZE];
+        memory.read(0x3000, &mut restored).unwrap();
+        assert_eq!(&restored[..4], &[0x11, 0x22, 0x33, 0x44]);
+        assert!(restored[4..].iter().all(|byte| *byte == 0xC3));
+        assert_eq!(memory.compressed_page_count(), 0);
+        assert_eq!(pools.snapshot().system_mod_asset_used_bytes, 0);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn compressed_backing_respects_system_heap_limit_without_releasing_application_pages() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB,
+        };
+        let plan = GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_DEFAULT_BYTES).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let mut memory = GuestMemory::new_with_pools((PAGE_SIZE * 2) as u64, pools.clone()).unwrap();
+        let source = [0x7Bu8; PAGE_SIZE];
+        memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, Some(&source)).unwrap();
+
+        let ceiling = plan.system_mod_asset_heap_bytes;
+        let blocker = pools.allocate_system_mod_asset_buffer(ceiling).unwrap();
+        let report = memory.compress_cold_backing_pages(1, PageCompressionTier::FastLz4).unwrap();
+        assert_eq!(report.compressed_pages, 0);
+        assert_eq!(report.skipped_incompressible_pages, 0);
+        assert_eq!(memory.compressed_page_count(), 0);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
+        drop(blocker);
+
+        let report = memory.compress_cold_backing_pages(1, PageCompressionTier::FastLz4).unwrap();
+        assert_eq!(report.compressed_pages, 1);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
     fn zero_page_uses_one_fallible_host_allocation() {
         assert_eq!(
             GuestMemory::zero_page_with(|_layout| core::ptr::null_mut()).err(),
