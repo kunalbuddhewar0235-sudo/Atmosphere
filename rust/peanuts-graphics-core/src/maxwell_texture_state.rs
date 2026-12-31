@@ -1,0 +1,764 @@
+//! B197 texture-header (TIC) and texture-sampler (TSC) pool resolution.
+//!
+//! Captured draw-time pool state is validated here before descriptor memory is
+//! read. This module decodes the public Maxwell B197 block-linear header and
+//! sampler formats. Unsupported layouts, formats and sampler modes fail closed.
+
+use ash::vk;
+use crate::maxwell_render_state::{MaxwellRenderStateSnapshot, RawTextureDescriptorPoolState};
+use crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
+
+pub const B197_TEXTURE_DESCRIPTOR_BYTES: u64 = 32;
+pub const MAX_B197_TEXTURE_POOL_INDEX: u32 = (1 << 22) - 1;
+pub const MAX_B197_SAMPLER_POOL_INDEX: u32 = (1 << 20) - 1;
+pub const MAX_GUEST_GPU_VA: u64 = (1u64 << 40) - 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TexturePoolKind { Header, Sampler }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TexturePoolError {
+    MissingPoolRegister,
+    InvalidUpperAddress,
+    InvalidPoolIndex,
+    PoolIndexOutOfRange,
+    AddressOverflow,
+    GuestAddressOutOfRange,
+    MisalignedPoolBase,
+    GuestMemoryChanged,
+    InvalidTextureHeaderVersion(u8),
+    UnsupportedTextureType(u8),
+    UnsupportedTextureFormat(u8),
+    UnsupportedNumericType(u8),
+    UnsupportedBlockGeometry,
+    UnsupportedMultisampleMode(u8),
+    InvalidTextureDimensions,
+    InvalidTextureAddress,
+    InvalidMipView,
+    UnsupportedSamplerAddressMode(u8),
+    UnsupportedSamplerFilter(u8),
+    UnsupportedSamplerMipFilter(u8),
+    UnsupportedSamplerReduction(u8),
+    InvalidSamplerLodRange,
+    InvalidSamplerBorderColor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextureDescriptorPool {
+    pub base_address: u64,
+    /// B197 C register is an inclusive maximum descriptor index.
+    pub maximum_index: u32,
+    pub entry_bytes: u64,
+}
+
+impl TextureDescriptorPool {
+    pub fn from_raw(
+        raw: RawTextureDescriptorPoolState,
+        kind: TexturePoolKind,
+    ) -> Result<Self, TexturePoolError> {
+        if raw.address_upper.valid == 0
+            || raw.address_lower.valid == 0
+            || raw.maximum_index.valid == 0
+        {
+            return Err(TexturePoolError::MissingPoolRegister);
+        }
+        if raw.address_upper.raw & !0xff != 0 {
+            return Err(TexturePoolError::InvalidUpperAddress);
+        }
+        let base_address =
+            (u64::from(raw.address_upper.raw & 0xff) << 32)
+                | u64::from(raw.address_lower.raw);
+        if base_address == 0 || base_address > MAX_GUEST_GPU_VA {
+            return Err(TexturePoolError::GuestAddressOutOfRange);
+        }
+        if base_address % B197_TEXTURE_DESCRIPTOR_BYTES != 0 {
+            return Err(TexturePoolError::MisalignedPoolBase);
+        }
+        let maximum_index = raw.maximum_index.raw;
+        let maximum_allowed = match kind {
+            TexturePoolKind::Header => MAX_B197_TEXTURE_POOL_INDEX,
+            TexturePoolKind::Sampler => MAX_B197_SAMPLER_POOL_INDEX,
+        };
+        if maximum_index > maximum_allowed {
+            return Err(TexturePoolError::InvalidPoolIndex);
+        }
+        Ok(Self {
+            base_address,
+            maximum_index,
+            entry_bytes: B197_TEXTURE_DESCRIPTOR_BYTES,
+        })
+    }
+
+    pub fn entry_address(self, index: u32) -> Result<u64, TexturePoolError> {
+        if index > self.maximum_index {
+            return Err(TexturePoolError::PoolIndexOutOfRange);
+        }
+        let offset = u64::from(index)
+            .checked_mul(self.entry_bytes)
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        let address = self.base_address
+            .checked_add(offset)
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        let end = address.checked_add(self.entry_bytes)
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        if address > MAX_GUEST_GPU_VA || end > MAX_GUEST_GPU_VA + 1 {
+            return Err(TexturePoolError::GuestAddressOutOfRange);
+        }
+        Ok(address)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaxwellTextureType {
+    OneD, TwoD, ThreeD, Cube, OneDArray, TwoDArray, TwoDNoMipmap, CubeArray,
+}
+
+impl MaxwellTextureType {
+    fn from_raw(raw: u8) -> Result<Self, TexturePoolError> {
+        match raw {
+            0 => Ok(Self::OneD),
+            1 => Ok(Self::TwoD),
+            2 => Ok(Self::ThreeD),
+            3 => Ok(Self::Cube),
+            4 => Ok(Self::OneDArray),
+            5 => Ok(Self::TwoDArray),
+            7 => Ok(Self::TwoDNoMipmap),
+            8 => Ok(Self::CubeArray),
+            other => Err(TexturePoolError::UnsupportedTextureType(other)),
+        }
+    }
+
+    pub const fn vk_view_type(self) -> vk::ImageViewType {
+        match self {
+            Self::OneD => vk::ImageViewType::TYPE_1D,
+            Self::TwoD | Self::TwoDNoMipmap => vk::ImageViewType::TYPE_2D,
+            Self::ThreeD => vk::ImageViewType::TYPE_3D,
+            Self::Cube => vk::ImageViewType::CUBE,
+            Self::OneDArray => vk::ImageViewType::TYPE_1D_ARRAY,
+            Self::TwoDArray => vk::ImageViewType::TYPE_2D_ARRAY,
+            Self::CubeArray => vk::ImageViewType::CUBE_ARRAY,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextureFormatInfo {
+    pub vk_format: vk::Format,
+    pub block_width: u8,
+    pub block_height: u8,
+    pub bytes_per_block: u8,
+    pub depth_stencil: bool,
+}
+
+impl TextureFormatInfo {
+    pub fn level_zero_byte_len(
+        self,
+        width: u32,
+        height: u32,
+        depth: u32,
+    ) -> Result<u64, TexturePoolError> {
+        if width == 0 || height == 0 || depth == 0 {
+            return Err(TexturePoolError::InvalidTextureDimensions);
+        }
+        let blocks_x = div_ceil(u64::from(width), u64::from(self.block_width));
+        let blocks_y = div_ceil(u64::from(height), u64::from(self.block_height));
+        blocks_x
+            .checked_mul(blocks_y)
+            .and_then(|blocks| blocks.checked_mul(u64::from(self.bytes_per_block)))
+            .and_then(|bytes| bytes.checked_mul(u64::from(depth)))
+            .ok_or(TexturePoolError::AddressOverflow)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaxwellTextureHeader {
+    pub format_code: u8,
+    pub format: TextureFormatInfo,
+    pub numeric_type: u8,
+    pub component_swizzle: [u8; 4],
+    pub data_address: u64,
+    pub texture_type: MaxwellTextureType,
+    pub width: u32,
+    pub height: u32,
+    pub depth_or_layers: u32,
+    pub max_mip_level: u8,
+    pub view_min_mip_level: u8,
+    pub view_max_mip_level: u8,
+    pub normalized_coordinates: bool,
+    pub srgb: bool,
+    pub gob_width_log2: u8,
+    pub gob_height_log2: u8,
+    pub gob_depth_log2: u8,
+    pub tile_width_in_gobs_log2: u8,
+    pub depth_texture: bool,
+    pub level_zero_byte_len: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaxwellTextureAddressMode { Repeat, MirroredRepeat, ClampToEdge, ClampToBorder }
+
+impl MaxwellTextureAddressMode {
+    fn from_raw(value: u8) -> Result<Self, TexturePoolError> {
+        match value {
+            0 => Ok(Self::Repeat),
+            1 => Ok(Self::MirroredRepeat),
+            2 | 4 => Ok(Self::ClampToEdge),
+            3 => Ok(Self::ClampToBorder),
+            other => Err(TexturePoolError::UnsupportedSamplerAddressMode(other)),
+        }
+    }
+
+    pub const fn vk(self) -> vk::SamplerAddressMode {
+        match self {
+            Self::Repeat => vk::SamplerAddressMode::REPEAT,
+            Self::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
+            Self::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            Self::ClampToBorder => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaxwellTextureSampler {
+    pub address_u: MaxwellTextureAddressMode,
+    pub address_v: MaxwellTextureAddressMode,
+    pub address_w: MaxwellTextureAddressMode,
+    pub mag_filter: vk::Filter,
+    pub min_filter: vk::Filter,
+    pub mipmap_mode: vk::SamplerMipmapMode,
+    pub compare_enable: bool,
+    pub compare_op: vk::CompareOp,
+    pub anisotropy: f32,
+    pub lod_bias: f32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub border_color: [f32; 4],
+}
+
+impl MaxwellTextureSampler {
+    /// Vulkan core only exposes three standard float border colors. A custom
+    /// guest color requires VK_EXT_custom_border_color and is rejected here.
+    pub fn to_vk_create_info(self) -> Option<vk::SamplerCreateInfo<'static>> {
+        let border = if self.border_color == [0.0, 0.0, 0.0, 0.0] {
+            vk::BorderColor::FLOAT_TRANSPARENT_BLACK
+        } else if self.border_color == [0.0, 0.0, 0.0, 1.0] {
+            vk::BorderColor::FLOAT_OPAQUE_BLACK
+        } else if self.border_color == [1.0, 1.0, 1.0, 1.0] {
+            vk::BorderColor::FLOAT_OPAQUE_WHITE
+        } else {
+            return None;
+        };
+        Some(
+            vk::SamplerCreateInfo::default()
+                .mag_filter(self.mag_filter)
+                .min_filter(self.min_filter)
+                .mipmap_mode(self.mipmap_mode)
+                .address_mode_u(self.address_u.vk())
+                .address_mode_v(self.address_v.vk())
+                .address_mode_w(self.address_w.vk())
+                .mip_lod_bias(self.lod_bias)
+                .anisotropy_enable(self.anisotropy > 1.0)
+                .max_anisotropy(self.anisotropy)
+                .compare_enable(self.compare_enable)
+                .compare_op(self.compare_op)
+                .min_lod(self.min_lod)
+                .max_lod(self.max_lod)
+                .border_color(border)
+                .unnormalized_coordinates(false)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextureDescriptorIdentity {
+    pub identity: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+    pub content_revision: u64,
+    pub guest_address: u64,
+    pub byte_len: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedMaxwellTextureBinding {
+    pub texture_index: u32,
+    pub sampler_index: u32,
+    pub image_header: MaxwellTextureHeader,
+    pub sampler: MaxwellTextureSampler,
+    pub header_descriptor: TextureDescriptorIdentity,
+    pub sampler_descriptor: TextureDescriptorIdentity,
+    pub image_data: TextureDescriptorIdentity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RawTextureDescriptor { pub words: [u32; 8] }
+
+fn read_descriptor<R: GuestGpuMemoryReader>(
+    reader: &R,
+    address: u64,
+) -> Result<(RawTextureDescriptor, TextureDescriptorIdentity), TexturePoolError> {
+    let byte_len = usize::try_from(B197_TEXTURE_DESCRIPTOR_BYTES)
+        .map_err(|_| TexturePoolError::AddressOverflow)?;
+    let (identity, revision) = reader.identity_and_revision(address, byte_len)
+        .map_err(|_| TexturePoolError::GuestAddressOutOfRange)?;
+    let mut bytes = [0u8; 32];
+    let copied_revision = reader.read_with_identity_and_revision(address, identity, &mut bytes)
+        .map_err(|_| TexturePoolError::GuestAddressOutOfRange)?;
+    if copied_revision != revision {
+        return Err(TexturePoolError::GuestMemoryChanged);
+    }
+    let mut words = [0u32; 8];
+    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+        let array: [u8; 4] = chunk.try_into()
+            .map_err(|_| TexturePoolError::AddressOverflow)?;
+        words[index] = u32::from_le_bytes(array);
+    }
+    Ok((
+        RawTextureDescriptor { words },
+        TextureDescriptorIdentity {
+            identity,
+            content_revision: revision,
+            guest_address: address,
+            byte_len: B197_TEXTURE_DESCRIPTOR_BYTES,
+        },
+    ))
+}
+
+fn div_ceil(value: u64, divisor: u64) -> u64 {
+    value / divisor + u64::from(value % divisor != 0)
+}
+
+fn numeric_vk_format(base: u8, numeric_type: u8, srgb: bool) -> Option<vk::Format> {
+    if srgb {
+        return match base {
+            0x08 => Some(vk::Format::R8G8B8A8_SRGB),
+            _ => None,
+        };
+    }
+    match (base, numeric_type) {
+        (0x08 | 0x07, 2) => Some(vk::Format::R8G8B8A8_UNORM),
+        (0x08 | 0x07, 1) => Some(vk::Format::R8G8B8A8_SNORM),
+        (0x08 | 0x07, 3) => Some(vk::Format::R8G8B8A8_SINT),
+        (0x08 | 0x07, 4) => Some(vk::Format::R8G8B8A8_UINT),
+        (0x1d, 2) => Some(vk::Format::R8_UNORM),
+        (0x1d, 1) => Some(vk::Format::R8_SNORM),
+        (0x1d, 3) => Some(vk::Format::R8_SINT),
+        (0x1d, 4) => Some(vk::Format::R8_UINT),
+        (0x18, 2) => Some(vk::Format::R8G8_UNORM),
+        (0x18, 1) => Some(vk::Format::R8G8_SNORM),
+        (0x18, 3) => Some(vk::Format::R8G8_SINT),
+        (0x18, 4) => Some(vk::Format::R8G8_UINT),
+        (0x0c, 2) => Some(vk::Format::R16G16_UNORM),
+        (0x0c, 1) => Some(vk::Format::R16G16_SNORM),
+        (0x0c, 3) => Some(vk::Format::R16G16_SINT),
+        (0x0c, 4) => Some(vk::Format::R16G16_UINT),
+        (0x0c, 7) => Some(vk::Format::R16G16_SFLOAT),
+        (0x03, 7) => Some(vk::Format::R16G16B16A16_SFLOAT),
+        (0x03, 2) => Some(vk::Format::R16G16B16A16_UNORM),
+        (0x03, 1) => Some(vk::Format::R16G16B16A16_SNORM),
+        (0x01, 7) => Some(vk::Format::R32G32B32A32_SFLOAT),
+        (0x02, 7) => Some(vk::Format::R32G32B32_SFLOAT),
+        (0x04, 7) => Some(vk::Format::R32G32_SFLOAT),
+        (0x0f, 7) => Some(vk::Format::R32_SFLOAT),
+        _ => None,
+    }
+}
+
+fn astc_vk_format(code: u8, srgb: bool) -> Option<(vk::Format, u8, u8)> {
+    let (w, h) = match code {
+        0x40 => (4, 4), 0x50 => (5, 4), 0x41 => (5, 5), 0x51 => (6, 5),
+        0x42 => (6, 6), 0x55 => (8, 5), 0x52 => (8, 6), 0x44 => (8, 8),
+        0x56 => (10, 5), 0x57 => (10, 6), 0x53 => (10, 8),
+        0x45 => (10, 10), 0x54 => (12, 10), 0x46 => (12, 12),
+        _ => return None,
+    };
+    let format = match (w, h, srgb) {
+        (4, 4, false) => vk::Format::ASTC_4X4_UNORM_BLOCK,
+        (4, 4, true) => vk::Format::ASTC_4X4_SRGB_BLOCK,
+        (5, 4, false) => vk::Format::ASTC_5X4_UNORM_BLOCK,
+        (5, 4, true) => vk::Format::ASTC_5X4_SRGB_BLOCK,
+        (5, 5, false) => vk::Format::ASTC_5X5_UNORM_BLOCK,
+        (5, 5, true) => vk::Format::ASTC_5X5_SRGB_BLOCK,
+        (6, 5, false) => vk::Format::ASTC_6X5_UNORM_BLOCK,
+        (6, 5, true) => vk::Format::ASTC_6X5_SRGB_BLOCK,
+        (6, 6, false) => vk::Format::ASTC_6X6_UNORM_BLOCK,
+        (6, 6, true) => vk::Format::ASTC_6X6_SRGB_BLOCK,
+        (8, 5, false) => vk::Format::ASTC_8X5_UNORM_BLOCK,
+        (8, 5, true) => vk::Format::ASTC_8X5_SRGB_BLOCK,
+        (8, 6, false) => vk::Format::ASTC_8X6_UNORM_BLOCK,
+        (8, 6, true) => vk::Format::ASTC_8X6_SRGB_BLOCK,
+        (8, 8, false) => vk::Format::ASTC_8X8_UNORM_BLOCK,
+        (8, 8, true) => vk::Format::ASTC_8X8_SRGB_BLOCK,
+        (10, 5, false) => vk::Format::ASTC_10X5_UNORM_BLOCK,
+        (10, 5, true) => vk::Format::ASTC_10X5_SRGB_BLOCK,
+        (10, 6, false) => vk::Format::ASTC_10X6_UNORM_BLOCK,
+        (10, 6, true) => vk::Format::ASTC_10X6_SRGB_BLOCK,
+        (10, 8, false) => vk::Format::ASTC_10X8_UNORM_BLOCK,
+        (10, 8, true) => vk::Format::ASTC_10X8_SRGB_BLOCK,
+        (10, 10, false) => vk::Format::ASTC_10X10_UNORM_BLOCK,
+        (10, 10, true) => vk::Format::ASTC_10X10_SRGB_BLOCK,
+        (12, 10, false) => vk::Format::ASTC_12X10_UNORM_BLOCK,
+        (12, 10, true) => vk::Format::ASTC_12X10_SRGB_BLOCK,
+        (12, 12, false) => vk::Format::ASTC_12X12_UNORM_BLOCK,
+        (12, 12, true) => vk::Format::ASTC_12X12_SRGB_BLOCK,
+        _ => return None,
+    };
+    Some((format, w, h))
+}
+
+fn format_info(code: u8, numeric_type: u8, srgb: bool) -> Result<TextureFormatInfo, TexturePoolError> {
+    if let Some((vk_format, block_width, block_height)) = astc_vk_format(code, srgb) {
+        return Ok(TextureFormatInfo {
+            vk_format, block_width, block_height, bytes_per_block: 16, depth_stencil: false,
+        });
+    }
+    let compressed = match code {
+        0x24 => Some((vk::Format::BC1_RGBA_UNORM_BLOCK, 4, 4, 8)),
+        0x25 => Some((vk::Format::BC2_UNORM_BLOCK, 4, 4, 16)),
+        0x26 => Some((vk::Format::BC3_UNORM_BLOCK, 4, 4, 16)),
+        0x27 if numeric_type == 1 => Some((vk::Format::BC4_SNORM_BLOCK, 4, 4, 8)),
+        0x27 => Some((vk::Format::BC4_UNORM_BLOCK, 4, 4, 8)),
+        0x28 if numeric_type == 1 => Some((vk::Format::BC5_SNORM_BLOCK, 4, 4, 16)),
+        0x28 => Some((vk::Format::BC5_UNORM_BLOCK, 4, 4, 16)),
+        0x10 => Some((vk::Format::BC6H_SFLOAT_BLOCK, 4, 4, 16)),
+        0x11 => Some((vk::Format::BC6H_UFLOAT_BLOCK, 4, 4, 16)),
+        0x17 if srgb => Some((vk::Format::BC7_SRGB_BLOCK, 4, 4, 16)),
+        0x17 => Some((vk::Format::BC7_UNORM_BLOCK, 4, 4, 16)),
+        0x06 if srgb => Some((vk::Format::ETC2_R8G8B8_SRGB_BLOCK, 4, 4, 8)),
+        0x06 => Some((vk::Format::ETC2_R8G8B8_UNORM_BLOCK, 4, 4, 8)),
+        0x0a if srgb => Some((vk::Format::ETC2_R8G8B8A1_SRGB_BLOCK, 4, 4, 8)),
+        0x0a => Some((vk::Format::ETC2_R8G8B8A1_UNORM_BLOCK, 4, 4, 8)),
+        0x0b if srgb => Some((vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK, 4, 4, 16)),
+        0x0b => Some((vk::Format::ETC2_R8G8B8A8_UNORM_BLOCK, 4, 4, 16)),
+        _ => None,
+    };
+    if let Some((vk_format, block_width, block_height, bytes_per_block)) = compressed {
+        return Ok(TextureFormatInfo {
+            vk_format, block_width, block_height, bytes_per_block, depth_stencil: false,
+        });
+    }
+    let vk_format = numeric_vk_format(code, numeric_type, srgb)
+        .ok_or(if numeric_type > 7 {
+            TexturePoolError::UnsupportedNumericType(numeric_type)
+        } else {
+            TexturePoolError::UnsupportedTextureFormat(code)
+        })?;
+    let bytes_per_block = match code {
+        0x1d => 1, 0x18 => 2, 0x0c => 4, 0x03 | 0x04 => 8,
+        0x01 => 16, 0x02 => 12, 0x08 | 0x07 => 4, 0x0f => 4,
+        _ => return Err(TexturePoolError::UnsupportedTextureFormat(code)),
+    };
+    Ok(TextureFormatInfo {
+        vk_format, block_width: 1, block_height: 1, bytes_per_block, depth_stencil: false,
+    })
+}
+
+pub fn decode_texture_header(raw: RawTextureDescriptor) -> Result<MaxwellTextureHeader, TexturePoolError> {
+    let words = raw.words;
+    let format_code = (words[0] & 0x7f) as u8;
+    let numeric_type = ((words[0] >> 7) & 0x7) as u8;
+    let component_swizzle = [
+        ((words[0] >> 19) & 0x7) as u8,
+        ((words[0] >> 22) & 0x7) as u8,
+        ((words[0] >> 25) & 0x7) as u8,
+        ((words[0] >> 28) & 0x7) as u8,
+    ];
+    if component_swizzle.iter().any(|value| *value == 1) {
+        return Err(TexturePoolError::UnsupportedTextureFormat(format_code));
+    }
+    let data_address = (u64::from(words[2] & 0xffff) << 32)
+        | u64::from(words[1] & 0xffff_fe00);
+    if data_address == 0 || data_address > MAX_GUEST_GPU_VA || data_address % 512 != 0 {
+        return Err(TexturePoolError::InvalidTextureAddress);
+    }
+    let header_version = ((words[2] >> 21) & 0x7) as u8;
+    if header_version != 3 {
+        return Err(TexturePoolError::InvalidTextureHeaderVersion(header_version));
+    }
+
+    let gob_width_log2 = (words[3] & 0x7) as u8;
+    let gob_height_log2 = ((words[3] >> 3) & 0x7) as u8;
+    let gob_depth_log2 = ((words[3] >> 6) & 0x7) as u8;
+    let tile_width_in_gobs_log2 = ((words[3] >> 10) & 0x7) as u8;
+    if gob_width_log2 > 5 || gob_height_log2 > 5
+        || gob_depth_log2 > 5 || tile_width_in_gobs_log2 > 5
+    {
+        return Err(TexturePoolError::UnsupportedBlockGeometry);
+    }
+    let depth_texture = ((words[3] >> 27) & 1) != 0;
+    let max_mip_level = ((words[3] >> 28) & 0xf) as u8;
+    let width = (words[4] & 0xffff) + 1;
+    let srgb = ((words[4] >> 22) & 1) != 0;
+    let texture_type = MaxwellTextureType::from_raw(((words[4] >> 23) & 0xf) as u8)?;
+    let height = (words[5] & 0xffff) + 1;
+    let depth_or_layers = ((words[5] >> 16) & 0x3fff) + 1;
+    let normalized_coordinates = (words[5] >> 31) != 0;
+    let view_min_mip_level = (words[7] & 0xf) as u8;
+    let view_max_mip_level = ((words[7] >> 4) & 0xf) as u8;
+    let multisample_mode = ((words[7] >> 8) & 0xf) as u8;
+    if multisample_mode != 0 {
+        return Err(TexturePoolError::UnsupportedMultisampleMode(multisample_mode));
+    }
+    if view_min_mip_level > view_max_mip_level || view_max_mip_level > max_mip_level {
+        return Err(TexturePoolError::InvalidMipView);
+    }
+    let format = format_info(format_code, numeric_type, srgb)?;
+    let level_depth = if texture_type == MaxwellTextureType::ThreeD {
+        depth_or_layers
+    } else {
+        1
+    };
+    let level_zero_byte_len = format.level_zero_byte_len(width, height, level_depth)?;
+    Ok(MaxwellTextureHeader {
+        format_code, format, numeric_type, component_swizzle, data_address,
+        texture_type, width, height, depth_or_layers, max_mip_level,
+        view_min_mip_level, view_max_mip_level, normalized_coordinates, srgb,
+        gob_width_log2, gob_height_log2, gob_depth_log2, tile_width_in_gobs_log2,
+        depth_texture, level_zero_byte_len,
+    })
+}
+
+fn compare_op(raw: u8) -> vk::CompareOp {
+    match raw {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::LESS,
+        2 => vk::CompareOp::EQUAL,
+        3 => vk::CompareOp::LESS_OR_EQUAL,
+        4 => vk::CompareOp::GREATER,
+        5 => vk::CompareOp::NOT_EQUAL,
+        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+pub fn decode_texture_sampler(raw: RawTextureDescriptor) -> Result<MaxwellTextureSampler, TexturePoolError> {
+    let words = raw.words;
+    let word0 = words[0];
+    let word1 = words[1];
+    let word2 = words[2];
+    let address_u = MaxwellTextureAddressMode::from_raw((word0 & 0x7) as u8)?;
+    let address_v = MaxwellTextureAddressMode::from_raw(((word0 >> 3) & 0x7) as u8)?;
+    let address_w = MaxwellTextureAddressMode::from_raw(((word0 >> 6) & 0x7) as u8)?;
+    let compare_enable = ((word0 >> 9) & 1) != 0;
+    let compare_raw = ((word0 >> 10) & 0x7) as u8;
+    let anisotropy = (1u32 << ((word0 >> 20) & 0x7)) as f32;
+    let mag_filter = match word1 & 0x7 {
+        1 => vk::Filter::NEAREST,
+        2 => vk::Filter::LINEAR,
+        value => return Err(TexturePoolError::UnsupportedSamplerFilter(value as u8)),
+    };
+    let min_filter = match (word1 >> 4) & 0x3 {
+        1 => vk::Filter::NEAREST,
+        2 | 3 => vk::Filter::LINEAR,
+        value => return Err(TexturePoolError::UnsupportedSamplerFilter(value as u8)),
+    };
+    let mipmap_mode = match (word1 >> 6) & 0x3 {
+        1 | 2 => vk::SamplerMipmapMode::NEAREST,
+        3 => vk::SamplerMipmapMode::LINEAR,
+        value => return Err(TexturePoolError::UnsupportedSamplerMipFilter(value as u8)),
+    };
+    let reduction = ((word1 >> 10) & 0x3) as u8;
+    if reduction != 0 {
+        return Err(TexturePoolError::UnsupportedSamplerReduction(reduction));
+    }
+    let lod_bias_raw = ((word1 >> 12) & 0x1fff) as i32;
+    let lod_bias_signed = if (lod_bias_raw & 0x1000) != 0 {
+        lod_bias_raw - 0x2000
+    } else {
+        lod_bias_raw
+    };
+    let min_lod = (word2 & 0xfff) as f32 / 256.0;
+    let max_lod = ((word2 >> 12) & 0xfff) as f32 / 256.0;
+    if min_lod > max_lod {
+        return Err(TexturePoolError::InvalidSamplerLodRange);
+    }
+    let border_color = [
+        f32::from_bits(words[4]),
+        f32::from_bits(words[5]),
+        f32::from_bits(words[6]),
+        f32::from_bits(words[7]),
+    ];
+    if border_color.iter().any(|component| component.is_nan()) {
+        return Err(TexturePoolError::InvalidSamplerBorderColor);
+    }
+    Ok(MaxwellTextureSampler {
+        address_u, address_v, address_w, mag_filter, min_filter, mipmap_mode,
+        compare_enable, compare_op: compare_op(compare_raw), anisotropy,
+        lod_bias: lod_bias_signed as f32 / 256.0, min_lod, max_lod, border_color,
+    })
+}
+
+pub fn resolve_texture_sampler<R: GuestGpuMemoryReader>(
+    snapshot: &MaxwellRenderStateSnapshot,
+    texture_index: u32,
+    sampler_index: u32,
+    reader: &R,
+) -> Result<ResolvedMaxwellTextureBinding, TexturePoolError> {
+    let header_pool = TextureDescriptorPool::from_raw(
+        snapshot.texture_header_pool, TexturePoolKind::Header,
+    )?;
+    let sampler_pool = TextureDescriptorPool::from_raw(
+        snapshot.texture_sampler_pool, TexturePoolKind::Sampler,
+    )?;
+    let header_address = header_pool.entry_address(texture_index)?;
+    let sampler_address = sampler_pool.entry_address(sampler_index)?;
+    let (raw_header, header_descriptor) = read_descriptor(reader, header_address)?;
+    let (raw_sampler, sampler_descriptor) = read_descriptor(reader, sampler_address)?;
+    let image_header = decode_texture_header(raw_header)?;
+    let sampler = decode_texture_sampler(raw_sampler)?;
+    let (image_identity, image_revision) = reader.identity_and_revision(
+        image_header.data_address,
+        usize::try_from(image_header.level_zero_byte_len)
+            .map_err(|_| TexturePoolError::AddressOverflow)?,
+    ).map_err(|_| TexturePoolError::GuestAddressOutOfRange)?;
+    Ok(ResolvedMaxwellTextureBinding {
+        texture_index, sampler_index, image_header, sampler,
+        header_descriptor, sampler_descriptor,
+        image_data: TextureDescriptorIdentity {
+            identity: image_identity,
+            content_revision: image_revision,
+            guest_address: image_header.data_address,
+            byte_len: image_header.level_zero_byte_len,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maxwell_render_state::RawMethodValue;
+
+    fn raw_pool(base: u64, max_index: u32) -> RawTextureDescriptorPoolState {
+        RawTextureDescriptorPoolState {
+            address_upper: RawMethodValue { raw: (base >> 32) as u32, valid: 1 },
+            address_lower: RawMethodValue { raw: base as u32, valid: 1 },
+            maximum_index: RawMethodValue { raw: max_index, valid: 1 },
+        }
+    }
+
+    #[test]
+    fn descriptor_pool_checks_limits_alignment_and_bounds() {
+        let pool = TextureDescriptorPool::from_raw(
+            raw_pool(0x1_0000_2000, 7), TexturePoolKind::Header,
+        ).expect("valid pool");
+        assert_eq!(pool.entry_address(7), Ok(0x1_0000_20e0));
+        assert_eq!(pool.entry_address(8), Err(TexturePoolError::PoolIndexOutOfRange));
+        assert_eq!(
+            TextureDescriptorPool::from_raw(raw_pool(0x1_0000_2001, 7), TexturePoolKind::Header),
+            Err(TexturePoolError::MisalignedPoolBase),
+        );
+        assert_eq!(
+            TextureDescriptorPool::from_raw(
+                raw_pool(0x1_0000_2000, 1 << 22), TexturePoolKind::Header,
+            ),
+            Err(TexturePoolError::InvalidPoolIndex),
+        );
+    }
+
+    fn sample_header_descriptor() -> RawTextureDescriptor {
+        let mut words = [0u32; 8];
+        words[0] = 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16)
+            | (2 << 19) | (3 << 22) | (4 << 25) | (5 << 28);
+        words[1] = 0x0000_4000;
+        words[2] = 3 << 21;
+        words[3] = 2;
+        words[4] = 1919 | (1 << 23);
+        words[5] = 1079;
+        RawTextureDescriptor { words }
+    }
+
+    #[test]
+    fn decodes_block_linear_rgba8_header_geometry_and_payload_size() {
+        let header = decode_texture_header(sample_header_descriptor())
+            .expect("valid 2D texture header");
+        assert_eq!(header.format.vk_format, vk::Format::R8G8B8A8_UNORM);
+        assert_eq!((header.width, header.height, header.depth_or_layers), (1920, 1080, 1));
+        assert_eq!(header.texture_type, MaxwellTextureType::TwoD);
+        assert_eq!(header.component_swizzle, [2, 3, 4, 5]);
+        assert_eq!(header.data_address, 0x4000);
+        assert_eq!(header.level_zero_byte_len, 1920 * 1080 * 4);
+        assert_eq!(header.gob_width_log2, 2);
+    }
+
+    #[test]
+    fn astc_format_catalog_maps_switch_codes_and_rejects_unknown_values() {
+        let mut astc = sample_header_descriptor();
+        astc.words[0] = (astc.words[0] & !0x7f) | 0x40;
+        let header = decode_texture_header(astc).expect("ASTC 4x4 header");
+        assert_eq!(header.format.vk_format, vk::Format::ASTC_4X4_UNORM_BLOCK);
+        assert_eq!((header.format.block_width, header.format.block_height), (4, 4));
+        let mut unsupported = sample_header_descriptor();
+        unsupported.words[0] = (unsupported.words[0] & !0x7f) | 0x4f;
+        assert_eq!(
+            decode_texture_header(unsupported),
+            Err(TexturePoolError::UnsupportedTextureFormat(0x4f)),
+        );
+    }
+
+    #[test]
+    fn rejects_pitch_header_and_unsupported_multisample_without_guessing() {
+        let mut pitch = sample_header_descriptor();
+        pitch.words[2] = (pitch.words[2] & !(0x7 << 21)) | (2 << 21);
+        assert_eq!(
+            decode_texture_header(pitch),
+            Err(TexturePoolError::InvalidTextureHeaderVersion(2)),
+        );
+        let mut msaa = sample_header_descriptor();
+        msaa.words[7] = 1 << 8;
+        assert_eq!(
+            decode_texture_header(msaa),
+            Err(TexturePoolError::UnsupportedMultisampleMode(1)),
+        );
+    }
+
+    fn sample_sampler_descriptor() -> RawTextureDescriptor {
+        let mut words = [0u32; 8];
+        words[0] = 0 | (2 << 3) | (3 << 6) | (1 << 9) | (3 << 10) | (2 << 20);
+        words[1] = 2 | (2 << 4) | (3 << 6) | (128 << 12);
+        words[2] = 0 | (512 << 12);
+        words[4] = 0.25f32.to_bits();
+        words[5] = 0.5f32.to_bits();
+        words[6] = 0.75f32.to_bits();
+        words[7] = 1.0f32.to_bits();
+        RawTextureDescriptor { words }
+    }
+
+    #[test]
+    fn decodes_sampler_wrap_filters_comparison_lod_and_border() {
+        let sampler = decode_texture_sampler(sample_sampler_descriptor())
+            .expect("valid sampler");
+        assert_eq!(sampler.address_u, MaxwellTextureAddressMode::Repeat);
+        assert_eq!(sampler.address_v, MaxwellTextureAddressMode::ClampToEdge);
+        assert_eq!(sampler.address_w, MaxwellTextureAddressMode::ClampToBorder);
+        assert_eq!(sampler.mag_filter, vk::Filter::LINEAR);
+        assert_eq!(sampler.min_filter, vk::Filter::LINEAR);
+        assert_eq!(sampler.mipmap_mode, vk::SamplerMipmapMode::LINEAR);
+        assert!(sampler.compare_enable);
+        assert_eq!(sampler.compare_op, vk::CompareOp::LESS_OR_EQUAL);
+        assert_eq!(sampler.anisotropy, 4.0);
+        assert_eq!(sampler.lod_bias, 0.5);
+        assert_eq!(sampler.max_lod, 2.0);
+        assert_eq!(sampler.border_color, [0.25, 0.5, 0.75, 1.0]);
+        assert!(sampler.to_vk_create_info().is_none());
+    }
+
+    #[test]
+    fn rejects_sampler_modes_not_supported_by_the_current_host_mapping() {
+        let mut raw = sample_sampler_descriptor();
+        raw.words[0] = (raw.words[0] & !0x7) | 7;
+        assert_eq!(
+            decode_texture_sampler(raw),
+            Err(TexturePoolError::UnsupportedSamplerAddressMode(7)),
+        );
+        let mut reduction = sample_sampler_descriptor();
+        reduction.words[1] |= 1 << 10;
+        assert_eq!(
+            decode_texture_sampler(reduction),
+            Err(TexturePoolError::UnsupportedSamplerReduction(1)),
+        );
+        let mut lod = sample_sampler_descriptor();
+        lod.words[2] = 512 | (1 << 12);
+        assert_eq!(
+            decode_texture_sampler(lod),
+            Err(TexturePoolError::InvalidSamplerLodRange),
+        );
+    }
+}
