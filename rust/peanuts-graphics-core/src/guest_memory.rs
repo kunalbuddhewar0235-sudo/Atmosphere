@@ -3764,6 +3764,50 @@ mod horizon_physical_memory_tests {
     }
 
     #[test]
+    fn gpu_write_pin_keeps_backing_alive_and_blocks_cpu_alias_writes() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).expect("guest memory");
+        memory.map(0x10000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .expect("source mapping");
+        memory.write(0x10000, &[0x11]).expect("commit source page");
+        let identity = memory.mapped_region_identity(0x10000, PAGE_SIZE)
+            .expect("source identity");
+        let shared = memory.export_shared_region(0x10000, PAGE_SIZE, identity)
+            .expect("export shared backing");
+        memory.map_shared_region_alias(0x20000, &shared, Permissions::READ_WRITE)
+            .expect("map shared alias");
+
+        let pin = memory.retain_gpu_submission_range(0x10000, PAGE_SIZE, true)
+            .expect("retain GPU-write backing");
+        assert_eq!(memory.active_gpu_submission_pin_count(), 1);
+        assert_eq!(memory.write(0x10000, &[0x22]), Err(MemoryError::GpuWriteBusy));
+        assert_eq!(memory.write(0x20000, &[0x33]), Err(MemoryError::GpuWriteBusy));
+        assert_eq!(
+            memory.write_batch_atomic(&[(0x20000, &[0x44][..])]),
+            Err(MemoryError::GpuWriteBusy),
+        );
+        assert_eq!(
+            memory.try_clone().err(),
+            Some(MemoryError::DeviceMappingBusy),
+            "a snapshot must not silently drop active GPU-write ownership",
+        );
+
+        // The GPU submission retains the actual slot, so unmapping the original
+        // CPU VMA does not discard the bytes that the GPU may still be using.
+        memory.unmap(0x10000).expect("unmap source mapping");
+        let mut output = [0u8; 1];
+        memory.read(0x20000, &mut output).expect("read backing through alias");
+        assert_eq!(output, [0x11]);
+        assert_eq!(memory.write(0x20000, &[0x55]), Err(MemoryError::GpuWriteBusy));
+
+        assert!(memory.release_gpu_submission_range(pin));
+        assert!(!memory.release_gpu_submission_range(pin));
+        assert_eq!(memory.active_gpu_submission_pin_count(), 0);
+        memory.write(0x20000, &[0x66]).expect("write after fence retirement");
+        memory.read(0x20000, &mut output).expect("read updated alias");
+        assert_eq!(output, [0x66]);
+    }
+
+    #[test]
     fn device_mapping_pin_blocks_guest_unmap_until_mapping_is_released() {
         let physical = test_physical_memory();
         let mut memory = GuestMemory::new(PAGE_SIZE as u64).expect("guest memory");
