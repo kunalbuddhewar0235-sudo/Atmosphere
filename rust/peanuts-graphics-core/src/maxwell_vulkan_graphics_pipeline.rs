@@ -646,7 +646,6 @@ pub enum Gm20bShaderCompileError {
 pub struct GuestTextureDescriptorBinding {
     pub stage: ShaderStage,
     pub texture_index: u32,
-    pub sampler_index: u32,
     pub descriptor_binding: u32,
 }
 
@@ -745,13 +744,8 @@ fn collect_guest_texture_bindings(
 ) -> Result<(), Gm20bShaderCompileError> {
     let mut indices = BTreeSet::new();
     for op in &ir.ops {
-        if let Gm20bGraphicsOp::TextureFetch2DLevelZero {
-            texture_index,
-            sampler_index,
-            ..
-        } = op
-        {
-            indices.insert((*texture_index, *sampler_index));
+        if let Gm20bGraphicsOp::TextureFetch2DLevelZero { texture_index, .. } = op {
+            indices.insert(*texture_index);
         }
     }
     if indices.len() > MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE {
@@ -763,13 +757,12 @@ fn collect_guest_texture_bindings(
             + MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE as u32,
         _ => return Err(Gm20bShaderCompileError::AllocationFailure),
     };
-    for (slot, (texture_index, sampler_index)) in indices.into_iter().enumerate() {
+    for (slot, texture_index) in indices.into_iter().enumerate() {
         let descriptor_binding = stage_base.checked_add(slot as u32)
             .ok_or(Gm20bShaderCompileError::AllocationFailure)?;
         output.push(GuestTextureDescriptorBinding {
             stage,
             texture_index,
-            sampler_index,
             descriptor_binding,
         });
     }
