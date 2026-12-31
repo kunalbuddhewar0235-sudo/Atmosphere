@@ -23,7 +23,9 @@ No exact `Spanner CG`, `Spanner`, or corresponding module/function name was foun
 
 The original active branch exposed `maxwell_gm20b_graphics::encode` unconditionally and also built a synthetic passthrough VS/FS pair during the production `abi_self_check()`. That made a fake shader fixture part of normal startup validation even though it was not a Switch game shader.
 
-This branch moves both the instruction encoders and `build_gm20b_passthrough_program_pair()` behind `#[cfg(test)]`. The GM20B and SPIR-V production `abi_self_check()` functions now check fixed ABI constants only; neither generates, decodes, nor emits synthetic guest shaders at startup. Unit tests continue to exercise decoder, linkage, bootstrap SPIR-V, and guest SPIR-V behavior with test fixtures. The separate B197 triangle remains gated behind unit tests or the opt-in `bringup-diagnostics` feature.
+This branch moves both the instruction encoders and `build_gm20b_passthrough_program_pair()` behind `#[cfg(test)]`. The GM20B and SPIR-V production `abi_self_check()` functions now check fixed ABI constants only; neither generates, decodes, nor emits synthetic guest shaders at startup. Unit tests continue to exercise decoder, linkage, bootstrap SPIR-V, and guest SPIR-V behavior with test fixtures.
+
+The bootstrap passthrough SPIR-V emitters, executor shader-module fields, and Vulkan module creation are also gated behind unit tests or `bringup-diagnostics`. Normal production builds do not compile or eagerly create those passthrough modules. A draw without translated guest shaders now fails with `MissingGuestShaderForDraw` in normal builds.
 
 ## Switch-fidelity gaps — not yet implemented
 
@@ -63,4 +65,4 @@ Reference: https://envytools.readthedocs.io/en/latest/hw/graph/maxwell/cuda/isa.
 
 ## Result
 
-The audit found one production-boundary issue and fixed it by gating the synthetic instruction encoders to tests. It also confirmed that the bring-up triangle is opt-in and separated from live guest submission. The broader GPU feature gaps above remain open; this change does not claim full Switch compatibility or physical-device validation.
+The audit found production startup paths that constructed synthetic guest shaders and eagerly created bootstrap Vulkan shader modules. The audit branch removes these synthetic startup checks and confines the bootstrap path to tests or the explicit diagnostics feature. The broader GPU feature gaps above remain open; this change does not claim full Switch compatibility or physical-device validation.
