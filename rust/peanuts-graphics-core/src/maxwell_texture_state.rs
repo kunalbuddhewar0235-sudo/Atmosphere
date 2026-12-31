@@ -1059,4 +1059,251 @@ mod tests {
             Err(TexturePoolError::InvalidSamplerLodRange),
         );
     }
+
+    fn small_2d_header(max_mip_level: u8) -> RawTextureDescriptor {
+        let mut words = [0u32; 8];
+        words[0] = 0x08 | (2 << 7) | (2 << 10) | (2 << 13) | (2 << 16)
+            | (2 << 19) | (3 << 22) | (4 << 25) | (5 << 28);
+        words[1] = 0x0000_4000;
+        words[2] = 3 << 21;
+        words[3] = (1 << 3) | (u32::from(max_mip_level) << 28);
+        words[4] = 15 | (1 << 23);
+        words[5] = 7;
+        RawTextureDescriptor { words }
+    }
+
+    fn sample_tiled_16x8_rgba8() -> Vec<u8> {
+        let mut tiled = vec![0u8; 512];
+        for y in 0..8u64 {
+            for x in 0..64u64 {
+                let offset = gob_byte_offset_2d(x, y, 1, 1)
+                    .expect("valid GOB byte offset") as usize;
+                tiled[offset] = (y * 64 + x) as u8;
+            }
+        }
+        tiled
+    }
+
+    #[test]
+    fn deswizzles_a_full_switch1_gob_to_row_major_rgba_bytes() {
+        let header = decode_texture_header(small_2d_header(0))
+            .expect("valid small texture");
+        assert_eq!(header.level_zero_storage_byte_len, 512);
+        assert_eq!(header.storage_byte_len, 512);
+        let tiled = sample_tiled_16x8_rgba8();
+        let source_identity = TextureDescriptorIdentity {
+            identity: crate::guest_gpu_memory_map::GuestGpuBufferIdentity {
+                memory_handle: 8,
+                allocation_generation: 3,
+                allocation_offset: 0,
+            },
+            content_revision: 44,
+            guest_address: 0x4000,
+            byte_len: 512,
+        };
+        let result = deswizzle_texture_payload(header, source_identity, &tiled)
+            .expect("valid block-linear payload");
+        assert_eq!(result.mip_levels, 1);
+        assert_eq!(result.mip_offsets[0], 0);
+        assert_eq!(result.mip_byte_lengths[0], 512);
+        assert_eq!(result.bytes.len(), 512);
+        for (index, value) in result.bytes.iter().enumerate() {
+            assert_eq!(*value, index as u8);
+        }
+    }
+
+    #[test]
+    fn deswizzles_each_mip_with_its_reduced_block_height() {
+        let mut descriptor = small_2d_header(1);
+        descriptor.words[4] = 15 | (1 << 23);
+        descriptor.words[5] = 15;
+        descriptor.words[3] = (1 << 3) | (1 << 28); // Two GOBs high at mip zero.
+        let header = decode_texture_header(descriptor).expect("valid mipmapped image");
+        assert_eq!(header.level_zero_storage_byte_len, 1024);
+        assert_eq!(header.storage_byte_len, 1536);
+
+        let mut tiled = vec![0u8; 1536];
+        for y in 0..16u64 {
+            for x in 0..64u64 {
+                let offset = gob_byte_offset_2d(x, y, 1, 2)
+                    .expect("mip-zero GOB offset") as usize;
+                tiled[offset] = (y * 64 + x) as u8;
+            }
+        }
+        for y in 0..8u64 {
+            for x in 0..64u64 {
+                let offset = 1024 + gob_byte_offset_2d(x, y, 1, 1)
+                    .expect("mip-one GOB offset") as usize;
+                tiled[offset] = (0x80 + y * 64 + x) as u8;
+            }
+        }
+        let source_identity = TextureDescriptorIdentity {
+            identity: crate::guest_gpu_memory_map::GuestGpuBufferIdentity {
+                memory_handle: 8,
+                allocation_generation: 4,
+                allocation_offset: 0,
+            },
+            content_revision: 45,
+            guest_address: 0x4000,
+            byte_len: 1536,
+        };
+        let result = deswizzle_texture_payload(header, source_identity, &tiled)
+            .expect("two-level block-linear payload");
+        assert_eq!(result.mip_levels, 2);
+        assert_eq!(result.mip_offsets[0], 0);
+        assert_eq!(result.mip_offsets[1], 1024);
+        assert_eq!(result.mip_byte_lengths[0], 1024);
+        assert_eq!(result.mip_byte_lengths[1], 512);
+        for index in 0..1024usize {
+            assert_eq!(result.bytes[index], (index & 0xff) as u8);
+        }
+        for index in 0..512usize {
+            assert_eq!(result.bytes[1024 + index], (0x80 + index) as u8);
+        }
+    }
+
+    #[derive(Clone)]
+    struct TextureMemoryRegion {
+        base: u64,
+        bytes: Vec<u8>,
+        identity: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+        revision: u64,
+    }
+
+    struct TextureMemoryReader {
+        regions: Vec<TextureMemoryRegion>,
+        mutate_revision_on_copy: bool,
+    }
+
+    impl GuestGpuMemoryReader for TextureMemoryReader {
+        type Error = ();
+
+        fn identity_and_revision(
+            &self,
+            gpu_va: u64,
+            byte_len: usize,
+        ) -> Result<(crate::guest_gpu_memory_map::GuestGpuBufferIdentity, u64), Self::Error> {
+            let length = u64::try_from(byte_len).map_err(|_| ())?;
+            let region = self.regions.iter().find(|region| {
+                gpu_va >= region.base
+                    && gpu_va.checked_add(length).is_some_and(|end| {
+                        end <= region.base + region.bytes.len() as u64
+                    })
+            }).ok_or(())?;
+            let mut identity = region.identity;
+            identity.allocation_offset = identity.allocation_offset
+                .checked_add(gpu_va - region.base)
+                .ok_or(())?;
+            Ok((identity, region.revision))
+        }
+
+        fn read_with_identity_and_revision(
+            &self,
+            gpu_va: u64,
+            expected: crate::guest_gpu_memory_map::GuestGpuBufferIdentity,
+            output: &mut [u8],
+        ) -> Result<u64, Self::Error> {
+            let region = self.regions.iter().find(|region| {
+                expected.memory_handle == region.identity.memory_handle
+                    && expected.allocation_generation == region.identity.allocation_generation
+                    && gpu_va >= region.base
+                    && gpu_va.checked_add(output.len() as u64).is_some_and(|end| {
+                        end <= region.base + region.bytes.len() as u64
+                    })
+                    && expected.allocation_offset
+                        == region.identity.allocation_offset + (gpu_va - region.base)
+            }).ok_or(())?;
+            let start = usize::try_from(gpu_va - region.base).map_err(|_| ())?;
+            let end = start.checked_add(output.len()).ok_or(())?;
+            output.copy_from_slice(region.bytes.get(start..end).ok_or(())?);
+            Ok(region.revision + u64::from(self.mutate_revision_on_copy))
+        }
+    }
+
+    fn descriptor_bytes(descriptor: RawTextureDescriptor) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(32);
+        for word in descriptor.words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn texture_reader(mutate_revision_on_copy: bool) -> TextureMemoryReader {
+        let header = descriptor_bytes(small_2d_header(0));
+        let sampler = descriptor_bytes(sample_sampler_descriptor());
+        let mut header_pool = RawTextureDescriptorPoolState::default();
+        header_pool.address_lower = RawMethodValue { raw: 0x1000, valid: 1 };
+        header_pool.maximum_index = RawMethodValue { raw: 0, valid: 1 };
+        header_pool.address_upper = RawMethodValue { raw: 0, valid: 1 };
+        let _ = header_pool;
+        TextureMemoryReader {
+            regions: vec![
+                TextureMemoryRegion {
+                    base: 0x1000,
+                    bytes: header,
+                    identity: crate::guest_gpu_memory_map::GuestGpuBufferIdentity {
+                        memory_handle: 10, allocation_generation: 1, allocation_offset: 0,
+                    },
+                    revision: 7,
+                },
+                TextureMemoryRegion {
+                    base: 0x2000,
+                    bytes: sampler,
+                    identity: crate::guest_gpu_memory_map::GuestGpuBufferIdentity {
+                        memory_handle: 11, allocation_generation: 1, allocation_offset: 0,
+                    },
+                    revision: 9,
+                },
+                TextureMemoryRegion {
+                    base: 0x4000,
+                    bytes: sample_tiled_16x8_rgba8(),
+                    identity: crate::guest_gpu_memory_map::GuestGpuBufferIdentity {
+                        memory_handle: 12, allocation_generation: 1, allocation_offset: 0,
+                    },
+                    revision: 13,
+                },
+            ],
+            mutate_revision_on_copy,
+        }
+    }
+
+    fn texture_snapshot() -> MaxwellRenderStateSnapshot {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.texture_header_pool = RawTextureDescriptorPoolState {
+            address_upper: RawMethodValue { raw: 0, valid: 1 },
+            address_lower: RawMethodValue { raw: 0x1000, valid: 1 },
+            maximum_index: RawMethodValue { raw: 0, valid: 1 },
+        };
+        snapshot.texture_sampler_pool = RawTextureDescriptorPoolState {
+            address_upper: RawMethodValue { raw: 0, valid: 1 },
+            address_lower: RawMethodValue { raw: 0x2000, valid: 1 },
+            maximum_index: RawMethodValue { raw: 0, valid: 1 },
+        };
+        snapshot
+    }
+
+    #[test]
+    fn resolves_tic_tsc_and_reads_a_revision_checked_guest_texture() {
+        let reader = texture_reader(false);
+        let (binding, payload) = read_and_deswizzle_texture(
+            &texture_snapshot(), 0, 0, &reader,
+        ).expect("resolve and read guest texture");
+        assert_eq!(binding.header_descriptor.identity.memory_handle, 10);
+        assert_eq!(binding.sampler_descriptor.identity.memory_handle, 11);
+        assert_eq!(binding.image_data.identity.memory_handle, 12);
+        assert_eq!(binding.image_data.content_revision, 13);
+        assert_eq!(payload.source.content_revision, 13);
+        assert_eq!(payload.bytes, (0u16..512).map(|x| x as u8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn texture_read_rejects_a_content_revision_change_between_validate_and_copy() {
+        let reader = texture_reader(true);
+        assert_eq!(
+            read_and_deswizzle_texture(&texture_snapshot(), 0, 0, &reader).err(),
+            Some(TexturePoolError::GuestMemoryChanged),
+        );
+    }
+
+
 }
