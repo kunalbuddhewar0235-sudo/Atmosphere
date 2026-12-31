@@ -134,6 +134,16 @@ pub struct SwapchainInfo {
     pub present_mode: vk::PresentModeKHR,
 }
 
+/// One solid-color rectangle recorded inside the active swapchain render pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VulkanOverlayRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub color: [f32; 4],
+}
+
 /// Outcome of a real acquire -> render-pass -> submit -> present cycle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SwapchainPresentStatus {
@@ -1332,6 +1342,79 @@ mod android {
             self.present_frame_with_recorder_tracked(clear_color, |_, _, _, _| Ok(()))
         }
 
+        /// Present a native Rust UI made from solid-color rectangles.
+        ///
+        /// Rectangles are clipped to the swapchain extent. Consecutive
+        /// same-color rectangles are batched into one vkCmdClearAttachments
+        /// call, so the shell can draw panels and bitmap text without a
+        /// Kotlin view hierarchy, guest shader pipeline or descriptor set.
+        pub fn present_overlay_rects_tracked(
+            &mut self,
+            clear_color: [f32; 4],
+            overlays: &[super::VulkanOverlayRect],
+        ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
+            if overlays.iter().any(|overlay| {
+                overlay.color.iter().any(|component| {
+                    !component.is_finite() || !(0.0..=1.0).contains(component)
+                })
+            }) {
+                return Err(super::SwapchainPresentError {
+                    error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    submitted: false,
+                });
+            }
+
+            let device = Arc::clone(&self.device);
+            self.present_frame_with_recorder_tracked(
+                clear_color,
+                move |command_buffer, _format, _render_pass, extent| {
+                    let mut start = 0usize;
+                    while start < overlays.len() {
+                        let color = overlays[start].color;
+                        let color_bits = color.map(f32::to_bits);
+                        let mut end = start + 1;
+                        while end < overlays.len()
+                            && overlays[end].color.map(f32::to_bits) == color_bits
+                        {
+                            end += 1;
+                        }
+
+                        let mut clear_rects = Vec::new();
+                        clear_rects
+                            .try_reserve_exact(end - start)
+                            .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+                        for overlay in &overlays[start..end] {
+                            if let Some(rect) = clipped_overlay_rect(*overlay, extent) {
+                                clear_rects.push(rect);
+                            }
+                        }
+
+                        if !clear_rects.is_empty() {
+                            let attachments = [vk::ClearAttachment::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .color_attachment(0)
+                                .clear_value(vk::ClearValue {
+                                    color: vk::ClearColorValue { float32: color },
+                                })];
+                            // SAFETY: The callback runs inside the active render
+                            // pass. Rectangles are clipped to the current image,
+                            // target color attachment zero is the swapchain color
+                            // attachment, and the command buffer is recording.
+                            unsafe {
+                                device.cmd_clear_attachments(
+                                    command_buffer,
+                                    &attachments,
+                                    &clear_rects,
+                                );
+                            }
+                        }
+                        start = end;
+                    }
+                    Ok(())
+                },
+            )
+        }
+
         /// Executes one validated, staged Maxwell graphics draw batch inside
         /// the swapchain color render pass and presents via FIFO, returning
         /// explicitly whether `vkQueueSubmit` accepted the batch.
@@ -1454,6 +1537,33 @@ mod android {
                 self.instance.destroy_instance(None);
             }
         }
+    }
+    fn clipped_overlay_rect(
+        overlay: super::VulkanOverlayRect,
+        extent: vk::Extent2D,
+    ) -> Option<vk::ClearRect> {
+        if overlay.width == 0 || overlay.height == 0
+            || overlay.x >= extent.width || overlay.y >= extent.height
+        {
+            return None;
+        }
+        let right = overlay.x.saturating_add(overlay.width).min(extent.width);
+        let bottom = overlay.y.saturating_add(overlay.height).min(extent.height);
+        let x = i32::try_from(overlay.x).ok()?;
+        let y = i32::try_from(overlay.y).ok()?;
+        let width = right.checked_sub(overlay.x)?;
+        let height = bottom.checked_sub(overlay.y)?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some(vk::ClearRect {
+            rect: vk::Rect2D {
+                offset: vk::Offset2D { x, y },
+                extent: vk::Extent2D { width, height },
+            },
+            base_array_layer: 0,
+            layer_count: 1,
+        })
     }
 }
 
