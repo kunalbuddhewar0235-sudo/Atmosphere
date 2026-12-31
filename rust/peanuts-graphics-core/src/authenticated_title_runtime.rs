@@ -11,7 +11,8 @@
 //! arbitrary NSO bytes. Those values cannot bypass typed verification gates.
 
 use crate::cnmt_catalog::{
-    reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog,
+    reconcile_verified_cnmt_with_pfs0, reconcile_verified_cnmt_with_xci,
+    CatalogValidationError, VerifiedPackageCatalog,
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
@@ -59,10 +60,15 @@ use crate::guest_thread_create::{
 };
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::metadata_nca_loader::{
-    discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
+    discover_verified_cnmt_from_pfs0_package, discover_verified_cnmt_from_xci_inspection,
+    MetadataNcaDiscoveryError,
 };
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
-use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
+use crate::package::{
+    pfs0::{Pfs0Archive, Pfs0Error},
+    xci::{XciError, XciInspection, XciReader},
+    ReadAt,
+};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
 /// Default logical guest-memory ceiling for Switch titles. This is a sparse
@@ -83,6 +89,7 @@ pub enum AuthenticatedTitleRuntimeError {
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
     Pfs0(Pfs0Error),
+    Xci(XciError),
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
     NvDrv(NvDrvError),
@@ -250,6 +257,81 @@ impl AuthenticatedTitleRuntime {
             prod_keys_contents,
             title_keys_contents,
             config,
+        )
+    }
+
+    /// Discover, authenticate and load a title directly from an XCI
+    /// secure partition. Card/root/secure HFS0 ranges are validated once,
+    /// then metadata NCA Sign1/section integrity/CNMT, full CNMT catalog,
+    /// Program NCA content hash, Sign1, NPDM ACID, NCA Sign2 and NSO/MOD0
+    /// mapping use the same authenticated gates as the PFS0 path.
+    pub fn load_from_xci_source(
+        source: &dyn ReadAt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        let package = XciReader::parse(source).map_err(AuthenticatedTitleRuntimeError::Xci)?;
+        let cnmt = discover_verified_cnmt_from_xci_inspection(
+            &package,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+        Self::load_from_verified_xci_package(
+            &package,
+            &cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )
+    }
+
+    /// Load a typed, digest-verified CNMT from the XCI secure HFS0 catalog.
+    /// All CNMT content rows must resolve to unique secure-partition NCA
+    /// entries of the exact declared size before the selected Program NCA is
+    /// hashed/authenticated and mapped into process-owned GuestMemory.
+    pub fn load_from_verified_xci_package(
+        package: &XciInspection<'_>,
+        cnmt: &VerifiedCnmt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        let catalog: VerifiedPackageCatalog =
+            reconcile_verified_cnmt_with_xci(package, cnmt)?;
+
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_budget_bytes,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        )?;
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
+        let memory = GuestMemory::new_with_pools(
+            pool_plan.application_gameplay_bytes,
+            memory_pools.clone(),
+        )?;
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let token = coordinator.create_process(memory)?;
+
+        let loaded_program = coordinator.load_authenticated_program_nso_for_process_from_xci(
+            &token,
+            package,
+            cnmt,
+            &catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            config.program_id_offset,
+            config.filesystem_index,
+            &config.npdm_entry_name,
+            &config.nso_entry_name,
+            config.module_base,
+        )?;
+
+        Self::publish_loaded_program(
+            coordinator, token, loaded_program, &config, Some(memory_pools),
         )
     }
 

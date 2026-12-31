@@ -51,9 +51,10 @@ use crate::horizon_svc::{GuestSvcDispatcher, GuestThreadSvcRuntime};
 use crate::npdm::AuthenticatedNpdmMetadata;
 use crate::cnmt_catalog::VerifiedPackageCatalog;
 use crate::cnmt_title_loader::VerifiedCnmt;
-use crate::package::pfs0::Pfs0Archive;
+use crate::package::{pfs0::Pfs0Archive, xci::XciInspection};
 use crate::title_program_loader::{
     load_program_nso_with_authenticated_npdm_from_verified_title,
+    load_program_nso_with_authenticated_npdm_from_verified_xci_title,
     AuthenticatedProgramNsoLoadError, LoadedAuthenticatedProgramNso,
 };
 
@@ -382,6 +383,58 @@ impl GuestProcessSessionCoordinator {
         )?;
 
         load_program_nso_with_authenticated_npdm_from_verified_title(
+            package,
+            cnmt,
+            catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+            filesystem_index,
+            npdm_entry_name,
+            nso_entry_name,
+            memory,
+            module_base,
+        )
+        .map_err(GuestProcessCoordinatorError::AuthenticatedProgramLoad)
+    }
+
+    /// Authenticated XCI counterpart to load_authenticated_program_nso_for_process.
+    /// The process-owned GuestMemory and rollback contract are identical; the
+    /// catalog and payload source are resolved from the XCI secure HFS0 partition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_authenticated_program_nso_for_process_from_xci(
+        &mut self,
+        token: &GuestProcessToken,
+        package: &XciInspection<'_>,
+        cnmt: &VerifiedCnmt,
+        catalog: &VerifiedPackageCatalog,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        program_id_offset: u8,
+        filesystem_index: usize,
+        npdm_entry_name: &str,
+        nso_entry_name: &str,
+        module_base: u64,
+    ) -> Result<LoadedAuthenticatedProgramNso, GuestProcessCoordinatorError> {
+        let process_id = self.manager.process_id_for_token(token)
+            .ok_or(GuestProcessCoordinatorError::InvalidToken)?;
+        if self.manager.process_state(process_id) == Some(GuestProcessManagerState::Exited) {
+            return Err(GuestProcessCoordinatorError::ProcessAlreadyTerminal);
+        }
+        let slot = *self.process_indices.get(&process_id)
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        if record.session.state() != GuestProcessState::Created
+            || record.session.thread_count() != 0
+            || record.session.authenticated_program_id().is_some()
+        {
+            return Err(GuestProcessCoordinatorError::Process(GuestProcessError::InvalidState));
+        }
+        let memory = record.session.address_space_mut()
+            .ok_or(GuestProcessCoordinatorError::Process(GuestProcessError::InvalidState))?;
+
+        load_program_nso_with_authenticated_npdm_from_verified_xci_title(
             package,
             cnmt,
             catalog,

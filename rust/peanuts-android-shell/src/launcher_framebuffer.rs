@@ -74,7 +74,7 @@ pub fn render(window: &NativeWindow, state: &LauncherState) -> Result<(), String
     draw_text(pixels, stride, viewport, 1050, 40, fps_label, 1, TEXT);
 
     draw_text(pixels, stride, viewport, 48, 132, "GAME LIBRARY", 2, TEXT);
-    draw_text(pixels, stride, viewport, 48, 162, "NSP: SELECTABLE    XCI: INSPECTION ONLY", 1, MUTED);
+    draw_text(pixels, stride, viewport, 48, 162, "NSP / XCI AUTHENTICATED TITLE PACKAGES", 1, MUTED);
 
     draw_rect(pixels, stride, viewport, 48, 198, 930, 464, PANEL);
     draw_rect(pixels, stride, viewport, 48, 198, 930, 2, BORDER);
@@ -114,7 +114,7 @@ pub fn render(window: &NativeWindow, state: &LauncherState) -> Result<(), String
         let launch_text = if game.container.can_launch_with_current_loader() {
             "TAP TO LAUNCH"
         } else {
-            "XCI NOT READY"
+            "TAP TO LAUNCH"
         };
         draw_rect(pixels, stride, viewport, 1024, 380, 190, 58, PANEL_ALT);
         draw_rect(pixels, stride, viewport, 1024, 380, 4, 58, ACCENT);

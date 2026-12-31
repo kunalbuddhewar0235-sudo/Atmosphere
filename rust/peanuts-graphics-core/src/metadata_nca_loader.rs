@@ -126,6 +126,23 @@ pub fn discover_verified_cnmt_from_xci_package(
     filesystem_index: usize,
 ) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
     let inspection = XciReader::parse(source).map_err(MetadataNcaDiscoveryError::Xci)?;
+    discover_verified_cnmt_from_xci_inspection(
+        &inspection,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+    )
+}
+
+/// Reuse an already parsed XCI inspection so the card/root/secure partition
+/// hash checks are not repeated when the authenticated runtime reconciles the
+/// full secure NCA catalog after metadata discovery.
+pub fn discover_verified_cnmt_from_xci_inspection(
+    inspection: &crate::package::xci::XciInspection<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
     let mut selected: Option<VerifiedCnmt> = None;
