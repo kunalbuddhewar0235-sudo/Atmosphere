@@ -1097,6 +1097,8 @@ mod tests {
             ResourceAccess::ReadWrite,
             &memory,
         ).expect("register GPU memory object");
+        gpu_map.reserve_gpu_va_at(0x4000_0000, 2, PAGE_SIZE as u32)
+            .expect("reserve guest GPU VA");
         gpu_map.map_buffer_at_with_memory(
             &mut memory,
             identity,
@@ -1140,6 +1142,8 @@ mod tests {
             ResourceAccess::ReadWrite,
             &memory,
         ).expect("register GPU object");
+        gpu_map.reserve_gpu_va_at(0x4000_0000, 1, PAGE_SIZE as u32)
+            .expect("reserve GPU VA");
         gpu_map.map_buffer_at_with_memory(
             &mut memory, identity, 0, PAGE_SIZE as u64, 0x4000_0000,
         ).expect("map GPU object");
