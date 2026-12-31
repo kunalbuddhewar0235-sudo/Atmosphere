@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn switch_compressible_block_linear_gpu_only_color_surface_uses_big_page_alignment() {
-        let plan = plan_guest_surface(color_request(GuestPoolCpuAccess::CpuNoAccess)).unwrap();
+        let plan = plan_guest_surface(color_request(GuestPoolCpuAccess::CpuNoAccess)).expect("test setup must succeed");
         assert!(plan.hardware_compression_eligible);
         assert_eq!(plan.compression_kind, TegraCompressionKind::Color32);
         assert_eq!(plan.storage_alignment_bytes, 0x10000);
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn compressible_flag_does_not_compress_cpu_accessible_storage() {
-        let plan = plan_guest_surface(color_request(GuestPoolCpuAccess::CpuAccessible)).unwrap();
+        let plan = plan_guest_surface(color_request(GuestPoolCpuAccess::CpuAccessible)).expect("test setup must succeed");
         assert!(plan.compression_requested);
         assert!(!plan.hardware_compression_eligible);
         assert_eq!(plan.allocated_storage_bytes, 0x258000);
@@ -296,13 +296,13 @@ mod tests {
 
     #[test]
     fn astc_is_block_compressed_texture_storage_not_tegra_color_compression() {
-        let payload = block_compressed_payload_size(128, 128, 1, 4, 4, 16).unwrap();
+        let payload = block_compressed_payload_size(128, 128, 1, 4, 4, 16).expect("test setup must succeed");
         assert_eq!(payload, 16 * 32 * 32);
         let mut request = color_request(GuestPoolCpuAccess::CpuNoAccess);
         request.format = GuestSurfaceFormat::Astc { block_width: 4, block_height: 4, block_bytes: 16 };
         request.uncompressed_storage_bytes = payload;
         request.layer_stride_bytes = payload;
-        let plan = plan_guest_surface(request).unwrap();
+        let plan = plan_guest_surface(request).expect("test setup must succeed");
         assert!(!plan.hardware_compression_eligible);
         assert_eq!(plan.compression_kind, TegraCompressionKind::Generic16Bx2);
     }
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn adreno_translation_falls_back_uncompressed_without_verified_native_support() {
-        let plan = plan_guest_surface(color_request(GuestPoolCpuAccess::CpuNoAccess)).unwrap();
+        let plan = plan_guest_surface(color_request(GuestPoolCpuAccess::CpuNoAccess)).expect("test setup must succeed");
         assert_eq!(
             choose_host_surface_representation(plan, false),
             HostSurfaceRepresentation::UncompressedFallback,
@@ -330,9 +330,9 @@ mod tests {
     fn non_block_linear_and_non_compressible_formats_do_not_gain_hardware_compression() {
         let mut request = color_request(GuestPoolCpuAccess::CpuNoAccess);
         request.tiling = GuestTextureTiling::Linear;
-        assert!(!plan_guest_surface(request).unwrap().hardware_compression_eligible);
+        assert!(!plan_guest_surface(request).expect("test setup must succeed").hardware_compression_eligible);
         request = color_request(GuestPoolCpuAccess::CpuNoAccess);
         request.texture_flags = 0;
-        assert!(!plan_guest_surface(request).unwrap().hardware_compression_eligible);
+        assert!(!plan_guest_surface(request).expect("test setup must succeed").hardware_compression_eligible);
     }
 }
