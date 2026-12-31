@@ -1134,6 +1134,53 @@ pub fn decode_and_lower_gm20b_graphics_program(
             continue;
         }
 
+
+        if (raw & TLD_B_MASK) == TLD_B_VALUE {
+            require_pt_predicate(slot_index, raw)?;
+            if bit(raw, 35)
+                || bit(raw, 50)
+                || bit(raw, 28)
+                || ((raw >> 29) & 0x3) != 1
+                || ((raw >> 31) & 0xf) != 0xf
+                || ((raw >> 36) & 0x1fff) != 0
+            {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "tld_b_requires_2d_lz_rgba_no_aoffi_no_ms",
+                });
+            }
+            let dst = (raw & 0xff) as u8;
+            let coordinate_register = ((raw >> 8) & 0xff) as u8;
+            let handle_register = ((raw >> 20) & 0xff) as u8;
+            if usize::from(dst) + 4 > usize::from(MAXWELL_RZ)
+                || coordinate_register == MAXWELL_RZ
+                || usize::from(coordinate_register) + 1 >= usize::from(MAXWELL_RZ)
+                || handle_register == MAXWELL_RZ
+            {
+                return Err(Gm20bDecodeError::InvalidRegisterRange {
+                    slot_index,
+                    base: dst,
+                    count: 4,
+                });
+            }
+            let packed_handle = known_register_constants[usize::from(handle_register)]
+                .ok_or(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "tld_b_dynamic_bindless_handle",
+                })?;
+            let handle = crate::maxwell_texture_state::decode_nvn_texture_handle(packed_handle);
+            for index in 0..4 {
+                known_register_constants[usize::from(dst + index)] = None;
+            }
+            ops.push(Gm20bGraphicsOp::TextureFetch2DLevelZero {
+                dst,
+                coordinate_register,
+                texture_index: handle.texture_index,
+                sampler_index: handle.sampler_index,
+            });
+            continue;
+        }
+
         if (raw & FMUL_REG_MASK) == FMUL_REG_VALUE
             || (raw & FMUL_CBUF_MASK) == FMUL_CBUF_VALUE
             || (raw & FMUL_F20_MASK) == FMUL_F20_VALUE
