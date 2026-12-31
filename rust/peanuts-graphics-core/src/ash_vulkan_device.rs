@@ -1226,6 +1226,8 @@ mod android {
                 array_layers: 1,
                 current_layout: vk::ImageLayout::UNDEFINED,
                 pending_upload: None,
+                source_identity: None,
+                source_revision: None,
             })
         }
 
