@@ -1426,7 +1426,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let ManagedGuestProcess { session, gpu_memory_map, .. } = record.as_mut();
-        let memory = session.address_space().ok_or(
+        let memory = session.address_space_mut().ok_or(
             GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
         )?;
         gpu_memory_map.retain_gpu_submission(submission_id, memory)?;
@@ -1444,7 +1444,11 @@ impl GuestProcessSessionCoordinator {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        record.gpu_memory_map.retire_gpu_submission(submission_id);
+        let ManagedGuestProcess { session, gpu_memory_map, .. } = record.as_mut();
+        let memory = session.address_space_mut().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+        )?;
+        gpu_memory_map.retire_gpu_submission(submission_id, memory);
         Ok(())
     }
 
@@ -1460,7 +1464,16 @@ impl GuestProcessSessionCoordinator {
         // signaled. Release PFNs first; a syncpoint bookkeeping failure can
         // then be retried without keeping already-safe physical pages pinned.
         record.gpu_memory_map.retire_gpu_submission(submission_id);
-        let ManagedGuestProcess { session, sync_runtime, ipc_runtime, .. } = record.as_mut();
+        let ManagedGuestProcess {
+            session, sync_runtime, ipc_runtime, gpu_memory_map, ..
+        } = record.as_mut();
+        // This entry point is reached only after the frame fence has signaled.
+        // Drop CPU-write guards and backing-slot owners before acknowledging the
+        // NvDrv syncpoint; if acknowledgement fails, it can be retried safely.
+        let memory = session.address_space_mut().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+        )?;
+        gpu_memory_map.retire_gpu_submission(submission_id, memory);
         ipc_runtime.nvdrv_complete_gpu_submission(session, sync_runtime, submission_id)
             .map_err(|_| GuestProcessCoordinatorError::NvDrv(crate::nvdrv::NvDrvError::InvalidState))
     }
@@ -1476,9 +1489,13 @@ impl GuestProcessSessionCoordinator {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        let cancelled = record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id)
+        let ManagedGuestProcess { session, ipc_runtime, gpu_memory_map, .. } = record.as_mut();
+        let cancelled = ipc_runtime.nvdrv_fail_gpu_submission(submission_id)
             .map_err(GuestProcessCoordinatorError::NvDrv)?;
-        record.gpu_memory_map.retire_gpu_submission(submission_id);
+        let memory = session.address_space_mut().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+        )?;
+        gpu_memory_map.retire_gpu_submission(submission_id, memory);
         Ok(cancelled)
     }
 
