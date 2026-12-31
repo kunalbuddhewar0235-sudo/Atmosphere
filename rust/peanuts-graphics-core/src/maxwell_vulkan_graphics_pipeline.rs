@@ -1383,9 +1383,13 @@ pub struct VulkanGraphicsDrawExecutor {
     graphics_limits: GraphicsDeviceLimits,
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets_allocated_this_frame: usize,
+    #[cfg(any(test, feature = "bringup-diagnostics"))]
     vertex_module: vk::ShaderModule,
+    #[cfg(any(test, feature = "bringup-diagnostics"))]
     fragment_module: vk::ShaderModule,
+    #[cfg(any(test, feature = "bringup-diagnostics"))]
     vertex_digest: [u8; 32],
+    #[cfg(any(test, feature = "bringup-diagnostics"))]
     fragment_digest: [u8; 32],
     guest_shader_modules: HashMap<[u8; 32], OwnedCachedShaderModule>,
     cached_guest_shader_words: usize,
@@ -1421,13 +1425,6 @@ impl VulkanGraphicsDrawExecutor {
             };
             (vertex_module, fragment_module, vertex_digest, fragment_digest)
         };
-        #[cfg(not(any(test, feature = "bringup-diagnostics")))]
-        let (vertex_module, fragment_module, vertex_digest, fragment_digest) = (
-            vk::ShaderModule::null(),
-            vk::ShaderModule::null(),
-            [0; 32],
-            [0; 32],
-        );
         let upload_buffer = match StagingUploadBuffer::create(
             Arc::clone(&device),
             &memory_properties,
@@ -1436,13 +1433,10 @@ impl VulkanGraphicsDrawExecutor {
         ) {
             Ok(buffer) => buffer,
             Err(error) => {
+                #[cfg(any(test, feature = "bringup-diagnostics"))]
                 unsafe {
-                    if fragment_module != vk::ShaderModule::null() {
-                        device.destroy_shader_module(fragment_module, None);
-                    }
-                    if vertex_module != vk::ShaderModule::null() {
-                        device.destroy_shader_module(vertex_module, None);
-                    }
+                    device.destroy_shader_module(fragment_module, None);
+                    device.destroy_shader_module(vertex_module, None);
                 }
                 return Err(error);
             }
@@ -1452,6 +1446,7 @@ impl VulkanGraphicsDrawExecutor {
             Ok(pool) => pool,
             Err(error) => {
                 drop(upload_buffer);
+                #[cfg(any(test, feature = "bringup-diagnostics"))]
                 unsafe {
                     device.destroy_shader_module(fragment_module, None);
                     device.destroy_shader_module(vertex_module, None);
@@ -1467,9 +1462,13 @@ impl VulkanGraphicsDrawExecutor {
             graphics_limits,
             descriptor_pool,
             descriptor_sets_allocated_this_frame: 0,
+            #[cfg(any(test, feature = "bringup-diagnostics"))]
             vertex_module,
+            #[cfg(any(test, feature = "bringup-diagnostics"))]
             fragment_module,
+            #[cfg(any(test, feature = "bringup-diagnostics"))]
             vertex_digest,
+            #[cfg(any(test, feature = "bringup-diagnostics"))]
             fragment_digest,
             guest_shader_modules: HashMap::new(),
             cached_guest_shader_words: 0,
@@ -2194,11 +2193,14 @@ impl Drop for VulkanGraphicsDrawExecutor {
             if self.descriptor_pool != vk::DescriptorPool::null() {
                 self.device.destroy_descriptor_pool(self.descriptor_pool, None);
             }
-            if self.fragment_module != vk::ShaderModule::null() {
-                self.device.destroy_shader_module(self.fragment_module, None);
-            }
-            if self.vertex_module != vk::ShaderModule::null() {
-                self.device.destroy_shader_module(self.vertex_module, None);
+            #[cfg(any(test, feature = "bringup-diagnostics"))]
+            {
+                if self.fragment_module != vk::ShaderModule::null() {
+                    self.device.destroy_shader_module(self.fragment_module, None);
+                }
+                if self.vertex_module != vk::ShaderModule::null() {
+                    self.device.destroy_shader_module(self.vertex_module, None);
+                }
             }
         }
     }
