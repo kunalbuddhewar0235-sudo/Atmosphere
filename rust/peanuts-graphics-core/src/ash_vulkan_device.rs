@@ -252,6 +252,7 @@ mod android {
         UnsupportedGuestSurfaceFormat,
         UnsupportedGuestSurfaceUsage,
         NoCompatibleImageMemoryType,
+        GuestGpuMemoryBudgetExceeded,
     }
 
     impl From<vk::Result> for VulkanAndroidBootstrapError {
@@ -556,25 +557,33 @@ mod android {
     /// guest COMPRESSIBLE intent remains in layout metadata and uses an
     /// uncompressed host representation unless a verified compatible backend
     /// is added in the future.
-    pub struct VulkanGuestSurfaceImage {
+    pub struct VulkanGuestSurfaceImage<'manager> {
         device: Arc<Device>,
+        memory_manager: &'manager TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        accounting_id: u64,
         image: vk::Image,
+        image_view: vk::ImageView,
         memory: vk::DeviceMemory,
         format: vk::Format,
         layout: GuestSurfaceLayout,
         representation: HostSurfaceRepresentation,
     }
 
-    impl VulkanGuestSurfaceImage {
+    impl VulkanGuestSurfaceImage<'_> {
         pub fn image(&self) -> vk::Image { self.image }
+        pub fn image_view(&self) -> vk::ImageView { self.image_view }
         pub fn format(&self) -> vk::Format { self.format }
         pub fn layout(&self) -> GuestSurfaceLayout { self.layout }
         pub fn representation(&self) -> HostSurfaceRepresentation { self.representation }
+        pub fn accounted_bytes(&self) -> u64 { self.memory_manager.stats().used_bytes }
     }
 
-    impl Drop for VulkanGuestSurfaceImage {
+    impl Drop for VulkanGuestSurfaceImage<'_> {
         fn drop(&mut self) {
             unsafe {
+                if self.image_view != vk::ImageView::null() {
+                    self.device.destroy_image_view(self.image_view, None);
+                }
                 if self.image != vk::Image::null() {
                     self.device.destroy_image(self.image, None);
                 }
@@ -582,6 +591,7 @@ mod android {
                     self.device.free_memory(self.memory, None);
                 }
             }
+            let _ = self.memory_manager.release_external_backing(self.accounting_id);
         }
     }
 
@@ -771,11 +781,12 @@ mod android {
         /// Vulkan. ASTC formats are retained when the physical device exposes
         /// the requested optimal-tiling features. Tegra DCC/Z/texture compression
         /// uses the correctness-preserving uncompressed Adreno image fallback.
-        pub fn create_guest_surface_image(
+        pub fn create_guest_surface_image<'manager>(
             &self,
+            memory_manager: &'manager TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
             request: GuestSurfaceRequest,
             usage: vk::ImageUsageFlags,
-        ) -> Result<VulkanGuestSurfaceImage, VulkanAndroidBootstrapError> {
+        ) -> Result<VulkanGuestSurfaceImage<'manager>, VulkanAndroidBootstrapError> {
             if usage.is_empty() {
                 return Err(VulkanAndroidBootstrapError::UnsupportedGuestSurfaceUsage);
             }
@@ -838,12 +849,23 @@ mod android {
                 unsafe { self.device.destroy_image(image, None); }
                 return Err(VulkanAndroidBootstrapError::NoCompatibleImageMemoryType);
             };
+            // Charge the actual VkMemoryRequirements size, not the guest's
+            // logical payload size. The manager marks this allocation pinned
+            // until the RAII image owner destroys it after fence-safe retirement.
+            let accounting_id = match memory_manager.charge_external_backing(requirements.size) {
+                Ok(id) => id,
+                Err(_) => {
+                    unsafe { self.device.destroy_image(image, None); }
+                    return Err(VulkanAndroidBootstrapError::GuestGpuMemoryBudgetExceeded);
+                }
+            };
             let allocation_info = vk::MemoryAllocateInfo::default()
                 .allocation_size(requirements.size)
                 .memory_type_index(memory_type_index);
             let memory = match unsafe { self.device.allocate_memory(&allocation_info, None) } {
                 Ok(memory) => memory,
                 Err(error) => {
+                    let _ = memory_manager.release_external_backing(accounting_id);
                     unsafe { self.device.destroy_image(image, None); }
                     return Err(VulkanAndroidBootstrapError::Vulkan(error));
                 }
@@ -853,12 +875,47 @@ mod android {
                     self.device.free_memory(memory, None);
                     self.device.destroy_image(image, None);
                 }
+                let _ = memory_manager.release_external_backing(accounting_id);
                 return Err(VulkanAndroidBootstrapError::Vulkan(error));
             }
+            let aspect = if matches!(request.format, crate::switch1_gpu_compression::GuestSurfaceFormat::DepthStencil) {
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+            } else {
+                vk::ImageAspectFlags::COLOR
+            };
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(if request.layers > 1 {
+                    vk::ImageViewType::TYPE_2D_ARRAY
+                } else {
+                    vk::ImageViewType::TYPE_2D
+                })
+                .format(format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: request.layers,
+                });
+            let image_view = match unsafe { self.device.create_image_view(&view_info, None) } {
+                Ok(view) => view,
+                Err(error) => {
+                    unsafe {
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(memory, None);
+                    }
+                    let _ = memory_manager.release_external_backing(accounting_id);
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
             let representation = choose_host_surface_representation(layout, false);
             Ok(VulkanGuestSurfaceImage {
                 device: Arc::clone(&self.device),
+                memory_manager,
+                accounting_id,
                 image,
+                image_view,
                 memory,
                 format,
                 layout,
