@@ -678,6 +678,212 @@ pub fn decode_texture_sampler(raw: RawTextureDescriptor) -> Result<MaxwellTextur
     })
 }
 
+
+#[derive(Debug)]
+pub struct DeswizzledTexturePayload {
+    pub source: TextureDescriptorIdentity,
+    pub format: vk::Format,
+    pub width: u32,
+    pub height: u32,
+    pub mip_levels: u8,
+    pub mip_offsets: [u64; MAX_TEXTURE_MIP_LEVELS],
+    pub mip_byte_lengths: [u64; MAX_TEXTURE_MIP_LEVELS],
+    /// Dense row-major texture bytes, mip level zero first.
+    pub bytes: Vec<u8>,
+}
+
+/// Tegra X1 GOB byte offset for a 16-byte sector-aligned x coordinate.
+fn gob_byte_offset_2d(
+    x_bytes: u64,
+    y: u64,
+    gobs_wide: u64,
+    block_height_gobs: u64,
+) -> Result<u64, TexturePoolError> {
+    let block_rows = TEGRA_GOB_HEIGHT_BYTES.checked_mul(block_height_gobs)
+        .ok_or(TexturePoolError::AddressOverflow)?;
+    let block_index = (y / block_rows)
+        .checked_mul(gobs_wide)
+        .and_then(|value| value.checked_add(x_bytes / TEGRA_GOB_WIDTH_BYTES))
+        .ok_or(TexturePoolError::AddressOverflow)?;
+    let block_bytes = TEGRA_GOB_BYTES.checked_mul(block_height_gobs)
+        .ok_or(TexturePoolError::AddressOverflow)?;
+    let in_block = ((y % block_rows) / TEGRA_GOB_HEIGHT_BYTES)
+        .checked_mul(TEGRA_GOB_BYTES)
+        .ok_or(TexturePoolError::AddressOverflow)?;
+    let gx = x_bytes % TEGRA_GOB_WIDTH_BYTES;
+    let gy = y % TEGRA_GOB_HEIGHT_BYTES;
+    let in_gob = (gx / 32) * 256
+        + (gy / 2) * 64
+        + ((gx % 32) / 16) * 32
+        + (gy % 2) * 16
+        + gx % 16;
+    block_index.checked_mul(block_bytes)
+        .and_then(|value| value.checked_add(in_block))
+        .and_then(|value| value.checked_add(in_gob))
+        .ok_or(TexturePoolError::AddressOverflow)
+}
+
+/// Deswizzle a single-layer, 2D, block-linear Switch texture mip chain.
+/// Alternate horizontal GOB width, 3D GOB depth, array layers and MSAA remain
+/// unsupported and must be routed elsewhere rather than interpreted loosely.
+pub fn deswizzle_texture_payload(
+    header: MaxwellTextureHeader,
+    source_identity: TextureDescriptorIdentity,
+    source: &[u8],
+) -> Result<DeswizzledTexturePayload, TexturePoolError> {
+    if header.texture_type != MaxwellTextureType::TwoD
+        && header.texture_type != MaxwellTextureType::TwoDNoMipmap
+    {
+        return Err(TexturePoolError::UnsupportedTextureLayout);
+    }
+    if header.texture_type == MaxwellTextureType::TwoDNoMipmap && header.max_mip_level != 0 {
+        return Err(TexturePoolError::UnsupportedTextureLayout);
+    }
+    if header.depth_or_layers != 1
+        || header.gob_width_log2 != 0
+        || header.gob_depth_log2 != 0
+        || header.tile_width_in_gobs_log2 != 0
+    {
+        return Err(TexturePoolError::UnsupportedTextureLayout);
+    }
+    let required_source_len = usize::try_from(header.storage_byte_len)
+        .map_err(|_| TexturePoolError::AddressOverflow)?;
+    if source.len() < required_source_len {
+        return Err(TexturePoolError::TexturePayloadTooSmall);
+    }
+    let mut mip_offsets = [0u64; MAX_TEXTURE_MIP_LEVELS];
+    let mut mip_byte_lengths = [0u64; MAX_TEXTURE_MIP_LEVELS];
+    let mut total_linear_bytes = 0u64;
+    for level in 0..=header.max_mip_level {
+        let width = (header.width >> level).max(1);
+        let height = (header.height >> level).max(1);
+        let blocks_x = div_ceil(u64::from(width), u64::from(header.format.block_width));
+        let blocks_y = div_ceil(u64::from(height), u64::from(header.format.block_height));
+        let row_bytes = blocks_x.checked_mul(u64::from(header.format.bytes_per_block))
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        let linear_size = row_bytes.checked_mul(blocks_y)
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        let index = usize::from(level);
+        mip_offsets[index] = total_linear_bytes;
+        mip_byte_lengths[index] = linear_size;
+        total_linear_bytes = total_linear_bytes.checked_add(linear_size)
+            .ok_or(TexturePoolError::AddressOverflow)?;
+    }
+    let output_len = usize::try_from(total_linear_bytes)
+        .map_err(|_| TexturePoolError::AddressOverflow)?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(output_len)
+        .map_err(|_| TexturePoolError::TexturePayloadTooLarge)?;
+    output.resize(output_len, 0);
+
+    let mut source_offset = 0u64;
+    for level in 0..=header.max_mip_level {
+        let width = (header.width >> level).max(1);
+        let height = (header.height >> level).max(1);
+        let blocks_x = div_ceil(u64::from(width), u64::from(header.format.block_width));
+        let blocks_y = div_ceil(u64::from(height), u64::from(header.format.block_height));
+        let row_bytes = blocks_x.checked_mul(u64::from(header.format.bytes_per_block))
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        let gobs_wide = div_ceil(row_bytes, TEGRA_GOB_WIDTH_BYTES);
+        let mut block_height = 1u64 << header.gob_height_log2;
+        while block_height > 1
+            && blocks_y <= (block_height / 2) * TEGRA_GOB_HEIGHT_BYTES
+        {
+            block_height /= 2;
+        }
+        let block_rows = block_height.checked_mul(TEGRA_GOB_HEIGHT_BYTES)
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        let level_storage_size = gobs_wide
+            .checked_mul(div_ceil(blocks_y, block_rows))
+            .and_then(|count| count.checked_mul(TEGRA_GOB_BYTES))
+            .and_then(|bytes| bytes.checked_mul(block_height))
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        let level_storage_end = source_offset.checked_add(level_storage_size)
+            .ok_or(TexturePoolError::AddressOverflow)?;
+        if level_storage_end > header.storage_byte_len {
+            return Err(TexturePoolError::TexturePayloadTooSmall);
+        }
+
+        let row_bytes_usize = usize::try_from(row_bytes)
+            .map_err(|_| TexturePoolError::AddressOverflow)?;
+        let rows_usize = usize::try_from(blocks_y)
+            .map_err(|_| TexturePoolError::AddressOverflow)?;
+        let destination_base = usize::try_from(mip_offsets[usize::from(level)])
+            .map_err(|_| TexturePoolError::AddressOverflow)?;
+        for y in 0..rows_usize {
+            let y64 = y as u64;
+            let row_offset = y.checked_mul(row_bytes_usize)
+                .ok_or(TexturePoolError::AddressOverflow)?;
+            for x in (0..row_bytes_usize).step_by(16) {
+                let x64 = x as u64;
+                let tiled_offset = gob_byte_offset_2d(
+                    x64, y64, gobs_wide, block_height,
+                )?;
+                let source_at = source_offset.checked_add(tiled_offset)
+                    .ok_or(TexturePoolError::AddressOverflow)?;
+                let source_start = usize::try_from(source_at)
+                    .map_err(|_| TexturePoolError::AddressOverflow)?;
+                let length = (row_bytes_usize - x).min(16);
+                let source_end = source_start.checked_add(length)
+                    .ok_or(TexturePoolError::AddressOverflow)?;
+                let destination_start = destination_base.checked_add(row_offset)
+                    .and_then(|value| value.checked_add(x))
+                    .ok_or(TexturePoolError::AddressOverflow)?;
+                let destination_end = destination_start.checked_add(length)
+                    .ok_or(TexturePoolError::AddressOverflow)?;
+                let source_slice = source.get(source_start..source_end)
+                    .ok_or(TexturePoolError::TexturePayloadTooSmall)?;
+                let destination_slice = output.get_mut(destination_start..destination_end)
+                    .ok_or(TexturePoolError::AddressOverflow)?;
+                destination_slice.copy_from_slice(source_slice);
+            }
+        }
+        source_offset = level_storage_end;
+    }
+
+    Ok(DeswizzledTexturePayload {
+        source: source_identity,
+        format: header.format.vk_format,
+        width: header.width,
+        height: header.height,
+        mip_levels: header.max_mip_level + 1,
+        mip_offsets,
+        mip_byte_lengths,
+        bytes: output,
+    })
+}
+
+/// Resolve descriptor registers, copy the complete guest allocation with a
+/// stable revision, and deswizzle supported 2D mip chains for a Vulkan upload.
+pub fn read_and_deswizzle_texture<R: GuestGpuMemoryReader>(
+    snapshot: &MaxwellRenderStateSnapshot,
+    texture_index: u32,
+    sampler_index: u32,
+    reader: &R,
+) -> Result<(ResolvedMaxwellTextureBinding, DeswizzledTexturePayload), TexturePoolError> {
+    let binding = resolve_texture_sampler(snapshot, texture_index, sampler_index, reader)?;
+    let source_len = usize::try_from(binding.image_data.byte_len)
+        .map_err(|_| TexturePoolError::AddressOverflow)?;
+    let mut source = Vec::new();
+    source.try_reserve_exact(source_len)
+        .map_err(|_| TexturePoolError::TexturePayloadTooLarge)?;
+    source.resize(source_len, 0);
+    let copied_revision = reader.read_with_identity_and_revision(
+        binding.image_data.guest_address,
+        binding.image_data.identity,
+        &mut source,
+    ).map_err(|_| TexturePoolError::GuestAddressOutOfRange)?;
+    if copied_revision != binding.image_data.content_revision {
+        return Err(TexturePoolError::GuestMemoryChanged);
+    }
+    let payload = deswizzle_texture_payload(
+        binding.image_header,
+        binding.image_data,
+        &source,
+    )?;
+    Ok((binding, payload))
+}
+
 pub fn resolve_texture_sampler<R: GuestGpuMemoryReader>(
     snapshot: &MaxwellRenderStateSnapshot,
     texture_index: u32,
@@ -751,7 +957,7 @@ mod tests {
             | (2 << 19) | (3 << 22) | (4 << 25) | (5 << 28);
         words[1] = 0x0000_4000;
         words[2] = 3 << 21;
-        words[3] = 2;
+        words[3] = 4 << 3; // 16 GOBs high; one GOB wide/deep.
         words[4] = 1919 | (1 << 23);
         words[5] = 1079;
         RawTextureDescriptor { words }
@@ -767,7 +973,7 @@ mod tests {
         assert_eq!(header.component_swizzle, [2, 3, 4, 5]);
         assert_eq!(header.data_address, 0x4000);
         assert_eq!(header.level_zero_byte_len, 1920 * 1080 * 4);
-        assert_eq!(header.gob_width_log2, 2);
+        assert_eq!(header.gob_height_log2, 4);
     }
 
     #[test]
