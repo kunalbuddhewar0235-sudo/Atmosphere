@@ -8,6 +8,8 @@
 
 pub mod graphics_batch;
 pub mod memory;
+pub mod horizon_physical_memory;
+pub mod switch1_gpu_compression;
 pub mod diagnostic_input;
 pub mod runtime_policy;
 pub mod submission_tracker;
@@ -148,6 +150,8 @@ pub fn peanuts_rust_core_self_check() -> i32 {
     i32::from(
         core::mem::size_of::<usize>() == core::mem::size_of::<u64>()
             && memory::abi_self_check()
+            && horizon_physical_memory::abi_self_check()
+            && switch1_gpu_compression::abi_self_check()
             && diagnostic_input::abi_self_check()
             && guest_memory::thread_local_abi_self_check()
         && guest_memory_pools::abi_self_check()
