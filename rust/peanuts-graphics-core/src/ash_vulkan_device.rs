@@ -2046,11 +2046,18 @@ mod android {
                     .wait_dst_stage_mask(&wait_stages)
                     .command_buffers(&command_buffers)
                     .signal_semaphores(&signal_semaphores)];
-                if let Err(submit_error) = self.device.queue_submit(
-                    self.graphics_queue,
-                    &submit,
-                    frame_sync.in_flight_fence,
-                ) {
+                let submit_result = {
+                    let _queue_guard = self.graphics_queue_lock.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    unsafe {
+                        self.device.queue_submit(
+                            self.graphics_queue,
+                            &submit,
+                            frame_sync.in_flight_fence,
+                        )
+                    }
+                };
+                if let Err(submit_error) = submit_result {
                     let recovery = frame_sync.recover_after_acquire_failure();
                     return Err(unsubmitted(recovery.err().unwrap_or(submit_error)));
                 }
@@ -2063,10 +2070,12 @@ mod android {
                     .wait_semaphores(&present_waits)
                     .swapchains(&swapchains)
                     .image_indices(&image_indices);
-                let present_suboptimal = match swapchain.loader.queue_present(
-                    self.present_queue,
-                    &present_info,
-                ) {
+                let present_result = {
+                    let _queue_guard = self.graphics_queue_lock.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    unsafe { swapchain.loader.queue_present(self.present_queue, &present_info) }
+                };
+                let present_suboptimal = match present_result {
                     Ok(suboptimal) => suboptimal,
                     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                         return Ok(super::SwapchainPresentOutcome {
