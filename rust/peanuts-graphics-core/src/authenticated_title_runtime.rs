@@ -369,7 +369,7 @@ impl AuthenticatedTitleRuntime {
         let horizon_physical_memory = HorizonPhysicalMemory::switch1_retail_4gb_default()
             .map_err(|_| AuthenticatedTitleRuntimeError::InvalidConfiguration)?
             .into_shared()
-            .map_err(|_| AuthenticatedTitleRuntimeError::AllocationFailure)?;
+            .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
         let memory = GuestMemory::new_with_pools_and_horizon_memory(
             pool_plan.application_gameplay_bytes,
             memory_pools.clone(),
