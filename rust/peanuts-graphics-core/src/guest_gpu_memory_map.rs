@@ -443,17 +443,20 @@ impl GuestGpuMemoryMap {
         mapping_size: u64,
         gpu_va: u64,
     ) -> Result<(), GuestGpuMemoryMapError> {
-        let object = self.checked_object(identity)?;
+        let (object_byte_len, object_cpu_base) = {
+            let object = self.checked_object(identity)?;
+            (object.info.byte_len, object.info.guest_cpu_base)
+        };
         let end = buffer_offset.checked_add(mapping_size)
             .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
-        if mapping_size == 0 || end > object.info.byte_len
+        if mapping_size == 0 || end > object_byte_len
             || self.mapping_pins.contains_key(&gpu_va)
         {
             return Err(GuestGpuMemoryMapError::InvalidArgument);
         }
         self.mapping_pins.try_reserve(1)
             .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
-        let guest_address = object.info.guest_cpu_base
+        let guest_address = object_cpu_base
             .checked_add(buffer_offset)
             .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
         let size = usize::try_from(mapping_size)
