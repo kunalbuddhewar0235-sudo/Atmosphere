@@ -2036,17 +2036,18 @@ pub fn android_main(app: AndroidApp) {
             let requested_gpu_budget = guest_gpu_budget_from_sample(memory_sample).unwrap_or(0);
             if let Some(active) = active_vulkan_window.as_ref() {
                 let previous_gpu_budget = active._gpu.tegra_gpu_memory_manager()
-                    .map(|manager| manager.stats().budget_bytes);
+                    .map(|manager| manager.total_budget_bytes());
                 if let Some(previous) = previous_gpu_budget {
                     if previous != requested_gpu_budget {
                         if let Some(updated) = active._gpu
                             .set_tegra_gpu_memory_budget_limit(requested_gpu_budget)
                         {
                             eprintln!(
-                                "Peanuts GPU backing admission update: {} -> {} MiB; live={} MiB{}",
+                                "Peanuts GPU aggregate budget update: {} -> {} MiB; live={} MiB / {} MiB{}",
                                 previous / (1024 * 1024),
-                                updated.budget_bytes / (1024 * 1024),
+                                updated.total_budget_bytes / (1024 * 1024),
                                 updated.used_bytes / (1024 * 1024),
+                                updated.budget_bytes / (1024 * 1024),
                                 if updated.used_bytes > updated.budget_bytes { " (retained live allocations exceed new limit)" } else { "" },
                             );
                         }
