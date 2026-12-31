@@ -9,11 +9,12 @@
 //! On Vulkan devices (including Android ARM64 / Adreno 810),
 //! `VulkanGraphicsDrawExecutor` compiles and caches validated SPIR-V 1.3
 //! `VkShaderModule`s for translated Switch GM20B graphics shaders (bounded at
-//! `MAX_CACHED_GUEST_SHADER_MODULES`) and falls back to the bootstrap
-//! passthrough pair ONLY when the caller calls `record_draws` with no guest
-//! shaders attached. Failed guest shader translation never silently falls back
-//! to bootstrap shaders. Pipelines are cached with dynamic viewport/scissor to
-//! avoid resize rebuilds on TBDR.
+//! `MAX_CACHED_GUEST_SHADER_MODULES`). Bootstrap passthrough shaders and
+//! shaderless draws exist only in unit tests or the explicit
+//! `bringup-diagnostics` feature; normal production builds create no bootstrap
+//! shader modules and reject draws without translated guest shaders. Failed
+//! guest shader translation never silently falls back to test shaders. Pipelines
+//! are cached with dynamic viewport/scissor to avoid resize rebuilds on TBDR.
 //!
 //! SCOPE BOUNDARY:
 //! Straight-line GM20B Vertex/Fragment programs with reflected uniform-buffer
@@ -28,9 +29,9 @@ use crate::maxwell_gm20b_graphics::{
     decode_and_lower_gm20b_graphics_program, validate_vertex_fragment_linkage, Gm20bDecodeError,
     MAXWELL_CBUF_BANKS,
 };
-use crate::maxwell_graphics_spirv::{
-    emit_bootstrap_graphics_shader_pair, emit_gm20b_graphics_spirv,
-};
+#[cfg(any(test, feature = "bringup-diagnostics"))]
+use crate::maxwell_graphics_spirv::emit_bootstrap_graphics_shader_pair;
+use crate::maxwell_graphics_spirv::emit_gm20b_graphics_spirv;
 #[cfg(any(test, feature = "bringup-diagnostics"))]
 use crate::maxwell_pushbuffer::{PACKET_IMMEDIATE, PACKET_INCREMENTING};
 use crate::maxwell_shader_ir::ShaderStage;
@@ -1400,22 +1401,33 @@ impl VulkanGraphicsDrawExecutor {
         initial_upload_capacity: u64,
         graphics_limits: GraphicsDeviceLimits,
     ) -> Result<Self, VulkanGraphicsExecutorError> {
-        let pair = emit_bootstrap_graphics_shader_pair()?;
-        let vertex_digest = spirv_digest(&pair.vertex);
-        let fragment_digest = spirv_digest(&pair.fragment);
+        #[cfg(any(test, feature = "bringup-diagnostics"))]
+        let (vertex_module, fragment_module, vertex_digest, fragment_digest) = {
+            let pair = emit_bootstrap_graphics_shader_pair()?;
+            let vertex_digest = spirv_digest(&pair.vertex);
+            let fragment_digest = spirv_digest(&pair.fragment);
 
-        let create_module = |spirv: &SpirvShaderModule| -> Result<vk::ShaderModule, vk::Result> {
-            let info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
-            unsafe { device.create_shader_module(&info, None) }
+            let create_module = |spirv: &SpirvShaderModule| -> Result<vk::ShaderModule, vk::Result> {
+                let info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
+                unsafe { device.create_shader_module(&info, None) }
+            };
+            let vertex_module = create_module(&pair.vertex)?;
+            let fragment_module = match create_module(&pair.fragment) {
+                Ok(module) => module,
+                Err(error) => {
+                    unsafe { device.destroy_shader_module(vertex_module, None); }
+                    return Err(error.into());
+                }
+            };
+            (vertex_module, fragment_module, vertex_digest, fragment_digest)
         };
-        let vertex_module = create_module(&pair.vertex)?;
-        let fragment_module = match create_module(&pair.fragment) {
-            Ok(module) => module,
-            Err(error) => {
-                unsafe { device.destroy_shader_module(vertex_module, None); }
-                return Err(error.into());
-            }
-        };
+        #[cfg(not(any(test, feature = "bringup-diagnostics")))]
+        let (vertex_module, fragment_module, vertex_digest, fragment_digest) = (
+            vk::ShaderModule::null(),
+            vk::ShaderModule::null(),
+            [0; 32],
+            [0; 32],
+        );
         let upload_buffer = match StagingUploadBuffer::create(
             Arc::clone(&device),
             &memory_properties,
@@ -1425,8 +1437,12 @@ impl VulkanGraphicsDrawExecutor {
             Ok(buffer) => buffer,
             Err(error) => {
                 unsafe {
-                    device.destroy_shader_module(fragment_module, None);
-                    device.destroy_shader_module(vertex_module, None);
+                    if fragment_module != vk::ShaderModule::null() {
+                        device.destroy_shader_module(fragment_module, None);
+                    }
+                    if vertex_module != vk::ShaderModule::null() {
+                        device.destroy_shader_module(vertex_module, None);
+                    }
                 }
                 return Err(error);
             }
@@ -1973,13 +1989,20 @@ impl VulkanGraphicsDrawExecutor {
                     )?;
                     (vertex_module, vertex_digest, fragment_module, fragment_digest)
                 } else {
-                    validate_bootstrap_passthrough_inputs(&draw.plan)?;
-                    (
-                        self.vertex_module,
-                        self.vertex_digest,
-                        self.fragment_module,
-                        self.fragment_digest,
-                    )
+                    #[cfg(any(test, feature = "bringup-diagnostics"))]
+                    {
+                        validate_bootstrap_passthrough_inputs(&draw.plan)?;
+                        (
+                            self.vertex_module,
+                            self.vertex_digest,
+                            self.fragment_module,
+                            self.fragment_digest,
+                        )
+                    }
+                    #[cfg(not(any(test, feature = "bringup-diagnostics")))]
+                    {
+                        return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
+                    }
                 };
             let (pipeline_layout, pipeline, descriptor_set_layout) = self.ensure_pipeline(
                 &draw.plan,
