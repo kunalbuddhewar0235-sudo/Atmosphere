@@ -1154,16 +1154,13 @@ pub fn decode_and_lower_gm20b_graphics_program(
 
         if (raw & TLD_B_MASK) == TLD_B_VALUE {
             require_pt_predicate(slot_index, raw)?;
-            if bit(raw, 35)
-                || bit(raw, 50)
-                || bit(raw, 28)
-                || ((raw >> 29) & 0x3) != 1
-                || ((raw >> 31) & 0xf) != 0xf
-                || ((raw >> 36) & 0x1fff) != 0
-            {
+            // GM107's instruction table names AOFFI at bit 35, MS at bit 50,
+            // CL at bit 54, NODEP at bit 49 and ARRAY at bit 28. TIC itself
+            // carries the actual texture dimension and layer count.
+            if bit(raw, 35) || bit(raw, 50) || bit(raw, 54) || bit(raw, 49) || bit(raw, 28) {
                 return Err(Gm20bDecodeError::UnsupportedModifier {
                     slot_index,
-                    detail: "tld_b_requires_2d_lz_rgba_no_aoffi_no_ms",
+                    detail: "tld_b_requires_no_aoffi_ms_cl_nodep_array",
                 });
             }
             let dst = (raw & 0xff) as u8;
@@ -1565,15 +1562,13 @@ pub mod encode {
         with_pt(MOV32I_VALUE | u64::from(dst) | (0xfu64 << 12) | (u64::from(bits) << 20))
     }
 
-    /// Test encoder for the documented GM20B bindless 2D TLD.B.LZ form.
+    /// Test encoder for the GM20B bindless 2D TLD.B base form.
     pub fn tld_b_2d_lz_rgba(dst: u8, coordinate_register: u8, handle_register: u8) -> u64 {
         with_pt(
             TLD_B_VALUE
                 | u64::from(dst)
                 | (u64::from(coordinate_register) << 8)
-                | (u64::from(handle_register) << 20)
-                | (1u64 << 29)
-                | (0xfu64 << 31),
+                | (u64::from(handle_register) << 20),
         )
     }
 
@@ -1729,13 +1724,12 @@ mod tests {
             })
         ));
 
-        let wrong_dimension = encode::tld_b_2d_lz_rgba(0, 4, 12) & !(0x3u64 << 29);
-        let wrong_dimension = wrong_dimension | (2u64 << 29);
-        let invalid = encode::pack_program(&fs_sph, &[encode::mov32i(12, 1), wrong_dimension, encode::exit_al()]);
+        let array_texture = encode::tld_b_2d_lz_rgba(0, 4, 12) | (1u64 << 28);
+        let invalid = encode::pack_program(&fs_sph, &[encode::mov32i(12, 1), array_texture, encode::exit_al()]);
         assert!(matches!(
             decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &invalid),
             Err(Gm20bDecodeError::UnsupportedModifier {
-                detail: "tld_b_requires_2d_lz_rgba_no_aoffi_no_ms",
+                detail: "tld_b_requires_no_aoffi_ms_cl_nodep_array",
                 ..
             })
         ));
