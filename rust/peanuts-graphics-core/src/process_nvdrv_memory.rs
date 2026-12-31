@@ -319,6 +319,11 @@ mod tests {
         }
 
         let memory = process.address_space_mut().expect("process memory");
+        assert_eq!(
+            memory.write(0x1000, &[0x77]),
+            Err(MemoryError::GpuWriteBusy),
+            "CPU writes remain blocked while the submitted GPU may write the PFN",
+        );
         memory.unmap(0x1000).expect("guest unmap after NVGPU retirement");
         memory.trim_cached_backing_pages();
         assert_eq!(
@@ -329,7 +334,7 @@ mod tests {
         );
         assert_eq!(gpu_memory_map.pending_gpu_submission_count(), 1);
 
-        gpu_memory_map.retire_gpu_submission(41);
+        gpu_memory_map.retire_gpu_submission(41, memory);
         assert_eq!(
             physical.lock().unwrap_or_else(|error| error.into_inner())
                 .pool_stats(HorizonMemoryPool::Application).allocated_pages,
