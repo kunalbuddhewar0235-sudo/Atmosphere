@@ -44,7 +44,7 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Hard upper bound for transient vertex/index staging per draw batch (16 MiB)
@@ -635,6 +635,18 @@ pub enum Gm20bShaderCompileError {
     AllocationFailure,
 }
 
+/// One compile-time-known bindless TIC reference used by TLD.B.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestTextureDescriptorBinding {
+    pub stage: ShaderStage,
+    pub texture_index: u32,
+    pub sampler_index: u32,
+    pub descriptor_binding: u32,
+}
+
+pub const MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE: usize = 32;
+pub const GUEST_TEXTURE_DESCRIPTOR_BINDING_BASE: u32 = 36;
+
 /// Validated, linked, SPIR-V 1.3 vertex/fragment shader pair translated from raw
 /// Switch GM20B graphics program images.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -647,6 +659,7 @@ pub struct CompiledGuestGraphicsShaderPair {
     /// Descriptor binding -> minimum byte range. Vertex banks use 0..18;
     /// fragment banks use 18..36 so equal bank indices remain stage-distinct.
     pub constant_buffers: HashMap<u32, u64>,
+    pub texture_bindings: Vec<GuestTextureDescriptorBinding>,
 }
 
 impl CompiledGuestGraphicsShaderPair {
@@ -691,6 +704,21 @@ impl CompiledGuestGraphicsShaderPair {
             }
         }
 
+        let mut texture_bindings = Vec::new();
+        texture_bindings.try_reserve_exact(
+            MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE * 2,
+        ).map_err(|_| Gm20bShaderCompileError::AllocationFailure)?;
+        collect_guest_texture_bindings(
+            &vs_ir,
+            ShaderStage::Vertex,
+            &mut texture_bindings,
+        )?;
+        collect_guest_texture_bindings(
+            &fs_ir,
+            ShaderStage::Fragment,
+            &mut texture_bindings,
+        )?;
+
         Ok(Self {
             vertex_spirv,
             fragment_spirv,
@@ -698,8 +726,48 @@ impl CompiledGuestGraphicsShaderPair {
             fragment_digest,
             vertex_inputs: vs_ir.vertex_inputs,
             constant_buffers,
+            texture_bindings,
         })
     }
+}
+
+
+fn collect_guest_texture_bindings(
+    ir: &Gm20bGraphicsIr,
+    stage: ShaderStage,
+    output: &mut Vec<GuestTextureDescriptorBinding>,
+) -> Result<(), Gm20bShaderCompileError> {
+    let mut indices = BTreeSet::new();
+    for op in &ir.ops {
+        if let Gm20bGraphicsOp::TextureFetch2DLevelZero {
+            texture_index,
+            sampler_index,
+            ..
+        } = op
+        {
+            indices.insert((*texture_index, *sampler_index));
+        }
+    }
+    if indices.len() > MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE {
+        return Err(Gm20bShaderCompileError::AllocationFailure);
+    }
+    let stage_base = match stage {
+        ShaderStage::Vertex => GUEST_TEXTURE_DESCRIPTOR_BINDING_BASE,
+        ShaderStage::Fragment => GUEST_TEXTURE_DESCRIPTOR_BINDING_BASE
+            + MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE as u32,
+        _ => return Err(Gm20bShaderCompileError::AllocationFailure),
+    };
+    for (slot, (texture_index, sampler_index)) in indices.into_iter().enumerate() {
+        let descriptor_binding = stage_base.checked_add(slot as u32)
+            .ok_or(Gm20bShaderCompileError::AllocationFailure)?;
+        output.push(GuestTextureDescriptorBinding {
+            stage,
+            texture_index,
+            sampler_index,
+            descriptor_binding,
+        });
+    }
+    Ok(())
 }
 
 fn is_float_compatible_vk_format(format: vk::Format) -> bool {
