@@ -704,7 +704,7 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
-    use crate::horizon_physical_memory::{HorizonPhysicalMemory, HorizonMemoryPool};
+    use crate::horizon_physical_memory::HorizonPhysicalMemory;
 
     fn four_gib_plan() -> GuestMemoryPoolPlan {
         GuestMemoryPoolPlan::calculate(
