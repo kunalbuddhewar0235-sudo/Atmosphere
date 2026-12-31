@@ -766,6 +766,10 @@ mod android {
         pub texture_index: u32,
         pub sampler_index: u32,
         pub sampler_state: MaxwellTextureSampler,
+        pub header_identity: GuestGpuBufferIdentity,
+        pub header_revision: u64,
+        pub sampler_identity: GuestGpuBufferIdentity,
+        pub sampler_revision: u64,
     }
 
 
@@ -1576,6 +1580,10 @@ mod android {
                 texture_index,
                 sampler_index,
                 sampler_state: binding.sampler,
+                header_identity: binding.header_descriptor.identity,
+                header_revision: binding.header_descriptor.content_revision,
+                sampler_identity: binding.sampler_descriptor.identity,
+                sampler_revision: binding.sampler_descriptor.content_revision,
             })
         }
 
