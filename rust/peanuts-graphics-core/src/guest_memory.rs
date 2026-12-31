@@ -411,10 +411,9 @@ fn try_copy_page_bytes(source: &[u8; PAGE_SIZE]) -> Result<GuestBackingPage, Mem
 impl GuestMemory {
     /// Create an independent snapshot. All fallible Vec/HashMap/page-copy
     /// allocations return AllocationFailure before a snapshot is published.
-    /// FallibleShared page owners and Vec/HashMap capacity are checked before
-    /// publication. The ordered fallible ordered region index has explicit fallible
-    /// insertion API; its explicit policy is process-fatal OOM (no Result is
-    /// returned and no partially usable snapshot is published).
+    /// FallibleShared page owners and the Vec-backed region index reserve
+    /// capacity before publication. Metadata OOM returns AllocationFailure;
+    /// no partially usable snapshot is published.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         let total_page_slots = self.regions.values().try_fold(0usize, |total, region| {
             total.checked_add(region.pages.len()).ok_or(MemoryError::AllocationFailure)
