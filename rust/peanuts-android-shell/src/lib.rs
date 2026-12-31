@@ -15,8 +15,8 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
-    clear_title_hid_touches, update_title_hid_axes, update_title_hid_key,
-    update_title_hid_touch, AndroidTitleSessionDrawBackend,
+    reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
+    update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
@@ -1199,6 +1199,11 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                    // Release held controller/touch state so a suspended
+                    // activity cannot leave buttons stuck in the guest.
+                    if let Some(session) = active_title_session_handle() {
+                        let _ = reset_title_hid_input(session);
+                    }
                     // Retire/cancel pending live submissions and destroy
                     // swapchain/surface/device before the Activity releases the window.
                     shutdown_active_window(&mut active_vulkan_window);
@@ -1256,6 +1261,9 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
+                    if let Some(session) = active_title_session_handle() {
+                        let _ = reset_title_hid_input(session);
+                    }
                     shutdown_active_window(&mut active_vulkan_window);
                     destroy_requested = true;
                 }
