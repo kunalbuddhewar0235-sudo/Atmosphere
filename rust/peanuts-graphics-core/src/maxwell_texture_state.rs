@@ -697,7 +697,7 @@ impl DeswizzledTexturePayload {
     /// The offsets address the dense linear buffer produced by the GOB decoder.
     pub fn vk_buffer_image_copy_regions(
         &self,
-    ) -> Result<Vec<vk::BufferImageCopy<'static>>, TexturePoolError> {
+    ) -> Result<Vec<vk::BufferImageCopy>, TexturePoolError> {
         let mip_count = usize::from(self.mip_levels);
         if mip_count == 0 || mip_count > MAX_TEXTURE_MIP_LEVELS {
             return Err(TexturePoolError::InvalidMipView);
