@@ -1260,6 +1260,11 @@ pub fn android_main(app: AndroidApp) {
                         }) {}
                     }
                 }
+                PollEvent::Main(MainEvent::LostFocus | MainEvent::Pause | MainEvent::Stop) => {
+                    if let Some(session) = active_title_session_handle() {
+                        let _ = reset_title_hid_input(session);
+                    }
+                }
                 PollEvent::Main(MainEvent::Destroy) => {
                     if let Some(session) = active_title_session_handle() {
                         let _ = reset_title_hid_input(session);
