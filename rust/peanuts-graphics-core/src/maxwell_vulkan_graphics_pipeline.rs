@@ -1927,6 +1927,15 @@ impl VulkanGraphicsDrawExecutor {
         default_guest_shaders: Option<&CompiledGuestGraphicsShaderPair>,
         native_buffers: Option<&[NativeGpuBufferBinding]>,
     ) -> Result<(), VulkanGraphicsExecutorError> {
+        // In normal builds, reject shaderless batches before uploading buffers or
+        // recording viewport/scissor state. The bootstrap path exists only for
+        // unit tests and explicit bring-up diagnostics.
+        #[cfg(not(any(test, feature = "bringup-diagnostics")))]
+        if default_guest_shaders.is_none()
+            && batch.draws.iter().any(|draw| draw.guest_shaders.is_none())
+        {
+            return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
+        }
         if batch.draws.iter().any(|draw| draw.guest_shaders.is_some())
             && default_guest_shaders.is_none()
             && batch.draws.iter().any(|draw| draw.guest_shaders.is_none())
