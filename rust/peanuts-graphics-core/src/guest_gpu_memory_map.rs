@@ -224,6 +224,7 @@ struct GuestGpuDeviceMappingPins {
     guest_mapping_id: u64,
     guest_address: u64,
     byte_len: usize,
+    access: ResourceAccess,
     physical_pages: Vec<PhysicalPageReferenceLease>,
 }
 
@@ -232,9 +233,9 @@ pub struct GuestGpuMemoryMap {
     objects: HashMap<u32, GuestGpuMemoryObject>,
     /// DeviceMapping references and GuestMemory unmap guards per GPU VA.
     mapping_pins: HashMap<u64, GuestGpuDeviceMappingPins>,
-    /// GPU-submission references survive NVGPU unmap until the matching
-    /// Vulkan frame fence is known to have completed.
-    submission_pins: HashMap<u64, Vec<PhysicalPageReferenceLease>>,
+    /// GuestMemory-owned backing-slot/PFN pins survive NvGPU unmap until
+    /// the matching Vulkan frame fence has completed.
+    submission_pins: HashMap<u64, Vec<u64>>,
     next_generation: u64,
 }
 
@@ -450,9 +451,9 @@ impl GuestGpuMemoryMap {
         mapping_size: u64,
         gpu_va: u64,
     ) -> Result<(), GuestGpuMemoryMapError> {
-        let (object_byte_len, object_cpu_base) = {
+        let (object_byte_len, object_cpu_base, access) = {
             let object = self.checked_object(identity)?;
-            (object.info.byte_len, object.info.guest_cpu_base)
+            (object.info.byte_len, object.info.guest_cpu_base, object.info.access)
         };
         let end = buffer_offset.checked_add(mapping_size)
             .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
@@ -484,55 +485,76 @@ impl GuestGpuMemoryMap {
             guest_mapping_id,
             guest_address,
             byte_len: size,
+            access,
             physical_pages,
         });
         Ok(())
     }
 
-    /// Retain every committed PFN reachable through a currently mapped
-    /// NvGPU resource for one queued submission. Capturing all active mappings
-    /// is conservative: it prevents unmap/release races even before the draw
-    /// decoder exposes exact per-command resource read/write ranges.
-    ///
-    /// Reserve and acquire references into a private vector first. The map is
-    /// changed only after every reference has been acquired successfully.
+    /// Retain the actual guest backing slots for every active NvGPU mapping.
+    /// This preserves host bytes across CPU unmap and blocks guest CPU writes
+    /// through aliases for resources that the GPU may modify.
     pub fn retain_gpu_submission(
         &mut self,
         submission_id: u64,
-        guest_memory: &GuestMemory,
+        guest_memory: &mut GuestMemory,
     ) -> Result<(), GuestGpuMemoryMapError> {
         if submission_id == 0 || self.submission_pins.contains_key(&submission_id) {
             return Err(GuestGpuMemoryMapError::InvalidArgument);
         }
         self.submission_pins.try_reserve(1)
             .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
-        let mut retained = Vec::new();
+        let mut retained_pin_ids = Vec::new();
+        retained_pin_ids.try_reserve_exact(self.mapping_pins.len())
+            .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
+
         for mapping in self.mapping_pins.values() {
-            let mut pages = guest_memory.retain_physical_range(
+            let blocks_cpu_writes = mapping.access.permits(ResourceAccess::WriteOnly);
+            match guest_memory.retain_gpu_submission_range(
                 mapping.guest_address,
                 mapping.byte_len,
-                crate::horizon_physical_memory::PhysicalReferenceKind::GpuSubmission,
-            )?;
-            retained.try_reserve(pages.len())
-                .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
-            retained.append(&mut pages);
+                blocks_cpu_writes,
+            ) {
+                Ok(pin_id) => retained_pin_ids.push(pin_id),
+                Err(error) => {
+                    for pin_id in retained_pin_ids.drain(..) {
+                        guest_memory.release_gpu_submission_range(pin_id);
+                    }
+                    return Err(error.into());
+                }
+            }
         }
-        self.submission_pins.insert(submission_id, retained);
+        self.submission_pins.insert(submission_id, retained_pin_ids);
         Ok(())
     }
 
-    /// Release the submission's physical-page references after its Vulkan
-    /// fence has signaled, or after confirmed device-idle recovery for an
-    /// abandoned submission. Missing IDs are treated as already retired.
-    pub fn retire_gpu_submission(&mut self, submission_id: u64) -> bool {
-        self.submission_pins.remove(&submission_id).is_some()
+    /// Release GuestMemory-owned page-slot and PFN references after the Vulkan
+    /// fence has signaled or after a successful device-idle recovery boundary.
+    pub fn retire_gpu_submission(
+        &mut self,
+        submission_id: u64,
+        guest_memory: &mut GuestMemory,
+    ) -> bool {
+        let Some(pin_ids) = self.submission_pins.remove(&submission_id) else {
+            return false;
+        };
+        for pin_id in pin_ids {
+            guest_memory.release_gpu_submission_range(pin_id);
+        }
+        true
     }
 
     /// Emergency retirement is legal only after vkDeviceWaitIdle succeeds.
-    /// It exists for explicit Android device-teardown recovery, never for a
-    /// failed fence wait or an ordinary NvGPU unmap.
-    pub fn retire_all_gpu_submissions_after_device_idle(&mut self) {
-        self.submission_pins.clear();
+    pub fn retire_all_gpu_submissions_after_device_idle(
+        &mut self,
+        guest_memory: &mut GuestMemory,
+    ) {
+        let pending = core::mem::take(&mut self.submission_pins);
+        for (_, pin_ids) in pending {
+            for pin_id in pin_ids {
+                guest_memory.release_gpu_submission_range(pin_id);
+            }
+        }
     }
 
     pub fn pending_gpu_submission_count(&self) -> usize {
