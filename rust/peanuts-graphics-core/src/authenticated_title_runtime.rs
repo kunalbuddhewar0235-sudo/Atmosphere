@@ -1274,6 +1274,9 @@ impl AuthenticatedTitleRuntime {
         shader_pairs
             .try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut render_state_snapshots = Vec::new();
+        render_state_snapshots.try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut offsets = Vec::new();
         offsets
             .try_reserve_exact(events.len())
@@ -1301,6 +1304,7 @@ impl AuthenticatedTitleRuntime {
                 shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
             }
             shader_pairs.push(guest_shaders.map(|(_, pair)| pair));
+            render_state_snapshots.push(event.render_state);
 
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
                 .ok_or(PendingDrawStageError::Plan(
@@ -1334,10 +1338,11 @@ impl AuthenticatedTitleRuntime {
             .try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
-        for ((plan, upload_offset), guest_shaders) in plans
+        for (((plan, upload_offset), guest_shaders), render_state_snapshot) in plans
             .into_iter()
             .zip(offsets.into_iter())
             .zip(shader_pairs.into_iter())
+            .zip(render_state_snapshots.into_iter())
         {
             let start = usize::try_from(upload_offset)
                 .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
@@ -1352,6 +1357,7 @@ impl AuthenticatedTitleRuntime {
             staged_draws.push(StagedGraphicsDraw {
                 plan,
                 upload_offset,
+                render_state_snapshot,
                 guest_shaders,
             });
         }
