@@ -280,6 +280,18 @@ impl HidInputState {
         }
     }
 
+    /// Release all host input when the Android surface is suspended or lost.
+    /// Pressed buttons and axes are removed immediately; active touches become
+    /// inactive so the next guest HID sample can publish their End transition.
+    pub fn clear_all(&mut self) {
+        let had_devices = self.devices.iter().any(Option::is_some);
+        self.devices.fill(None);
+        if had_devices {
+            self.next_sample_number();
+        }
+        self.clear_touches();
+    }
+
     /// Retire released pointers after one snapshot has been handed to the
     /// Horizon HID ring writer. This preserves the guest-visible End sample.
     pub fn retire_touch_end_states(&mut self) {
@@ -404,6 +416,29 @@ fn normalize_coordinate(value: f32, dimension: u32) -> Result<u16, HidInputError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_all_releases_controller_state_and_preserves_touch_end_sample() {
+        let mut input = HidInputState::default();
+        assert!(input.update_android_key(4, 96, true).unwrap());
+        input.update_android_axes(4, 0.5, -0.5, 0.25, -0.25, 1.0, 0.5).unwrap();
+        input.update_touch(3, 10.0, 20.0, 100, 100, true).unwrap();
+
+        input.clear_all();
+        let released = input.snapshot();
+        assert_eq!(released.buttons, 0);
+        assert_eq!(released.left_stick_x, 0);
+        assert_eq!(released.left_stick_y, 0);
+        assert_eq!(released.right_stick_x, 0);
+        assert_eq!(released.right_stick_y, 0);
+        assert_eq!(released.left_trigger, 0);
+        assert_eq!(released.right_trigger, 0);
+        assert_eq!(released.touch_count, 1);
+        assert!(!released.touches[0].active);
+
+        input.retire_touch_end_states();
+        assert_eq!(input.snapshot().touch_count, 0);
+    }
 
     #[test]
     fn touch_start_is_emitted_once_until_next_inactive_to_active_transition() {
