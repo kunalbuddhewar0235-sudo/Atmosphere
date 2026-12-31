@@ -1,9 +1,9 @@
 //! Rust-only Android NativeActivity entry point.
 //!
-//! This shell owns Activity lifecycle, native input and Vulkan presentation.
-//! The current idle surface is deliberately non-interactive; the launcher,
-//! Android document picker and authenticated title selection remain separate
-//! integration stages and are not replaced by production diagnostic content.
+//! This shell owns Activity lifecycle, native input, a Rust-rendered package
+//! library, authenticated title selection, guest execution and Vulkan presentation.
+//! Packages are selected from the app-specific games folder. The Android SAF
+//! picker is intentionally excluded while this runtime forbids Java/JNI bridges.
 
 #[cfg(target_os = "android")]
 use android_activity::{
