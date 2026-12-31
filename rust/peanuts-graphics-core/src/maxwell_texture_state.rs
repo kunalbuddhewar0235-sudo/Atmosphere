@@ -691,6 +691,51 @@ pub struct DeswizzledTexturePayload {
     /// Dense row-major texture bytes, mip level zero first.
     pub bytes: Vec<u8>,
 }
+ 
+impl DeswizzledTexturePayload {
+    /// Prepare one tightly packed Vulkan buffer-to-image copy region per mip.
+    /// The offsets address the dense linear buffer produced by the GOB decoder.
+    pub fn vk_buffer_image_copy_regions(
+        &self,
+    ) -> Result<Vec<vk::BufferImageCopy<'static>>, TexturePoolError> {
+        let mip_count = usize::from(self.mip_levels);
+        if mip_count == 0 || mip_count > MAX_TEXTURE_MIP_LEVELS {
+            return Err(TexturePoolError::InvalidMipView);
+        }
+        let mut regions = Vec::new();
+        regions.try_reserve_exact(mip_count)
+            .map_err(|_| TexturePoolError::TexturePayloadTooLarge)?;
+        for level in 0..self.mip_levels {
+            let index = usize::from(level);
+            let end = self.mip_offsets[index]
+                .checked_add(self.mip_byte_lengths[index])
+                .ok_or(TexturePoolError::AddressOverflow)?;
+            if end > self.bytes.len() as u64 {
+                return Err(TexturePoolError::TexturePayloadTooSmall);
+            }
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(self.mip_offsets[index])
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: u32::from(level),
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                    .image_extent(vk::Extent3D {
+                        width: (self.width >> level).max(1),
+                        height: (self.height >> level).max(1),
+                        depth: 1,
+                    }),
+            );
+        }
+        Ok(regions)
+    }
+}
+
 
 /// Tegra X1 GOB byte offset for a 16-byte sector-aligned x coordinate.
 fn gob_byte_offset_2d(
@@ -1303,6 +1348,39 @@ mod tests {
             read_and_deswizzle_texture(&texture_snapshot(), 0, 0, &reader).err(),
             Some(TexturePoolError::GuestMemoryChanged),
         );
+    }
+
+
+
+    #[test]
+    fn prepares_tightly_packed_vulkan_buffer_image_copies_for_each_mip() {
+        let mut descriptor = small_2d_header(1);
+        descriptor.words[4] = 15 | (1 << 23);
+        descriptor.words[5] = 15;
+        descriptor.words[3] = (1 << 3) | (1 << 28);
+        let header = decode_texture_header(descriptor).expect("valid two-mip header");
+        let mut tiled = vec![0u8; 1536];
+        let result = deswizzle_texture_payload(
+            header,
+            TextureDescriptorIdentity {
+                identity: crate::guest_gpu_memory_map::GuestGpuBufferIdentity {
+                    memory_handle: 15, allocation_generation: 1, allocation_offset: 0,
+                },
+                content_revision: 1,
+                guest_address: 0x4000,
+                byte_len: 1536,
+            },
+            &tiled,
+        ).expect("deswizzle two-level test image");
+        let copies = result.vk_buffer_image_copy_regions().expect("Vulkan mip copy regions");
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0].buffer_offset, 0);
+        assert_eq!(copies[0].image_extent.width, 16);
+        assert_eq!(copies[0].image_extent.height, 16);
+        assert_eq!(copies[1].buffer_offset, 1024);
+        assert_eq!(copies[1].image_extent.width, 8);
+        assert_eq!(copies[1].image_extent.height, 8);
+        assert_eq!(copies[1].image_subresource.mip_level, 1);
     }
 
 
