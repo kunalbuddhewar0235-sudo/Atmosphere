@@ -106,13 +106,19 @@ pub fn classify_gm20b_exit_instruction(raw: u64) -> Gm20bExitInstructionClass {
     let predicate = ((raw >> 16) & 0x7) as u8;
     let inverted = bit(raw, 19);
     let condition = (raw & 0x1f) as u8;
+    // FCSM_TR is a hardware condition code that is never taken by the
+    // documented VertexA path; the source format permits any predicate
+    // selector/inversion on that guard.
+    if condition == 0x1c {
+        return Gm20bExitInstructionClass::VertexAConditionalFcsMTr;
+    }
     if predicate != MAXWELL_PT || inverted {
         return Gm20bExitInstructionClass::Unsupported;
     }
-    match condition {
-        COND_AL => Gm20bExitInstructionClass::Unconditional,
-        0x1c => Gm20bExitInstructionClass::VertexAConditionalFcsMTr,
-        _ => Gm20bExitInstructionClass::Unsupported,
+    if condition == COND_AL {
+        Gm20bExitInstructionClass::Unconditional
+    } else {
+        Gm20bExitInstructionClass::Unsupported
     }
 }
 
@@ -1762,14 +1768,21 @@ mod tests {
     }
 
     #[test]
-    fn classifies_only_the_documented_vertex_a_fcsm_tr_exit() {
+    fn classifies_vertex_a_fcsm_tr_guard_independent_of_predicate_encoding() {
         let raw = EXIT_VALUE | (u64::from(MAXWELL_PT) << 16) | 0x1c;
         assert_eq!(
             classify_gm20b_exit_instruction(raw),
             Gm20bExitInstructionClass::VertexAConditionalFcsMTr,
         );
+        // FCSM_TR remains the same never-taken CC guard with another
+        // predicate selector and its inversion bit set.
         assert_eq!(
-            classify_gm20b_exit_instruction(raw | (1 << 19)),
+            classify_gm20b_exit_instruction(EXIT_VALUE | (2 << 16) | (1 << 19) | 0x1c),
+            Gm20bExitInstructionClass::VertexAConditionalFcsMTr,
+        );
+        // For AL EXIT, the ordinary bounded decoder still requires PT.
+        assert_eq!(
+            classify_gm20b_exit_instruction(EXIT_VALUE | (2 << 16) | 0x0f),
             Gm20bExitInstructionClass::Unsupported,
         );
     }
