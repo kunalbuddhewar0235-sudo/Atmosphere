@@ -48,8 +48,8 @@ pub fn detect_package_format(
     Err(PackageFormatError::Unsupported)
 }
 
-/// Stable FFI wrapper. Prefix buffers are read from the open Android file
-/// descriptor by the thin JNI adapter; no whole package is copied into Rust.
+/// Raw-pointer Rust API for callers that already own bounded prefix buffers.
+/// This function uses the Rust ABI; it is not a C ABI or JNI entry point.
 pub unsafe fn peanuts_diagnostic_detect_package_format(
     file_size: u64,
     package_prefix: *const u8,
