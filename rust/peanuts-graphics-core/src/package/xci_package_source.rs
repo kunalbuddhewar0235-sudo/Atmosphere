@@ -164,11 +164,19 @@ impl<'a> XciSecurePackageSource<'a> {
     ) -> Result<(), SourceReadError> {
         let mut written = 0usize;
         while written < output.len() {
-            let range = self.data_ranges.iter().find(|range| {
-                range.size != 0
-                    && data_offset >= range.logical_offset
-                    && data_offset - range.logical_offset < range.size
-            }).ok_or(SourceReadError::OutOfBounds)?;
+            // HFS0 entries are laid out contiguously in the synthetic PFS0
+            // data region. Binary search avoids an O(entry_count) scan for
+            // every 1 MiB NCA streaming read on large game cards.
+            let range_index = self.data_ranges.partition_point(|range| {
+                range.logical_offset + range.size <= data_offset
+            });
+            let range = self.data_ranges.get(range_index)
+                .filter(|range| {
+                    range.size != 0
+                        && data_offset >= range.logical_offset
+                        && data_offset - range.logical_offset < range.size
+                })
+                .ok_or(SourceReadError::OutOfBounds)?;
 
             let relative_offset = data_offset - range.logical_offset;
             let remaining_in_entry = range.size - relative_offset;
