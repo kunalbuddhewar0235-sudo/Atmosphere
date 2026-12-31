@@ -317,6 +317,7 @@ mod android {
         graphics_family: u32,
         present_family: u32,
         properties: vk::PhysicalDeviceProperties,
+        features: vk::PhysicalDeviceFeatures,
     }
 
     fn choose_physical_device(
@@ -330,6 +331,8 @@ mod android {
         for physical_device in devices {
             let properties =
                 unsafe { instance.get_physical_device_properties(physical_device) };
+            let features =
+                unsafe { instance.get_physical_device_features(physical_device) };
             // This backend uses core Vulkan 1.1 requirements2 entry points.
             // Do not select a 1.0 physical device just because the instance
             // requested a 1.1 API version.
@@ -392,6 +395,7 @@ mod android {
                 graphics_family,
                 present_family,
                 properties,
+                features,
             };
             if best.as_ref().map_or(true, |(best_score, _)| score > *best_score) {
                 best = Some((score, choice));
@@ -686,6 +690,51 @@ mod android {
         }
     }
 
+
+    /// Device-owned Vulkan sampler. Destroy this after all descriptors and
+    /// submitted draws referencing it have retired.
+    pub struct VulkanGuestTextureSampler {
+        device: Arc<Device>,
+        sampler: vk::Sampler,
+    }
+
+    impl VulkanGuestTextureSampler {
+        pub fn handle(&self) -> vk::Sampler { self.sampler }
+    }
+
+    impl Drop for VulkanGuestTextureSampler {
+        fn drop(&mut self) {
+            if self.sampler != vk::Sampler::null() {
+                unsafe { self.device.destroy_sampler(self.sampler, None); }
+            }
+        }
+    }
+
+
+        /// Create a VkSampler only when the guest filtering modes and feature
+        /// requirements can be represented exactly by this Vulkan device.
+        /// Custom border colors and unsupported cube filtering remain fail-closed.
+        pub fn create_guest_texture_sampler(
+            &self,
+            sampler: MaxwellTextureSampler,
+            normalized_coordinates: bool,
+        ) -> Result<VulkanGuestTextureSampler, VulkanAndroidBootstrapError> {
+            if sampler.anisotropy > 1.0 {
+                if !self.sampler_anisotropy_supported
+                    || sampler.anisotropy > self.max_sampler_anisotropy
+                {
+                    return Err(VulkanAndroidBootstrapError::UnsupportedGuestTextureSampler);
+                }
+            }
+            let create_info = sampler.to_vk_create_info(normalized_coordinates)
+                .ok_or(VulkanAndroidBootstrapError::UnsupportedGuestTextureSampler)?;
+            let handle = unsafe { self.device.create_sampler(&create_info, None)? };
+            Ok(VulkanGuestTextureSampler {
+                device: Arc::clone(&self.device),
+                sampler: handle,
+            })
+        }
+
     pub struct VulkanAndroidDevice {
         _entry: Entry,
         instance: Instance,
@@ -704,6 +753,8 @@ mod android {
         non_coherent_atom_size: u64,
         graphics_limits: GraphicsDeviceLimits,
         physical_device_name: String,
+        sampler_anisotropy_supported: bool,
+        max_sampler_anisotropy: f32,
         graphics_queue_lock: Mutex<()>,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         gpu_memory_manager: Option<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
@@ -792,9 +843,13 @@ mod android {
                 );
             }
             let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
+            let sampler_anisotropy_supported = choice.features.sampler_anisotropy == vk::TRUE;
+            let enabled_features = vk::PhysicalDeviceFeatures::default()
+                .sampler_anisotropy(sampler_anisotropy_supported);
             let device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_infos)
-                .enabled_extension_names(&device_extensions);
+                .enabled_extension_names(&device_extensions)
+                .enabled_features(&enabled_features);
 
             cleanup.device = Some(Arc::new(unsafe {
                 instance.create_device(choice.physical_device, &device_info, None)?
@@ -861,6 +916,8 @@ mod android {
                 non_coherent_atom_size: atom_size,
                 graphics_limits,
                 physical_device_name,
+                sampler_anisotropy_supported,
+                max_sampler_anisotropy: choice.properties.limits.max_sampler_anisotropy.max(1.0),
                 graphics_queue_lock: Mutex::new(()),
                 buffer_memory_backend: Some(buffer_memory_backend),
                 gpu_memory_manager: None,
@@ -2301,7 +2358,7 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager, VulkanGuestSurfaceImage};
+pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager, VulkanGuestSurfaceImage, VulkanGuestTextureSampler};
 
 #[cfg(test)]
 mod tests {
