@@ -128,6 +128,7 @@ enum AllocationClass {
     Applet,
     SystemCoreTemporary,
     SystemModAsset,
+    CompressedBacking,
     FatalCrash,
 }
 
@@ -186,7 +187,7 @@ impl PoolLedger {
                 &mut self.system_core_used_bytes,
                 self.plan.system_core_bytes,
             ),
-            AllocationClass::SystemModAsset => (
+            AllocationClass::SystemModAsset | AllocationClass::CompressedBacking => (
                 &mut self.system_mod_asset_used_bytes,
                 self.plan.system_mod_asset_heap_bytes,
             ),
@@ -212,7 +213,8 @@ impl PoolLedger {
             AllocationClass::ApplicationEmergency => &mut self.application_emergency_borrowed_bytes,
             AllocationClass::Applet => &mut self.applet_used_bytes,
             AllocationClass::SystemCoreTemporary => &mut self.system_core_used_bytes,
-            AllocationClass::SystemModAsset => &mut self.system_mod_asset_used_bytes,
+            AllocationClass::SystemModAsset | AllocationClass::CompressedBacking =>
+                &mut self.system_mod_asset_used_bytes,
             AllocationClass::FatalCrash => &mut self.fatal_crash_buffer_bytes,
         };
         // A lease can only be released once. Saturating subtraction keeps Drop
@@ -384,11 +386,29 @@ impl GuestMemoryPools {
         &self,
         bytes: u64,
     ) -> Result<PoolReservation, GuestMemoryPoolError> {
-        lock_ledger(&self.ledger).reserve(AllocationClass::ApplicationGameplay, bytes)?;
+        self.reserve_class(AllocationClass::ApplicationGameplay, bytes)
+    }
+
+    /// Charge compressed guest-page bytes to the bounded 32 MiB System mod/asset
+    /// heap. Resident pages hold Application leases; compressed representations
+    /// hold this lease instead, so page migration never becomes unaccounted RSS.
+    pub(crate) fn reserve_compressed_backing(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolReservation, GuestMemoryPoolError> {
+        self.reserve_class(AllocationClass::CompressedBacking, bytes)
+    }
+
+    fn reserve_class(
+        &self,
+        class: AllocationClass,
+        bytes: u64,
+    ) -> Result<PoolReservation, GuestMemoryPoolError> {
+        lock_ledger(&self.ledger).reserve(class, bytes)?;
         Ok(PoolReservation {
             _lease: PoolLease {
                 ledger: self.ledger.clone(),
-                class: AllocationClass::ApplicationGameplay,
+                class,
                 bytes,
             },
         })
