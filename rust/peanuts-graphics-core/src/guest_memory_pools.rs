@@ -311,23 +311,22 @@ pub struct PoolReservation {
 impl PoolLease {
     fn try_clone(&self) -> Result<Self, GuestMemoryPoolError> {
         lock_ledger(&self.ledger).reserve(self.class, self.bytes)?;
-        let quota_lease = Self {
-            ledger: self.ledger.clone(),
-            class: self.class,
-            bytes: self.bytes,
-            _physical: None,
-        };
         let physical = match self._physical.as_ref() {
             Some(existing) => match existing.try_clone() {
                 Ok(clone) => Some(clone),
                 Err(error) => {
-                    drop(quota_lease);
+                    lock_ledger(&self.ledger).release(self.class, self.bytes);
                     return Err(GuestMemoryPoolError::PhysicalMemory(error));
                 }
             },
             None => None,
         };
-        Ok(Self { _physical: physical, ..quota_lease })
+        Ok(Self {
+            ledger: self.ledger.clone(),
+            class: self.class,
+            bytes: self.bytes,
+            _physical: physical,
+        })
     }
 }
 
