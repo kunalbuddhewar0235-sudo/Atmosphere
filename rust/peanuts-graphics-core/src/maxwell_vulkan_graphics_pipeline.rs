@@ -858,10 +858,11 @@ pub enum MaxwellBringupFixtureError {
 }
 
 impl MaxwellBringupTriangleFixture {
-    /// Compatibility constructor for tests and small host-only fixtures.
-    /// Production Android startup must use try_new() and handle metadata OOM.
+    /// Convenience constructor available only to host unit tests.
+    /// Production callers must use try_new() and handle allocation failure.
+    #[cfg(test)]
     pub fn new() -> Self {
-        Self::try_new().unwrap_or_else(|_| std::process::abort())
+        Self::try_new().expect("test fixture metadata allocation")
     }
 
     pub fn try_new() -> Result<Self, MaxwellBringupFixtureError> {
@@ -2179,8 +2180,9 @@ impl Drop for VulkanGraphicsDrawExecutor {
 }
 
 pub fn abi_self_check() -> bool {
-    let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
-    let fixture = MaxwellBringupTriangleFixture::new();
+    // ABI self-checks must be allocation-free and must not abort the Android
+    // process under memory pressure. Full fixture decoding is covered by the
+    // dedicated host unit tests below.
     align_up_u64(17, 16) == Some(32)
         && align_up_u64(16, 16) == Some(16)
         && align_up_u64(1, 0).is_none()
@@ -2191,7 +2193,6 @@ pub fn abi_self_check() -> bool {
             == Ok(vk::Format::R32G32B32_SFLOAT)
         && map_index_element_bytes_to_vk(2, false) == Ok(vk::IndexType::UINT16)
         && map_index_element_bytes_to_vk(1, false).is_err()
-        && fixture.decode_and_stage(&limits).is_ok()
 }
 
 #[cfg(test)]
