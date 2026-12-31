@@ -27,7 +27,9 @@ use crate::parallel_runtime_contracts::ResourceAccess;
 use core::convert::TryFrom;
 
 pub const DEFAULT_SMALL_PAGE_SIZE: u32 = 0x1000;
-pub const DEFAULT_BIG_PAGE_SIZE: u32 = 0x1_0000;
+/// GM20B prefers 128 KiB; 64 KiB and 128 KiB are reported as available.
+pub const DEFAULT_BIG_PAGE_SIZE: u32 = 0x2_0000;
+pub const GM20B_AVAILABLE_BIG_PAGE_SIZES: u32 = 0x3_0000;
 pub const MAX_NV_MAP_OBJECTS: usize = 65_536;
 pub const MAX_NV_GPU_MAPPINGS: usize = 65_536;
 pub const MAX_NVDRV_OPEN_FILES: usize = 256;
@@ -726,7 +728,9 @@ impl NvHostAsGpuDevice {
             return Err(NvDrvError::InvalidArgument);
         }
         if big_page_size == 0 { big_page_size = DEFAULT_BIG_PAGE_SIZE; }
-        if big_page_size < DEFAULT_SMALL_PAGE_SIZE || !big_page_size.is_power_of_two() {
+        if !matches!(big_page_size, 0x1_0000 | 0x2_0000)
+            || GM20B_AVAILABLE_BIG_PAGE_SIZES & big_page_size == 0
+        {
             return Err(NvDrvError::InvalidSize);
         }
         if start == 0 || start >= split || split >= end
@@ -3885,7 +3889,7 @@ mod transfer_memory_initialization_tests {
 
     #[test]
     fn nvhost_as_gpu_map_buffer_ex_accepts_only_zeroed_unknown_tail() {
-        const GUEST_ADDRESS: u64 = 0x50_000;
+        const GUEST_ADDRESS: u64 = 0x60_000;
         const OBJECT_SIZE: u32 = (PAGE_SIZE * 32) as u32;
         let mut manager = NvDrvManager::new();
         let nvmap_fd = manager.open(NvDrvDevice::NvMap).unwrap();
@@ -4263,6 +4267,8 @@ pub fn abi_self_check() -> bool {
         && NVHOST_CTRL_GPU_GET_TPC_MASKS == 0xC018_4706
         && GM20B_GPU_CHARACTERISTICS_SIZE == 0xA0
         && GM20B_GPU_TPC_MASKS == 0x3
+        && DEFAULT_BIG_PAGE_SIZE == 0x2_0000
+        && GM20B_AVAILABLE_BIG_PAGE_SIZES == 0x3_0000
         && NVGPU_AS_IOCTL_MODIFY == 0xC028_4106
         && NVGPU_AS_FLAG_MODIFY == 0x100
         && NVGPU_AS_IOCTL_MAP_BUFFER_EX == 0xC038_410A
