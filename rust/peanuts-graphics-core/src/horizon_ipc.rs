@@ -8462,7 +8462,7 @@ mod copy_handle_descriptor_tests {
 
         {
             let mut memory_api = ProcessNvDrvMemoryApi::new(
-                &process,
+                &mut process,
                 &mut gpu_memory_map,
                 &mut maxwell,
             );
