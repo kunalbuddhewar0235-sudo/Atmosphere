@@ -707,6 +707,51 @@ impl Default for NvHostAsGpuDevice {
 }
 
 impl NvHostAsGpuDevice {
+    fn page_size_for_fixed_range(
+        &self,
+        gpu_va: u64,
+        mapping_size: u64,
+    ) -> Option<u32> {
+        fn contains(
+            base: u64,
+            pages: u64,
+            page_size: u32,
+            gpu_va: u64,
+            mapping_size: u64,
+        ) -> bool {
+            let Some(region_bytes) = pages.checked_mul(u64::from(page_size)) else {
+                return false;
+            };
+            let Some(region_end) = base.checked_add(region_bytes) else {
+                return false;
+            };
+            let Some(mapping_end) = gpu_va.checked_add(mapping_size) else {
+                return false;
+            };
+            gpu_va >= base && mapping_end <= region_end
+        }
+
+        self.reservations.iter().find_map(|reservation| {
+            contains(
+                reservation.base,
+                reservation.pages,
+                reservation.page_size,
+                gpu_va,
+                mapping_size,
+            ).then_some(reservation.page_size)
+        }).or_else(|| {
+            [self.small_region, self.big_region].into_iter().flatten().find_map(|region| {
+                contains(
+                    region.base,
+                    region.pages,
+                    region.page_size,
+                    gpu_va,
+                    mapping_size,
+                ).then_some(region.page_size)
+            })
+        })
+    }
+
     fn alloc_as_ex<M: NvDrvMemoryApi>(&mut self, input: &[u8], memory: &mut M)
         -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 40)?;
@@ -983,10 +1028,17 @@ impl NvHostAsGpuDevice {
         } else {
             mapping_size_in
         };
-        // Match the NvMap object's allocation alignment when Switch passes
-        // page_size=0; reject explicit page sizes this backing cannot satisfy.
+        let fixed = flags & NVGPU_AS_FLAG_FIXED_OFFSET != 0;
+        // Zero means "don't care": for a fixed VA, infer the page size from
+        // the containing guest VA region/reservation. For automatic placement
+        // retain the conservative small-page default.
         let page_size = if requested_page_size == 0 {
-            DEFAULT_SMALL_PAGE_SIZE
+            if fixed {
+                self.page_size_for_fixed_range(fixed_offset, mapping_size)
+                    .unwrap_or(DEFAULT_SMALL_PAGE_SIZE)
+            } else {
+                DEFAULT_SMALL_PAGE_SIZE
+            }
         } else if requested_page_size == DEFAULT_SMALL_PAGE_SIZE
             || requested_page_size == self.big_page_size
         {
@@ -1019,7 +1071,6 @@ impl NvHostAsGpuDevice {
         {
             return Err(NvDrvError::AllocationFailure);
         }
-        let fixed = flags & NVGPU_AS_FLAG_FIXED_OFFSET != 0;
         let (gpu_va, owns_reservation) = if fixed {
             if fixed_offset == 0 || fixed_offset % u64::from(page_size) != 0 {
                 return Err(NvDrvError::InvalidAddress);
@@ -3976,8 +4027,8 @@ mod transfer_memory_initialization_tests {
         );
 
         // GPU page-size selection is independent of NvMap's 4 KiB allocation
-        // alignment. A 64 KiB-aligned backing can use the configured big-page
-        // region while the NvMap object itself retains 4 KiB alignment.
+        // alignment. A 128 KiB-aligned backing can use the configured GM20B
+        // big-page region while the NvMap object itself retains 4 KiB alignment.
         let mut big_page_map = [0u8; 56];
         write_u32(&mut big_page_map, 8, memory_handle).unwrap();
         write_u32(&mut big_page_map, 12, DEFAULT_BIG_PAGE_SIZE).unwrap();
@@ -3999,6 +4050,38 @@ mod transfer_memory_initialization_tests {
         assert_eq!(
             manager.ioctl(
                 as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &big_page_unmap, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        // A zero page_size with FIXED_OFFSET inherits the page size of the
+        // region containing that VA instead of incorrectly falling back to 4 KiB.
+        let mut fixed_big_page_map = [0u8; 56];
+        write_u32(&mut fixed_big_page_map, 0, NVGPU_AS_FLAG_FIXED_OFFSET).unwrap();
+        write_u32(&mut fixed_big_page_map, 8, memory_handle).unwrap();
+        write_u64(
+            &mut fixed_big_page_map,
+            24,
+            u64::from(DEFAULT_BIG_PAGE_SIZE),
+        ).unwrap();
+        write_u64(&mut fixed_big_page_map, 32, 0x2000_0000).unwrap();
+        let fixed_big_page_mapping = manager.ioctl(
+            as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &fixed_big_page_map, &mut memory_api,
+        );
+        assert_eq!(fixed_big_page_mapping.result, NvResultCode::Success);
+        assert_eq!(
+            read_u32(&fixed_big_page_mapping.output, 12),
+            Ok(DEFAULT_BIG_PAGE_SIZE),
+        );
+        assert_eq!(
+            read_u64(&fixed_big_page_mapping.output, 32),
+            Ok(0x2000_0000),
+        );
+        let mut fixed_big_page_unmap = [0u8; 8];
+        write_u64(&mut fixed_big_page_unmap, 0, 0x2000_0000).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &fixed_big_page_unmap, &mut memory_api,
             ).result,
             NvResultCode::Success,
         );
