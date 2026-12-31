@@ -541,6 +541,8 @@ impl GuestMemory {
         {
             return Err(MemoryError::BudgetExceeded);
         }
+        memory_pools.set_application_gameplay_limit(budget_bytes)
+            .map_err(map_pool_error)?;
         Self::new_inner(budget_bytes, Some(memory_pools))
     }
 
@@ -579,9 +581,13 @@ impl GuestMemory {
         let maximum = self.budget_bytes.max(PAGE_SIZE as u64);
         let aligned = requested_bytes.min(maximum);
         let aligned = aligned - (aligned % PAGE_SIZE as u64);
-        // A direct caller cannot set the ceiling beneath retained resident pages.
-        // The Android pressure path trims the recycle cache first.
+        // A direct caller cannot set the ceiling beneath resident Application pages.
+        // Compressed pages are excluded from that resident count and restored pages
+        // must reacquire an Application lease under this dynamic cap.
         let applied = aligned.max(self.resident_backing_bytes());
+        if let Some(pools) = &self.memory_pools {
+            let _ = pools.set_application_gameplay_limit(applied);
+        }
         self.backing_budget_bytes = applied;
         (previous, applied, self.committed_bytes)
     }
@@ -596,7 +602,11 @@ impl GuestMemory {
 
     /// Total resident guest backing, including zeroed pages retained for reuse.
     pub fn resident_backing_bytes(&self) -> u64 {
-        self.committed_bytes.saturating_add(self.cached_backing_bytes())
+        if let Some(pools) = &self.memory_pools {
+            pools.snapshot().application_gameplay_used_bytes
+        } else {
+            self.committed_bytes.saturating_add(self.cached_backing_bytes())
+        }
     }
 
     /// Calculate physical host residency after committing more pages. Cached
@@ -612,14 +622,14 @@ impl GuestMemory {
         let new_committed = self.committed_bytes
             .checked_add(additional)
             .ok_or(MemoryError::BackingBudgetExceeded)?;
-        let remaining_cached = self.cached_backing_pages.len()
-            .saturating_sub(additional_pages);
-        let cached_bytes = u64::try_from(remaining_cached)
+        let reused_cached_pages = additional_pages.min(self.cached_backing_pages.len());
+        let new_resident_pages = additional_pages.saturating_sub(reused_cached_pages);
+        let new_resident_bytes = u64::try_from(new_resident_pages)
             .map_err(|_| MemoryError::BackingBudgetExceeded)?
             .checked_mul(PAGE_SIZE as u64)
             .ok_or(MemoryError::BackingBudgetExceeded)?;
-        let resident_after = new_committed
-            .checked_add(cached_bytes)
+        let resident_after = self.resident_backing_bytes()
+            .checked_add(new_resident_bytes)
             .ok_or(MemoryError::BackingBudgetExceeded)?;
         Ok((new_committed, resident_after))
     }
@@ -643,15 +653,20 @@ impl GuestMemory {
             .map(|pools| pools.reserve_application_page(PAGE_SIZE as u64))
             .transpose()
             .map_err(map_pool_error)?;
-        Self::zero_page_with_reservation(|layout| unsafe { alloc(layout) }, reservation)
+        Self::zero_page_with_reservation(
+            |layout| unsafe { alloc(layout) },
+            reservation,
+            self.memory_pools.clone(),
+        )
     }
 
     fn release_backing_page(&mut self, mut page: GuestBackingPage) {
-        if self.cached_backing_pages.len() >= MAX_CACHED_GUEST_BACKING_PAGES {
+        if page.is_compressed()
+            || self.cached_backing_pages.len() >= MAX_CACHED_GUEST_BACKING_PAGES
+        {
             return;
         }
-        page.fill(0);
-        if self.cached_backing_pages.try_reserve(1).is_ok() {
+        if page.zero_for_reuse().is_ok() && self.cached_backing_pages.try_reserve(1).is_ok() {
             self.cached_backing_pages.push(page);
         }
     }
@@ -659,12 +674,13 @@ impl GuestMemory {
     fn zero_page_with(
         allocate: impl FnOnce(Layout) -> *mut u8,
     ) -> Result<GuestBackingPage, MemoryError> {
-        Self::zero_page_with_reservation(allocate, None)
+        Self::zero_page_with_reservation(allocate, None, None)
     }
 
     fn zero_page_with_reservation(
         allocate: impl FnOnce(Layout) -> *mut u8,
         reservation: Option<PoolReservation>,
+        memory_pools: Option<GuestMemoryPools>,
     ) -> Result<GuestBackingPage, MemoryError> {
         let layout = Layout::new::<[u8; PAGE_SIZE]>();
         let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
@@ -673,7 +689,11 @@ impl GuestMemory {
         // Writing the array initializes every byte before Box owns the allocation.
         unsafe {
             pointer.as_ptr().write([0; PAGE_SIZE]);
-            Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation))
+            Ok(GuestBackingPage::new(
+                Box::from_raw(pointer.as_ptr()),
+                reservation,
+                memory_pools,
+            ))
         }
     }
 
