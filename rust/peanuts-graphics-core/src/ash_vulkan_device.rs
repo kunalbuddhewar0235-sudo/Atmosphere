@@ -668,7 +668,7 @@ mod android {
                 // or staging allocation that may still be referenced by work
                 // accepted by vkQueueSubmit. Prefer a bounded-resource leak in
                 // this fatal path to use-after-free of driver-visible handles.
-                if pending.wait().is_err() && self.device.device_wait_idle().is_err() {
+                if pending.wait().is_err() && unsafe { self.device.device_wait_idle() }.is_err() {
                     core::mem::forget(pending);
                     return;
                 }
@@ -710,30 +710,6 @@ mod android {
         }
     }
 
-
-        /// Create a VkSampler only when the guest filtering modes and feature
-        /// requirements can be represented exactly by this Vulkan device.
-        /// Custom border colors and unsupported cube filtering remain fail-closed.
-        pub fn create_guest_texture_sampler(
-            &self,
-            sampler: MaxwellTextureSampler,
-            normalized_coordinates: bool,
-        ) -> Result<VulkanGuestTextureSampler, VulkanAndroidBootstrapError> {
-            if sampler.anisotropy > 1.0 {
-                if !self.sampler_anisotropy_supported
-                    || sampler.anisotropy > self.max_sampler_anisotropy
-                {
-                    return Err(VulkanAndroidBootstrapError::UnsupportedGuestTextureSampler);
-                }
-            }
-            let create_info = sampler.to_vk_create_info(normalized_coordinates)
-                .ok_or(VulkanAndroidBootstrapError::UnsupportedGuestTextureSampler)?;
-            let handle = unsafe { self.device.create_sampler(&create_info, None)? };
-            Ok(VulkanGuestTextureSampler {
-                device: Arc::clone(&self.device),
-                sampler: handle,
-            })
-        }
 
     pub struct VulkanAndroidDevice {
         _entry: Entry,
@@ -1213,6 +1189,7 @@ mod android {
                 mip_levels,
                 array_layers: 1,
                 current_layout: vk::ImageLayout::UNDEFINED,
+                pending_upload: None,
             })
         }
 
@@ -1500,6 +1477,30 @@ mod android {
                 fence,
             });
             Ok(())
+        }
+
+        /// Create a VkSampler only when the guest filtering modes and feature
+        /// requirements can be represented exactly by this Vulkan device.
+        /// Custom border colors and unsupported cube filtering remain fail-closed.
+        pub fn create_guest_texture_sampler(
+            &self,
+            sampler: MaxwellTextureSampler,
+            normalized_coordinates: bool,
+        ) -> Result<VulkanGuestTextureSampler, VulkanAndroidBootstrapError> {
+            if sampler.anisotropy > 1.0 {
+                if !self.sampler_anisotropy_supported
+                    || sampler.anisotropy > self.max_sampler_anisotropy
+                {
+                    return Err(VulkanAndroidBootstrapError::UnsupportedGuestTextureSampler);
+                }
+            }
+            let create_info = sampler.to_vk_create_info(normalized_coordinates)
+                .ok_or(VulkanAndroidBootstrapError::UnsupportedGuestTextureSampler)?;
+            let handle = unsafe { self.device.create_sampler(&create_info, None)? };
+            Ok(VulkanGuestTextureSampler {
+                device: Arc::clone(&self.device),
+                sampler: handle,
+            })
         }
 
         pub fn physical_device_name(&self) -> &str {
@@ -2073,7 +2074,7 @@ mod android {
                 let present_result = {
                     let _queue_guard = self.graphics_queue_lock.lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    unsafe { swapchain.loader.queue_present(self.present_queue, &present_info) }
+                    swapchain.loader.queue_present(self.present_queue, &present_info)
                 };
                 let present_suboptimal = match present_result {
                     Ok(suboptimal) => suboptimal,
