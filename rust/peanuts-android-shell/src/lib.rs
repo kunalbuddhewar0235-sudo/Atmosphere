@@ -15,6 +15,8 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
+    copy_guest_gpu_memory_with_expected_identity,
+    title_guest_gpu_memory_identity_and_revision,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
     peanuts_title_session_create_from_package_owned_fd_with_memory_sample,
@@ -24,7 +26,7 @@ use peanuts_graphics_core::android_title_session::{
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{
-    SwapchainPresentStatus, VulkanAndroidDevice, VulkanOverlayRect,
+    SwapchainPresentStatus, VulkanAndroidDevice, VulkanGuestTextureResource, VulkanOverlayRect,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
@@ -48,9 +50,12 @@ use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddEx
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::MaxwellBringupTriangleFixture;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
-    GuestBufferUploadSpec, NativeGpuBufferBinding, StagedGraphicsDrawBatch,
-    StagedGraphicsDraw, VulkanGraphicsDrawExecutor, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
+    GuestBufferUploadSpec, GuestTextureImageOwner, NativeGpuBufferBinding,
+    NativeGuestTextureBinding, StagedGraphicsDrawBatch, StagedGraphicsDraw,
+    VulkanGraphicsDrawExecutor, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::parallel_runtime_contracts::{
     GpuAllocationIdentity, GpuWorkKind, PreparedGpuSubmission, ResourceAccess,
@@ -716,6 +721,140 @@ fn prepare_native_gpu_submission(
         active.pending_gpu_memory_session_handle = Some(session_handle);
     }
     Ok(bindings)
+}
+
+#[cfg(target_os = "android")]
+struct AndroidTitleGuestGpuMemoryReader {
+    session_handle: u64,
+}
+
+#[cfg(target_os = "android")]
+impl GuestGpuMemoryReader for AndroidTitleGuestGpuMemoryReader {
+    type Error = i32;
+
+    fn identity_and_revision(
+        &self,
+        gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<(GuestGpuBufferIdentity, u64), Self::Error> {
+        title_guest_gpu_memory_identity_and_revision(
+            self.session_handle,
+            gpu_va,
+            byte_len,
+        )
+    }
+
+    fn read_with_identity_and_revision(
+        &self,
+        gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        output: &mut [u8],
+    ) -> Result<u64, Self::Error> {
+        copy_guest_gpu_memory_with_expected_identity(
+            self.session_handle,
+            gpu_va,
+            expected,
+            output,
+        )
+    }
+}
+
+#[cfg(target_os = "android")]
+fn prepare_native_guest_textures<'a>(
+    gpu: &VulkanAndroidDevice,
+    resources: &'a mut Vec<VulkanGuestTextureResource>,
+    batch: &StagedGraphicsDrawBatch,
+    session_handle: u64,
+) -> Result<Vec<Vec<NativeGuestTextureBinding<'a>>>, String> {
+    if resources.len() != 0 {
+        return Err("prior-frame guest texture owners were not retired".to_owned());
+    }
+    if session_handle == 0 {
+        return Err("guest texture resolution requires an authenticated title session".to_owned());
+    }
+    let manager = gpu.tegra_gpu_memory_manager()
+        .ok_or_else(|| "guest texture resolution has no device-owned GPU memory manager".to_owned())?;
+    let reader = AndroidTitleGuestGpuMemoryReader { session_handle };
+
+    let mut requirements = Vec::<(usize, u32, u32)>::new();
+    let total = batch.draws.iter().try_fold(0usize, |count, draw| {
+        count.checked_add(draw.guest_shaders.as_ref()
+            .map_or(0, |pair| pair.texture_bindings.len()))
+    }).ok_or_else(|| "guest texture binding count overflow".to_owned())?;
+    requirements.try_reserve_exact(total)
+        .map_err(|_| "guest texture requirement metadata allocation failed".to_owned())?;
+
+    for (draw_index, draw) in batch.draws.iter().enumerate() {
+        let Some(pair) = draw.guest_shaders.as_deref() else {
+            continue;
+        };
+        for binding in &pair.texture_bindings {
+            if let Some((_, _, prior_sampler)) = requirements.iter()
+                .find(|(prior_draw, texture_index, _)| {
+                    *prior_draw == draw_index && *texture_index == binding.texture_index
+                })
+            {
+                if *prior_sampler != binding.sampler_index {
+                    return Err("one draw uses multiple unsupported samplers for the same TIC".to_owned());
+                }
+                continue;
+            }
+            requirements.push((draw_index, binding.texture_index, binding.sampler_index));
+        }
+    }
+
+    resources.try_reserve(requirements.len())
+        .map_err(|_| "guest texture owner vector allocation failed".to_owned())?;
+    let mut resource_indices = Vec::new();
+    resource_indices.try_reserve_exact(requirements.len())
+        .map_err(|_| "guest texture index metadata allocation failed".to_owned())?;
+
+    for (draw_index, texture_index, sampler_index) in requirements {
+        let draw = batch.draws.get(draw_index)
+            .ok_or_else(|| "guest texture draw index is out of range".to_owned())?;
+        let mut resource = gpu.create_and_upload_guest_texture(
+            manager,
+            &draw.render_state_snapshot,
+            texture_index,
+            sampler_index,
+            &reader,
+        ).map_err(|error| format!("guest TIC {texture_index}/TSC {sampler_index} upload failed: {error:?}"))?;
+        if !resource.image.retire_texture_upload()
+            .map_err(|error| format!("guest texture upload fence retirement failed: {error:?}"))?
+        {
+            return Err(format!("guest TIC {texture_index} image did not become sample-ready"));
+        }
+        let resource_index = resources.len();
+        resources.push(resource);
+        resource_indices.push((draw_index, texture_index, resource_index));
+    }
+
+    let mut groups = Vec::new();
+    groups.try_reserve_exact(batch.draws.len())
+        .map_err(|_| "per-draw texture group allocation failed".to_owned())?;
+    for _ in &batch.draws {
+        groups.push(Vec::<NativeGuestTextureBinding<'a>>::new());
+    }
+    for (draw_index, texture_index, resource_index) in resource_indices {
+        let image = &resources.get(resource_index)
+            .ok_or_else(|| "guest texture owner index is invalid".to_owned())?.image;
+        let identity = image.guest_resource_identity()
+            .ok_or_else(|| "guest texture image has no source allocation identity".to_owned())?;
+        let revision = image.guest_content_revision()
+            .ok_or_else(|| "guest texture image has no captured source revision".to_owned())?;
+        let binding = NativeGuestTextureBinding::new(
+            texture_index,
+            identity,
+            revision,
+            image,
+        ).ok_or_else(|| "guest TIC image failed native identity/layout/readiness validation".to_owned())?;
+        let group = groups.get_mut(draw_index)
+            .ok_or_else(|| "guest texture draw group is out of range".to_owned())?;
+        group.try_reserve(1)
+            .map_err(|_| "guest texture descriptor group allocation failed".to_owned())?;
+        group.push(binding);
+    }
+    Ok(groups)
 }
 
 #[cfg(target_os = "android")]
