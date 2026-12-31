@@ -190,7 +190,6 @@ pub enum VulkanGraphicsPlanError {
     UnsupportedDescriptorBindings,
     GuestMemoryChanged,
     StagingBufferTooSmall,
-    AllocationFailure,
 }
 
 /// Exact generation-qualified slice of guest memory copied into the shared

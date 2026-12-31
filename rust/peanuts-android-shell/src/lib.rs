@@ -1,12 +1,8 @@
 //! Experimental Rust-only Android NativeActivity entry point.
 //!
-//! This shell owns Activity lifecycle, the native window, Vulkan bootstrap,
-//! and a Rust-only ContentResolver ingress for files opened from Android's file
-//! manager. The production launcher/UI and authenticated title launch remain
-//! separate migration stages.
-
-#[cfg(target_os = "android")]
-mod package_intent;
+//! This shell owns Activity lifecycle, the native window and the Vulkan
+//! instance/surface/device. Swapchain creation, UI, rendering and SAF remain
+//! separate integration stages.
 
 #[cfg(target_os = "android")]
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
@@ -433,6 +429,12 @@ impl GuestGpuUploadCache {
             return Ok(existing);
         }
 
+        // Reserve replacement/eviction retirement metadata before creating
+        // any new Vulkan backing. No allocator failure may strand an unpublished
+        // native buffer after the backend has allocated it.
+        self.retired.try_reserve(2)
+            .map_err(|_| "guest GPU buffer retirement metadata allocation failed".to_owned())?;
+
         // Build a replacement off to the side. It is not published in the
         // revision cache until the entire upload and native-range validation pass.
         let allocation = manager.allocate(byte_len, 16, ResourceAccess::ReadOnly)
@@ -463,14 +465,6 @@ impl GuestGpuUploadCache {
             return Err("new native guest buffer does not cover the exact guest upload".to_owned());
         }
 
-        // Reserve room for a replaced entry and one bounded-cache eviction
-        // before publishing the new allocation. All later Vec::push calls are
-        // allocation-free, including the deferred-retirement failure path.
-        self.retired.try_reserve(2)
-            .map_err(|_| {
-                let _ = manager.release(allocation);
-                "guest GPU buffer retirement metadata allocation failed".to_owned()
-            })?;
         let previous = match self.revisions.try_insert(key, content_revision, allocation) {
             Ok(previous) => previous,
             Err((error, rejected)) => {
@@ -915,26 +909,6 @@ fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>)
     drop(active_vulkan_window.take());
 }
 
-#[cfg(target_os = "android")]
-fn inspect_external_package_on_worker(app: &AndroidApp) {
-    let worker_app = app.clone();
-    let spawned = std::thread::Builder::new()
-        .name("rust-package-intent".to_owned())
-        .spawn(move || {
-            match package_intent::inspect_launch_package(&worker_app) {
-                Ok(Some(result)) => package_intent::log_launch_package_result(result),
-                Ok(None) => {}
-                Err(error) => {
-                    // Do not include the URI or any provider-specific path in logs.
-                    eprintln!("Rust package ingress could not open the supplied content: {error}");
-                }
-            }
-        });
-    if let Err(error) = spawned {
-        eprintln!("Rust package ingress worker could not start: {error}");
-    }
-}
-
 /// Android NativeActivity calls this exported Rust-ABI entry point on its
 /// dedicated app thread. Rendering is initialized only while a native window
 /// is available; Vulkan objects are destroyed on TerminateWindow before the
@@ -942,10 +916,6 @@ fn inspect_external_package_on_worker(app: &AndroidApp) {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
-    // External ACTION_VIEW content URIs are parsed off the NativeActivity
-    // event/render thread, using the Rust core's bounded descriptor reader.
-    inspect_external_package_on_worker(&app);
-
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
