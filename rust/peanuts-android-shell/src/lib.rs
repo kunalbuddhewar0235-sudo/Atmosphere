@@ -555,8 +555,13 @@ fn native_bindings_for_batch(
     session_handle: u64,
     batch: &StagedGraphicsDrawBatch,
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
+    let required_bindings = batch.draws.iter().try_fold(0usize, |count, draw| {
+        count
+            .checked_add(draw.plan.vertex_uploads.len())?
+            .checked_add(usize::from(draw.plan.index_upload.is_some()))
+    }).ok_or_else(|| "native GPU binding count overflow".to_owned())?;
     let mut bindings = Vec::new();
-    bindings.try_reserve(batch.draws.len().saturating_mul(2))
+    bindings.try_reserve_exact(required_bindings)
         .map_err(|_| "native GPU binding list allocation failed".to_owned())?;
     for draw in &batch.draws {
         for spec in &draw.plan.vertex_uploads {

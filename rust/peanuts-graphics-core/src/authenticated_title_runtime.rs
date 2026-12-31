@@ -984,10 +984,15 @@ impl AuthenticatedTitleRuntime {
             .zip(offsets.into_iter())
             .zip(events.iter())
         {
-            let start = upload_offset as usize;
-            let len = plan.total_staging_bytes as usize;
-            let end = start + len;
-            stage_draw_buffers(&plan, self, &mut staging_bytes[start..end])
+            let start = usize::try_from(upload_offset)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let len = usize::try_from(plan.total_staging_bytes)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let end = start.checked_add(len)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let destination = staging_bytes.get_mut(start..end)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::StagingBufferTooSmall))?;
+            stage_draw_buffers(&plan, self, destination)
                 .map_err(PendingDrawStageError::Plan)?;
             let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
             if let Some((key, pair)) = guest_shaders.as_ref() {
