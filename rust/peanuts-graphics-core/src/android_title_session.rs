@@ -472,6 +472,14 @@ pub fn clear_title_hid_touches(session_handle: u64) -> Result<(), i32> {
     Ok(())
 }
 
+/// Release controller buttons, axes and touches after Android loses the input
+/// surface. Touch End state is retained for the next guest HID sample.
+pub fn reset_title_hid_input(session_handle: u64) -> Result<(), i32> {
+    let mut state = lock_hid_input_for_session(session_handle)?;
+    state.clear_all();
+    Ok(())
+}
+
 /// Rust-only snapshot consumed by the subsequent Horizon HID service adapter.
 pub fn title_hid_input_snapshot(session_handle: u64) -> Result<HidInputSnapshot, i32> {
     let state = lock_hid_input_for_session(session_handle)?;
