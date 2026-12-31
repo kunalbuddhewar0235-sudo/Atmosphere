@@ -1422,6 +1422,33 @@ impl AuthenticatedTitleRuntime {
         Ok(self.coordinator.pending_gpu_submission_count(&self.token)?)
     }
 
+    /// Retain committed guest physical pages for one decoded NvDrv
+    /// submission. The process coordinator captures all currently mapped GPU
+    /// resource ranges before the submission is made visible to the renderer.
+    pub fn retain_gpu_submission(
+        &mut self,
+        submission_id: u64,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.retain_gpu_submission(&self.token, submission_id)?;
+        Ok(())
+    }
+
+    /// Retire page pins after a confirmed Vulkan fence or device-idle result.
+    /// Idempotence allows the NvDrv syncpoint acknowledgement to be retried.
+    pub fn retire_gpu_submission(
+        &mut self,
+        submission_id: u64,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.retire_gpu_submission(&self.token, submission_id)?;
+        Ok(())
+    }
+
     /// Retire `submission_ids` and advance their `nvhost` syncpoints after
     /// the real Vulkan executor confirms GPU completion.
     pub fn complete_gpu_submissions(
