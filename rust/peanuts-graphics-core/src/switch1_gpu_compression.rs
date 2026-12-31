@@ -1,4 +1,4 @@
-//! Switch 1 NVN texture/surface compression semantics.
+//! Switch 1 NVN texture/surface compression semantics, including Tegra X1 Maxwell DCC.
 //!
 //! This module describes guest storage layout and compression intent. It does
 //! not implement Tegra-private compression tags on the host. An Adreno/Vulkan
@@ -34,6 +34,10 @@ pub enum GuestSurfaceFormat {
     BlockCompressed { block_width: u8, block_height: u8, block_bytes: u8 },
 }
 
+/// Logical Tegra X1 surface compression classes selected by NVN storage rules.
+/// Maxwell's ROP/3D hardware performs the lossless color path, including
+/// third-generation Delta Color Compression (DCC), plus depth/Z compression.
+/// These enum values are guest metadata only; they are not Vulkan format tags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TegraCompressionKind {
     Generic16Bx2,
