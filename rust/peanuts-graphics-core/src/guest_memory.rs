@@ -329,7 +329,10 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
             Bound::Excluded(bound) => self.entries.partition_point(|(key, _)| key < bound),
             Bound::Unbounded => self.entries.len(),
         };
-        assert!(start <= end, "invalid ordered-map range");
+        // A reversed bound pair is treated as an empty range. All production
+        // callers construct ordered bounds, and avoiding an assertion keeps
+        // this lookup path non-panicking under malformed internal queries.
+        let end = end.max(start);
         self.entries[start..end].iter().map(|(key, value)| (key, value))
     }
 }
