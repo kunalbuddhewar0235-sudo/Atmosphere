@@ -1204,30 +1204,28 @@ struct NvHostGpuDevice {
 }
 
 impl NvHostGpuDevice {
-    fn zcull_bind(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+    fn zcull_bind(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 16)?;
         let gpu_va = read_u64(input, 0)?;
         let mode = read_u32(input, 8)?;
-        // NvZcullConfig: global, no-context-switch, separate buffer, or
-        // part of regular buffer. The runtime retains the selected binding
-        // but does not claim to allocate/execute Tegra ZCull hardware state.
+        // Switch modes: global, no-context-switch, separate buffer, or part
+        // of regular buffer. Validate the wire request, but do not report a
+        // binding success until a real GM20B ZCull context is implemented.
         if mode > 3 || read_u32(input, 12)? != 0 {
             return Err(NvDrvError::InvalidArgument);
         }
         if mode != 0 && (gpu_va == 0 || gpu_va & 3 != 0) {
             return Err(NvDrvError::InvalidAddress);
         }
-        self.zcull_gpu_va = gpu_va;
-        self.zcull_mode = mode;
-        Ok(input.to_vec())
+        Err(NvDrvError::NotSupported)
     }
 
-    fn set_timeslice(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+    fn set_timeslice(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 4)?;
-        self.timeslice = read_u32(input, 0)?;
-        // Retain the value for diagnostics. There is no host-side
-        // Horizon-priority/timeslice scheduler to enforce it yet.
-        Ok(input.to_vec())
+        let _requested_timeslice = read_u32(input, 0)?;
+        // Accepting the ioctl without applying Horizon's channel scheduler
+        // would falsely report a timeslice change.
+        Err(NvDrvError::NotSupported)
     }
 
     fn set_enabled(&mut self, enabled: bool, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
@@ -1252,19 +1250,20 @@ impl NvHostGpuDevice {
         Ok(input.to_vec())
     }
 
-    fn set_timeout(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+    fn set_timeout(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 4)?;
-        self.timeout = read_u32(input, 0)?;
-        Ok(input.to_vec())
+        let _requested_timeout = read_u32(input, 0)?;
+        Err(NvDrvError::NotSupported)
     }
 
-    fn set_submit_timeout(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+    fn set_submit_timeout(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 4)?;
-        self.submit_timeout = read_u32(input, 0)?;
-        Ok(input.to_vec())
+        let _requested_timeout = read_u32(input, 0)?;
+        // The submission backend does not yet enforce this timeout.
+        Err(NvDrvError::NotSupported)
     }
 
-    fn set_priority(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+    fn set_priority(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 4)?;
         let priority = read_u32(input, 0)?;
         if !matches!(
@@ -1275,8 +1274,8 @@ impl NvHostGpuDevice {
         ) {
             return Err(NvDrvError::InvalidArgument);
         }
-        self.priority = priority;
-        Ok(input.to_vec())
+        // There is no guest-channel priority scheduler yet.
+        Err(NvDrvError::NotSupported)
     }
 
     fn set_error_notifier(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
@@ -3252,7 +3251,7 @@ mod transfer_memory_initialization_tests {
             manager.ioctl(
                 gpu_fd, NVGPU_IOCTL_CHANNEL_SET_PRIORITY, &priority, &mut memory_api,
             ).result,
-            NvResultCode::Success,
+            NvResultCode::NotSupported,
         );
         priority = 75u32.to_le_bytes();
         assert_eq!(
@@ -3263,8 +3262,8 @@ mod transfer_memory_initialization_tests {
         );
         assert_eq!(
             manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().priority,
-            NVGPU_CHANNEL_PRIORITY_HIGH,
-            "an invalid priority must not overwrite the last accepted value",
+            0,
+            "unsupported priority requests must not be retained as if enforced",
         );
 
         let submit_timeout = 0x1234_5678u32.to_le_bytes();
@@ -3273,7 +3272,7 @@ mod transfer_memory_initialization_tests {
                 gpu_fd, NVGPU_IOCTL_CHANNEL_SET_SUBMIT_TIMEOUT,
                 &submit_timeout, &mut memory_api,
             ).result,
-            NvResultCode::Success,
+            NvResultCode::NotSupported,
         );
 
         let mut notifier = [0u8; 24];
@@ -3388,11 +3387,11 @@ mod transfer_memory_initialization_tests {
             manager.ioctl(
                 gpu_fd, NVGPU_IOCTL_CHANNEL_ZCULL_BIND, &zcull_bind, &mut memory_api,
             ).result,
-            NvResultCode::Success,
+            NvResultCode::NotSupported,
         );
         let zcull_diagnostics = manager.nvhost_gpu_diagnostics(gpu_fd).unwrap();
-        assert_eq!(zcull_diagnostics.zcull_gpu_va, 0x8000_0000);
-        assert_eq!(zcull_diagnostics.zcull_mode, 2);
+        assert_eq!(zcull_diagnostics.zcull_gpu_va, 0);
+        assert_eq!(zcull_diagnostics.zcull_mode, 0);
         write_u32(&mut zcull_bind, 8, 4).unwrap();
         assert_eq!(
             manager.ioctl(
@@ -3414,9 +3413,9 @@ mod transfer_memory_initialization_tests {
             manager.ioctl(
                 gpu_fd, NVGPU_IOCTL_CHANNEL_SET_TIMESLICE, &timeslice, &mut memory_api,
             ).result,
-            NvResultCode::Success,
+            NvResultCode::NotSupported,
         );
-        assert_eq!(manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().timeslice, 0x1000);
+        assert_eq!(manager.nvhost_gpu_diagnostics(gpu_fd).unwrap().timeslice, 0);
 
         let mut event_control = [0u8; 8];
         write_u32(&mut event_control, 0, 0).unwrap();
