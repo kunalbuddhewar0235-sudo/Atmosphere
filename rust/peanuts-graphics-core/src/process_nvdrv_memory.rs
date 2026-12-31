@@ -276,10 +276,10 @@ mod tests {
                 .expect("reserve NVGPU VA");
             api.map_gpu_buffer(
                 identity,
-                0,
-                PAGE_SIZE as u64,
-                0x4000_0000,
-            ).expect("NvGPU map ioctl");
+                0x80,
+                0x80,
+                0x4000_0080,
+            ).expect("unaligned NvGPU sub-page map ioctl");
         }
 
         assert_eq!(
@@ -298,7 +298,7 @@ mod tests {
                 &mut gpu_memory_map,
                 &mut maxwell,
             );
-            api.unmap_gpu_buffer(0x4000_0000).expect("NVGPU unmap ioctl");
+            api.unmap_gpu_buffer(0x4000_0080).expect("NVGPU unmap ioctl");
             api.unregister_gpu_memory(identity).expect("NvMap unregister");
         }
 
