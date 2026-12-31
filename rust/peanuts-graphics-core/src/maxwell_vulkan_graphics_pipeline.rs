@@ -1327,6 +1327,61 @@ fn build_guest_uniform_descriptor_layout_bindings(
     Ok(layout_bindings)
 }
 
+
+fn build_guest_descriptor_layout_bindings(
+    pair: &CompiledGuestGraphicsShaderPair,
+    limits: &GraphicsDeviceLimits,
+) -> Result<Vec<vk::DescriptorSetLayoutBinding<'static>>, VulkanGraphicsExecutorError> {
+    let mut bindings = if pair.constant_buffers.is_empty() {
+        Vec::new()
+    } else {
+        build_guest_uniform_descriptor_layout_bindings(&pair.constant_buffers, limits)?
+    };
+    if pair.texture_bindings.len() > MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE * 2
+        || pair.texture_bindings.len() > limits.max_descriptor_set_sampled_images as usize
+    {
+        return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor);
+    }
+    bindings.try_reserve(pair.texture_bindings.len())
+        .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+    let mut stage_counts = [0u32; 2];
+    let mut last_binding = None;
+    for texture in &pair.texture_bindings {
+        let stage_index = match texture.stage {
+            ShaderStage::Vertex => 0usize,
+            ShaderStage::Fragment => 1usize,
+            _ => return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor),
+        };
+        let stage_flags = if stage_index == 0 {
+            vk::ShaderStageFlags::VERTEX
+        } else {
+            vk::ShaderStageFlags::FRAGMENT
+        };
+        if texture.descriptor_binding < GUEST_TEXTURE_DESCRIPTOR_BINDING_BASE
+            || texture.descriptor_binding >= GUEST_TEXTURE_DESCRIPTOR_BINDING_BASE
+                + (MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE * 2) as u32
+            || last_binding.is_some_and(|last| last >= texture.descriptor_binding)
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor);
+        }
+        last_binding = Some(texture.descriptor_binding);
+        stage_counts[stage_index] = stage_counts[stage_index]
+            .checked_add(1)
+            .ok_or(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor)?;
+        if stage_counts[stage_index] > limits.max_per_stage_descriptor_sampled_images {
+            return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor);
+        }
+        bindings.push(
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(texture.descriptor_binding)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(stage_flags),
+        );
+    }
+    Ok(bindings)
+}
+
 fn create_guest_descriptor_pool(
     device: &Arc<Device>,
 ) -> Result<vk::DescriptorPool, VulkanGraphicsExecutorError> {
@@ -1334,9 +1389,19 @@ fn create_guest_descriptor_pool(
         .checked_mul(MAX_GUEST_UBO_BINDINGS_PER_PIPELINE)
         .and_then(|count| u32::try_from(count).ok())
         .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
-    let sizes = [vk::DescriptorPoolSize::default()
-        .ty(vk::DescriptorType::UNIFORM_BUFFER)
-        .descriptor_count(descriptor_count)];
+    let sampled_image_count = u32::try_from(
+        MAX_GUEST_DESCRIPTOR_SETS_PER_FRAME
+            .checked_mul(MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE * 2)
+            .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?,
+    ).map_err(|_| VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+    let sizes = [
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(descriptor_count),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(sampled_image_count),
+    ];
     let info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(
             u32::try_from(MAX_GUEST_DESCRIPTOR_SETS_PER_FRAME)
@@ -1671,7 +1736,7 @@ impl VulkanGraphicsDrawExecutor {
     fn ensure_pipeline(
         &mut self,
         plan: &VulkanDrawCommandPlan,
-        constant_buffers: Option<&HashMap<u32, u64>>,
+        guest_pair: Option<&CompiledGuestGraphicsShaderPair>,
         color_format: vk::Format,
         render_pass: vk::RenderPass,
         vertex_module: vk::ShaderModule,
@@ -1732,9 +1797,11 @@ impl VulkanGraphicsDrawExecutor {
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
-        let descriptor_set_layout = if let Some(bindings) = constant_buffers.filter(|map| !map.is_empty()) {
+        let descriptor_set_layout = if let Some(pair) = guest_pair.filter(|pair|
+            !pair.constant_buffers.is_empty() || !pair.texture_bindings.is_empty()
+        ) {
             let layout_bindings =
-                build_guest_uniform_descriptor_layout_bindings(bindings, &self.graphics_limits)?;
+                build_guest_descriptor_layout_bindings(pair, &self.graphics_limits)?;
             let info = vk::DescriptorSetLayoutCreateInfo::default()
                 .bindings(&layout_bindings);
             unsafe { self.device.create_descriptor_set_layout(&info, None)? }
@@ -2141,7 +2208,7 @@ impl VulkanGraphicsDrawExecutor {
                 };
             let (pipeline_layout, pipeline, descriptor_set_layout) = self.ensure_pipeline(
                 &draw.plan,
-                guest_pair.map(|pair| &pair.constant_buffers),
+                guest_pair,
                 color_format,
                 render_pass,
                 vertex_module,
