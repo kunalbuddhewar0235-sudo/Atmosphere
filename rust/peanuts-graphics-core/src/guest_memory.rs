@@ -8,6 +8,10 @@ use std::ptr::NonNull;
 use std::sync::RwLock;
 use crate::fallible_shared::FallibleShared;
 use crate::guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation};
+use crate::horizon_physical_memory::{
+    HorizonMemoryPool, PhysicalMemoryError, PhysicalPageLease, PhysicalPageReferenceLease,
+    PhysicalReferenceKind, SharedHorizonPhysicalMemory,
+};
 
 pub const PAGE_SIZE: usize = 4096;
 
@@ -15,11 +19,16 @@ pub const PAGE_SIZE: usize = 4096;
 struct GuestBackingPage {
     bytes: Box<[u8; PAGE_SIZE]>,
     _reservation: Option<PoolReservation>,
+    _physical: Option<PhysicalPageLease>,
 }
 
 impl GuestBackingPage {
-    fn new(bytes: Box<[u8; PAGE_SIZE]>, reservation: Option<PoolReservation>) -> Self {
-        Self { bytes, _reservation: reservation }
+    fn new(
+        bytes: Box<[u8; PAGE_SIZE]>,
+        reservation: Option<PoolReservation>,
+        physical: Option<PhysicalPageLease>,
+    ) -> Self {
+        Self { bytes, _reservation: reservation, _physical: physical }
     }
 }
 
@@ -30,6 +39,13 @@ impl std::ops::Deref for GuestBackingPage {
 
 impl std::ops::DerefMut for GuestBackingPage {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.bytes }
+}
+
+fn map_physical_error(error: PhysicalMemoryError) -> MemoryError {
+    match error {
+        PhysicalMemoryError::AllocationFailure => MemoryError::AllocationFailure,
+        other => MemoryError::PhysicalMemory(other),
+    }
 }
 
 fn map_pool_error(error: GuestMemoryPoolError) -> MemoryError {
@@ -197,6 +213,7 @@ pub enum MemoryError {
     UnalignedProtection,
     PermissionLocked,
     InvalidMemoryAttribute,
+    PhysicalMemory(PhysicalMemoryError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,6 +381,10 @@ pub struct GuestMemory {
     /// Optional fixed 4 GiB-mode pool ledger. Production title runtimes always
     /// use this constructor; unpooled construction remains for isolated tests.
     memory_pools: Option<GuestMemoryPools>,
+    /// Optional Horizon PFN owner for committed Application pages.
+    horizon_physical_memory: Option<SharedHorizonPhysicalMemory>,
+    horizon_process_id: u64,
+    horizon_pool: HorizonMemoryPool,
 }
 
 
@@ -394,7 +415,7 @@ fn try_clone_backing_page_with(
     // SAFETY: pointer has the correct layout and source is a valid 4 KiB page.
     unsafe {
         std::ptr::copy_nonoverlapping(source.as_ptr(), pointer.as_ptr().cast::<u8>(), PAGE_SIZE);
-        Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation))
+        Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation, None))
     }
 }
 
@@ -403,7 +424,17 @@ fn try_clone_backing_page(source: &GuestBackingPage) -> Result<GuestBackingPage,
         .map(PoolReservation::try_clone)
         .transpose()
         .map_err(map_pool_error)?;
-    try_clone_backing_page_with(source, reservation, |layout| unsafe { alloc(layout) })
+    let physical = source._physical.as_ref()
+        .map(PhysicalPageLease::try_clone)
+        .transpose()
+        .map_err(map_physical_error)?;
+    let layout = Layout::new::<[u8; PAGE_SIZE]>();
+    let pointer = NonNull::new(unsafe { alloc(layout) }.cast::<[u8; PAGE_SIZE]>())
+        .ok_or(MemoryError::AllocationFailure)?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(source.as_ptr(), pointer.as_ptr().cast::<u8>(), PAGE_SIZE);
+        Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation, physical))
+    }
 }
 
 fn try_copy_page_bytes(source: &[u8; PAGE_SIZE]) -> Result<GuestBackingPage, MemoryError> {
@@ -484,11 +515,32 @@ impl GuestMemory {
             thread_local_pages,
             cached_backing_pages,
             memory_pools: self.memory_pools.clone(),
+            horizon_physical_memory: self.horizon_physical_memory.clone(),
+            horizon_process_id: self.horizon_process_id,
+            horizon_pool: self.horizon_pool,
         })
     }
 
     pub fn new(budget_bytes: u64) -> Result<Self, MemoryError> {
         Self::new_inner(budget_bytes, None)
+    }
+
+    /// Construct process memory with both the Android resident-backing quota
+    /// and a separate Switch 1 guest-physical Application-pool allocator.
+    pub fn new_with_pools_and_horizon_memory(
+        budget_bytes: u64,
+        memory_pools: GuestMemoryPools,
+        horizon_physical_memory: SharedHorizonPhysicalMemory,
+        process_id: u64,
+    ) -> Result<Self, MemoryError> {
+        if process_id == 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let mut memory = Self::new_with_pools(budget_bytes, memory_pools)?;
+        memory.horizon_physical_memory = Some(horizon_physical_memory);
+        memory.horizon_process_id = process_id;
+        memory.horizon_pool = HorizonMemoryPool::Application;
+        Ok(memory)
     }
 
     /// Construct title memory with every committed page charged to the
@@ -522,6 +574,9 @@ impl GuestMemory {
             thread_local_pages: Vec::new(),
             cached_backing_pages: Vec::new(),
             memory_pools,
+            horizon_physical_memory: None,
+            horizon_process_id: 0,
+            horizon_pool: HorizonMemoryPool::Application,
         })
     }
 
@@ -605,7 +660,20 @@ impl GuestMemory {
             .map(|pools| pools.reserve_application_page(PAGE_SIZE as u64))
             .transpose()
             .map_err(map_pool_error)?;
-        Self::zero_page_with_reservation(|layout| unsafe { alloc(layout) }, reservation)
+        let physical = self.horizon_physical_memory.as_ref()
+            .map(|memory| PhysicalPageLease::try_allocate(
+                memory,
+                self.horizon_process_id,
+                self.horizon_pool,
+                1,
+            ))
+            .transpose()
+            .map_err(map_physical_error)?;
+        Self::zero_page_with_allocations(
+            |layout| unsafe { alloc(layout) },
+            reservation,
+            physical,
+        )
     }
 
     fn release_backing_page(&mut self, mut page: GuestBackingPage) {
@@ -628,6 +696,14 @@ impl GuestMemory {
         allocate: impl FnOnce(Layout) -> *mut u8,
         reservation: Option<PoolReservation>,
     ) -> Result<GuestBackingPage, MemoryError> {
+        Self::zero_page_with_allocations(allocate, reservation, None)
+    }
+
+    fn zero_page_with_allocations(
+        allocate: impl FnOnce(Layout) -> *mut u8,
+        reservation: Option<PoolReservation>,
+        physical: Option<PhysicalPageLease>,
+    ) -> Result<GuestBackingPage, MemoryError> {
         let layout = Layout::new::<[u8; PAGE_SIZE]>();
         let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
             .ok_or(MemoryError::AllocationFailure)?;
@@ -635,7 +711,7 @@ impl GuestMemory {
         // Writing the array initializes every byte before Box owns the allocation.
         unsafe {
             pointer.as_ptr().write([0; PAGE_SIZE]);
-            Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation))
+            Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation, physical))
         }
     }
 
