@@ -37,6 +37,7 @@ const OP_CAPABILITY: u16 = 17;
 const OP_TYPE_VOID: u16 = 19;
 const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
+const OP_TYPE_IMAGE: u16 = 25;
 const OP_TYPE_VECTOR: u16 = 23;
 const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_STRUCT: u16 = 30;
@@ -53,6 +54,8 @@ const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_IMAGE_FETCH: u16 = 95;
+const OP_BITCAST: u16 = 124;
 const OP_FNEGATE: u16 = 127;
 const OP_FADD: u16 = 129;
 const OP_FMUL: u16 = 133;
@@ -72,6 +75,7 @@ const EXECUTION_MODEL_FRAGMENT: u32 = 4;
 const EXECUTION_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 const EXECUTION_MODE_DEPTH_REPLACING: u32 = 12;
 
+const STORAGE_CLASS_UNIFORM_CONSTANT: u32 = 0;
 const STORAGE_CLASS_INPUT: u32 = 1;
 const STORAGE_CLASS_UNIFORM: u32 = 2;
 const STORAGE_CLASS_OUTPUT: u32 = 3;
@@ -301,13 +305,18 @@ struct Gm20bSpirvBuilder {
     body: Vec<u32>,
     void_ty: u32,
     u32_ty: u32,
+    i32_ty: u32,
     f32_ty: u32,
+    vec2_i32_ty: u32,
     vec4_ty: u32,
+    image2d_ty: u32,
     fn_ty: u32,
     ptr_in_vec4: Option<u32>,
     ptr_out_vec4: Option<u32>,
     ptr_out_f32: Option<u32>,
     ptr_uni_f32: Option<u32>,
+    ptr_uniform_image: Option<u32>,
+    texture_vars: BTreeMap<u32, u32>,
     u32_consts: BTreeMap<u32, u32>,
     f32_consts: BTreeMap<u32, u32>,
     cbuf_struct_types: BTreeMap<u32, u32>,
@@ -328,15 +337,25 @@ impl Gm20bSpirvBuilder {
         let glsl_ext = if needs_glsl { Some(alloc()?) } else { None };
         let void_ty = alloc()?;
         let u32_ty = alloc()?;
+        let i32_ty = alloc()?;
         let f32_ty = alloc()?;
+        let vec2_i32_ty = alloc()?;
         let vec4_ty = alloc()?;
+        let image2d_ty = alloc()?;
         let fn_ty = alloc()?;
 
-        let mut types_scalars = Vec::with_capacity(24);
+        let mut types_scalars = Vec::with_capacity(48);
         emit(&mut types_scalars, OP_TYPE_VOID, &[void_ty]);
         emit(&mut types_scalars, OP_TYPE_INT, &[u32_ty, 32, 0]);
+        emit(&mut types_scalars, OP_TYPE_INT, &[i32_ty, 32, 1]);
         emit(&mut types_scalars, OP_TYPE_FLOAT, &[f32_ty, 32]);
+        emit(&mut types_scalars, OP_TYPE_VECTOR, &[vec2_i32_ty, i32_ty, 2]);
         emit(&mut types_scalars, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
+        emit(
+            &mut types_scalars,
+            OP_TYPE_IMAGE,
+            &[image2d_ty, f32_ty, 1, 0, 0, 0, 1, 0],
+        );
         emit(&mut types_scalars, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
 
         Ok(Self {
@@ -349,13 +368,18 @@ impl Gm20bSpirvBuilder {
             body: Vec::new(),
             void_ty,
             u32_ty,
+            i32_ty,
             f32_ty,
+            vec2_i32_ty,
             vec4_ty,
+            image2d_ty,
             fn_ty,
             ptr_in_vec4: None,
             ptr_out_vec4: None,
             ptr_out_f32: None,
             ptr_uni_f32: None,
+            ptr_uniform_image: None,
+            texture_vars: BTreeMap::new(),
             u32_consts: BTreeMap::new(),
             f32_consts: BTreeMap::new(),
             cbuf_struct_types: BTreeMap::new(),
@@ -430,6 +454,92 @@ impl Gm20bSpirvBuilder {
         emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_UNIFORM, self.f32_ty]);
         self.ptr_uni_f32 = Some(id);
         Ok(id)
+    }
+
+
+    fn ptr_type_uniform_image(&mut self) -> Result<u32, SpirvEmitError> {
+        if let Some(id) = self.ptr_uniform_image {
+            return Ok(id);
+        }
+        let id = self.alloc()?;
+        emit(
+            &mut self.types_aggregates,
+            OP_TYPE_POINTER,
+            &[id, STORAGE_CLASS_UNIFORM_CONSTANT, self.image2d_ty],
+        );
+        self.ptr_uniform_image = Some(id);
+        Ok(id)
+    }
+
+    fn declare_texture(
+        &mut self,
+        texture_index: u32,
+        descriptor_binding: u32,
+    ) -> Result<(), SpirvEmitError> {
+        if self.texture_vars.contains_key(&texture_index) {
+            return Ok(());
+        }
+        let ptr_type = self.ptr_type_uniform_image()?;
+        let variable = self.alloc()?;
+        emit(
+            &mut self.globals,
+            OP_VARIABLE,
+            &[ptr_type, variable, STORAGE_CLASS_UNIFORM_CONSTANT],
+        );
+        emit(&mut self.annotations, OP_DECORATE, &[variable, DECORATION_DESCRIPTOR_SET, 0]);
+        emit(&mut self.annotations, OP_DECORATE, &[variable, DECORATION_BINDING, descriptor_binding]);
+        self.texture_vars.insert(texture_index, variable);
+        Ok(())
+    }
+
+    fn texture_fetch_2d_level_zero(
+        &mut self,
+        dst: u8,
+        coordinate_register: u8,
+        texture_index: u32,
+    ) -> Result<(), SpirvEmitError> {
+        let variable = *self.texture_vars.get(&texture_index)
+            .ok_or(SpirvEmitError::UnsupportedOperation)?;
+        let image = self.alloc()?;
+        emit(&mut self.body, OP_LOAD, &[self.image2d_ty, image, variable]);
+
+        let coordinate_x_f32 = self.reg_load(coordinate_register)?;
+        let coordinate_y_f32 = self.reg_load(coordinate_register + 1)?;
+        let coordinate_x_i32 = self.alloc()?;
+        emit(
+            &mut self.body,
+            OP_BITCAST,
+            &[self.i32_ty, coordinate_x_i32, coordinate_x_f32],
+        );
+        let coordinate_y_i32 = self.alloc()?;
+        emit(
+            &mut self.body,
+            OP_BITCAST,
+            &[self.i32_ty, coordinate_y_i32, coordinate_y_f32],
+        );
+        let coordinates = self.alloc()?;
+        emit(
+            &mut self.body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[self.vec2_i32_ty, coordinates, coordinate_x_i32, coordinate_y_i32],
+        );
+        let lod_zero = self.const_u32(0)?;
+        let texel = self.alloc()?;
+        emit(
+            &mut self.body,
+            OP_IMAGE_FETCH,
+            &[self.vec4_ty, texel, image, coordinates, 2, lod_zero],
+        );
+        for component in 0..4u32 {
+            let value = self.alloc()?;
+            emit(
+                &mut self.body,
+                OP_COMPOSITE_EXTRACT,
+                &[self.f32_ty, value, texel, component],
+            );
+            self.reg_store(dst + component as u8, value);
+        }
+        Ok(())
     }
 
     fn declare_cbuf(
