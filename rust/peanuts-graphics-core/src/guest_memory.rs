@@ -108,7 +108,7 @@ impl GuestBackingPage {
         let storage = match &self.storage {
             GuestBackingStorage::Resident(bytes) => {
                 GuestBackingStorage::Resident(allocate_page_box(
-                    &bytes[..],
+                    bytes.as_ref(),
                     |layout| unsafe { alloc(layout) },
                 )?)
             }
@@ -138,7 +138,10 @@ impl GuestBackingPage {
         if self.is_compressed() {
             return Ok(false);
         }
-        self.deref_mut().fill(0);
+        match &mut self.storage {
+            GuestBackingStorage::Resident(bytes) => bytes.fill(0),
+            GuestBackingStorage::Compressed(_) => return Ok(false),
+        }
         Ok(true)
     }
 }
@@ -702,10 +705,10 @@ impl GuestMemory {
     /// Restore a single mapped page before exposing its bytes to a guest read or
     /// write. The per-page Application lease is reacquired before compressed
     /// storage is released, so a failed restore leaves the compressed copy intact.
-    fn restore_slot_page(
+    fn restore_slot_page<'a>(
         &self,
-        slot: &GuestBackingSlot,
-    ) -> Result<std::sync::RwLockWriteGuard<'_, Option<GuestBackingPage>>, MemoryError> {
+        slot: &'a GuestBackingSlot,
+    ) -> Result<std::sync::RwLockWriteGuard<'a, Option<GuestBackingPage>>, MemoryError> {
         let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
         if let Some(page) = guard.as_mut() {
             page.ensure_resident()?;
@@ -750,7 +753,7 @@ impl GuestMemory {
 
     fn allocate_backing_page(&mut self) -> Result<GuestBackingPage, MemoryError> {
         if let Some(mut page) = self.cached_backing_pages.pop() {
-            page.fill(0);
+            page.zero_for_reuse()?;
             return Ok(page);
         }
         let reservation = self.memory_pools.as_ref()
