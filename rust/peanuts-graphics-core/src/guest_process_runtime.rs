@@ -294,6 +294,7 @@ impl GuestProcessRuntime {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub struct RustGuestProcessRuntimeReport {
     pub abi_version: u32,
     pub status: i32,
@@ -311,9 +312,11 @@ pub struct RustGuestProcessRuntimeReport {
     pub address_space_destroyed: u32,
 }
 
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 const PROCESS_SMOKE_IMAGE_BASE: u64 = 0x1_0000;
 const PROCESS_SMOKE_DATA_BASE: u64 = 0x2_0000;
 
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 fn controlled_process_smoke_elf() -> Vec<u8> {
     let mut image = vec![0u8; 0x2000];
     image[..4].copy_from_slice(b"\x7fELF");
@@ -357,6 +360,7 @@ fn controlled_process_smoke_elf() -> Vec<u8> {
     image
 }
 
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 fn disposition_code(disposition: crate::guest_scheduler::GuestSchedulerDisposition) -> i32 {
     use crate::guest_scheduler::GuestSchedulerDisposition as D;
     match disposition {
@@ -370,6 +374,7 @@ fn disposition_code(disposition: crate::guest_scheduler::GuestSchedulerDispositi
     }
 }
 
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 fn run_controlled_process_runtime_smoke() -> RustGuestProcessRuntimeReport {
     let mut report = RustGuestProcessRuntimeReport {
         abi_version: ABI_VERSION,
@@ -449,10 +454,9 @@ fn run_controlled_process_runtime_smoke() -> RustGuestProcessRuntimeReport {
     report
 }
 
-/// Run a fixed, synthetic non-user-title fixture through the persistent
-/// process runtime. The report verifies memory persistence across slices,
-/// process termination and owner-checked address-space reclamation. This is a
-/// Rust diagnostic API, not an Android JNI or C-ABI entry point.
+/// Run a fixed synthetic non-user-title diagnostic through the process runtime.
+/// This API is compiled only for tests or explicit bring-up diagnostic builds.
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub unsafe fn peanuts_rust_guest_process_runtime_smoke(
     output: *mut RustGuestProcessRuntimeReport,
 ) -> i32 {
@@ -465,15 +469,13 @@ pub unsafe fn peanuts_rust_guest_process_runtime_smoke(
         ..RustGuestProcessRuntimeReport::default()
     });
     let status = report.status;
-    // SAFETY: the C ABI caller supplies a writable report pointer.
+    // SAFETY: the Rust caller supplies a writable report pointer.
     unsafe { output.write(report); }
     status
 }
 
 pub fn abi_self_check() -> bool {
-    ABI_VERSION == 1
-        && core::mem::size_of::<RustGuestProcessRuntimeReport>() == 80
-        && MAIN_THREAD_ID == 1
+    ABI_VERSION == 1 && MAIN_THREAD_ID == 1
         && DEFAULT_THREAD_PRIORITY == 32 && DEFAULT_IDEAL_CORE == 0
         && GuestProcessState::Faulted as u8 == 7
 }
@@ -520,13 +522,20 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_report_keeps_its_layout() {
+        assert_eq!(core::mem::size_of::<RustGuestProcessRuntimeReport>(), 80);
+        assert_eq!(core::mem::offset_of!(RustGuestProcessRuntimeReport, process_id), 24);
+        assert_eq!(core::mem::offset_of!(RustGuestProcessRuntimeReport, memory_region_count), 72);
+    }
+
+    #[test]
     fn controlled_smoke_elf_uses_the_standard_four_byte_magic() {
         let image = controlled_process_smoke_elf();
         assert_eq!(&image[..4], b"\x7fELF");
     }
 
     #[test]
-    fn ffi_process_runtime_smoke_proves_persistent_memory_and_terminal_reclamation() {
+    fn diagnostic_process_runtime_smoke_proves_persistent_memory_and_terminal_reclamation() {
         let report = run_controlled_process_runtime_smoke();
         assert_eq!(report.abi_version, ABI_VERSION);
         assert_eq!(report.status, 0);
