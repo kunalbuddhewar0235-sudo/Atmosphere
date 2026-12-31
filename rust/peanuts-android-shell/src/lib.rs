@@ -168,11 +168,13 @@ pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
     (aligned >= MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES).then_some(aligned)
 }
 
+#[cfg(target_os = "android")]
 fn current_guest_memory_sample() -> Option<GuestMemoryBudgetSample> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     guest_memory_sample_from_meminfo(&meminfo)
 }
 
+#[cfg(target_os = "android")]
 fn current_guest_gpu_budget() -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     guest_gpu_budget_from_meminfo(&meminfo)
