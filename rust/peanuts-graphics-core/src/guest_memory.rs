@@ -59,7 +59,7 @@ impl<T> FallibleShared<T> {
 impl<T> Clone for FallibleShared<T> {
     fn clone(&self) -> Self {
         // SAFETY: self owns a live reference; atomic count protects concurrent clones/drops.
-        let count = unsafe { self.pointer.as_ref().strong.fetch_update(
+        let count = unsafe { self.pointer.as_ref().strong.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |current| current.checked_add(1).filter(|next| *next <= isize::MAX as usize),
@@ -97,6 +97,116 @@ unsafe impl<T: Send> Send for FallibleShared<T> {}
 unsafe impl<T: Send + Sync> Sync for FallibleShared<T> {}
 
 type GuestBackingSlot = FallibleShared<RwLock<Option<GuestBackingPage>>>;
+
+/// Reference-counted page backing that can be mapped into another guest
+/// address space without copying bytes or retaining the source mapping.
+/// The object is the kernel-owned lifetime anchor for shared/transfer memory.
+#[derive(Clone, Debug)]
+pub(crate) struct GuestMemorySharedRegion {
+    size: usize,
+    pages: Vec<GuestBackingSlot>,
+    memory_attributes: Vec<u8>,
+}
+
+impl GuestMemorySharedRegion {
+    /// Create sparse zero-filled shared backing. Metadata allocation is completed
+    /// before the object can be published; physical pages remain uncommitted until
+    /// the first write through any alias.
+    pub(crate) fn try_zeroed(size: usize) -> Result<Self, MemoryError> {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let page_count = size / PAGE_SIZE;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for _ in 0..page_count {
+            let slot = FallibleShared::try_new(RwLock::new(None))
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            pages.push(slot);
+        }
+        let mut memory_attributes = Vec::new();
+        memory_attributes.try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        memory_attributes.resize(page_count, 0);
+        Ok(Self { size, pages, memory_attributes })
+    }
+
+    pub(crate) fn try_from_bytes(bytes: &[u8]) -> Result<Self, MemoryError> {
+        if bytes.is_empty() || bytes.len() % PAGE_SIZE != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let page_count = bytes.len() / PAGE_SIZE;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for chunk in bytes.chunks_exact(PAGE_SIZE) {
+            let mut page = [0u8; PAGE_SIZE];
+            page.copy_from_slice(chunk);
+            let page = try_copy_page_bytes(&page)?;
+            let slot = FallibleShared::try_new(RwLock::new(Some(page)))
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            pages.push(slot);
+        }
+        let mut memory_attributes = Vec::new();
+        memory_attributes.try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        memory_attributes.resize(page_count, 0);
+        Ok(Self { size: bytes.len(), pages, memory_attributes })
+    }
+
+    pub(crate) fn size(&self) -> usize { self.size }
+
+    pub(crate) fn same_backing(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.pages.len() == other.pages.len()
+            && self.pages.iter().zip(&other.pages).all(|(left, right)| {
+                core::ptr::eq(FallibleShared::as_ptr(left), FallibleShared::as_ptr(right))
+            })
+    }
+
+    pub(crate) fn write_all(&self, bytes: &[u8]) -> Result<(), MemoryError> {
+        if bytes.len() != self.size {
+            return Err(MemoryError::InvalidInput);
+        }
+        for (index, chunk) in bytes.chunks_exact(PAGE_SIZE).enumerate() {
+            let slot = self.pages.get(index).ok_or(MemoryError::MissingMapping)?;
+            let mut page = slot.write().unwrap_or_else(|error| error.into_inner());
+            if page.is_none() {
+                let page_bytes = <&[u8; PAGE_SIZE]>::try_from(chunk)
+                    .map_err(|_| MemoryError::InvalidInput)?;
+                *page = Some(try_copy_page_bytes(page_bytes)?);
+            } else if let Some(page) = page.as_mut() {
+                page.copy_from_slice(chunk);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_into(&self, offset: usize, output: &mut [u8]) -> Result<(), MemoryError> {
+        let end = offset.checked_add(output.len()).ok_or(MemoryError::AddressOverflow)?;
+        if end > self.size {
+            return Err(MemoryError::InvalidInput);
+        }
+        let mut copied = 0usize;
+        while copied < output.len() {
+            let absolute = offset.checked_add(copied).ok_or(MemoryError::AddressOverflow)?;
+            let page_index = absolute / PAGE_SIZE;
+            let page_offset = absolute % PAGE_SIZE;
+            let amount = (PAGE_SIZE - page_offset).min(output.len() - copied);
+            let slot = self.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
+            let page = slot.read().unwrap_or_else(|error| error.into_inner());
+            if let Some(page) = page.as_ref() {
+                output[copied..copied + amount]
+                    .copy_from_slice(&page[page_offset..page_offset + amount]);
+            } else {
+                output[copied..copied + amount].fill(0);
+            }
+            copied += amount;
+        }
+        Ok(())
+    }
+}
 /// Maximum number of empty 4 KiB pages retained for reuse (4 MiB).
 /// The cache stays small relative to the title budget and is dropped on
 /// Android memory-pressure notifications.
@@ -111,6 +221,8 @@ pub const THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET: usize = 0x110;
 pub const THREAD_LOCAL_REGIONS_PER_PAGE: usize = PAGE_SIZE / THREAD_LOCAL_REGION_SIZE;
 pub const THREAD_LOCAL_ARENA_TOP: u64 = 0x0000_007F_FF00_0000;
 pub const THREAD_LOCAL_ARENA_FLOOR: u64 = 0x0000_0070_0000_0000;
+const IPC_STAGING_ARENA_TOP: u64 = 0x0000_006F_FF00_0000;
+const IPC_STAGING_ARENA_FLOOR: u64 = 0x0000_0060_0000_0000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Permissions {
@@ -120,6 +232,7 @@ pub struct Permissions {
 }
 impl Permissions {
     pub const READ: Self = Self { read: true, write: false, execute: false };
+    pub const WRITE: Self = Self { read: false, write: true, execute: false };
     pub const READ_WRITE: Self = Self { read: true, write: true, execute: false };
     pub const READ_EXECUTE: Self = Self { read: true, write: false, execute: true };
 }
@@ -182,6 +295,7 @@ struct Region {
     /// Direct-indexed slots keep sparse backing metadata compact and cache-friendly.
     pages: Vec<GuestBackingSlot>,
     shared_alias: bool,
+    ipc_staging: bool,
     write_version: u64,
 }
 
@@ -228,7 +342,7 @@ fn try_clone_vec<T: Copy>(source: &[T]) -> Result<Vec<T>, MemoryError> {
 }
 
 fn try_clone_backing_page_with(
-    source: &GuestBackingPage,
+    source: &[u8; PAGE_SIZE],
     allocate: impl FnOnce(Layout) -> *mut u8,
 ) -> Result<GuestBackingPage, MemoryError> {
     let layout = Layout::new::<[u8; PAGE_SIZE]>();
@@ -242,6 +356,10 @@ fn try_clone_backing_page_with(
 }
 
 fn try_clone_backing_page(source: &GuestBackingPage) -> Result<GuestBackingPage, MemoryError> {
+    try_clone_backing_page_with(source, |layout| unsafe { alloc(layout) })
+}
+
+fn try_copy_page_bytes(source: &[u8; PAGE_SIZE]) -> Result<GuestBackingPage, MemoryError> {
     try_clone_backing_page_with(source, |layout| unsafe { alloc(layout) })
 }
 
@@ -292,6 +410,7 @@ impl GuestMemory {
                 memory_attributes: try_clone_vec(&region.memory_attributes)?,
                 pages,
                 shared_alias: region.shared_alias,
+                ipc_staging: region.ipc_staging,
                 write_version: region.write_version,
             });
         }
@@ -520,12 +639,123 @@ impl GuestMemory {
             end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(), memory_attributes, pages,
-            shared_alias: false, write_version: 1,
+            shared_alias: false, ipc_staging: false, write_version: 1,
         });
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         self.committed_bytes = new_committed;
         Ok(())
+    }
+
+    /// Export a page-aligned range as a kernel-owned shared backing. The
+    /// captured mapping identity is checked before page references are copied,
+    /// so a stale handle cannot silently attach to a later mapping at the same VA.
+    pub(crate) fn export_shared_region(
+        &self,
+        address: u64,
+        size: usize,
+        expected: GuestMemoryRegionIdentity,
+    ) -> Result<GuestMemorySharedRegion, MemoryError> {
+        if size == 0 || address == 0
+            || address % PAGE_SIZE as u64 != 0
+            || size % PAGE_SIZE != 0
+            || self.mapped_region_identity(address, size)? != expected
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        let (&base, region) = self.regions.range(..=address).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let offset = usize::try_from(address - base).map_err(|_| MemoryError::AddressOverflow)?;
+        let end = offset.checked_add(size).ok_or(MemoryError::AddressOverflow)?;
+        if address < base || end > region.size || region.thread_local_page || region.ipc_staging {
+            return Err(MemoryError::InvalidInput);
+        }
+        let first_page = offset / PAGE_SIZE;
+        let page_end = first_page.checked_add(size / PAGE_SIZE)
+            .ok_or(MemoryError::AddressOverflow)?;
+        let source_pages = region.pages.get(first_page..page_end)
+            .ok_or(MemoryError::MissingMapping)?;
+        let attributes = region.memory_attributes.get(first_page..page_end)
+            .ok_or(MemoryError::InvalidInput)?;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(source_pages.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        pages.extend(source_pages.iter().cloned());
+        let mut memory_attributes = Vec::new();
+        memory_attributes.try_reserve_exact(attributes.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        memory_attributes.extend_from_slice(attributes);
+        Ok(GuestMemorySharedRegion { size, pages, memory_attributes })
+    }
+
+    /// Map a kernel-owned shared page region into this address space. All
+    /// aliases point at the same sparse page slots; writes become visible in
+    /// every process that mapped this object. Executable shared mappings are
+    /// deliberately rejected.
+    pub(crate) fn map_shared_region_alias(
+        &mut self,
+        destination: u64,
+        shared: &GuestMemorySharedRegion,
+        permissions: Permissions,
+    ) -> Result<GuestMemoryRegionIdentity, MemoryError> {
+        let size = shared.size;
+        if size == 0 || destination == 0
+            || destination % PAGE_SIZE as u64 != 0
+            || size % PAGE_SIZE != 0
+            || permissions.execute
+            || shared.pages.len() != size / PAGE_SIZE
+            || shared.memory_attributes.len() != shared.pages.len()
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let size64 = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let end = destination.checked_add(size64).ok_or(MemoryError::AddressOverflow)?;
+        let new_total = self.mapped_bytes.checked_add(size64)
+            .ok_or(MemoryError::BudgetExceeded)?;
+        if new_total > self.budget_bytes {
+            return Err(MemoryError::BudgetExceeded);
+        }
+        if let Some((_, prior)) = self.regions.range(..=destination).next_back() {
+            if prior.end > destination {
+                return Err(MemoryError::OverlappingMapping);
+            }
+        }
+        if let Some((&next_base, _)) = self.regions.range(destination..).next() {
+            if next_base < end {
+                return Err(MemoryError::OverlappingMapping);
+            }
+        }
+
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(shared.pages.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        pages.extend(shared.pages.iter().cloned());
+        let mut memory_attributes = Vec::new();
+        memory_attributes.try_reserve_exact(shared.memory_attributes.len())
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        memory_attributes.extend_from_slice(&shared.memory_attributes);
+
+        let mapping_generation = self.next_mapping_generation;
+        if mapping_generation == 0 {
+            return Err(MemoryError::MappingGenerationExhausted);
+        }
+        self.regions.insert(destination, Region {
+            end,
+            mapping_generation,
+            size,
+            permissions,
+            thread_local_page: false,
+            permission_overrides: Vec::new(),
+            permission_locks: Vec::new(),
+            memory_attributes,
+            pages,
+            shared_alias: true,
+            ipc_staging: false,
+            write_version: 1,
+        });
+        self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
+        self.mapped_bytes = new_total;
+        Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
     }
 
     /// Map a generation-checked transfer-memory view. The new virtual region
@@ -615,11 +845,104 @@ impl GuestMemory {
             memory_attributes,
             pages,
             shared_alias: true,
+            ipc_staging: false,
             write_version: initial_revision.max(1),
         });
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
+    }
+
+    /// Allocate a bounded guest-visible scratch mapping for synchronous IPC.
+    ///
+    /// The requested data pointer keeps the source pointer's page offset, while
+    /// the backing region is placed in a dedicated high-address arena. Input
+    /// bytes are copied before the request is published; output bytes can be
+    /// read back until the corresponding IPC reply is committed.
+    pub fn map_ipc_staging_buffer(
+        &mut self,
+        source_address: u64,
+        size: usize,
+        permissions: Permissions,
+        initial: &[u8],
+    ) -> Result<(u64, GuestMemoryRegionIdentity, usize), MemoryError> {
+        if source_address == 0 || size == 0
+            || (!permissions.read && !permissions.write)
+            || initial.len() > size
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let source_offset = usize::try_from(source_address % PAGE_SIZE as u64)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let extent = source_offset.checked_add(size)
+            .ok_or(MemoryError::AddressOverflow)?;
+        let rounded_size = extent.checked_add(PAGE_SIZE - 1)
+            .ok_or(MemoryError::AddressOverflow)? & !(PAGE_SIZE - 1);
+        let base = self.find_ipc_staging_base(rounded_size)?;
+        self.map_with_data(
+            base,
+            rounded_size,
+            permissions,
+            source_offset,
+            (!initial.is_empty()).then_some(initial),
+        )?;
+        let identity = self.mapped_region_identity(base, rounded_size)?;
+        if let Some(region) = self.regions.get_mut(&base) {
+            region.ipc_staging = true;
+        } else {
+            return Err(MemoryError::MissingMapping);
+        }
+        let address = base.checked_add(source_offset as u64)
+            .ok_or(MemoryError::AddressOverflow)?;
+        Ok((address, identity, rounded_size))
+    }
+
+    /// Remove only an IPC staging region whose mapping identity still matches
+    /// the lease returned by map_ipc_staging_buffer.
+    pub fn unmap_ipc_staging_buffer(
+        &mut self,
+        expected: GuestMemoryRegionIdentity,
+        size: usize,
+    ) -> Result<(), MemoryError> {
+        let region = self.regions.get(&expected.base).ok_or(MemoryError::MissingMapping)?;
+        if region.mapping_generation != expected.generation
+            || !region.ipc_staging
+            || region.size != size
+        {
+            return Err(MemoryError::StaleMappingIdentity);
+        }
+        self.unmap(expected.base)
+    }
+
+    fn find_ipc_staging_base(&self, size: usize) -> Result<u64, MemoryError> {
+        if size == 0 || size % PAGE_SIZE != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let size = u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?;
+        let mut end = IPC_STAGING_ARENA_TOP;
+        loop {
+            let Some(base) = end.checked_sub(size) else {
+                return Err(MemoryError::BudgetExceeded);
+            };
+            if base < IPC_STAGING_ARENA_FLOOR {
+                return Err(MemoryError::BudgetExceeded);
+            }
+            let candidate_end = base.checked_add(size)
+                .ok_or(MemoryError::AddressOverflow)?;
+            if let Some((&prior_base, prior)) = self.regions.range(..=base).next_back() {
+                if prior.end > base {
+                    end = prior_base;
+                    continue;
+                }
+            }
+            if let Some((&next_base, _)) = self.regions.range(base..).next() {
+                if next_base < candidate_end {
+                    end = next_base;
+                    continue;
+                }
+            }
+            return Ok(base);
+        }
     }
 
     /// Apply Horizon SVC 0x03 memory-attribute changes to page-aligned
@@ -1662,6 +1985,27 @@ impl GuestMemory {
         self.copy_from_spans(&spans, output)
     }
 
+    /// Kernel-side copy-out from a mapped guest buffer.
+    ///
+    /// Unlike GuestMemory::read, this operation does not require guest read
+    /// permission. It is reserved for IPC marshalling after a server writes
+    /// into a Receive/ReceiveList staging buffer: guest access remains governed
+    /// by the mapping's write-only permission, while the kernel may collect the
+    /// bytes for copy-back to the client.
+    pub(crate) fn read_kernel(
+        &self,
+        address: u64,
+        output: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        if let Some((base, region_offset)) =
+            self.single_span_region(address, output.len(), false, false, false)?
+        {
+            return self.copy_region_range(base, region_offset, output);
+        }
+        let spans = self.range_regions(address, output.len(), false, false, false)?;
+        self.copy_from_spans(&spans, output)
+    }
+
     /// Read a GPU-upload snapshot and return its region-scoped write revision.
     ///
     /// A snapshot must lie within one logical region so its revision identifies
@@ -1751,6 +2095,46 @@ impl GuestMemory {
         }
         let spans = self.range_regions(address, input.len(), false, true, false)?;
         self.write_spans(spans, input)
+    }
+
+    /// Atomically write a bounded collection of guest ranges.
+    ///
+    /// All ranges are validated and all newly required backing pages are
+    /// reserved before the first byte is changed. This is used by IPC reply
+    /// copy-back so one allocation failure cannot leave only some output
+    /// descriptors updated in the client process.
+    pub(crate) fn write_batch_atomic(
+        &mut self,
+        writes: &[(u64, &[u8])],
+    ) -> Result<(), MemoryError> {
+        let mut total_len = 0usize;
+        for (_, input) in writes {
+            if !input.is_empty() {
+                total_len = total_len.checked_add(input.len())
+                    .ok_or(MemoryError::AllocationFailure)?;
+            }
+        }
+        if total_len == 0 {
+            return Ok(());
+        }
+
+        let mut batch_spans = Vec::<(u64, usize, usize)>::new();
+        let mut batch_input = Vec::<u8>::new();
+        batch_input.try_reserve_exact(total_len)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+
+        for (address, input) in writes {
+            if input.is_empty() {
+                continue;
+            }
+            let spans = self.range_regions(*address, input.len(), false, true, false)?;
+            batch_spans.try_reserve(spans.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            batch_spans.extend(spans);
+            batch_input.extend_from_slice(input);
+        }
+
+        self.write_spans(batch_spans, &batch_input)
     }
 
     /// Initializes mapped bytes from trusted loader code without granting guest
@@ -1953,6 +2337,126 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_batch_atomic_preflights_all_ranges_before_mutating_any_bytes() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        memory.map(
+            0x20_000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        memory.map(
+            0x30_000,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+
+        assert_eq!(
+            memory.write_batch_atomic(&[
+                (0x20_000, b"first-output".as_slice()),
+                (0x40_000, b"unmapped-output".as_slice()),
+            ]),
+            Err(MemoryError::MissingMapping),
+        );
+        let mut first = [0xFF; 12];
+        memory.read(0x20_000, &mut first).unwrap();
+        assert_eq!(first, [0; 12]);
+        assert_eq!(memory.committed_bytes(), 0);
+
+        // A backing-budget failure in the combined reservation phase must
+        // release every staged page and leave both ranges unchanged.
+        memory.backing_budget_bytes = PAGE_SIZE as u64;
+        assert_eq!(
+            memory.write_batch_atomic(&[
+                (0x20_000, b"first-output".as_slice()),
+                (0x30_000, b"second-output".as_slice()),
+            ]),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+        assert_eq!(memory.committed_bytes(), 0);
+        let mut second = [0xFF; 13];
+        memory.read(0x30_000, &mut second).unwrap();
+        assert_eq!(second, [0; 13]);
+
+        memory.backing_budget_bytes = (PAGE_SIZE * 2) as u64;
+        memory.write_batch_atomic(&[
+            (0x20_000, b"first-output".as_slice()),
+            (0x30_000, b"second-output".as_slice()),
+        ]).unwrap();
+        let mut first = [0u8; 12];
+        memory.read(0x20_000, &mut first).unwrap();
+        assert_eq!(&first, b"first-output");
+        let mut second = [0u8; 13];
+        memory.read(0x30_000, &mut second).unwrap();
+        assert_eq!(&second, b"second-output");
+        assert_eq!(memory.committed_bytes(), (PAGE_SIZE * 2) as u64);
+    }
+
+    #[test]
+    fn ipc_staging_buffer_preserves_pointer_offset_and_copies_initial_bytes() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        let initial = [0x10, 0x20, 0x30, 0x40, 0x50];
+        let (address, identity, mapped_size) = memory.map_ipc_staging_buffer(
+            0x12_345,
+            initial.len(),
+            Permissions::READ_WRITE,
+            &initial,
+        ).unwrap();
+        assert_eq!(address % PAGE_SIZE as u64, 0x345);
+        assert_eq!(mapped_size, PAGE_SIZE);
+        assert_eq!(
+            memory.mapped_region_identity(address, initial.len()).unwrap(),
+            identity,
+        );
+        let mut readback = [0u8; 5];
+        memory.read(address, &mut readback).unwrap();
+        assert_eq!(readback, initial);
+
+        memory.write(address + 2, &[0xAA, 0xBB]).unwrap();
+        memory.read(address, &mut readback).unwrap();
+        assert_eq!(readback, [0x10, 0x20, 0xAA, 0xBB, 0x50]);
+
+        memory.unmap_ipc_staging_buffer(identity, mapped_size).unwrap();
+        assert_eq!(
+            memory.unmap_ipc_staging_buffer(identity, mapped_size),
+            Err(MemoryError::MissingMapping),
+        );
+    }
+
+    #[test]
+    fn ipc_staging_mapping_enforces_direction_and_rejects_stale_unmap() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        let (output_address, output_identity, output_size) = memory.map_ipc_staging_buffer(
+            0x20_000,
+            8,
+            Permissions::WRITE,
+            &[],
+        ).unwrap();
+        assert!(memory.validate_write(output_address, 8));
+        assert!(!memory.validate_read(output_address, 8));
+        memory.write(output_address, b"response").unwrap();
+        let mut guest_read = [0u8; 8];
+        assert!(memory.read(output_address, &mut guest_read).is_err());
+        let mut kernel_read = [0u8; 8];
+        memory.read_kernel(output_address, &mut kernel_read).unwrap();
+        assert_eq!(&kernel_read, b"response");
+
+        memory.unmap_ipc_staging_buffer(output_identity, output_size).unwrap();
+        memory.map(
+            output_identity.base,
+            PAGE_SIZE,
+            Permissions::READ_WRITE,
+            None,
+        ).unwrap();
+        assert_eq!(
+            memory.unmap_ipc_staging_buffer(output_identity, output_size),
+            Err(MemoryError::StaleMappingIdentity),
+            "stale IPC lease must not unmap a replacement guest mapping",
+        );
+    }
 
     #[test]
     fn thread_local_regions_match_native_page_and_slot_layout() {
@@ -2593,4 +3097,41 @@ mod tests {
         drop(second);
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn shared_region_alias_preserves_cross_address_space_page_identity() {
+        let mut source = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        let mut target = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
+        source.map(0x10000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        source.write(0x10000, &[1, 2, 3, 4]).unwrap();
+        let identity = source.mapped_region_identity(0x10000, PAGE_SIZE).unwrap();
+        let shared = source.export_shared_region(0x10000, PAGE_SIZE, identity).unwrap();
+
+        target.map_shared_region_alias(0x30000, &shared, Permissions::READ_WRITE).unwrap();
+        let mut observed = [0u8; 4];
+        target.read(0x30000, &mut observed).unwrap();
+        assert_eq!(observed, [1, 2, 3, 4]);
+
+        target.write(0x30000, &[9, 8, 7, 6]).unwrap();
+        source.read(0x10000, &mut observed).unwrap();
+        assert_eq!(observed, [9, 8, 7, 6]);
+
+        source.write(0x10000, &[5, 4, 3, 2]).unwrap();
+        target.read(0x30000, &mut observed).unwrap();
+        assert_eq!(observed, [5, 4, 3, 2]);
+    }
+
+    #[test]
+    fn shared_region_export_rejects_stale_source_mapping_identity() {
+        let mut source = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
+        source.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let identity = source.mapped_region_identity(0x20000, PAGE_SIZE).unwrap();
+        source.unmap(0x20000).unwrap();
+        source.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        assert!(matches!(
+            source.export_shared_region(0x20000, PAGE_SIZE, identity),
+            Err(MemoryError::StaleMappingIdentity),
+        ));
+    }
+
 }

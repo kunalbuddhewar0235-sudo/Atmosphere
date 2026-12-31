@@ -25,12 +25,14 @@ use crate::{
     npdm_title_loader::{load_authenticated_npdm_from_verified_exefs, NpdmTitleLoadError},
     nso_loader::LoadedNsoModule,
     nso_title_loader::{
-        load_nso_entry_from_verified_nca_pfs0,
         load_nso_entry_with_mod0_from_verified_nca_pfs0,
         NsoTitleLoadError,
     },
     package::pfs0::Pfs0Archive,
 };
+
+#[cfg(test)]
+use crate::nso_title_loader::load_nso_entry_from_verified_nca_pfs0;
 
 #[cfg(test)]
 use crate::nca_filesystem::{

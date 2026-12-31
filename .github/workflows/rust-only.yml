@@ -1,0 +1,236 @@
+name: Rust 1.101.0 — Rust-only validation
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Keep only the newest validation run for this branch. Both push and PR events
+# target the same ref, so superseded test matrices do not occupy runner slots.
+concurrency:
+  group: rust-only-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-only-host:
+    name: Rust 1.101.0 host source audit and formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy, rustfmt
+          targets: aarch64-linux-android
+      - name: Verify Rust 1.101.0 compiler
+        run: |
+          rustc --version --verbose
+          rustc --version | grep -F '1.101.0'
+      - name: Reject non-Rust application sources and bridges
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -Ei '(^|/)(CMakeLists\.txt|Makefile|gradlew|gradlew\.bat)$|\.(c|cc|cpp|cxx|h|hh|hpp|hxx|java|kt|kts|gradle)$'; then
+            echo "Non-Rust source or legacy build file found in the tracked tree."
+            exit 1
+          fi
+          if git grep -nE 'extern[[:space:]]+"C"|JNIEnv|jobject|Java_[A-Za-z0-9_]+' -- '*.rs'; then
+            echo "Project-owned JNI/C-ABI bridge declaration found."
+            exit 1
+          fi
+          no_mangle_files="$(git grep -l 'no_mangle' -- '*.rs' || true)"
+          no_mangle_count="$(git grep -n 'no_mangle' -- '*.rs' | wc -l | tr -d ' ')"
+          if [[ "$no_mangle_count" != "1" || "$no_mangle_files" != "rust/peanuts-android-shell/src/lib.rs" ]] ||
+             ! grep -A1 'no_mangle' rust/peanuts-android-shell/src/lib.rs | grep -q 'pub fn android_main'; then
+            echo "Only the single Rust-ABI android_main entry point may be exported."
+            exit 1
+          fi
+          test -f Cargo.toml
+          test -f Cargo.lock
+          test -f rust-toolchain.toml
+      - name: Format Rust workspace in the isolated CI checkout
+        run: cargo fmt --all
+      - name: Clippy production safety and panic guardrails
+        run: >-
+          cargo clippy --locked --package peanuts-graphics-core --lib --
+          -D warnings -A clippy::all -A dead_code
+          -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+          -D clippy::todo -D clippy::unimplemented
+          -D clippy::large_stack_frames -D unsafe_op_in_unsafe_fn
+      - name: Compile explicit bring-up diagnostics
+        run: cargo check --locked --package peanuts-graphics-core --features bringup-diagnostics
+
+  rust-package-tests:
+    name: Rust tests (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - peanuts-graphics-core
+          - peanuts-android-shell
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.101.0
+      - name: Test package with live per-test output and deterministic ordering
+        timeout-minutes: 40
+        env:
+          CARGO_TERM_COLOR: never
+          RUST_BACKTRACE: "1"
+          RUST_TEST_THREADS: "1"
+        run: |
+          set -euo pipefail
+          echo "::notice title=Test isolation::Running package ${{ matrix.package }} separately."
+          if [[ "${{ matrix.package }}" == "peanuts-graphics-core" ]]; then
+            echo "::notice title=Graphics-core isolation::Run Horizon SVC unit tests independently before the full suite."
+            timeout --signal=TERM --kill-after=15s 5m cargo test --locked --package peanuts-graphics-core horizon_svc::tests:: -- --nocapture --test-threads=1
+          fi
+          cargo test --locked --package "${{ matrix.package }}" -- --nocapture --test-threads=1
+
+  graphics-core-test-diagnostics:
+    name: Graphics-core test isolation diagnostics (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        mode:
+          - after-horizon-ipc
+          - registered-service-only
+          - rar44-exact
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.101.0
+      - name: Isolate the graphics-core test-runner stall
+        timeout-minutes: 10
+        env:
+          CARGO_TERM_COLOR: never
+          RUST_BACKTRACE: "1"
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.mode }}" == "after-horizon-ipc" ]]; then
+            cargo test --locked --package peanuts-graphics-core -- --nocapture --test-threads=1 --skip horizon_ipc
+          elif [[ "${{ matrix.mode }}" == "rar44-exact" ]]; then
+            timeout --signal=TERM --kill-after=15s 3m cargo test --locked --package peanuts-graphics-core horizon_ipc::registered_service_request_reply_tests::reply_and_receive_with_user_buffer_uses_custom_buffer_and_register_abi -- --exact --nocapture --test-threads=1
+          else
+            cargo test --locked --package peanuts-graphics-core horizon_ipc::registered_service_request_reply_tests:: -- --nocapture --test-threads=1
+          fi
+
+  android-arm64:
+    name: Rust 1.101.0 Android ARM64 cross-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy, rustfmt
+          targets: aarch64-linux-android
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+      - name: Install Android NDK
+        run: sdkmanager --install "ndk;27.2.12479018"
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Install Android SDK platform and build tools
+        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+      - name: Build Rust NativeActivity library for ARM64
+        env:
+          CARGO_NDK_PLATFORM: "26"
+        run: cargo ndk -t arm64-v8a build --package peanuts-android-shell --release
+      - name: Package APK directly as NativeActivity without JVM code
+        shell: bash
+        env:
+          ANDROID_MIN_SDK: "26"
+          ANDROID_TARGET_SDK: "35"
+          ANDROID_BUILD_TOOLS: "35.0.0"
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$SDK_ROOT" ]]; then
+            echo "Android SDK path is not configured."
+            exit 1
+          fi
+          TOOLS="$SDK_ROOT/build-tools/$ANDROID_BUILD_TOOLS"
+          PLATFORM="$SDK_ROOT/platforms/android-$ANDROID_TARGET_SDK/android.jar"
+          WORK="$RUNNER_TEMP/peanuts-rust-apk"
+          APK="$WORK/peanuts-atmosphere-rust-only.apk"
+          mkdir -p "$WORK/staging/lib/arm64-v8a"
+          test -x "$TOOLS/aapt2"
+          test -x "$TOOLS/zipalign"
+          test -x "$TOOLS/apksigner"
+          test -f "$PLATFORM"
+          test -f target/aarch64-linux-android/release/libpeanuts_android_shell.so
+          cp target/aarch64-linux-android/release/libpeanuts_android_shell.so "$WORK/staging/lib/arm64-v8a/"
+          "$TOOLS/aapt2" link \
+            -o "$WORK/unsigned.apk" \
+            -I "$PLATFORM" \
+            --manifest android/AndroidManifest.xml \
+            --min-sdk-version "$ANDROID_MIN_SDK" \
+            --target-sdk-version "$ANDROID_TARGET_SDK" \
+            --version-code 1 \
+            --version-name "0.1.0-rust-beta"
+          (
+            cd "$WORK/staging"
+            zip -q -X -r "$WORK/unsigned.apk" lib
+          )
+          "$TOOLS/zipalign" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
+          KEYSTORE="$WORK/debug.keystore"
+          keytool -genkeypair -noprompt \
+            -keystore "$KEYSTORE" \
+            -storepass android \
+            -keypass android \
+            -alias androiddebugkey \
+            -dname "CN=Android Debug,O=Android,C=US" \
+            -keyalg RSA -keysize 2048 -validity 10000
+          "$TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias androiddebugkey \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$APK" "$WORK/aligned.apk"
+          echo "RUST_ONLY_APK=$APK" >> "$GITHUB_ENV"
+      - name: Verify APK contains only Rust NativeActivity code
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$RUST_ONLY_APK"
+          test -f "$APK"
+          python3 - "$APK" <<'PY'
+          import sys
+          import zipfile
+
+          apk = sys.argv[1]
+          expected = "lib/arm64-v8a/libpeanuts_android_shell.so"
+          with zipfile.ZipFile(apk) as archive:
+              names = archive.namelist()
+              dex = [name for name in names if name.endswith(".dex")]
+              jvm = [name for name in names if name.endswith((".class", ".jar"))]
+              native = [name for name in names if name.startswith("lib/") and name.endswith(".so")]
+              if dex or jvm:
+                  raise SystemExit(f"JVM payload is forbidden: {dex + jvm}")
+              if expected not in names:
+                  raise SystemExit(f"Missing Rust NativeActivity library: {expected}")
+              if "AndroidManifest.xml" not in names:
+                  raise SystemExit("APK AndroidManifest.xml is missing")
+              if native != [expected]:
+                  raise SystemExit(f"Unexpected native libraries: {native}")
+              if archive.testzip() is not None:
+                  raise SystemExit("APK archive CRC check failed")
+              print(f"Verified Rust-only ARM64 APK: {apk}")
+              print(f"Native libraries: {native}")
+          PY
+          TOOLS="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/35.0.0"
+          "$TOOLS/zipalign" -c -v 4 "$APK"
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$TOOLS/aapt2" dump badging "$APK"
+      - name: Upload verified Rust-only APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-atmosphere-rust-beta-arm64
+          path: ${{ env.RUST_ONLY_APK }}
+          if-no-files-found: error

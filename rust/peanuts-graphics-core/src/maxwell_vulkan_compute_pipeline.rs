@@ -44,6 +44,7 @@ pub enum VulkanComputePipelineError {
     UnsupportedSm53FaddComputeAbi,
     Vulkan(vk::Result),
     EmptyPipelineResult,
+    AllocationFailure,
 }
 
 fn validate_sm53_fadd_compute_abi(
@@ -270,7 +271,9 @@ fn validate_sm53_fadd_compute_abi(
         }
     }
 
-    let mut bindings = Vec::with_capacity(SM53_FADD_STORAGE_BUFFER_BINDINGS as usize);
+    let mut bindings = Vec::new();
+    bindings.try_reserve_exact(SM53_FADD_STORAGE_BUFFER_BINDINGS as usize)
+        .map_err(|_| VulkanComputePipelineError::AllocationFailure)?;
     let mut shared_block_type = None;
     for (variable_id, binding) in &descriptor_bindings {
         let set = descriptor_sets.get(variable_id).copied();
@@ -436,8 +439,15 @@ impl<'device> OwnedVulkanComputePipeline<'device> {
                 return Err(VulkanComputePipelineError::Vulkan(error));
             }
         };
-        partial.pipeline = pipelines.pop()
-            .ok_or(VulkanComputePipelineError::EmptyPipelineResult)?;
+        let Some(pipeline) = pipelines.pop() else {
+            return Err(VulkanComputePipelineError::EmptyPipelineResult);
+        };
+        for extra in pipelines {
+            if extra != vk::Pipeline::null() {
+                unsafe { device.destroy_pipeline(extra, None); }
+            }
+        }
+        partial.pipeline = pipeline;
 
         // Vulkan permits shader modules to be destroyed after pipeline creation.
         // Release it now; only the pipeline and layout objects remain owned.

@@ -125,6 +125,9 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             )
             .map_err(|error| format!("persistent Tegra GPU memory-manager creation: {error:?}"))?;
         let device = gpu.device().as_ref();
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(SLOT_COUNT)
+            .map_err(|_| "persistent slot metadata allocation failed".to_owned())?;
         let mut executor = Self {
             gpu,
             device,
@@ -132,7 +135,7 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             manager: Some(manager),
             descriptor_pool: None,
             command_pool: None,
-            slots: Vec::with_capacity(SLOT_COUNT),
+            slots,
             expected_program_digest: None,
             lane_count,
             local_size_x,
@@ -202,7 +205,8 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
                     .min(total_words.max(1));
                 let words_per_chunk = (total_words + workers - 1) / workers;
                 std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(workers);
+                    let mut handles = Vec::new();
+                    handles.try_reserve_exact(workers).map_err(|_| -3)?;
                     for (chunk_index, chunk) in mapped
                         .chunks_mut(words_per_chunk * core::mem::size_of::<u32>())
                         .enumerate()
@@ -309,32 +313,47 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
         let layout = self.pipeline.as_ref()
             .ok_or_else(|| "persistent pipeline missing during descriptor allocation".to_owned())?
             .descriptor_set_layout();
-        let layouts = vec![layout; SLOT_COUNT];
+        let mut layouts = Vec::new();
+        layouts.try_reserve_exact(SLOT_COUNT)
+            .map_err(|_| "persistent descriptor layout metadata allocation failed".to_owned())?;
+        layouts.resize(SLOT_COUNT, layout);
         let set_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(self.descriptor_pool.expect("descriptor pool created"))
+            .descriptor_pool(self.descriptor_pool
+                .ok_or_else(|| "persistent descriptor pool missing after successful creation".to_owned())?)
             .set_layouts(&layouts);
         let descriptor_sets = unsafe {
             self.device
                 .allocate_descriptor_sets(&set_info)
                 .map_err(|error| format!("persistent descriptor-set allocation: {error:?}"))?
         };
+        if descriptor_sets.len() != SLOT_COUNT {
+            return Err("persistent descriptor allocation returned an unexpected set count".to_owned());
+        }
 
         for index in 0..SLOT_COUNT {
-            self.slots[index].descriptor_set = descriptor_sets[index];
-            let gpr_buffer = Self::native_buffer(manager, self.slots[index].gprs)?;
-            let predicate_buffer = Self::native_buffer(manager, self.slots[index].predicates)?;
-            let cbuf_buffer = Self::native_buffer(manager, self.slots[index].constant_buffers)?;
+            let descriptor_set = descriptor_sets.get(index).copied()
+                .ok_or_else(|| "persistent descriptor set index is missing".to_owned())?;
+            let slot = self.slots.get_mut(index)
+                .ok_or_else(|| "persistent submission slot index is missing".to_owned())?;
+            slot.descriptor_set = descriptor_set;
+            let gprs = slot.gprs;
+            let predicates = slot.predicates;
+            let constant_buffers = slot.constant_buffers;
+            let constant_buffer_bytes = slot.constant_buffers.byte_len;
+            let gpr_buffer = Self::native_buffer(manager, gprs)?;
+            let predicate_buffer = Self::native_buffer(manager, predicates)?;
+            let cbuf_buffer = Self::native_buffer(manager, constant_buffers)?;
             let buffers = [
                 vk::DescriptorBufferInfo::default().buffer(gpr_buffer).offset(0).range(gpr_bytes),
                 vk::DescriptorBufferInfo::default().buffer(predicate_buffer).offset(0).range(predicate_bytes),
-                vk::DescriptorBufferInfo::default().buffer(cbuf_buffer).offset(0).range(self.slots[index].constant_buffers.byte_len),
+                vk::DescriptorBufferInfo::default().buffer(cbuf_buffer).offset(0).range(constant_buffer_bytes),
             ];
             let writes = [
-                vk::WriteDescriptorSet::default().dst_set(descriptor_sets[index]).dst_binding(0)
+                vk::WriteDescriptorSet::default().dst_set(descriptor_set).dst_binding(0)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffers[0..1]),
-                vk::WriteDescriptorSet::default().dst_set(descriptor_sets[index]).dst_binding(1)
+                vk::WriteDescriptorSet::default().dst_set(descriptor_set).dst_binding(1)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffers[1..2]),
-                vk::WriteDescriptorSet::default().dst_set(descriptor_sets[index]).dst_binding(2)
+                vk::WriteDescriptorSet::default().dst_set(descriptor_set).dst_binding(2)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffers[2..3]),
             ];
             unsafe { self.device.update_descriptor_sets(&writes, &[]) };
@@ -349,7 +368,8 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
                 .map_err(|error| format!("persistent command-pool creation: {error:?}"))?
         });
         let command_allocate_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.command_pool.expect("command pool created"))
+            .command_pool(self.command_pool
+                .ok_or_else(|| "persistent command pool missing after successful creation".to_owned())?)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(SLOT_COUNT as u32);
         let command_buffers = unsafe {
@@ -357,8 +377,15 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
                 .allocate_command_buffers(&command_allocate_info)
                 .map_err(|error| format!("persistent command-buffer allocation: {error:?}"))?
         };
+        if command_buffers.len() != SLOT_COUNT {
+            return Err("persistent command allocation returned an unexpected buffer count".to_owned());
+        }
         for index in 0..SLOT_COUNT {
-            self.slots[index].command_buffer = command_buffers[index];
+            let command_buffer = command_buffers.get(index).copied()
+                .ok_or_else(|| "persistent command buffer index is missing".to_owned())?;
+            let slot = self.slots.get_mut(index)
+                .ok_or_else(|| "persistent submission slot index is missing".to_owned())?;
+            slot.command_buffer = command_buffer;
             self.record_slot(index)?;
             let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
             self.slots[index].fence = unsafe {
@@ -574,12 +601,18 @@ impl<'device> PersistentSm53FaddExecutor<'device> {
             (slot.gprs, slot.predicates, slot.command_buffer, slot.fence)
         };
         let constant_buffers = self.slots[slot_index].constant_buffers;
+        let mut resource_ids = Vec::new();
+        resource_ids.try_reserve_exact(3)
+            .map_err(|_| "persistent submission resource-list allocation failed".to_owned())?;
+        resource_ids.extend_from_slice(&[
+            gprs.resource_id, predicates.resource_id, constant_buffers.resource_id,
+        ]);
         let submission = PreparedGpuSubmission {
             serial,
             frame_sequence: serial,
             kind: GpuWorkKind::Dispatch,
             command_count: 1,
-            resource_ids: vec![gprs.resource_id, predicates.resource_id, constant_buffers.resource_id],
+            resource_ids,
         };
         let manager = self.manager.as_ref()
             .ok_or_else(|| "persistent manager is unavailable during submit".to_owned())?;

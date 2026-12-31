@@ -1,7 +1,8 @@
 //! Generation-safe metadata registry for device-scoped Vulkan resources.
 //!
-//! This registry owns only resource identities and dependency metadata. Vulkan
-//! handles, shared_ptr leases, queue submissions and destruction stay in C++.
+//! This registry owns resource identities, dependency metadata, and GPU
+//! lifetime pins. Vulkan handles and backing allocations remain with the Rust
+//! Vulkan memory and execution backends.
 
 use std::alloc::{alloc, Layout};
 use std::collections::VecDeque;
@@ -142,6 +143,7 @@ impl ResourceRegistry {
         let mut staged_dependencies = Vec::new();
         reserve_vec(&mut staged_dependencies, dependencies.len())?;
         staged_dependencies.extend_from_slice(dependencies);
+        let mut dependency_indexes = [0usize; MAX_DEPENDENCIES_PER_RESOURCE];
         for (position, &dependency) in dependencies.iter().enumerate() {
             if dependencies[..position].contains(&dependency) {
                 return Err(STATUS_DUPLICATE_DEPENDENCY);
@@ -151,6 +153,7 @@ impl ResourceRegistry {
             if record.dependent_count == u32::MAX {
                 return Err(STATUS_DEPENDENCY_COUNT_OVERFLOW);
             }
+            dependency_indexes[position] = index;
         }
 
         // Reserve both the slot vector and enough free-list capacity for every
@@ -183,19 +186,31 @@ impl ResourceRegistry {
             1
         };
 
-        // From here onward every operation is allocation-free.
+        // From here onward every operation is allocation-free. Update edges
+        // first; if an invariant unexpectedly changed, roll back the already
+        // updated dependency counters before returning.
+        let mut updated_dependencies = 0usize;
+        for &dependency_index in &dependency_indexes[..dependencies.len()] {
+            let Some(record) = state.slots.get_mut(dependency_index)
+                .and_then(|slot| slot.record.as_mut())
+            else {
+                for &rollback_index in &dependency_indexes[..updated_dependencies] {
+                    if let Some(record) = state.slots.get_mut(rollback_index)
+                        .and_then(|slot| slot.record.as_mut())
+                    {
+                        record.dependent_count -= 1;
+                    }
+                }
+                return Err(STATUS_STALE_ID);
+            };
+            record.dependent_count += 1;
+            updated_dependencies += 1;
+        }
         if let Some(free_index) = reuse_index {
             let popped = state.free_slots.pop_front();
             debug_assert_eq!(popped, Some(free_index));
         } else {
             state.slots.push(Slot { generation: 1, record: None });
-        }
-        for &dependency in &staged_dependencies {
-            let dependency_index = Self::resolve(&state, dependency)
-                .expect("dependency validated under the registry lock");
-            state.slots[dependency_index].record.as_mut()
-                .expect("dependency remains registered under the registry lock")
-                .dependent_count += 1;
         }
         state.slots[index].record = Some(ResourceRecord {
             kind,
@@ -225,10 +240,19 @@ impl ResourceRegistry {
         if record.gpu_mapping_pin_count != 0 || record.in_flight_pin_count != 0 {
             return STATUS_RESOURCE_PINNED;
         }
-        // Validate every outgoing edge before mutating the graph. No temporary
-        // allocation is needed: the immutable dependency list remains in the
-        // record until the validation pass completes.
-        for &dependency in &record.dependencies {
+        if state.active_resources == 0 {
+            // A live slot with a zero global count means registry bookkeeping
+            // is inconsistent. Fail closed instead of silently saturating the
+            // count and publishing a partially retired graph.
+            return STATUS_STALE_ID;
+        }
+        // Validate and retain dependency indexes before mutating any count.
+        let mut dependency_indexes = [0usize; MAX_DEPENDENCIES_PER_RESOURCE];
+        let dependency_count = record.dependencies.len();
+        if dependency_count > MAX_DEPENDENCIES_PER_RESOURCE {
+            return STATUS_STALE_ID;
+        }
+        for (position, &dependency) in record.dependencies.iter().enumerate() {
             let dependency_index = match Self::resolve(&state, dependency) {
                 Ok(index) => index,
                 Err(_) => return STATUS_STALE_ID,
@@ -239,16 +263,42 @@ impl ResourceRegistry {
             if dependency_record.dependent_count == 0 {
                 return STATUS_STALE_ID;
             }
+            dependency_indexes[position] = dependency_index;
         }
-        let record = state.slots[index].record.take().expect("record checked above");
-        for dependency in &record.dependencies {
-            let dependency_index = Self::resolve(&state, *dependency)
-                .expect("dependency validated under the registry lock");
-            state.slots[dependency_index].record.as_mut()
-                .expect("dependency remains registered under the registry lock")
-                .dependent_count -= 1;
+
+        let Some(record) = state.slots[index].record.take() else {
+            return STATUS_STALE_ID;
+        };
+        let mut decremented_dependencies = 0usize;
+        for &dependency_index in &dependency_indexes[..dependency_count] {
+            let Some(dependency_record) = state.slots.get_mut(dependency_index)
+                .and_then(|slot| slot.record.as_mut())
+            else {
+                for &rollback_index in &dependency_indexes[..decremented_dependencies] {
+                    if let Some(record) = state.slots.get_mut(rollback_index)
+                        .and_then(|slot| slot.record.as_mut())
+                    {
+                        record.dependent_count += 1;
+                    }
+                }
+                state.slots[index].record = Some(record);
+                return STATUS_STALE_ID;
+            };
+            if dependency_record.dependent_count == 0 {
+                for &rollback_index in &dependency_indexes[..decremented_dependencies] {
+                    if let Some(record) = state.slots.get_mut(rollback_index)
+                        .and_then(|slot| slot.record.as_mut())
+                    {
+                        record.dependent_count += 1;
+                    }
+                }
+                state.slots[index].record = Some(record);
+                return STATUS_STALE_ID;
+            }
+            dependency_record.dependent_count -= 1;
+            decremented_dependencies += 1;
         }
-        state.active_resources = state.active_resources.saturating_sub(1);
+        state.active_resources -= 1;
 
         // Never wrap a generation. A slot at u32::MAX is retired permanently.
         if state.slots[index].generation != u32::MAX {
@@ -396,8 +446,7 @@ pub struct ResourceRegistryOpaque {
     registry: ResourceRegistry,
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_vulkan_resource_registry_create() -> *mut ResourceRegistryOpaque {
+pub fn peanuts_vulkan_resource_registry_create() -> *mut ResourceRegistryOpaque {
     let value = ResourceRegistryOpaque { registry: ResourceRegistry::new() };
     match try_heap_value(value) {
         Ok(pointer) => pointer.as_ptr(),
@@ -405,8 +454,7 @@ pub extern "C" fn peanuts_vulkan_resource_registry_create() -> *mut ResourceRegi
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_destroy(
+pub unsafe fn peanuts_vulkan_resource_registry_destroy(
     registry: *mut ResourceRegistryOpaque,
 ) {
     if !registry.is_null() {
@@ -414,8 +462,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_destroy(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_register(
+pub unsafe fn peanuts_vulkan_resource_registry_register(
     registry: *mut ResourceRegistryOpaque,
     kind: u32,
     dependencies: *const u64,
@@ -449,8 +496,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_register(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_release(
+pub unsafe fn peanuts_vulkan_resource_registry_release(
     registry: *mut ResourceRegistryOpaque,
     resource_id: u64,
 ) -> i32 {
@@ -460,8 +506,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_release(
     registry.registry.release(resource_id)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_validate(
+pub unsafe fn peanuts_vulkan_resource_registry_validate(
     registry: *mut ResourceRegistryOpaque,
     resource_id: u64,
     expected_kind: u32,
@@ -474,8 +519,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_validate(
 
 /// Atomically pin a bounded set of resources. Pin kind 1 is a guest GPU
 /// mapping; pin kind 2 is a resource referenced by in-flight Vulkan work.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_pin_many(
+pub unsafe fn peanuts_vulkan_resource_registry_pin_many(
     registry: *mut ResourceRegistryOpaque,
     resource_ids: *const u64,
     resource_count: usize,
@@ -502,8 +546,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_pin_many(
 }
 
 /// Atomically release a bounded set of mapping or in-flight resource pins.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_unpin_many(
+pub unsafe fn peanuts_vulkan_resource_registry_unpin_many(
     registry: *mut ResourceRegistryOpaque,
     resource_ids: *const u64,
     resource_count: usize,
@@ -529,8 +572,7 @@ pub unsafe extern "C" fn peanuts_vulkan_resource_registry_unpin_many(
     registry.registry.unpin_many(ids, pin_kind)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_resource_registry_get_stats(
+pub unsafe fn peanuts_vulkan_resource_registry_get_stats(
     registry: *mut ResourceRegistryOpaque,
     output: *mut ResourceRegistryStatsFfi,
 ) -> i32 {

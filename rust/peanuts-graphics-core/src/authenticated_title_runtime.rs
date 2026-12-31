@@ -20,6 +20,9 @@ use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectId
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
 };
+use crate::maxwell_gm20b_graphics::{
+    compose_gm20b_vertex_a_b_program, Gm20bVertexCompositionError,
+};
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
 };
@@ -58,9 +61,10 @@ use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
-/// Default logical guest-memory budget. Backing pages are committed lazily;
-/// callers should tune this value from the device memory budget before launch.
-pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default logical guest-memory ceiling for Switch titles. This is a sparse
+/// address-space/backing limit, not an eager 4 GiB allocation; committed pages
+/// remain bounded by the runtime memory budget and Android host headroom.
+pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 pub const DEFAULT_PROGRAM_MODULE_BASE: u64 = 0x0800_0000;
 pub const DEFAULT_MAIN_STACK_BASE: u64 = 0x6000_0000;
 pub const DEFAULT_MAIN_STACK_SIZE: usize = 1024 * 1024;
@@ -88,6 +92,7 @@ pub enum PendingDrawStageError {
     Plan(VulkanGraphicsPlanError),
     GuestShaderImage(GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>),
     GuestShaderTranslation(Gm20bShaderCompileError),
+    GuestVertexProgramComposition(Gm20bVertexCompositionError),
     GuestShaderStageConfiguration,
     UnsupportedGuestShaderResources,
     AllocationFailure,
@@ -168,18 +173,20 @@ impl AuthenticatedTitleRuntimeConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct GuestGraphicsShaderStageCacheKey {
+    slot: u8,
+    memory_handle: u32,
+    generation: u64,
+    offset: u64,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 struct GuestGraphicsShaderCacheKey {
-    vertex_slot: u8,
-    vertex_memory_handle: u32,
-    vertex_generation: u64,
-    vertex_offset: u64,
-    vertex_revision: u64,
-    fragment_slot: u8,
-    fragment_memory_handle: u32,
-    fragment_generation: u64,
-    fragment_offset: u64,
-    fragment_revision: u64,
+    vertex_a: Option<GuestGraphicsShaderStageCacheKey>,
+    vertex_b: Option<GuestGraphicsShaderStageCacheKey>,
+    fragment: GuestGraphicsShaderStageCacheKey,
 }
 
 const MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES: usize = 64;
@@ -194,7 +201,7 @@ pub struct AuthenticatedTitleRuntime {
     dispatcher: GuestSvcDispatcher,
     /// Bounded per-title cache keyed by exact guest shader allocation identity
     /// and region revision. A mapping reuse or content write cannot hit stale SPIR-V.
-    guest_graphics_shader_cache: std::collections::BTreeMap<
+    guest_graphics_shader_cache: std::collections::HashMap<
         GuestGraphicsShaderCacheKey,
         std::sync::Arc<CompiledGuestGraphicsShaderPair>,
     >,
@@ -325,7 +332,7 @@ impl AuthenticatedTitleRuntime {
             loaded_program,
             thread_policy,
             dispatcher,
-            guest_graphics_shader_cache: std::collections::BTreeMap::new(),
+            guest_graphics_shader_cache: std::collections::HashMap::new(),
             released: false,
         })
     }
@@ -839,6 +846,95 @@ impl AuthenticatedTitleRuntime {
         Ok(candidate)
     }
 
+    fn append_guest_constant_buffer_uploads(
+        &self,
+        plan: &mut crate::maxwell_vulkan_graphics_pipeline::VulkanDrawCommandPlan,
+        shader_state: &crate::maxwell_shader_state::MaxwellShaderSubchannelState,
+        pair: &CompiledGuestGraphicsShaderPair,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<(), PendingDrawStageError> {
+        if pair.constant_buffers.is_empty() {
+            return Ok(());
+        }
+
+        plan.constant_buffer_uploads
+            .try_reserve_exact(pair.constant_buffers.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+
+        let bank_count = u32::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS);
+        let fragment_base = bank_count;
+        let maximum_binding = bank_count
+            .checked_mul(2)
+            .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+        if pair.constant_buffers.len() > limits.max_descriptor_set_uniform_buffers as usize {
+            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+        }
+        let mut stage_counts = [0u32; 2];
+
+        for (&descriptor_binding, &minimum_bytes) in &pair.constant_buffers {
+            let (stage_index, bank_index) = if descriptor_binding < fragment_base {
+                (0usize, descriptor_binding)
+            } else if descriptor_binding < maximum_binding {
+                (4usize, descriptor_binding - fragment_base)
+            } else {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            };
+            stage_counts[if stage_index == 0 { 0 } else { 1 }] = stage_counts[if stage_index == 0 { 0 } else { 1 }]
+                .checked_add(1)
+                .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+            if stage_counts[if stage_index == 0 { 0 } else { 1 }]
+                > limits.max_per_stage_descriptor_uniform_buffers
+            {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
+            let bank = shader_state.bound_constant_buffers[stage_index]
+                .get(usize::try_from(bank_index).map_err(|_| PendingDrawStageError::UnsupportedGuestShaderResources)?)
+                .copied()
+                .ok_or(PendingDrawStageError::UnsupportedGuestShaderResources)?;
+
+            if !bank.usable()
+                || minimum_bytes == 0
+                || u64::from(bank.size) < minimum_bytes
+                || minimum_bytes > u64::from(limits.max_uniform_buffer_range)
+                || minimum_bytes > MAX_GRAPHICS_DRAW_UPLOAD_BYTES
+            {
+                return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
+            }
+
+            let byte_len = usize::try_from(minimum_bytes)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let (identity, content_revision) = self
+                .guest_gpu_memory_identity_and_revision(bank.address, byte_len)
+                .map_err(PendingDrawStageError::Runtime)?;
+
+            let staging_offset = align_up_u64(
+                plan.total_staging_bytes,
+                DRAW_STAGING_ALIGNMENT_BYTES,
+            )
+            .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let next_total = staging_offset
+                .checked_add(minimum_bytes)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            if next_total > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
+                return Err(PendingDrawStageError::Plan(VulkanGraphicsPlanError::UploadBudgetExceeded));
+            }
+
+            plan.constant_buffer_uploads.push(
+                crate::maxwell_vulkan_graphics_pipeline::GuestBufferUploadSpec {
+                    binding_id: None,
+                    descriptor_binding: Some(descriptor_binding),
+                    gpu_address: bank.address,
+                    byte_len: minimum_bytes,
+                    staging_offset,
+                    identity,
+                    content_revision,
+                },
+            );
+            plan.total_staging_bytes = next_total;
+        }
+        Ok(())
+    }
+
     fn guest_graphics_shader_pair_for_draw(
         &self,
         event: &MaxwellDrawEvent,
@@ -846,7 +942,8 @@ impl AuthenticatedTitleRuntime {
         Option<(GuestGraphicsShaderCacheKey, std::sync::Arc<CompiledGuestGraphicsShaderPair>)>,
         PendingDrawStageError,
     > {
-        let mut vertex_slot = None;
+        let mut vertex_a_slot = None;
+        let mut vertex_b_slot = None;
         let mut fragment_slot = None;
         let mut any_graphics_stage = false;
         for (slot, binding) in event.shader_state.stages.iter().enumerate() {
@@ -854,47 +951,73 @@ impl AuthenticatedTitleRuntime {
                 continue;
             }
             any_graphics_stage = true;
+            let slot = u8::try_from(slot)
+                .map_err(|_| PendingDrawStageError::GuestShaderStageConfiguration)?;
             match binding.stage_id() {
-                0 | 1 if vertex_slot.is_none() => vertex_slot = Some(slot as u8),
-                5 if fragment_slot.is_none() => fragment_slot = Some(slot as u8),
+                0 if vertex_a_slot.replace(slot).is_none() => {}
+                1 if vertex_b_slot.replace(slot).is_none() => {}
+                5 if fragment_slot.replace(slot).is_none() => {}
                 _ => return Err(PendingDrawStageError::GuestShaderStageConfiguration),
             }
         }
         if !any_graphics_stage {
             return Ok(None);
         }
-        let (Some(vertex_slot), Some(fragment_slot)) = (vertex_slot, fragment_slot) else {
+        if (vertex_a_slot.is_none() && vertex_b_slot.is_none()) || fragment_slot.is_none() {
             return Err(PendingDrawStageError::GuestShaderStageConfiguration);
-        };
+        }
 
-        let vertex = read_guest_maxwell_shader_program_to_exit(
-            &event.shader_state, vertex_slot, self,
-        ).map_err(PendingDrawStageError::GuestShaderImage)?;
+        let vertex_a = vertex_a_slot.map(|slot| {
+            read_guest_maxwell_shader_program_to_exit(&event.shader_state, slot, self)
+                .map_err(PendingDrawStageError::GuestShaderImage)
+        }).transpose()?;
+        let vertex_b = vertex_b_slot.map(|slot| {
+            read_guest_maxwell_shader_program_to_exit(&event.shader_state, slot, self)
+                .map_err(PendingDrawStageError::GuestShaderImage)
+        }).transpose()?;
         let fragment = read_guest_maxwell_shader_program_to_exit(
-            &event.shader_state, fragment_slot, self,
+            &event.shader_state,
+            fragment_slot.ok_or(PendingDrawStageError::GuestShaderStageConfiguration)?,
+            self,
         ).map_err(PendingDrawStageError::GuestShaderImage)?;
+
+        let stage_key = |image: &GuestMaxwellShaderProgramImage| {
+            GuestGraphicsShaderStageCacheKey {
+                slot: image.stage_slot,
+                memory_handle: image.identity.memory_handle,
+                generation: image.identity.allocation_generation,
+                offset: image.identity.allocation_offset,
+                revision: image.content_revision,
+            }
+        };
         let key = GuestGraphicsShaderCacheKey {
-            vertex_slot,
-            vertex_memory_handle: vertex.identity.memory_handle,
-            vertex_generation: vertex.identity.allocation_generation,
-            vertex_offset: vertex.identity.allocation_offset,
-            vertex_revision: vertex.content_revision,
-            fragment_slot,
-            fragment_memory_handle: fragment.identity.memory_handle,
-            fragment_generation: fragment.identity.allocation_generation,
-            fragment_offset: fragment.identity.allocation_offset,
-            fragment_revision: fragment.content_revision,
+            vertex_a: vertex_a.as_ref().map(stage_key),
+            vertex_b: vertex_b.as_ref().map(stage_key),
+            fragment: stage_key(&fragment),
         };
         if let Some(cached) = self.guest_graphics_shader_cache.get(&key) {
             return Ok(Some((key, std::sync::Arc::clone(cached))));
         }
-        let compiled = CompiledGuestGraphicsShaderPair::from_gm20b_programs(
-            &vertex.image,
-            &fragment.image,
-        ).map_err(PendingDrawStageError::GuestShaderTranslation)?;
-        if !compiled.constant_buffers.is_empty() {
-            return Err(PendingDrawStageError::UnsupportedGuestShaderResources);
-        }
+
+        let compiled = match (vertex_a.as_ref(), vertex_b.as_ref()) {
+            (Some(a), Some(b)) => {
+                let composed = compose_gm20b_vertex_a_b_program(&a.image, &b.image)
+                    .map_err(PendingDrawStageError::GuestVertexProgramComposition)?;
+                CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+                    &composed,
+                    &fragment.image,
+                )
+            }
+            (Some(a), None) => CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+                &a.image,
+                &fragment.image,
+            ),
+            (None, Some(b)) => CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+                &b.image,
+                &fragment.image,
+            ),
+            (None, None) => return Err(PendingDrawStageError::GuestShaderStageConfiguration),
+        }.map_err(PendingDrawStageError::GuestShaderTranslation)?;
         Ok(Some((key, std::sync::Arc::new(compiled))))
     }
 
@@ -931,17 +1054,38 @@ impl AuthenticatedTitleRuntime {
         plans
             .try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-        let mut total_bytes = 0u64;
+        let mut shader_pairs = Vec::new();
+        shader_pairs
+            .try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut offsets = Vec::new();
         offsets
             .try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut shader_cache_updates = Vec::new();
+        shader_cache_updates
+            .try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut total_bytes = 0u64;
 
         for event in events {
             let description = build_maxwell_vulkan_draw_description(event, self)
                 .map_err(PendingDrawStageError::DrawDescription)?;
-            let plan = build_vulkan_draw_command_plan(&description, limits)
+            let mut plan = build_vulkan_draw_command_plan(&description, limits)
                 .map_err(PendingDrawStageError::Plan)?;
+
+            let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
+            if let Some((key, pair)) = guest_shaders.as_ref() {
+                self.append_guest_constant_buffer_uploads(
+                    &mut plan,
+                    &description.shader_state,
+                    pair,
+                    limits,
+                )?;
+                shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
+            }
+            shader_pairs.push(guest_shaders.map(|(_, pair)| pair));
+
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
                 .ok_or(PendingDrawStageError::Plan(
                     VulkanGraphicsPlanError::ArithmeticOverflow,
@@ -973,55 +1117,56 @@ impl AuthenticatedTitleRuntime {
         staged_draws
             .try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
-        let mut shader_cache_updates = Vec::new();
-        shader_cache_updates
-            .try_reserve_exact(plans.len())
-            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
-        for ((plan, upload_offset), event) in plans
+        for ((plan, upload_offset), guest_shaders) in plans
             .into_iter()
             .zip(offsets.into_iter())
-            .zip(events.iter())
+            .zip(shader_pairs.into_iter())
         {
-            let start = upload_offset as usize;
-            let len = plan.total_staging_bytes as usize;
-            let end = start + len;
-            stage_draw_buffers(&plan, self, &mut staging_bytes[start..end])
+            let start = usize::try_from(upload_offset)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let len = usize::try_from(plan.total_staging_bytes)
+                .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let end = start.checked_add(len)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
+            let destination = staging_bytes.get_mut(start..end)
+                .ok_or(PendingDrawStageError::Plan(VulkanGraphicsPlanError::StagingBufferTooSmall))?;
+            stage_draw_buffers(&plan, self, destination)
                 .map_err(PendingDrawStageError::Plan)?;
-            let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
-            if let Some((key, pair)) = guest_shaders.as_ref() {
-                shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
-            }
             staged_draws.push(StagedGraphicsDraw {
                 plan,
                 upload_offset,
-                guest_shaders: guest_shaders.map(|(_, pair)| pair),
+                guest_shaders,
             });
         }
 
-        // Cache publication happens only after every draw image and staging
-        // range in this batch has been validated. Entries are capped per title.
+        // Reserve every possible new cache entry before publishing any pair.
+        // HashMap insertion is then allocation-free and the batch remains
+        // all-or-nothing if host metadata allocation fails.
+        self.guest_graphics_shader_cache.try_reserve(shader_cache_updates.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+
+        // All descriptions, shader programs, staging ranges and guest-memory
+        // revisions have been validated before either pending queue is consumed.
+        let _ = self.coordinator
+            .take_maxwell_draw_events(&self.token)
+            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
+        let submission_ids = self.coordinator
+            .take_pending_gpu_submission_ids(&self.token)
+            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
+
+        // No fallible operation remains after queue transfer. Cache publication
+        // is now allocation-free because capacity was reserved above.
         for (key, pair) in shader_cache_updates {
             if self.guest_graphics_shader_cache.len() >= MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES
                 && !self.guest_graphics_shader_cache.contains_key(&key)
             {
-                if let Some(oldest) = self.guest_graphics_shader_cache.keys().next().copied() {
+                if let Some(oldest) = self.guest_graphics_shader_cache.keys().min().copied() {
                     self.guest_graphics_shader_cache.remove(&oldest);
                 }
             }
             self.guest_graphics_shader_cache.insert(key, pair);
         }
-
-        // All descriptions, plans, and generation/revision-checked copies
-        // succeeded — now drain both queues atomically.
-        let _ = self
-            .coordinator
-            .take_maxwell_draw_events(&self.token)
-            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
-        let submission_ids = self
-            .coordinator
-            .take_pending_gpu_submission_ids(&self.token)
-            .map_err(|e| PendingDrawStageError::Runtime(e.into()))?;
 
         Ok(Some(PendingGpuDrawBatch {
             batch: StagedGraphicsDrawBatch {
@@ -1419,15 +1564,120 @@ pub(crate) mod tests {
             NVHOST_IOCTL_CTRL_SYNCPT_READ_MAX, NVHOST_IOCTL_CTRL_SYNCPT_WAIT,
         };
 
+        use crate::maxwell_gm20b_graphics::encode;
+        use crate::maxwell_pushbuffer::{PACKET_IMMEDIATE, PACKET_INCREMENTING};
+        use crate::maxwell_sph::{
+            MaxwellSphHeader, SphInterpMode, ATTR_OFFSET_GENERIC_BASE,
+            ATTR_OFFSET_POSITION_BASE, MAXWELL_COLOR_TARGET_COUNT,
+            MAXWELL_GENERIC_ATTR_COUNT,
+        };
+
+        fn push_incrementing(words: &mut Vec<u32>, method: u16, values: &[u32]) {
+            let header = (PACKET_INCREMENTING << 29)
+                | ((values.len() as u32) << 16)
+                | u32::from(method >> 2);
+            words.push(header);
+            words.extend_from_slice(values);
+        }
+
+        fn push_immediate(words: &mut Vec<u32>, method: u16, value: u32) {
+            assert!(value <= 0x1fff);
+            words.push(
+                (PACKET_IMMEDIATE << 29)
+                    | (value << 16)
+                    | u32::from(method >> 2),
+            );
+        }
+
         let fixture = MaxwellBringupTriangleFixture::new();
         let push_cpu_va = 0x12_000u64;
         let vertex_cpu_va = 0x10_000u64;
         let index_cpu_va = 0x11_000u64;
+        let ubo_cpu_va = 0x13_000u64;
+        let shader_cpu_va = 0x14_000u64;
         let push_gpu_va = 0x22_0000u64;
-        let push_bytes: Vec<u8> = fixture
-            .pushbuffer_words
+        let ubo_gpu_va = 0x23_0000u64;
+        let shader_gpu_va = 0x24_0000u64;
+
+        // Build a real guest vertex/fragment pair whose reflected requirements
+        // deliberately use the same Maxwell c1 bank with different byte ranges.
+        let mut vertex_inputs = [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT];
+        vertex_inputs[0] = [true; 4];
+        let vertex_header = MaxwellSphHeader::vertex_with_io(
+            vertex_inputs,
+            [true; 4],
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+        );
+        let vertex_program = encode::pack_program(
+            &vertex_header,
+            &[
+                encode::ald(0, ATTR_OFFSET_GENERIC_BASE, 4),
+                encode::fmul_cbuf(0, 0, 1, 0x20),
+                encode::ast(0, ATTR_OFFSET_POSITION_BASE, 4),
+                encode::exit_al(),
+            ],
+        );
+
+        let mut fragment_outputs = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        fragment_outputs[0] = [true; 4];
+        let fragment_header = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            fragment_outputs,
+            false,
+        );
+        let fragment_program = encode::pack_program(
+            &fragment_header,
+            &[
+                encode::mov_cbuf(0, 1, 0x40),
+                encode::mov32i(1, 0.0_f32.to_bits()),
+                encode::mov32i(2, 0.0_f32.to_bits()),
+                encode::mov32i(3, 1.0_f32.to_bits()),
+                encode::exit_al(),
+            ],
+        );
+
+        let mut shader_page = vec![0u8; PAGE_SIZE];
+        assert!(vertex_program.len() < 0x400);
+        assert!(0x400 + fragment_program.len() <= shader_page.len());
+        shader_page[..vertex_program.len()].copy_from_slice(&vertex_program);
+        shader_page[0x400..0x400 + fragment_program.len()]
+            .copy_from_slice(&fragment_program);
+
+        let mut ubo_page = vec![0u8; PAGE_SIZE];
+        for (index, byte) in ubo_page.iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_mul(13).wrapping_add(7);
+        }
+
+        // Insert the B197 shader and constant-buffer methods immediately before
+        // the fixture's final draw trigger, preserving its validated vertex/index state.
+        let mut pushbuffer_words = fixture.pushbuffer_words.clone();
+        let draw_trigger_start = pushbuffer_words.len().checked_sub(3).unwrap();
+        let draw_trigger = pushbuffer_words.split_off(draw_trigger_start);
+
+        // Program region plus one vertex and one fragment program.
+        push_incrementing(&mut pushbuffer_words, 0x1608, &[0, shader_gpu_va as u32]);
+        push_immediate(&mut pushbuffer_words, 0x2000, 1);
+        push_immediate(&mut pushbuffer_words, 0x2004, 0);
+        push_immediate(&mut pushbuffer_words, 0x200c, 32);
+        push_immediate(&mut pushbuffer_words, 0x2040, 1 | (5 << 4));
+        push_immediate(&mut pushbuffer_words, 0x2044, 0x400);
+        push_immediate(&mut pushbuffer_words, 0x204c, 32);
+
+        // Vertex c1: 48 bytes at binding 1.
+        push_immediate(&mut pushbuffer_words, 0x2380, 48);
+        push_incrementing(&mut pushbuffer_words, 0x2384, &[0, ubo_gpu_va as u32]);
+        push_immediate(&mut pushbuffer_words, 0x2410, 1 | (1 << 4));
+
+        // Fragment c1: 80 bytes at stage-qualified binding 19.
+        push_immediate(&mut pushbuffer_words, 0x2380, 80);
+        push_incrementing(&mut pushbuffer_words, 0x2384, &[0, (ubo_gpu_va + 0x100) as u32]);
+        push_immediate(&mut pushbuffer_words, 0x2490, 1 | (1 << 4));
+
+        pushbuffer_words.extend_from_slice(&draw_trigger);
+        let push_bytes: Vec<u8> = pushbuffer_words
             .iter()
-            .flat_map(|w| w.to_le_bytes())
+            .flat_map(|word| word.to_le_bytes())
             .collect();
 
         let mut memory = GuestMemory::new(8 * 1024 * 1024).unwrap();
@@ -1444,6 +1694,21 @@ pub(crate) mod tests {
         i_page[..fixture.index_bytes.len()].copy_from_slice(&fixture.index_bytes);
         memory.map(index_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&i_page)).unwrap();
         memory.set_memory_attribute(index_cpu_va, PAGE_SIZE, MEMORY_ATTRIBUTE_UNCACHED, MEMORY_ATTRIBUTE_UNCACHED).unwrap();
+
+        memory.map(ubo_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&ubo_page)).unwrap();
+        memory.set_memory_attribute(
+            ubo_cpu_va,
+            PAGE_SIZE,
+            MEMORY_ATTRIBUTE_UNCACHED,
+            MEMORY_ATTRIBUTE_UNCACHED,
+        ).unwrap();
+        memory.map(shader_cpu_va, PAGE_SIZE, Permissions::READ_WRITE, Some(&shader_page)).unwrap();
+        memory.set_memory_attribute(
+            shader_cpu_va,
+            PAGE_SIZE,
+            MEMORY_ATTRIBUTE_UNCACHED,
+            MEMORY_ATTRIBUTE_UNCACHED,
+        ).unwrap();
 
         let mut p_page = vec![0u8; PAGE_SIZE];
         p_page[..push_bytes.len()].copy_from_slice(&push_bytes);
@@ -1504,7 +1769,7 @@ pub(crate) mod tests {
             alloc[24..32].copy_from_slice(&cpu_va.to_le_bytes());
             assert_eq!(runtime.nvdrv_ioctl(nvmap_fd, NVMAP_IOC_ALLOC, &alloc).unwrap().result, NvResultCode::Success);
 
-            let mut map = [0u8; 40];
+            let mut map = [0u8; 56];
             map[0..4].copy_from_slice(&NVGPU_AS_FLAG_FIXED_OFFSET.to_le_bytes());
             map[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
             map[8..12].copy_from_slice(&handle.to_le_bytes());
@@ -1514,6 +1779,8 @@ pub(crate) mod tests {
         };
         map_page(vertex_cpu_va, fixture.vertex_gpu_va);
         map_page(index_cpu_va, fixture.index_gpu_va);
+        map_page(ubo_cpu_va, ubo_gpu_va);
+        map_page(shader_cpu_va, shader_gpu_va);
         map_page(push_cpu_va, push_gpu_va);
 
         assert_eq!(
@@ -1534,7 +1801,7 @@ pub(crate) mod tests {
         let entry0 = push_gpu_va as u32;
         let entry1 = ((push_gpu_va >> 32) as u32 & 0xff)
             | NVGPU_GPFIFO_ENTRY_PUSHBUFFER
-            | ((fixture.pushbuffer_words.len() as u32) << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
+            | ((pushbuffer_words.len() as u32) << NVGPU_GPFIFO_ENTRY_SIZE_SHIFT);
         let mut inline_entry = [0u8; 8];
         inline_entry[0..4].copy_from_slice(&entry0.to_le_bytes());
         inline_entry[4..8].copy_from_slice(&entry1.to_le_bytes());
@@ -1581,6 +1848,8 @@ pub(crate) mod tests {
         let mut wait_req = [0u8; 12];
         wait_req[0..4].copy_from_slice(&0u32.to_le_bytes());
         wait_req[4..8].copy_from_slice(&1u32.to_le_bytes());
+        // A zero-timeout poll distinguishes a missing producer (Timeout)
+        // from a threshold owned by an in-flight GPU fence (Busy).
         assert_eq!(runtime.nvdrv_ioctl(ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAIT, &wait_req).unwrap().result, NvResultCode::Busy);
         assert_eq!(runtime.pending_gpu_submission_count().unwrap(), 1);
 
@@ -1595,6 +1864,37 @@ pub(crate) mod tests {
             &staged.batch.staging_bytes[v_start..v_start + fixture.vertex_bytes.len()],
             fixture.vertex_bytes.as_slice()
         );
+
+        // Both independently stage-qualified c1 ranges must resolve against the
+        // authenticated process mapping and contain the exact captured guest bytes.
+        assert!(draw.guest_shaders.is_some());
+        let shader_pair = draw.guest_shaders.as_ref().unwrap();
+        assert_eq!(shader_pair.constant_buffers.get(&1), Some(&48));
+        assert_eq!(shader_pair.constant_buffers.get(&19), Some(&80));
+        assert_eq!(draw.plan.constant_buffer_uploads.len(), 2);
+
+        let vertex_ubo = draw.plan.constant_buffer_uploads.iter()
+            .find(|upload| upload.descriptor_binding == Some(1))
+            .unwrap();
+        assert_eq!(vertex_ubo.byte_len, 48);
+        let vertex_ubo_start = (draw.upload_offset + vertex_ubo.staging_offset) as usize;
+        assert_eq!(
+            &staged.batch.staging_bytes[vertex_ubo_start..vertex_ubo_start + 48],
+            &ubo_page[..48],
+        );
+
+        let fragment_ubo = draw.plan.constant_buffer_uploads.iter()
+            .find(|upload| upload.descriptor_binding == Some(19))
+            .unwrap();
+        assert_eq!(fragment_ubo.byte_len, 80);
+        let fragment_ubo_start = (draw.upload_offset + fragment_ubo.staging_offset) as usize;
+        assert_eq!(
+            &staged.batch.staging_bytes[fragment_ubo_start..fragment_ubo_start + 80],
+            &ubo_page[0x100..0x100 + 80],
+        );
+
+        // Staging transfers the real pending submission ID but does not retire it:
+        // its guest syncpoint and native resource ownership remain fence-gated.
         // Draining alone does NOT advance min_value either.
         assert_eq!(runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
@@ -1713,7 +2013,7 @@ pub(crate) mod tests {
             handle
         };
         let map_handle = |runtime: &mut AuthenticatedTitleRuntime, handle: u32, gpu_va: u64| {
-            let mut map = [0u8; 40];
+            let mut map = [0u8; 56];
             map[0..4].copy_from_slice(&NVGPU_AS_FLAG_FIXED_OFFSET.to_le_bytes());
             map[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
             map[8..12].copy_from_slice(&handle.to_le_bytes());

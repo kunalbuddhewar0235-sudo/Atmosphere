@@ -12,7 +12,8 @@ static NEXT_GUEST_TRANSFER_MEMORY_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::a64_cpu::{A64State, CpuExit};
 use crate::guest_memory::{
-    GuestMemory, GuestMemoryRegionIdentity, MemoryError, Permissions, PAGE_SIZE,
+    GuestMemory, GuestMemoryRegionIdentity, GuestMemorySharedRegion, MemoryError, Permissions,
+    PAGE_SIZE,
 };
 use crate::guest_thread_resources::{
     GuestThreadLocalRegionProvider, GuestThreadResourceError,
@@ -111,6 +112,18 @@ pub struct GuestTransferMemoryInfo {
     /// Horizon MemoryPermission bits: read=1, write=2. Execute is never valid.
     pub(crate) permission: u32,
     pub(crate) region: GuestMemoryRegionIdentity,
+    /// Originating process incarnation. Only that process must still have the
+    /// original mapping; imported aliases use the pinned backing directly.
+    pub(crate) source_process_id: u64,
+    pub(crate) source_process_generation: u64,
+}
+
+/// Cross-process transfer snapshot. The backing holds shared sparse page slots,
+/// not a copy of the original guest bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct GuestTransferMemoryTransfer {
+    pub(crate) info: GuestTransferMemoryInfo,
+    pub(crate) backing: GuestMemorySharedRegion,
 }
 
 /// Single-owner process lifecycle and saved-thread-context table.
@@ -133,6 +146,7 @@ pub struct GuestProcessSession {
     threads: BTreeMap<u64, GuestThreadRecord>,
     handles: GuestHandleTable,
     transfer_memories: BTreeMap<u64, GuestTransferMemoryInfo>,
+    transfer_memory_backings: BTreeMap<u64, GuestMemorySharedRegion>,
 }
 
 impl Default for GuestProcessSession {
@@ -201,6 +215,7 @@ impl GuestProcessSession {
             threads: BTreeMap::new(),
             handles: GuestHandleTable::new(),
             transfer_memories: BTreeMap::new(),
+            transfer_memory_backings: BTreeMap::new(),
         }
     }
 
@@ -209,7 +224,7 @@ impl GuestProcessSession {
             return Err(GuestProcessError::InvalidState);
         }
         let identity = NEXT_GUEST_ADDRESS_SPACE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| GuestProcessError::InvalidProcessId)?;
@@ -487,6 +502,33 @@ impl GuestProcessSession {
             .map_err(GuestProcessError::Handle)
     }
 
+    /// Insert a wait-only thread capability imported from another process.
+    /// The process generation and thread incarnation prevent recycled IDs from
+    /// satisfying a wait for the original remote thread.
+    pub fn insert_thread_wait_handle_identity(
+        &mut self,
+        process_id: u64,
+        process_generation: u64,
+        thread_id: u64,
+        thread_incarnation: u64,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        if process_id == 0 || process_generation == 0 {
+            return Err(GuestProcessError::InvalidProcessId);
+        }
+        if thread_id == 0 || thread_incarnation == 0 {
+            return Err(GuestProcessError::ThreadNotFound);
+        }
+        self.handles.insert(GuestHandleObject::ThreadWait {
+            process_id,
+            process_generation,
+            thread_id,
+            thread_incarnation,
+        }).map_err(GuestProcessError::Handle)
+    }
+
     /// Register the process object for the currently bound process generation.
     pub fn register_process_handle(&mut self) -> Result<GuestHandle, GuestProcessError> {
         if self.state != GuestProcessState::Ready {
@@ -547,6 +589,18 @@ impl GuestProcessSession {
             .map_err(GuestProcessError::Handle)
     }
 
+    /// Insert a typed service-server port handle returned by SM registration.
+    pub fn insert_service_port_handle(
+        &mut self,
+        object_id: u64,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready {
+            return Err(GuestProcessError::InvalidState);
+        }
+        self.handles.insert(GuestHandleObject::ServicePort { object_id })
+            .map_err(GuestProcessError::Handle)
+    }
+
     /// Insert a typed shared-memory handle. The backing store remains owned by
     /// the process IPC runtime and is selected by this generation-safe object ID.
     pub fn insert_shared_memory_handle(
@@ -592,20 +646,32 @@ impl GuestProcessSession {
         // the range. In particular libnx initializes nvdrv with Perm_None.
         let region = memory.mapped_region_identity(address, length)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+        let source_process_id = self.address_space_owner_process_id;
+        let source_process_generation = self.process_object_generation();
+        if source_process_id == 0 || source_process_generation == 0 {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let backing = memory.export_shared_region(address, length, region)
+            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let object_id = NEXT_GUEST_TRANSFER_MEMORY_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         if object_id == 0 {
             return Err(GuestProcessError::InvalidTransferMemory);
         }
-        let info = GuestTransferMemoryInfo { object_id, address, size, permission, region };
+        let info = GuestTransferMemoryInfo {
+            object_id, address, size, permission, region,
+            source_process_id, source_process_generation,
+        };
         self.transfer_memories.insert(object_id, info);
+        self.transfer_memory_backings.insert(object_id, backing);
         match self.handles.insert(GuestHandleObject::TransferMemory { object_id }) {
             Ok(handle) => Ok(handle),
             Err(error) => {
                 self.transfer_memories.remove(&object_id);
+                self.transfer_memory_backings.remove(&object_id);
                 Err(GuestProcessError::Handle(error))
             }
         }
@@ -625,13 +691,71 @@ impl GuestProcessSession {
             .ok_or(GuestProcessError::InvalidTransferMemory)?;
         let length = usize::try_from(info.size)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
-        let memory = self.address_space.as_ref().ok_or(GuestProcessError::InvalidTransferMemory)?;
-        let current = memory.mapped_region_identity(info.address, length)
-            .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
-        if current != info.region {
+        let backing = self.transfer_memory_backings.get(&object_id)
+            .ok_or(GuestProcessError::InvalidTransferMemory)?;
+        if backing.size() != length {
             return Err(GuestProcessError::InvalidTransferMemory);
         }
+        if self.address_space_owner_process_id == info.source_process_id
+            && self.process_object_generation() == info.source_process_generation
+        {
+            let memory = self.address_space.as_ref()
+                .ok_or(GuestProcessError::InvalidTransferMemory)?;
+            let current = memory.mapped_region_identity(info.address, length)
+                .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
+            if current != info.region {
+                return Err(GuestProcessError::InvalidTransferMemory);
+            }
+        }
         Ok(info)
+    }
+
+    pub(crate) fn export_transfer_memory_handle(
+        &self,
+        handle: GuestHandle,
+    ) -> Result<GuestTransferMemoryTransfer, GuestProcessError> {
+        let info = self.transfer_memory_info(handle)?;
+        let backing = self.transfer_memory_backings.get(&info.object_id)
+            .cloned()
+            .ok_or(GuestProcessError::InvalidTransferMemory)?;
+        Ok(GuestTransferMemoryTransfer { info, backing })
+    }
+
+    pub(crate) fn import_transfer_memory_handle(
+        &mut self,
+        transfer: &GuestTransferMemoryTransfer,
+    ) -> Result<GuestHandle, GuestProcessError> {
+        if self.state != GuestProcessState::Ready || self.address_space.is_none()
+            || transfer.info.object_id == 0
+            || transfer.info.size == 0
+            || transfer.info.permission & !0x3 != 0
+            || transfer.info.permission == 0x2
+            || transfer.info.source_process_id == 0
+            || transfer.info.source_process_generation == 0
+            || transfer.info.region.generation == 0
+            || usize::try_from(transfer.info.size).ok() != Some(transfer.backing.size())
+        {
+            return Err(GuestProcessError::InvalidTransferMemory);
+        }
+        let object = GuestHandleObject::TransferMemory { object_id: transfer.info.object_id };
+        if let Some(existing) = self.transfer_memory_backings.get(&transfer.info.object_id) {
+            if !existing.same_backing(&transfer.backing)
+                || self.transfer_memories.get(&transfer.info.object_id) != Some(&transfer.info)
+            {
+                return Err(GuestProcessError::InvalidTransferMemory);
+            }
+            return self.handles.insert(object).map_err(GuestProcessError::Handle);
+        }
+        self.transfer_memories.insert(transfer.info.object_id, transfer.info);
+        self.transfer_memory_backings.insert(transfer.info.object_id, transfer.backing.clone());
+        match self.handles.insert(object) {
+            Ok(handle) => Ok(handle),
+            Err(error) => {
+                self.transfer_memories.remove(&transfer.info.object_id);
+                self.transfer_memory_backings.remove(&transfer.info.object_id);
+                Err(GuestProcessError::Handle(error))
+            }
+        }
     }
 
     /// Map a transfer-memory handle into this process using shared physical
@@ -657,7 +781,7 @@ impl GuestProcessSession {
                 GuestProcessError::InvalidTransferMemory
             });
         }
-        let length = usize::try_from(size)
+        let _length = usize::try_from(size)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let permissions = match permission {
             0 => Permissions::default(),
@@ -665,15 +789,12 @@ impl GuestProcessSession {
             3 => Permissions::READ_WRITE,
             _ => return Err(GuestProcessError::InvalidTransferMemoryPermission),
         };
+        let backing = self.transfer_memory_backings.get(&info.object_id)
+            .cloned()
+            .ok_or(GuestProcessError::InvalidTransferMemory)?;
         self.address_space.as_mut()
             .ok_or(GuestProcessError::InvalidState)?
-            .map_transfer_memory_alias(
-                destination,
-                info.address,
-                length,
-                permissions,
-                info.region,
-            )
+            .map_shared_region_alias(destination, &backing, permissions)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)
     }
 
@@ -715,9 +836,29 @@ impl GuestProcessSession {
         if let GuestHandleObject::TransferMemory { object_id } = object {
             if self.handles.object_reference_count(object) == 0 {
                 self.transfer_memories.remove(&object_id);
+                self.transfer_memory_backings.remove(&object_id);
             }
         }
         Ok(object)
+    }
+
+    /// Close a set of distinct handles as one transaction. The handle table
+    /// validates all identities and reserves the result vector before release.
+    pub fn close_handles_batch(
+        &mut self,
+        handles: &[GuestHandle],
+    ) -> Result<Vec<GuestHandleObject>, GuestProcessError> {
+        let objects = self.handles.remove_many(handles)
+            .map_err(GuestProcessError::Handle)?;
+        for object in objects.iter().copied() {
+            if let GuestHandleObject::TransferMemory { object_id } = object {
+                if self.handles.object_reference_count(object) == 0 {
+                    self.transfer_memories.remove(&object_id);
+                    self.transfer_memory_backings.remove(&object_id);
+                }
+            }
+        }
+        Ok(objects)
     }
 
     /// Resolve a thread handle and verify that its captured incarnation still
@@ -1146,7 +1287,9 @@ impl GuestProcessSession {
         // NvDrvManager::close_all has succeeded. The global handle generation
         // counter is retained so these aliases cannot be reused accidentally.
         self.handles.remove_all_of_type(GuestHandleType::TransferMemory);
+        self.handles.remove_all_of_type(GuestHandleType::ServicePort);
         self.transfer_memories.clear();
+        self.transfer_memory_backings.clear();
         self.destroyed_address_space_identity = self.address_space_identity;
         self.destroyed_address_space_generation = self.lifecycle_generation;
         self.address_space = None;
@@ -1163,6 +1306,7 @@ impl GuestProcessSession {
         self.threads.clear();
         self.handles.reset();
         self.transfer_memories.clear();
+        self.transfer_memory_backings.clear();
         self.address_space = None;
         self.address_space_owner_process_id = 0;
         self.authenticated_program_id = None;
@@ -1182,6 +1326,7 @@ impl GuestProcessSession {
             && LOWEST_THREAD_PRIORITY == 63
             && VIRTUAL_CORE_COUNT == 4
             && GuestHandleTable::abi_self_check()
+            && GuestHandleType::ServicePort as u8 == 6
     }
 
     pub fn state(&self) -> GuestProcessState {
@@ -1873,4 +2018,48 @@ mod tests {
         assert!(!session.has_address_space());
         assert!(!session.contains_thread(1));
     }
+
+    #[test]
+    fn transfer_memory_handle_imports_shared_pages_into_another_process() {
+        let mut source = ready_session();
+        let mut target = GuestProcessSession::new();
+        target.create(memory()).unwrap();
+        target.bind_address_space_owner(0x45).unwrap();
+        target.begin_loading().unwrap();
+        target.finish_loading().unwrap();
+
+        source.address_space_mut().unwrap()
+            .map(0x60_000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .unwrap();
+        source.address_space_mut().unwrap()
+            .write(0x60_000, &[1, 2, 3, 4])
+            .unwrap();
+        let source_handle = source.create_transfer_memory(
+            0x60_000, PAGE_SIZE as u64, 3,
+        ).unwrap();
+        let transfer = source.export_transfer_memory_handle(source_handle).unwrap();
+        let target_handle = target.import_transfer_memory_handle(&transfer).unwrap();
+        target.map_transfer_memory(
+            target_handle, 0x70_000, PAGE_SIZE as u64, 3,
+        ).unwrap();
+
+        target.address_space_mut().unwrap()
+            .write(0x70_000, &[9, 8, 7, 6])
+            .unwrap();
+        let mut observed = [0u8; 4];
+        source.address_space().unwrap().read(0x60_000, &mut observed).unwrap();
+        assert_eq!(observed, [9, 8, 7, 6]);
+
+        source.address_space_mut().unwrap().unmap(0x60_000).unwrap();
+        assert_eq!(
+            source.transfer_memory_info(source_handle),
+            Err(GuestProcessError::InvalidTransferMemory),
+        );
+        // The receiver owns a pinned backing reference and does not depend on
+        // the source process retaining its old virtual mapping.
+        assert!(target.transfer_memory_info(target_handle).is_ok());
+        target.address_space().unwrap().read(0x70_000, &mut observed).unwrap();
+        assert_eq!(observed, [9, 8, 7, 6]);
+    }
+
 }

@@ -178,7 +178,9 @@ pub struct GuestThreadResourceSnapshot {
 /// space generations are separate identities and are never conflated.
 pub struct GuestProcessSessionCoordinator {
     manager: GuestProcessManager,
-    processes: Vec<Option<ManagedGuestProcess>>,
+    // Each process owns a large IPC/NvDrv runtime. Keep that state on the
+    // heap rather than constructing a several-hundred-kilobyte stack local.
+    processes: Vec<Option<Box<ManagedGuestProcess>>>,
     process_indices: HashMap<u64, usize>,
     free_slots: Vec<usize>,
     subscriptions: Vec<ProcessWaitSubscription>,
@@ -242,7 +244,7 @@ impl GuestProcessSessionCoordinator {
         }
 
         let slot = self.free_slots.pop().unwrap_or(self.processes.len());
-        let record = ManagedGuestProcess {
+        let record = Box::new(ManagedGuestProcess {
             process_id,
             session,
             scheduler: GuestRoundRobinScheduler::new(),
@@ -254,7 +256,7 @@ impl GuestProcessSessionCoordinator {
             maxwell_command_processor: MaxwellCommandProcessorState::default(),
             next_maxwell_shader_context_id: 1,
             main_thread_policy: None,
-        };
+        });
 
         if slot == self.processes.len() {
             self.processes.push(Some(record));
@@ -1352,7 +1354,8 @@ impl GuestProcessSessionCoordinator {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        record.ipc_runtime.nvdrv_complete_gpu_submission(submission_id)
+        let ManagedGuestProcess { session, sync_runtime, ipc_runtime, .. } = record.as_mut();
+        ipc_runtime.nvdrv_complete_gpu_submission(session, sync_runtime, submission_id)
             .map_err(|_| GuestProcessCoordinatorError::NvDrv(crate::nvdrv::NvDrvError::InvalidState))
     }
 
@@ -1364,7 +1367,8 @@ impl GuestProcessSessionCoordinator {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        Ok(record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id))
+        record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id)
+            .map_err(GuestProcessCoordinatorError::NvDrv)
     }
 
     /// Capture one Maxwell shader launch from this exact process's GPU VA
@@ -1814,6 +1818,9 @@ impl GuestProcessSessionCoordinator {
             record.maxwell_shader_contexts.clear();
             record.maxwell_command_processor.clear();
             record.gpu_memory_map.clear();
+            // Remove process-owned SM registrations and close their server-port
+            // handles before destroying the owner address space.
+            record.ipc_runtime.release_process_services(&mut record.session);
             record
                 .session
                 .release_address_space(process_id)
@@ -1898,6 +1905,59 @@ impl GuestProcessSessionCoordinator {
             }
         }
 
+        // Discover process-wait objects imported through HIPC as well as
+        // those registered through import_process_wait_handle(). Their runtime
+        // metadata already contains the target process ID/generation; mirror it
+        // into the coordinator's lifecycle fan-out table before notifications.
+        let mut discovered_subscriptions = Vec::new();
+        for waiter in self.processes.iter().flatten() {
+            let waiter_id = waiter.process_id;
+            for (target_id, target_generation, start_state, terminal_state)
+                in waiter.sync_runtime.process_wait_targets()
+            {
+                if target_id == waiter_id {
+                    continue;
+                }
+                let Some(target_index) = self.process_indices.get(&target_id).copied() else {
+                    // A handle can outlive the manager-owned process registry.
+                    // It stays generation-qualified but cannot receive new host
+                    // lifecycle notifications until its target is managed.
+                    continue;
+                };
+                let Some(target) = self.processes[target_index].as_ref() else {
+                    continue;
+                };
+                if target.session.process_object_generation() != target_generation {
+                    continue;
+                }
+                let already_registered = self.subscriptions.iter().any(|subscription| {
+                    subscription.waiter_process_id == waiter_id
+                        && subscription.target_process_id == target_id
+                        && subscription.target_generation == target_generation
+                }) || discovered_subscriptions.iter().any(|subscription: &ProcessWaitSubscription| {
+                    subscription.waiter_process_id == waiter_id
+                        && subscription.target_process_id == target_id
+                        && subscription.target_generation == target_generation
+                });
+                if !already_registered {
+                    let target_started = target.session.has_started();
+                    let target_terminal = Self::is_terminal(target.session.state());
+                    discovered_subscriptions.try_reserve(1)
+                        .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+                    discovered_subscriptions.push(ProcessWaitSubscription {
+                        waiter_process_id: waiter_id,
+                        target_process_id: target_id,
+                        target_generation,
+                        start_notified: target_started && start_state,
+                        terminal_notified: target_terminal && terminal_state,
+                    });
+                }
+            }
+        }
+        self.subscriptions.try_reserve(discovered_subscriptions.len())
+            .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+        self.subscriptions.extend(discovered_subscriptions);
+
         // Notify each imported target/generation once. If the waiter is
         // currently executing, leave the subscription pending until its next
         // coordinated turn returns to Ready. If its handle was closed, retire
@@ -1979,11 +2039,62 @@ impl GuestProcessSessionCoordinator {
             }
             index += 1;
         }
+
+        // Remote thread handles carry process generation plus thread
+        // incarnation. Resolve them against the managed target process and
+        // complete receiver-local waits only after the exact target is terminal.
+        let mut terminal_thread_notifications: Vec<(usize, (u64, u64, u64, u64))> =
+            Vec::new();
+        for (waiter_index, waiter_slot) in self.processes.iter().enumerate() {
+            let Some(waiter) = waiter_slot.as_ref() else { continue; };
+            if Self::is_terminal(waiter.session.state()) {
+                continue;
+            }
+            let target_iter = waiter.sync_runtime.thread_wait_targets();
+            let mut targets = Vec::new();
+            targets.try_reserve_exact(target_iter.size_hint().0)
+                .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+            targets.extend(target_iter);
+            for identity in targets {
+                let Some(target_index) = self.process_indices.get(&identity.0).copied() else {
+                    continue;
+                };
+                let Some(target) = self.processes[target_index].as_ref() else {
+                    continue;
+                };
+                let target_terminal = target.session.process_object_generation() != identity.1
+                    || Self::is_terminal(target.session.state())
+                    || target.session.thread(identity.2).is_none_or(|thread| {
+                        thread.incarnation != identity.3
+                            || matches!(
+                                thread.state,
+                                crate::guest_process::GuestThreadState::Exited
+                                    | crate::guest_process::GuestThreadState::Faulted
+                            )
+                    });
+                if target_terminal {
+                    terminal_thread_notifications.try_reserve(1)
+                        .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
+                    terminal_thread_notifications.push((waiter_index, identity));
+                }
+            }
+        }
+        for (waiter_index, identity) in terminal_thread_notifications {
+            let Some(waiter) = self.processes[waiter_index].as_mut() else {
+                return Err(GuestProcessCoordinatorError::InvariantFailure);
+            };
+            if waiter.session.state() == GuestProcessState::Ready {
+                waiter.sync_runtime.notify_thread_wait_terminal_identity(
+                    &waiter.session,
+                    identity,
+                );
+            }
+        }
         Ok(())
     }
 
     fn notify_process_pair(
-        processes: &mut [Option<ManagedGuestProcess>],
+        processes: &mut [Option<Box<ManagedGuestProcess>>],
         waiter_index: usize,
         target_index: usize,
         terminal: bool,

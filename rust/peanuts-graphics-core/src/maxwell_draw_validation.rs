@@ -119,8 +119,7 @@ fn validate(input: &MaxwellDrawValidationInput, output: &mut MaxwellDrawValidati
 /// # Safety
 /// input and output must be non-null, aligned and valid for one respective ABI
 /// record. The function retains neither pointer after returning.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_maxwell_b_validate_draw(
+pub unsafe fn peanuts_maxwell_b_validate_draw(
     input: *const MaxwellDrawValidationInput,
     output: *mut MaxwellDrawValidationResult,
 ) -> i32 {

@@ -10,6 +10,30 @@ pub const GUEST_HANDLE_RESERVED_MASK: u32 = 0xC000_0000;
 pub const GUEST_HANDLE_MAX_LINEAR_ID: u16 = GUEST_HANDLE_LINEAR_ID_MASK as u16;
 pub type GuestHandle = u32;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_GUEST_KERNEL_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a process-independent identity for a kernel object. Every
+/// subsystem that creates transferable kernel objects uses this namespace so
+/// process-local object counters cannot alias one another.
+pub(crate) fn allocate_guest_kernel_object_id() -> Option<u64> {
+    let mut current = NEXT_GUEST_KERNEL_OBJECT_ID.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match NEXT_GUEST_KERNEL_OBJECT_ID.compare_exchange_weak(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) if current != 0 => return Some(current),
+            Ok(_) => return None,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum GuestHandleType {
@@ -19,6 +43,7 @@ pub enum GuestHandleType {
     Thread = 3,
     SharedMemory = 4,
     TransferMemory = 5,
+    ServicePort = 6,
 }
 
 /// Thread/process incarnations prevent a recycled numeric ID from retargeting
@@ -29,8 +54,16 @@ pub enum GuestHandleObject {
     Process { process_id: u64, process_generation: u64 },
     Session { object_id: u64 },
     Thread { thread_id: u64, thread_incarnation: u64 },
+    /// Imported wait-only capability for a thread owned by another process incarnation.
+    ThreadWait {
+        process_id: u64,
+        process_generation: u64,
+        thread_id: u64,
+        thread_incarnation: u64,
+    },
     SharedMemory { object_id: u64 },
     TransferMemory { object_id: u64 },
+    ServicePort { object_id: u64 },
 }
 
 impl GuestHandleObject {
@@ -39,9 +72,10 @@ impl GuestHandleObject {
             Self::Event { .. } => GuestHandleType::Event,
             Self::Process { .. } => GuestHandleType::Process,
             Self::Session { .. } => GuestHandleType::Session,
-            Self::Thread { .. } => GuestHandleType::Thread,
+            Self::Thread { .. } | Self::ThreadWait { .. } => GuestHandleType::Thread,
             Self::SharedMemory { .. } => GuestHandleType::SharedMemory,
             Self::TransferMemory { .. } => GuestHandleType::TransferMemory,
+            Self::ServicePort { .. } => GuestHandleType::ServicePort,
         }
     }
 
@@ -50,12 +84,22 @@ impl GuestHandleObject {
             Self::Event { object_id }
             | Self::Session { object_id }
             | Self::SharedMemory { object_id }
-            | Self::TransferMemory { object_id } => object_id != 0,
+            | Self::TransferMemory { object_id }
+            | Self::ServicePort { object_id } => object_id != 0,
             Self::Process { process_id, process_generation } => {
                 process_id != 0 && process_generation != 0
             }
             Self::Thread { thread_id, thread_incarnation } => {
                 thread_id != 0 && thread_incarnation != 0
+            }
+            Self::ThreadWait {
+                process_id,
+                process_generation,
+                thread_id,
+                thread_incarnation,
+            } => {
+                process_id != 0 && process_generation != 0
+                    && thread_id != 0 && thread_incarnation != 0
             }
         }
     }
@@ -221,6 +265,39 @@ impl GuestHandleTable {
         Ok(object)
     }
 
+    /// Remove a set of distinct handle aliases atomically. Every handle is
+    /// resolved and output storage is reserved before any slot is released.
+    pub fn remove_many(
+        &mut self,
+        handles: &[GuestHandle],
+    ) -> Result<Vec<GuestHandleObject>, GuestHandleError> {
+        let free_after = self.free_count.checked_add(handles.len())
+            .ok_or(GuestHandleError::InvariantFailure)?;
+        if free_after > GUEST_HANDLE_TABLE_CAPACITY {
+            return Err(GuestHandleError::InvariantFailure);
+        }
+
+        let mut objects = Vec::new();
+        objects.try_reserve_exact(handles.len())
+            .map_err(|_| GuestHandleError::OutOfHandles)?;
+        for (index, handle) in handles.iter().copied().enumerate() {
+            if handles[..index].contains(&handle) {
+                return Err(GuestHandleError::InvalidHandle);
+            }
+            objects.push(self.get(handle)?);
+        }
+
+        // All operations below are bounded array writes with capacity already
+        // proven above. No validation or allocation remains after mutation.
+        for handle in handles.iter().copied() {
+            let index = usize::from(decode_index(handle));
+            self.slots[index] = GuestHandleSlot::default();
+            self.free_slots[self.free_count] = index as u16;
+            self.free_count += 1;
+        }
+        Ok(objects)
+    }
+
     pub fn is_valid(&self, handle: GuestHandle) -> bool { self.resolve(handle).is_ok() }
     pub fn count(&self) -> usize { GUEST_HANDLE_TABLE_CAPACITY - self.free_count }
     pub fn capacity(&self) -> usize { GUEST_HANDLE_TABLE_CAPACITY }
@@ -244,6 +321,7 @@ impl GuestHandleTable {
             && GuestHandleType::Process as u8 == 1
             && GuestHandleType::SharedMemory as u8 == 4
             && GuestHandleType::TransferMemory as u8 == 5
+            && GuestHandleType::ServicePort as u8 == 6
             && core::mem::size_of::<GuestHandle>() == 4
     }
 
@@ -322,6 +400,33 @@ mod tests {
         let replacement = table.insert(event(3)).unwrap();
         assert_eq!(replacement & GUEST_HANDLE_INDEX_MASK, second & GUEST_HANDLE_INDEX_MASK);
         assert_ne!(replacement, second);
+        assert!(!table.is_valid(second));
+    }
+
+    #[test]
+    fn remove_many_validates_the_entire_batch_before_mutating() {
+        let mut table = GuestHandleTable::new();
+        let first = table.insert(event(11)).unwrap();
+        let second = table.insert(event(12)).unwrap();
+        let before_count = table.count();
+
+        assert_eq!(
+            table.remove_many(&[first, 0x7FFF_FFFF]),
+            Err(GuestHandleError::InvalidHandle),
+        );
+        assert_eq!(table.count(), before_count);
+        assert_eq!(table.get(first), Ok(event(11)));
+        assert_eq!(table.get(second), Ok(event(12)));
+
+        assert_eq!(
+            table.remove_many(&[first, first]),
+            Err(GuestHandleError::InvalidHandle),
+        );
+        assert_eq!(table.count(), before_count);
+
+        assert_eq!(table.remove_many(&[first, second]), Ok(vec![event(11), event(12)]));
+        assert_eq!(table.count(), 0);
+        assert!(!table.is_valid(first));
         assert!(!table.is_valid(second));
     }
 

@@ -193,7 +193,8 @@ pub fn dispatch_sm53_fadd_batch(
                 .min(total_words.max(1));
             let words_per_chunk = (total_words + workers - 1) / workers;
             std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
+                let mut handles = Vec::new();
+                handles.try_reserve_exact(workers).map_err(|_| -3)?;
                 for (chunk_index, chunk) in bytes
                     .chunks_mut(words_per_chunk * core::mem::size_of::<u32>())
                     .enumerate()
@@ -254,7 +255,8 @@ pub fn dispatch_sm53_fadd_batch(
             .create_descriptor_pool(&descriptor_pool_info, None)
             .map_err(|error| format!("compute descriptor-pool creation: {error:?}"))?
     });
-    let descriptor_pool = objects.descriptor_pool.expect("descriptor pool created");
+    let descriptor_pool = objects.descriptor_pool
+        .ok_or_else(|| "compute descriptor pool missing after successful creation".to_owned())?;
     let set_layouts = [pipeline.descriptor_set_layout()];
     let set_allocate_info = vk::DescriptorSetAllocateInfo::default()
         .descriptor_pool(descriptor_pool)
@@ -309,7 +311,8 @@ pub fn dispatch_sm53_fadd_batch(
             .create_command_pool(&command_pool_info, None)
             .map_err(|error| format!("compute command-pool creation: {error:?}"))?
     });
-    let command_pool = objects.command_pool.expect("command pool created");
+    let command_pool = objects.command_pool
+        .ok_or_else(|| "compute command pool missing after successful creation".to_owned())?;
     let command_allocate_info = vk::CommandBufferAllocateInfo::default()
         .command_pool(command_pool)
         .level(vk::CommandBufferLevel::PRIMARY)
@@ -396,12 +399,18 @@ pub fn dispatch_sm53_fadd_batch(
             .map_err(|error| format!("compute command-buffer end: {error:?}"))?;
     }
 
+    let mut resource_ids = Vec::new();
+    resource_ids.try_reserve_exact(3)
+        .map_err(|_| "compute submission resource-list allocation failed".to_owned())?;
+    resource_ids.extend_from_slice(&[
+        gprs.resource_id, predicates.resource_id, constant_buffers.resource_id,
+    ]);
     let submission = PreparedGpuSubmission {
         serial: SUBMISSION_SERIAL,
         frame_sequence: 1,
         kind: GpuWorkKind::Dispatch,
         command_count: 1,
-        resource_ids: vec![gprs.resource_id, predicates.resource_id, constant_buffers.resource_id],
+        resource_ids,
     };
     manager
         .prepare_submission(&submission, &[gprs.resource_id])
@@ -414,7 +423,8 @@ pub fn dispatch_sm53_fadd_batch(
             .create_fence(&fence_info, None)
             .map_err(|error| format!("compute fence creation: {error:?}"))?
     });
-    let fence = objects.fence.expect("compute fence created");
+    let fence = objects.fence
+        .ok_or_else(|| "compute fence missing after successful creation".to_owned())?;
     let command_buffers = [command_buffer];
     let submit_infos = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
     if let Err(submit_error) = unsafe {

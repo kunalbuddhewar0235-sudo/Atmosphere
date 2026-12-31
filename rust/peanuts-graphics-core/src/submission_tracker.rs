@@ -1,8 +1,8 @@
 //! Thread-safe fence/submission lifecycle state for the Vulkan resource manager.
 //!
-//! Rust owns serial reservations and completion-watermark decisions. The C++
-//! Vulkan layer continues to own Vk handles and the leases retained by each
-//! accepted submission; it asks this tracker when those leases may be released.
+//! Rust owns serial reservations, completion-watermark decisions, and the
+//! lifetime protocol used by Rust Vulkan memory/execution managers. The tracker
+//! determines when accepted submission references may be safely released.
 
 use std::alloc::{alloc, Layout};
 use std::collections::HashSet;
@@ -174,7 +174,7 @@ impl SubmissionTracker {
         if state.prepared.contains(&serial) {
             return Err(STATUS_COMPLETION_FOR_PREPARED);
         }
-        if serial < state.completed_serial || serial > state.last_submitted_serial {
+        if serial == 0 || serial < state.completed_serial || serial > state.last_submitted_serial {
             return Err(STATUS_COMPLETION_OUT_OF_RANGE);
         }
         if serial == state.completed_serial || state.completed_out_of_order.contains(&serial) {
@@ -249,8 +249,7 @@ pub struct SubmissionTrackerOpaque {
     tracker: SubmissionTracker,
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_vulkan_submission_tracker_create() -> *mut SubmissionTrackerOpaque {
+pub fn peanuts_vulkan_submission_tracker_create() -> *mut SubmissionTrackerOpaque {
     let value = SubmissionTrackerOpaque { tracker: SubmissionTracker::new() };
     match try_heap_value(value) {
         Ok(pointer) => pointer.as_ptr(),
@@ -258,8 +257,7 @@ pub extern "C" fn peanuts_vulkan_submission_tracker_create() -> *mut SubmissionT
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_destroy(
+pub unsafe fn peanuts_vulkan_submission_tracker_destroy(
     tracker: *mut SubmissionTrackerOpaque,
 ) {
     if !tracker.is_null() {
@@ -267,8 +265,7 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_destroy(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_prepare(
+pub unsafe fn peanuts_vulkan_submission_tracker_prepare(
     tracker: *mut SubmissionTrackerOpaque,
     serial: u64,
 ) -> i32 {
@@ -278,8 +275,7 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_prepare(
     tracker.tracker.prepare(serial)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_commit(
+pub unsafe fn peanuts_vulkan_submission_tracker_commit(
     tracker: *mut SubmissionTrackerOpaque,
     serial: u64,
 ) -> i32 {
@@ -289,8 +285,7 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_commit(
     tracker.tracker.commit(serial)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_cancel(
+pub unsafe fn peanuts_vulkan_submission_tracker_cancel(
     tracker: *mut SubmissionTrackerOpaque,
     serial: u64,
     completed_serial: *mut u64,
@@ -310,8 +305,7 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_cancel(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_mark_used(
+pub unsafe fn peanuts_vulkan_submission_tracker_mark_used(
     tracker: *mut SubmissionTrackerOpaque,
     serial: u64,
 ) -> i32 {
@@ -321,8 +315,7 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_mark_used(
     tracker.tracker.mark_used(serial)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_complete(
+pub unsafe fn peanuts_vulkan_submission_tracker_complete(
     tracker: *mut SubmissionTrackerOpaque,
     serial: u64,
     completed_serial: *mut u64,
@@ -342,8 +335,7 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_complete(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_has_prepared(
+pub unsafe fn peanuts_vulkan_submission_tracker_has_prepared(
     tracker: *mut SubmissionTrackerOpaque,
 ) -> u32 {
     let Some(tracker) = (unsafe { tracker.as_ref() }) else {
@@ -352,8 +344,7 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_has_prepared(
     if tracker.tracker.has_prepared() { 1 } else { 0 }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_complete_all_after_device_idle(
+pub unsafe fn peanuts_vulkan_submission_tracker_complete_all_after_device_idle(
     tracker: *mut SubmissionTrackerOpaque,
     completed_serial: *mut u64,
 ) -> i32 {
@@ -372,8 +363,7 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_complete_all_after_de
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_reset(
+pub unsafe fn peanuts_vulkan_submission_tracker_reset(
     tracker: *mut SubmissionTrackerOpaque,
 ) -> i32 {
     let Some(tracker) = (unsafe { tracker.as_ref() }) else {
@@ -382,8 +372,7 @@ pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_reset(
     tracker.tracker.reset()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vulkan_submission_tracker_get_stats(
+pub unsafe fn peanuts_vulkan_submission_tracker_get_stats(
     tracker: *mut SubmissionTrackerOpaque,
     output: *mut SubmissionTrackerStatsFfi,
 ) -> i32 {
@@ -482,6 +471,7 @@ mod tests {
     #[test]
     fn duplicate_and_unsubmitted_completions_are_rejected_or_idempotent() {
         let tracker = SubmissionTracker::new();
+        assert_eq!(tracker.complete(0), Err(STATUS_COMPLETION_OUT_OF_RANGE));
         assert_eq!(tracker.complete(1), Err(STATUS_COMPLETION_OUT_OF_RANGE));
         prepare_and_commit(&tracker, 1);
         assert_eq!(tracker.complete(1), Ok(1));

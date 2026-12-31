@@ -210,8 +210,7 @@ pub(crate) fn parse_patch_extended_data(bytes: &[u8]) -> Result<PatchExtendedDat
 /// When non-null, `bytes` must refer to `size` readable bytes and `output`
 /// must point to one aligned writable summary. The output is cleared before
 /// validation and no caller pointer is retained.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_cnmt_patch_extended_data_validate(
+pub unsafe fn peanuts_cnmt_patch_extended_data_validate(
     bytes: *const u8,
     size: usize,
     output: *mut PatchExtendedDataSummaryFfi,

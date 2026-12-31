@@ -1,14 +1,10 @@
-//! Rust-owned emulator runtime foundation.
+//! Rust-only emulator runtime core.
 //!
-//! Guest virtual memory, executable loading, and the first AArch64 interpreter
-//! are Rust modules with no native implementation bridge. Remaining application
-//! and upstream native components are migration work, not part of this crate's
-//! completed Rust surface.
-//! Rust support core for the existing Android/C++ graphics runtime.
-//!
-//! This crate owns bounded policies and data structures migrated from the
-//! native runtime. Vulkan handles and remaining upstream compatibility
-//! boundaries stay in their existing owners until migrated deliberately.
+//! This crate owns guest memory, package and executable loading, Horizon
+//! process/IPC services, AArch64 execution, Maxwell command and shader
+//! translation, Vulkan memory management, and graphics execution foundations.
+//! The application consumes it as a Rust library; it does not require a
+//! Kotlin, Java, C++, JNI, or project-owned native-language bridge.
 
 pub mod graphics_batch;
 pub mod memory;
@@ -52,7 +48,6 @@ pub mod tegra_gpu_address_space;
 pub mod tegra_gpu_memory;
 pub mod ash_vulkan_memory;
 pub mod ash_vulkan_device;
-pub mod ash_vulkan_ffi;
 pub mod cnmt;
 pub mod cnmt_catalog;
 pub mod cnmt_patch;
@@ -89,6 +84,7 @@ pub mod live_gpu_frame_coordinator;
 pub mod process_nvdrv_memory;
 pub mod hid_input;
 pub mod hid_shared_memory;
+pub mod kernel_shared_memory;
 pub mod horizon_ipc;
 pub mod elf_loader;
 pub mod guest_elf_runtime;
@@ -140,15 +136,13 @@ fn android_title_session_abi_self_check() -> bool {
     }
 }
 
-/// Returns the version of the C ABI exported by this crate.
-#[no_mangle]
-pub extern "C" fn peanuts_rust_core_abi_version() -> u32 {
+/// Returns the internal Rust core version.
+pub fn peanuts_rust_core_abi_version() -> u32 {
     ABI_VERSION
 }
 
-/// Verifies the ARM64 ABI and the default memory-manager configuration.
-#[no_mangle]
-pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
+/// Verifies the 64-bit target and default runtime configuration.
+pub fn peanuts_rust_core_self_check() -> i32 {
     i32::from(
         core::mem::size_of::<usize>() == core::mem::size_of::<u64>()
             && memory::abi_self_check()
@@ -161,6 +155,7 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && live_gpu_frame_coordinator::abi_self_check()
             && process_nvdrv_memory::abi_self_check()
             && hid_shared_memory::abi_self_check()
+            && kernel_shared_memory::KernelSharedMemory::abi_self_check()
             && horizon_ipc::abi_self_check()
             && elf_loader::abi_self_check()
             && guest_elf_runtime::abi_self_check()
@@ -198,7 +193,6 @@ pub extern "C" fn peanuts_rust_core_self_check() -> i32 {
             && tegra_gpu_memory::abi_self_check()
             && ash_vulkan_memory::abi_self_check()
             && ash_vulkan_device::abi_self_check()
-            && ash_vulkan_ffi::abi_self_check()
             && cnmt::abi_self_check()
             && cnmt_catalog::abi_self_check()
             && cnmt_patch::abi_self_check()

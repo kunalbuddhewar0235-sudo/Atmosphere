@@ -209,8 +209,7 @@ pub(crate) fn apply_one(state: &mut MaxwellBStateCore, subchannel: u8, method: u
 
 /// # Safety
 /// state must be non-null, aligned and writable for one MaxwellBStateCore.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_maxwell_b_state_apply_register_write(
+pub unsafe fn peanuts_maxwell_b_state_apply_register_write(
     state: *mut MaxwellBStateCore, subchannel: u8, method: u16, value: u32,
 ) -> i32 {
     if state.is_null() { return APPLY_INVALID_POINTER; }
@@ -219,8 +218,7 @@ pub unsafe extern "C" fn peanuts_maxwell_b_state_apply_register_write(
 
 /// # Safety
 /// state must be non-null, aligned and writable for one MaxwellBStateCore.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_maxwell_b_state_clear(state: *mut MaxwellBStateCore) -> i32 {
+pub unsafe fn peanuts_maxwell_b_state_clear(state: *mut MaxwellBStateCore) -> i32 {
     if state.is_null() { return APPLY_INVALID_POINTER; }
     unsafe { *state = MaxwellBStateCore::default(); }
     0

@@ -54,8 +54,7 @@ pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
 
 /// # Safety
 /// bytes must point to size readable bytes; hashed_bytes must be aligned and writable.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_cnmt_digest_verify(
+pub unsafe fn peanuts_cnmt_digest_verify(
     bytes:*const u8,size:usize,hashed_bytes:*mut usize
 )->i32{
     if hashed_bytes.is_null(){return CNMT_DIGEST_INVALID_INPUT;}

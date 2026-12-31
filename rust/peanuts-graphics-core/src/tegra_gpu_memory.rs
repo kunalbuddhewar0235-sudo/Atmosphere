@@ -11,7 +11,7 @@ use crate::parallel_runtime_contracts::{GpuAllocationIdentity, PreparedGpuSubmis
 use crate::resource_registry::{ResourceRegistry, PIN_KIND_GPU_MAPPING, PIN_KIND_IN_FLIGHT};
 use crate::submission_tracker::SubmissionTracker;
 use crate::tegra_gpu_address_space::{GpuAddressSpaceError, TegraGpuAddressSpace};
-use std::collections::{HashMap, HashSet, BTreeMap};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::sync::{Mutex, MutexGuard};
 

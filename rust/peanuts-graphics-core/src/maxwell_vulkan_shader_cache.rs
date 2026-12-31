@@ -13,6 +13,28 @@ use crate::sha256::Sha256;
 use core::marker::PhantomData;
 
 const CACHE_KEY_SCHEMA: u32 = 1;
+pub const MAX_CACHED_SHADER_MODULES: usize = 256;
+pub const MAX_CACHED_SPIRV_WORDS: usize = 4 * 1024 * 1024;
+pub const MAX_SINGLE_SPIRV_WORDS: usize = MAX_CACHED_SPIRV_WORDS;
+
+fn check_cache_capacity(
+    entry_count: usize,
+    cached_words: usize,
+    incoming_words: usize,
+) -> Result<usize, VulkanShaderModuleError> {
+    if incoming_words == 0 || incoming_words > MAX_SINGLE_SPIRV_WORDS {
+        return Err(VulkanShaderModuleError::ShaderTooLarge);
+    }
+    if entry_count >= MAX_CACHED_SHADER_MODULES {
+        return Err(VulkanShaderModuleError::CacheFull);
+    }
+    let total = cached_words.checked_add(incoming_words)
+        .ok_or(VulkanShaderModuleError::CacheFull)?;
+    if total > MAX_CACHED_SPIRV_WORDS {
+        return Err(VulkanShaderModuleError::CacheFull);
+    }
+    Ok(total)
+}
 
 struct Entry {
     digest: [u8; 32],
@@ -30,6 +52,7 @@ pub struct DeviceShaderModuleCache {
     create: PfnVkCreateShaderModule,
     destroy: PfnVkDestroyShaderModule,
     entries: Vec<Entry>,
+    cached_word_count: usize,
     _not_send_or_sync: PhantomData<*mut ()>,
 }
 
@@ -50,6 +73,7 @@ impl DeviceShaderModuleCache {
             create,
             destroy,
             entries: Vec::new(),
+            cached_word_count: 0,
             _not_send_or_sync: PhantomData,
         })
     }
@@ -71,18 +95,34 @@ impl DeviceShaderModuleCache {
         }) {
             return Ok(entry.module.raw_handle());
         }
+        let next_word_count = check_cache_capacity(
+            self.entries.len(),
+            self.cached_word_count,
+            words.len(),
+        )?;
 
+        // Reserve both host-side containers and copy the SPIR-V before
+        // creating a Vulkan handle. Allocation failure therefore cannot leak
+        // a driver object or publish a partially cached entry.
+        self.entries.try_reserve(1)
+            .map_err(|_| VulkanShaderModuleError::AllocationFailure)?;
+        let mut word_copy = Vec::new();
+        word_copy.try_reserve_exact(words.len())
+            .map_err(|_| VulkanShaderModuleError::AllocationFailure)?;
+        word_copy.extend_from_slice(words);
         let module = unsafe {
             OwnedVulkanShaderModule::create(self.device, self.create, self.destroy, spirv)?
         };
         let handle = module.raw_handle();
-        self.entries.push(Entry { digest, words: words.to_vec(), module });
+        self.entries.push(Entry { digest, words: word_copy, module });
+        self.cached_word_count = next_word_count;
         Ok(handle)
     }
 
     /// Destroys all cached modules. The originating device must still be live.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.cached_word_count = 0;
     }
 
     pub fn len(&self) -> usize { self.entries.len() }
@@ -163,6 +203,27 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(DESTROY_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cache_capacity_is_bounded_by_entries_and_total_words() {
+        assert_eq!(check_cache_capacity(0, 0, 1), Ok(1));
+        assert_eq!(
+            check_cache_capacity(MAX_CACHED_SHADER_MODULES, 0, 1),
+            Err(VulkanShaderModuleError::CacheFull),
+        );
+        assert_eq!(
+            check_cache_capacity(0, MAX_CACHED_SPIRV_WORDS, 1),
+            Err(VulkanShaderModuleError::CacheFull),
+        );
+        assert_eq!(
+            check_cache_capacity(0, 0, MAX_SINGLE_SPIRV_WORDS + 1),
+            Err(VulkanShaderModuleError::ShaderTooLarge),
+        );
+        assert_eq!(
+            check_cache_capacity(0, 0, MAX_CACHED_SPIRV_WORDS),
+            Ok(MAX_CACHED_SPIRV_WORDS),
+        );
     }
 
     #[test]

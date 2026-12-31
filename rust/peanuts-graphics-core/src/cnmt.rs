@@ -234,8 +234,7 @@ pub fn parse_cnmt(bytes: &[u8]) -> Result<ParsedCnmt, i32> {
 /// reference aligned, writable objects/arrays for their declared capacities.
 /// Output regions must not overlap one another or the input. These borrows are
 /// used only during this call; no pointer is retained.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_cnmt_parse(
+pub unsafe fn peanuts_cnmt_parse(
     bytes: *const u8,
     size: usize,
     summary: *mut CnmtSummaryFfi,

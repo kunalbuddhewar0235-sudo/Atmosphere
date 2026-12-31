@@ -2,22 +2,19 @@
 name = "peanuts-android-shell"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.90.0"
+rust-version = "1.101.0"
 description = "Experimental pure-Rust NativeActivity entry shell for Peanuts Atmosphere"
+
+[features]
+default = []
+bringup-diagnostics = ["peanuts-graphics-core/bringup-diagnostics"]
 
 [lib]
 name = "peanuts_android_shell"
 crate-type = ["cdylib"]
 
 [dependencies]
-android-activity = { version = "=0.6.2", features = ["native-activity"] }
 peanuts-graphics-core = { path = "../peanuts-graphics-core" }
 
-[profile.dev]
-opt-level = 2
-panic = "abort"
-
-[profile.release]
-panic = "abort"
-lto = "thin"
-codegen-units = 1
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "=0.6.2", default-features = false, features = ["native-activity"] }

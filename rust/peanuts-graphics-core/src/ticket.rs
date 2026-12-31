@@ -138,6 +138,7 @@ pub enum TicketParseError {
 pub struct ParsedTicket<'a> {
     bytes: &'a [u8],
     signature_type: TicketSignatureType,
+    title_key_type: TicketTitleKeyType,
     signature_body_offset: usize,
 }
 
@@ -146,6 +147,14 @@ impl<'a> ParsedTicket<'a> {
     /// separately by signed_ticket_body().
     fn body(&self) -> &'a [u8] {
         &self.bytes[self.signature_body_offset..self.signature_body_offset + TICKET_BODY_SIZE]
+    }
+
+    fn body_array<const N: usize>(&self, offset: usize) -> &'a [u8; N] {
+        let bytes = &self.body()[offset..offset + N];
+        // SAFETY: parse_ticket validates the complete fixed-size body before
+        // constructing ParsedTicket. The range above is in that body and is
+        // exactly N bytes; arrays of u8 have alignment 1.
+        unsafe { &*bytes.as_ptr().cast::<[u8; N]>() }
     }
 
     pub const fn signature_type(&self) -> TicketSignatureType {
@@ -177,9 +186,7 @@ impl<'a> ParsedTicket<'a> {
     }
 
     pub fn issuer(&self) -> &'a [u8; TICKET_ISSUER_SIZE] {
-        self.body()[ISSUER_OFFSET..ISSUER_OFFSET + TICKET_ISSUER_SIZE]
-            .try_into()
-            .expect("validated ticket body size")
+        self.body_array::<TICKET_ISSUER_SIZE>(ISSUER_OFFSET)
     }
 
     pub fn format_version(&self) -> u8 {
@@ -191,8 +198,7 @@ impl<'a> ParsedTicket<'a> {
     }
 
     pub fn title_key_type(&self) -> TicketTitleKeyType {
-        TicketTitleKeyType::from_raw(self.body()[TITLE_KEY_TYPE_OFFSET])
-            .expect("validated ticket title-key type")
+        self.title_key_type
     }
 
     pub fn license_type(&self) -> u8 {
@@ -210,9 +216,7 @@ impl<'a> ParsedTicket<'a> {
     }
 
     pub fn reserved_fields(&self) -> &'a [u8; 8] {
-        self.body()[RESERVED_OFFSET..RESERVED_OFFSET + 8]
-            .try_into()
-            .expect("validated ticket body size")
+        self.body_array::<8>(RESERVED_OFFSET)
     }
 
     pub fn ticket_id(&self) -> u64 {
@@ -224,9 +228,7 @@ impl<'a> ParsedTicket<'a> {
     }
 
     pub fn rights_id(&self) -> &'a [u8; 16] {
-        self.body()[RIGHTS_ID_OFFSET..RIGHTS_ID_OFFSET + 16]
-            .try_into()
-            .expect("validated ticket body size")
+        self.body_array::<16>(RIGHTS_ID_OFFSET)
     }
 
     pub fn account_id(&self) -> u32 {
@@ -260,9 +262,7 @@ impl<'a> ParsedTicket<'a> {
 
     /// Returns the complete encrypted title-key block without interpreting it.
     pub fn encrypted_title_key_block(&self) -> &'a [u8; TICKET_TITLE_KEY_BLOCK_SIZE] {
-        self.body()[TITLE_KEY_BLOCK_OFFSET..TITLE_KEY_BLOCK_OFFSET + TICKET_TITLE_KEY_BLOCK_SIZE]
-            .try_into()
-            .expect("validated ticket body size")
+        self.body_array::<TICKET_TITLE_KEY_BLOCK_SIZE>(TITLE_KEY_BLOCK_OFFSET)
     }
 
     /// Returns the 16-byte encrypted title key for a common ticket only.
@@ -352,13 +352,13 @@ pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> 
     }
 
     let raw_title_key_type = body[TITLE_KEY_TYPE_OFFSET];
-    if TicketTitleKeyType::from_raw(raw_title_key_type).is_none() {
-        return Err(TicketParseError::UnsupportedTitleKeyType(raw_title_key_type));
-    }
+    let title_key_type = TicketTitleKeyType::from_raw(raw_title_key_type)
+        .ok_or(TicketParseError::UnsupportedTitleKeyType(raw_title_key_type))?;
 
     Ok(ParsedTicket {
         bytes,
         signature_type,
+        title_key_type,
         signature_body_offset,
     })
 }

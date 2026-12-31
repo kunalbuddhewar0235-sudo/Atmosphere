@@ -108,8 +108,20 @@ impl VramManager {
     }
 
     pub fn new_default() -> Self {
-        Self::new(DEFAULT_VRAM_BUDGET_BYTES, DEFAULT_SOFT_LIMIT_PERCENT)
-            .expect("validated default VRAM manager configuration")
+        let budget_bytes = DEFAULT_VRAM_BUDGET_BYTES;
+        let soft_limit_bytes = budget_bytes
+            .saturating_mul(u64::from(DEFAULT_SOFT_LIMIT_PERCENT))
+            / 100;
+        Self {
+            state: Mutex::new(State {
+                budget_bytes,
+                soft_limit_bytes,
+                used_bytes: 0,
+                next_touch: 1,
+                next_allocation_id: 1,
+                allocations: HashMap::new(),
+            }),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -437,8 +449,7 @@ fn write_plan(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_vram_manager_create(
+pub fn peanuts_vram_manager_create(
     budget_bytes: u64,
     soft_limit_percent: u32,
 ) -> *mut VramManagerOpaque {
@@ -461,13 +472,11 @@ pub extern "C" fn peanuts_vram_manager_create(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_vram_manager_create_default() -> *mut VramManagerOpaque {
+pub fn peanuts_vram_manager_create_default() -> *mut VramManagerOpaque {
     peanuts_vram_manager_create(0, 0)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vram_manager_destroy(manager: *mut VramManagerOpaque) {
+pub unsafe fn peanuts_vram_manager_destroy(manager: *mut VramManagerOpaque) {
     if !manager.is_null() {
         drop(unsafe { Box::from_raw(manager) });
     }
@@ -475,8 +484,7 @@ pub unsafe extern "C" fn peanuts_vram_manager_destroy(manager: *mut VramManagerO
 
 /// Returns a unique, manager-scoped allocation ID, or zero for an invalid manager
 /// or exhausted ID space.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vram_manager_allocate_id(
+pub unsafe fn peanuts_vram_manager_allocate_id(
     manager: *mut VramManagerOpaque,
 ) -> u64 {
     let Some(manager) = (unsafe { manager.as_ref() }) else {
@@ -485,8 +493,7 @@ pub unsafe extern "C" fn peanuts_vram_manager_allocate_id(
     manager.manager.allocate_id()
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vram_manager_track(
+pub unsafe fn peanuts_vram_manager_track(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
     bytes: u64,
@@ -499,8 +506,7 @@ pub unsafe extern "C" fn peanuts_vram_manager_track(
     manager.manager.track(allocation_id, bytes, last_use_serial, pinned != 0)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vram_manager_touch(
+pub unsafe fn peanuts_vram_manager_touch(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
     last_use_serial: u64,
@@ -511,8 +517,7 @@ pub unsafe extern "C" fn peanuts_vram_manager_touch(
     manager.manager.touch(allocation_id, last_use_serial)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vram_manager_set_pinned(
+pub unsafe fn peanuts_vram_manager_set_pinned(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
     pinned: u32,
@@ -523,8 +528,7 @@ pub unsafe extern "C" fn peanuts_vram_manager_set_pinned(
     manager.manager.set_pinned(allocation_id, pinned != 0)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vram_manager_commit_eviction(
+pub unsafe fn peanuts_vram_manager_commit_eviction(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
     completed_submission_serial: u64,
@@ -537,8 +541,7 @@ pub unsafe extern "C" fn peanuts_vram_manager_commit_eviction(
         .commit_eviction(allocation_id, completed_submission_serial)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vram_manager_forget(
+pub unsafe fn peanuts_vram_manager_forget(
     manager: *mut VramManagerOpaque,
     allocation_id: u64,
 ) -> i32 {
@@ -548,8 +551,7 @@ pub unsafe extern "C" fn peanuts_vram_manager_forget(
     manager.manager.forget(allocation_id)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vram_manager_plan_eviction(
+pub unsafe fn peanuts_vram_manager_plan_eviction(
     manager: *mut VramManagerOpaque,
     additional_bytes: u64,
     completed_submission_serial: u64,
@@ -574,8 +576,7 @@ pub unsafe extern "C" fn peanuts_vram_manager_plan_eviction(
     )
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vram_manager_plan_trim(
+pub unsafe fn peanuts_vram_manager_plan_trim(
     manager: *mut VramManagerOpaque,
     target_bytes: u64,
     completed_submission_serial: u64,
@@ -600,8 +601,7 @@ pub unsafe extern "C" fn peanuts_vram_manager_plan_trim(
     )
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_vram_manager_get_stats(
+pub unsafe fn peanuts_vram_manager_get_stats(
     manager: *mut VramManagerOpaque,
     output: *mut VramManagerStatsFfi,
 ) -> i32 {

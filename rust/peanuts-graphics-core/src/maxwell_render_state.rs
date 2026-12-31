@@ -296,8 +296,7 @@ pub(crate) fn apply_batch(
 /// # Safety
 /// The state, write and output pointers must be non-null, aligned and valid for
 /// the duration of this call. Their memory ranges must not overlap.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_maxwell_render_state_apply_write(
+pub unsafe fn peanuts_maxwell_render_state_apply_write(
     state: *mut MaxwellRenderStateCaptureState,
     write: *const MaxwellMethodWrite,
     output: *mut MaxwellRenderStateCaptureReport,
@@ -325,8 +324,7 @@ pub unsafe extern "C" fn peanuts_maxwell_render_state_apply_write(
 /// State and output must be non-null, aligned and valid. For non-zero
 /// write_count, writes must reference a readable, aligned array. All ranges
 /// must be disjoint and remain valid for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_maxwell_render_state_apply_batch(
+pub unsafe fn peanuts_maxwell_render_state_apply_batch(
     state: *mut MaxwellRenderStateCaptureState,
     writes: *const MaxwellMethodWrite,
     write_count: usize,
@@ -365,8 +363,7 @@ pub unsafe extern "C" fn peanuts_maxwell_render_state_apply_batch(
 ///
 /// # Safety
 /// state must be non-null, aligned and valid for one writable state object.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_maxwell_render_state_clear(
+pub unsafe fn peanuts_maxwell_render_state_clear(
     state: *mut MaxwellRenderStateCaptureState,
 ) -> i32 {
     if state.is_null() {

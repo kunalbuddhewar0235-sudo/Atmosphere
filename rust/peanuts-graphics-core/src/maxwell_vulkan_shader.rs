@@ -44,11 +44,19 @@ pub enum VulkanShaderModuleError {
     InvalidSpirv(SpirvEmitError),
     DriverError(VkResult),
     NullShaderModule,
+    ShaderTooLarge,
+    CacheFull,
+    AllocationFailure,
 }
 
 /// Creates a Vulkan shader module. The supplied VkDevice and PFN must belong to
 /// the same live VkDevice/instance dispatch table. The returned handle is owned
 /// by the caller and must be destroyed before its device is destroyed.
+///
+/// # Safety
+/// device and create_shader_module must refer to the same live Vulkan device
+/// dispatch table. The device must outlive the returned handle, and the caller
+/// must destroy the handle exactly once before destroying the device.
 pub unsafe fn create_vulkan_shader_module(
     device: VkDevice,
     create_shader_module: PfnVkCreateShaderModule,
@@ -67,11 +75,13 @@ pub unsafe fn create_vulkan_shader_module(
         ));
     }
 
+    let code_size = words.len().checked_mul(core::mem::size_of::<u32>())
+        .ok_or(VulkanShaderModuleError::ShaderTooLarge)?;
     let create_info = VkShaderModuleCreateInfo {
         s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         p_next: ptr::null(),
         flags: 0,
-        code_size: words.len() * core::mem::size_of::<u32>(),
+        code_size,
         p_code: words.as_ptr(),
     };
     let mut shader_module: VkShaderModule = ptr::null_mut();
@@ -94,6 +104,11 @@ pub unsafe fn create_vulkan_shader_module(
 
 /// Destroys a shader module created by create_vulkan_shader_module.
 /// A null handle is ignored; the device must still be live for non-null handles.
+///
+/// # Safety
+/// For a non-null handle, device and destroy_shader_module must refer to the
+/// same live Vulkan device dispatch table. shader_module must be a live module
+/// created by that device and must not have been destroyed already.
 pub unsafe fn destroy_vulkan_shader_module(
     device: VkDevice,
     destroy_shader_module: PfnVkDestroyShaderModule,

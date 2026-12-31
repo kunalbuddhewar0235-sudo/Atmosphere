@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/peanuts-graphics-core",
+    "rust/peanuts-android-shell",
+]
+default-members = [
+    "rust/peanuts-graphics-core",
+    "rust/peanuts-android-shell",
+]
+
+[profile.dev]
+opt-level = 2
+panic = "abort"
+
+[profile.test]
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1

@@ -11,6 +11,22 @@ pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = 768 * 1024 * 1024;
 pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Share the live host-backed guest budget between guest CPU pages and native
+/// Adreno buffers. Both shares are page-aligned and sum to the original cap.
+pub const GUEST_BACKING_BUDGET_SHARE_DENOMINATOR: u64 = 4;
+pub const GUEST_CPU_BACKING_BUDGET_SHARE_NUMERATOR: u64 = 3;
+pub const GUEST_GPU_BACKING_BUDGET_SHARE_NUMERATOR: u64 = 1;
+
+/// Split a page-aligned aggregate guest backing budget into CPU-side guest
+/// memory and native GPU backing. The GPU receives the exact remainder so
+/// rounding can never make the combined cap exceed the aggregate plan.
+pub fn split_guest_memory_backing_budget(aggregate_bytes: u64) -> (u64, u64) {
+    let aligned = aggregate_bytes - (aggregate_bytes % GUEST_MEMORY_PAGE_SIZE);
+    let gpu_share = aligned / GUEST_BACKING_BUDGET_SHARE_DENOMINATOR;
+    let gpu_share = gpu_share - (gpu_share % GUEST_MEMORY_PAGE_SIZE);
+    (aligned - gpu_share, gpu_share)
+}
+
 pub const MEMORY_PLAN_FLAG_LOW_MEMORY: u32 = 1 << 0;
 pub const MEMORY_PLAN_FLAG_LOW_RAM_DEVICE: u32 = 1 << 1;
 
@@ -110,6 +126,11 @@ pub fn abi_self_check() -> bool {
         && MINIMUM_HOST_HEADROOM_BYTES == 768 * 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
         && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES == 512 * 1024 * 1024
+        && GUEST_BACKING_BUDGET_SHARE_DENOMINATOR == 4
+        && GUEST_CPU_BACKING_BUDGET_SHARE_NUMERATOR == 3
+        && GUEST_GPU_BACKING_BUDGET_SHARE_NUMERATOR == 1
+        && GUEST_CPU_BACKING_BUDGET_SHARE_NUMERATOR + GUEST_GPU_BACKING_BUDGET_SHARE_NUMERATOR
+            == GUEST_BACKING_BUDGET_SHARE_DENOMINATOR
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES % GUEST_MEMORY_PAGE_SIZE == 0
         && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES % GUEST_MEMORY_PAGE_SIZE == 0
 }
@@ -126,6 +147,19 @@ mod tests {
             low_memory: false,
             low_ram_device: false,
         }
+    }
+
+    #[test]
+    fn backing_budget_split_is_page_aligned_and_never_exceeds_aggregate() {
+        let (cpu, gpu) = split_guest_memory_backing_budget(4 * 1024 * 1024 * 1024);
+        assert_eq!(cpu, 3 * 1024 * 1024 * 1024);
+        assert_eq!(gpu, 1024 * 1024 * 1024);
+        assert_eq!(cpu + gpu, 4 * 1024 * 1024 * 1024);
+
+        let (cpu, gpu) = split_guest_memory_backing_budget(257 * GUEST_MEMORY_PAGE_SIZE + 7);
+        assert_eq!(cpu % GUEST_MEMORY_PAGE_SIZE, 0);
+        assert_eq!(gpu % GUEST_MEMORY_PAGE_SIZE, 0);
+        assert_eq!(cpu + gpu, 257 * GUEST_MEMORY_PAGE_SIZE);
     }
 
     #[test]

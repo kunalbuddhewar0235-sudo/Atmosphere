@@ -5,7 +5,7 @@
 //! ring buffers at 0x9A28 and 0xAE08. Only changed ring ranges are copied into
 //! each mapped guest view, never the full 256 KiB block per frame.
 
-use crate::guest_memory::{GuestMemory, MemoryError};
+use crate::guest_memory::{GuestMemory, GuestMemorySharedRegion, MemoryError, Permissions};
 use crate::hid_input::{HidInputSnapshot, MAXIMUM_TOUCH_POINTS};
 
 pub const HID_SHARED_MEMORY_SIZE: usize = 0x40000;
@@ -74,6 +74,7 @@ impl From<MemoryError> for HidSharedMemoryError {
 pub struct HidSharedMemory {
     object_id: u64,
     bytes: Vec<u8>,
+    shared_region: Option<GuestMemorySharedRegion>,
     mapped_bases: [u64; 4],
     mapped_count: usize,
     last_sample_number: u64,
@@ -100,6 +101,7 @@ impl HidSharedMemory {
         let mut value = Self {
             object_id,
             bytes,
+            shared_region: None,
             mapped_bases: [0; 4],
             mapped_count: 0,
             last_sample_number: 0,
@@ -114,7 +116,48 @@ impl HidSharedMemory {
             dirty: true,
         };
         value.initialize_layout();
+        value.shared_region = Some(GuestMemorySharedRegion::try_from_bytes(&value.bytes)
+            .map_err(HidSharedMemoryError::Memory)?);
         Ok(value)
+    }
+
+    pub(crate) fn from_shared_region(
+        object_id: u64,
+        shared_region: GuestMemorySharedRegion,
+    ) -> Result<Self, HidSharedMemoryError> {
+        if object_id == 0 || shared_region.size() != HID_SHARED_MEMORY_SIZE {
+            return Err(HidSharedMemoryError::InvalidArgument);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(HID_SHARED_MEMORY_SIZE)
+            .map_err(|_| HidSharedMemoryError::AllocationFailure)?;
+        bytes.resize(HID_SHARED_MEMORY_SIZE, 0);
+        shared_region.read_into(0, &mut bytes)
+            .map_err(HidSharedMemoryError::Memory)?;
+        Ok(Self {
+            object_id,
+            bytes,
+            shared_region: Some(shared_region),
+            mapped_bases: [0; 4],
+            mapped_count: 0,
+            last_sample_number: 0,
+            touch_active: false,
+            npad_active: false,
+            touch_width: 1280,
+            touch_height: 720,
+            npad_state_index: 0,
+            published_npad_state_index: 0,
+            published_npad_active: false,
+            touch_clear_pending: false,
+            dirty: false,
+        })
+    }
+
+    pub(crate) fn export_shared_region(
+        &self,
+    ) -> Result<GuestMemorySharedRegion, HidSharedMemoryError> {
+        self.shared_region.as_ref().cloned()
+            .ok_or(HidSharedMemoryError::InvalidMapping)
     }
 
     pub fn object_id(&self) -> u64 {
@@ -260,14 +303,29 @@ impl HidSharedMemory {
         if self.mapped_count >= self.mapped_bases.len() {
             return Err(HidSharedMemoryError::MappingLimit);
         }
-        memory.map(
-            address,
-            size,
-            crate::guest_memory::Permissions::READ,
-            Some(&self.bytes),
-        )?;
+        let shared_region = self.shared_region.as_ref()
+            .ok_or(HidSharedMemoryError::InvalidMapping)?;
+        memory.map_shared_region_alias(address, shared_region, Permissions::READ)?;
         self.mapped_bases[self.mapped_count] = address;
         self.mapped_count += 1;
+        Ok(())
+    }
+
+    pub(crate) fn has_mappings(&self) -> bool {
+        self.mapped_count != 0
+    }
+
+    /// Retire every process mapping owned by this shared-memory object.
+    /// Process teardown uses this even when guest handles were already closed;
+    /// the address-space mapping itself keeps the object alive until this point.
+    pub(crate) fn unmap_all_from(
+        &mut self,
+        memory: &mut GuestMemory,
+    ) -> Result<(), HidSharedMemoryError> {
+        while self.mapped_count != 0 {
+            let address = self.mapped_bases[self.mapped_count - 1];
+            self.unmap_from(memory, address, HID_SHARED_MEMORY_SIZE)?;
+        }
         Ok(())
     }
 
@@ -345,7 +403,8 @@ impl HidSharedMemory {
         for &base in &self.mapped_bases[..self.mapped_count] {
             if publish_touch {
                 let ring = HID_TOUCH_RING_OFFSET;
-                let target = read_u64(&self.bytes, ring + 16) as usize;
+                let target = read_ring_target(&self.bytes, ring)
+                    .ok_or(HidSharedMemoryError::InvalidMapping)?;
                 let entry = ring + RING_HEADER_SIZE + target * TOUCH_STORAGE_SIZE;
                 memory.initialize(
                     base + entry as u64,
@@ -372,7 +431,8 @@ impl HidSharedMemory {
 
                 for npad_index in output_indices[..output_count].iter().flatten().copied() {
                     for ring in Self::npad_rings_for_index(npad_index) {
-                        let target = read_u64(&self.bytes, ring + 16) as usize;
+                        let target = read_ring_target(&self.bytes, ring)
+                            .ok_or(HidSharedMemoryError::InvalidMapping)?;
                         let entry = ring + RING_HEADER_SIZE + target * NPAD_STORAGE_SIZE;
                         memory.initialize(
                             base + entry as u64,
@@ -392,6 +452,9 @@ impl HidSharedMemory {
             }
         }
 
+        self.shared_region.as_ref()
+            .ok_or(HidSharedMemoryError::InvalidMapping)?
+            .write_all(&self.bytes)?;
         self.last_sample_number = sample_number;
         if publish_npad {
             self.published_npad_state_index = current_npad_index;
@@ -404,8 +467,15 @@ impl HidSharedMemory {
 
     fn write_touch_sample(&mut self, snapshot: &HidInputSnapshot, sample_number: u64) {
         let ring = HID_TOUCH_RING_OFFSET;
-        let index = read_u64(&self.bytes, ring + 16);
-        let count = read_u64(&self.bytes, ring + 24);
+        let (Some(index), Some(count)) = (
+            read_u64(&self.bytes, ring + 16),
+            read_u64(&self.bytes, ring + 24),
+        ) else {
+            return;
+        };
+        if index >= RING_CAPACITY || count >= RING_CAPACITY {
+            return;
+        }
         let target = (index + 1) % RING_CAPACITY;
         let storage = ring + RING_HEADER_SIZE + target as usize * TOUCH_STORAGE_SIZE;
 
@@ -494,8 +564,15 @@ impl HidSharedMemory {
         sample_number: u64,
         connected: bool,
     ) {
-        let index = read_u64(&self.bytes, ring + 16);
-        let count = read_u64(&self.bytes, ring + 24);
+        let (Some(index), Some(count)) = (
+            read_u64(&self.bytes, ring + 16),
+            read_u64(&self.bytes, ring + 24),
+        ) else {
+            return;
+        };
+        if index >= RING_CAPACITY || count >= RING_CAPACITY {
+            return;
+        }
         let target = (index + 1) % RING_CAPACITY;
         let storage = ring + RING_HEADER_SIZE + target as usize * NPAD_STORAGE_SIZE;
         let state = storage + 8;
@@ -547,8 +624,6 @@ impl HidSharedMemory {
             && TOUCH_STATE_SIZE == 0x28
             && RING_CAPACITY == 16
             && RING_STORAGE_SLOT_COUNT == 17
-            && RING_CAPACITY == 16
-            && RING_STORAGE_SLOT_COUNT == 17
             && HID_NPAD_COUNT == 10
             && NPAD_COMMON_RING_OFFSETS[0] == 0x0028
             && NPAD_COMMON_RING_OFFSETS[1] == 0x0378
@@ -560,8 +635,17 @@ impl HidSharedMemory {
     }
 }
 
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let value = bytes.get(offset..end)?;
+    let value: [u8; 8] = value.try_into().ok()?;
+    Some(u64::from_le_bytes(value))
+}
+
+fn read_ring_target(bytes: &[u8], ring_offset: usize) -> Option<usize> {
+    let index_offset = ring_offset.checked_add(16)?;
+    let index = usize::try_from(read_u64(bytes, index_offset)?).ok()?;
+    (index < RING_CAPACITY as usize).then_some(index)
 }
 
 fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
@@ -588,17 +672,17 @@ mod tests {
         let ring = HID_TOUCH_RING_OFFSET;
         let snapshot = HidInputSnapshot::default();
 
-        assert_eq!(read_u64(&shared.bytes, ring + 8), 16);
+        assert_eq!(read_u64(&shared.bytes, ring + 8).unwrap(), 16);
         for sample in 1..=20u64 {
             shared.write_touch_sample(&snapshot, sample);
-            assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
-            assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(15));
+            assert_eq!(read_u64(&shared.bytes, ring + 16).unwrap(), sample % 16);
+            assert_eq!(read_u64(&shared.bytes, ring + 24).unwrap(), sample.min(15));
         }
 
         let storage = ring + RING_HEADER_SIZE;
-        assert_eq!(read_u64(&shared.bytes, storage), 16);
-        assert_eq!(read_u64(&shared.bytes, storage + 4 * TOUCH_STORAGE_SIZE), 20);
-        assert_eq!(read_u64(&shared.bytes, storage + 16 * TOUCH_STORAGE_SIZE), 0);
+        assert_eq!(read_u64(&shared.bytes, storage).unwrap(), 16);
+        assert_eq!(read_u64(&shared.bytes, storage + 4 * TOUCH_STORAGE_SIZE).unwrap(), 20);
+        assert_eq!(read_u64(&shared.bytes, storage + 16 * TOUCH_STORAGE_SIZE).unwrap(), 0);
     }
 
     #[test]
@@ -607,17 +691,17 @@ mod tests {
         let ring = HID_NPAD_FULL_KEY_RING_OFFSET;
         let snapshot = HidInputSnapshot::default();
 
-        assert_eq!(read_u64(&shared.bytes, ring + 8), 16);
+        assert_eq!(read_u64(&shared.bytes, ring + 8).unwrap(), 16);
         for sample in 1..=20u64 {
             shared.write_npad_ring(ring, &snapshot, 0, sample, true);
-            assert_eq!(read_u64(&shared.bytes, ring + 16), sample % 16);
-            assert_eq!(read_u64(&shared.bytes, ring + 24), sample.min(15));
+            assert_eq!(read_u64(&shared.bytes, ring + 16).unwrap(), sample % 16);
+            assert_eq!(read_u64(&shared.bytes, ring + 24).unwrap(), sample.min(15));
         }
 
         let storage = ring + RING_HEADER_SIZE;
-        assert_eq!(read_u64(&shared.bytes, storage), 16);
-        assert_eq!(read_u64(&shared.bytes, storage + 4 * NPAD_STORAGE_SIZE), 20);
-        assert_eq!(read_u64(&shared.bytes, storage + 16 * NPAD_STORAGE_SIZE), 0);
+        assert_eq!(read_u64(&shared.bytes, storage).unwrap(), 16);
+        assert_eq!(read_u64(&shared.bytes, storage + 4 * NPAD_STORAGE_SIZE).unwrap(), 20);
+        assert_eq!(read_u64(&shared.bytes, storage + 16 * NPAD_STORAGE_SIZE).unwrap(), 0);
     }
 
     #[test]

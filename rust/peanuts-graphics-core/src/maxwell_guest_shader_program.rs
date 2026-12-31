@@ -280,7 +280,9 @@ pub fn read_guest_maxwell_shader_program_to_exit<R: GuestGpuShaderProgramReader>
                     exit_end = Some(local_offset + 8);
                     break;
                 }
-                Gm20bExitInstructionClass::Unsupported => {
+                Gm20bExitInstructionClass::VertexAConditionalFcsMTr if stage_id == 0 => {}
+                Gm20bExitInstructionClass::VertexAConditionalFcsMTr
+                | Gm20bExitInstructionClass::Unsupported => {
                     image.fill(0);
                     return Err(GuestMaxwellShaderImageError::UnsupportedProgramControlFlow);
                 }

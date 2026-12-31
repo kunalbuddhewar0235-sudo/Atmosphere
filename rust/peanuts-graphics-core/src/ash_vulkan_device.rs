@@ -2,10 +2,33 @@
 //!
 //! This module owns the Android surface swapchain, Ash buffer-memory backend,
 //! one-frame command/fence/semaphore resources and a FIFO clear-only acquire,
-//! record, submit and present loop. Guest Maxwell/NVN command execution and
-//! game rendering are still separate, unimplemented integration layers.
+//! record, submit and present loop. A bounded Maxwell-to-Vulkan graphics draw
+//! executor exists separately, but it is not yet connected to this live
+//! swapchain loop; full NVN state, textures/samplers and depth/stencil remain
+//! incomplete.
 
 use ash::vk;
+
+/// Vulkan vendor ID reported by Qualcomm Adreno implementations on Android.
+pub const QUALCOMM_VULKAN_VENDOR_ID: u32 = 0x5143;
+
+/// Prefer the phone's integrated Qualcomm GPU, while retaining a generic
+/// device-class fallback for development and other Android devices.
+pub fn physical_device_score(device_type: vk::PhysicalDeviceType, vendor_id: u32) -> u32 {
+    let class_score = match device_type {
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 400,
+        vk::PhysicalDeviceType::DISCRETE_GPU => 300,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 200,
+        _ => 100,
+    };
+    if vendor_id == QUALCOMM_VULKAN_VENDOR_ID
+        && device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+    {
+        class_score + 1_000
+    } else {
+        class_score
+    }
+}
 
 pub fn queue_supports_graphics_compute_present(
     flags: vk::QueueFlags,
@@ -15,25 +38,29 @@ pub fn queue_supports_graphics_compute_present(
         && supports_present
 }
 
-/// Selects a supported 8-bit UNORM surface format, preferring BGRA.
-///
-/// If the implementation reports the single-format UNDEFINED sentinel, the
-/// caller may choose a concrete format in the advertised color space.
+/// Selects the highest-precision supported SDR UNORM surface format.
+/// Prefer 10-bit output on panels such as the Nothing Phone (3a), then fall
+/// back to the broadly supported 8-bit BGRA/RGBA formats.
 pub fn select_surface_format(
     formats: &[vk::SurfaceFormatKHR],
 ) -> Option<vk::SurfaceFormatKHR> {
     if formats.is_empty() {
         return None;
     }
+    let preferred_color_space = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+    let preferred_formats = [
+        vk::Format::A2B10G10R10_UNORM_PACK32,
+        vk::Format::A2R10G10B10_UNORM_PACK32,
+        vk::Format::B8G8R8A8_UNORM,
+        vk::Format::R8G8B8A8_UNORM,
+    ];
     if formats.len() == 1 && formats[0].format == vk::Format::UNDEFINED {
         return Some(vk::SurfaceFormatKHR {
-            format: vk::Format::B8G8R8A8_UNORM,
+            format: preferred_formats[0],
             color_space: formats[0].color_space,
         });
     }
-
-    let preferred_color_space = vk::ColorSpaceKHR::SRGB_NONLINEAR;
-    for format in [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] {
+    for format in preferred_formats {
         if let Some(choice) = formats.iter().copied().find(|candidate| {
             candidate.format == format && candidate.color_space == preferred_color_space
         }) {
@@ -186,7 +213,7 @@ mod android {
         VulkanGraphicsExecutorError,
     };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
-    use ash::{vk, vk::Handle, Device, Entry, Instance};
+    use ash::{vk, Device, Entry, Instance};
     use core::ffi::c_void;
     use std::ffi::CStr;
     use std::marker::PhantomData;
@@ -206,6 +233,7 @@ mod android {
         NoColorAttachmentUsage,
         InvalidWindowExtent,
         NoCompositeAlphaMode,
+        InitializationInvariant,
     }
 
     impl From<vk::Result> for VulkanAndroidBootstrapError {
@@ -328,14 +356,10 @@ mod android {
                 continue;
             };
 
-            // Prefer integrated GPUs for this Android handheld target, but keep
-            // other Vulkan-capable device types eligible as a fallback.
-            let score = match properties.device_type {
-                vk::PhysicalDeviceType::INTEGRATED_GPU => 4,
-                vk::PhysicalDeviceType::DISCRETE_GPU => 3,
-                vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
-                _ => 1,
-            };
+            let score = super::physical_device_score(
+                properties.device_type,
+                properties.vendor_id,
+            );
             let choice = PhysicalDeviceChoice {
                 physical_device,
                 graphics_family,
@@ -403,12 +427,16 @@ mod android {
                 .command_pool(command_pool)
                 .level(vk::CommandBufferLevel::PRIMARY)
                 .command_buffer_count(1);
-            let command_buffer = match unsafe { device.allocate_command_buffers(&allocate_info) } {
-                Ok(commands) => commands[0],
+            let command_buffers = match unsafe { device.allocate_command_buffers(&allocate_info) } {
+                Ok(commands) => commands,
                 Err(error) => {
                     unsafe { device.destroy_command_pool(command_pool, None); }
                     return Err(error);
                 }
+            };
+            let Some(command_buffer) = command_buffers.first().copied() else {
+                unsafe { device.destroy_command_pool(command_pool, None); }
+                return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
             };
             let semaphore_info = vk::SemaphoreCreateInfo::default();
             let image_available = match unsafe { device.create_semaphore(&semaphore_info, None) } {
@@ -572,7 +600,8 @@ mod android {
                 entry.create_instance(&instance_info, None)?
             });
 
-            let instance = cleanup.instance.as_ref().expect("instance was created");
+            let instance = cleanup.instance.as_ref()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariant)?;
             let surface_loader = ash::khr::surface::Instance::new(&entry, instance);
             let android_surface_loader =
                 ash::khr::android_surface::Instance::new(&entry, instance);
@@ -583,11 +612,10 @@ mod android {
             cleanup.surface = Some(unsafe {
                 android_surface_loader.create_android_surface(&surface_info, None)?
             });
-            let surface = cleanup.surface.expect("surface was created");
-            let surface_loader = cleanup
-                .surface_loader
-                .as_ref()
-                .expect("surface loader was created");
+            let surface = cleanup.surface
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariant)?;
+            let surface_loader = cleanup.surface_loader.as_ref()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariant)?;
 
             let choice = choose_physical_device(instance, surface_loader, surface)?;
             // Two stack slots cover the graphics/present queue families.
@@ -616,7 +644,8 @@ mod android {
             cleanup.device = Some(Arc::new(unsafe {
                 instance.create_device(choice.physical_device, &device_info, None)?
             }));
-            let device = Arc::clone(cleanup.device.as_ref().expect("device was created"));
+            let device = Arc::clone(cleanup.device.as_ref()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariant)?);
             let graphics_queue =
                 unsafe { device.get_device_queue(choice.graphics_family, 0) };
             let present_queue =
@@ -652,13 +681,14 @@ mod android {
                 .map_err(|_| VulkanAndroidBootstrapError::MetadataAllocationFailure)?;
             physical_device_name.push_str(&device_name);
 
-            let instance = cleanup.instance.take().expect("instance was created");
-            let surface_loader = cleanup
-                .surface_loader
-                .take()
-                .expect("surface loader was created");
-            let surface = cleanup.surface.take().expect("surface was created");
-            let device = cleanup.device.take().expect("device was created");
+            let instance = cleanup.instance.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariant)?;
+            let surface_loader = cleanup.surface_loader.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariant)?;
+            let surface = cleanup.surface.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariant)?;
+            let device = cleanup.device.take()
+                .ok_or(VulkanAndroidBootstrapError::InitializationInvariant)?;
 
             Ok(Self {
                 _entry: entry,
@@ -1055,6 +1085,7 @@ mod android {
                 self.memory_properties,
                 self.non_coherent_atom_size,
                 initial_upload_capacity,
+                self.graphics_limits,
             )
         }
 
@@ -1468,13 +1499,45 @@ mod tests {
     }
 
     #[test]
+    fn ten_bit_surface_format_is_preferred_when_supported() {
+        let formats = [
+            vk::SurfaceFormatKHR {
+                format: vk::Format::B8G8R8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+            vk::SurfaceFormatKHR {
+                format: vk::Format::A2B10G10R10_UNORM_PACK32,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+        ];
+        assert_eq!(
+            select_surface_format(&formats).map(|format| format.format),
+            Some(vk::Format::A2B10G10R10_UNORM_PACK32),
+        );
+    }
+
+    #[test]
+    fn adreno_integrated_gpu_is_preferred_with_generic_fallbacks() {
+        assert!(
+            physical_device_score(
+                vk::PhysicalDeviceType::INTEGRATED_GPU,
+                QUALCOMM_VULKAN_VENDOR_ID,
+            ) > physical_device_score(vk::PhysicalDeviceType::INTEGRATED_GPU, 0x13B5)
+        );
+        assert!(
+            physical_device_score(vk::PhysicalDeviceType::INTEGRATED_GPU, 0x13B5)
+                > physical_device_score(vk::PhysicalDeviceType::DISCRETE_GPU, 0x10DE)
+        );
+    }
+
+    #[test]
     fn undefined_surface_format_uses_a_concrete_unorm_choice() {
         let formats = [vk::SurfaceFormatKHR {
             format: vk::Format::UNDEFINED,
             color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
         }];
         let choice = select_surface_format(&formats).unwrap();
-        assert_eq!(choice.format, vk::Format::B8G8R8A8_UNORM);
+        assert_eq!(choice.format, vk::Format::A2B10G10R10_UNORM_PACK32);
     }
 
     #[test]

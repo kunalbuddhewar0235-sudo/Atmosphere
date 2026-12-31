@@ -110,7 +110,7 @@ fn system_update(data:&[u8],out:&mut CnmtExtendedMetadataSummaryFfi)->i32 {
         return OK;
     }
     if version!=2{return UNSUPPORTED_UPDATE_VERSION;}
-    let start=infos_start.unwrap();
+    let start=match infos_start {Some(value)=>value,None=>return LAYOUT_OUT_OF_BOUNDS};
     let mut total=0u64;
     for index in 0..n {
         let offset=match index.checked_mul(VARIATION_INFO).and_then(|v|start.checked_add(v)) {
@@ -245,8 +245,7 @@ fn parse_inner(bytes:&[u8],i:&CnmtExtendedHeaderInputFfi,out:&mut CnmtExtendedMe
 
 /// # Safety
 /// bytes must point to size readable bytes; input and output must be aligned.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_cnmt_extended_header_parse(
+pub unsafe fn peanuts_cnmt_extended_header_parse(
     bytes:*const u8,size:usize,input:*const CnmtExtendedHeaderInputFfi,
     output:*mut CnmtExtendedMetadataSummaryFfi
 )->i32 {

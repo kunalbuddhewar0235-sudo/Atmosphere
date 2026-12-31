@@ -1,16 +1,22 @@
-//! Experimental Rust-only Android NativeActivity entry point.
+//! Rust-only Android NativeActivity entry point.
 //!
-//! This shell owns Activity lifecycle, the native window and the Vulkan
-//! instance/surface/device. Swapchain creation, UI, rendering and SAF remain
-//! separate integration stages.
+//! This shell owns Activity lifecycle, native input and Vulkan presentation.
+//! The current idle surface is deliberately non-interactive; the launcher,
+//! Android document picker and authenticated title selection remain separate
+//! integration stages and are not replaced by production diagnostic content.
 
 #[cfg(target_os = "android")]
-use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+use android_activity::{
+    input::{Axis, InputEvent, KeyAction, MotionAction},
+    AndroidApp, InputStatus, MainEvent, PollEvent,
+};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
-    active_title_session_handle, AndroidTitleSessionDrawBackend,
+    active_title_session_handle, apply_title_memory_pressure_sample,
+    reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
+    update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
@@ -24,19 +30,20 @@ use peanuts_graphics_core::guest_gpu_memory_map::{
 use peanuts_graphics_core::live_gpu_frame_coordinator::{
     FrameRetireOutcome, LiveTitleFrameCoordinator,
 };
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 use peanuts_graphics_core::maxwell_sm53_fadd::{
     lower_sm53_fadd_compute_program, MaxwellSm53FAddOptions,
 };
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
+use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::MaxwellBringupTriangleFixture;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
-    GuestBufferUploadSpec, MaxwellBringupTriangleFixture, NativeGpuBufferBinding,
-    StagedGraphicsDrawBatch, StagedGraphicsDraw, VulkanGraphicsDrawExecutor,
-    MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
+    GuestBufferUploadSpec, NativeGpuBufferBinding, StagedGraphicsDrawBatch,
+    StagedGraphicsDraw, VulkanGraphicsDrawExecutor, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::parallel_runtime_contracts::{
@@ -44,25 +51,237 @@ use peanuts_graphics_core::parallel_runtime_contracts::{
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::tegra_gpu_memory::{
-    GpuMemoryError, TegraGpuMemoryManager,
+    GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
-#[cfg(target_os = "android")]
-use std::time::Duration;
-#[cfg(target_os = "android")]
+use std::time::{Duration, Instant};
+use peanuts_graphics_core::guest_memory_budget::{
+    calculate_guest_memory_budget, split_guest_memory_backing_budget,
+    GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
+};
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(target_os = "android")]
-static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
+/// Present at the requested native 30/60 FPS cadence instead of rendering
+/// on every short Android event-poll wakeup (which could drive ~120 FPS).
+#[derive(Clone, Copy, Debug)]
+pub struct FramePacer {
+    target_fps: u32,
+    interval: Duration,
+    next_frame_at: Instant,
+}
 
-/// Version of the narrow C ABI used by Android packaging smoke checks.
-pub const ANDROID_SHELL_ABI_VERSION: u32 = 1;
+impl FramePacer {
+    pub fn new(target_fps: u32) -> Option<Self> {
+        if target_fps != 30 && target_fps != 60 {
+            return None;
+        }
+        Some(Self {
+            target_fps,
+            interval: Duration::from_nanos(1_000_000_000 / u64::from(target_fps)),
+            next_frame_at: Instant::now(),
+        })
+    }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn peanuts_android_shell_abi_version() -> u32 {
-    ANDROID_SHELL_ABI_VERSION
+    pub fn target_fps(&self) -> u32 {
+        self.target_fps
+    }
+
+    /// Switch only between native 30 and 60 FPS modes.
+    pub fn set_target_fps(&mut self, target_fps: u32) -> bool {
+        let Some(next) = Self::new(target_fps) else {
+            return false;
+        };
+        self.target_fps = next.target_fps;
+        self.interval = next.interval;
+        self.next_frame_at = Instant::now();
+        true
+    }
+
+    pub fn should_render(&self, now: Instant) -> bool {
+        now >= self.next_frame_at
+    }
+
+    /// Keep event/input polling responsive without allowing early render wakes.
+    pub fn wait_duration(&self, now: Instant, maximum_wait: Duration) -> Duration {
+        self.next_frame_at.saturating_duration_since(now).min(maximum_wait)
+    }
+
+    /// Advance one frame deadline. If rendering missed a deadline, skip the
+    /// missed slots rather than issuing a burst of catch-up frames.
+    pub fn frame_rendered(&mut self, now: Instant) {
+        let next = self.next_frame_at.checked_add(self.interval);
+        self.next_frame_at = match next {
+            Some(deadline) if deadline > now => deadline,
+            _ => now.checked_add(self.interval).unwrap_or(now),
+        };
+    }
+}
+
+impl Default for FramePacer {
+    fn default() -> Self {
+        // 60 is a fixed supported mode, so construction cannot fail.
+        Self {
+            target_fps: 60,
+            interval: Duration::from_nanos(16_666_666),
+            next_frame_at: Instant::now(),
+        }
+    }
+}
+
+const GUEST_GPU_MEMORY_HARD_CAP_BYTES: u64 = 1024 * 1024 * 1024;
+const MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const DEVICE_GUEST_PAGE_BYTES: u64 = 4096;
+
+/// Read MemTotal/MemAvailable from Linux procfs without JNI or platform FFI.
+fn meminfo_field_bytes(meminfo: &str, field_name: &str) -> Option<u64> {
+    let value = meminfo.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim() == field_name).then_some(value)
+    })?;
+    let mut fields = value.split_whitespace();
+    let kibibytes = fields.next()?.parse::<u64>().ok()?;
+    if fields.next()? != "kB" {
+        return None;
+    }
+    kibibytes.checked_mul(1024)
+}
+
+/// Parse the Linux memory sample used by both the live CPU backing limit
+/// and the native Adreno allocation budget. The Phone (3a)'s 8/12 GiB variants
+/// are not misclassified as Android low-RAM devices.
+pub fn guest_memory_sample_from_meminfo(meminfo: &str) -> Option<GuestMemoryBudgetSample> {
+    let total_memory_bytes = meminfo_field_bytes(meminfo, "MemTotal")?;
+    let available_memory_bytes = meminfo_field_bytes(meminfo, "MemAvailable")?;
+    Some(GuestMemoryBudgetSample {
+        total_memory_bytes,
+        available_memory_bytes,
+        memory_threshold_bytes: 0,
+        low_memory: false,
+        low_ram_device: total_memory_bytes < 4 * 1024 * 1024 * 1024,
+    })
+}
+
+/// Choose at most 1 GiB of native GPU backing from the GPU quarter of the
+/// aggregate guest-memory plan. CPU-side guest pages receive the other 3/4.
+pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
+    let sample = guest_memory_sample_from_meminfo(meminfo)?;
+    let plan = calculate_guest_memory_budget(sample);
+    if plan.status != GuestMemoryBudgetStatus::Ready.code() {
+        return None;
+    }
+    let (_, gpu_share) = split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
+    let candidate = gpu_share.min(GUEST_GPU_MEMORY_HARD_CAP_BYTES);
+    let aligned = candidate - (candidate % DEVICE_GUEST_PAGE_BYTES);
+    (aligned >= MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES).then_some(aligned)
 }
 
 #[cfg(target_os = "android")]
+fn current_guest_memory_sample() -> Option<GuestMemoryBudgetSample> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    guest_memory_sample_from_meminfo(&meminfo)
+}
+
+#[cfg(target_os = "android")]
+fn current_guest_gpu_budget() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    guest_gpu_budget_from_meminfo(&meminfo)
+}
+
+#[cfg(test)]
+mod device_memory_policy_tests {
+    use super::*;
+
+    const PHONE_3A_8_GIB_MEMINFO: &str = "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n";
+    const PHONE_3A_PRESSURE_MEMINFO: &str = "MemTotal: 8388608 kB\nMemAvailable: 3000000 kB\n";
+
+    #[test]
+    fn eight_gibibyte_phone_splits_four_gibibytes_between_cpu_and_gpu() {
+        let sample = guest_memory_sample_from_meminfo(PHONE_3A_8_GIB_MEMINFO).unwrap();
+        let plan = calculate_guest_memory_budget(sample);
+        let (cpu_share, gpu_share) = split_guest_memory_backing_budget(
+            plan.guest_memory_budget_bytes,
+        );
+        assert_eq!(cpu_share, 3 * 1024 * 1024 * 1024);
+        assert_eq!(gpu_share, 1024 * 1024 * 1024);
+        assert_eq!(guest_gpu_budget_from_meminfo(PHONE_3A_8_GIB_MEMINFO), Some(gpu_share));
+    }
+
+    #[test]
+    fn meminfo_parser_produces_the_same_sample_used_by_live_title_pressure_updates() {
+        let sample = guest_memory_sample_from_meminfo(PHONE_3A_8_GIB_MEMINFO).unwrap();
+        assert_eq!(sample.total_memory_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(sample.available_memory_bytes, 7_000_000 * 1024);
+        assert!(!sample.low_memory);
+        assert!(!sample.low_ram_device);
+    }
+
+    #[test]
+    fn gpu_budget_shrinks_with_available_host_memory() {
+        let budget = guest_gpu_budget_from_meminfo(PHONE_3A_PRESSURE_MEMINFO)
+            .expect("moderate host headroom");
+        assert!(budget < GUEST_GPU_MEMORY_HARD_CAP_BYTES);
+        assert!(budget >= MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES);
+        assert_eq!(budget % DEVICE_GUEST_PAGE_BYTES, 0);
+    }
+
+    #[test]
+    fn malformed_or_critical_meminfo_disables_new_gpu_backing() {
+        assert!(guest_gpu_budget_from_meminfo("MemTotal: invalid kB\n").is_none());
+        assert!(guest_gpu_budget_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 1800000 kB\n",
+        ).is_none());
+    }
+}
+
+#[cfg(test)]
+mod frame_pacer_tests {
+    use super::*;
+
+    #[test]
+    fn default_pacer_is_locked_to_sixty_fps() {
+        let pacer = FramePacer::default();
+        assert_eq!(pacer.target_fps(), 60);
+        assert!(pacer.should_render(Instant::now()));
+    }
+
+    #[test]
+    fn thirty_and_sixty_fps_are_supported_but_unlisted_rates_are_rejected() {
+        let mut pacer = FramePacer::default();
+        assert!(pacer.set_target_fps(30));
+        assert_eq!(pacer.target_fps(), 30);
+        assert!(!pacer.set_target_fps(90));
+        assert!(!pacer.set_target_fps(120));
+        assert_eq!(pacer.target_fps(), 30);
+        assert!(pacer.set_target_fps(60));
+        assert_eq!(pacer.target_fps(), 60);
+    }
+
+    #[test]
+    fn poll_waits_for_the_deadline_without_blocking_input_indefinitely() {
+        let pacer = FramePacer::default();
+        let now = Instant::now();
+        let maximum = Duration::from_millis(8);
+        let wait = pacer.wait_duration(now, maximum);
+        assert!(wait <= maximum);
+        assert!(pacer.wait_duration(now, Duration::ZERO).is_zero());
+    }
+
+    #[test]
+    fn missed_deadlines_are_skipped_instead_of_catching_up_in_a_burst() {
+        let mut pacer = FramePacer::default();
+        let start = Instant::now();
+        pacer.frame_rendered(start + Duration::from_millis(100));
+        assert!(!pacer.should_render(start + Duration::from_millis(100)));
+        assert!(pacer.should_render(start + Duration::from_millis(117)));
+    }
+}
+
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
+static GPU_MEMORY_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
+static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<(), String> {
     let manager = gpu
         .create_tegra_gpu_memory_manager(
@@ -119,7 +338,7 @@ fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<()
     operation
 }
 
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 fn smoke_test_sm53_fadd_batched_compute(
     gpu: &VulkanAndroidDevice,
 ) -> Result<peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53DispatchSummary, String> {
@@ -185,6 +404,22 @@ struct GuestGpuUploadCache {
 
 #[cfg(target_os = "android")]
 impl GuestGpuUploadCache {
+    fn release_unpublished_allocation(
+        &mut self,
+        manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        allocation: GpuAllocationIdentity,
+    ) -> Option<String> {
+        match manager.release(allocation) {
+            Ok(()) | Err(GpuMemoryError::StaleAllocation) => None,
+            Err(error) => {
+                // upload_or_reuse reserves retirement capacity before allocation,
+                // so failed rollback remains tracked without another allocation.
+                self.retired.push(allocation);
+                Some(format!("deferred native GPU allocation release failed: {error:?}"))
+            }
+        }
+    }
+
     fn upload_or_reuse(
         &mut self,
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
@@ -219,13 +454,22 @@ impl GuestGpuUploadCache {
             return Ok(existing);
         }
 
+        // Reserve replacement/eviction retirement metadata before creating
+        // any new Vulkan backing. No allocator failure may strand an unpublished
+        // native buffer after the backend has allocated it.
+        self.retired.try_reserve(2)
+            .map_err(|_| "guest GPU buffer retirement metadata allocation failed".to_owned())?;
+
         // Build a replacement off to the side. It is not published in the
         // revision cache until the entire upload and native-range validation pass.
         let allocation = manager.allocate(byte_len, 16, ResourceAccess::ReadOnly)
             .map_err(|error| format!("native guest buffer allocation failed: {error:?}"))?;
         if let Err(error) = manager.write_cpu(allocation, 0, bytes) {
-            let _ = manager.release(allocation);
-            return Err(format!("native guest buffer upload failed: {error:?}"));
+            let cleanup = self.release_unpublished_allocation(manager, allocation);
+            return Err(match cleanup {
+                Some(cleanup) => format!("native guest buffer upload failed: {error:?}; {cleanup}"),
+                None => format!("native guest buffer upload failed: {error:?}"),
+            });
         }
         let resolved = match manager.resolve_native_gpu_address(
             allocation.gpu_virtual_address,
@@ -234,8 +478,11 @@ impl GuestGpuUploadCache {
         ) {
             Ok(resolved) => resolved,
             Err(error) => {
-                let _ = manager.release(allocation);
-                return Err(format!("new native guest buffer validation failed: {error:?}"));
+                let cleanup = self.release_unpublished_allocation(manager, allocation);
+                return Err(match cleanup {
+                    Some(cleanup) => format!("new native guest buffer validation failed: {error:?}; {cleanup}"),
+                    None => format!("new native guest buffer validation failed: {error:?}"),
+                });
             }
         };
         if resolved.allocation != allocation
@@ -245,11 +492,24 @@ impl GuestGpuUploadCache {
             || resolved.native_handle == 0
             || resolved.native_byte_len < byte_len
         {
-            let _ = manager.release(allocation);
-            return Err("new native guest buffer does not cover the exact guest upload".to_owned());
+            let cleanup = self.release_unpublished_allocation(manager, allocation);
+            return Err(match cleanup {
+                Some(cleanup) => format!("new native guest buffer does not cover the exact guest upload; {cleanup}"),
+                None => "new native guest buffer does not cover the exact guest upload".to_owned(),
+            });
         }
 
-        if let Some(previous) = self.revisions.insert(key, content_revision, allocation) {
+        let previous = match self.revisions.try_insert(key, content_revision, allocation) {
+            Ok(previous) => previous,
+            Err((error, rejected)) => {
+                let cleanup = self.release_unpublished_allocation(manager, rejected);
+                return Err(match cleanup {
+                    Some(cleanup) => format!("guest GPU cache metadata allocation failed: {error:?}; {cleanup}"),
+                    None => format!("guest GPU cache metadata allocation failed: {error:?}"),
+                });
+            }
+        };
+        if let Some(previous) = previous {
             self.retired.push(previous);
         }
         if self.revisions.len() > MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES {
@@ -260,8 +520,13 @@ impl GuestGpuUploadCache {
         Ok(allocation)
     }
 
-    fn retire_other_sessions(&mut self, session_handle: u64) {
-        self.retired.extend(self.revisions.remove_other_sessions(session_handle));
+    fn retire_other_sessions(&mut self, session_handle: u64) -> Result<(), String> {
+        self.retired.try_reserve(self.revisions.len())
+            .map_err(|_| "guest GPU retirement metadata allocation failed".to_owned())?;
+        let stale = self.revisions.try_remove_other_sessions(session_handle)
+            .map_err(|error| format!("guest GPU session-cache retirement failed: {error:?}"))?;
+        self.retired.extend(stale);
+        Ok(())
     }
 
     fn collect_retired(
@@ -269,16 +534,23 @@ impl GuestGpuUploadCache {
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
     ) {
         let retired = core::mem::take(&mut self.retired);
+        let mut retained = Vec::new();
+        if retained.try_reserve_exact(retired.len()).is_err() {
+            self.retired = retired;
+            eprintln!("Peanuts deferred native GPU retirement kept queued: metadata allocation failed");
+            return;
+        }
         for allocation in retired {
             match manager.release(allocation) {
                 Ok(()) | Err(GpuMemoryError::StaleAllocation) => {}
-                Err(GpuMemoryError::AllocationInUse) => self.retired.push(allocation),
+                Err(GpuMemoryError::AllocationInUse) => retained.push(allocation),
                 Err(error) => {
                     eprintln!("Peanuts deferred native GPU buffer release failed: {error:?}");
-                    self.retired.push(allocation);
+                    retained.push(allocation);
                 }
             }
         }
+        self.retired = retained;
     }
 }
 
@@ -345,14 +617,23 @@ fn native_bindings_for_batch(
     session_handle: u64,
     batch: &StagedGraphicsDrawBatch,
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
+    let required_bindings = batch.draws.iter().try_fold(0usize, |count, draw| {
+        count
+            .checked_add(draw.plan.vertex_uploads.len())?
+            .checked_add(usize::from(draw.plan.index_upload.is_some()))?
+            .checked_add(draw.plan.constant_buffer_uploads.len())
+    }).ok_or_else(|| "native GPU binding count overflow".to_owned())?;
     let mut bindings = Vec::new();
-    bindings.try_reserve(batch.draws.len().saturating_mul(2))
+    bindings.try_reserve_exact(required_bindings)
         .map_err(|_| "native GPU binding list allocation failed".to_owned())?;
     for draw in &batch.draws {
         for spec in &draw.plan.vertex_uploads {
             append_native_binding(manager, cache, session_handle, batch, draw, spec, &mut bindings)?;
         }
         if let Some(spec) = draw.plan.index_upload.as_ref() {
+            append_native_binding(manager, cache, session_handle, batch, draw, spec, &mut bindings)?;
+        }
+        for spec in &draw.plan.constant_buffer_uploads {
             append_native_binding(manager, cache, session_handle, batch, draw, spec, &mut bindings)?;
         }
     }
@@ -383,7 +664,7 @@ fn prepare_native_gpu_submission(
         }
     }
 
-    active.guest_buffer_upload_cache.retire_other_sessions(session_handle);
+    active.guest_buffer_upload_cache.retire_other_sessions(session_handle)?;
     if batch.draws.is_empty() {
         active.guest_buffer_upload_cache.collect_retired(manager);
         return Ok(Vec::new());
@@ -395,9 +676,10 @@ fn prepare_native_gpu_submission(
         return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
     }
     if active.pending_gpu_memory_submission_serial.is_none() {
-        let mut resource_ids: Vec<u64> = bindings.iter()
-            .map(|binding| binding.allocation.resource_id)
-            .collect();
+        let mut resource_ids = Vec::new();
+        resource_ids.try_reserve_exact(bindings.len())
+            .map_err(|_| "GPU resource-ID list allocation failed".to_owned())?;
+        resource_ids.extend(bindings.iter().map(|binding| binding.allocation.resource_id));
         resource_ids.sort_unstable();
         resource_ids.dedup();
         let serial = active.next_gpu_memory_submission_serial;
@@ -430,17 +712,27 @@ fn settle_native_gpu_submission(
     if !submitted && retry_unsubmitted {
         return;
     }
+    let pending_session_handle = active.pending_gpu_memory_session_handle;
     let Some(serial) = active.pending_gpu_memory_submission_serial.take() else {
         active.pending_gpu_memory_session_handle = None;
         return;
     };
-    active.pending_gpu_memory_session_handle = None;
     let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
         eprintln!("Native GPU manager disappeared with a prepared submission {serial}");
-        active.in_flight_gpu_memory_submission_serial = Some(serial);
+        if submitted {
+            active.pending_gpu_memory_session_handle = None;
+            active.in_flight_gpu_memory_submission_serial = Some(serial);
+        } else {
+            // This serial was prepared but never submitted. Keep it in the
+            // pending slot so reconciliation/teardown retries cancellation;
+            // it must never be mistaken for committed in-flight GPU work.
+            active.pending_gpu_memory_submission_serial = Some(serial);
+            active.pending_gpu_memory_session_handle = pending_session_handle;
+        }
         return;
     };
     if submitted {
+        active.pending_gpu_memory_session_handle = None;
         match manager.commit_submission(serial) {
             Ok(()) => {
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
@@ -451,9 +743,17 @@ fn settle_native_gpu_submission(
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
             }
         }
-    } else if let Err(error) = manager.cancel_submission(serial) {
-        eprintln!("Unsubmitted native GPU submission {serial} cancellation failed: {error:?}");
-        active.in_flight_gpu_memory_submission_serial = Some(serial);
+    } else {
+        match manager.cancel_submission(serial) {
+            Ok(_) => {
+                active.pending_gpu_memory_session_handle = None;
+            }
+            Err(error) => {
+                eprintln!("Unsubmitted native GPU submission {serial} cancellation failed: {error:?}");
+                active.pending_gpu_memory_submission_serial = Some(serial);
+                active.pending_gpu_memory_session_handle = pending_session_handle;
+            }
+        }
     }
 }
 
@@ -482,8 +782,51 @@ fn reconcile_guest_gpu_cache_session(
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-        active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0));
+        if let Err(error) = active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0)) {
+            eprintln!("Peanuts could not retire stale guest GPU session buffers: {error}");
+        }
         active.guest_buffer_upload_cache.collect_retired(manager);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn retire_native_gpu_memory_submission<B: GpuMemoryBackend>(
+    manager: &TegraGpuMemoryManager<B>,
+    serial: u64,
+) -> Result<(), GpuMemoryError<B::Error>> {
+    // Queue acceptance can precede a transient host-side commit failure. The
+    // resources stayed pinned from prepare_submission, so after the Vulkan
+    // fence signals it is safe to retry commit immediately before completion.
+    match manager.commit_submission(serial) {
+        Ok(()) | Err(GpuMemoryError::SubmissionAlreadyCommitted) => {}
+        Err(error) => return Err(error),
+    }
+    manager.complete_submission(serial).map(|_| ())
+}
+
+#[cfg(target_os = "android")]
+fn try_retire_native_gpu_memory_submission(active: &mut ActiveVulkanWindow, phase: &str) {
+    let Some(serial) = active.in_flight_gpu_memory_submission_serial else {
+        return;
+    };
+    // Re-confirm the actual Vulkan fence here. This remains safe when the
+    // frame coordinator already retired its guest-side record but the memory
+    // manager previously failed to release its independent resource pins.
+    if let Err(error) = active._gpu.wait_for_in_flight_frame() {
+        eprintln!(
+            "Native GPU submission {serial} {phase} fence is not yet confirmed: {error:?}"
+        );
+        return;
+    }
+    active.in_flight_gpu_memory_submission_serial = None;
+    let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
+        eprintln!("Native GPU manager disappeared while retiring submission {serial}");
+        active.in_flight_gpu_memory_submission_serial = Some(serial);
+        return;
+    };
+    if let Err(error) = retire_native_gpu_memory_submission(manager, serial) {
+        eprintln!("Native GPU submission {serial} {phase} retirement failed: {error:?}");
+        active.in_flight_gpu_memory_submission_serial = Some(serial);
     }
 }
 
@@ -496,24 +839,7 @@ fn retire_active_frame(
         || active._gpu.wait_for_in_flight_frame(),
         backend,
     );
-    if matches!(
-        &outcome,
-        FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. }
-    ) {
-        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} fence retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
-                    }
-                }
-            } else {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
-            }
-        }
-    }
+    try_retire_native_gpu_memory_submission(active, "frame");
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
@@ -529,30 +855,22 @@ fn finish_active_frame(
         || active._gpu.wait_for_in_flight_frame(),
         backend,
     );
-    if matches!(
-        &outcome,
-        FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. }
-    ) {
-        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} shutdown retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
-                    }
-                }
-            } else {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
-            }
-        }
-    }
-    if let Some(serial) = active.pending_gpu_memory_submission_serial.take() {
-        active.pending_gpu_memory_session_handle = None;
+    try_retire_native_gpu_memory_submission(active, "shutdown");
+    if let Some(serial) = active.pending_gpu_memory_submission_serial {
         if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-            if let Err(error) = manager.cancel_submission(serial) {
-                eprintln!("Queued native GPU submission {serial} shutdown cancellation failed: {error:?}");
+            match manager.cancel_submission(serial) {
+                Ok(_) => {
+                    active.pending_gpu_memory_submission_serial = None;
+                    active.pending_gpu_memory_session_handle = None;
+                }
+                Err(error) => {
+                    // Keep the prepared serial visible to the session
+                    // reconciler; never drop the only cancellation retry handle.
+                    eprintln!("Queued native GPU submission {serial} shutdown cancellation failed: {error:?}");
+                }
             }
+        } else {
+            eprintln!("Native GPU manager disappeared before queued submission {serial} was cancelled");
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
@@ -587,7 +905,7 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
             error,
         } => {
             eprintln!(
-                "Peanuts Vulkan fence wait failed for session {session_handle} ({submission_count} submissions cancelled without advancing syncpoints): {error}"
+                "Peanuts Vulkan fence wait failed for session {session_handle} ({submission_count} submissions retained and still pinned; guest syncpoints remain unadvanced): {error}"
             );
         }
         FrameRetireOutcome::BackendError {
@@ -598,6 +916,116 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
                 "Peanuts live draw retirement backend error for session {session_handle}: {error}"
             );
         }
+        FrameRetireOutcome::CancellationError {
+            session_handle,
+            submission_count,
+            error,
+        } => {
+            eprintln!(
+                "Peanuts live draw cancellation failed for session {session_handle} ({submission_count} submissions retained for retry): {error}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn handle_android_input_event(
+    input: &InputEvent<'_>,
+    session_handle: Option<u64>,
+    surface_width: u32,
+    surface_height: u32,
+) -> InputStatus {
+    let Some(session_handle) = session_handle else {
+        return InputStatus::Unhandled;
+    };
+
+    match input {
+        InputEvent::KeyEvent(key) => {
+            let pressed = match key.action() {
+                KeyAction::Down => true,
+                KeyAction::Up => false,
+                _ => return InputStatus::Unhandled,
+            };
+            match update_title_hid_key(
+                session_handle,
+                key.device_id(),
+                u32::from(key.key_code()) as i32,
+                pressed,
+            ) {
+                Ok(true) => InputStatus::Handled,
+                Ok(false) | Err(_) => InputStatus::Unhandled,
+            }
+        }
+        InputEvent::MotionEvent(motion) if motion.source().is_joystick_class() => {
+            let Some(pointer) = motion.pointers().next() else {
+                return InputStatus::Unhandled;
+            };
+            match update_title_hid_axes(
+                session_handle,
+                motion.device_id(),
+                pointer.axis_value(Axis::X),
+                pointer.axis_value(Axis::Y),
+                pointer.axis_value(Axis::Z),
+                pointer.axis_value(Axis::Rz),
+                pointer.axis_value(Axis::Ltrigger),
+                pointer.axis_value(Axis::Rtrigger),
+            ) {
+                Ok(()) => InputStatus::Handled,
+                Err(_) => InputStatus::Unhandled,
+            }
+        }
+        InputEvent::MotionEvent(motion) if motion.source().is_pointer_class() => {
+            match motion.action() {
+                MotionAction::Cancel => {
+                    if clear_title_hid_touches(session_handle).is_ok() {
+                        InputStatus::Handled
+                    } else {
+                        InputStatus::Unhandled
+                    }
+                }
+                MotionAction::Down
+                | MotionAction::PointerDown
+                | MotionAction::Move
+                | MotionAction::Up
+                | MotionAction::PointerUp => {
+                    let pointer_count = motion.pointer_count();
+                    if pointer_count == 0 || surface_width == 0 || surface_height == 0 {
+                        return InputStatus::Unhandled;
+                    }
+                    let lifted_pointer = match motion.action() {
+                        MotionAction::Up | MotionAction::PointerUp => {
+                            let index = motion.pointer_index();
+                            if index >= pointer_count {
+                                return InputStatus::Unhandled;
+                            }
+                            Some(index)
+                        }
+                        _ => None,
+                    };
+
+                    for pointer in motion.pointers() {
+                        let Ok(pointer_id) = u32::try_from(pointer.pointer_id()) else {
+                            return InputStatus::Unhandled;
+                        };
+                        let active = lifted_pointer != Some(pointer.pointer_index());
+                        if update_title_hid_touch(
+                            session_handle,
+                            pointer_id,
+                            pointer.x(),
+                            pointer.y(),
+                            surface_width,
+                            surface_height,
+                            active,
+                        ).is_err() {
+                            return InputStatus::Unhandled;
+                        }
+                    }
+                    InputStatus::Handled
+                }
+                _ => InputStatus::Unhandled,
+            }
+        }
+        _ => InputStatus::Unhandled,
     }
 }
 
@@ -618,13 +1046,27 @@ fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>)
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
+    // Android only buffers X/Y axes by default. Opt into the conventional
+    // right-stick and trigger axes used by game controllers.
+    app.enable_motion_axis(Axis::Z);
+    app.enable_motion_axis(Axis::Rz);
+    app.enable_motion_axis(Axis::Ltrigger);
+    app.enable_motion_axis(Axis::Rtrigger);
+
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
+    let mut frame_pacer = FramePacer::default();
+    let mut last_memory_policy_update: Option<Instant> = None;
+    let memory_policy_interval = Duration::from_secs(5);
 
     while !destroy_requested {
-        app.poll_events(Some(Duration::from_millis(8)), |event| {
+        let event_wait = frame_pacer.wait_duration(
+            Instant::now(),
+            Duration::from_millis(8),
+        );
+        app.poll_events(Some(event_wait), |event| {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     shutdown_active_window(&mut active_vulkan_window);
@@ -633,28 +1075,43 @@ pub fn android_main(app: AndroidApp) {
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
                         match unsafe { VulkanAndroidDevice::create(window.ptr().cast()) } {
                             Ok(mut gpu) => {
-                                // The production guest draw path owns native vertex/index
-                                // VkBuffers here. Its 1 GiB budget is bounded and populated lazily.
-                                let guest_gpu_budget = 1024u64 * 1024 * 1024;
-                                if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
-                                    0x4000_0000,
-                                    4096,
-                                    guest_gpu_budget / 4096,
-                                    guest_gpu_budget,
-                                ) {
-                                    eprintln!("Peanuts native guest GPU memory manager unavailable: {error:?}");
+                                // Adreno shares the phone's system RAM. Derive the
+                                // native GPU backing cap from current host headroom instead
+                                // of committing a fixed 1 GiB allowance on every launch.
+                                match current_guest_gpu_budget() {
+                                    Some(guest_gpu_budget) => {
+                                        eprintln!(
+                                            "Peanuts native GPU backing budget: {} MiB",
+                                            guest_gpu_budget / (1024 * 1024),
+                                        );
+                                        if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
+                                            0x4000_0000,
+                                            4096,
+                                            guest_gpu_budget / 4096,
+                                            guest_gpu_budget,
+                                        ) {
+                                            eprintln!("Peanuts native guest GPU memory manager unavailable: {error:?}");
+                                        }
+                                    }
+                                    None => {
+                                        eprintln!(
+                                            "Peanuts native guest GPU allocations disabled: insufficient or invalid Android memory headroom"
+                                        );
+                                    }
                                 }
-                                match smoke_test_tegra_gpu_memory_ownership(&gpu) {
-                                    Ok(()) => eprintln!(
-                                        "Peanuts Rust Tegra GPU backing/VA lifecycle smoke passed"
-                                    ),
-                                    Err(error) => eprintln!(
-                                        "Peanuts Rust Tegra GPU backing/VA lifecycle smoke failed: {error}"
-                                    ),
+                                // These expensive Vulkan ownership/compute checks
+                                // are opt-in diagnostics, never part of a normal
+                                // game startup or Activity resume.
+                                #[cfg(feature = "bringup-diagnostics")]
+                                if !GPU_MEMORY_DIAGNOSTIC_RAN.swap(true, Ordering::AcqRel) {
+                                    if let Err(error) = smoke_test_tegra_gpu_memory_ownership(&gpu) {
+                                        eprintln!(
+                                            "Peanuts Rust Tegra GPU backing/VA lifecycle smoke failed: {error}"
+                                        );
+                                        GPU_MEMORY_DIAGNOSTIC_RAN.store(false, Ordering::Release);
+                                    }
                                 }
-                                // This is a bring-up diagnostic, not a per-resume
-                                // benchmark. Run it once after the first Vulkan device
-                                // bootstrap and permit a retry only when it fails.
+                                #[cfg(feature = "bringup-diagnostics")]
                                 if !SM53_BATCH_DIAGNOSTIC_RAN.swap(true, Ordering::AcqRel) {
                                     if let Err(error) = smoke_test_sm53_fadd_batched_compute(&gpu)
                                         .map(|summary| {
@@ -692,15 +1149,24 @@ pub fn android_main(app: AndroidApp) {
                                     }
                                 }
                                 let graphics_limits = gpu.graphics_device_limits();
-                                let bringup_batch = match MaxwellBringupTriangleFixture::new()
-                                    .decode_and_stage(&graphics_limits)
-                                {
-                                    Ok(batch) => Some(batch),
-                                    Err(error) => {
-                                        eprintln!("Peanuts Maxwell bring-up draw decode failed: {error}");
-                                        None
+                                #[cfg(feature = "bringup-diagnostics")]
+                                let bringup_batch = {
+                                    let result = MaxwellBringupTriangleFixture::try_new()
+                                        .map_err(|error| format!("{error:?}"))
+                                        .and_then(|fixture| {
+                                            fixture.decode_and_stage(&graphics_limits)
+                                                .map_err(|error| error.to_string())
+                                        });
+                                    match result {
+                                        Ok(batch) => Some(batch),
+                                        Err(error) => {
+                                            eprintln!("Peanuts optional Maxwell diagnostic fixture unavailable: {error}");
+                                            None
+                                        }
                                     }
                                 };
+                                #[cfg(not(feature = "bringup-diagnostics"))]
+                                let bringup_batch: Option<StagedGraphicsDrawBatch> = None;
                                 let initial_upload = bringup_batch
                                     .as_ref()
                                     .map_or(4096, |batch| batch.staging_bytes.len() as u64);
@@ -733,6 +1199,11 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                    // Release held controller/touch state so a suspended
+                    // activity cannot leave buttons stuck in the guest.
+                    if let Some(session) = active_title_session_handle() {
+                        let _ = reset_title_hid_input(session);
+                    }
                     // Retire/cancel pending live submissions and destroy
                     // swapchain/surface/device before the Activity releases the window.
                     shutdown_active_window(&mut active_vulkan_window);
@@ -769,14 +1240,35 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
+                    let input_session = active_title_session_handle();
+                    let (touch_width, touch_height) = app.native_window().map_or(
+                        (0, 0),
+                        |window| (
+                            window.width().max(0) as u32,
+                            window.height().max(0) as u32,
+                        ),
+                    );
                     if let Ok(mut input_events) = app.input_events_iter() {
-                        while input_events.next(|_input| {
+                        while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
-                            InputStatus::Unhandled
+                            handle_android_input_event(
+                                input,
+                                input_session,
+                                touch_width,
+                                touch_height,
+                            )
                         }) {}
                     }
                 }
+                PollEvent::Main(MainEvent::LostFocus | MainEvent::Pause | MainEvent::Stop) => {
+                    if let Some(session) = active_title_session_handle() {
+                        let _ = reset_title_hid_input(session);
+                    }
+                }
                 PollEvent::Main(MainEvent::Destroy) => {
+                    if let Some(session) = active_title_session_handle() {
+                        let _ = reset_title_hid_input(session);
+                    }
                     shutdown_active_window(&mut active_vulkan_window);
                     destroy_requested = true;
                 }
@@ -785,13 +1277,54 @@ pub fn android_main(app: AndroidApp) {
             }
         });
 
-        // FIFO presentation remains controlled by the Android surface; the
-        // short event-pump wait is only input/lifecycle responsiveness, not a
-        // guest FPS override. When an authenticated title session queues
-        // Maxwell draws, they execute through the tracked Vulkan path and
-        // advance nvdrv syncpoints only after vkWaitForFences succeeds. When
-        // idle, draws the bootstrap Maxwell-decoded indexed triangle (or clear
-        // fallback) without touching any title syncpoints.
+        if destroy_requested {
+            break;
+        }
+
+        // Refresh the process-owned guest backing ceiling after memory pressure
+        // samples. Trimming the small recycle cache is serialized with guest
+        // execution; already committed or GPU-pinned pages are never evicted.
+        let now = Instant::now();
+        let memory_policy_due = last_memory_policy_update.is_none_or(|previous| {
+            now.saturating_duration_since(previous) >= memory_policy_interval
+        });
+        if memory_policy_due {
+            if let (Some(session_handle), Some(sample)) = (
+                active_title_session_handle(),
+                current_guest_memory_sample(),
+            ) {
+                match apply_title_memory_pressure_sample(session_handle, sample) {
+                    Ok((status, released, previous, requested, applied, committed)) => {
+                        if status != GuestMemoryBudgetStatus::Ready.code()
+                            || previous != applied
+                            || released != 0
+                        {
+                            eprintln!(
+                                "Peanuts guest memory pressure update: status={status}, released={} KiB, backing={} -> {} KiB, requested={} KiB, committed={} KiB",
+                                released / 1024,
+                                previous / 1024,
+                                applied / 1024,
+                                requested / 1024,
+                                committed / 1024,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Peanuts guest memory pressure update failed: {error}");
+                    }
+                }
+            }
+            last_memory_policy_update = Some(now);
+        }
+
+        if !frame_pacer.should_render(Instant::now()) {
+            continue;
+        }
+
+        // Android event polling remains responsive, but rendering is paced at
+        // 60 FPS by default (or 30 FPS when the title policy selects it). On
+        // the 120 Hz Phone (3a) display, 60 FPS uses every second refresh and
+        // avoids the previous ~120 FPS render loop while preserving FIFO vsync.
         if let Some(active) = active_vulkan_window.as_mut() {
             if active._gpu.swapchain_info().is_some() {
                 let clear = [0.012, 0.020, 0.035, 1.0];
@@ -932,6 +1465,7 @@ pub fn android_main(app: AndroidApp) {
                 }
             }
         }
+        frame_pacer.frame_rendered(Instant::now());
     }
 
     shutdown_active_window(&mut active_vulkan_window);
@@ -942,12 +1476,3 @@ pub fn android_main(app: AndroidApp) {
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shell_abi_version_is_stable() {
-        assert_eq!(peanuts_android_shell_abi_version(), 1);
-    }
-}

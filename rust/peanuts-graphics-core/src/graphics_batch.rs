@@ -94,6 +94,30 @@ pub const BATCH_BAD_PACKET_COUNT: i32 = -5;
 pub const BATCH_TRUNCATED_TABLE: i32 = -6;
 pub const BATCH_BAD_PACKET: i32 = -7;
 pub const BATCH_BAD_PAYLOAD_RANGE: i32 = -8;
+pub const BATCH_OVERLAPPING_ARGUMENTS: i32 = -9;
+
+fn ranges_overlap(lhs_start: usize, lhs_size: usize, rhs_start: usize, rhs_size: usize) -> bool {
+    let (Some(lhs_end), Some(rhs_end)) = (
+        lhs_start.checked_add(lhs_size),
+        rhs_start.checked_add(rhs_size),
+    ) else {
+        return true;
+    };
+    lhs_start < rhs_end && rhs_start < lhs_end
+}
+
+fn input_output_overlap(
+    data: *const u8,
+    data_bytes: usize,
+    output: *mut GraphicsBatchValidation,
+) -> bool {
+    ranges_overlap(
+        data as usize,
+        data_bytes,
+        output as usize,
+        mem::size_of::<GraphicsBatchValidation>(),
+    )
+}
 
 /// Validates a complete batch without interpreting payload contents.
 pub fn validate_graphics_batch(bytes: &[u8]) -> Result<GraphicsBatchValidation, i32> {
@@ -161,10 +185,13 @@ pub fn validate_graphics_batch(bytes: &[u8]) -> Result<GraphicsBatchValidation, 
     })
 }
 
-/// C ABI: validates one contiguous frame batch. The caller owns the memory for
-/// the duration of the call; the function never retains the pointer.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_graphics_validate_command_batch(
+/// Validates one contiguous frame batch. The caller owns the memory for the
+/// duration of the call; the function never retains the pointer.
+///
+/// # Safety
+/// `data` must be readable for `data_bytes` bytes and `output` writable for one
+/// `GraphicsBatchValidation`. The regions must not overlap.
+pub unsafe fn peanuts_graphics_validate_command_batch(
     data: *const u8,
     data_bytes: usize,
     output: *mut GraphicsBatchValidation,
@@ -172,10 +199,14 @@ pub unsafe extern "C" fn peanuts_graphics_validate_command_batch(
     if output.is_null() {
         return BATCH_NULL_ARGUMENT;
     }
-    unsafe { ptr::write_unaligned(output, GraphicsBatchValidation::default()) };
     if data.is_null() {
+        unsafe { ptr::write_unaligned(output, GraphicsBatchValidation::default()) };
         return BATCH_NULL_ARGUMENT;
     }
+    if input_output_overlap(data, data_bytes, output) {
+        return BATCH_OVERLAPPING_ARGUMENTS;
+    }
+    unsafe { ptr::write_unaligned(output, GraphicsBatchValidation::default()) };
     if data_bytes < GRAPHICS_BATCH_HEADER_BYTES {
         return BATCH_SHORT_HEADER;
     }
@@ -426,8 +457,7 @@ pub fn validate_graphics_submission_batch(bytes: &[u8]) -> Result<GraphicsBatchV
 ///
 /// # Safety
 /// Input and output must be valid for their declared ranges and must not overlap.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_graphics_validate_submission_batch(
+pub unsafe fn peanuts_graphics_validate_submission_batch(
     data: *const u8,
     data_bytes: usize,
     output: *mut GraphicsBatchValidation,
@@ -435,10 +465,14 @@ pub unsafe extern "C" fn peanuts_graphics_validate_submission_batch(
     if output.is_null() {
         return BATCH_NULL_ARGUMENT;
     }
-    unsafe { ptr::write_unaligned(output, GraphicsBatchValidation::default()) };
     if data.is_null() {
+        unsafe { ptr::write_unaligned(output, GraphicsBatchValidation::default()) };
         return BATCH_NULL_ARGUMENT;
     }
+    if input_output_overlap(data, data_bytes, output) {
+        return BATCH_OVERLAPPING_ARGUMENTS;
+    }
+    unsafe { ptr::write_unaligned(output, GraphicsBatchValidation::default()) };
     if data_bytes < GRAPHICS_BATCH_HEADER_BYTES {
         return BATCH_SHORT_HEADER;
     }
@@ -475,6 +509,15 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn input_output_ranges_reject_overlap_and_accept_adjacent_regions() {
+        assert!(super::ranges_overlap(100, 24, 120, 8));
+        assert!(super::ranges_overlap(120, 8, 100, 24));
+        assert!(!super::ranges_overlap(100, 20, 120, 8));
+        assert!(!super::ranges_overlap(120, 8, 100, 20));
+        assert!(super::ranges_overlap(usize::MAX - 2, 8, 0, 1));
+    }
+
     use super::*;
 
     fn batch(packet_count: u32, total_bytes: u32) -> Vec<u8> {

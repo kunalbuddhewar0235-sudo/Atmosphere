@@ -162,18 +162,15 @@ pub fn map_vertex_format(raw: u8, numeric: u8, swap_red_blue: bool) -> BackendVe
     }
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_maxwell_map_topology(raw: u8) -> u32 {
+pub fn peanuts_maxwell_map_topology(raw: u8) -> u32 {
     map_topology(raw) as u32
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_maxwell_component_byte_width(raw: u8) -> u8 {
+pub fn peanuts_maxwell_component_byte_width(raw: u8) -> u8 {
     component_byte_width(raw)
 }
 
-#[no_mangle]
-pub extern "C" fn peanuts_maxwell_map_vertex_format(
+pub fn peanuts_maxwell_map_vertex_format(
     raw: u8,
     numeric: u8,
     swap_red_blue: u8,
