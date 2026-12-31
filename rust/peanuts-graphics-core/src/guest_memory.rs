@@ -3100,8 +3100,8 @@ mod tests {
     #[test]
     fn snapshot_page_copy_reports_allocation_failure_without_losing_source() {
         let source = Box::new([0x5au8; PAGE_SIZE]);
-        let result = try_clone_backing_page_with(&source, |_layout| core::ptr::null_mut());
-        assert_eq!(result, Err(MemoryError::AllocationFailure));
+        let result = try_clone_backing_page_with(&source, None, |_layout| core::ptr::null_mut());
+        assert!(matches!(result, Err(MemoryError::AllocationFailure)));
         assert_eq!(source[0], 0x5a);
         assert_eq!(source[PAGE_SIZE - 1], 0x5a);
     }
