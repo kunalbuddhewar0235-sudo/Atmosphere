@@ -3079,6 +3079,7 @@ mod tests {
         assert_eq!(memory.trim_cached_backing_pages(), PAGE_SIZE as u64);
         assert_eq!(memory.resident_backing_bytes(), 0);
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+        assert_eq!(memory.set_backing_budget_limit(0), (PAGE_SIZE as u64 * 2, 0, 0));
         assert_eq!(
             memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x33])),
             Err(MemoryError::BackingBudgetExceeded),
