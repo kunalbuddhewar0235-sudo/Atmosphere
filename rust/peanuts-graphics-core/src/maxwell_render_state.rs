@@ -668,12 +668,12 @@ mod tests {
         assert_eq!(core::mem::size_of::<RawViewportClipState>(), 32);
         assert_eq!(core::mem::size_of::<RawWindowClipState>(), 16);
         assert_eq!(core::mem::size_of::<RawScissorState>(), 24);
-        assert_eq!(core::mem::size_of::<MaxwellRenderStateSnapshot>(), 2660);
+        assert_eq!(core::mem::size_of::<MaxwellRenderStateSnapshot>(), 2708);
         assert_eq!(core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets), 4);
-        assert_eq!(core::mem::size_of::<MaxwellRenderStateCaptureState>(), 21288);
+        assert_eq!(core::mem::size_of::<MaxwellRenderStateCaptureState>(), 21672);
         assert_eq!(
             core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count),
-            21_280
+            21_664
         );
         assert!(abi_self_check());
     }
