@@ -35,10 +35,6 @@ impl<'a> ProcessNvDrvMemoryApi<'a> {
         self.process.address_space().ok_or(NvDrvError::AddressSpace)
     }
 
-    fn memory_mut(&mut self) -> Result<&mut GuestMemory, NvDrvError> {
-        self.process.address_space_mut().ok_or(NvDrvError::AddressSpace)
-    }
-
     fn map_error(error: GuestGpuMemoryMapError) -> NvDrvError {
         match error {
             GuestGpuMemoryMapError::InvalidArgument => NvDrvError::InvalidArgument,
