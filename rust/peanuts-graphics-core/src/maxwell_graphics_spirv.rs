@@ -675,6 +675,26 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     });
 
     let mut b = Gm20bSpirvBuilder::new(needs_glsl)?;
+
+    // TLD.B handles are statically known in this first shader subset. Sort TIC
+    // indices so SPIR-V descriptor bindings are deterministic across hosts.
+    let mut texture_indices = BTreeSet::new();
+    for op in &ir.ops {
+        if let Gm20bGraphicsOp::TextureFetch2DLevelZero { texture_index, .. } = op {
+            texture_indices.insert(*texture_index);
+        }
+    }
+    if texture_indices.len() > 32 {
+        return Err(SpirvEmitError::UnsupportedOperation);
+    }
+    let texture_binding_base = 36 + if ir.stage == ShaderStage::Fragment { 32 } else { 0 };
+    for (slot, texture_index) in texture_indices.iter().copied().enumerate() {
+        let binding = texture_binding_base
+            .checked_add(slot as u32)
+            .ok_or(SpirvEmitError::TooManyIds)?;
+        b.declare_texture(texture_index, binding)?;
+    }
+
     let main_fn = b.alloc()?;
     let entry_label = b.alloc()?;
 
@@ -914,6 +934,14 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 };
                 let res = b.maybe_saturate(interp_val, saturate)?;
                 b.reg_store(dst, res);
+            }
+            Gm20bGraphicsOp::TextureFetch2DLevelZero {
+                dst,
+                coordinate_register,
+                texture_index,
+                ..
+            } => {
+                b.texture_fetch_2d_level_zero(dst, coordinate_register, texture_index)?;
             }
             Gm20bGraphicsOp::Mov { dst, src } => {
                 let val = b.load_operand(src)?;
