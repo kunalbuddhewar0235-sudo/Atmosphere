@@ -243,7 +243,6 @@ pub struct GuestMemoryRegionIdentity {
     pub generation: u64,
 }
 
-#[derive(Debug)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GuestDeviceMappingRecord {
     id: u64,
@@ -252,6 +251,7 @@ struct GuestDeviceMappingRecord {
     end: u64,
 }
 
+#[derive(Debug)]
 struct Region {
     end: u64,
     mapping_generation: u64,
