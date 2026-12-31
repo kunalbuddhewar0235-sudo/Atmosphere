@@ -605,6 +605,15 @@ impl AuthenticatedTitleRuntime {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
+        // The guest's lazy Application pages and all Applet/System buffers share
+        // this same dynamic CPU-side ceiling. A reduction below current use is
+        // accepted without invalidating live leases; it only blocks new reserves.
+        if let Some(pools) = &self.memory_pools {
+            match pools.set_backing_budget_limit(requested_bytes) {
+                Ok(()) | Err(GuestMemoryPoolError::PoolExhausted) => {}
+                Err(error) => return Err(AuthenticatedTitleRuntimeError::MemoryPools(error)),
+            }
+        }
         Ok(self.coordinator.set_guest_memory_backing_budget(
             &self.token, requested_bytes,
         )?)
