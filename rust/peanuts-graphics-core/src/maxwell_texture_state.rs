@@ -1179,7 +1179,7 @@ mod tests {
             for x in 0..32u64 {
                 let offset = 1024 + gob_byte_offset_2d(x, y, 1, 1)
                     .expect("mip-one GOB offset") as usize;
-                tiled[offset] = (0x80 + y * 64 + x) as u8;
+                tiled[offset] = (0x80 + y * 32 + x) as u8;
             }
         }
         let source_identity = TextureDescriptorIdentity {
