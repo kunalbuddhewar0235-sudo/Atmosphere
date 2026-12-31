@@ -4,210 +4,31 @@
 use std::alloc::{alloc, Layout};
 use std::collections::{BTreeMap, HashMap};
 use std::ptr::NonNull;
-use std::sync::{RwLock, TryLockError};
+use std::sync::RwLock;
 use crate::fallible_shared::FallibleShared;
-use crate::guest_memory_compression::{
-    CompressedGuestPage, PageCompressionError, PageCompressionTier,
-};
 use crate::guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation};
 
 pub const PAGE_SIZE: usize = 4096;
 
-/// Results from a background/pressure pass over currently mapped guest pages.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct GuestMemoryCompressionReport {
-    pub compressed_pages: usize,
-    pub skipped_busy_or_shared_pages: usize,
-    pub skipped_incompressible_pages: usize,
-    pub released_application_bytes: u64,
-    pub consumed_compressed_bytes: u64,
-}
-
-#[derive(Debug)]
-enum GuestBackingStorage {
-    Resident(Box<[u8; PAGE_SIZE]>),
-    Compressed(CompressedGuestPage),
-}
-
 #[derive(Debug)]
 struct GuestBackingPage {
-    storage: GuestBackingStorage,
-    application_reservation: Option<PoolReservation>,
-    compressed_reservation: Option<PoolReservation>,
-    memory_pools: Option<GuestMemoryPools>,
+    bytes: Box<[u8; PAGE_SIZE]>,
+    _reservation: Option<PoolReservation>,
 }
 
 impl GuestBackingPage {
-    fn new(
-        bytes: Box<[u8; PAGE_SIZE]>,
-        application_reservation: Option<PoolReservation>,
-        memory_pools: Option<GuestMemoryPools>,
-    ) -> Self {
-        Self {
-            storage: GuestBackingStorage::Resident(bytes),
-            application_reservation,
-            compressed_reservation: None,
-            memory_pools,
-        }
-    }
-
-    fn is_compressed(&self) -> bool {
-        matches!(self.storage, GuestBackingStorage::Compressed(_))
-    }
-
-    fn ensure_resident(&mut self) -> Result<(), MemoryError> {
-        let GuestBackingStorage::Compressed(compressed) = &self.storage else {
-            return Ok(());
-        };
-        let mut restored = [0u8; PAGE_SIZE];
-        compressed.decompress_into(&mut restored).map_err(map_compression_error)?;
-        let application_reservation = self.memory_pools.as_ref()
-            .map(|pools| pools.reserve_application_page(PAGE_SIZE as u64))
-            .transpose()
-            .map_err(map_pool_error)?;
-        let bytes = allocate_page_box(&restored, |layout| unsafe { alloc(layout) })?;
-        self.storage = GuestBackingStorage::Resident(bytes);
-        self.application_reservation = application_reservation;
-        // The compressed lease is released only after the resident allocation
-        // and Application quota are fully established.
-        self.compressed_reservation = None;
-        Ok(())
-    }
-
-    fn compress(
-        &mut self,
-        tier: PageCompressionTier,
-    ) -> Result<Option<usize>, MemoryError> {
-        let GuestBackingStorage::Resident(bytes) = &self.storage else {
-            return Ok(None);
-        };
-        let Some(compressed) = CompressedGuestPage::compress(&bytes[..], tier)
-            .map_err(map_compression_error)?
-        else {
-            return Ok(None);
-        };
-        let compressed_bytes = compressed.compressed_len();
-        let compressed_reservation = if let Some(pools) = &self.memory_pools {
-            match pools.reserve_compressed_backing(compressed_bytes as u64) {
-                Ok(reservation) => Some(reservation),
-                Err(GuestMemoryPoolError::PoolExhausted) => return Ok(None),
-                Err(error) => return Err(map_pool_error(error)),
-            }
-        } else {
-            None
-        };
-        self.storage = GuestBackingStorage::Compressed(compressed);
-        self.compressed_reservation = compressed_reservation;
-        // Releasing the resident lease is the point at which 4 KiB of
-        // Application residency is returned to the fixed guest budget.
-        self.application_reservation = None;
-        Ok(Some(compressed_bytes))
-    }
-
-    fn try_clone_page(&self) -> Result<Self, MemoryError> {
-        let storage = match &self.storage {
-            GuestBackingStorage::Resident(bytes) => {
-                GuestBackingStorage::Resident(allocate_page_box(
-                    bytes.as_ref(),
-                    |layout| unsafe { alloc(layout) },
-                )?)
-            }
-            GuestBackingStorage::Compressed(compressed) => {
-                GuestBackingStorage::Compressed(
-                    compressed.try_clone().map_err(map_compression_error)?,
-                )
-            }
-        };
-        let application_reservation = self.application_reservation.as_ref()
-            .map(PoolReservation::try_clone)
-            .transpose()
-            .map_err(map_pool_error)?;
-        let compressed_reservation = self.compressed_reservation.as_ref()
-            .map(PoolReservation::try_clone)
-            .transpose()
-            .map_err(map_pool_error)?;
-        Ok(Self {
-            storage,
-            application_reservation,
-            compressed_reservation,
-            memory_pools: self.memory_pools.clone(),
-        })
-    }
-
-    fn zero_for_reuse(&mut self) -> Result<bool, MemoryError> {
-        match &mut self.storage {
-            GuestBackingStorage::Resident(bytes) => {
-                bytes.fill(0);
-                Ok(true)
-            }
-            GuestBackingStorage::Compressed(_) => Ok(false),
-        }
-    }
-
-    fn write_range(&mut self, offset: usize, input: &[u8]) -> Result<(), MemoryError> {
-        let end = offset.checked_add(input.len()).ok_or(MemoryError::AddressOverflow)?;
-        if end > PAGE_SIZE {
-            return Err(MemoryError::InvalidInput);
-        }
-        self.ensure_resident()?;
-        let GuestBackingStorage::Resident(bytes) = &mut self.storage else {
-            return Err(MemoryError::CompressionFailure);
-        };
-        bytes[offset..end].copy_from_slice(input);
-        Ok(())
-    }
-
-    fn read_range(&mut self, offset: usize, output: &mut [u8]) -> Result<(), MemoryError> {
-        let end = offset.checked_add(output.len()).ok_or(MemoryError::AddressOverflow)?;
-        if end > PAGE_SIZE {
-            return Err(MemoryError::InvalidInput);
-        }
-        self.ensure_resident()?;
-        let GuestBackingStorage::Resident(bytes) = &self.storage else {
-            return Err(MemoryError::CompressionFailure);
-        };
-        output.copy_from_slice(&bytes[offset..end]);
-        Ok(())
-    }
-
-    fn fill_range(&mut self, offset: usize, length: usize, value: u8) -> Result<(), MemoryError> {
-        let end = offset.checked_add(length).ok_or(MemoryError::AddressOverflow)?;
-        if end > PAGE_SIZE {
-            return Err(MemoryError::InvalidInput);
-        }
-        self.ensure_resident()?;
-        let GuestBackingStorage::Resident(bytes) = &mut self.storage else {
-            return Err(MemoryError::CompressionFailure);
-        };
-        bytes[offset..end].fill(value);
-        Ok(())
-    }
-
-    fn fill(&mut self, value: u8) -> Result<(), MemoryError> {
-        self.fill_range(0, PAGE_SIZE, value)
-    }
-
-    fn read_all(&mut self, output: &mut [u8; PAGE_SIZE]) -> Result<(), MemoryError> {
-        self.read_range(0, output)
+    fn new(bytes: Box<[u8; PAGE_SIZE]>, reservation: Option<PoolReservation>) -> Self {
+        Self { bytes, _reservation: reservation }
     }
 }
 
-fn allocate_page_box(
-    source: &[u8; PAGE_SIZE],
-    allocate: impl FnOnce(Layout) -> *mut u8,
-) -> Result<Box<[u8; PAGE_SIZE]>, MemoryError> {
-    let layout = Layout::new::<[u8; PAGE_SIZE]>();
-    let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
-        .ok_or(MemoryError::AllocationFailure)?;
-    // SAFETY: pointer is fresh, correctly aligned and initialized before Box owns it.
-    unsafe {
-        std::ptr::copy_nonoverlapping(source.as_ptr(), pointer.as_ptr().cast::<u8>(), PAGE_SIZE);
-        Ok(Box::from_raw(pointer.as_ptr()))
-    }
+impl std::ops::Deref for GuestBackingPage {
+    type Target = [u8; PAGE_SIZE];
+    fn deref(&self) -> &Self::Target { &self.bytes }
 }
 
-fn map_compression_error(_error: PageCompressionError) -> MemoryError {
-    MemoryError::CompressionFailure
+impl std::ops::DerefMut for GuestBackingPage {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.bytes }
 }
 
 fn map_pool_error(error: GuestMemoryPoolError) -> MemoryError {
@@ -298,7 +119,7 @@ impl GuestMemorySharedRegion {
                     .map_err(|_| MemoryError::InvalidInput)?;
                 *page = Some(try_copy_page_bytes(page_bytes)?);
             } else if let Some(page) = page.as_mut() {
-                page.write_range(0, chunk)?;
+                page.copy_from_slice(chunk);
             }
         }
         Ok(())
@@ -316,15 +137,10 @@ impl GuestMemorySharedRegion {
             let page_offset = absolute % PAGE_SIZE;
             let amount = (PAGE_SIZE - page_offset).min(output.len() - copied);
             let slot = self.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-            let mut page = {
-                let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
-                if let Some(page) = guard.as_mut() {
-                    page.ensure_resident()?;
-                }
-                guard
-            };
-            if let Some(page) = page.as_mut() {
-                page.read_range(page_offset, &mut output[copied..copied + amount])?;
+            let page = slot.read().unwrap_or_else(|error| error.into_inner());
+            if let Some(page) = page.as_ref() {
+                output[copied..copied + amount]
+                    .copy_from_slice(&page[page_offset..page_offset + amount]);
             } else {
                 output[copied..copied + amount].fill(0);
             }
@@ -374,7 +190,6 @@ pub enum MemoryError {
     PermissionDenied,
     InvalidInput,
     AllocationFailure,
-    CompressionFailure,
     VersionExhausted,
     MappingGenerationExhausted,
     StaleMappingIdentity,
@@ -474,19 +289,28 @@ fn try_clone_vec<T: Copy>(source: &[T]) -> Result<Vec<T>, MemoryError> {
 fn try_clone_backing_page_with(
     source: &[u8; PAGE_SIZE],
     reservation: Option<PoolReservation>,
-    memory_pools: Option<GuestMemoryPools>,
     allocate: impl FnOnce(Layout) -> *mut u8,
 ) -> Result<GuestBackingPage, MemoryError> {
-    let bytes = allocate_page_box(source, allocate)?;
-    Ok(GuestBackingPage::new(bytes, reservation, memory_pools))
+    let layout = Layout::new::<[u8; PAGE_SIZE]>();
+    let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
+        .ok_or(MemoryError::AllocationFailure)?;
+    // SAFETY: pointer has the correct layout and source is a valid 4 KiB page.
+    unsafe {
+        std::ptr::copy_nonoverlapping(source.as_ptr(), pointer.as_ptr().cast::<u8>(), PAGE_SIZE);
+        Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation))
+    }
 }
 
 fn try_clone_backing_page(source: &GuestBackingPage) -> Result<GuestBackingPage, MemoryError> {
-    source.try_clone_page()
+    let reservation = source._reservation.as_ref()
+        .map(PoolReservation::try_clone)
+        .transpose()
+        .map_err(map_pool_error)?;
+    try_clone_backing_page_with(source, reservation, |layout| unsafe { alloc(layout) })
 }
 
 fn try_copy_page_bytes(source: &[u8; PAGE_SIZE]) -> Result<GuestBackingPage, MemoryError> {
-    try_clone_backing_page_with(source, None, None, |layout| unsafe { alloc(layout) })
+    try_clone_backing_page_with(source, None, |layout| unsafe { alloc(layout) })
 }
 
 
@@ -582,8 +406,6 @@ impl GuestMemory {
         {
             return Err(MemoryError::BudgetExceeded);
         }
-        memory_pools.set_application_gameplay_limit(budget_bytes)
-            .map_err(map_pool_error)?;
         Self::new_inner(budget_bytes, Some(memory_pools))
     }
 
@@ -622,13 +444,9 @@ impl GuestMemory {
         let maximum = self.budget_bytes.max(PAGE_SIZE as u64);
         let aligned = requested_bytes.min(maximum);
         let aligned = aligned - (aligned % PAGE_SIZE as u64);
-        // A direct caller cannot set the ceiling beneath resident Application pages.
-        // Compressed pages are excluded from that resident count and restored pages
-        // must reacquire an Application lease under this dynamic cap.
+        // A direct caller cannot set the ceiling beneath retained resident pages.
+        // The Android pressure path trims the recycle cache first.
         let applied = aligned.max(self.resident_backing_bytes());
-        if let Some(pools) = &self.memory_pools {
-            let _ = pools.set_application_gameplay_limit(applied);
-        }
         self.backing_budget_bytes = applied;
         (previous, applied, self.committed_bytes)
     }
@@ -641,100 +459,9 @@ impl GuestMemory {
         (self.cached_backing_pages.len() as u64).saturating_mul(PAGE_SIZE as u64)
     }
 
-    pub fn compressed_page_count(&self) -> usize {
-        self.regions.values().flat_map(|region| &region.pages)
-            .filter(|slot| slot.read().unwrap_or_else(|error| error.into_inner())
-                .as_ref().is_some_and(GuestBackingPage::is_compressed))
-            .count()
-    }
-
-    pub fn compressed_backing_bytes(&self) -> u64 {
-        self.regions.values().flat_map(|region| &region.pages)
-            .map(|slot| {
-                let guard = slot.read().unwrap_or_else(|error| error.into_inner());
-                match guard.as_ref().map(|page| &page.storage) {
-                    Some(GuestBackingStorage::Compressed(page)) => page.compressed_len() as u64,
-                    _ => 0,
-                }
-            })
-            .sum()
-    }
-
-    /// Total resident Application backing. When pools are enabled this is read
-    /// from the lease ledger, so a compressed page is not counted as 4 KiB RSS.
+    /// Total resident guest backing, including zeroed pages retained for reuse.
     pub fn resident_backing_bytes(&self) -> u64 {
-        if let Some(pools) = &self.memory_pools {
-            pools.snapshot().application_gameplay_used_bytes
-        } else {
-            self.committed_bytes.saturating_add(self.cached_backing_bytes())
-        }
-    }
-
-    /// Compress unique, currently-unlocked resident pages. Shared aliases are
-    /// excluded because their lease can be owned by another address-space.
-    /// try_write keeps this pass non-blocking so it can run on Android pressure
-    /// callbacks without waiting behind active guest/GPU memory accesses.
-    pub fn compress_cold_backing_pages(
-        &self,
-        max_pages: usize,
-        tier: PageCompressionTier,
-    ) -> Result<GuestMemoryCompressionReport, MemoryError> {
-        let mut report = GuestMemoryCompressionReport::default();
-        if max_pages == 0 {
-            return Ok(report);
-        }
-        for region in self.regions.values() {
-            for slot in &region.pages {
-                if report.compressed_pages >= max_pages {
-                    return Ok(report);
-                }
-                if FallibleShared::strong_count(slot) != 1 {
-                    report.skipped_busy_or_shared_pages =
-                        report.skipped_busy_or_shared_pages.saturating_add(1);
-                    continue;
-                }
-                let guard_result = slot.try_write();
-                let mut guard = match guard_result {
-                    Ok(guard) => guard,
-                    Err(TryLockError::WouldBlock) => {
-                        report.skipped_busy_or_shared_pages =
-                            report.skipped_busy_or_shared_pages.saturating_add(1);
-                        continue;
-                    }
-                    Err(TryLockError::Poisoned(error)) => error.into_inner(),
-                };
-                let Some(page) = guard.as_mut() else { continue; };
-                match page.compress(tier)? {
-                    Some(compressed_bytes) => {
-                        report.compressed_pages += 1;
-                        report.released_application_bytes = report.released_application_bytes
-                            .saturating_add(PAGE_SIZE as u64);
-                        report.consumed_compressed_bytes = report.consumed_compressed_bytes
-                            .saturating_add(compressed_bytes as u64);
-                    }
-                    None if page.is_compressed() => {}
-                    None => {
-                        report.skipped_incompressible_pages =
-                            report.skipped_incompressible_pages.saturating_add(1);
-                    }
-                }
-            }
-        }
-        Ok(report)
-    }
-
-    /// Restore a single mapped page before exposing its bytes to a guest read or
-    /// write. The per-page Application lease is reacquired before compressed
-    /// storage is released, so a failed restore leaves the compressed copy intact.
-    fn restore_slot_page<'a>(
-        &self,
-        slot: &'a GuestBackingSlot,
-    ) -> Result<std::sync::RwLockWriteGuard<'a, Option<GuestBackingPage>>, MemoryError> {
-        let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
-        if let Some(page) = guard.as_mut() {
-            page.ensure_resident()?;
-        }
-        Ok(guard)
+        self.committed_bytes.saturating_add(self.cached_backing_bytes())
     }
 
     /// Calculate physical host residency after committing more pages. Cached
@@ -750,14 +477,14 @@ impl GuestMemory {
         let new_committed = self.committed_bytes
             .checked_add(additional)
             .ok_or(MemoryError::BackingBudgetExceeded)?;
-        let reused_cached_pages = additional_pages.min(self.cached_backing_pages.len());
-        let new_resident_pages = additional_pages.saturating_sub(reused_cached_pages);
-        let new_resident_bytes = u64::try_from(new_resident_pages)
+        let remaining_cached = self.cached_backing_pages.len()
+            .saturating_sub(additional_pages);
+        let cached_bytes = u64::try_from(remaining_cached)
             .map_err(|_| MemoryError::BackingBudgetExceeded)?
             .checked_mul(PAGE_SIZE as u64)
             .ok_or(MemoryError::BackingBudgetExceeded)?;
-        let resident_after = self.resident_backing_bytes()
-            .checked_add(new_resident_bytes)
+        let resident_after = new_committed
+            .checked_add(cached_bytes)
             .ok_or(MemoryError::BackingBudgetExceeded)?;
         Ok((new_committed, resident_after))
     }
@@ -774,29 +501,22 @@ impl GuestMemory {
 
     fn allocate_backing_page(&mut self) -> Result<GuestBackingPage, MemoryError> {
         if let Some(mut page) = self.cached_backing_pages.pop() {
-            page.zero_for_reuse()?;
+            page.fill(0);
             return Ok(page);
         }
         let reservation = self.memory_pools.as_ref()
             .map(|pools| pools.reserve_application_page(PAGE_SIZE as u64))
             .transpose()
             .map_err(map_pool_error)?;
-        Self::zero_page_with_reservation(
-            |layout| unsafe { alloc(layout) },
-            reservation,
-            self.memory_pools.clone(),
-        )
+        Self::zero_page_with_reservation(|layout| unsafe { alloc(layout) }, reservation)
     }
 
     fn release_backing_page(&mut self, mut page: GuestBackingPage) {
-        if page.is_compressed()
-            || self.cached_backing_pages.len() >= MAX_CACHED_GUEST_BACKING_PAGES
-        {
+        if self.cached_backing_pages.len() >= MAX_CACHED_GUEST_BACKING_PAGES {
             return;
         }
-        if matches!(page.zero_for_reuse(), Ok(true))
-            && self.cached_backing_pages.try_reserve(1).is_ok()
-        {
+        page.fill(0);
+        if self.cached_backing_pages.try_reserve(1).is_ok() {
             self.cached_backing_pages.push(page);
         }
     }
@@ -804,13 +524,12 @@ impl GuestMemory {
     fn zero_page_with(
         allocate: impl FnOnce(Layout) -> *mut u8,
     ) -> Result<GuestBackingPage, MemoryError> {
-        Self::zero_page_with_reservation(allocate, None, None)
+        Self::zero_page_with_reservation(allocate, None)
     }
 
     fn zero_page_with_reservation(
         allocate: impl FnOnce(Layout) -> *mut u8,
         reservation: Option<PoolReservation>,
-        memory_pools: Option<GuestMemoryPools>,
     ) -> Result<GuestBackingPage, MemoryError> {
         let layout = Layout::new::<[u8; PAGE_SIZE]>();
         let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
@@ -819,11 +538,7 @@ impl GuestMemory {
         // Writing the array initializes every byte before Box owns the allocation.
         unsafe {
             pointer.as_ptr().write([0; PAGE_SIZE]);
-            Ok(GuestBackingPage::new(
-                Box::from_raw(pointer.as_ptr()),
-                reservation,
-                memory_pools,
-            ))
+            Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation))
         }
     }
 
@@ -925,10 +640,8 @@ impl GuestMemory {
                         return Err(error);
                     }
                 };
-                page.write_range(
-                    copy_start - page_start,
-                    &initial_bytes[source_start..source_end],
-                )?;
+                page[copy_start - page_start..copy_end - page_start]
+                    .copy_from_slice(&initial_bytes[source_start..source_end]);
                 *pages[page_index].write().unwrap_or_else(|error| error.into_inner()) = Some(page);
             }
         }
@@ -1920,7 +1633,8 @@ impl GuestMemory {
                 let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
                 let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
                 let page = guard.as_mut().ok_or(MemoryError::MissingMapping)?;
-                page.write_range(page_offset, &input[input_offset..input_offset + chunk])?;
+                page[page_offset..page_offset + chunk]
+                    .copy_from_slice(&input[input_offset..input_offset + chunk]);
                 cursor += chunk;
                 input_offset += chunk;
                 remaining -= chunk;
@@ -1955,9 +1669,9 @@ impl GuestMemory {
             let chunk = remaining.min(PAGE_SIZE - page_offset);
             let destination = &mut output[output_offset..output_offset + chunk];
             let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-            let mut guard = self.restore_slot_page(slot)?;
-            if let Some(page) = guard.as_mut() {
-                page.read_range(page_offset, destination)?;
+            let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+            if let Some(page) = guard.as_ref() {
+                destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
             } else {
                 destination.fill(0);
             }
@@ -1983,9 +1697,9 @@ impl GuestMemory {
                 let chunk = remaining.min(PAGE_SIZE - page_offset);
                 let destination = &mut output[output_offset..output_offset + chunk];
                 let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
-                let mut guard = self.restore_slot_page(slot)?;
-                if let Some(page) = guard.as_mut() {
-                    page.read_range(page_offset, destination)?;
+                let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+                if let Some(page) = guard.as_ref() {
+                    destination.copy_from_slice(&page[page_offset..page_offset + chunk]);
                 } else {
                     destination.fill(0);
                 }
@@ -2021,7 +1735,7 @@ impl GuestMemory {
             let mut backing_guard = page_slot.write().unwrap_or_else(|error| error.into_inner());
             let backing = backing_guard.as_mut().ok_or(MemoryError::MissingMapping)?;
             let offset = slot * THREAD_LOCAL_REGION_SIZE;
-            backing.fill_range(offset, THREAD_LOCAL_REGION_SIZE, 0)?;
+            backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
             region.write_version += 1;
             self.thread_local_pages[page_index].used[slot] = true;
             return Ok(page.base + offset as u64);
@@ -2124,7 +1838,7 @@ impl GuestMemory {
         let page_slot = region.pages.get(0).ok_or(MemoryError::MissingMapping)?;
         let mut backing_guard = page_slot.write().unwrap_or_else(|error| error.into_inner());
         let backing = backing_guard.as_mut().ok_or(MemoryError::MissingMapping)?;
-        backing.fill_range(offset, THREAD_LOCAL_REGION_SIZE, 0)?;
+        backing[offset..offset + THREAD_LOCAL_REGION_SIZE].fill(0);
         region.write_version += 1;
         drop(backing_guard);
         self.thread_local_pages[page_index].used[slot] = false;
@@ -2539,7 +2253,8 @@ impl GuestMemory {
                 let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
                 let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
                 let page = guard.as_mut().ok_or(MemoryError::MissingMapping)?;
-                page.write_range(page_offset, &input[input_offset..input_offset + chunk])?;
+                page[page_offset..page_offset + chunk]
+                    .copy_from_slice(&input[input_offset..input_offset + chunk]);
                 cursor += chunk;
                 input_offset += chunk;
                 remaining -= chunk;
@@ -3239,7 +2954,7 @@ mod tests {
         // of repeatedly recycling the same page.
         for _ in 0..page_count {
             let mut page = memory.allocate_backing_page().unwrap();
-            page.fill(0xA5).unwrap();
+            page.fill(0xA5);
             pages.push(page);
         }
         for page in pages {
@@ -3254,10 +2969,8 @@ mod tests {
 
         // Both the release path and the acquire path preserve zero-fill
         // semantics; a recycled page must not expose bytes from its prior owner.
-        let mut recycled = memory.allocate_backing_page().unwrap();
-        let mut recycled_bytes = [1u8; PAGE_SIZE];
-        recycled.read_all(&mut recycled_bytes).unwrap();
-        assert!(recycled_bytes.iter().all(|byte| *byte == 0));
+        let recycled = memory.allocate_backing_page().unwrap();
+        assert!(recycled.iter().all(|byte| *byte == 0));
         assert_eq!(
             memory.cached_backing_pages.len(),
             MAX_CACHED_GUEST_BACKING_PAGES - 1
@@ -3375,114 +3088,20 @@ mod tests {
     }
 
     #[test]
-    fn lz4_cold_page_compression_moves_quota_and_reads_restore_exact_contents() {
-        use crate::guest_memory_pools::{
-            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB,
-        };
-        let plan = GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_DEFAULT_BYTES).unwrap();
-        let pools = GuestMemoryPools::try_new(plan).unwrap();
-        let mut memory = GuestMemory::new_with_pools((PAGE_SIZE * 2) as u64, pools.clone()).unwrap();
-        let source = [0x5Au8; PAGE_SIZE];
-        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, Some(&source)).unwrap();
-
-        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
-        let report = memory.compress_cold_backing_pages(1, PageCompressionTier::FastLz4).unwrap();
-        assert_eq!(report.compressed_pages, 1);
-        assert_eq!(report.released_application_bytes, PAGE_SIZE as u64);
-        assert!(report.consumed_compressed_bytes > 0);
-        assert_eq!(memory.compressed_page_count(), 1);
-        assert_eq!(memory.resident_backing_bytes(), 0);
-        assert_eq!(
-            pools.snapshot().system_mod_asset_used_bytes,
-            report.consumed_compressed_bytes,
-        );
-        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
-
-        let mut restored = [0u8; PAGE_SIZE];
-        memory.read(0x1000, &mut restored).unwrap();
-        assert_eq!(restored, source);
-        assert_eq!(memory.compressed_page_count(), 0);
-        assert_eq!(memory.compressed_backing_bytes(), 0);
-        assert_eq!(pools.snapshot().system_mod_asset_used_bytes, 0);
-        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
-    }
-
-    #[test]
-    fn zstandard_deep_cold_page_compression_restores_on_guest_write() {
-        use crate::guest_memory_pools::{
-            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB,
-        };
-        let plan = GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_DEFAULT_BYTES).unwrap();
-        let pools = GuestMemoryPools::try_new(plan).unwrap();
-        let mut memory = GuestMemory::new_with_pools((PAGE_SIZE * 2) as u64, pools.clone()).unwrap();
-        let source = [0xC3u8; PAGE_SIZE];
-        memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, Some(&source)).unwrap();
-
-        let report = memory.compress_cold_backing_pages(
-            1,
-            PageCompressionTier::DeepZstandard,
-        ).unwrap();
-        assert_eq!(report.compressed_pages, 1);
-        assert_eq!(memory.compressed_page_count(), 1);
-        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
-        assert_eq!(
-            pools.snapshot().system_mod_asset_used_bytes,
-            report.consumed_compressed_bytes,
-        );
-
-        memory.write(0x3000, &[0x11, 0x22, 0x33, 0x44]).unwrap();
-        let mut restored = [0u8; PAGE_SIZE];
-        memory.read(0x3000, &mut restored).unwrap();
-        assert_eq!(&restored[..4], &[0x11, 0x22, 0x33, 0x44]);
-        assert!(restored[4..].iter().all(|byte| *byte == 0xC3));
-        assert_eq!(memory.compressed_page_count(), 0);
-        assert_eq!(pools.snapshot().system_mod_asset_used_bytes, 0);
-        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
-    }
-
-    #[test]
-    fn compressed_backing_respects_system_heap_limit_without_releasing_application_pages() {
-        use crate::guest_memory_pools::{
-            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB,
-        };
-        let plan = GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_DEFAULT_BYTES).unwrap();
-        let pools = GuestMemoryPools::try_new(plan).unwrap();
-        let mut memory = GuestMemory::new_with_pools((PAGE_SIZE * 2) as u64, pools.clone()).unwrap();
-        let source = [0x7Bu8; PAGE_SIZE];
-        memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, Some(&source)).unwrap();
-
-        let ceiling = plan.system_mod_asset_heap_bytes;
-        let blocker = pools.allocate_system_mod_asset_buffer(ceiling).unwrap();
-        let report = memory.compress_cold_backing_pages(1, PageCompressionTier::FastLz4).unwrap();
-        assert_eq!(report.compressed_pages, 0);
-        assert_eq!(report.skipped_incompressible_pages, 0);
-        assert_eq!(memory.compressed_page_count(), 0);
-        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
-        drop(blocker);
-
-        let report = memory.compress_cold_backing_pages(1, PageCompressionTier::FastLz4).unwrap();
-        assert_eq!(report.compressed_pages, 1);
-        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
-    }
-
-    #[test]
     fn zero_page_uses_one_fallible_host_allocation() {
         assert_eq!(
             GuestMemory::zero_page_with(|_layout| core::ptr::null_mut()).err(),
             Some(MemoryError::AllocationFailure),
         );
-        let mut page = GuestMemory::zero_page().unwrap();
-        let mut restored = [1u8; PAGE_SIZE];
-        page.read_all(&mut restored).unwrap();
-        assert!(restored.iter().all(|byte| *byte == 0));
+        let page = GuestMemory::zero_page().unwrap();
+        assert!(page.iter().all(|byte| *byte == 0));
+        assert_eq!(page.len(), PAGE_SIZE);
     }
 
     #[test]
     fn snapshot_page_copy_reports_allocation_failure_without_losing_source() {
         let source = Box::new([0x5au8; PAGE_SIZE]);
-        let result = try_clone_backing_page_with(
-            &source, None, None, |_layout| core::ptr::null_mut(),
-        );
+        let result = try_clone_backing_page_with(&source, None, |_layout| core::ptr::null_mut());
         assert!(matches!(result, Err(MemoryError::AllocationFailure)));
         assert_eq!(source[0], 0x5a);
         assert_eq!(source[PAGE_SIZE - 1], 0x5a);
