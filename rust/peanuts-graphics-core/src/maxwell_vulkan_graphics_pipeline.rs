@@ -844,6 +844,7 @@ fn spirv_digest(module: &SpirvShaderModule) -> [u8; 32] {
 /// Rust `NativeActivity` shell to prove end-to-end decoding from raw Maxwell
 /// command-stream packets through `MaxwellCommandProcessorState` and into real
 /// `vkCmdDrawIndexed` execution. It is NOT commercial game content.
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub struct MaxwellBringupTriangleFixture {
     pub vertex_gpu_va: u64,
     pub index_gpu_va: u64,
@@ -853,10 +854,12 @@ pub struct MaxwellBringupTriangleFixture {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub enum MaxwellBringupFixtureError {
     MetadataAllocationFailure,
 }
 
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 impl MaxwellBringupTriangleFixture {
     /// Convenience constructor available only to host unit tests.
     /// Production callers must use try_new() and handle allocation failure.
