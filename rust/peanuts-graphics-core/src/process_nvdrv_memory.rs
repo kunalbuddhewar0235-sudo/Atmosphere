@@ -310,6 +310,7 @@ mod tests {
                 &mut gpu_memory_map,
                 &mut maxwell,
             );
+            api.retain_gpu_submission(41).expect("retain PFN for GPFIFO submission");
             api.unmap_gpu_buffer(0x4000_0080).expect("NVGPU unmap ioctl");
             api.unregister_gpu_memory(identity).expect("NvMap unregister");
         }
@@ -320,7 +321,17 @@ mod tests {
         assert_eq!(
             physical.lock().unwrap_or_else(|error| error.into_inner())
                 .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            1,
+            "GPU submission reference outlives the NvGPU mapping and CPU owner",
+        );
+        assert_eq!(gpu_memory_map.pending_gpu_submission_count(), 1);
+
+        gpu_memory_map.retire_gpu_submission(41);
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
             0,
+            "the PFN is reclaimed only after fence retirement",
         );
     }
 }
