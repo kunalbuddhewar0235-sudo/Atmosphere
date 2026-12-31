@@ -37,6 +37,7 @@ pub enum SphType {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SphShaderType {
+    VertexA = 0,
     Vertex = 1,
     TessellationInit = 2,
     Tessellation = 3,
@@ -47,7 +48,7 @@ pub enum SphShaderType {
 impl SphShaderType {
     pub const fn to_shader_stage(self) -> ShaderStage {
         match self {
-            Self::Vertex => ShaderStage::Vertex,
+            Self::VertexA | Self::Vertex => ShaderStage::Vertex,
             Self::TessellationInit => ShaderStage::TessellationControl,
             Self::Tessellation => ShaderStage::TessellationEvaluation,
             Self::Geometry => ShaderStage::Geometry,
@@ -208,6 +209,7 @@ pub fn parse_maxwell_sph_v3(bytes: &[u8]) -> Result<MaxwellSphHeader, SphError> 
 
     let raw_shader_type = read_mw(&words, 10, 13);
     let shader_type = match raw_shader_type {
+        0 => SphShaderType::VertexA,
         1 => SphShaderType::Vertex,
         2 => SphShaderType::TessellationInit,
         3 => SphShaderType::Tessellation,
@@ -220,7 +222,8 @@ pub fn parse_maxwell_sph_v3(bytes: &[u8]) -> Result<MaxwellSphHeader, SphError> 
         (SphType::Pixel, SphShaderType::Pixel) => {}
         (
             SphType::Vtg,
-            SphShaderType::Vertex
+            SphShaderType::VertexA
+            | SphShaderType::Vertex
             | SphShaderType::TessellationInit
             | SphShaderType::Tessellation
             | SphShaderType::Geometry,
@@ -591,6 +594,21 @@ mod tests {
             decoded.pixel_color_output_registers().unwrap(),
             vec![(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 3)]
         );
+    }
+
+    #[test]
+    fn parses_vertex_a_header_as_a_vertex_stage_without_relabeling_it() {
+        let mut header = MaxwellSphHeader::vertex_with_io(
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            [true; 4],
+            [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+        );
+        header.shader_type = SphShaderType::VertexA;
+        let encoded = header.encode();
+        assert_eq!(u32::from_le_bytes(encoded[0..4].try_into().unwrap()), 0x0000_0061);
+        let parsed = parse_maxwell_sph_v3_for_stage(&encoded, ShaderStage::Vertex).unwrap();
+        assert_eq!(parsed, header);
+        assert_eq!(parsed.stage(), ShaderStage::Vertex);
     }
 
     #[test]

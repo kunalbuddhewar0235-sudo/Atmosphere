@@ -20,6 +20,9 @@ use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectId
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
 };
+use crate::maxwell_gm20b_graphics::{
+    compose_gm20b_vertex_a_b_program, Gm20bVertexCompositionError,
+};
 use crate::maxwell_command_processor::{
     MaxwellCommandBatch, MaxwellCommandProcessorState, MaxwellDrawEvent,
 };
@@ -89,6 +92,7 @@ pub enum PendingDrawStageError {
     Plan(VulkanGraphicsPlanError),
     GuestShaderImage(GuestMaxwellShaderImageError<AuthenticatedTitleRuntimeError>),
     GuestShaderTranslation(Gm20bShaderCompileError),
+    GuestVertexProgramComposition(Gm20bVertexCompositionError),
     GuestShaderStageConfiguration,
     UnsupportedGuestShaderResources,
     AllocationFailure,
@@ -170,17 +174,19 @@ impl AuthenticatedTitleRuntimeConfig {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct GuestGraphicsShaderStageCacheKey {
+    slot: u8,
+    memory_handle: u32,
+    generation: u64,
+    offset: u64,
+    revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 struct GuestGraphicsShaderCacheKey {
-    vertex_slot: u8,
-    vertex_memory_handle: u32,
-    vertex_generation: u64,
-    vertex_offset: u64,
-    vertex_revision: u64,
-    fragment_slot: u8,
-    fragment_memory_handle: u32,
-    fragment_generation: u64,
-    fragment_offset: u64,
-    fragment_revision: u64,
+    vertex_a: Option<GuestGraphicsShaderStageCacheKey>,
+    vertex_b: Option<GuestGraphicsShaderStageCacheKey>,
+    fragment: GuestGraphicsShaderStageCacheKey,
 }
 
 const MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES: usize = 64;
@@ -936,7 +942,8 @@ impl AuthenticatedTitleRuntime {
         Option<(GuestGraphicsShaderCacheKey, std::sync::Arc<CompiledGuestGraphicsShaderPair>)>,
         PendingDrawStageError,
     > {
-        let mut vertex_slot = None;
+        let mut vertex_a_slot = None;
+        let mut vertex_b_slot = None;
         let mut fragment_slot = None;
         let mut any_graphics_stage = false;
         for (slot, binding) in event.shader_state.stages.iter().enumerate() {
@@ -944,44 +951,73 @@ impl AuthenticatedTitleRuntime {
                 continue;
             }
             any_graphics_stage = true;
+            let slot = u8::try_from(slot)
+                .map_err(|_| PendingDrawStageError::GuestShaderStageConfiguration)?;
             match binding.stage_id() {
-                0 | 1 if vertex_slot.is_none() => vertex_slot = Some(slot as u8),
-                5 if fragment_slot.is_none() => fragment_slot = Some(slot as u8),
+                0 if vertex_a_slot.replace(slot).is_none() => {}
+                1 if vertex_b_slot.replace(slot).is_none() => {}
+                5 if fragment_slot.replace(slot).is_none() => {}
                 _ => return Err(PendingDrawStageError::GuestShaderStageConfiguration),
             }
         }
         if !any_graphics_stage {
             return Ok(None);
         }
-        let (Some(vertex_slot), Some(fragment_slot)) = (vertex_slot, fragment_slot) else {
+        if (vertex_a_slot.is_none() && vertex_b_slot.is_none()) || fragment_slot.is_none() {
             return Err(PendingDrawStageError::GuestShaderStageConfiguration);
-        };
+        }
 
-        let vertex = read_guest_maxwell_shader_program_to_exit(
-            &event.shader_state, vertex_slot, self,
-        ).map_err(PendingDrawStageError::GuestShaderImage)?;
+        let vertex_a = vertex_a_slot.map(|slot| {
+            read_guest_maxwell_shader_program_to_exit(&event.shader_state, slot, self)
+                .map_err(PendingDrawStageError::GuestShaderImage)
+        }).transpose()?;
+        let vertex_b = vertex_b_slot.map(|slot| {
+            read_guest_maxwell_shader_program_to_exit(&event.shader_state, slot, self)
+                .map_err(PendingDrawStageError::GuestShaderImage)
+        }).transpose()?;
         let fragment = read_guest_maxwell_shader_program_to_exit(
-            &event.shader_state, fragment_slot, self,
+            &event.shader_state,
+            fragment_slot.ok_or(PendingDrawStageError::GuestShaderStageConfiguration)?,
+            self,
         ).map_err(PendingDrawStageError::GuestShaderImage)?;
+
+        let stage_key = |image: &GuestMaxwellShaderProgramImage| {
+            GuestGraphicsShaderStageCacheKey {
+                slot: image.stage_slot,
+                memory_handle: image.identity.memory_handle,
+                generation: image.identity.allocation_generation,
+                offset: image.identity.allocation_offset,
+                revision: image.content_revision,
+            }
+        };
         let key = GuestGraphicsShaderCacheKey {
-            vertex_slot,
-            vertex_memory_handle: vertex.identity.memory_handle,
-            vertex_generation: vertex.identity.allocation_generation,
-            vertex_offset: vertex.identity.allocation_offset,
-            vertex_revision: vertex.content_revision,
-            fragment_slot,
-            fragment_memory_handle: fragment.identity.memory_handle,
-            fragment_generation: fragment.identity.allocation_generation,
-            fragment_offset: fragment.identity.allocation_offset,
-            fragment_revision: fragment.content_revision,
+            vertex_a: vertex_a.as_ref().map(stage_key),
+            vertex_b: vertex_b.as_ref().map(stage_key),
+            fragment: stage_key(&fragment),
         };
         if let Some(cached) = self.guest_graphics_shader_cache.get(&key) {
             return Ok(Some((key, std::sync::Arc::clone(cached))));
         }
-        let compiled = CompiledGuestGraphicsShaderPair::from_gm20b_programs(
-            &vertex.image,
-            &fragment.image,
-        ).map_err(PendingDrawStageError::GuestShaderTranslation)?;
+
+        let compiled = match (vertex_a.as_ref(), vertex_b.as_ref()) {
+            (Some(a), Some(b)) => {
+                let composed = compose_gm20b_vertex_a_b_program(&a.image, &b.image)
+                    .map_err(PendingDrawStageError::GuestVertexProgramComposition)?;
+                CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+                    &composed,
+                    &fragment.image,
+                )
+            }
+            (Some(a), None) => CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+                &a.image,
+                &fragment.image,
+            ),
+            (None, Some(b)) => CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+                &b.image,
+                &fragment.image,
+            ),
+            (None, None) => return Err(PendingDrawStageError::GuestShaderStageConfiguration),
+        }.map_err(PendingDrawStageError::GuestShaderTranslation)?;
         Ok(Some((key, std::sync::Arc::new(compiled))))
     }
 
