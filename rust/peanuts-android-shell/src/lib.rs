@@ -46,10 +46,119 @@ use peanuts_graphics_core::parallel_runtime_contracts::{
 use peanuts_graphics_core::tegra_gpu_memory::{
     GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
-#[cfg(target_os = "android")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Present at the requested native 30/60 FPS cadence instead of rendering
+/// on every short Android event-poll wakeup (which could drive ~120 FPS).
+#[derive(Clone, Copy, Debug)]
+pub struct FramePacer {
+    target_fps: u32,
+    interval: Duration,
+    next_frame_at: Instant,
+}
+
+impl FramePacer {
+    pub fn new(target_fps: u32) -> Option<Self> {
+        if target_fps != 30 && target_fps != 60 {
+            return None;
+        }
+        Some(Self {
+            target_fps,
+            interval: Duration::from_nanos(1_000_000_000 / u64::from(target_fps)),
+            next_frame_at: Instant::now(),
+        })
+    }
+
+    pub fn target_fps(&self) -> u32 {
+        self.target_fps
+    }
+
+    /// Switch only between native 30 and 60 FPS modes.
+    pub fn set_target_fps(&mut self, target_fps: u32) -> bool {
+        let Some(next) = Self::new(target_fps) else {
+            return false;
+        };
+        self.target_fps = next.target_fps;
+        self.interval = next.interval;
+        self.next_frame_at = Instant::now();
+        true
+    }
+
+    pub fn should_render(&self, now: Instant) -> bool {
+        now >= self.next_frame_at
+    }
+
+    /// Keep event/input polling responsive without allowing early render wakes.
+    pub fn wait_duration(&self, now: Instant, maximum_wait: Duration) -> Duration {
+        self.next_frame_at.saturating_duration_since(now).min(maximum_wait)
+    }
+
+    /// Advance one frame deadline. If rendering missed a deadline, skip the
+    /// missed slots rather than issuing a burst of catch-up frames.
+    pub fn frame_rendered(&mut self, now: Instant) {
+        let next = self.next_frame_at.checked_add(self.interval);
+        self.next_frame_at = match next {
+            Some(deadline) if deadline > now => deadline,
+            _ => now.checked_add(self.interval).unwrap_or(now),
+        };
+    }
+}
+
+impl Default for FramePacer {
+    fn default() -> Self {
+        // 60 is a fixed supported mode, so construction cannot fail.
+        Self {
+            target_fps: 60,
+            interval: Duration::from_nanos(16_666_666),
+            next_frame_at: Instant::now(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_pacer_tests {
+    use super::*;
+
+    #[test]
+    fn default_pacer_is_locked_to_sixty_fps() {
+        let pacer = FramePacer::default();
+        assert_eq!(pacer.target_fps(), 60);
+        assert!(pacer.should_render(Instant::now()));
+    }
+
+    #[test]
+    fn thirty_and_sixty_fps_are_supported_but_unlisted_rates_are_rejected() {
+        let mut pacer = FramePacer::default();
+        assert!(pacer.set_target_fps(30));
+        assert_eq!(pacer.target_fps(), 30);
+        assert!(!pacer.set_target_fps(90));
+        assert!(!pacer.set_target_fps(120));
+        assert_eq!(pacer.target_fps(), 30);
+        assert!(pacer.set_target_fps(60));
+        assert_eq!(pacer.target_fps(), 60);
+    }
+
+    #[test]
+    fn poll_waits_for_the_deadline_without_blocking_input_indefinitely() {
+        let pacer = FramePacer::default();
+        let now = Instant::now();
+        let maximum = Duration::from_millis(8);
+        let wait = pacer.wait_duration(now, maximum);
+        assert!(wait <= maximum);
+        assert!(pacer.wait_duration(now, Duration::ZERO).is_zero());
+    }
+
+    #[test]
+    fn missed_deadlines_are_skipped_instead_of_catching_up_in_a_burst() {
+        let mut pacer = FramePacer::default();
+        let start = Instant::now();
+        pacer.frame_rendered(start + Duration::from_millis(100));
+        assert!(!pacer.should_render(start + Duration::from_millis(100)));
+        assert!(pacer.should_render(start + Duration::from_millis(117)));
+    }
+}
 
 #[cfg(target_os = "android")]
 static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
@@ -657,9 +766,14 @@ pub fn android_main(app: AndroidApp) {
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
+    let mut frame_pacer = FramePacer::default();
 
     while !destroy_requested {
-        app.poll_events(Some(Duration::from_millis(8)), |event| {
+        let event_wait = frame_pacer.wait_duration(
+            Instant::now(),
+            Duration::from_millis(8),
+        );
+        app.poll_events(Some(event_wait), |event| {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     shutdown_active_window(&mut active_vulkan_window);
@@ -820,13 +934,17 @@ pub fn android_main(app: AndroidApp) {
             }
         });
 
-        // FIFO presentation remains controlled by the Android surface; the
-        // short event-pump wait is only input/lifecycle responsiveness, not a
-        // guest FPS override. When an authenticated title session queues
-        // Maxwell draws, they execute through the tracked Vulkan path and
-        // advance nvdrv syncpoints only after vkWaitForFences succeeds. When
-        // idle, draws the bootstrap Maxwell-decoded indexed triangle (or clear
-        // fallback) without touching any title syncpoints.
+        if destroy_requested {
+            break;
+        }
+        if !frame_pacer.should_render(Instant::now()) {
+            continue;
+        }
+
+        // Android event polling remains responsive, but rendering is paced at
+        // 60 FPS by default (or 30 FPS when the title policy selects it). On
+        // the 120 Hz Phone (3a) display, 60 FPS uses every second refresh and
+        // avoids the previous ~120 FPS render loop while preserving FIFO vsync.
         if let Some(active) = active_vulkan_window.as_mut() {
             if active._gpu.swapchain_info().is_some() {
                 let clear = [0.012, 0.020, 0.035, 1.0];
@@ -967,6 +1085,7 @@ pub fn android_main(app: AndroidApp) {
                 }
             }
         }
+        frame_pacer.frame_rendered(Instant::now());
     }
 
     shutdown_active_window(&mut active_vulkan_window);
