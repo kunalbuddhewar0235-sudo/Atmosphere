@@ -2174,7 +2174,7 @@ impl VulkanGraphicsDrawExecutor {
         Ok(())
     }
 
-    fn bind_guest_constant_buffers(
+    fn bind_guest_resources<'a>(
         &mut self,
         command_buffer: vk::CommandBuffer,
         pipeline_layout: vk::PipelineLayout,
@@ -2182,39 +2182,45 @@ impl VulkanGraphicsDrawExecutor {
         pair: &CompiledGuestGraphicsShaderPair,
         plan: &VulkanDrawCommandPlan,
         native_buffers: Option<&[NativeGpuBufferBinding]>,
+        native_textures: Option<&'a [NativeGuestTextureBinding<'a>]>,
+        retained_owners: &mut Vec<&'a dyn GuestTextureImageOwner>,
     ) -> Result<(), VulkanGraphicsExecutorError> {
-        if pair.constant_buffers.is_empty() {
+        let uniform_descriptors = if pair.constant_buffers.is_empty() {
             if !plan.constant_buffer_uploads.is_empty() {
                 return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
             }
-            return Ok(());
-        }
-        let binding_count = pair.constant_buffers.len();
-        if descriptor_set_layout == vk::DescriptorSetLayout::null()
-            || binding_count != plan.constant_buffer_uploads.len()
-            || binding_count > MAX_GUEST_UBO_BINDINGS_PER_PIPELINE
-        {
-            return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+            Vec::new()
+        } else {
+            let native_buffers = native_buffers
+                .ok_or(VulkanGraphicsExecutorError::MissingNativeResourceBinding)?;
+            Self::build_guest_uniform_buffer_descriptor_bindings(
+                pair, plan, native_buffers, &self.graphics_limits,
+            )?
+        };
+        let sampled_descriptors = Self::build_guest_sampled_image_descriptor_bindings(
+            pair, native_textures, &self.graphics_limits,
+        )?;
+        let write_count = uniform_descriptors.len()
+            .checked_add(sampled_descriptors.len())
+            .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+        if write_count == 0 { return Ok(()); }
+        if descriptor_set_layout == vk::DescriptorSetLayout::null() {
+            return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor);
         }
         if self.descriptor_sets_allocated_this_frame >= MAX_GUEST_DESCRIPTOR_SETS_PER_FRAME {
             return Err(VulkanGraphicsExecutorError::DescriptorSetCacheFull);
         }
-        let native_buffers = native_buffers
-            .ok_or(VulkanGraphicsExecutorError::MissingNativeResourceBinding)?;
 
-        // Complete all fallible host allocations and validate every binding
-        // before consuming a descriptor set from the bounded Vulkan pool.
-        // The same pure preflight is host-tested for VS/FS binding separation,
-        // exact native resource identity, range and device offset alignment.
-        let descriptor_bindings = Self::build_guest_uniform_buffer_descriptor_bindings(
-            pair,
-            plan,
-            native_buffers,
-            &self.graphics_limits,
-        )?;
         let mut writes = Vec::new();
-        writes.try_reserve_exact(binding_count)
+        writes.try_reserve_exact(write_count)
             .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        retained_owners.try_reserve(sampled_descriptors.len())
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        for descriptor in &sampled_descriptors {
+            if !retained_owners.iter().any(|owner| core::ptr::eq(*owner, descriptor.owner)) {
+                retained_owners.push(descriptor.owner);
+            }
+        }
 
         let layouts = [descriptor_set_layout];
         let allocate_info = vk::DescriptorSetAllocateInfo::default()
@@ -2222,7 +2228,7 @@ impl VulkanGraphicsDrawExecutor {
             .set_layouts(&layouts);
         let sets = match unsafe { self.device.allocate_descriptor_sets(&allocate_info) } {
             Ok(sets) if sets.len() == 1 => sets,
-            Ok(_) => return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor),
+            Ok(_) => return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor),
             Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {
                 return Err(VulkanGraphicsExecutorError::DescriptorSetCacheFull);
             }
@@ -2231,9 +2237,7 @@ impl VulkanGraphicsDrawExecutor {
         let descriptor_set = sets[0];
         self.descriptor_sets_allocated_this_frame += 1;
 
-        // Capacity was reserved before Vulkan allocation, so these pushes cannot
-        // trigger a host allocator after descriptor-set publication.
-        for descriptor in &descriptor_bindings {
+        for descriptor in &uniform_descriptors {
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(descriptor_set)
@@ -2242,21 +2246,26 @@ impl VulkanGraphicsDrawExecutor {
                     .buffer_info(core::slice::from_ref(&descriptor.buffer_info)),
             );
         }
+        for descriptor in &sampled_descriptors {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(descriptor_set)
+                    .dst_binding(descriptor.binding)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(core::slice::from_ref(&descriptor.image_info)),
+            );
+        }
         unsafe {
             self.device.update_descriptor_sets(&writes, &[]);
             self.device.cmd_bind_descriptor_sets(
-                command_buffer,
-                vk::PipelineBindPoint::GRAPHICS,
-                pipeline_layout,
-                0,
-                &[descriptor_set],
-                &[],
+                command_buffer, vk::PipelineBindPoint::GRAPHICS,
+                pipeline_layout, 0, &[descriptor_set], &[],
             );
         }
         Ok(())
     }
 
-    fn record_draws_inner(
+    fn record_draws_inner<'a>(
         &mut self,
         command_buffer: vk::CommandBuffer,
         color_format: vk::Format,
@@ -2265,7 +2274,8 @@ impl VulkanGraphicsDrawExecutor {
         batch: &StagedGraphicsDrawBatch,
         default_guest_shaders: Option<&CompiledGuestGraphicsShaderPair>,
         native_buffers: Option<&[NativeGpuBufferBinding]>,
-    ) -> Result<(), VulkanGraphicsExecutorError> {
+        native_textures: Option<&'a [NativeGuestTextureBinding<'a>]>,
+    ) -> Result<Vec<&'a dyn GuestTextureImageOwner>, VulkanGraphicsExecutorError> {
         // In normal builds, reject shaderless batches before uploading buffers or
         // recording viewport/scissor state. The bootstrap path exists only for
         // unit tests and explicit bring-up diagnostics.
@@ -2311,6 +2321,7 @@ impl VulkanGraphicsDrawExecutor {
         }
         self.descriptor_sets_allocated_this_frame = 0;
 
+        let mut retained_texture_owners: Vec<&'a dyn GuestTextureImageOwner> = Vec::new();
         let (viewport, scissor) = select_16_9_viewport(extent)
             .ok_or(VulkanGraphicsExecutorError::InvalidViewportExtent)?;
         let viewport = [viewport];
@@ -2369,13 +2380,15 @@ impl VulkanGraphicsDrawExecutor {
                 );
             }
             if let Some(pair) = guest_pair {
-                self.bind_guest_constant_buffers(
+                self.bind_guest_resources(
                     command_buffer,
                     pipeline_layout,
                     descriptor_set_layout,
                     pair,
                     &draw.plan,
                     native_buffers,
+                    native_textures,
+                    &mut retained_texture_owners,
                 )?;
             } else if !draw.plan.constant_buffer_uploads.is_empty() {
                 return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
@@ -2446,7 +2459,7 @@ impl VulkanGraphicsDrawExecutor {
                 }
             }
         }
-        Ok(())
+        Ok(retained_texture_owners)
     }
 
 
