@@ -994,6 +994,18 @@ fn retire_active_frame(
         backend,
     );
     try_retire_native_gpu_memory_submission(active, "frame");
+    // A successful fence wait (Completed), or an idle coordinator with no
+    // pending frame (Idle), proves these sampled images are no longer in use.
+    // BackendError follows a successful fence wait but failed NvDrv bookkeeping;
+    // the image owners are still safe to release.
+    if matches!(
+        &outcome,
+        FrameRetireOutcome::Idle
+            | FrameRetireOutcome::Completed { .. }
+            | FrameRetireOutcome::BackendError { .. }
+    ) {
+        active.guest_texture_resources.clear();
+    }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
@@ -1010,6 +1022,50 @@ fn finish_active_frame(
         backend,
     );
     try_retire_native_gpu_memory_submission(active, "shutdown");
+
+    // A failed frame-fence wait is not permission to destroy any image that
+    // may still be sampled. Try a device-wide idle boundary; if even that
+    // cannot be proven, deliberately leak the Rust image owners rather than
+    // issue Vulkan destruction calls against live driver references.
+    let frame_completion_proven = matches!(
+        &outcome,
+        FrameRetireOutcome::Idle
+            | FrameRetireOutcome::Completed { .. }
+            | FrameRetireOutcome::BackendError { .. }
+    );
+    let device_idle_proven = if frame_completion_proven {
+        false
+    } else {
+        match active._gpu.wait_for_device_idle() {
+            Ok(()) => {
+                if let Err(error) = active.frame_coordinator
+                    .cancel_in_flight_after_device_idle(backend)
+                {
+                    eprintln!("Peanuts GPU submission cancellation after device-idle failed: {error:?}");
+                }
+                if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
+                    if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+                        if let Err(error) = manager.cancel_submission(serial) {
+                            eprintln!("Native GPU submission {serial} device-idle cancellation failed: {error:?}");
+                            active.in_flight_gpu_memory_submission_serial = Some(serial);
+                        }
+                    }
+                }
+                true
+            }
+            Err(error) => {
+                eprintln!("Peanuts Vulkan device-idle proof failed; guest texture owners will be abandoned: {error:?}");
+                false
+            }
+        }
+    };
+    if frame_completion_proven || device_idle_proven {
+        active.guest_texture_resources.clear();
+    } else {
+        let unsafe_to_drop = core::mem::take(&mut active.guest_texture_resources);
+        core::mem::forget(unsafe_to_drop);
+    }
+
     if let Some(serial) = active.pending_gpu_memory_submission_serial {
         if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
             match manager.cancel_submission(serial) {
@@ -1045,6 +1101,9 @@ struct ActiveVulkanWindow {
     pending_gpu_memory_submission_serial: Option<u64>,
     pending_gpu_memory_session_handle: Option<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
+    // Keep images alive across the draw submission until the real frame fence
+    // signals. This field drops before VulkanAndroidDevice destroys VkDevice.
+    guest_texture_resources: Vec<VulkanGuestTextureResource>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -2012,6 +2071,7 @@ pub fn android_main(app: AndroidApp) {
                                     pending_gpu_memory_submission_serial: None,
                                     pending_gpu_memory_session_handle: None,
                                     in_flight_gpu_memory_submission_serial: None,
+                                    guest_texture_resources: Vec::new(),
                                     _gpu: gpu,
                                     _window: window,
                                 });
