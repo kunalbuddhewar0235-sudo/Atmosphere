@@ -1769,7 +1769,7 @@ mod tests {
             Gm20bExitInstructionClass::VertexAConditionalFcsMTr,
         );
         assert_eq!(
-            classify_gm20b_exit_instruction(raw | (1 << 16)),
+            classify_gm20b_exit_instruction(raw | (1 << 19)),
             Gm20bExitInstructionClass::Unsupported,
         );
     }
