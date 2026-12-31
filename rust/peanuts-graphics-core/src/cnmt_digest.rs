@@ -1,16 +1,30 @@
-//! Rust-owned CNMT trailing-digest policy and constant-time comparison.
-//! SHA-256 is computed by the pure Rust streaming implementation.
+//! Development-form CNMT trailing-digest verification helper.
+//! Retail production CNMT carries this value from its development counterpart,
+//! so do not use this self-hash check to authenticate retail CNMT bytes. Retail
+//! bytes are authenticated by the containing NCA Sign1 and section hash tree.
 
-use core::{mem, ptr, slice};
-use crate::cnmt::{CNMT_DIGEST_SIZE, CNMT_HEADER_SIZE, CNMT_MAXIMUM_FILE_SIZE};
+use core::mem;
+use crate::cnmt::CNMT_DIGEST_SIZE;
+
+#[cfg(any(test, feature = "development-cnmt-digest"))]
+use core::{ptr, slice};
+#[cfg(any(test, feature = "development-cnmt-digest"))]
+use crate::cnmt::{CNMT_HEADER_SIZE, CNMT_MAXIMUM_FILE_SIZE};
+#[cfg(any(test, feature = "development-cnmt-digest"))]
 use crate::sha256::digest;
 
+#[cfg(any(test, feature = "development-cnmt-digest"))]
 pub const CNMT_DIGEST_OK:i32=0;
+#[cfg(any(test, feature = "development-cnmt-digest"))]
 pub const CNMT_DIGEST_INVALID_INPUT:i32=1;
+#[cfg(any(test, feature = "development-cnmt-digest"))]
 pub const CNMT_DIGEST_FILE_TOO_SMALL:i32=2;
+#[cfg(any(test, feature = "development-cnmt-digest"))]
 pub const CNMT_DIGEST_FILE_TOO_LARGE:i32=3;
+#[cfg(any(test, feature = "development-cnmt-digest"))]
 pub const CNMT_DIGEST_MISMATCH:i32=4;
 
+#[cfg(any(test, feature = "development-cnmt-digest"))]
 fn validate_span(bytes:*const u8,size:usize)->Result<usize,i32>{
     if bytes.is_null(){return Err(CNMT_DIGEST_INVALID_INPUT);}
     if size>CNMT_MAXIMUM_FILE_SIZE{return Err(CNMT_DIGEST_FILE_TOO_LARGE);}
@@ -19,6 +33,7 @@ fn validate_span(bytes:*const u8,size:usize)->Result<usize,i32>{
     size.checked_sub(CNMT_DIGEST_SIZE).ok_or(CNMT_DIGEST_FILE_TOO_SMALL)
 }
 
+#[cfg(any(test, feature = "development-cnmt-digest"))]
 fn constant_time_equal(lhs:&[u8;CNMT_DIGEST_SIZE],rhs:&[u8])->bool{
     if rhs.len()!=CNMT_DIGEST_SIZE{return false;}
     let mut difference=0u8;
@@ -26,8 +41,10 @@ fn constant_time_equal(lhs:&[u8;CNMT_DIGEST_SIZE],rhs:&[u8])->bool{
     difference==0
 }
 
-/// Verifies the trailing CNMT SHA-256 digest from a safe Rust slice.
-/// Returns the number of authenticated payload bytes before the digest.
+/// Verifies a development-form CNMT self-digest from a safe Rust slice.
+/// This is not valid as a retail CNMT authenticity check: production carries
+/// the development counterpart's digest. Returns the hashed prefix length.
+#[cfg(any(test, feature = "development-cnmt-digest"))]
 pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
     if bytes.len() > CNMT_MAXIMUM_FILE_SIZE {
         return Err(CNMT_DIGEST_FILE_TOO_LARGE);
@@ -54,6 +71,7 @@ pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
 
 /// # Safety
 /// bytes must point to size readable bytes; hashed_bytes must be aligned and writable.
+#[cfg(any(test, feature = "development-cnmt-digest"))]
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_cnmt_digest_verify(
     bytes:*const u8,size:usize,hashed_bytes:*mut usize

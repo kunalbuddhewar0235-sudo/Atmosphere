@@ -196,6 +196,11 @@ impl GuestGpuUploadCache {
         if bytes.is_empty() || bytes.len() as u64 > MAX_GRAPHICS_DRAW_UPLOAD_BYTES {
             return Err("guest GPU upload range is empty or exceeds the bounded upload budget".to_owned());
         }
+        // A replacement can retire both the previous revision and one cache
+        // eviction. Reserve both slots before allocating or publishing a native
+        // resource so retirement itself cannot fail after cache mutation.
+        self.retired.try_reserve(2)
+            .map_err(|_| "guest GPU upload retirement metadata allocation failed".to_owned())?;
         let byte_len = u64::try_from(bytes.len())
             .map_err(|_| "guest GPU upload length does not fit u64".to_owned())?;
         if session_handle == 0 {
@@ -249,7 +254,18 @@ impl GuestGpuUploadCache {
             return Err("new native guest buffer does not cover the exact guest upload".to_owned());
         }
 
-        if let Some(previous) = self.revisions.insert(key, content_revision, allocation) {
+        let previous = match self.revisions.try_insert(key, content_revision, allocation) {
+            Ok(previous) => previous,
+            Err((error, unpublished)) => {
+                // The revision map rejected publication. Release the fully
+                // initialized but unpublished native allocation transactionally.
+                if let Err(release_error) = manager.release(unpublished) {
+                    eprintln!("Peanuts unpublished native GPU buffer rollback failed: {release_error:?}");
+                }
+                return Err(format!("guest GPU upload cache publication failed: {error:?}"));
+            }
+        };
+        if let Some(previous) = previous {
             self.retired.push(previous);
         }
         if self.revisions.len() > MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES {
@@ -260,16 +276,28 @@ impl GuestGpuUploadCache {
         Ok(allocation)
     }
 
-    fn retire_other_sessions(&mut self, session_handle: u64) {
-        self.retired.extend(self.revisions.remove_other_sessions(session_handle));
+    fn retire_other_sessions(&mut self, session_handle: u64) -> Result<(), String> {
+        // Reserve all possible returned allocations before mutating the
+        // revision cache. The map method also reserves its temporary vectors
+        // before removal, so failure leaves both structures unchanged.
+        self.retired.try_reserve(self.revisions.len())
+            .map_err(|_| "guest GPU session-retirement metadata allocation failed".to_owned())?;
+        let stale = self.revisions.try_remove_other_sessions(session_handle)
+            .map_err(|error| format!("guest GPU session retirement failed: {error:?}"))?;
+        self.retired.extend(stale);
+        Ok(())
     }
 
     fn collect_retired(
         &mut self,
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
     ) {
-        let retired = core::mem::take(&mut self.retired);
-        for allocation in retired {
+        // Pop and requeue in the same Vec so the existing capacity is retained.
+        // Process only the entries present at entry: a still-pinned allocation
+        // is requeued for the next fence collection, not retried in a busy loop.
+        let pending_count = self.retired.len();
+        for _ in 0..pending_count {
+            let Some(allocation) = self.retired.pop() else { break; };
             match manager.release(allocation) {
                 Ok(()) | Err(GpuMemoryError::StaleAllocation) => {}
                 Err(GpuMemoryError::AllocationInUse) => self.retired.push(allocation),
@@ -345,8 +373,18 @@ fn native_bindings_for_batch(
     session_handle: u64,
     batch: &StagedGraphicsDrawBatch,
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
+    let upload_count = batch.draws.iter().try_fold(0usize, |total, draw| {
+        total.checked_add(draw.plan.vertex_uploads.len())
+            .and_then(|count| {
+                if draw.plan.index_upload.is_some() {
+                    count.checked_add(1)
+                } else {
+                    Some(count)
+                }
+            })
+    }).ok_or_else(|| "native GPU binding count overflow".to_owned())?;
     let mut bindings = Vec::new();
-    bindings.try_reserve(batch.draws.len().saturating_mul(2))
+    bindings.try_reserve_exact(upload_count)
         .map_err(|_| "native GPU binding list allocation failed".to_owned())?;
     for draw in &batch.draws {
         for spec in &draw.plan.vertex_uploads {
@@ -361,46 +399,54 @@ fn native_bindings_for_batch(
 
 #[cfg(target_os = "android")]
 fn prepare_native_gpu_submission(
-    active: &mut ActiveVulkanWindow,
+    session_handle: u64,
+    gpu: &VulkanAndroidDevice,
+    upload_cache: &mut GuestGpuUploadCache,
+    next_submission_serial: &mut u64,
+    pending_submission_serial: &mut Option<u64>,
+    pending_session_handle: &mut Option<u64>,
     batch: &StagedGraphicsDrawBatch,
 ) -> Result<Vec<NativeGpuBufferBinding>, String> {
-    let session_handle = active.frame_coordinator.queued_session_handle()
-        .filter(|handle| *handle != 0)
-        .ok_or_else(|| "production guest draw rejected: queued batch has no authenticated title session".to_owned())?;
-    let manager = active._gpu.tegra_gpu_memory_manager()
+    if session_handle == 0 {
+        return Err("production guest draw rejected: queued batch has no authenticated title session".to_owned());
+    }
+    let manager = gpu.tegra_gpu_memory_manager()
         .ok_or_else(|| "production guest draw rejected: device-owned native GPU memory manager is unavailable".to_owned())?;
 
     // A pre-submit OutOfDate retry may outlive its title session. The frame
     // coordinator replaces stale queued batches when the active session changes;
     // cancel the corresponding prepared Vulkan-memory submission before pinning
     // the replacement batch, otherwise the new buffers would not be fenced.
-    if let Some(serial) = active.pending_gpu_memory_submission_serial {
-        if active.pending_gpu_memory_session_handle != Some(session_handle) {
+    if let Some(serial) = *pending_submission_serial {
+        if *pending_session_handle != Some(session_handle) {
             manager.cancel_submission(serial)
                 .map_err(|error| format!("stale queued native GPU submission cancellation failed: {error:?}"))?;
-            active.pending_gpu_memory_submission_serial = None;
-            active.pending_gpu_memory_session_handle = None;
+            *pending_submission_serial = None;
+            *pending_session_handle = None;
         }
     }
 
-    active.guest_buffer_upload_cache.retire_other_sessions(session_handle);
+    upload_cache.retire_other_sessions(session_handle)?;
     if batch.draws.is_empty() {
-        active.guest_buffer_upload_cache.collect_retired(manager);
+        upload_cache.collect_retired(manager);
         return Ok(Vec::new());
     }
     let bindings = native_bindings_for_batch(
-        manager, &mut active.guest_buffer_upload_cache, session_handle, batch,
+        manager, upload_cache, session_handle, batch,
     )?;
     if bindings.is_empty() {
         return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
     }
-    if active.pending_gpu_memory_submission_serial.is_none() {
-        let mut resource_ids: Vec<u64> = bindings.iter()
-            .map(|binding| binding.allocation.resource_id)
-            .collect();
+    if pending_submission_serial.is_none() {
+        let mut resource_ids = Vec::new();
+        resource_ids.try_reserve_exact(bindings.len())
+            .map_err(|_| "native GPU submission resource list allocation failed".to_owned())?;
+        for binding in &bindings {
+            resource_ids.push(binding.allocation.resource_id);
+        }
         resource_ids.sort_unstable();
         resource_ids.dedup();
-        let serial = active.next_gpu_memory_submission_serial;
+        let serial = *next_submission_serial;
         if serial == 0 {
             return Err("native GPU submission serial space exhausted".to_owned());
         }
@@ -415,8 +461,8 @@ fn prepare_native_gpu_submission(
         };
         manager.prepare_submission(&submission, &[])
             .map_err(|error| format!("native GPU resource pin/flush preparation failed: {error:?}"))?;
-        active.pending_gpu_memory_submission_serial = Some(serial);
-        active.pending_gpu_memory_session_handle = Some(session_handle);
+        *pending_submission_serial = Some(serial);
+        *pending_session_handle = Some(session_handle);
     }
     Ok(bindings)
 }
@@ -437,24 +483,64 @@ fn settle_native_gpu_submission(
     active.pending_gpu_memory_session_handle = None;
     let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
         eprintln!("Native GPU manager disappeared with a prepared submission {serial}");
-        active.in_flight_gpu_memory_submission_serial = Some(serial);
+        if submitted {
+            active.in_flight_gpu_memory_submission_serial = Some(serial);
+            active.in_flight_gpu_memory_submission_committed = false;
+            active.in_flight_gpu_memory_fence_signaled = false;
+        } else {
+            active.pending_gpu_memory_cancel_serial = Some(serial);
+        }
         return;
     };
     if submitted {
+        active.in_flight_gpu_memory_submission_serial = Some(serial);
+        active.in_flight_gpu_memory_submission_committed = false;
+        active.in_flight_gpu_memory_fence_signaled = false;
         match manager.commit_submission(serial) {
             Ok(()) => {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
+                active.in_flight_gpu_memory_submission_committed = true;
                 active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
             }
             Err(error) => {
+                // Queue acceptance is already real. Keep the prepared memory
+                // pins and retry commit only after this frame's fence signals.
                 eprintln!("Native GPU submission {serial} commit failed after queue acceptance: {error:?}");
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
             }
         }
     } else if let Err(error) = manager.cancel_submission(serial) {
         eprintln!("Unsubmitted native GPU submission {serial} cancellation failed: {error:?}");
-        active.in_flight_gpu_memory_submission_serial = Some(serial);
+        active.pending_gpu_memory_cancel_serial = Some(serial);
     }
+}
+
+#[cfg(target_os = "android")]
+fn retry_pending_native_gpu_memory_cleanup(
+    active: &mut ActiveVulkanWindow,
+    current_session: Option<u64>,
+) -> Result<(), String> {
+    let stale_prepared = active.pending_gpu_memory_submission_serial.is_some()
+        && active.pending_gpu_memory_session_handle != current_session;
+    if active.pending_gpu_memory_cancel_serial.is_none() && !stale_prepared {
+        return Ok(());
+    }
+    let manager = active._gpu.tegra_gpu_memory_manager()
+        .ok_or_else(|| "device-owned native GPU memory manager is unavailable during submission cleanup".to_owned())?;
+
+    if let Some(serial) = active.pending_gpu_memory_cancel_serial {
+        manager.cancel_submission(serial)
+            .map_err(|error| format!("prepared native GPU submission {serial} cancellation retry failed: {error:?}"))?;
+        active.pending_gpu_memory_cancel_serial = None;
+    }
+
+    if let Some(serial) = active.pending_gpu_memory_submission_serial {
+        if active.pending_gpu_memory_session_handle != current_session {
+            manager.cancel_submission(serial)
+                .map_err(|error| format!("stale queued native GPU submission {serial} cancellation retry failed: {error:?}"))?;
+            active.pending_gpu_memory_submission_serial = None;
+            active.pending_gpu_memory_session_handle = None;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "android")]
@@ -482,8 +568,52 @@ fn reconcile_guest_gpu_cache_session(
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-        active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0));
+        if let Err(error) = active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0)) {
+            eprintln!("Peanuts stale native GPU cache session retirement deferred: {error}");
+        }
         active.guest_buffer_upload_cache.collect_retired(manager);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn retire_native_gpu_memory_after_fence(active: &mut ActiveVulkanWindow, context: &str) {
+    if !active.in_flight_gpu_memory_fence_signaled {
+        return;
+    }
+    let Some(serial) = active.in_flight_gpu_memory_submission_serial else {
+        active.in_flight_gpu_memory_submission_committed = false;
+        active.in_flight_gpu_memory_fence_signaled = false;
+        return;
+    };
+    let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
+        eprintln!("Native GPU manager unavailable while retiring {context} submission {serial}");
+        return;
+    };
+
+    if !active.in_flight_gpu_memory_submission_committed {
+        match manager.commit_submission(serial) {
+            Ok(()) => {
+                active.in_flight_gpu_memory_submission_committed = true;
+                active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
+            }
+            Err(error) => {
+                eprintln!("Native GPU submission {serial} deferred commit retry after fence: {error:?}");
+                return;
+            }
+        }
+    }
+
+    match manager.complete_submission(serial) {
+        Ok(_) => {
+            active.in_flight_gpu_memory_submission_serial = None;
+            active.in_flight_gpu_memory_submission_committed = false;
+            active.in_flight_gpu_memory_fence_signaled = false;
+        }
+        Err(error) => {
+            // The fence is already signaled. Preserve the exact serial and retry
+            // manager retirement on the next app-loop pass without resubmitting.
+            eprintln!("Native GPU submission {serial} fence retirement retry required: {error:?}");
+        }
     }
 }
 
@@ -500,20 +630,9 @@ fn retire_active_frame(
         &outcome,
         FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. }
     ) {
-        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} fence retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
-                    }
-                }
-            } else {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
-            }
-        }
+        active.in_flight_gpu_memory_fence_signaled = true;
     }
+    retire_native_gpu_memory_after_fence(active, "frame");
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
@@ -533,17 +652,14 @@ fn finish_active_frame(
         &outcome,
         FrameRetireOutcome::Completed { .. } | FrameRetireOutcome::BackendError { .. }
     ) {
-        if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.complete_submission(serial) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        eprintln!("Native GPU submission {serial} shutdown retirement failed: {error:?}");
-                        active.in_flight_gpu_memory_submission_serial = Some(serial);
-                    }
-                }
-            } else {
-                active.in_flight_gpu_memory_submission_serial = Some(serial);
+        active.in_flight_gpu_memory_fence_signaled = true;
+    }
+    retire_native_gpu_memory_after_fence(active, "shutdown");
+
+    if let Some(serial) = active.pending_gpu_memory_cancel_serial.take() {
+        if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+            if let Err(error) = manager.cancel_submission(serial) {
+                eprintln!("Prepared native GPU submission {serial} shutdown cancellation retry failed: {error:?}");
             }
         }
     }
@@ -573,6 +689,9 @@ struct ActiveVulkanWindow {
     pending_gpu_memory_submission_serial: Option<u64>,
     pending_gpu_memory_session_handle: Option<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
+    in_flight_gpu_memory_submission_committed: bool,
+    in_flight_gpu_memory_fence_signaled: bool,
+    pending_gpu_memory_cancel_serial: Option<u64>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -722,6 +841,9 @@ pub fn android_main(app: AndroidApp) {
                                     pending_gpu_memory_submission_serial: None,
                                     pending_gpu_memory_session_handle: None,
                                     in_flight_gpu_memory_submission_serial: None,
+                                    in_flight_gpu_memory_submission_committed: false,
+                                    in_flight_gpu_memory_fence_signaled: false,
+                                    pending_gpu_memory_cancel_serial: None,
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -801,30 +923,52 @@ pub fn android_main(app: AndroidApp) {
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
                 let mut live_stage_failed = false;
-                let live_present = match active
-                    .frame_coordinator
-                    .prepare_next_batch(&graphics_limits, &mut backend)
+                if active.in_flight_gpu_memory_submission_serial.is_some()
+                    || active.frame_coordinator.has_in_flight()
                 {
-                    Ok(Some(live_batch)) => {
-                        // Detach the staged batch from the coordinator borrow so
-                        // the shell can safely update native GPU pins/cache state.
-                        let live_batch = live_batch.clone();
-                        if active.in_flight_gpu_memory_submission_serial.is_some()
-                            || active.frame_coordinator.has_in_flight()
-                        {
-                            eprintln!("Peanuts guest GPU submission remains pinned after an unretired fence; live draws are paused");
-                            Some(None)
-                        } else {
-                            match prepare_native_gpu_submission(active, &live_batch) {
+                    live_stage_failed = true;
+                }
+                if !live_stage_failed {
+                    if let Err(error) = retry_pending_native_gpu_memory_cleanup(
+                        active, active_title_session_handle(),
+                    ) {
+                        eprintln!("Peanuts native GPU memory cleanup is still pending: {error}");
+                        live_stage_failed = true;
+                    }
+                }
+                let live_present = if live_stage_failed {
+                    None
+                } else {
+                    // Split the mutable owner into disjoint fields. The batch
+                    // stays borrowed from the coordinator through Vulkan
+                    // recording/submission; its staging byte vector is never cloned.
+                    let frame_coordinator = &mut active.frame_coordinator;
+                    let gpu = &mut active._gpu;
+                    let graphics_executor = &mut active.graphics_executor;
+                    let upload_cache = &mut active.guest_buffer_upload_cache;
+                    let next_submission_serial = &mut active.next_gpu_memory_submission_serial;
+                    let pending_submission_serial = &mut active.pending_gpu_memory_submission_serial;
+                    let pending_session_handle = &mut active.pending_gpu_memory_session_handle;
+                    match frame_coordinator.prepare_next_batch_with_session(&graphics_limits, &mut backend) {
+                        Ok(Some((session_handle, live_batch))) => {
+                            match prepare_native_gpu_submission(
+                                session_handle,
+                                gpu,
+                                upload_cache,
+                                next_submission_serial,
+                                pending_submission_serial,
+                                pending_session_handle,
+                                live_batch,
+                            ) {
                                 Ok(native_bindings) => {
-                                    let result = match active.graphics_executor.as_mut() {
+                                    let result = match graphics_executor.as_mut() {
                                         Some(executor) => Some(
-                                            active._gpu.present_graphics_draws_with_native_buffers_tracked(
-                                                clear, executor, &live_batch, &native_bindings,
+                                            gpu.present_graphics_draws_with_native_buffers_tracked(
+                                                clear, executor, live_batch, &native_bindings,
                                             )
                                         ),
                                         None if live_batch.draws.is_empty() => {
-                                            Some(active._gpu.present_clear_frame_tracked(clear))
+                                            Some(gpu.present_clear_frame_tracked(clear))
                                         }
                                         None => None,
                                     };
@@ -836,12 +980,12 @@ pub fn android_main(app: AndroidApp) {
                                 }
                             }
                         }
-                    }
-                    Ok(None) => None,
-                    Err(error) => {
-                        eprintln!("Peanuts live Maxwell draw stage failed: {error:?}");
-                        live_stage_failed = true;
-                        None
+                        Ok(None) => None,
+                        Err(error) => {
+                            eprintln!("Peanuts live Maxwell draw stage failed: {error:?}");
+                            live_stage_failed = true;
+                            None
+                        }
                     }
                 };
                 if let Some(tracked_opt) = live_present {

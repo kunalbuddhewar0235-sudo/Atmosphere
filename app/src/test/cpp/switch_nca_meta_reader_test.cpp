@@ -9,7 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include <vapours/crypto/crypto_sha256_generator.hpp>
 
 using namespace peanuts::content;
 
@@ -92,15 +91,6 @@ std::vector<uint8_t> makePfs0(const std::vector<PfsFile>& files) {
     return output;
 }
 
-void finalizeCnmtDigest(std::vector<uint8_t>& bytes) {
-    assert(bytes.size() >= CnmtReader::kDigestSize);
-    const size_t payloadSize = bytes.size() - CnmtReader::kDigestSize;
-    ams::crypto::Sha256Generator generator{};
-    generator.Initialize();
-    generator.Update(bytes.data(), payloadSize);
-    generator.GetHash(bytes.data() + payloadSize, CnmtReader::kDigestSize);
-}
-
 std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
     // Minimal Application CNMT with its source-defined 0x10-byte extended header.
     std::vector<uint8_t> bytes(
@@ -115,7 +105,9 @@ std::vector<uint8_t> makeCnmt(uint64_t titleId = 0x0100ABCD12340000ull) {
     put32(bytes, 0x08, 7);
     bytes[0x0C] = 0x80; // Application content-meta type.
     bytes[0x0D] = 1;    // Platform marker.
-    finalizeCnmtDigest(bytes);
+    // Retail CNMT carries the development counterpart's digest; use an opaque
+    // sentinel so this fixture does not accidentally self-hash retail bytes.
+    std::fill(bytes.end() - CnmtReader::kDigestSize, bytes.end(), 0xA5u);
     return bytes;
 }
 
@@ -165,7 +157,9 @@ void testExtractsCnmtOnlyFromVerifiedMetaPartitionFs() {
     assert(summary.version == 7);
     assert(summary.contentCount == 0 && summary.contentMetaCount == 0);
     assert(summary.trailingDigestPresent);
-    assert(summary.trailingDigestVerified);
+    // Retail CNMT's trailer is copied from its development counterpart and
+    // is not independently self-hash-verified.
+    assert(!summary.trailingDigestVerified);
     assert(result.extendedMetadata.recognizedType);
     assert(result.extendedMetadata.extendedHeaderValidated);
     assert(result.extendedMetadata.nestedExtendedDataValidated);
@@ -256,10 +250,12 @@ void testRejectsUnverifiedOrWrongNcaSection() {
         NcaMetaNcaError::UnsupportedSectionFormat);
 }
 
-void testRejectsCnmtTrailingDigestMismatch() {
+void testAcceptsRetailCnmtWithOpaqueDevelopmentDigest() {
     auto cnmt = makeCnmt();
-    // Change a record byte without updating the trailing SHA-256.
-    cnmt[0x06] ^= 0x01u; // Change the title ID but preserve structural bounds.
+    // Retail CNMT retains the digest from its development counterpart. Change
+    // a structural record byte without resealing the embedded development
+    // digest; the containing verified NCA section authenticates these bytes.
+    cnmt[0x00] ^= 0x01u; // Change the title ID but preserve structural bounds.
     const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
     MemorySource ncaEntry(sectionBytes);
     std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
@@ -268,24 +264,25 @@ void testRejectsCnmtTrailingDigestMismatch() {
     fsHeader[4] = NcaMetaNcaReader::kEncryptionNone;
 
     CnmtSummary summary{};
-    summary.titleId = 0xDEADBEEF;
-    std::vector<CnmtContentRecord> contents(1);
-    std::vector<CnmtContentMetaRecord> contentMeta(1);
+    std::vector<CnmtContentRecord> contents;
+    std::vector<CnmtContentMetaRecord> contentMeta;
     const auto result = NcaMetaNcaReader::extractCnmt(
         NcaMetaNcaReader::kMetaContentType, fsHeader.data(), fsHeader.size(),
         verifiedRange(sectionBytes.size()), ncaEntry,
         readPlaintext, &ncaEntry, summary, contents, contentMeta);
-    assert(result.error == NcaMetaNcaError::CnmtDigestMismatch);
-    assert(summary.titleId == 0 && !summary.trailingDigestVerified);
+    assert(result.ok());
+    assert(summary.titleId == 0x0100ABCD12340001ull);
+    assert(summary.trailingDigestPresent);
+    assert(!summary.trailingDigestVerified);
     assert(contents.empty() && contentMeta.empty());
 }
 
 void testRejectsInvalidKnownExtendedHeaderBeforePublishingCnmt() {
     auto cnmt = makeCnmt();
     // The packaged header declares an unsupported Application extended-header
-    // size; recompute the trailing digest so this reaches the extended parser.
+    // size. The retail trailer remains opaque while the structural parser
+    // forwards this header to the dedicated extended-header validator.
     put16(cnmt, 0x0E, 0x08);
-    finalizeCnmtDigest(cnmt);
     const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
     MemorySource ncaEntry(sectionBytes);
     std::array<uint8_t, NcaSectionIntegrityVerifier::kFsHeaderSize> fsHeader{};
@@ -320,7 +317,9 @@ void testRejectsInvalidPatchNestedDataBeforePublishingCnmt() {
     cnmt[0x38] = 0x11;
     cnmt[0x39] = 0x22;
     cnmt[0x3A] = 0x33;
-    finalizeCnmtDigest(cnmt);
+    // The retail trailer is opaque; nested-layout validation must not depend
+    // on a development-form self-hash being recomputed.
+    std::fill(cnmt.end() - CnmtReader::kDigestSize, cnmt.end(), 0xA5u);
 
     const auto sectionBytes = makePfs0({{"metadata.cnmt", cnmt}});
     MemorySource ncaEntry(sectionBytes);
@@ -404,7 +403,7 @@ int main() {
     testExtractsCnmtOnlyFromVerifiedMetaPartitionFs();
     testAesCtrPartitionFsUsesPlaintextCallback();
     testRejectsUnverifiedOrWrongNcaSection();
-    testRejectsCnmtTrailingDigestMismatch();
+    testAcceptsRetailCnmtWithOpaqueDevelopmentDigest();
     testRejectsInvalidKnownExtendedHeaderBeforePublishingCnmt();
     testRejectsInvalidPatchNestedDataBeforePublishingCnmt();
     testRejectsMissingDuplicateAndMalformedCnmtEntries();

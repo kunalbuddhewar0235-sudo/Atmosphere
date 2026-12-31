@@ -202,10 +202,11 @@ fn verify_catalog(
     result
 }
 
-/// Errors produced when reconciling a digest-verified CNMT against a parsed
+/// Errors produced when reconciling an NCA-authenticated CNMT against a parsed
 /// package archive. Record-index variants identify the first invalid CNMT row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogValidationError {
+    /// The required final 0x20-byte CNMT trailer is absent.
     UnverifiedCnmt,
     MetadataRecordCountMismatch,
     TooManyPackageEntries,
@@ -236,7 +237,7 @@ pub struct VerifiedPackageContentEntry {
     pub size: u64,
 }
 
-/// Fully reconciled content metadata for one digest-verified CNMT and one
+/// Fully reconciled content metadata for one NCA-authenticated CNMT and one
 /// PFS0 package. Entries are emitted in CNMT order, not package order.
 /// Actual NCA payload hashes are checked separately by verify_nca_content_hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,7 +405,7 @@ pub enum NcaContentHashError {
 }
 
 /// An NCA entry whose complete bytes matched the SHA-256 stored in its
-/// digest-verified CNMT record. This proves hash consistency only: it does not
+/// NCA-authenticated CNMT record. This proves hash consistency only: it does not
 /// establish the authenticity of the CNMT/NCA signatures or decrypt content.
 #[derive(Clone, Copy)]
 pub struct CnmtHashMatchedNcaEntry<'source> {
@@ -479,15 +480,20 @@ struct SafeContentState {
     duplicate_package_entry: bool,
 }
 
-/// Reconciles all content rows from a digest-verified CNMT against the NCA
-/// entries in a parsed outer PFS0 archive. No NCA payload bytes are read here.
+/// Reconciles all content rows from a CNMT whose Meta NCA was authenticated
+/// by Sign1 and its section hash tree against the NCA entries in a parsed outer
+/// PFS0 archive. No NCA payload bytes are read here.
 /// The result contains only indices and declared sizes; use open_entry to
 /// obtain a bounded source after the package source is revalidated.
 pub fn reconcile_verified_cnmt_with_pfs0(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
 ) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
-    if cnmt.summary().trailing_digest_present != 1 || cnmt.summary().trailing_digest_verified != 1 {
+    // A VerifiedCnmt can only be produced after its containing NCA Sign1
+    // and section hash tree have passed. Retail CNMT's embedded digest is
+    // copied from the development counterpart, so trailing_digest_verified
+    // intentionally remains zero and is not an independent trust requirement.
+    if cnmt.summary().trailing_digest_present != 1 {
         return Err(CatalogValidationError::UnverifiedCnmt);
     }
 
@@ -739,7 +745,7 @@ mod tests {
             crate::cnmt::CnmtSummaryFfi {
                 content_count: records.len(),
                 trailing_digest_present: 1,
-                trailing_digest_verified: 1,
+                trailing_digest_verified: 0,
                 ..crate::cnmt::CnmtSummaryFfi::default()
             },
             records,
@@ -952,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_cnmt_records_and_unverified_metadata() {
+    fn rejects_duplicate_records_and_missing_trailer_but_accepts_opaque_retail_digest() {
         let id = content_id(0x54);
         let name = canonical_name(id);
         let package_bytes = make_pfs0(&[(name.as_str(), b"payload")]);
@@ -966,10 +972,19 @@ mod tests {
             Err(CatalogValidationError::DuplicateContentRecord { record_index: 1 })
         );
 
-        let unverified = VerifiedCnmt::from_parts_for_tests(
+        // The authenticated Rust loader leaves the retail development-
+        // counterpart digest unverified as a self-hash, but the catalog must
+        // still accept the NCA-authenticated CNMT and reconcile its records.
+        let retail = verified_cnmt(vec![record(0x54, b"payload".len() as u64)]);
+        assert_eq!(retail.summary().trailing_digest_verified, 0);
+        assert!(reconcile_verified_cnmt_with_pfs0(&package, &retail).is_ok());
+
+        // A structurally parsed CNMT without its required final 0x20-byte
+        // trailer is still rejected before any package content is published.
+        let missing_trailer = VerifiedCnmt::from_parts_for_tests(
             crate::cnmt::CnmtSummaryFfi {
                 content_count: 1,
-                trailing_digest_present: 1,
+                trailing_digest_present: 0,
                 trailing_digest_verified: 0,
                 ..crate::cnmt::CnmtSummaryFfi::default()
             },
@@ -977,7 +992,7 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(
-            reconcile_verified_cnmt_with_pfs0(&package, &unverified),
+            reconcile_verified_cnmt_with_pfs0(&package, &missing_trailer),
             Err(CatalogValidationError::UnverifiedCnmt)
         );
     }
@@ -994,7 +1009,7 @@ mod tests {
             crate::cnmt::CnmtSummaryFfi {
                 content_count: 1,
                 trailing_digest_present: 1,
-                trailing_digest_verified: 1,
+                trailing_digest_verified: 0,
                 ..crate::cnmt::CnmtSummaryFfi::default()
             },
             Vec::new(),

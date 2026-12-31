@@ -92,6 +92,8 @@ public:
     bool rustMemoryEnabled() const;
     int32_t rustMemoryStatus() const;
     uint64_t rustSubmissionFailures() const;
+    // Debug-only one-shot failure injection into the production Rust/Ash Vulkan allocator.
+    bool injectRustAllocationFailureForTesting(uint32_t failpoint, std::string& error);
     // Runs actual VkBuffer allocation, fragmentation, readback and pool reclamation
     // against the Vulkan device borrowed by this cache and its Rust memory context.
     bool runRustMemoryReclamationTest(std::string& reportJson, std::string& error);

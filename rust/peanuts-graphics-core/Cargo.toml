@@ -10,6 +10,12 @@ description = "Rust-native guest memory, executable loading, AArch64 execution a
 name = "peanuts_graphics_core"
 crate-type = ["rlib", "staticlib"]
 
+[features]
+default = []
+# Exposes the development-form CNMT self-digest helper for explicit host tooling.
+# Retail Android builds must not enable this; production CNMT trust comes from NCA Sign1 + HTree.
+development-cnmt-digest = []
+
 [profile.dev]
 opt-level = 2
 panic = "abort"

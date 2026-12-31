@@ -64,6 +64,16 @@ static_assert(offsetof(PeanutsTitleGuestGpuBufferIdentity, content_revision) == 
 // Keep the C++ renderer-wide VRAM budget aware of Rust Vulkan pool slack.
 std::uint64_t peanuts_rust_gpu_memory_pool_reserve_for_budget(
     std::uint64_t total_budget_bytes) noexcept;
+enum PeanutsRustGpuAllocationFailurePoint : std::uint32_t {
+    PEANUTS_RUST_GPU_FAIL_CREATE_BUFFER = 1,
+    PEANUTS_RUST_GPU_FAIL_ALLOCATE_MEMORY = 2,
+    PEANUTS_RUST_GPU_FAIL_MAP_MEMORY = 3,
+    PEANUTS_RUST_GPU_FAIL_MAPPED_BLOCK_READY = 4,
+    PEANUTS_RUST_GPU_FAIL_BIND_BUFFER_MEMORY = 5,
+    PEANUTS_RUST_GPU_FAIL_UPLOAD_FLUSH = 6,
+};
+std::int32_t peanuts_rust_gpu_memory_inject_next_allocation_failure(
+    void* context, std::uint32_t failpoint) noexcept;
 std::int32_t peanuts_rust_gpu_memory_run_reclamation_test(
     void* context,
     PeanutsRustGpuMemoryReclamationReport* output) noexcept;
@@ -172,6 +182,21 @@ std::int32_t peanuts_package_inspect_owned_fd(
 
 // Persistent Rust-owned authenticated NSP title sessions. The package
 // descriptor is transferred to Rust; key byte arrays are borrowed synchronously.
+struct PeanutsTitleSessionMemoryPoolUsage {
+    std::uint64_t application_gameplay_used_bytes;
+    std::uint64_t application_emergency_borrowed_bytes;
+    std::uint64_t applet_used_bytes;
+    std::uint64_t system_core_used_bytes;
+    std::uint64_t system_mod_asset_used_bytes;
+    std::uint64_t fatal_crash_buffer_bytes;
+    std::uint64_t applet_limit_bytes;
+    std::uint64_t system_core_limit_bytes;
+    std::uint64_t system_mod_asset_limit_bytes;
+    std::uint64_t application_emergency_borrow_limit_bytes;
+};
+static_assert(sizeof(PeanutsTitleSessionMemoryPoolUsage) == 80,
+              "Rust title memory-pool usage ABI size mismatch");
+
 struct PeanutsTitleSessionCreateReport {
     std::uint32_t abi_version;
     std::int32_t status;
@@ -179,9 +204,18 @@ struct PeanutsTitleSessionCreateReport {
     std::uint64_t program_id;
     std::uint64_t entry_point;
     std::uint64_t guest_memory_budget_bytes;
+    std::uint64_t application_pool_bytes;
+    std::uint64_t application_gameplay_bytes;
+    std::uint64_t application_emergency_borrow_bytes;
+    std::uint64_t applet_gameplay_bytes;
+    std::uint64_t system_core_bytes;
+    std::uint64_t system_mod_asset_heap_bytes;
+    PeanutsTitleSessionMemoryPoolUsage memory_pool_usage;
 };
-static_assert(sizeof(PeanutsTitleSessionCreateReport) == 40,
+static_assert(sizeof(PeanutsTitleSessionCreateReport) == 168,
               "Rust title-session create report ABI layout mismatch");
+static_assert(offsetof(PeanutsTitleSessionCreateReport, memory_pool_usage) == 88,
+              "Rust title-session create report usage offset mismatch");
 
 struct PeanutsTitleSessionMemoryPressureReport {
     std::uint32_t abi_version;
@@ -193,9 +227,12 @@ struct PeanutsTitleSessionMemoryPressureReport {
     std::uint64_t requested_budget_bytes;
     std::uint64_t applied_budget_bytes;
     std::uint64_t committed_bytes;
+    PeanutsTitleSessionMemoryPoolUsage memory_pool_usage;
 };
-static_assert(sizeof(PeanutsTitleSessionMemoryPressureReport) == 56,
+static_assert(sizeof(PeanutsTitleSessionMemoryPressureReport) == 136,
               "Rust title memory-pressure report ABI size mismatch");
+static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, memory_pool_usage) == 56,
+              "Rust title memory-pressure usage offset mismatch");
 static_assert(offsetof(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40,
               "Rust title memory-pressure report offset mismatch");
 
@@ -443,7 +480,8 @@ std::int32_t peanuts_nca_key_area_key_parse_prod_keys(
     const std::uint8_t* contents,
     std::size_t size,
     std::uint8_t key_index,
-    std::uint8_t generation,
+    std::uint8_t key_generation,
+    std::uint8_t key_generation_2,
     std::uint8_t* output,
     std::size_t output_capacity) noexcept;
 void peanuts_nca_secure_clear_key(
@@ -820,6 +858,30 @@ std::int32_t peanuts_graphics_validate_submission_batch(
     const std::uint8_t* data,
     std::size_t data_bytes,
     PeanutsGraphicsBatchValidation* output) noexcept;
+
+// Direct diagnostic report emitted by Rust's GuestMemoryPools ledger.
+struct PeanutsGuestMemoryPoolDeviceDiagnosticReport {
+    std::uint32_t abi_version;
+    std::int32_t status;
+    std::uint32_t checks_requested;
+    std::uint32_t checks_passed;
+    std::uint32_t application_exhaustion_verified;
+    std::uint32_t applet_exhaustion_verified;
+    std::uint32_t system_core_exhaustion_verified;
+    std::uint32_t system_mod_asset_exhaustion_verified;
+    std::uint32_t emergency_limit_verified;
+    std::uint32_t overflow_rejected;
+    std::uint32_t allocation_failure_rollback_verified;
+    std::uint32_t concurrent_accounting_verified;
+    std::uint32_t low_memory_lease_preserved;
+    std::uint32_t reclamation_verified;
+    std::uint32_t cloned_ledger_shared;
+    std::uint32_t final_accounting_zero;
+};
+static_assert(sizeof(PeanutsGuestMemoryPoolDeviceDiagnosticReport) == 64,
+              "Rust guest-memory pool diagnostic ABI size mismatch");
+std::int32_t peanuts_guest_memory_pool_run_device_diagnostics(
+    PeanutsGuestMemoryPoolDeviceDiagnosticReport* output) noexcept;
 }
 
 static_assert(sizeof(PeanutsStaticElfLoadPlan) == 48, "Rust static ELF plan ABI mismatch");

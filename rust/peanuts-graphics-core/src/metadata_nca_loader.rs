@@ -4,7 +4,8 @@
 //! inspect its content-type byte, but no candidate is trusted on that basis.
 //! A selected Meta NCA must then pass production Sign1 verification and the
 //! NCA filesystem's hierarchical SHA-256 verification before its unique CNMT
-//! entry is accepted after its own trailing digest and structural checks.
+//! entry is accepted after trailer-presence and structural checks. The retail
+//! trailer is carried from the development counterpart and is not self-hashed.
 
 use crate::{
     cnmt_catalog::is_canonical_nca_entry_name,
@@ -47,7 +48,7 @@ pub enum MetadataNcaDiscoveryError {
 /// Only canonical lower-case content-ID NCA names are examined. The content
 /// type byte is used to avoid RSA work on ordinary Program/Control/Data NCAs,
 /// but a Meta candidate is returned only after production header Sign1,
-/// section HTree integrity, a unique CNMT filename, CNMT digest verification,
+/// section HTree integrity, a unique CNMT filename, CNMT trailer presence,
 /// and CNMT structural parsing all pass.
 ///
 /// A rights-ID protected metadata section requires an explicit caller-supplied

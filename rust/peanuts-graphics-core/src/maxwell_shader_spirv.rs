@@ -178,6 +178,7 @@ pub enum SpirvEmitError {
     InvalidHeader,
     UnsupportedVersion(u32),
     MalformedInstruction { word_offset: usize },
+    AllocationFailure,
 }
 
 #[derive(Clone, Copy)]

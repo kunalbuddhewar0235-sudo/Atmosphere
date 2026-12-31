@@ -22,7 +22,8 @@ use crate::maxwell_gm20b_graphics::{
 use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_sph::SphInterpMode;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::Hash;
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 const SPIRV_VERSION_1_3: u32 = 0x0001_0300;
@@ -97,6 +98,19 @@ const FUNCTION_CONTROL_NONE: u32 = 0;
 /// "main\0" -> 0x6e69616d, 0x00000000.
 const ENTRY_MAIN_WORDS: [u32; 2] = [u32::from_le_bytes(*b"main"), 0];
 
+fn reserve_hash_map<K: Eq + Hash, V>(map: &mut HashMap<K, V>, additional: usize) -> Result<(), SpirvEmitError> {
+    map.try_reserve(additional).map_err(|_| SpirvEmitError::AllocationFailure)
+}
+
+fn sorted_keys<K: Copy + Ord>(keys: impl Iterator<Item = K>, count: usize) -> Result<Vec<K>, SpirvEmitError> {
+    let mut ordered = Vec::new();
+    ordered.try_reserve_exact(count).map_err(|_| SpirvEmitError::AllocationFailure)?;
+    ordered.extend(keys);
+    ordered.sort_unstable();
+    Ok(ordered)
+}
+
+
 /// "GLSL.std.450\0" encoded as little-endian UTF-8 null-terminated SPIR-V words.
 const GLSL_STD_450_WORDS: [u32; 4] = [
     u32::from_le_bytes(*b"GLSL"),
@@ -105,13 +119,29 @@ const GLSL_STD_450_WORDS: [u32; 4] = [
     0,
 ];
 
-fn emit(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+fn emit_with_reservation(
+    words: &mut Vec<u32>,
+    opcode: u16,
+    operands: &[u32],
+    reserve: impl FnOnce(&mut Vec<u32>, usize) -> Result<(), ()>,
+) -> Result<(), SpirvEmitError> {
+    let word_count = operands.len().checked_add(1).ok_or(SpirvEmitError::AllocationFailure)?;
+    reserve(words, word_count).map_err(|_| SpirvEmitError::AllocationFailure)?;
     words.push((((operands.len() + 1) as u32) << 16) | u32::from(opcode));
     words.extend_from_slice(operands);
+    Ok(())
+}
+
+fn emit(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) -> Result<(), SpirvEmitError> {
+    emit_with_reservation(words, opcode, operands, |words, additional| {
+        words.try_reserve(additional).map_err(|_| ())
+    })
 }
 
 fn finalize_module(bound: u32, body: Vec<u32>) -> Result<SpirvShaderModule, SpirvEmitError> {
-    let mut words = Vec::with_capacity(5 + body.len());
+    let capacity = 5usize.checked_add(body.len()).ok_or(SpirvEmitError::AllocationFailure)?;
+    let mut words = Vec::new();
+    words.try_reserve_exact(capacity).map_err(|_| SpirvEmitError::AllocationFailure)?;
     words.push(SPIRV_MAGIC);
     words.push(SPIRV_VERSION_1_3);
     words.push(SPIRV_GENERATOR);
@@ -160,9 +190,10 @@ pub fn emit_bootstrap_passthrough_vertex_spirv() -> Result<SpirvShaderModule, Sp
     let pos4 = alloc()?;
     let color = alloc()?;
 
-    let mut body = Vec::with_capacity(96);
-    emit(&mut body, OP_CAPABILITY, &[CAPABILITY_SHADER]);
-    emit(&mut body, OP_MEMORY_MODEL, &[ADDRESSING_MODEL_LOGICAL, MEMORY_MODEL_GLSL450]);
+    let mut body = Vec::new();
+    body.try_reserve_exact(96).map_err(|_| SpirvEmitError::AllocationFailure)?;
+    emit(&mut body, OP_CAPABILITY, &[CAPABILITY_SHADER])?;
+    emit(&mut body, OP_MEMORY_MODEL, &[ADDRESSING_MODEL_LOGICAL, MEMORY_MODEL_GLSL450])?;
     emit(
         &mut body,
         OP_ENTRY_POINT,
@@ -176,39 +207,39 @@ pub fn emit_bootstrap_passthrough_vertex_spirv() -> Result<SpirvShaderModule, Sp
             out_pos,
             out_color,
         ],
-    );
+    )?;
 
-    emit(&mut body, OP_DECORATE, &[in_pos, DECORATION_LOCATION, 0]);
-    emit(&mut body, OP_DECORATE, &[in_color, DECORATION_LOCATION, 1]);
-    emit(&mut body, OP_DECORATE, &[out_pos, DECORATION_BUILT_IN, BUILT_IN_POSITION]);
-    emit(&mut body, OP_DECORATE, &[out_color, DECORATION_LOCATION, 0]);
+    emit(&mut body, OP_DECORATE, &[in_pos, DECORATION_LOCATION, 0])?;
+    emit(&mut body, OP_DECORATE, &[in_color, DECORATION_LOCATION, 1])?;
+    emit(&mut body, OP_DECORATE, &[out_pos, DECORATION_BUILT_IN, BUILT_IN_POSITION])?;
+    emit(&mut body, OP_DECORATE, &[out_color, DECORATION_LOCATION, 0])?;
 
-    emit(&mut body, OP_TYPE_VOID, &[void_ty]);
-    emit(&mut body, OP_TYPE_FLOAT, &[f32_ty, 32]);
-    emit(&mut body, OP_TYPE_VECTOR, &[vec3_ty, f32_ty, 3]);
-    emit(&mut body, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
-    emit(&mut body, OP_TYPE_POINTER, &[ptr_in_vec3_ty, STORAGE_CLASS_INPUT, vec3_ty]);
-    emit(&mut body, OP_TYPE_POINTER, &[ptr_in_vec4_ty, STORAGE_CLASS_INPUT, vec4_ty]);
-    emit(&mut body, OP_TYPE_POINTER, &[ptr_out_vec4_ty, STORAGE_CLASS_OUTPUT, vec4_ty]);
-    emit(&mut body, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
-    emit(&mut body, OP_CONSTANT, &[f32_ty, one_f32, 1.0_f32.to_bits()]);
-    emit(&mut body, OP_VARIABLE, &[ptr_in_vec3_ty, in_pos, STORAGE_CLASS_INPUT]);
-    emit(&mut body, OP_VARIABLE, &[ptr_in_vec4_ty, in_color, STORAGE_CLASS_INPUT]);
-    emit(&mut body, OP_VARIABLE, &[ptr_out_vec4_ty, out_pos, STORAGE_CLASS_OUTPUT]);
-    emit(&mut body, OP_VARIABLE, &[ptr_out_vec4_ty, out_color, STORAGE_CLASS_OUTPUT]);
+    emit(&mut body, OP_TYPE_VOID, &[void_ty])?;
+    emit(&mut body, OP_TYPE_FLOAT, &[f32_ty, 32])?;
+    emit(&mut body, OP_TYPE_VECTOR, &[vec3_ty, f32_ty, 3])?;
+    emit(&mut body, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4])?;
+    emit(&mut body, OP_TYPE_POINTER, &[ptr_in_vec3_ty, STORAGE_CLASS_INPUT, vec3_ty])?;
+    emit(&mut body, OP_TYPE_POINTER, &[ptr_in_vec4_ty, STORAGE_CLASS_INPUT, vec4_ty])?;
+    emit(&mut body, OP_TYPE_POINTER, &[ptr_out_vec4_ty, STORAGE_CLASS_OUTPUT, vec4_ty])?;
+    emit(&mut body, OP_TYPE_FUNCTION, &[fn_ty, void_ty])?;
+    emit(&mut body, OP_CONSTANT, &[f32_ty, one_f32, 1.0_f32.to_bits()])?;
+    emit(&mut body, OP_VARIABLE, &[ptr_in_vec3_ty, in_pos, STORAGE_CLASS_INPUT])?;
+    emit(&mut body, OP_VARIABLE, &[ptr_in_vec4_ty, in_color, STORAGE_CLASS_INPUT])?;
+    emit(&mut body, OP_VARIABLE, &[ptr_out_vec4_ty, out_pos, STORAGE_CLASS_OUTPUT])?;
+    emit(&mut body, OP_VARIABLE, &[ptr_out_vec4_ty, out_color, STORAGE_CLASS_OUTPUT])?;
 
-    emit(&mut body, OP_FUNCTION, &[void_ty, main_fn, FUNCTION_CONTROL_NONE, fn_ty]);
-    emit(&mut body, OP_LABEL, &[label]);
-    emit(&mut body, OP_LOAD, &[vec3_ty, pos3, in_pos]);
-    emit(&mut body, OP_COMPOSITE_EXTRACT, &[f32_ty, px, pos3, 0]);
-    emit(&mut body, OP_COMPOSITE_EXTRACT, &[f32_ty, py, pos3, 1]);
-    emit(&mut body, OP_COMPOSITE_EXTRACT, &[f32_ty, pz, pos3, 2]);
-    emit(&mut body, OP_COMPOSITE_CONSTRUCT, &[vec4_ty, pos4, px, py, pz, one_f32]);
-    emit(&mut body, OP_STORE, &[out_pos, pos4]);
-    emit(&mut body, OP_LOAD, &[vec4_ty, color, in_color]);
-    emit(&mut body, OP_STORE, &[out_color, color]);
-    emit(&mut body, OP_RETURN, &[]);
-    emit(&mut body, OP_FUNCTION_END, &[]);
+    emit(&mut body, OP_FUNCTION, &[void_ty, main_fn, FUNCTION_CONTROL_NONE, fn_ty])?;
+    emit(&mut body, OP_LABEL, &[label])?;
+    emit(&mut body, OP_LOAD, &[vec3_ty, pos3, in_pos])?;
+    emit(&mut body, OP_COMPOSITE_EXTRACT, &[f32_ty, px, pos3, 0])?;
+    emit(&mut body, OP_COMPOSITE_EXTRACT, &[f32_ty, py, pos3, 1])?;
+    emit(&mut body, OP_COMPOSITE_EXTRACT, &[f32_ty, pz, pos3, 2])?;
+    emit(&mut body, OP_COMPOSITE_CONSTRUCT, &[vec4_ty, pos4, px, py, pz, one_f32])?;
+    emit(&mut body, OP_STORE, &[out_pos, pos4])?;
+    emit(&mut body, OP_LOAD, &[vec4_ty, color, in_color])?;
+    emit(&mut body, OP_STORE, &[out_color, color])?;
+    emit(&mut body, OP_RETURN, &[])?;
+    emit(&mut body, OP_FUNCTION_END, &[])?;
 
     finalize_module(next_id, body)
 }
@@ -235,9 +266,10 @@ pub fn emit_bootstrap_passthrough_fragment_spirv() -> Result<SpirvShaderModule, 
     let out_color = alloc()?;
     let color = alloc()?;
 
-    let mut body = Vec::with_capacity(64);
-    emit(&mut body, OP_CAPABILITY, &[CAPABILITY_SHADER]);
-    emit(&mut body, OP_MEMORY_MODEL, &[ADDRESSING_MODEL_LOGICAL, MEMORY_MODEL_GLSL450]);
+    let mut body = Vec::new();
+    body.try_reserve_exact(64).map_err(|_| SpirvEmitError::AllocationFailure)?;
+    emit(&mut body, OP_CAPABILITY, &[CAPABILITY_SHADER])?;
+    emit(&mut body, OP_MEMORY_MODEL, &[ADDRESSING_MODEL_LOGICAL, MEMORY_MODEL_GLSL450])?;
     emit(
         &mut body,
         OP_ENTRY_POINT,
@@ -249,27 +281,27 @@ pub fn emit_bootstrap_passthrough_fragment_spirv() -> Result<SpirvShaderModule, 
             in_color,
             out_color,
         ],
-    );
-    emit(&mut body, OP_EXECUTION_MODE, &[main_fn, EXECUTION_MODE_ORIGIN_UPPER_LEFT]);
+    )?;
+    emit(&mut body, OP_EXECUTION_MODE, &[main_fn, EXECUTION_MODE_ORIGIN_UPPER_LEFT])?;
 
-    emit(&mut body, OP_DECORATE, &[in_color, DECORATION_LOCATION, 0]);
-    emit(&mut body, OP_DECORATE, &[out_color, DECORATION_LOCATION, 0]);
+    emit(&mut body, OP_DECORATE, &[in_color, DECORATION_LOCATION, 0])?;
+    emit(&mut body, OP_DECORATE, &[out_color, DECORATION_LOCATION, 0])?;
 
-    emit(&mut body, OP_TYPE_VOID, &[void_ty]);
-    emit(&mut body, OP_TYPE_FLOAT, &[f32_ty, 32]);
-    emit(&mut body, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
-    emit(&mut body, OP_TYPE_POINTER, &[ptr_in_vec4_ty, STORAGE_CLASS_INPUT, vec4_ty]);
-    emit(&mut body, OP_TYPE_POINTER, &[ptr_out_vec4_ty, STORAGE_CLASS_OUTPUT, vec4_ty]);
-    emit(&mut body, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
-    emit(&mut body, OP_VARIABLE, &[ptr_in_vec4_ty, in_color, STORAGE_CLASS_INPUT]);
-    emit(&mut body, OP_VARIABLE, &[ptr_out_vec4_ty, out_color, STORAGE_CLASS_OUTPUT]);
+    emit(&mut body, OP_TYPE_VOID, &[void_ty])?;
+    emit(&mut body, OP_TYPE_FLOAT, &[f32_ty, 32])?;
+    emit(&mut body, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4])?;
+    emit(&mut body, OP_TYPE_POINTER, &[ptr_in_vec4_ty, STORAGE_CLASS_INPUT, vec4_ty])?;
+    emit(&mut body, OP_TYPE_POINTER, &[ptr_out_vec4_ty, STORAGE_CLASS_OUTPUT, vec4_ty])?;
+    emit(&mut body, OP_TYPE_FUNCTION, &[fn_ty, void_ty])?;
+    emit(&mut body, OP_VARIABLE, &[ptr_in_vec4_ty, in_color, STORAGE_CLASS_INPUT])?;
+    emit(&mut body, OP_VARIABLE, &[ptr_out_vec4_ty, out_color, STORAGE_CLASS_OUTPUT])?;
 
-    emit(&mut body, OP_FUNCTION, &[void_ty, main_fn, FUNCTION_CONTROL_NONE, fn_ty]);
-    emit(&mut body, OP_LABEL, &[label]);
-    emit(&mut body, OP_LOAD, &[vec4_ty, color, in_color]);
-    emit(&mut body, OP_STORE, &[out_color, color]);
-    emit(&mut body, OP_RETURN, &[]);
-    emit(&mut body, OP_FUNCTION_END, &[]);
+    emit(&mut body, OP_FUNCTION, &[void_ty, main_fn, FUNCTION_CONTROL_NONE, fn_ty])?;
+    emit(&mut body, OP_LABEL, &[label])?;
+    emit(&mut body, OP_LOAD, &[vec4_ty, color, in_color])?;
+    emit(&mut body, OP_STORE, &[out_color, color])?;
+    emit(&mut body, OP_RETURN, &[])?;
+    emit(&mut body, OP_FUNCTION_END, &[])?;
 
     finalize_module(next_id, body)
 }
@@ -304,17 +336,17 @@ struct Gm20bSpirvBuilder {
     ptr_out_vec4: Option<u32>,
     ptr_out_f32: Option<u32>,
     ptr_uni_f32: Option<u32>,
-    u32_consts: BTreeMap<u32, u32>,
-    f32_consts: BTreeMap<u32, u32>,
-    cbuf_struct_types: BTreeMap<u32, u32>,
-    cbuf_vars: BTreeMap<u8, u32>,
+    u32_consts: HashMap<u32, u32>,
+    f32_consts: HashMap<u32, u32>,
+    cbuf_struct_types: HashMap<u32, u32>,
+    cbuf_vars: HashMap<u8, u32>,
     glsl_ext: Option<u32>,
     regs: [Option<u32>; 255],
     entry_interface: Vec<u32>,
 }
 
 impl Gm20bSpirvBuilder {
-    fn new(needs_glsl: bool) -> Result<Self, SpirvEmitError> {
+    fn new(needs_glsl: bool, operation_count: usize) -> Result<Self, SpirvEmitError> {
         let mut next_id = 1u32;
         let mut alloc = || -> Result<u32, SpirvEmitError> {
             let id = next_id;
@@ -328,12 +360,30 @@ impl Gm20bSpirvBuilder {
         let vec4_ty = alloc()?;
         let fn_ty = alloc()?;
 
-        let mut types_scalars = Vec::with_capacity(24);
-        emit(&mut types_scalars, OP_TYPE_VOID, &[void_ty]);
-        emit(&mut types_scalars, OP_TYPE_INT, &[u32_ty, 32, 0]);
-        emit(&mut types_scalars, OP_TYPE_FLOAT, &[f32_ty, 32]);
-        emit(&mut types_scalars, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4]);
-        emit(&mut types_scalars, OP_TYPE_FUNCTION, &[fn_ty, void_ty]);
+        let mut types_scalars = Vec::new();
+        types_scalars.try_reserve_exact(24).map_err(|_| SpirvEmitError::AllocationFailure)?;
+        emit(&mut types_scalars, OP_TYPE_VOID, &[void_ty])?;
+        emit(&mut types_scalars, OP_TYPE_INT, &[u32_ty, 32, 0])?;
+        emit(&mut types_scalars, OP_TYPE_FLOAT, &[f32_ty, 32])?;
+        emit(&mut types_scalars, OP_TYPE_VECTOR, &[vec4_ty, f32_ty, 4])?;
+        emit(&mut types_scalars, OP_TYPE_FUNCTION, &[fn_ty, void_ty])?;
+
+        let constant_capacity = operation_count.checked_mul(4)
+            .and_then(|count| count.checked_add(16))
+            .ok_or(SpirvEmitError::AllocationFailure)?;
+        let mut u32_consts = HashMap::new();
+        reserve_hash_map(&mut u32_consts, constant_capacity)?;
+        let mut f32_consts = HashMap::new();
+        reserve_hash_map(&mut f32_consts, constant_capacity)?;
+        let mut cbuf_struct_types = HashMap::new();
+        reserve_hash_map(&mut cbuf_struct_types, usize::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS))?;
+        let mut cbuf_vars = HashMap::new();
+        reserve_hash_map(&mut cbuf_vars, usize::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS))?;
+        let mut entry_interface = Vec::new();
+        entry_interface.try_reserve_exact(
+            crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT * 2
+                + crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT + 4
+        ).map_err(|_| SpirvEmitError::AllocationFailure)?;
 
         Ok(Self {
             next_id,
@@ -352,13 +402,13 @@ impl Gm20bSpirvBuilder {
             ptr_out_vec4: None,
             ptr_out_f32: None,
             ptr_uni_f32: None,
-            u32_consts: BTreeMap::new(),
-            f32_consts: BTreeMap::new(),
-            cbuf_struct_types: BTreeMap::new(),
-            cbuf_vars: BTreeMap::new(),
+            u32_consts,
+            f32_consts,
+            cbuf_struct_types,
+            cbuf_vars,
             glsl_ext,
             regs: [None; 255],
-            entry_interface: Vec::new(),
+            entry_interface,
         })
     }
 
@@ -373,7 +423,7 @@ impl Gm20bSpirvBuilder {
             return Ok(id);
         }
         let id = self.alloc()?;
-        emit(&mut self.constants, OP_CONSTANT, &[self.u32_ty, id, value]);
+        emit(&mut self.constants, OP_CONSTANT, &[self.u32_ty, id, value])?;
         self.u32_consts.insert(value, id);
         Ok(id)
     }
@@ -383,7 +433,7 @@ impl Gm20bSpirvBuilder {
             return Ok(id);
         }
         let id = self.alloc()?;
-        emit(&mut self.constants, OP_CONSTANT, &[self.f32_ty, id, bits]);
+        emit(&mut self.constants, OP_CONSTANT, &[self.f32_ty, id, bits])?;
         self.f32_consts.insert(bits, id);
         Ok(id)
     }
@@ -393,7 +443,7 @@ impl Gm20bSpirvBuilder {
             return Ok(id);
         }
         let id = self.alloc()?;
-        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_INPUT, self.vec4_ty]);
+        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_INPUT, self.vec4_ty])?;
         self.ptr_in_vec4 = Some(id);
         Ok(id)
     }
@@ -403,7 +453,7 @@ impl Gm20bSpirvBuilder {
             return Ok(id);
         }
         let id = self.alloc()?;
-        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_OUTPUT, self.vec4_ty]);
+        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_OUTPUT, self.vec4_ty])?;
         self.ptr_out_vec4 = Some(id);
         Ok(id)
     }
@@ -413,7 +463,7 @@ impl Gm20bSpirvBuilder {
             return Ok(id);
         }
         let id = self.alloc()?;
-        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_OUTPUT, self.f32_ty]);
+        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_OUTPUT, self.f32_ty])?;
         self.ptr_out_f32 = Some(id);
         Ok(id)
     }
@@ -423,7 +473,7 @@ impl Gm20bSpirvBuilder {
             return Ok(id);
         }
         let id = self.alloc()?;
-        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_UNIFORM, self.f32_ty]);
+        emit(&mut self.types_aggregates, OP_TYPE_POINTER, &[id, STORAGE_CLASS_UNIFORM, self.f32_ty])?;
         self.ptr_uni_f32 = Some(id);
         Ok(id)
     }
@@ -434,12 +484,12 @@ impl Gm20bSpirvBuilder {
         } else {
             let len_const = self.const_u32(vec4_len)?;
             let arr_ty = self.alloc()?;
-            emit(&mut self.types_aggregates, OP_TYPE_ARRAY, &[arr_ty, self.vec4_ty, len_const]);
-            emit(&mut self.annotations, OP_DECORATE, &[arr_ty, DECORATION_ARRAY_STRIDE, 16]);
+            emit(&mut self.types_aggregates, OP_TYPE_ARRAY, &[arr_ty, self.vec4_ty, len_const])?;
+            emit(&mut self.annotations, OP_DECORATE, &[arr_ty, DECORATION_ARRAY_STRIDE, 16])?;
             let st_ty = self.alloc()?;
-            emit(&mut self.types_aggregates, OP_TYPE_STRUCT, &[st_ty, arr_ty]);
-            emit(&mut self.annotations, OP_DECORATE, &[st_ty, DECORATION_BLOCK]);
-            emit(&mut self.annotations, OP_MEMBER_DECORATE, &[st_ty, 0, DECORATION_OFFSET, 0]);
+            emit(&mut self.types_aggregates, OP_TYPE_STRUCT, &[st_ty, arr_ty])?;
+            emit(&mut self.annotations, OP_DECORATE, &[st_ty, DECORATION_BLOCK])?;
+            emit(&mut self.annotations, OP_MEMBER_DECORATE, &[st_ty, 0, DECORATION_OFFSET, 0])?;
             self.cbuf_struct_types.insert(vec4_len, st_ty);
             st_ty
         };
@@ -448,11 +498,11 @@ impl Gm20bSpirvBuilder {
             &mut self.types_aggregates,
             OP_TYPE_POINTER,
             &[ptr_struct, STORAGE_CLASS_UNIFORM, struct_ty],
-        );
+        )?;
         let var = self.alloc()?;
-        emit(&mut self.globals, OP_VARIABLE, &[ptr_struct, var, STORAGE_CLASS_UNIFORM]);
-        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_DESCRIPTOR_SET, 0]);
-        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_BINDING, u32::from(index)]);
+        emit(&mut self.globals, OP_VARIABLE, &[ptr_struct, var, STORAGE_CLASS_UNIFORM])?;
+        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_DESCRIPTOR_SET, 0])?;
+        emit(&mut self.annotations, OP_DECORATE, &[var, DECORATION_BINDING, u32::from(index)])?;
         self.cbuf_vars.insert(index, var);
         Ok(())
     }
@@ -494,9 +544,9 @@ impl Gm20bSpirvBuilder {
                     &mut self.body,
                     OP_ACCESS_CHAIN,
                     &[ptr_f32, ptr, cbuf_var, member_zero, vec4_idx, comp_idx],
-                );
+                )?;
                 let loaded = self.alloc()?;
-                emit(&mut self.body, OP_LOAD, &[self.f32_ty, loaded, ptr]);
+                emit(&mut self.body, OP_LOAD, &[self.f32_ty, loaded, ptr])?;
                 Ok(loaded)
             }
         }
@@ -507,12 +557,12 @@ impl Gm20bSpirvBuilder {
         if src.abs {
             let glsl = self.glsl_ext.ok_or(SpirvEmitError::UnsupportedOperation)?;
             let out = self.alloc()?;
-            emit(&mut self.body, OP_EXT_INST, &[self.f32_ty, out, glsl, GLSL_STD_450_FABS, val]);
+            emit(&mut self.body, OP_EXT_INST, &[self.f32_ty, out, glsl, GLSL_STD_450_FABS, val])?;
             val = out;
         }
         if src.negate {
             let out = self.alloc()?;
-            emit(&mut self.body, OP_FNEGATE, &[self.f32_ty, out, val]);
+            emit(&mut self.body, OP_FNEGATE, &[self.f32_ty, out, val])?;
             val = out;
         }
         Ok(val)
@@ -530,7 +580,7 @@ impl Gm20bSpirvBuilder {
             &mut self.body,
             OP_EXT_INST,
             &[self.f32_ty, out, glsl, GLSL_STD_450_FCLAMP, val, zero, one],
-        );
+        )?;
         Ok(out)
     }
 }
@@ -555,48 +605,52 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
         _ => false,
     });
 
-    let mut b = Gm20bSpirvBuilder::new(needs_glsl)?;
+    let mut b = Gm20bSpirvBuilder::new(needs_glsl, ir.ops.len())?;
     let main_fn = b.alloc()?;
     let entry_label = b.alloc()?;
 
     // Pre-declare constant buffer uniform blocks (set = 0, binding = bank).
-    for (&cb_idx, cb_info) in &ir.constant_buffers {
+    for cb_idx in sorted_keys(ir.constant_buffers.keys().copied(), ir.constant_buffers.len())? {
+        let cb_info = ir.constant_buffers.get(&cb_idx).ok_or(SpirvEmitError::UnsupportedOperation)?;
         b.declare_cbuf(cb_idx, cb_info.min_vec4_len)?;
     }
 
     // Declare stage inputs/outputs and pre-load vector inputs once.
-    let mut loaded_generic_inputs: BTreeMap<u8, u32> = BTreeMap::new();
+    let mut loaded_generic_inputs: HashMap<u8, u32> = HashMap::new();
+    reserve_hash_map(&mut loaded_generic_inputs, crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT)?;
     let mut loaded_frag_coord: Option<u32> = None;
     let mut out_pos_var: Option<u32> = None;
-    let mut out_generic_vars: BTreeMap<u8, u32> = BTreeMap::new();
-    let mut out_color_vars: BTreeMap<u8, u32> = BTreeMap::new();
+    let mut out_generic_vars: HashMap<u8, u32> = HashMap::new();
+    reserve_hash_map(&mut out_generic_vars, crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT)?;
+    let mut out_color_vars: HashMap<u8, u32> = HashMap::new();
+    reserve_hash_map(&mut out_color_vars, crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT)?;
     let mut out_depth_var: Option<u32> = None;
 
     match ir.stage {
         ShaderStage::Vertex => {
-            for &loc in ir.vertex_inputs.keys() {
+            for loc in sorted_keys(ir.vertex_inputs.keys().copied(), ir.vertex_inputs.len())? {
                 let ptr_ty = b.ptr_type_in_vec4()?;
                 let var = b.alloc()?;
-                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT]);
-                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, u32::from(loc)]);
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT])?;
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, u32::from(loc)])?;
                 b.entry_interface.push(var);
                 let vec_val = b.alloc()?;
-                emit(&mut b.body, OP_LOAD, &[b.vec4_ty, vec_val, var]);
+                emit(&mut b.body, OP_LOAD, &[b.vec4_ty, vec_val, var])?;
                 loaded_generic_inputs.insert(loc, vec_val);
             }
             if ir.vertex_writes_position.iter().any(|&w| w) {
                 let ptr_ty = b.ptr_type_out_vec4()?;
                 let var = b.alloc()?;
-                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT]);
-                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_BUILT_IN, BUILT_IN_POSITION]);
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT])?;
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_BUILT_IN, BUILT_IN_POSITION])?;
                 b.entry_interface.push(var);
                 out_pos_var = Some(var);
             }
-            for &loc in ir.vertex_generic_outputs.keys() {
+            for loc in sorted_keys(ir.vertex_generic_outputs.keys().copied(), ir.vertex_generic_outputs.len())? {
                 let ptr_ty = b.ptr_type_out_vec4()?;
                 let var = b.alloc()?;
-                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT]);
-                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, u32::from(loc)]);
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT])?;
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, u32::from(loc)])?;
                 b.entry_interface.push(var);
                 out_generic_vars.insert(loc, var);
             }
@@ -605,38 +659,39 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
             if ir.reads_frag_coord {
                 let ptr_ty = b.ptr_type_in_vec4()?;
                 let var = b.alloc()?;
-                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT]);
-                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_BUILT_IN, BUILT_IN_FRAG_COORD]);
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT])?;
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_BUILT_IN, BUILT_IN_FRAG_COORD])?;
                 b.entry_interface.push(var);
                 let vec_val = b.alloc()?;
-                emit(&mut b.body, OP_LOAD, &[b.vec4_ty, vec_val, var]);
+                emit(&mut b.body, OP_LOAD, &[b.vec4_ty, vec_val, var])?;
                 loaded_frag_coord = Some(vec_val);
             }
-            for (&loc, fs_in) in &ir.fragment_inputs {
+            for loc in sorted_keys(ir.fragment_inputs.keys().copied(), ir.fragment_inputs.len())? {
+                let fs_in = ir.fragment_inputs.get(&loc).ok_or(SpirvEmitError::UnsupportedOperation)?;
                 let ptr_ty = b.ptr_type_in_vec4()?;
                 let var = b.alloc()?;
-                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT]);
-                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, u32::from(loc)]);
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT])?;
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, u32::from(loc)])?;
                 match fs_in.mode {
                     SphInterpMode::Constant => {
-                        emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_FLAT]);
+                        emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_FLAT])?;
                     }
                     SphInterpMode::ScreenLinear => {
-                        emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_NO_PERSPECTIVE]);
+                        emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_NO_PERSPECTIVE])?;
                     }
                     SphInterpMode::Perspective | SphInterpMode::Unused => {}
                 }
                 b.entry_interface.push(var);
                 let vec_val = b.alloc()?;
-                emit(&mut b.body, OP_LOAD, &[b.vec4_ty, vec_val, var]);
+                emit(&mut b.body, OP_LOAD, &[b.vec4_ty, vec_val, var])?;
                 loaded_generic_inputs.insert(loc, vec_val);
             }
             for (rt, comps) in ir.fragment_color_outputs.iter().enumerate() {
                 if comps.iter().any(|&w| w) {
                     let ptr_ty = b.ptr_type_out_vec4()?;
                     let var = b.alloc()?;
-                    emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT]);
-                    emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, rt as u32]);
+                    emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT])?;
+                    emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_LOCATION, rt as u32])?;
                     b.entry_interface.push(var);
                     out_color_vars.insert(rt as u8, var);
                 }
@@ -644,8 +699,8 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
             if ir.fragment_depth_register.is_some() {
                 let ptr_ty = b.ptr_type_out_f32()?;
                 let var = b.alloc()?;
-                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT]);
-                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_BUILT_IN, BUILT_IN_FRAG_DEPTH]);
+                emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT])?;
+                emit(&mut b.annotations, OP_DECORATE, &[var, DECORATION_BUILT_IN, BUILT_IN_FRAG_DEPTH])?;
                 b.entry_interface.push(var);
                 out_depth_var = Some(var);
             }
@@ -655,7 +710,8 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
 
     // Track vertex outputs written by AST before final EXIT store.
     let mut vs_pos_vals: [Option<u32>; 4] = [None; 4];
-    let mut vs_generic_vals: BTreeMap<u8, [Option<u32>; 4]> = BTreeMap::new();
+    let mut vs_generic_vals: HashMap<u8, [Option<u32>; 4]> = HashMap::new();
+    reserve_hash_map(&mut vs_generic_vals, crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT)?;
     let mut frag_coord_w: Option<u32> = None;
 
     for op in &ir.ops {
@@ -672,7 +728,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 for i in 0..count {
                     let comp = u32::from(first_component + i);
                     let extracted = b.alloc()?;
-                    emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.f32_ty, extracted, vec_val, comp]);
+                    emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.f32_ty, extracted, vec_val, comp])?;
                     b.reg_store(dst + i, extracted);
                 }
             }
@@ -708,7 +764,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                     &mut b.body,
                     OP_COMPOSITE_EXTRACT,
                     &[b.f32_ty, extracted, fc, u32::from(component)],
-                );
+                )?;
                 let res = b.maybe_saturate(extracted, saturate)?;
                 b.reg_store(dst, res);
             }
@@ -727,7 +783,7 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                     &mut b.body,
                     OP_COMPOSITE_EXTRACT,
                     &[b.f32_ty, base_val, vec_val, u32::from(component)],
-                );
+                )?;
                 let interp_val = match mode {
                     Gm20bIpaMode::Direct | Gm20bIpaMode::Constant => base_val,
                     Gm20bIpaMode::PerspectivePass => {
@@ -736,14 +792,14 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                             None => {
                                 let fc = loaded_frag_coord.ok_or(SpirvEmitError::UnsupportedOperation)?;
                                 let w = b.alloc()?;
-                                emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.f32_ty, w, fc, 3]);
+                                emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.f32_ty, w, fc, 3])?;
                                 frag_coord_w = Some(w);
                                 w
                             }
                         };
                         let mul = b.alloc()?;
-                        emit(&mut b.body, OP_FMUL, &[b.f32_ty, mul, base_val, rcp_w]);
-                        emit(&mut b.annotations, OP_DECORATE, &[mul, DECORATION_NO_CONTRACTION]);
+                        emit(&mut b.body, OP_FMUL, &[b.f32_ty, mul, base_val, rcp_w])?;
+                        emit(&mut b.annotations, OP_DECORATE, &[mul, DECORATION_NO_CONTRACTION])?;
                         mul
                     }
                     Gm20bIpaMode::PerspectiveMultiply { w_reg } => {
@@ -752,18 +808,18 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                             None => {
                                 let fc = loaded_frag_coord.ok_or(SpirvEmitError::UnsupportedOperation)?;
                                 let w = b.alloc()?;
-                                emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.f32_ty, w, fc, 3]);
+                                emit(&mut b.body, OP_COMPOSITE_EXTRACT, &[b.f32_ty, w, fc, 3])?;
                                 frag_coord_w = Some(w);
                                 w
                             }
                         };
                         let scaled = b.alloc()?;
-                        emit(&mut b.body, OP_FMUL, &[b.f32_ty, scaled, base_val, rcp_w]);
-                        emit(&mut b.annotations, OP_DECORATE, &[scaled, DECORATION_NO_CONTRACTION]);
+                        emit(&mut b.body, OP_FMUL, &[b.f32_ty, scaled, base_val, rcp_w])?;
+                        emit(&mut b.annotations, OP_DECORATE, &[scaled, DECORATION_NO_CONTRACTION])?;
                         let w_val = b.reg_load(w_reg)?;
                         let mul = b.alloc()?;
-                        emit(&mut b.body, OP_FMUL, &[b.f32_ty, mul, scaled, w_val]);
-                        emit(&mut b.annotations, OP_DECORATE, &[mul, DECORATION_NO_CONTRACTION]);
+                        emit(&mut b.body, OP_FMUL, &[b.f32_ty, mul, scaled, w_val])?;
+                        emit(&mut b.annotations, OP_DECORATE, &[mul, DECORATION_NO_CONTRACTION])?;
                         mul
                     }
                 };
@@ -778,8 +834,8 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 let a_id = b.load_float_src(a)?;
                 let b_id = b.load_float_src(rhs)?;
                 let sum = b.alloc()?;
-                emit(&mut b.body, OP_FADD, &[b.f32_ty, sum, a_id, b_id]);
-                emit(&mut b.annotations, OP_DECORATE, &[sum, DECORATION_NO_CONTRACTION]);
+                emit(&mut b.body, OP_FADD, &[b.f32_ty, sum, a_id, b_id])?;
+                emit(&mut b.annotations, OP_DECORATE, &[sum, DECORATION_NO_CONTRACTION])?;
                 let res = b.maybe_saturate(sum, saturate)?;
                 b.reg_store(dst, res);
             }
@@ -787,8 +843,8 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 let a_id = b.load_float_src(a)?;
                 let b_id = b.load_float_src(rhs)?;
                 let prod = b.alloc()?;
-                emit(&mut b.body, OP_FMUL, &[b.f32_ty, prod, a_id, b_id]);
-                emit(&mut b.annotations, OP_DECORATE, &[prod, DECORATION_NO_CONTRACTION]);
+                emit(&mut b.body, OP_FMUL, &[b.f32_ty, prod, a_id, b_id])?;
+                emit(&mut b.annotations, OP_DECORATE, &[prod, DECORATION_NO_CONTRACTION])?;
                 let res = b.maybe_saturate(prod, saturate)?;
                 b.reg_store(dst, res);
             }
@@ -808,8 +864,8 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                     &mut b.body,
                     OP_EXT_INST,
                     &[b.f32_ty, fma, glsl, GLSL_STD_450_FMA, a_id, b_id, c_id],
-                );
-                emit(&mut b.annotations, OP_DECORATE, &[fma, DECORATION_NO_CONTRACTION]);
+                )?;
+                emit(&mut b.annotations, OP_DECORATE, &[fma, DECORATION_NO_CONTRACTION])?;
                 let res = b.maybe_saturate(fma, saturate)?;
                 b.reg_store(dst, res);
             }
@@ -828,29 +884,32 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                     None => b.const_f32_bits(1.0_f32.to_bits())?,
                 };
                 let vec_val = b.alloc()?;
-                emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &[b.vec4_ty, vec_val, x, y, z, w]);
-                emit(&mut b.body, OP_STORE, &[var, vec_val]);
+                emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &[b.vec4_ty, vec_val, x, y, z, w])?;
+                emit(&mut b.body, OP_STORE, &[var, vec_val])?;
             }
-            for (&loc, &var) in &out_generic_vars {
+            for loc in sorted_keys(out_generic_vars.keys().copied(), out_generic_vars.len())? {
+                let var = *out_generic_vars.get(&loc).ok_or(SpirvEmitError::UnsupportedOperation)?;
                 let comps = vs_generic_vals.get(&loc).copied().unwrap_or([None; 4]);
                 let x = match comps[0] { Some(v) => v, None => b.const_f32_bits(0)? };
                 let y = match comps[1] { Some(v) => v, None => b.const_f32_bits(0)? };
                 let z = match comps[2] { Some(v) => v, None => b.const_f32_bits(0)? };
                 let w = match comps[3] { Some(v) => v, None => b.const_f32_bits(0)? };
                 let vec_val = b.alloc()?;
-                emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &[b.vec4_ty, vec_val, x, y, z, w]);
-                emit(&mut b.body, OP_STORE, &[var, vec_val]);
+                emit(&mut b.body, OP_COMPOSITE_CONSTRUCT, &[b.vec4_ty, vec_val, x, y, z, w])?;
+                emit(&mut b.body, OP_STORE, &[var, vec_val])?;
             }
         }
         ShaderStage::Fragment => {
             let mut reg_cursor = 0usize;
-            let mut rt_regs: BTreeMap<u8, [Option<u8>; 4]> = BTreeMap::new();
+            let mut rt_regs: HashMap<u8, [Option<u8>; 4]> = HashMap::new();
+            reserve_hash_map(&mut rt_regs, crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT)?;
             for &(rt, comp) in &ir.fragment_color_registers {
                 let entry = rt_regs.entry(rt).or_insert([None; 4]);
                 entry[usize::from(comp)] = Some(reg_cursor as u8);
                 reg_cursor += 1;
             }
-            for (&rt, &var) in &out_color_vars {
+            for rt in sorted_keys(out_color_vars.keys().copied(), out_color_vars.len())? {
+                let var = *out_color_vars.get(&rt).ok_or(SpirvEmitError::UnsupportedOperation)?;
                 let comps = rt_regs.get(&rt).copied().unwrap_or([None; 4]);
                 let mut ids = [0u32; 4];
                 for c in 0..4 {
@@ -864,27 +923,29 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                     &mut b.body,
                     OP_COMPOSITE_CONSTRUCT,
                     &[b.vec4_ty, vec_val, ids[0], ids[1], ids[2], ids[3]],
-                );
-                emit(&mut b.body, OP_STORE, &[var, vec_val]);
+                )?;
+                emit(&mut b.body, OP_STORE, &[var, vec_val])?;
             }
             if let (Some(var), Some(depth_gpr)) = (out_depth_var, ir.fragment_depth_register) {
                 let depth_val = b.reg_load(depth_gpr)?;
-                emit(&mut b.body, OP_STORE, &[var, depth_val]);
+                emit(&mut b.body, OP_STORE, &[var, depth_val])?;
             }
         }
         _ => unreachable!(),
     }
 
     // Assemble module strictly in SPIR-V 1.3 Section 2.4 logical order.
-    let mut words = Vec::with_capacity(
-        32 + b.annotations.len()
-            + b.types_scalars.len()
-            + b.constants.len()
-            + b.types_aggregates.len()
-            + b.globals.len()
-            + b.body.len(),
-    );
-    emit(&mut words, OP_CAPABILITY, &[CAPABILITY_SHADER]);
+    let words_capacity = 32usize
+        .checked_add(b.annotations.len())
+        .and_then(|n| n.checked_add(b.types_scalars.len()))
+        .and_then(|n| n.checked_add(b.constants.len()))
+        .and_then(|n| n.checked_add(b.types_aggregates.len()))
+        .and_then(|n| n.checked_add(b.globals.len()))
+        .and_then(|n| n.checked_add(b.body.len()))
+        .ok_or(SpirvEmitError::AllocationFailure)?;
+    let mut words = Vec::new();
+    words.try_reserve_exact(words_capacity).map_err(|_| SpirvEmitError::AllocationFailure)?;
+    emit(&mut words, OP_CAPABILITY, &[CAPABILITY_SHADER])?;
     if let Some(glsl_ext) = b.glsl_ext {
         emit(
             &mut words,
@@ -896,27 +957,29 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 GLSL_STD_450_WORDS[2],
                 GLSL_STD_450_WORDS[3],
             ],
-        );
+        )?;
     }
-    emit(&mut words, OP_MEMORY_MODEL, &[ADDRESSING_MODEL_LOGICAL, MEMORY_MODEL_GLSL450]);
+    emit(&mut words, OP_MEMORY_MODEL, &[ADDRESSING_MODEL_LOGICAL, MEMORY_MODEL_GLSL450])?;
 
     let exec_model = match ir.stage {
         ShaderStage::Vertex => EXECUTION_MODEL_VERTEX,
         ShaderStage::Fragment => EXECUTION_MODEL_FRAGMENT,
         _ => unreachable!(),
     };
-    let mut ep_ops = Vec::with_capacity(4 + b.entry_interface.len());
+    let ep_capacity = 4usize.checked_add(b.entry_interface.len()).ok_or(SpirvEmitError::AllocationFailure)?;
+    let mut ep_ops = Vec::new();
+    ep_ops.try_reserve_exact(ep_capacity).map_err(|_| SpirvEmitError::AllocationFailure)?;
     ep_ops.push(exec_model);
     ep_ops.push(main_fn);
     ep_ops.push(ENTRY_MAIN_WORDS[0]);
     ep_ops.push(ENTRY_MAIN_WORDS[1]);
     ep_ops.extend_from_slice(&b.entry_interface);
-    emit(&mut words, OP_ENTRY_POINT, &ep_ops);
+    emit(&mut words, OP_ENTRY_POINT, &ep_ops)?;
 
     if ir.stage == ShaderStage::Fragment {
-        emit(&mut words, OP_EXECUTION_MODE, &[main_fn, EXECUTION_MODE_ORIGIN_UPPER_LEFT]);
+        emit(&mut words, OP_EXECUTION_MODE, &[main_fn, EXECUTION_MODE_ORIGIN_UPPER_LEFT])?;
         if out_depth_var.is_some() {
-            emit(&mut words, OP_EXECUTION_MODE, &[main_fn, EXECUTION_MODE_DEPTH_REPLACING]);
+            emit(&mut words, OP_EXECUTION_MODE, &[main_fn, EXECUTION_MODE_DEPTH_REPLACING])?;
         }
     }
 
@@ -925,11 +988,11 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     words.extend_from_slice(&b.constants);
     words.extend_from_slice(&b.types_aggregates);
     words.extend_from_slice(&b.globals);
-    emit(&mut words, OP_FUNCTION, &[b.void_ty, main_fn, FUNCTION_CONTROL_NONE, b.fn_ty]);
-    emit(&mut words, OP_LABEL, &[entry_label]);
+    emit(&mut words, OP_FUNCTION, &[b.void_ty, main_fn, FUNCTION_CONTROL_NONE, b.fn_ty])?;
+    emit(&mut words, OP_LABEL, &[entry_label])?;
     words.extend_from_slice(&b.body);
-    emit(&mut words, OP_RETURN, &[]);
-    emit(&mut words, OP_FUNCTION_END, &[]);
+    emit(&mut words, OP_RETURN, &[])?;
+    emit(&mut words, OP_FUNCTION_END, &[])?;
 
     finalize_module(b.next_id, words)
 }
@@ -969,6 +1032,15 @@ mod tests {
         MaxwellSphHeader, ATTR_OFFSET_GENERIC_BASE, ATTR_OFFSET_POSITION_BASE,
         MAXWELL_COLOR_TARGET_COUNT, MAXWELL_GENERIC_ATTR_COUNT,
     };
+
+    #[test]
+    fn spirv_emission_reservation_failure_does_not_partially_append() {
+        let mut words = vec![SPIRV_MAGIC];
+        let before = words.clone();
+        let result = emit_with_reservation(&mut words, 1, &[7, 8], |_words, _additional| Err(()));
+        assert_eq!(result, Err(SpirvEmitError::AllocationFailure));
+        assert_eq!(words, before);
+    }
 
     fn validate_with_spirv_tools(module: &SpirvShaderModule, label: &str) -> Result<(), String> {
         use std::{

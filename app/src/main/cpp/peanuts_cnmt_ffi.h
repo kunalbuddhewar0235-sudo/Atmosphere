@@ -20,6 +20,8 @@ struct PeanutsCnmtSummaryFfi {
     std::size_t content_meta_count;
     std::size_t opaque_extended_data_bytes;
     std::uint8_t trailing_digest_present;
+    // Zero for retail production metadata: its embedded value is copied from
+    // the development counterpart, not a self-hash of the retail bytes.
     std::uint8_t trailing_digest_verified;
 };
 
@@ -45,6 +47,11 @@ struct PeanutsCnmtContentMetaRecordFfi {
 // -3 header too small; -4 count out of range; -5 layout out of bounds;
 // -6 caller output capacity too small. On -6, summary and required counts
 // are returned and no record array is modified, allowing an exact-size retry.
+// Development-form CNMT only; this self-hash is not a retail CNMT
+// authenticity check. Retail data is authenticated by NCA Sign1 plus its
+// containing section's HierarchicalSha256 tree.
+// Development-form self-hash helper only; declared by the Rust core when
+// built with the `development-cnmt-digest` feature (not in Android retail builds).
 std::int32_t peanuts_cnmt_digest_verify(
     const std::uint8_t* bytes,
     std::size_t size,

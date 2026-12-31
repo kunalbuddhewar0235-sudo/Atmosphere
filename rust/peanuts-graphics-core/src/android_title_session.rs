@@ -7,6 +7,7 @@
 
 use crate::{
     guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity},
+    guest_memory_pools::GuestMemoryPoolSnapshot,
     parallel_runtime_contracts::ResourceAccess,
     authenticated_title_runtime::{
         AuthenticatedTitleRuntime, AuthenticatedTitleRuntimeConfig,
@@ -37,7 +38,7 @@ use std::{
     sync::{Mutex, MutexGuard, OnceLock},
 };
 
-pub const TITLE_SESSION_ABI_VERSION: u32 = 1;
+pub const TITLE_SESSION_ABI_VERSION: u32 = 2;
 pub const TITLE_SESSION_OK: i32 = 0;
 pub const TITLE_SESSION_INVALID_ARGUMENT: i32 = -1;
 pub const TITLE_SESSION_INVALID_FD: i32 = -2;
@@ -52,11 +53,45 @@ pub const TITLE_SESSION_NOT_FOUND: i32 = -10;
 pub const TITLE_SESSION_RUNTIME_FAILED: i32 = -11;
 pub const TITLE_SESSION_INVALID_BUDGET: i32 = -12;
 pub const TITLE_SESSION_INSUFFICIENT_MEMORY: i32 = -13;
+pub const TITLE_SESSION_REGISTRY_ALLOCATION_FAILED: i32 = -14;
 
 pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
 pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 pub const MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Current live and retained bytes in the guest title's three logical pools.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeanutsTitleSessionMemoryPoolUsage {
+    pub application_gameplay_used_bytes: u64,
+    pub application_emergency_borrowed_bytes: u64,
+    pub applet_used_bytes: u64,
+    pub system_core_used_bytes: u64,
+    pub system_mod_asset_used_bytes: u64,
+    pub fatal_crash_buffer_bytes: u64,
+    pub applet_limit_bytes: u64,
+    pub system_core_limit_bytes: u64,
+    pub system_mod_asset_limit_bytes: u64,
+    pub application_emergency_borrow_limit_bytes: u64,
+}
+
+impl From<GuestMemoryPoolSnapshot> for PeanutsTitleSessionMemoryPoolUsage {
+    fn from(snapshot: GuestMemoryPoolSnapshot) -> Self {
+        Self {
+            application_gameplay_used_bytes: snapshot.application_gameplay_used_bytes,
+            application_emergency_borrowed_bytes: snapshot.application_emergency_borrowed_bytes,
+            applet_used_bytes: snapshot.applet_used_bytes,
+            system_core_used_bytes: snapshot.system_core_used_bytes,
+            system_mod_asset_used_bytes: snapshot.system_mod_asset_used_bytes,
+            fatal_crash_buffer_bytes: snapshot.fatal_crash_buffer_bytes,
+            applet_limit_bytes: snapshot.applet_limit_bytes,
+            system_core_limit_bytes: snapshot.system_core_limit_bytes,
+            system_mod_asset_limit_bytes: snapshot.system_mod_asset_limit_bytes,
+            application_emergency_borrow_limit_bytes: snapshot.application_emergency_borrow_limit_bytes,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +102,13 @@ pub struct PeanutsTitleSessionCreateReport {
     pub program_id: u64,
     pub entry_point: u64,
     pub guest_memory_budget_bytes: u64,
+    pub application_pool_bytes: u64,
+    pub application_gameplay_bytes: u64,
+    pub application_emergency_borrow_bytes: u64,
+    pub applet_gameplay_bytes: u64,
+    pub system_core_bytes: u64,
+    pub system_mod_asset_heap_bytes: u64,
+    pub memory_pool_usage: PeanutsTitleSessionMemoryPoolUsage,
 }
 
 /// Rust-computed guest-memory plan. Android passes only raw ActivityManager
@@ -196,6 +238,14 @@ impl Drop for SessionCreationReservation {
     }
 }
 
+fn try_reserve_registry_entries<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, V>,
+    additional: usize,
+) -> Result<(), i32> {
+    map.try_reserve(additional)
+        .map_err(|_| TITLE_SESSION_REGISTRY_ALLOCATION_FAILED)
+}
+
 fn registry() -> &'static Mutex<HashMap<u64, ActiveTitleSession>> {
     SESSION_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -228,26 +278,38 @@ fn lock_hid_input_for_session(
 pub fn apply_title_memory_pressure_sample(
     session_handle: u64,
     sample: GuestMemoryBudgetSample,
-) -> Result<(i32, u64, u64, u64, u64, u64), i32> {
+) -> Result<(i32, u64, u64, u64, u64, u64, PeanutsTitleSessionMemoryPoolUsage), i32> {
     if session_handle == 0 {
         return Err(TITLE_SESSION_INVALID_ARGUMENT);
     }
+    let mut sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get_mut(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    // The guest physical ceiling is fixed at 4 GiB; host pressure only lowers
+    // the resident backing budget.
     let plan = calculate_guest_memory_budget(sample);
     let requested = if plan.status == 0 {
         plan.guest_memory_budget_bytes
     } else {
         0
     };
-    let mut sessions = registry().lock()
-        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
-    let session = sessions.get_mut(&session_handle)
-        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    if plan.status == 0 {
+        session.runtime.restore_memory_pool_applet_limit();
+    } else {
+        // Keep live applet allocations valid; the 16 MiB target is applied only
+        // when the caller has already released enough evictable overlay buffers.
+        let _ = session.runtime.apply_memory_pool_low_memory_pressure();
+    }
     let released = session.runtime.trim_cached_guest_memory()
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
     let (previous, applied, committed) = session.runtime
         .set_guest_memory_backing_budget(requested)
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
-    Ok((plan.status, released, previous, requested, applied, committed))
+    let memory_pool_usage = session.runtime.memory_pool_snapshot()
+        .map(PeanutsTitleSessionMemoryPoolUsage::from)
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    Ok((plan.status, released, previous, requested, applied, committed, memory_pool_usage))
 }
 
 /// Release the title's bounded pool of currently unused guest backing pages.
@@ -794,6 +856,7 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
     match error {
         AuthenticatedTitleRuntimeError::InvalidConfiguration => TITLE_SESSION_INVALID_ARGUMENT,
         AuthenticatedTitleRuntimeError::Memory(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::MemoryPool(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Catalog(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
@@ -876,6 +939,7 @@ pub struct PeanutsTitleSessionMemoryPressureReport {
     pub requested_budget_bytes: u64,
     pub applied_budget_bytes: u64,
     pub committed_bytes: u64,
+    pub memory_pool_usage: PeanutsTitleSessionMemoryPoolUsage,
 }
 
 /// Rebudget a live title from the latest Android ActivityManager sample.
@@ -909,7 +973,7 @@ pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
         low_ram_device: low_ram_device != 0,
     };
     match apply_title_memory_pressure_sample(session_handle, sample) {
-        Ok((budget_status, released, previous, requested, applied, committed)) => {
+        Ok((budget_status, released, previous, requested, applied, committed, memory_pool_usage)) => {
             *output = PeanutsTitleSessionMemoryPressureReport {
                 abi_version: TITLE_SESSION_ABI_VERSION,
                 status: TITLE_SESSION_OK,
@@ -920,6 +984,7 @@ pub unsafe extern "C" fn peanuts_title_session_apply_memory_pressure(
                 requested_budget_bytes: requested,
                 applied_budget_bytes: applied,
                 committed_bytes: committed,
+                memory_pool_usage,
             };
             TITLE_SESSION_OK
         }
@@ -948,8 +1013,8 @@ pub unsafe extern "C" fn peanuts_title_session_trim_cached_guest_memory(
     }
 }
 
-/// Adaptive title creation. The same Rust-computed plan is passed directly to
-/// process-owned GuestMemory creation. A rejected plan closes the transferred
+/// Create a title using the fixed 4 GiB guest-memory ceiling and the current
+/// Android host-headroom sample. A rejected plan closes the transferred
 /// descriptor and returns before NSP parsing or guest-memory construction.
 #[no_mangle]
 pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
@@ -992,17 +1057,28 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
         return TITLE_SESSION_INVALID_ARGUMENT;
     }
 
-    let mut plan = PeanutsGuestMemoryBudgetReport::default();
-    let plan_status = unsafe {
-        peanuts_guest_memory_budget_plan(
-            total_memory_bytes,
-            available_memory_bytes,
-            memory_threshold_bytes,
-            low_memory,
-            low_ram_device,
-            &mut plan,
-        )
-    };
+    if low_memory > 1 || low_ram_device > 1 {
+        unsafe { drop(File::from_raw_fd(owned_fd)); }
+        unsafe { write_create_report(&mut *output, TITLE_SESSION_INVALID_ARGUMENT); }
+        if let Some(plan) = unsafe { plan_output.as_mut() } {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_ARGUMENT,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
+        }
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
+    let plan = calculate_guest_memory_budget(GuestMemoryBudgetSample {
+        total_memory_bytes,
+        available_memory_bytes,
+        memory_threshold_bytes,
+        low_memory: low_memory != 0,
+        low_ram_device: low_ram_device != 0,
+    });
+    let plan_status = plan.status;
+    let plan = guest_memory_budget_report(plan);
     if let Some(plan_output) = unsafe { plan_output.as_mut() } {
         *plan_output = plan;
     }
@@ -1013,7 +1089,7 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
     }
 
     unsafe {
-        peanuts_title_session_create_from_pfs0_owned_fd(
+        create_title_session(
             owned_fd,
             prod_keys,
             prod_keys_size,
@@ -1031,8 +1107,7 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd_with_me
 /// owned_fd must be an open descriptor transferred to this function; it is
 /// closed on all return paths. Key pointers must reference their declared
 /// readable byte ranges. output must point to one writable report structure.
-#[no_mangle]
-pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
+unsafe fn create_title_session(
     owned_fd: i32,
     prod_keys: *const u8,
     prod_keys_size: usize,
@@ -1065,6 +1140,19 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         return TITLE_SESSION_INVALID_KEYS;
     }
 
+    // Validate caller-controlled arguments before contending for the
+    // process-global title slot. Invalid requests must return their argument
+    // error even while another valid title creation is in progress.
+    let memory_budget = if guest_memory_budget_bytes == 0 {
+        DEFAULT_GUEST_MEMORY_BUDGET_BYTES
+    } else {
+        guest_memory_budget_bytes
+    };
+    if memory_budget == 0 || memory_budget > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES {
+        output_ref.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+
     // Reserve the single title slot before doing expensive authentication or
     // mapping. Concurrent starts cannot temporarily build multiple large
     // address spaces and then reject one only after allocation.
@@ -1091,15 +1179,6 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         }
     };
 
-    let memory_budget = if guest_memory_budget_bytes == 0 {
-        DEFAULT_GUEST_MEMORY_BUDGET_BYTES
-    } else {
-        guest_memory_budget_bytes
-    };
-    if memory_budget == 0 || memory_budget > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES {
-        output_ref.status = TITLE_SESSION_INVALID_ARGUMENT;
-        return TITLE_SESSION_INVALID_ARGUMENT;
-    }
     let config = AuthenticatedTitleRuntimeConfig {
         guest_memory_budget_bytes: memory_budget,
         ..AuthenticatedTitleRuntimeConfig::default()
@@ -1116,6 +1195,25 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
             let status = runtime_error_status(&error);
             output_ref.status = status;
             return status;
+        }
+    };
+
+    let memory_pool_plan = match runtime.memory_pool_plan() {
+        Ok(plan) => plan,
+        Err(_) => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_RUNTIME_FAILED;
+            return TITLE_SESSION_RUNTIME_FAILED;
+        }
+    };
+    let memory_pool_usage = match runtime.memory_pool_snapshot() {
+        Ok(snapshot) => PeanutsTitleSessionMemoryPoolUsage::from(snapshot),
+        Err(_) => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_RUNTIME_FAILED;
+            return TITLE_SESSION_RUNTIME_FAILED;
         }
     };
 
@@ -1162,6 +1260,13 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
         return TITLE_SESSION_HANDLE_EXHAUSTED;
     }
+    if let Err(status) = try_reserve_registry_entries(&mut sessions, 1) {
+        drop(sessions);
+        let mut runtime = runtime;
+        let _ = runtime.stop_and_release();
+        output_ref.status = status;
+        return status;
+    }
 
     let mut input_state = match hid_input_state().lock() {
         Ok(state) => state,
@@ -1195,8 +1300,34 @@ pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
         program_id,
         entry_point,
         guest_memory_budget_bytes: memory_budget,
+        application_pool_bytes: memory_pool_plan.application_pool_bytes,
+        application_gameplay_bytes: memory_pool_plan.application_gameplay_bytes,
+        application_emergency_borrow_bytes: memory_pool_plan.application_emergency_borrow_bytes,
+        applet_gameplay_bytes: memory_pool_plan.applet_gameplay_bytes,
+        system_core_bytes: memory_pool_plan.system_core_bytes,
+        system_mod_asset_heap_bytes: memory_pool_plan.system_mod_asset_heap_bytes,
+        memory_pool_usage,
     };
     TITLE_SESSION_OK
+}
+
+/// Direct title creation is also bounded by the fixed 4 GiB ceiling.
+#[no_mangle]
+pub unsafe extern "C" fn peanuts_title_session_create_from_pfs0_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    guest_memory_budget_bytes: u64,
+    output: *mut PeanutsTitleSessionCreateReport,
+) -> i32 {
+    unsafe {
+        create_title_session(
+            owned_fd, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            guest_memory_budget_bytes, output,
+        )
+    }
 }
 
 /// Execute one bounded CPU slice for a live title session.
@@ -1867,14 +1998,17 @@ pub unsafe extern "C" fn peanuts_title_session_stop_and_release(
 
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<usize>() == 8
-        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 40
+        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 168
+        && core::mem::size_of::<PeanutsTitleSessionMemoryPoolUsage>() == 80
+        && core::mem::offset_of!(PeanutsTitleSessionCreateReport, memory_pool_usage) == 88
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
         && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
         && core::mem::size_of::<PeanutsGuestMemoryBudgetReport>() == 64
-        && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 56
+        && core::mem::size_of::<PeanutsTitleSessionMemoryPressureReport>() == 136
         && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, applied_budget_bytes) == 40
+        && core::mem::offset_of!(PeanutsTitleSessionMemoryPressureReport, memory_pool_usage) == 56
         && crate::guest_memory_budget::abi_self_check()
         && MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES == 64 * 1024 * 1024
         && core::mem::size_of::<PeanutsTitleGpuMemoryObjectIdentity>() == 16
@@ -1971,6 +2105,37 @@ mod tests {
         assert_eq!(plan.status, TITLE_SESSION_INSUFFICIENT_MEMORY);
         assert_eq!(plan.guest_memory_budget_bytes, 0);
         assert_ne!(plan.flags & crate::guest_memory_budget::MEMORY_PLAN_FLAG_LOW_MEMORY, 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fixed_four_gib_ceiling_reaches_the_real_title_loader_and_ignores_host_surplus() {
+        let (path, fd) = create_temporary_file(b"not a package");
+        let keys = [b'k'];
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        let mut plan = PeanutsGuestMemoryBudgetReport::default();
+        let status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+                fd,
+                keys.as_ptr(),
+                keys.len(),
+                core::ptr::null(),
+                0,
+                16 * 1024 * 1024 * 1024,
+                15 * 1024 * 1024 * 1024,
+                512 * 1024 * 1024,
+                0,
+                0,
+                &mut report,
+                &mut plan,
+            )
+        };
+        // The bad package is reached only after the host planner accepts the
+        // fixed 4 GiB ceiling; abundant host RAM cannot increase that ceiling.
+        assert_eq!(status, TITLE_SESSION_LOAD_FAILED);
+        assert_eq!(plan.status, TITLE_SESSION_OK);
+        assert_eq!(plan.effective_cap_bytes, 4 * 1024 * 1024 * 1024);
+        assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2125,6 +2290,45 @@ mod tests {
             unsafe { peanuts_title_session_stop_and_release(0) },
             TITLE_SESSION_NOT_FOUND
         );
+    }
+
+    #[test]
+    fn memory_pool_usage_ffi_snapshot_preserves_all_counters_and_limits() {
+        let snapshot = GuestMemoryPoolSnapshot {
+            application_gameplay_used_bytes: 0x1000,
+            application_emergency_borrowed_bytes: 0x2000,
+            applet_used_bytes: 0x3000,
+            system_core_used_bytes: 0x4000,
+            system_mod_asset_used_bytes: 0x5000,
+            fatal_crash_buffer_bytes: 0x6000,
+            applet_limit_bytes: 0x7000,
+            system_core_limit_bytes: 0x8000,
+            system_mod_asset_limit_bytes: 0x9000,
+            application_emergency_borrow_limit_bytes: 0xA000,
+        };
+        let report = PeanutsTitleSessionMemoryPoolUsage::from(snapshot);
+        assert_eq!(report.application_gameplay_used_bytes, 0x1000);
+        assert_eq!(report.application_emergency_borrowed_bytes, 0x2000);
+        assert_eq!(report.applet_used_bytes, 0x3000);
+        assert_eq!(report.system_core_used_bytes, 0x4000);
+        assert_eq!(report.system_mod_asset_used_bytes, 0x5000);
+        assert_eq!(report.fatal_crash_buffer_bytes, 0x6000);
+        assert_eq!(report.applet_limit_bytes, 0x7000);
+        assert_eq!(report.system_core_limit_bytes, 0x8000);
+        assert_eq!(report.system_mod_asset_limit_bytes, 0x9000);
+        assert_eq!(report.application_emergency_borrow_limit_bytes, 0xA000);
+    }
+
+    #[test]
+    fn registry_capacity_overflow_returns_allocation_error_without_mutation() {
+        let mut map = HashMap::<u64, u64>::new();
+        assert_eq!(
+            try_reserve_registry_entries(&mut map, usize::MAX),
+            Err(TITLE_SESSION_REGISTRY_ALLOCATION_FAILED),
+        );
+        assert!(map.is_empty());
+        assert_eq!(try_reserve_registry_entries(&mut map, 1), Ok(()));
+        assert!(map.is_empty());
     }
 
     #[test]

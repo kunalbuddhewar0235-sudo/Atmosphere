@@ -198,6 +198,49 @@ pub(crate) fn inspect_nca_content_type(
 
 pub const NCA_CONTENT_TYPE_META: u8 = 1;
 
+/// Read-only data view carrying the stronger trust guarantee required for
+/// title metadata: the containing NCA passed production Sign1 and its selected
+/// filesystem passed the HierarchicalSha256 integrity tree. This wrapper can
+/// only be created by the authenticated metadata-NCA opener in production;
+/// section-only verification deliberately returns the weaker base view.
+pub struct AuthenticatedNcaVerifiedDataSource<'view, 'source> {
+    inner: &'view NcaVerifiedDataSource<'source>,
+}
+
+impl ReadAt for AuthenticatedNcaVerifiedDataSource<'_, '_> {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn is_stable(&self) -> bool {
+        self.inner.is_stable()
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        self.inner.read_at(offset, output)
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        self.inner.read_exact_at(offset, output, expected_source_len)
+    }
+}
+
+#[cfg(test)]
+impl<'view, 'source> AuthenticatedNcaVerifiedDataSource<'view, 'source> {
+    /// Allows unit tests to exercise CNMT parsing with a hash-tree-verified
+    /// synthetic section. Production code cannot call this constructor.
+    pub(crate) fn from_section_verified_for_test(
+        inner: &'view NcaVerifiedDataSource<'source>,
+    ) -> Self {
+        Self { inner }
+    }
+}
+
 /// Opens a package-sourced NCA only when its decrypted header marks it as a
 /// Meta NCA, then verifies production Sign1 and the selected filesystem's
 /// hierarchical integrity tree. This path deliberately does not require a
@@ -208,7 +251,7 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
     title_keys_contents: Option<&[u8]>,
     filesystem_index: usize,
     consume: impl FnOnce(
-        &NcaVerifiedDataSource<'_>,
+        &AuthenticatedNcaVerifiedDataSource<'_, '_>,
         NcaMainHeaderMetadataFfi,
         NcaFsHeaderMetadata,
     ) -> R,
@@ -223,7 +266,11 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
         Some(NCA_CONTENT_TYPE_META),
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
-            consume(verified, metadata, fs_metadata)
+            // This is the only production constructor for the stronger view.
+            // The inner opener has already required production Sign1 and
+            // completed the selected section's HierarchicalSha256 checks.
+            let authenticated = AuthenticatedNcaVerifiedDataSource { inner: verified };
+            consume(&authenticated, metadata, fs_metadata)
         },
     )
 }
@@ -414,7 +461,8 @@ fn with_verified_nca_filesystem_inner<R>(
                 let key_area_access_key = parse_key_area_access_key_safe(
                     prod_keys_contents,
                     metadata.key_index,
-                    metadata.proper_key_generation,
+                    metadata.key_generation,
+                    metadata.key_generation2,
                 )
                 .map_err(NcaFilesystemOpenError::KeyAreaAccessKeyParse)?;
 
@@ -454,10 +502,10 @@ fn with_verified_nca_filesystem_inner<R>(
     }
 }
 
-/// Opens an unencrypted or rights-free AES-CTR NCA filesystem. Rights-ID
-/// protected content remains rejected by this API; use the explicit title-key
-/// API below when the caller supplies a matching user-owned title.keys mapping.
-pub fn with_verified_nca_filesystem<R>(
+/// Test-only section-integrity opener. Production code must use the
+/// Sign1-required `with_authenticated_nca_filesystem` entry points.
+#[cfg(test)]
+pub(crate) fn with_verified_nca_filesystem<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
     filesystem_index: usize,
@@ -482,11 +530,11 @@ pub fn with_verified_nca_filesystem<R>(
     )
 }
 
-/// Opens a rights-ID protected NCA filesystem with an explicit user-supplied
-/// title.keys mapping. The exact NCA Rights ID must have one unique mapping.
-/// Ticket parsing/signature verification and titlekek derivation are separate
-/// and are not implied by accepting this externally supplied key.
-pub fn with_verified_nca_filesystem_with_title_keys<R>(
+/// Test-only section-integrity opener with an explicit title.keys mapping.
+/// It deliberately does not authenticate NCA Sign1 and is unavailable in
+/// production builds.
+#[cfg(test)]
+pub(crate) fn with_verified_nca_filesystem_with_title_keys<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
     title_keys_contents: &[u8],
@@ -857,7 +905,7 @@ mod tests {
             crate::cnmt::CnmtSummaryFfi {
                 content_count: 1,
                 trailing_digest_present: 1,
-                trailing_digest_verified: 1,
+                trailing_digest_verified: 0,
                 ..crate::cnmt::CnmtSummaryFfi::default()
             },
             vec![record],
@@ -876,7 +924,7 @@ mod tests {
         }
         output.push('\n');
         if include_key_area {
-            output.push_str("key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n");
+            output.push_str("key_area_key_application_02 = 000102030405060708090a0b0c0d0e0f\n");
         }
         output
     }

@@ -3,8 +3,8 @@
 //! Android supplies platform observations; this module owns policy decisions.
 //! All outputs are advisory. It never changes guest frame cadence or clocks.
 
-pub const MAX_GUEST_RESIDENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_GUEST_RESIDENT_BYTES: u64 = crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
+pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = crate::guest_memory_budget::MINIMUM_HOST_HEADROOM_BYTES;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,13 +118,13 @@ pub fn calculate_guest_memory_budget(
         return GuestMemoryBudgetFfi {
             total_bytes,
             available_bytes,
-            host_reserve_bytes: MINIMUM_HOST_HEADROOM_BYTES,
+            host_reserve_bytes: MINIMUM_HOST_HEADROOM_BYTES.max(threshold_bytes),
             low_memory: u32::from(low_memory),
             ..GuestMemoryBudgetFfi::default()
         };
     }
     let available = available_bytes.min(total_bytes);
-    let reserve = MINIMUM_HOST_HEADROOM_BYTES.max(threshold_bytes);
+    let reserve = MINIMUM_HOST_HEADROOM_BYTES.max(threshold_bytes).max(total_bytes / 4);
     let pressure = low_memory || available <= reserve;
     let recommended = if pressure {
         0
@@ -222,12 +222,12 @@ mod tests {
     }
 
     #[test]
-    fn guest_budget_caps_available_memory_and_preserves_host_reserve() {
+    fn guest_budget_respects_four_gib_cap_and_preserves_host_reserve() {
         let p = calculate_guest_memory_budget(8 * 1024 * 1024 * 1024, u64::MAX, 256 * 1024 * 1024, false);
         assert_eq!(p.sample_valid, 1);
         assert_eq!(p.available_bytes, 8 * 1024 * 1024 * 1024);
-        assert_eq!(p.host_reserve_bytes, MINIMUM_HOST_HEADROOM_BYTES);
-        assert_eq!(p.recommended_maximum_guest_resident_bytes, MAX_GUEST_RESIDENT_BYTES);
+        assert_eq!(p.host_reserve_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(p.recommended_maximum_guest_resident_bytes, 4 * 1024 * 1024 * 1024);
     }
 
     #[test]

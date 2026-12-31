@@ -138,63 +138,63 @@ void testProdKeysHeaderKeyParsing() {
 void testNcaKeyAreaAccessKeyParsing() {
     const std::string valid =
         "master_key_03 = ignored\n"
-        "key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n"
-        "key_area_key_ocean_03 = 101112131415161718191a1b1c1d1e1f\n"
-        "KEY_AREA_KEY_SYSTEM_03 = 202122232425262728292a2b2c2d2e2f\n";
+        "key_area_key_application_02 = 000102030405060708090a0b0c0d0e0f\n"
+        "key_area_key_ocean_02 = 101112131415161718191a1b1c1d1e1f\n"
+        "KEY_AREA_KEY_SYSTEM_02 = 202122232425262728292a2b2c2d2e2f\n";
     std::array<uint8_t, 16> output{};
     for (uint8_t keyIndex = 0; keyIndex < 3; ++keyIndex) {
         output.fill(0xA5);
         const auto parsed = NcaKeyAreaKeyParser::parseProdKeys(
             reinterpret_cast<const uint8_t*>(valid.data()), valid.size(),
-            keyIndex, 3, output.data(), output.size());
+            keyIndex, 3, 0, output.data(), output.size());
         assert(parsed.ok());
         for (size_t i = 0; i < output.size(); ++i)
             assert(output[i] == static_cast<uint8_t>(keyIndex * 0x10u + i));
     }
 
     const std::string duplicate =
-        "key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n"
-        "key_area_key_application_03 = 000102030405060708090a0b0c0d0e0f\n";
+        "key_area_key_application_02 = 000102030405060708090a0b0c0d0e0f\n"
+        "key_area_key_application_02 = 000102030405060708090a0b0c0d0e0f\n";
     output.fill(0xA5);
     assert(NcaKeyAreaKeyParser::parseProdKeys(
         reinterpret_cast<const uint8_t*>(duplicate.data()), duplicate.size(),
-        0, 3, output.data(), output.size()).error ==
+        0, 3, 0, output.data(), output.size()).error ==
         NcaKeyAreaKeyParseError::DuplicateKey);
     assert(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0; }));
 
     const std::string invalidHex =
-        "key_area_key_application_03 = 001122zz445566778899aabbccddeeff\n";
+        "key_area_key_application_02 = 001122zz445566778899aabbccddeeff\n";
     output.fill(0xA5);
     assert(NcaKeyAreaKeyParser::parseProdKeys(
         reinterpret_cast<const uint8_t*>(invalidHex.data()), invalidHex.size(),
-        0, 3, output.data(), output.size()).error ==
+        0, 3, 0, output.data(), output.size()).error ==
         NcaKeyAreaKeyParseError::InvalidKeyHex);
     assert(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0; }));
 
     output.fill(0xA5);
     assert(NcaKeyAreaKeyParser::parseProdKeys(
         reinterpret_cast<const uint8_t*>(valid.data()), valid.size(),
-        0, 4, output.data(), output.size()).error ==
+        0, 4, 0, output.data(), output.size()).error ==
         NcaKeyAreaKeyParseError::MissingKey);
 
     output.fill(0xA5);
     assert(NcaKeyAreaKeyParser::parseProdKeys(
         reinterpret_cast<const uint8_t*>(valid.data()), valid.size(),
-        3, 3, output.data(), output.size()).error ==
+        3, 3, 0, output.data(), output.size()).error ==
         NcaKeyAreaKeyParseError::InvalidKeyIndex);
     assert(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0; }));
 
     output.fill(0xA5);
     assert(NcaKeyAreaKeyParser::parseProdKeys(
         reinterpret_cast<const uint8_t*>(valid.data()), valid.size(),
-        0, 32, output.data(), output.size()).error ==
+        0, 32, 0, output.data(), output.size()).error ==
         NcaKeyAreaKeyParseError::UnsupportedKeyGeneration);
     assert(std::all_of(output.begin(), output.end(), [](uint8_t b) { return b == 0; }));
 
     assert(NcaKeyAreaKeyParser::parseProdKeys(
         reinterpret_cast<const uint8_t*>(valid.data()),
         NcaKeyAreaKeyParser::kMaximumProdKeysBytes + 1u,
-        0, 3, output.data(), output.size()).error ==
+        0, 3, 0, output.data(), output.size()).error ==
         NcaKeyAreaKeyParseError::InputTooLarge);
 }
 

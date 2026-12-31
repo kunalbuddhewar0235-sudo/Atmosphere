@@ -103,11 +103,23 @@ pub fn decrypt_aes_ctr_key(
     Ok(SecretKey16(aes128_decrypt_block(key, encrypted_key)))
 }
 
+/// Build the NCA AES-CTR initial counter for an absolute NCA-entry byte offset.
+///
+/// section_ctr_le is decoded little-endian from FsHeader[0x140..0x148]. The
+/// 16-byte counter stores it big-endian, followed by the absolute NCA-entry
+/// block index in big-endian order.
+pub fn build_nca_ctr_iv(section_ctr_le: u64, nca_offset: u64) -> [u8; AES_BLOCK_SIZE] {
+    let mut iv = [0u8; AES_BLOCK_SIZE];
+    iv[..8].copy_from_slice(&section_ctr_le.to_be_bytes());
+    iv[8..].copy_from_slice(&(nca_offset >> 4).to_be_bytes());
+    iv
+}
+
 /// Decrypt an arbitrary byte range of an NCA AES-CTR section in place.
 ///
-/// The IV is [big-endian upper_iv][big-endian absolute_nca_offset / 16].
 /// The absolute offset is relative to the beginning of the containing NCA
-/// entry, not the section. Unaligned byte ranges are supported.
+/// entry, not the section. Its low four bits select the first byte within the
+/// counter block for unaligned random-access reads.
 pub fn decrypt_aes_ctr_at_offset(
     bytes: &mut [u8],
     key: &[u8],
@@ -135,9 +147,7 @@ pub fn decrypt_aes_ctr_at_offset(
     let cipher = Aes128::new(&key_array);
     key_array.as_mut_slice().zeroize();
 
-    let mut counter = [0u8; AES_BLOCK_SIZE];
-    counter[..8].copy_from_slice(&upper_iv.to_be_bytes());
-    counter[8..].copy_from_slice(&(absolute_nca_offset / AES_BLOCK_SIZE as u64).to_be_bytes());
+    let mut counter = build_nca_ctr_iv(upper_iv, absolute_nca_offset);
 
     let mut stream_offset = (absolute_nca_offset % AES_BLOCK_SIZE as u64) as usize;
     let mut consumed = 0usize;
@@ -665,6 +675,18 @@ mod tests {
             0x13,0xb7,0xf8,0x73,0x5e,0x8c,0xdd,0x4a,
             0x73,0x9c,0xfe,0x2d,0xb2,0x2c,0x7a,0xa5,
         ];
+        assert_eq!(
+            build_nca_ctr_iv(0x0102_0304_0506_0708, 0x0C25),
+            [
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC2,
+            ]
+        );
+        assert_eq!(
+            build_nca_ctr_iv(0x0102_0304_0506_0708, 0x0C00)[8..],
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0]
+        );
+
         let key = aes_key();
         let upper_iv = 0x0102_0304_0506_0708;
         let mut whole = CIPHERTEXT;

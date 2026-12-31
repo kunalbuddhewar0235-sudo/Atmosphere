@@ -104,6 +104,50 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
     bool hit = false;
     if (!cachePtr->rustMemoryEnabled())
         return finish(false, report(false, "rustMemoryContextUnavailable"));
+
+    stage = "vulkanAllocationFailureInjection";
+    const std::array<uint32_t, 6> allocationFailpoints{{
+        PEANUTS_RUST_GPU_FAIL_CREATE_BUFFER,
+        PEANUTS_RUST_GPU_FAIL_ALLOCATE_MEMORY,
+        PEANUTS_RUST_GPU_FAIL_MAP_MEMORY,
+        PEANUTS_RUST_GPU_FAIL_MAPPED_BLOCK_READY,
+        PEANUTS_RUST_GPU_FAIL_BIND_BUFFER_MEMORY,
+        PEANUTS_RUST_GPU_FAIL_UPLOAD_FLUSH,
+    }};
+    uint32_t allocationFailureStagesPassed = 0;
+    for (size_t index = 0; index < allocationFailpoints.size(); ++index) {
+        std::string injectionError;
+        if (!cachePtr->injectRustAllocationFailureForTesting(
+                allocationFailpoints[index], injectionError))
+            return finish(false, report(false, "armVulkanAllocationFailure", injectionError.c_str()));
+
+        const size_t liveBefore = cachePtr->liveCount();
+        const size_t retiredBefore = cachePtr->retiredCount();
+        const uint64_t bytesBefore = cachePtr->allocatedBytes();
+        peanuts::vulkan::GuestBuffer* rejectedCandidate = nullptr;
+        bool rejectedAsCacheHit = false;
+        failure.clear();
+        const bool unexpectedlyPublished = cachePtr->acquire(
+            0x831000ULL + static_cast<uint64_t>(index), 1,
+            first.data(), first.size(), usage,
+            rejectedCandidate, rejectedAsCacheHit, failure);
+        if (unexpectedlyPublished || rejectedCandidate != nullptr || rejectedAsCacheHit ||
+            failure.find("guestBufferCacheRustAllocationFailed:") == std::string::npos ||
+            cachePtr->liveCount() != liveBefore ||
+            cachePtr->retiredCount() != retiredBefore ||
+            cachePtr->allocatedBytes() != bytesBefore) {
+            return finish(false, report(false, "vulkanAllocationFailureRollbackInvariant", failure.c_str()));
+        }
+        ++allocationFailureStagesPassed;
+    }
+    if (allocationFailureStagesPassed != allocationFailpoints.size())
+        return finish(false, report(false, "vulkanAllocationFailureStagesIncomplete"));
+
+    stage = "rustVulkanPoolReclamationAfterInjectedFailures";
+    std::string rustPoolReclamationReport;
+    if (!cachePtr->runRustMemoryReclamationTest(rustPoolReclamationReport, failure))
+        return finish(false, report(false, "rustVulkanPoolReclamationAfterFailure", failure.c_str()));
+
     if (!cachePtr->acquire(0x830001, 1, first.data(), first.size(), usage, initial, hit, failure))
         return finish(false, report(false, "initialUpload", failure.c_str()));
     if (!initial || hit || initial->memory != VK_NULL_HANDLE || !initial->rustOwned ||
@@ -117,11 +161,6 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
         std::memcmp(initialReadback.data(), first.data(), first.size()) == 0;
     if (!initialBytesMatch)
         return finish(false, report(false, "initialUploadBytesMismatch"));
-
-    stage = "rustVulkanPoolReclamation";
-    std::string rustPoolReclamationReport;
-    if (!cachePtr->runRustMemoryReclamationTest(rustPoolReclamationReport, failure))
-        return finish(false, report(false, "rustVulkanPoolReclamation", failure.c_str()));
 
     stage = "cacheHit";
     peanuts::vulkan::GuestBuffer* reused = nullptr;
@@ -205,7 +244,10 @@ Java_org_peanuts_atmosphere_graphics_NativeVulkanProbe_runGuestBufferCacheDevice
         "\"rustSubmissionFailures\":"
         + std::to_string(cachePtr->rustSubmissionFailures()) + ","
         "\"cacheHitsBeforeReset\":1,\"cacheMissesBeforeReset\":2,\"liveEntriesBeforeReset\":1,"
-        "\"retiredEntriesAfterFence\":0,\"submissionFence\":\"passed\"}";
+        "\"retiredEntriesAfterFence\":0,\"submissionFence\":\"passed\","
+        "\"vulkanAllocationFailureInjection\":{\"stagesRequested\":6,\"stagesPassed\":"
+        + std::to_string(allocationFailureStagesPassed) +
+        ",\"rollbackVerified\":true,\"cacheAccountingUnchanged\":true}}";
     const std::string completedJson =
         json.substr(0, json.size() - 1) +
         ",\"rustVulkanPoolReclamation\":" + rustPoolReclamationReport + "}";

@@ -1,9 +1,10 @@
 //! Authenticated, process-owned title execution orchestration.
 //!
 //! One Rust launch-session boundary for a program whose CNMT has already been
-//! loaded from an integrity-verified metadata NCA. The constructor reconciles
-//! the complete outer PFS0 catalog, verifies the selected Program NCA content
-//! hash, authenticates NCA Sign1 / NPDM ACID / NCA Sign2, maps the NSO and
+//! loaded from a production-Sign1-authenticated Meta NCA with a verified section
+//! hash tree. The constructor reconciles the complete outer PFS0 catalog,
+//! verifies the selected Program NCA content hash, authenticates NCA Sign1 /
+//! NPDM ACID / NCA Sign2, maps the NSO and
 //! supported MOD0 relative relocations, creates the owned process stack, and
 //! publishes the authenticated main thread.
 //!
@@ -16,6 +17,11 @@ use crate::cnmt_catalog::{
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
 use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
+use crate::guest_memory_pools::{
+    GuestMemoryPoolError, GuestMemoryPoolPlan, GuestMemoryPoolSnapshot,
+    GuestMemoryPools, PoolBuffer, APPLET_GAMEPLAY_DEFAULT_BYTES,
+    APPLET_GAMEPLAY_MAX_BYTES, APPLET_GAMEPLAY_MIN_BYTES,
+};
 use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity};
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
@@ -51,6 +57,8 @@ use crate::guest_thread_create::{
     GuestThreadEntropySource,
 };
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
+use std::collections::HashMap;
+
 use crate::metadata_nca_loader::{
     discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
 };
@@ -60,7 +68,7 @@ use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
 /// Default logical guest-memory budget. Backing pages are committed lazily;
 /// callers should tune this value from the device memory budget before launch.
-pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 pub const DEFAULT_PROGRAM_MODULE_BASE: u64 = 0x0800_0000;
 pub const DEFAULT_MAIN_STACK_BASE: u64 = 0x6000_0000;
 pub const DEFAULT_MAIN_STACK_SIZE: usize = 1024 * 1024;
@@ -71,6 +79,7 @@ pub const DEFAULT_NSO_ENTRY_NAME: &str = "main";
 pub enum AuthenticatedTitleRuntimeError {
     InvalidConfiguration,
     Memory(MemoryError),
+    MemoryPool(GuestMemoryPoolError),
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
     Pfs0(Pfs0Error),
@@ -104,6 +113,9 @@ pub struct PendingGpuDrawBatch {
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
     fn from(value: MemoryError) -> Self { Self::Memory(value) }
 }
+impl From<GuestMemoryPoolError> for AuthenticatedTitleRuntimeError {
+    fn from(value: GuestMemoryPoolError) -> Self { Self::MemoryPool(value) }
+}
 impl From<CatalogValidationError> for AuthenticatedTitleRuntimeError {
     fn from(value: CatalogValidationError) -> Self { Self::Catalog(value) }
 }
@@ -122,6 +134,8 @@ impl From<NvDrvError> for AuthenticatedTitleRuntimeError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedTitleRuntimeConfig {
     pub guest_memory_budget_bytes: u64,
+    /// Gameplay applet working-set cap, constrained to 16–40 MiB.
+    pub applet_gameplay_limit_bytes: u64,
     pub program_id_offset: u8,
     pub filesystem_index: usize,
     pub npdm_entry_name: String,
@@ -135,6 +149,7 @@ impl Default for AuthenticatedTitleRuntimeConfig {
     fn default() -> Self {
         Self {
             guest_memory_budget_bytes: DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
+            applet_gameplay_limit_bytes: APPLET_GAMEPLAY_DEFAULT_BYTES,
             program_id_offset: 0,
             filesystem_index: 0,
             npdm_entry_name: DEFAULT_NPDM_ENTRY_NAME.to_owned(),
@@ -154,6 +169,8 @@ impl AuthenticatedTitleRuntimeConfig {
             .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
         if self.guest_memory_budget_bytes == 0
             || self.guest_memory_budget_bytes > MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
+            || !(APPLET_GAMEPLAY_MIN_BYTES..=APPLET_GAMEPLAY_MAX_BYTES)
+                .contains(&self.applet_gameplay_limit_bytes)
             || self.npdm_entry_name.is_empty()
             || self.nso_entry_name.is_empty()
             || self.module_base % PAGE_SIZE as u64 != 0
@@ -168,7 +185,7 @@ impl AuthenticatedTitleRuntimeConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct GuestGraphicsShaderCacheKey {
     vertex_slot: u8,
     vertex_memory_handle: u32,
@@ -194,10 +211,13 @@ pub struct AuthenticatedTitleRuntime {
     dispatcher: GuestSvcDispatcher,
     /// Bounded per-title cache keyed by exact guest shader allocation identity
     /// and region revision. A mapping reuse or content write cannot hit stale SPIR-V.
-    guest_graphics_shader_cache: std::collections::BTreeMap<
+    guest_graphics_shader_cache: HashMap<
         GuestGraphicsShaderCacheKey,
         std::sync::Arc<CompiledGuestGraphicsShaderPair>,
     >,
+    /// Present for production authenticated launches. Test-only synthetic
+    /// runtimes can omit it because their tiny fixtures are not memory plans.
+    memory_pools: Option<GuestMemoryPools>,
     released: bool,
 }
 
@@ -207,9 +227,9 @@ impl AuthenticatedTitleRuntime {
     /// process-owned title-loading path used by explicit verified callers.
     ///
     /// The package is streamed through ReadAt; it is not copied into memory.
-    /// Meta NCA Sign1, section integrity, CNMT trailing digest, full package
-    /// catalog reconciliation, Program NCA hash, NPDM ACID, NCA Sign2, and NSO
-    /// loading remain mandatory. The XCI metadata discovery API is separate
+    /// Meta NCA Sign1, section integrity, CNMT trailer presence and structural
+    /// validation, full package catalog reconciliation, Program NCA hash, NPDM
+    /// ACID, NCA Sign2, and NSO loading remain mandatory. The XCI metadata API is separate
     /// until the runtime's PFS0 catalog loader is generalized to HFS0.
     pub fn load_from_pfs0_source(
         source: &dyn ReadAt,
@@ -257,7 +277,15 @@ impl AuthenticatedTitleRuntime {
         let catalog: VerifiedPackageCatalog =
             reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
 
-        let memory = GuestMemory::new(config.guest_memory_budget_bytes)?;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_budget_bytes,
+            config.applet_gameplay_limit_bytes,
+        )?;
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
+        let memory = GuestMemory::new_with_pools(
+            pool_plan.application_gameplay_bytes,
+            memory_pools.clone(),
+        )?;
         let mut coordinator = GuestProcessSessionCoordinator::new();
         let token = coordinator.create_process(memory)?;
 
@@ -279,7 +307,9 @@ impl AuthenticatedTitleRuntime {
             config.module_base,
         )?;
 
-        Self::publish_loaded_program(coordinator, token, loaded_program, &config)
+        Self::publish_loaded_program(
+            coordinator, token, loaded_program, &config, Some(memory_pools),
+        )
     }
 
     #[cfg(test)]
@@ -289,7 +319,7 @@ impl AuthenticatedTitleRuntime {
         loaded_program: LoadedAuthenticatedProgramNso,
         config: &AuthenticatedTitleRuntimeConfig,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
-        Self::publish_loaded_program(coordinator, token, loaded_program, config)
+        Self::publish_loaded_program(coordinator, token, loaded_program, config, None)
     }
 
     fn publish_loaded_program(
@@ -297,6 +327,7 @@ impl AuthenticatedTitleRuntime {
         token: GuestProcessToken,
         loaded_program: LoadedAuthenticatedProgramNso,
         config: &AuthenticatedTitleRuntimeConfig,
+        memory_pools: Option<GuestMemoryPools>,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         let expected_program_id = loaded_program.npdm.program_id();
         let thread_policy = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
@@ -325,7 +356,8 @@ impl AuthenticatedTitleRuntime {
             loaded_program,
             thread_policy,
             dispatcher,
-            guest_graphics_shader_cache: std::collections::BTreeMap::new(),
+            guest_graphics_shader_cache: HashMap::new(),
+            memory_pools,
             released: false,
         })
     }
@@ -379,6 +411,111 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.thread_resource_snapshot(&self.token)?)
+    }
+
+    /// Snapshot the three-pool budgets and live transient allocations.
+    pub fn memory_pool_snapshot(
+        &self,
+    ) -> Result<GuestMemoryPoolSnapshot, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .snapshot())
+    }
+
+    pub fn memory_pool_plan(
+        &self,
+    ) -> Result<GuestMemoryPoolPlan, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .plan())
+    }
+
+    /// Bounded Applet allocation for in-game UI, overlays and logos.
+    pub fn allocate_applet_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .allocate_applet_buffer(bytes)?)
+    }
+
+    /// Bounded 32 MiB System heap for future LayeredFS/mod asset redirection.
+    pub fn allocate_system_mod_asset_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .allocate_system_mod_asset_buffer(bytes)?)
+    }
+
+    /// memlet-style temporary work buffer. Dropping it releases the exact quota.
+    pub fn borrow_system_temporary(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .borrow_system_temporary(bytes)?)
+    }
+
+    pub fn borrow_application_emergency(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .borrow_application_emergency(bytes)?)
+    }
+
+    /// Fatal-style capture storage is allocated on demand and returns to zero at idle.
+    pub fn allocate_fatal_crash_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .allocate_fatal_crash_buffer(bytes)?)
+    }
+
+    pub fn apply_memory_pool_low_memory_pressure(
+        &self,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .apply_low_memory_pressure()?;
+        Ok(())
+    }
+
+    pub fn restore_memory_pool_applet_limit(&self) {
+        if let Some(pools) = &self.memory_pools {
+            pools.restore_applet_gameplay_limit();
+        }
     }
 
     /// Release cached, unmapped host backing pages. Active guest mappings,
@@ -888,6 +1025,24 @@ impl AuthenticatedTitleRuntime {
         if let Some(cached) = self.guest_graphics_shader_cache.get(&key) {
             return Ok(Some((key, std::sync::Arc::clone(cached))));
         }
+        // Charge a bounded temporary System workspace while translating the
+        // guest programs. The multiplier is a conservative quota estimate for
+        // intermediate IR and translated output; the compiler still owns its
+        // internal Vec allocations until its allocator is made pool-aware.
+        let guest_shader_bytes = vertex.image.len()
+            .checked_add(fragment.image.len())
+            .and_then(|size| u64::try_from(size).ok())
+            .ok_or(PendingDrawStageError::AllocationFailure)?;
+        let translation_workspace_bytes = guest_shader_bytes
+            .checked_mul(4)
+            .ok_or(PendingDrawStageError::AllocationFailure)?;
+        let _translation_workspace = self.memory_pools.as_ref()
+            .map(|pools| pools.reserve_system_temporary(translation_workspace_bytes))
+            .transpose()
+            .map_err(|error| PendingDrawStageError::Runtime(
+                AuthenticatedTitleRuntimeError::MemoryPool(error),
+            ))?;
+
         let compiled = CompiledGuestGraphicsShaderPair::from_gm20b_programs(
             &vertex.image,
             &fragment.image,
@@ -1000,13 +1155,18 @@ impl AuthenticatedTitleRuntime {
         }
 
         // Cache publication happens only after every draw image and staging
-        // range in this batch has been validated. Entries are capped per title.
+        // range in this batch has been validated. Reserve every possible new
+        // node before inserting; metadata OOM leaves the prior cache and both
+        // pending work queues unchanged.
+        self.guest_graphics_shader_cache
+            .try_reserve(shader_cache_updates.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         for (key, pair) in shader_cache_updates {
             if self.guest_graphics_shader_cache.len() >= MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES
                 && !self.guest_graphics_shader_cache.contains_key(&key)
             {
-                if let Some(oldest) = self.guest_graphics_shader_cache.keys().next().copied() {
-                    self.guest_graphics_shader_cache.remove(&oldest);
+                if let Some(evicted) = self.guest_graphics_shader_cache.keys().next().copied() {
+                    self.guest_graphics_shader_cache.remove(&evicted);
                 }
             }
             self.guest_graphics_shader_cache.insert(key, pair);
@@ -1284,7 +1444,7 @@ pub(crate) mod tests {
             module_base: 0x1000,
             ..AuthenticatedTitleRuntimeConfig::default()
         };
-        AuthenticatedTitleRuntime::publish_loaded_program(
+        AuthenticatedTitleRuntime::publish_loaded_program_for_tests(
             coordinator,
             token,
             loaded,
@@ -1340,7 +1500,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejects_guest_memory_budget_above_global_four_gib_limit() {
+    fn rejects_guest_memory_budget_above_guest_mode_global_limit() {
         let config = AuthenticatedTitleRuntimeConfig {
             guest_memory_budget_bytes: MAXIMUM_GUEST_MEMORY_BUDGET_BYTES + PAGE_SIZE as u64,
             ..AuthenticatedTitleRuntimeConfig::default()
@@ -1472,7 +1632,7 @@ pub(crate) mod tests {
             module_base: 0x1000,
             ..AuthenticatedTitleRuntimeConfig::default()
         };
-        let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program(
+        let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program_for_tests(
             coordinator, token, loaded, &config,
         ).unwrap();
 
@@ -1683,7 +1843,7 @@ pub(crate) mod tests {
             module_base: 0x1000,
             ..AuthenticatedTitleRuntimeConfig::default()
         };
-        let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program(
+        let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program_for_tests(
             coordinator, token, loaded, &config,
         ).unwrap();
 

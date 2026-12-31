@@ -2,99 +2,41 @@
 //! Logical mappings reserve guest address space; 4 KiB host backing pages are
 //! committed lazily on writes, keeping large guest heaps sparse.
 use std::alloc::{alloc, dealloc, Layout};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::{atomic::{fence, AtomicUsize, Ordering}, RwLock};
+use std::sync::RwLock;
+use crate::fallible_shared::FallibleShared;
+use crate::guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation};
 
 pub const PAGE_SIZE: usize = 4096;
-type GuestBackingPage = Box<[u8; PAGE_SIZE]>;
 
 #[derive(Debug)]
-struct SharedAllocation<T> {
-    strong: AtomicUsize,
-    value: T,
+struct GuestBackingPage {
+    bytes: Box<[u8; PAGE_SIZE]>,
+    _reservation: Option<PoolReservation>,
 }
 
-/// Fallible shared owner for sparse page slots. Slot creation returns an
-/// allocation error before a guest-memory region is published.
-#[derive(Debug)]
-struct FallibleShared<T> {
-    pointer: NonNull<SharedAllocation<T>>,
-}
-
-impl<T> FallibleShared<T> {
-    fn try_new_with(
-        value: T,
-        allocate: impl FnOnce(Layout) -> *mut u8,
-    ) -> Result<Self, T> {
-        let layout = Layout::new::<SharedAllocation<T>>();
-        let Some(pointer) = NonNull::new(allocate(layout).cast::<SharedAllocation<T>>()) else {
-            return Err(value);
-        };
-        // SAFETY: pointer is a fresh allocation with the exact required layout.
-        unsafe {
-            pointer.as_ptr().write(SharedAllocation {
-                strong: AtomicUsize::new(1),
-                value,
-            });
-        }
-        Ok(Self { pointer })
-    }
-
-    fn try_new(value: T) -> Result<Self, T> {
-        Self::try_new_with(value, |layout| unsafe { alloc(layout) })
-    }
-
-    fn as_ptr(&self) -> *const T {
-        // SAFETY: this owner keeps the allocation alive for the returned borrow.
-        unsafe { &self.pointer.as_ref().value as *const T }
-    }
-
-    fn strong_count(owner: &Self) -> usize {
-        // SAFETY: owner maintains a live strong reference to this allocation.
-        unsafe { owner.pointer.as_ref().strong.load(Ordering::Acquire) }
+impl GuestBackingPage {
+    fn new(bytes: Box<[u8; PAGE_SIZE]>, reservation: Option<PoolReservation>) -> Self {
+        Self { bytes, _reservation: reservation }
     }
 }
 
-impl<T> Clone for FallibleShared<T> {
-    fn clone(&self) -> Self {
-        // SAFETY: self owns a live reference; atomic count protects concurrent clones/drops.
-        let count = unsafe { self.pointer.as_ref().strong.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |current| current.checked_add(1).filter(|next| *next <= isize::MAX as usize),
-        ) };
-        if count.is_err() {
-            std::process::abort();
-        }
-        Self { pointer: self.pointer }
-    }
+impl std::ops::Deref for GuestBackingPage {
+    type Target = [u8; PAGE_SIZE];
+    fn deref(&self) -> &Self::Target { &self.bytes }
 }
 
-impl<T> std::ops::Deref for FallibleShared<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: at least one strong owner exists while self is borrowed.
-        unsafe { &self.pointer.as_ref().value }
-    }
+impl std::ops::DerefMut for GuestBackingPage {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.bytes }
 }
 
-impl<T> Drop for FallibleShared<T> {
-    fn drop(&mut self) {
-        // SAFETY: this owner contributes exactly one strong reference.
-        if unsafe { self.pointer.as_ref().strong.fetch_sub(1, Ordering::Release) } == 1 {
-            fence(Ordering::Acquire);
-            unsafe {
-                std::ptr::drop_in_place(std::ptr::addr_of_mut!((*self.pointer.as_ptr()).value));
-                dealloc(self.pointer.as_ptr().cast::<u8>(), Layout::new::<SharedAllocation<T>>());
-            }
-        }
+fn map_pool_error(error: GuestMemoryPoolError) -> MemoryError {
+    match error {
+        GuestMemoryPoolError::AllocationFailure => MemoryError::AllocationFailure,
+        _ => MemoryError::BackingBudgetExceeded,
     }
 }
-
-unsafe impl<T: Send> Send for FallibleShared<T> {}
-unsafe impl<T: Send + Sync> Sync for FallibleShared<T> {}
 
 type GuestBackingSlot = FallibleShared<RwLock<Option<GuestBackingPage>>>;
 /// Maximum number of empty 4 KiB pages retained for reuse (4 MiB).
@@ -197,17 +139,39 @@ pub fn thread_local_abi_self_check() -> bool {
         && THREAD_LOCAL_ARENA_FLOOR % PAGE_SIZE as u64 == 0
 }
 
+/// Sorted guest-region index. Unlike a tree node allocator, Vec capacity can
+/// be reserved fallibly before a mapping is published.
+#[derive(Debug)]
+struct RegionMap<T> { entries: Vec<(u64, T)> }
+impl<T> Default for RegionMap<T> { fn default()->Self { Self{entries:Vec::new()} } }
+impl<T> RegionMap<T> {
+ fn try_insert_with(&mut self,base:u64,value:T,reserve:impl FnOnce(&mut Vec<(u64,T)>,usize)->Result<(),MemoryError>)->Result<(),MemoryError>{
+  let index=match self.entries.binary_search_by_key(&base,|(key,_)|*key){Ok(_)=>return Err(MemoryError::OverlappingMapping),Err(i)=>i};
+  reserve(&mut self.entries,1)?; self.entries.insert(index,(base,value)); Ok(())
+ }
+ fn try_insert(&mut self,base:u64,value:T)->Result<(),MemoryError>{self.try_insert_with(base,value,|entries,n|entries.try_reserve(n).map_err(|_|MemoryError::AllocationFailure))}
+ fn get(&self,base:&u64)->Option<&T>{self.entries.binary_search_by_key(base,|(key,_)|*key).ok().and_then(|i|self.entries.get(i).map(|(_,v)|v))}
+ fn get_mut(&mut self,base:&u64)->Option<&mut T>{let i=self.entries.binary_search_by_key(base,|(key,_)|*key).ok()?;self.entries.get_mut(i).map(|(_,v)|v)}
+ fn remove(&mut self,base:&u64)->Option<T>{let i=self.entries.binary_search_by_key(base,|(key,_)|*key).ok()?;Some(self.entries.remove(i).1)}
+ fn predecessor(&self,key:u64)->Option<(&u64,&T)>{let i=self.entries.partition_point(|(k,_)|*k<=key).checked_sub(1)?;self.entries.get(i).map(|(k,v)|(k,v))}
+ fn predecessor_strict(&self,key:u64)->Option<(&u64,&T)>{let i=self.entries.partition_point(|(k,_)|*k<key).checked_sub(1)?;self.entries.get(i).map(|(k,v)|(k,v))}
+ fn successor(&self,key:u64)->Option<(&u64,&T)>{let i=self.entries.partition_point(|(k,_)|*k<key);self.entries.get(i).map(|(k,v)|(k,v))}
+ fn values(&self)->impl Iterator<Item=&T>{self.entries.iter().map(|(_,v)|v)}
+ fn iter(&self)->impl Iterator<Item=(&u64,&T)>{self.entries.iter().map(|(k,v)|(k,v))}
+ fn len(&self)->usize{self.entries.len()} fn is_empty(&self)->bool{self.entries.is_empty()}
+}
 #[derive(Debug)]
 pub struct GuestMemory {
     budget_bytes: u64,
     backing_budget_bytes: u64,
     mapped_bytes: u64,
     committed_bytes: u64,
-    regions: BTreeMap<u64, Region>,
+    regions: RegionMap<Region>,
     next_mapping_generation: u64,
     thread_local_pages: Vec<ThreadLocalPage>,
     /// Recycled, zeroed 4 KiB pages. Bounded to 4 MiB to cap retained RSS.
     cached_backing_pages: Vec<GuestBackingPage>,
+    memory_pools: Option<GuestMemoryPools>,
 }
 
 
@@ -231,13 +195,19 @@ fn try_clone_backing_page_with(
     source: &GuestBackingPage,
     allocate: impl FnOnce(Layout) -> *mut u8,
 ) -> Result<GuestBackingPage, MemoryError> {
+    // Reserve quota before allocating or publishing the cloned page. On any
+    // later failure the temporary lease drops and restores the ledger.
+    let reservation = source._reservation.as_ref()
+        .map(PoolReservation::try_clone)
+        .transpose()
+        .map_err(map_pool_error)?;
     let layout = Layout::new::<[u8; PAGE_SIZE]>();
     let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
         .ok_or(MemoryError::AllocationFailure)?;
     // SAFETY: pointer has the correct layout and source is a valid 4 KiB page.
     unsafe {
         std::ptr::copy_nonoverlapping(source.as_ptr(), pointer.as_ptr().cast::<u8>(), PAGE_SIZE);
-        Ok(Box::from_raw(pointer.as_ptr()))
+        Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation))
     }
 }
 
@@ -259,9 +229,9 @@ impl GuestMemory {
         })?;
         let mut cloned_slots = HashMap::<usize, GuestBackingSlot>::new();
         cloned_slots.try_reserve(total_page_slots).map_err(|_| MemoryError::AllocationFailure)?;
-        let mut regions = BTreeMap::new();
+        let mut regions = RegionMap::default();
 
-        for (base, region) in &self.regions {
+        for (base, region) in self.regions.iter() {
             let mut pages = Vec::new();
             pages.try_reserve_exact(region.pages.len())
                 .map_err(|_| MemoryError::AllocationFailure)?;
@@ -281,7 +251,7 @@ impl GuestMemory {
                 pages.push(cloned_slot);
             }
 
-            regions.insert(*base, Region {
+            regions.try_insert(*base, Region {
                 end: region.end,
                 mapping_generation: region.mapping_generation,
                 size: region.size,
@@ -293,7 +263,7 @@ impl GuestMemory {
                 pages,
                 shared_alias: region.shared_alias,
                 write_version: region.write_version,
-            });
+            })?;
         }
 
         let mut thread_local_pages = Vec::new();
@@ -317,10 +287,31 @@ impl GuestMemory {
             next_mapping_generation: self.next_mapping_generation,
             thread_local_pages,
             cached_backing_pages,
+            memory_pools: self.memory_pools.clone(),
         })
     }
 
     pub fn new(budget_bytes: u64) -> Result<Self, MemoryError> {
+        Self::new_inner(budget_bytes, None)
+    }
+
+    /// Construct title memory whose physical page backing is accounted against
+    /// the authenticated title's Application pool. The pool lease follows each
+    /// page through live mappings, snapshots, and the recycled-page cache.
+    pub fn new_with_pools(
+        budget_bytes: u64,
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, MemoryError> {
+        if budget_bytes > memory_pools.plan().application_gameplay_bytes {
+            return Err(MemoryError::BudgetExceeded);
+        }
+        Self::new_inner(budget_bytes, Some(memory_pools))
+    }
+
+    fn new_inner(
+        budget_bytes: u64,
+        memory_pools: Option<GuestMemoryPools>,
+    ) -> Result<Self, MemoryError> {
         if budget_bytes == 0 { return Err(MemoryError::InvalidInput); }
         // Small unit-test regions still need one host page for their first write.
         Ok(Self {
@@ -328,10 +319,11 @@ impl GuestMemory {
             backing_budget_bytes: budget_bytes.max(PAGE_SIZE as u64),
             mapped_bytes: 0,
             committed_bytes: 0,
-            regions: BTreeMap::new(),
+            regions: RegionMap::default(),
             next_mapping_generation: 1,
             thread_local_pages: Vec::new(),
             cached_backing_pages: Vec::new(),
+            memory_pools,
         })
     }
 
@@ -351,7 +343,10 @@ impl GuestMemory {
         let maximum = self.budget_bytes.max(PAGE_SIZE as u64);
         let aligned = requested_bytes.min(maximum);
         let aligned = aligned - (aligned % PAGE_SIZE as u64);
-        let applied = aligned.max(self.committed_bytes);
+        // A limit cannot be set below already-resident pages. Android's memory
+        // pressure path trims the recycle cache before calling this method, so
+        // this floor normally equals committed_bytes; direct callers remain safe.
+        let applied = aligned.max(self.resident_backing_bytes());
         self.backing_budget_bytes = applied;
         (previous, applied, self.committed_bytes)
     }
@@ -362,6 +357,38 @@ impl GuestMemory {
     pub fn is_empty(&self) -> bool { self.regions.is_empty() }
     pub fn cached_backing_bytes(&self) -> u64 {
         (self.cached_backing_pages.len() as u64).saturating_mul(PAGE_SIZE as u64)
+    }
+
+    /// Total resident guest backing, including zeroed pages retained for reuse.
+    /// The host backing budget constrains this value, not only live mapped pages.
+    pub fn resident_backing_bytes(&self) -> u64 {
+        self.committed_bytes.saturating_add(self.cached_backing_bytes())
+    }
+
+    /// Calculate backing residency after committing additional pages.
+    /// Cached pages are consumed first, so only the uncached remainder increases
+    /// host residency. The returned committed count remains the mapped-page count.
+    fn backing_after_commit(
+        &self,
+        additional_pages: usize,
+    ) -> Result<(u64, u64), MemoryError> {
+        let additional_backing = u64::try_from(additional_pages)
+            .map_err(|_| MemoryError::BackingBudgetExceeded)?
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        let new_committed = self.committed_bytes
+            .checked_add(additional_backing)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        let reused_cached_pages = additional_pages.min(self.cached_backing_pages.len());
+        let remaining_cached_pages = self.cached_backing_pages.len() - reused_cached_pages;
+        let remaining_cached_bytes = u64::try_from(remaining_cached_pages)
+            .map_err(|_| MemoryError::BackingBudgetExceeded)?
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        let resident_after = new_committed
+            .checked_add(remaining_cached_bytes)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        Ok((new_committed, resident_after))
     }
 
     /// Drop recycled pages promptly when Android reports memory pressure.
@@ -379,7 +406,11 @@ impl GuestMemory {
             page.fill(0);
             return Ok(page);
         }
-        Self::zero_page()
+        let reservation = self.memory_pools.as_ref()
+            .map(|pools| pools.reserve_application_page(PAGE_SIZE as u64))
+            .transpose()
+            .map_err(map_pool_error)?;
+        Self::zero_page_with_reservation(|layout| unsafe { alloc(layout) }, reservation)
     }
 
     fn release_backing_page(&mut self, mut page: GuestBackingPage) {
@@ -395,6 +426,13 @@ impl GuestMemory {
     fn zero_page_with(
         allocate: impl FnOnce(Layout) -> *mut u8,
     ) -> Result<GuestBackingPage, MemoryError> {
+        Self::zero_page_with_reservation(allocate, None)
+    }
+
+    fn zero_page_with_reservation(
+        allocate: impl FnOnce(Layout) -> *mut u8,
+        reservation: Option<PoolReservation>,
+    ) -> Result<GuestBackingPage, MemoryError> {
         let layout = Layout::new::<[u8; PAGE_SIZE]>();
         let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
             .ok_or(MemoryError::AllocationFailure)?;
@@ -402,7 +440,7 @@ impl GuestMemory {
         // Writing the array initializes every byte before Box owns the allocation.
         unsafe {
             pointer.as_ptr().write([0; PAGE_SIZE]);
-            Ok(Box::from_raw(pointer.as_ptr()))
+            Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation))
         }
     }
 
@@ -447,25 +485,21 @@ impl GuestMemory {
         let new_total = self.mapped_bytes.checked_add(size64).ok_or(MemoryError::BudgetExceeded)?;
         if new_total > self.budget_bytes { return Err(MemoryError::BudgetExceeded); }
 
-        if let Some((&prior_base, prior)) = self.regions.range(..=base).next_back() {
+        if let Some((&prior_base, prior)) = self.regions.predecessor(base) {
             if prior.end > base || prior_base == base {
                 return Err(MemoryError::OverlappingMapping);
             }
         }
-        if let Some((&next_base, _)) = self.regions.range(base..).next() {
+        if let Some((&next_base, _)) = self.regions.successor(base) {
             if next_base < end { return Err(MemoryError::OverlappingMapping); }
         }
 
         let first_page = if initial_bytes.is_empty() { 0 } else { initial_offset / PAGE_SIZE };
         let last_page = if initial_bytes.is_empty() { 0 } else { (initial_end - 1) / PAGE_SIZE };
         let initial_page_count = if initial_bytes.is_empty() { 0 } else { last_page - first_page + 1 };
-        let additional_backing = (initial_page_count as u64)
-            .checked_mul(PAGE_SIZE as u64)
-            .ok_or(MemoryError::BackingBudgetExceeded)?;
-        let new_committed = self.committed_bytes
-            .checked_add(additional_backing)
-            .ok_or(MemoryError::BackingBudgetExceeded)?;
-        if new_committed > self.backing_budget_bytes {
+        let (new_committed, resident_after) =
+            self.backing_after_commit(initial_page_count)?;
+        if resident_after > self.backing_budget_bytes {
             return Err(MemoryError::BackingBudgetExceeded);
         }
 
@@ -501,7 +535,7 @@ impl GuestMemory {
                                 if let Some(staged_page) = slot.write()
                                     .unwrap_or_else(|error| error.into_inner()).take()
                                 {
-                                    self.release_backing_page(staged_page);
+                                    drop(staged_page);
                                 }
                             }
                         }
@@ -513,15 +547,14 @@ impl GuestMemory {
                 *pages[page_index].write().unwrap_or_else(|error| error.into_inner()) = Some(page);
             }
         }
-        // BTreeMap insertion uses the global allocator's fail-stop OOM policy.
-        // All pages and metadata are staged before this final publication; counters
-        // and mapping generation advance only after it succeeds.
-        self.regions.insert(base, Region {
+        // Reserve the region-index slot before publishing. On allocation
+        // failure the staged Region and page leases are dropped.
+        self.regions.try_insert(base, Region {
             end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(), memory_attributes, pages,
             shared_alias: false, write_version: 1,
-        });
+        })?;
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         self.committed_bytes = new_committed;
@@ -558,18 +591,18 @@ impl GuestMemory {
         if new_total > self.budget_bytes {
             return Err(MemoryError::BudgetExceeded);
         }
-        if let Some((_, prior)) = self.regions.range(..=destination).next_back() {
+        if let Some((_, prior)) = self.regions.predecessor(destination) {
             if prior.end > destination {
                 return Err(MemoryError::OverlappingMapping);
             }
         }
-        if let Some((&next_base, _)) = self.regions.range(destination..).next() {
+        if let Some((&next_base, _)) = self.regions.successor(destination) {
             if next_base < end {
                 return Err(MemoryError::OverlappingMapping);
             }
         }
 
-        let (&source_base, source_region) = self.regions.range(..=source).next_back()
+        let (&source_base, source_region) = self.regions.predecessor(source)
             .ok_or(MemoryError::MissingMapping)?;
         let source_offset = usize::try_from(source - source_base)
             .map_err(|_| MemoryError::AddressOverflow)?;
@@ -602,9 +635,8 @@ impl GuestMemory {
             return Err(MemoryError::MappingGenerationExhausted);
         }
 
-        // As in map_with_data, BTreeMap node OOM is process-fatal; the alias
-        // vectors are staged and no source mapping state is modified here.
-        self.regions.insert(destination, Region {
+        // Reserve the sorted-index slot before publishing the staged alias.
+        self.regions.try_insert(destination, Region {
             end,
             mapping_generation,
             size,
@@ -616,7 +648,7 @@ impl GuestMemory {
             pages,
             shared_alias: true,
             write_version: initial_revision.max(1),
-        });
+        })?;
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
@@ -771,7 +803,7 @@ impl GuestMemory {
             return Err(MemoryError::UnalignedProtection);
         }
 
-        let (&base, region) = self.regions.range(..=address).next_back()
+        let (&base, region) = self.regions.predecessor(address)
             .ok_or(MemoryError::MissingMapping)?;
         if address < base || end > region.end {
             return Err(MemoryError::MissingMapping);
@@ -881,7 +913,7 @@ impl GuestMemory {
             return Err(MemoryError::UnalignedProtection);
         }
 
-        let (&base, region) = self.regions.range(..=address).next_back()
+        let (&base, region) = self.regions.predecessor(address)
             .ok_or(MemoryError::MissingMapping)?;
         if address < base || end > region.end {
             return Err(MemoryError::MissingMapping);
@@ -1004,7 +1036,7 @@ impl GuestMemory {
             return Err(MemoryError::UnalignedProtection);
         }
 
-        let (&base, region) = self.regions.range(..=address).next_back()
+        let (&base, region) = self.regions.predecessor(address)
             .ok_or(MemoryError::MissingMapping)?;
         if address < base || end > region.end {
             return Err(MemoryError::MissingMapping);
@@ -1102,7 +1134,7 @@ impl GuestMemory {
         let mut cursor = address;
         let mut result = Vec::new();
         while cursor < end {
-            let (&base, region) = self.regions.range(..=cursor).next_back()
+            let (&base, region) = self.regions.predecessor(cursor)
                 .ok_or(MemoryError::MissingMapping)?;
             if cursor < base || cursor >= region.end {
                 return Err(MemoryError::MissingMapping);
@@ -1179,7 +1211,7 @@ impl GuestMemory {
         let end = address.checked_add(
             u64::try_from(size).map_err(|_| MemoryError::AddressOverflow)?,
         ).ok_or(MemoryError::AddressOverflow)?;
-        let Some((&base, region)) = self.regions.range(..=address).next_back() else {
+        let Some((&base, region)) = self.regions.predecessor(address) else {
             return Ok(None);
         };
         if address < base || end > region.end {
@@ -1269,7 +1301,7 @@ impl GuestMemory {
         if !shared_page_ids.is_empty() {
             affected.try_reserve_exact(self.regions.len())
                 .map_err(|_| MemoryError::AllocationFailure)?;
-            for (region_base, region) in &self.regions {
+            for (region_base, region) in self.regions.iter() {
                 if region.pages.iter().any(|slot| {
                     shared_page_ids.binary_search(&(FallibleShared::as_ptr(slot) as usize)).is_ok()
                 }) {
@@ -1431,7 +1463,7 @@ impl GuestMemory {
             let end = candidate.checked_add(PAGE_SIZE as u64)
                 .ok_or(MemoryError::AddressOverflow)?;
 
-            if let Some((&next_base, _)) = self.regions.range(candidate..).next() {
+            if let Some((&next_base, _)) = self.regions.successor(candidate) {
                 if next_base < end {
                     if next_base < PAGE_SIZE as u64 {
                         return Err(MemoryError::AddressOverflow);
@@ -1447,7 +1479,7 @@ impl GuestMemory {
             }
 
             if let Some((&previous_base, previous)) =
-                self.regions.range(..candidate).next_back()
+                self.regions.predecessor_strict(candidate)
             {
                 if previous.end > candidate {
                     if previous_base < PAGE_SIZE as u64 {
@@ -1805,7 +1837,7 @@ impl GuestMemory {
         let mut touched_regions = Vec::<u64>::new();
         touched_regions.try_reserve_exact(self.regions.len())
             .map_err(|_| MemoryError::AllocationFailure)?;
-        for (base, region) in &self.regions {
+        for (base, region) in self.regions.iter() {
             if region.pages.iter().any(|slot| {
                 touched_page_ids.binary_search(&(FallibleShared::as_ptr(slot) as usize)).is_ok()
             }) {
@@ -1816,13 +1848,9 @@ impl GuestMemory {
             }
         }
 
-        let additional_backing = (missing_slots.len() as u64)
-            .checked_mul(PAGE_SIZE as u64)
-            .ok_or(MemoryError::BackingBudgetExceeded)?;
-        let new_committed = self.committed_bytes
-            .checked_add(additional_backing)
-            .ok_or(MemoryError::BackingBudgetExceeded)?;
-        if new_committed > self.backing_budget_bytes {
+        let (new_committed, resident_after) =
+            self.backing_after_commit(missing_slots.len())?;
+        if resident_after > self.backing_budget_bytes {
             return Err(MemoryError::BackingBudgetExceeded);
         }
 
@@ -1834,7 +1862,7 @@ impl GuestMemory {
                 Ok(page) => staged.push((slot, page)),
                 Err(error) => {
                     for (_, page) in staged.drain(..) {
-                        self.release_backing_page(page);
+                        drop(page);
                     }
                     return Err(error);
                 }
@@ -1953,6 +1981,18 @@ impl GuestMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_pools(application_gameplay_bytes: u64) -> GuestMemoryPools {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB,
+        };
+        let mut plan = GuestMemoryPoolPlan::calculate(
+            4 * GIB,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).expect("default pool plan must be valid");
+        plan.application_gameplay_bytes = application_gameplay_bytes;
+        GuestMemoryPools::new(plan)
+    }
 
     #[test]
     fn thread_local_regions_match_native_page_and_slot_layout() {
@@ -2523,6 +2563,59 @@ mod tests {
 
 
     #[test]
+    fn cached_pages_remain_inside_backing_budget_and_are_reused_before_new_allocations() {
+        let page = PAGE_SIZE as u64;
+        let mut memory = GuestMemory::new(page * 2).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0xA5])).unwrap();
+        assert_eq!(memory.resident_backing_bytes(), page);
+
+        memory.unmap(0x1000).unwrap();
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.cached_backing_bytes(), page);
+        assert_eq!(memory.resident_backing_bytes(), page);
+
+        // A requested limit below the resident cache is clamped until it is
+        // trimmed or the cached page is reused by a new mapping.
+        let (_, applied, committed) = memory.set_backing_budget_limit(0);
+        assert_eq!(applied, page);
+        assert_eq!(committed, 0);
+
+        memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x5A])).unwrap();
+        assert_eq!(memory.committed_bytes(), page);
+        assert_eq!(memory.cached_backing_bytes(), 0);
+        assert_eq!(memory.resident_backing_bytes(), page);
+
+        // Another page would exceed the applied one-page host budget.
+        assert_eq!(
+            memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x33])),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+        assert_eq!(memory.region_count(), 1);
+        assert_eq!(memory.committed_bytes(), page);
+        assert_eq!(memory.resident_backing_bytes(), page);
+    }
+
+    #[test]
+    fn trimming_cached_pages_releases_residency_before_lowering_the_backing_limit() {
+        let page = PAGE_SIZE as u64;
+        let mut memory = GuestMemory::new(page * 2).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0xA5])).unwrap();
+        memory.unmap(0x1000).unwrap();
+        assert_eq!(memory.cached_backing_bytes(), page);
+
+        assert_eq!(memory.trim_cached_backing_pages(), page);
+        assert_eq!(memory.resident_backing_bytes(), 0);
+        let (_, applied, committed) = memory.set_backing_budget_limit(0);
+        assert_eq!(applied, 0);
+        assert_eq!(committed, 0);
+        assert_eq!(
+            memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x33])),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+        assert_eq!(memory.region_count(), 0);
+    }
+
+    #[test]
     fn zero_page_uses_one_fallible_host_allocation() {
         assert_eq!(
             GuestMemory::zero_page_with(|_layout| core::ptr::null_mut()).err(),
@@ -2534,10 +2627,160 @@ mod tests {
     }
 
     #[test]
+    fn pooled_guest_backing_pages_are_charged_until_cache_trim() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB,
+        };
+        let plan = GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_DEFAULT_BYTES)
+            .expect("test pool plan must be valid");
+        let pools = GuestMemoryPools::new(plan);
+        let mut memory = GuestMemory::new_with_pools(PAGE_SIZE as u64 * 2, pools.clone())
+            .expect("guest memory budget must fit the application pool");
+        memory.map(0x10_000, PAGE_SIZE * 2, Permissions::READ_WRITE, None)
+            .expect("guest mapping must be valid");
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+        memory.write(0x10_000, &[0xA5]).expect("one page should commit");
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
+        memory.unmap(0x10_000).expect("mapping should unmap");
+        // Unmapped pages remain resident in the bounded reuse cache.
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
+        assert_eq!(memory.trim_cached_backing_pages(), PAGE_SIZE as u64);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn failed_page_backing_allocation_releases_pre_reserved_application_quota() {
+        let pools = test_pools(PAGE_SIZE as u64);
+        let reservation = pools.reserve_application_page(PAGE_SIZE as u64).unwrap();
+        let result = GuestMemory::zero_page_with_reservation(
+            |_layout| core::ptr::null_mut(),
+            Some(reservation),
+        );
+        assert!(matches!(result, Err(MemoryError::AllocationFailure)));
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn map_rolls_back_all_prior_pages_when_later_page_quota_is_exhausted() {
+        let page_bytes = PAGE_SIZE as u64;
+        let pools = test_pools(page_bytes * 2);
+        // Another title already owns one Application page. The mapping has
+        // enough logical budget, but only one page of shared physical quota
+        // remains, so the second staged page must fail and roll back the first.
+        let other_title_page = pools.reserve_application_page(page_bytes).unwrap();
+        let mut memory = GuestMemory::new_with_pools(page_bytes * 2, pools.clone()).unwrap();
+        let initial = vec![0xA5; PAGE_SIZE * 2];
+
+        assert_eq!(
+            memory.map(0x20_000, PAGE_SIZE * 2, Permissions::READ_WRITE, Some(&initial)),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+        assert_eq!(memory.region_count(), 0);
+        assert_eq!(memory.mapped_bytes(), 0);
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.cached_backing_bytes(), 0);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+        drop(other_title_page);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn cached_page_quota_is_retained_until_eviction_then_reused_by_another_region() {
+        let page_bytes = PAGE_SIZE as u64;
+        let pools = test_pools(page_bytes);
+        let mut first_title = GuestMemory::new_with_pools(page_bytes, pools.clone()).unwrap();
+        let mut second_title = GuestMemory::new_with_pools(page_bytes, pools.clone()).unwrap();
+        first_title.map(0x10_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        second_title.map(0x30_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        first_title.write(0x10_000, &[0x11]).unwrap();
+        assert_eq!(
+            second_title.write(0x30_000, &[0x33]),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+
+        first_title.unmap(0x10_000).unwrap();
+        assert_eq!(first_title.cached_backing_bytes(), page_bytes);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+
+        assert_eq!(first_title.trim_cached_backing_pages(), page_bytes);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+        second_title.write(0x30_000, &[0x33]).unwrap();
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+    }
+
+    #[test]
+    fn cloned_guest_snapshot_charges_and_releases_its_independent_page_copy() {
+        let page_bytes = PAGE_SIZE as u64;
+        let pools = test_pools(page_bytes * 2);
+        let mut source = GuestMemory::new_with_pools(page_bytes, pools.clone()).unwrap();
+        source.map(0x10_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        source.write(0x10_000, &[0x5A]).unwrap();
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+
+        let snapshot = source.try_clone().unwrap();
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes * 2);
+        drop(snapshot);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes);
+        drop(source);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn failed_snapshot_clone_drops_every_page_already_cloned_and_releases_quota() {
+        let page_bytes = PAGE_SIZE as u64;
+        let pools = test_pools(page_bytes * 3);
+        let mut source = GuestMemory::new_with_pools(page_bytes * 2, pools.clone()).unwrap();
+        source.map(0x10_000, PAGE_SIZE * 2, Permissions::READ_WRITE, None).unwrap();
+        source.write(0x10_000, &[0x11]).unwrap();
+        source.write(0x11_000, &[0x22]).unwrap();
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes * 2);
+
+        // One clone page fits; the next one exhausts the shared pool. The
+        // incomplete snapshot must be dropped without leaking its first lease.
+        assert!(matches!(source.try_clone(), Err(MemoryError::BackingBudgetExceeded)));
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, page_bytes * 2);
+    }
+
+    #[test]
+    fn concurrent_guest_memory_instances_never_overcommit_shared_application_pages() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let page_bytes = PAGE_SIZE as u64;
+        let pools = test_pools(page_bytes * 2);
+        let thread_count = 3usize;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut workers = Vec::new();
+        for index in 0..thread_count {
+            let pools = pools.clone();
+            let barrier = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                let mut memory = GuestMemory::new_with_pools(page_bytes, pools)
+                    .expect("one-page title memory must fit the Application pool");
+                let base = 0x10_000 + index as u64 * 0x2_000;
+                memory.map(base, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+                barrier.wait();
+                let result = memory.write(base, &[index as u8 + 1]);
+                barrier.wait();
+                result.is_ok()
+            }));
+        }
+
+        let successes = workers.into_iter()
+            .map(|worker| worker.join().expect("allocation worker must not panic"))
+            .filter(|success| *success)
+            .count();
+        assert_eq!(successes, 2);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
     fn snapshot_page_copy_reports_allocation_failure_without_losing_source() {
-        let source = Box::new([0x5au8; PAGE_SIZE]);
+        let source = GuestBackingPage::new(Box::new([0x5au8; PAGE_SIZE]), None);
         let result = try_clone_backing_page_with(&source, |_layout| core::ptr::null_mut());
-        assert_eq!(result, Err(MemoryError::AllocationFailure));
+        assert!(matches!(result, Err(MemoryError::AllocationFailure)));
         assert_eq!(source[0], 0x5a);
         assert_eq!(source[PAGE_SIZE - 1], 0x5a);
     }
@@ -2592,5 +2835,44 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
         drop(second);
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+}
+
+
+#[cfg(test)]
+mod fallible_region_map_tests {
+    use super::*;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    #[test]
+    fn region_index_preserves_sorted_predecessor_and_successor_semantics() {
+        let mut map = RegionMap::default();
+        assert!(map.try_insert(0x3000, 3u32).is_ok());
+        assert!(map.try_insert(0x1000, 1u32).is_ok());
+        assert!(map.try_insert(0x5000, 5u32).is_ok());
+        assert_eq!(map.predecessor(0x3000).map(|(_, value)| *value), Some(3));
+        assert_eq!(map.predecessor_strict(0x3000).map(|(_, value)| *value), Some(1));
+        assert_eq!(map.successor(0x2000).map(|(_, value)| *value), Some(3));
+        assert_eq!(map.get(&0x1000), Some(&1));
+        assert_eq!(map.iter().map(|(base, _)| *base).collect::<Vec<_>>(),
+                   vec![0x1000, 0x3000, 0x5000]);
+        assert_eq!(map.remove(&0x3000), Some(3));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn failed_region_index_reservation_drops_staged_value_without_publishing() {
+        struct DropProbe(Arc<AtomicBool>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut map = RegionMap::default();
+        let result = map.try_insert_with(0x1000, DropProbe(Arc::clone(&dropped)),
+            |_entries, _additional| Err(MemoryError::AllocationFailure));
+        assert_eq!(result, Err(MemoryError::AllocationFailure));
+        assert!(map.is_empty());
+        assert!(map.get(&0x1000).is_none());
+        assert!(dropped.load(Ordering::Acquire));
     }
 }

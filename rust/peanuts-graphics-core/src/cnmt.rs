@@ -1,7 +1,9 @@
 //! Bounded CNMT plaintext parser and stable C ABI.
 //!
 //! The parser is deliberately structural: decryption, ticket/rights resolution,
-//! NCA signature checks, and CNMT digest verification remain separate gates.
+//! and NCA authentication remain separate gates. The embedded production CNMT
+//! digest is carried from its development counterpart and is not recomputed;
+//! authenticate retail CNMT bytes through NCA Sign1 and the section hash tree.
 //! The C ABI parser allocates no memory; safe Rust entry points return bounded,
 //! owned values. No parser retains caller pointers.
 
@@ -37,7 +39,10 @@ pub struct CnmtSummaryFfi {
     pub content_count: usize,
     pub content_meta_count: usize,
     pub opaque_extended_data_bytes: usize,
+    /// The final 0x20-byte field is present in the parsed CNMT layout.
     pub trailing_digest_present: u8,
+    /// Independent self-hash status. Remains zero for retail CNMT because its
+    /// embedded digest is copied from the development counterpart.
     pub trailing_digest_verified: u8,
 }
 
@@ -170,10 +175,10 @@ fn checked_layout(bytes: &[u8]) -> Result<(Layout, CnmtSummaryFfi), i32> {
     ))
 }
 
-/// Fully owned CNMT result for Rust callers. The trailing digest is present
-/// in the input but is not considered verified by this structural parser.
-/// The summary's verification flag remains clear until a digest-authenticated
-/// loading path explicitly produces a `VerifiedCnmt`.
+/// Fully owned CNMT result for Rust callers. The trailing digest field is
+/// retained, but this structural parser does not self-hash it. Retail production
+/// metadata must be authenticated through its containing NCA Sign1 and section
+/// integrity tree before parsed records are trusted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedCnmt {
     pub summary: CnmtSummaryFfi,
@@ -182,8 +187,9 @@ pub struct ParsedCnmt {
 }
 
 /// Parses bounded plaintext CNMT bytes without crossing the C ABI or retaining
-/// pointers into the source. Callers that need trusted metadata must verify the
-/// trailing digest first, then set the summary's verified flag.
+/// pointers into the source. This does not authenticate the CNMT file; callers
+/// must authenticate its containing NCA and section before trusting the records.
+
 pub fn parse_cnmt(bytes: &[u8]) -> Result<ParsedCnmt, i32> {
     let (layout, summary) = checked_layout(bytes)?;
 

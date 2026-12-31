@@ -38,7 +38,8 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::sync::Arc;
 
 /// Hard upper bound for transient vertex/index staging per draw batch (16 MiB)
@@ -51,6 +52,38 @@ pub const DRAW_STAGING_ALIGNMENT_BYTES: u64 = 16;
 pub const MAX_CACHED_GRAPHICS_PIPELINES: usize = 64;
 /// Upper bound on cached translated guest `VkShaderModule`s per device.
 pub const MAX_CACHED_GUEST_SHADER_MODULES: usize = 128;
+
+fn try_reserve_cache_slot_with<K: Eq + Hash, V>(
+    cache: &mut HashMap<K, V>,
+    reserve: impl FnOnce(&mut HashMap<K, V>, usize) -> Result<(), ()>,
+) -> Result<(), VulkanGraphicsExecutorError> {
+    reserve(cache, 1).map_err(|_| VulkanGraphicsExecutorError::MetadataAllocationFailure)
+}
+
+fn try_reserve_cache_slot<K: Eq + Hash, V>(
+    cache: &mut HashMap<K, V>,
+) -> Result<(), VulkanGraphicsExecutorError> {
+    try_reserve_cache_slot_with(cache, |cache, additional| {
+        cache.try_reserve(additional).map_err(|_| ())
+    })
+}
+
+fn reserve_plan_metadata_with<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    reserve: impl FnOnce(&mut Vec<T>, usize) -> Result<(), ()>,
+) -> Result<(), VulkanGraphicsPlanError> {
+    reserve(values, additional).map_err(|_| VulkanGraphicsPlanError::AllocationFailure)
+}
+
+fn reserve_plan_metadata<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), VulkanGraphicsPlanError> {
+    reserve_plan_metadata_with(values, additional, |values, additional| {
+        values.try_reserve_exact(additional).map_err(|_| ())
+    })
+}
 
 const PIPELINE_CACHE_KEY_SCHEMA: u32 = 1;
 
@@ -119,6 +152,7 @@ pub enum VulkanGraphicsPlanError {
     UnknownVertexAttributeBinding { attribute: u8, binding: u8 },
     DeviceLimitExceeded(&'static str),
     UploadBudgetExceeded,
+    AllocationFailure,
     ArithmeticOverflow,
     IncompatibleBootstrapShaderInput,
     IncompatibleGuestShaderInput,
@@ -358,12 +392,18 @@ pub fn build_vulkan_draw_command_plan(
         return Err(VulkanGraphicsPlanError::DeviceLimitExceeded("maxVertexInputAttributes"));
     }
 
-    let mut sorted_bindings = description.bindings.clone();
+    let mut sorted_bindings = Vec::new();
+    reserve_plan_metadata(&mut sorted_bindings, description.bindings.len())?;
+    sorted_bindings.extend_from_slice(&description.bindings);
     sorted_bindings.sort_by_key(|b| b.buffer_id);
-    let mut bindings = Vec::with_capacity(sorted_bindings.len());
-    let mut vertex_uploads = Vec::with_capacity(sorted_bindings.len());
+
+    let mut bindings = Vec::new();
+    reserve_plan_metadata(&mut bindings, sorted_bindings.len())?;
+    let mut vertex_uploads = Vec::new();
+    reserve_plan_metadata(&mut vertex_uploads, sorted_bindings.len())?;
     let mut cursor = 0u64;
-    let mut binding_ids = Vec::with_capacity(sorted_bindings.len());
+    let mut binding_ids = Vec::new();
+    reserve_plan_metadata(&mut binding_ids, sorted_bindings.len())?;
 
     for binding in &sorted_bindings {
         if binding_ids.last().copied() == Some(binding.buffer_id) {
@@ -407,9 +447,12 @@ pub fn build_vulkan_draw_command_plan(
         cursor = next_cursor;
     }
 
-    let mut sorted_attributes = description.attributes.clone();
+    let mut sorted_attributes = Vec::new();
+    reserve_plan_metadata(&mut sorted_attributes, description.attributes.len())?;
+    sorted_attributes.extend_from_slice(&description.attributes);
     sorted_attributes.sort_by_key(|a| a.attribute_index);
-    let mut attributes = Vec::with_capacity(sorted_attributes.len());
+    let mut attributes = Vec::new();
+    reserve_plan_metadata(&mut attributes, sorted_attributes.len())?;
     let mut last_location: Option<u8> = None;
     for attr in &sorted_attributes {
         if last_location == Some(attr.attribute_index) {
@@ -517,6 +560,7 @@ pub enum Gm20bShaderCompileError {
     Linkage(Gm20bDecodeError),
     VertexSpirv(SpirvEmitError),
     FragmentSpirv(SpirvEmitError),
+    AllocationFailure,
 }
 
 /// Validated, linked, SPIR-V 1.3 vertex/fragment shader pair translated from raw
@@ -527,8 +571,8 @@ pub struct CompiledGuestGraphicsShaderPair {
     pub fragment_spirv: SpirvShaderModule,
     pub vertex_digest: [u8; 32],
     pub fragment_digest: [u8; 32],
-    pub vertex_inputs: BTreeMap<u8, [bool; 4]>,
-    pub constant_buffers: BTreeMap<u8, u64>,
+    pub vertex_inputs: HashMap<u8, [bool; 4]>,
+    pub constant_buffers: HashMap<u8, u64>,
 }
 
 impl CompiledGuestGraphicsShaderPair {
@@ -553,7 +597,9 @@ impl CompiledGuestGraphicsShaderPair {
         let vertex_digest = spirv_digest(&vertex_spirv);
         let fragment_digest = spirv_digest(&fragment_spirv);
 
-        let mut constant_buffers: BTreeMap<u8, u64> = BTreeMap::new();
+        let mut constant_buffers: HashMap<u8, u64> = HashMap::new();
+        constant_buffers.try_reserve(usize::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS))
+            .map_err(|_| Gm20bShaderCompileError::AllocationFailure)?;
         for (&idx, &info) in vs_ir
             .constant_buffers
             .iter()
@@ -938,6 +984,7 @@ pub enum VulkanGraphicsExecutorError {
     UploadBudgetExceeded,
     PipelineCacheFull,
     ShaderModuleCacheFull,
+    MetadataAllocationFailure,
     Plan(VulkanGraphicsPlanError),
     InvalidViewportExtent,
     ArithmeticOverflow,
@@ -1154,8 +1201,8 @@ pub struct VulkanGraphicsDrawExecutor {
     fragment_module: vk::ShaderModule,
     vertex_digest: [u8; 32],
     fragment_digest: [u8; 32],
-    guest_shader_modules: BTreeMap<[u8; 32], OwnedCachedShaderModule>,
-    pipelines: BTreeMap<[u8; 32], OwnedGraphicsPipeline>,
+    guest_shader_modules: HashMap<[u8; 32], OwnedCachedShaderModule>,
+    pipelines: HashMap<[u8; 32], OwnedGraphicsPipeline>,
     upload_buffer: StagingUploadBuffer,
 }
 
@@ -1206,8 +1253,8 @@ impl VulkanGraphicsDrawExecutor {
             fragment_module,
             vertex_digest,
             fragment_digest,
-            guest_shader_modules: BTreeMap::new(),
-            pipelines: BTreeMap::new(),
+            guest_shader_modules: HashMap::new(),
+            pipelines: HashMap::new(),
             upload_buffer,
         })
     }
@@ -1252,13 +1299,20 @@ impl VulkanGraphicsDrawExecutor {
         if self.guest_shader_modules.len() >= MAX_CACHED_GUEST_SHADER_MODULES {
             return Err(VulkanGraphicsExecutorError::ShaderModuleCacheFull);
         }
+        // Reserve all host metadata before creating a Vulkan object. If the
+        // copy or map reservation fails, no VkShaderModule is created or leaked.
+        let mut words = Vec::new();
+        words.try_reserve_exact(spirv.words().len())
+            .map_err(|_| VulkanGraphicsExecutorError::MetadataAllocationFailure)?;
+        words.extend_from_slice(spirv.words());
+        try_reserve_cache_slot(&mut self.guest_shader_modules)?;
         let info = vk::ShaderModuleCreateInfo::default().code(spirv.words());
         let module = unsafe { self.device.create_shader_module(&info, None)? };
         self.guest_shader_modules.insert(
             digest,
             OwnedCachedShaderModule {
                 device: Arc::clone(&self.device),
-                words: spirv.words().to_vec(),
+                words,
                 module,
             },
         );
@@ -1288,6 +1342,10 @@ impl VulkanGraphicsDrawExecutor {
         if self.pipelines.len() >= MAX_CACHED_GRAPHICS_PIPELINES {
             return Err(VulkanGraphicsExecutorError::PipelineCacheFull);
         }
+
+        // Reserve the cache node before creating VkPipelineLayout/VkPipeline;
+        // allocator failure must not strand native objects outside the cache.
+        try_reserve_cache_slot(&mut self.pipelines)?;
 
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
@@ -1713,6 +1771,22 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::maxwell_command_processor::MaxwellCommandProcessorState;
+
+    #[test]
+    fn pipeline_cache_reservation_failure_is_reported_before_native_creation() {
+        let mut cache = HashMap::<u32, u32>::new();
+        let result = try_reserve_cache_slot_with(&mut cache, |_cache, _additional| Err(()));
+        assert!(matches!(result, Err(VulkanGraphicsExecutorError::MetadataAllocationFailure)));
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn draw_plan_metadata_reservation_failure_is_recoverable() {
+        let mut values = Vec::<u64>::new();
+        let result = reserve_plan_metadata_with(&mut values, 4, |_values, _additional| Err(()));
+        assert_eq!(result, Err(VulkanGraphicsPlanError::AllocationFailure));
+        assert!(values.is_empty());
+    }
 
     #[test]
     fn maps_every_supported_vertex_format_and_rejects_unsupported() {

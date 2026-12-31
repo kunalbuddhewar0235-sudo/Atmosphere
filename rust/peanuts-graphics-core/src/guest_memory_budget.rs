@@ -6,7 +6,7 @@
 //! guest backing commitment; it is not an eager allocation or RAM reservation.
 
 pub const GUEST_MEMORY_PAGE_SIZE: u64 = 4096;
-pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 160 * 1024 * 1024;
 pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = 768 * 1024 * 1024;
 pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
@@ -58,14 +58,13 @@ pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMe
         | (if sample.low_ram_device { MEMORY_PLAN_FLAG_LOW_RAM_DEVICE } else { 0 });
     let reserve_divisor = if sample.low_ram_device { 3 } else { 4 };
     let effective_cap = if sample.low_ram_device {
-        MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES
+        MAXIMUM_GUEST_MEMORY_BUDGET_BYTES.min(MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES)
     } else {
         MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
     };
     let host_reserve = MINIMUM_HOST_HEADROOM_BYTES
         .max(sample.memory_threshold_bytes)
         .max(sample.total_memory_bytes / reserve_divisor);
-
     let mut plan = GuestMemoryBudgetPlan {
         status: GuestMemoryBudgetStatus::InvalidSample.code(),
         total_memory_bytes: sample.total_memory_bytes,
@@ -76,21 +75,16 @@ pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMe
         absolute_cap_bytes: MAXIMUM_GUEST_MEMORY_BUDGET_BYTES,
         flags,
     };
-
-    // Reject inconsistent readings instead of allowing an invalid OS sample to
-    // create an unbounded or underflowed budget.
     if sample.total_memory_bytes == 0
         || sample.available_memory_bytes > sample.total_memory_bytes
         || sample.memory_threshold_bytes > sample.total_memory_bytes
     {
         return plan;
     }
-
     if sample.low_memory {
         plan.status = GuestMemoryBudgetStatus::AndroidLowMemory.code();
         return plan;
     }
-
     let remaining = sample.available_memory_bytes.saturating_sub(host_reserve);
     let bounded = remaining.min(effective_cap);
     let page_aligned = bounded - (bounded % GUEST_MEMORY_PAGE_SIZE);
@@ -98,7 +92,6 @@ pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMe
         plan.status = GuestMemoryBudgetStatus::InsufficientAvailableMemory.code();
         return plan;
     }
-
     plan.status = GuestMemoryBudgetStatus::Ready.code();
     plan.guest_memory_budget_bytes = page_aligned;
     plan
@@ -106,7 +99,7 @@ pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMe
 
 pub fn abi_self_check() -> bool {
     GUEST_MEMORY_PAGE_SIZE == 0x1000
-        && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 64 * 1024 * 1024
+        && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 160 * 1024 * 1024
         && MINIMUM_HOST_HEADROOM_BYTES == 768 * 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
         && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES == 512 * 1024 * 1024
@@ -148,7 +141,7 @@ mod tests {
             512 * 1024 * 1024,
         ));
         assert_eq!(plan.status, 0);
-        assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }
 
@@ -193,6 +186,27 @@ mod tests {
     }
 
     #[test]
+    fn guest_memory_budget_requires_enough_room_for_all_three_pool_minimums() {
+        let total = 2 * 1024 * 1024 * 1024;
+        let host_reserve = MINIMUM_HOST_HEADROOM_BYTES;
+        let too_small = calculate_guest_memory_budget(sample(
+            total,
+            host_reserve + MINIMUM_GUEST_MEMORY_BUDGET_BYTES - GUEST_MEMORY_PAGE_SIZE,
+            0,
+        ));
+        assert_eq!(too_small.status, GuestMemoryBudgetStatus::InsufficientAvailableMemory.code());
+        assert_eq!(too_small.guest_memory_budget_bytes, 0);
+
+        let viable = calculate_guest_memory_budget(sample(
+            total,
+            host_reserve + MINIMUM_GUEST_MEMORY_BUDGET_BYTES,
+            0,
+        ));
+        assert_eq!(viable.status, GuestMemoryBudgetStatus::Ready.code());
+        assert!(viable.guest_memory_budget_bytes >= MINIMUM_GUEST_MEMORY_BUDGET_BYTES);
+    }
+
+    #[test]
     fn invalid_and_inconsistent_os_samples_fail_closed() {
         for input in [
             sample(0, 0, 0),
@@ -209,7 +223,7 @@ mod tests {
     fn u64_limit_samples_do_not_overflow_reserve_or_budget_arithmetic() {
         let plan = calculate_guest_memory_budget(sample(u64::MAX, u64::MAX, 0));
         assert_eq!(plan.status, GuestMemoryBudgetStatus::Ready.code());
-        assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+        assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
     }
 

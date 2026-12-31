@@ -1113,12 +1113,15 @@ impl NvHostGpuDevice {
         }
         let next_submission_count = self.decoded_submission_count
             .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
+        // Construct the ioctl reply before committing any guest command state.
+        // Even this 24-byte reply may need heap storage; allocator exhaustion
+        // must not publish a draw while losing its submission bookkeeping.
+        let mut output = try_copy_ioctl_reply(input)?;
         let report = memory.process_maxwell_pushbuffer_segments(&segments)?;
         let submission_id = syncpoints
             .allocate_submission_id()
             .map_err(|_| NvDrvError::CounterExhausted)?;
 
-        let mut output = input.to_vec();
         if wants_fence_get {
             // Only `max_value` advances here. `min_value` stays at the last
             // real GPU-completed threshold until `complete_gpu_submission`
@@ -1683,6 +1686,16 @@ mod transfer_memory_initialization_tests {
     use crate::guest_process::GuestProcessSession;
 
     #[test]
+    fn gpfifo_reply_allocation_failure_is_reported_before_command_state_commit() {
+        let input = [0x5Au8; 24];
+        let result = try_copy_ioctl_reply_with(&input, |_output, _additional| Err(()));
+        assert_eq!(result, Err(NvDrvError::AllocationFailure));
+
+        let reply = try_copy_ioctl_reply(&input).unwrap();
+        assert_eq!(reply, input);
+    }
+
+    #[test]
     fn initialization_retains_exact_transfer_memory_and_rejects_retargeting() {
         let mut memory = GuestMemory::new((PAGE_SIZE * 2) as u64).unwrap();
         memory.map(0x40_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
@@ -1723,6 +1736,22 @@ pub fn abi_self_check() -> bool {
         && MAX_NVHOST_GPFIFO_ENTRIES == 1024
         && MAX_NVHOST_GPFIFO_INLINE_BYTES == 8192
         && DEFAULT_SMALL_PAGE_SIZE == PAGE_SIZE as u32
+}
+
+fn try_copy_ioctl_reply_with(
+    input: &[u8],
+    reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), ()>,
+) -> Result<Vec<u8>, NvDrvError> {
+    let mut output = Vec::new();
+    reserve(&mut output, input.len()).map_err(|_| NvDrvError::AllocationFailure)?;
+    output.extend_from_slice(input);
+    Ok(output)
+}
+
+fn try_copy_ioctl_reply(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+    try_copy_ioctl_reply_with(input, |output, additional| {
+        output.try_reserve_exact(additional).map_err(|_| ())
+    })
 }
 
 fn align_up_u64(value: u64, alignment: u64) -> Option<u64> {

@@ -526,6 +526,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "Phase 0.75 · guest memory fault diagnostics" to {NativeVulkanProbe.runGuestMemoryFaultDiagnostics()},
    "Phase 0.76 · cross-region memory atomicity" to {NativeVulkanProbe.runGuestMemoryTransferAtomicity()},
    "Phase 0.77 · memory allocation recovery" to {NativeVulkanProbe.runGuestMemoryAllocationRecovery()},
+   "Phase 0.78 · Rust guest-memory pool exhaustion, rollback, concurrency, pressure and reclamation" to {NativeVulkanProbe.runGuestMemoryPoolDiagnostics()},
    "Guest memory isolation · 64 cycles" to {NativeVulkanProbe.runGuestMemoryIsolation()},
    "ELF guest-process memory integration" to {NativeVulkanProbe.runGuestProcessMemoryIntegration()},
    "Phase 1.03 · cooperative round-robin guest threads" to {NativeVulkanProbe.runCooperativeGuestThreads()},
@@ -544,7 +545,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    "Maxwell method-dispatch validation" to {NativeVulkanProbe.validateMaxwellMethodDispatch()},
    "Vulkan resource lifetime stress" to {NativeVulkanProbe.runDeviceResourceLifetimeStressTest()},
    "Concurrent Vulkan resource stress" to {NativeVulkanProbe.runConcurrentResourceLifetimeStressTest()},
-   "Phase 0.83 · guest buffer-cache lifecycle" to {NativeVulkanProbe.runGuestBufferCacheDeviceTest()},
+   "Phase 0.83 · guest buffer-cache lifecycle and six Vulkan allocation-failure rollback stages" to {NativeVulkanProbe.runGuestBufferCacheDeviceTest()},
    "Phase 0.84 · multi-submission cache stress" to {NativeVulkanProbe.runGuestBufferCacheStressTest()},
    "Phase 0.85 · cache capacity and cleanup" to {NativeVulkanProbe.runGuestBufferCacheCapacityTest()},
    "Phase 0.86 · cache concurrency" to {NativeVulkanProbe.runGuestBufferCacheConcurrencyTest()},
@@ -604,15 +605,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
      contentResolver.openFileDescriptor(packageUri,"r")?.use{packageDescriptor->
       contentResolver.openFileDescriptor(keysUri,"r")?.use{keysDescriptor->
        val parsed=JSONObject(NativeVulkanProbe.decryptFirstNcaHeaderRegion(packageDescriptor.fd,keysDescriptor.fd,true,listener))
-       val fullyVerified=parsed.optBoolean("cnmtParsed")&&
-        parsed.optBoolean("cnmtTrailingDigestVerified")&&
-        parsed.optBoolean("cnmtContentCatalogVerified")&&
-        parsed.optBoolean("cnmtContentHashVerificationPassed")&&
+       val sectionCount=parsed.optInt("sectionIntegritySectionCount")
+       val sectionIntegrityVerified=parsed.optBoolean("headerSignatureVerified")&&
+        parsed.optBoolean("sectionIntegrityVerified")&&
+        sectionCount>0&&
+        parsed.optInt("sectionIntegrityVerifiedCount")==sectionCount&&
+        parsed.optInt("sectionIntegrityUnsupportedCount")==0&&
         parsed.optInt("sectionIntegrityFailedCount")==0
+       val contentRecordCount=parsed.optInt("cnmtContentHashRecordCount")
+       val contentHashesVerified=parsed.optBoolean("cnmtContentHashVerificationRequested")&&
+        parsed.optBoolean("cnmtContentHashVerificationPassed")&&
+        contentRecordCount>0&&
+        parsed.optInt("cnmtContentHashVerifiedCount")==contentRecordCount
+       val fullyVerified=parsed.optBoolean("cnmtParsed")&&
+        parsed.optBoolean("cnmtTrailingDigestPresent")&&
+        parsed.optBoolean("cnmtContentCatalogVerified")&&
+        sectionIntegrityVerified&&contentHashesVerified
        if(!fullyVerified){
         parsed.put("ok",false)
          .put("failureStage","cnmtVerification")
-         .put("failureDetail","CNMT verification is incomplete: the meta section, CNMT trailing digest, package content catalog and every requested referenced-content SHA-256 check must all pass.")
+         .put("failureDetail","CNMT verification is incomplete: production meta-NCA signature and section integrity, CNMT trailer presence, package content catalog, and every requested referenced-content SHA-256 check must all pass.")
        }
        parsed.toString()
       }?:JSONObject().put("ok",false).put("stage","prodKeysOpen").put("detail","prod.keys document could not be opened").toString()
@@ -2246,7 +2258,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
        val poolSummary=if(pool!=null&&pool.optBoolean("ok"))
         " · Vulkan pool blocks "+pool.optInt("poolBlocksBefore")+"/"+pool.optInt("peakPoolBlocks")+"/"+pool.optInt("poolBlocksAfter")+" (before/peak/after), bytes "+pool.optLong("poolBytesBefore")+"/"+pool.optLong("peakPoolBytes")+"/"+pool.optLong("poolBytesAfter")
        else " · Vulkan pool reclamation report missing"
-       "PASS · "+result.optString("deviceName")+" · upload/cache hit/revision replacement verified · old buffer retained before fence and released after fence"+poolSummary
+       val failures=result.optJSONObject("vulkanAllocationFailureInjection")
+       val failureSummary=if(failures!=null&&failures.optInt("stagesPassed")==failures.optInt("stagesRequested")&&failures.optBoolean("rollbackVerified")&&failures.optBoolean("cacheAccountingUnchanged"))
+        " · Vulkan OOM rollback "+failures.optInt("stagesPassed")+"/"+failures.optInt("stagesRequested")+" stages verified"
+       else " · Vulkan OOM rollback report missing or incomplete"
+       "PASS · "+result.optString("deviceName")+" · upload/cache hit/revision replacement verified · old buffer retained before fence and released after fence"+failureSummary+poolSummary
       }else "FAILED · "+result.optString("stage")+" · "+result.optString("detail")
       button.isEnabled=true
      }
@@ -2254,7 +2270,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
    }
   })
   root.addView(guestBufferCacheStatus)
-  root.addView(label("Uses a real Vulkan transfer submission against the old cached buffer. The old resource must remain retired until its submission fence completes; the updated revision must upload independently.",12f))
+  root.addView(label("Runs six one-shot failures through the production Rust/Ash Vulkan path: VkBuffer creation, VkDeviceMemory allocation, map, mapped-block initialization, buffer bind and upload flush. Every failure must publish no cache entry, preserve accounting and be followed by successful pool reclamation and upload. Also verifies fence-gated revision replacement.",12f))
   root.addView(label("PHASE 0.84 · MULTI-SUBMISSION CACHE STRESS",18f,true))
   val cacheStressStatus=label("Multi-allocation stress and serial-ordered retirement test not run yet.",13f)
   root.addView(Button(this).apply {
@@ -4153,7 +4169,8 @@ private fun saveActivityLifecycleReport(){
        " · package NCA references "+report.optInt("cnmtContentCatalogMatchedCount")+"/"+report.optInt("cnmtContentCatalogRecordCount")+
        " ("+report.optString("cnmtContentCatalogStatus","not attempted")+")"+
        " · meta records "+report.optInt("cnmtContentMetaCount")+
-       " · trailing digest independently verified: "+report.optBoolean("cnmtTrailingDigestVerified")+
+       " · trailing digest present: "+report.optBoolean("cnmtTrailingDigestPresent")+
+       " · trailer authentication: "+report.optString("cnmtTrailingDigestVerificationStatus","not reported")+
        "\nCNMT extended header: "+(if(report.optBoolean("cnmtExtendedHeaderValidated"))
         "validated"+
         (if(report.optBoolean("cnmtExtendedDataOpaque"))" · nested data opaque" else " · nested data validated")+
@@ -4296,10 +4313,26 @@ private fun saveActivityLifecycleReport(){
     runOnUiThread{
      if(!isFinishing&&!isDestroyed){
       val memoryPlan=created.optJSONObject("memoryBudgetPlan")
-      val memoryMiB=created.optLong("guestMemoryBudgetBytes")/(1024L*1024L)
-      val reserveMiB=memoryPlan?.optLong("hostReserveBytes",0L)?.div(1024L*1024L)?:0L
-      authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
-       " · entry "+created.optString("entryPoint")+
+       val memoryMiB=created.optLong("guestMemoryBudgetBytes")/(1024L*1024L)
+       val reserveMiB=memoryPlan?.optLong("hostReserveBytes",0L)?.div(1024L*1024L)?:0L
+       val applicationPoolMiB=created.optLong("applicationPoolBytes")/(1024L*1024L)
+       val applicationGameplayMiB=created.optLong("applicationGameplayBytes")/(1024L*1024L)
+       val emergencyBorrowMiB=created.optLong("applicationEmergencyBorrowBytes")/(1024L*1024L)
+       val appletGameplayMiB=created.optLong("appletGameplayBytes")/(1024L*1024L)
+       val systemCoreMiB=created.optLong("systemCoreBytes")/(1024L*1024L)
+       val systemModHeapMiB=created.optLong("systemModAssetHeapBytes")/(1024L*1024L)
+       val poolUsage=created.optJSONObject("memoryPoolUsage")
+       val applicationUsedMiB=(poolUsage?.optLong("applicationGameplayUsedBytes",0L)?:0L)/(1024L*1024L)
+       val emergencyUsedMiB=(poolUsage?.optLong("applicationEmergencyBorrowedBytes",0L)?:0L)/(1024L*1024L)
+       val appletUsedMiB=(poolUsage?.optLong("appletUsedBytes",0L)?:0L)/(1024L*1024L)
+       val systemCoreUsedMiB=(poolUsage?.optLong("systemCoreUsedBytes",0L)?:0L)/(1024L*1024L)
+       val systemModUsedMiB=(poolUsage?.optLong("systemModAssetUsedBytes",0L)?:0L)/(1024L*1024L)
+       authenticatedTitleSessionStatus.text="Authenticated NSO loaded · program "+created.optString("programId")+
+        " · entry "+created.optString("entryPoint")+
+        " · guest resident ceiling "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB"+
+        " · Application "+applicationPoolMiB+" MiB ("+applicationGameplayMiB+" MiB gameplay + "+emergencyBorrowMiB+" MiB emergency; "+applicationUsedMiB+" MiB used + "+emergencyUsedMiB+" MiB emergency used)"+
+        " · Applet "+appletGameplayMiB+" MiB ("+appletUsedMiB+" MiB used) · System "+systemCoreMiB+" MiB ("+systemCoreUsedMiB+" MiB used) + "+systemModHeapMiB+" MiB mod heap ("+systemModUsedMiB+" MiB used)"+
+        " · running bounded CPU slices (graphics not connected)"
        " · Rust guest memory "+memoryMiB+" MiB · host reserve "+reserveMiB+" MiB · running bounded CPU slices (graphics not connected)"
      }
     }
