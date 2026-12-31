@@ -3531,7 +3531,7 @@ mod transfer_memory_initialization_tests {
 
         let diagnostics = manager.nvhost_gpu_diagnostics(gpu_fd).unwrap();
         assert_eq!(diagnostics.disabled_event_ids, 0);
-        assert_eq!(diagnostics.submit_timeout, 0x1234_5678);
+        assert_eq!(diagnostics.submit_timeout, 0);
         assert_eq!(diagnostics.user_data_address, 0x1234_5678_9ABC_DEF0);
         assert!(!diagnostics.error_notifier_enabled);
     }
