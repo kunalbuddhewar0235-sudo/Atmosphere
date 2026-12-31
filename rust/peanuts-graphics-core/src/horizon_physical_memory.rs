@@ -430,7 +430,7 @@ mod tests {
             HorizonPoolRegion { pool: HorizonMemoryPool::Application, range: PhysicalPageRange { start_page: 0, page_count: 700 } },
             HorizonPoolRegion { pool: HorizonMemoryPool::Applet, range: PhysicalPageRange { start_page: 700, page_count: 100 } },
             HorizonPoolRegion { pool: HorizonMemoryPool::System, range: PhysicalPageRange { start_page: 800, page_count: 224 } },
-        ]).unwrap()
+        ]).expect("test setup must succeed")
     }
 
     #[test]
@@ -452,8 +452,8 @@ mod tests {
             process_id: 7,
             pool: HorizonMemoryPool::Application,
             maximum_pages: 64,
-        }).unwrap();
-        let pages = memory.allocate(7, HorizonMemoryPool::Application, 16, 16).unwrap();
+        }).expect("test setup must succeed");
+        let pages = memory.allocate(7, HorizonMemoryPool::Application, 16, 16).expect("test setup must succeed");
         assert_eq!(pages.start_page % 16, 0);
         assert_eq!(
             memory.allocate(7, HorizonMemoryPool::Application, 49, 1),
@@ -464,14 +464,14 @@ mod tests {
     #[test]
     fn device_and_gpu_references_prevent_early_page_reclamation() {
         let mut memory = manager();
-        let pages = memory.allocate(7, HorizonMemoryPool::Application, 32, 1).unwrap();
-        memory.retain(pages, PhysicalReferenceKind::DeviceMapping).unwrap();
-        memory.retain(pages, PhysicalReferenceKind::GpuSubmission).unwrap();
-        memory.release_owner(pages).unwrap();
+        let pages = memory.allocate(7, HorizonMemoryPool::Application, 32, 1).expect("test setup must succeed");
+        memory.retain(pages, PhysicalReferenceKind::DeviceMapping).expect("test setup must succeed");
+        memory.retain(pages, PhysicalReferenceKind::GpuSubmission).expect("test setup must succeed");
+        memory.release_owner(pages).expect("test setup must succeed");
         assert_eq!(memory.pool_stats(HorizonMemoryPool::Application).allocated_pages, 32);
-        memory.release_reference(pages, PhysicalReferenceKind::GpuSubmission).unwrap();
+        memory.release_reference(pages, PhysicalReferenceKind::GpuSubmission).expect("test setup must succeed");
         assert_eq!(memory.pool_stats(HorizonMemoryPool::Application).allocated_pages, 32);
-        memory.release_reference(pages, PhysicalReferenceKind::DeviceMapping).unwrap();
+        memory.release_reference(pages, PhysicalReferenceKind::DeviceMapping).expect("test setup must succeed");
         assert_eq!(memory.pool_stats(HorizonMemoryPool::Application).allocated_pages, 0);
         assert_eq!(memory.pool_stats(HorizonMemoryPool::Application).free_pages, 700);
     }
@@ -479,23 +479,23 @@ mod tests {
     #[test]
     fn released_adjacent_runs_coalesce_for_fragmentation_recovery() {
         let mut memory = manager();
-        let a = memory.allocate(1, HorizonMemoryPool::Application, 100, 1).unwrap();
-        let b = memory.allocate(1, HorizonMemoryPool::Application, 100, 1).unwrap();
-        memory.release_owner(a).unwrap();
-        memory.release_owner(b).unwrap();
-        let combined = memory.allocate(2, HorizonMemoryPool::Application, 200, 1).unwrap();
+        let a = memory.allocate(1, HorizonMemoryPool::Application, 100, 1).expect("test setup must succeed");
+        let b = memory.allocate(1, HorizonMemoryPool::Application, 100, 1).expect("test setup must succeed");
+        memory.release_owner(a).expect("test setup must succeed");
+        memory.release_owner(b).expect("test setup must succeed");
+        let combined = memory.allocate(2, HorizonMemoryPool::Application, 200, 1).expect("test setup must succeed");
         assert_eq!(combined.start_page, 0);
     }
 
     #[test]
     fn stale_handles_and_unbalanced_reference_releases_are_rejected() {
         let mut memory = manager();
-        let pages = memory.allocate(1, HorizonMemoryPool::Application, 8, 1).unwrap();
+        let pages = memory.allocate(1, HorizonMemoryPool::Application, 8, 1).expect("test setup must succeed");
         assert_eq!(
             memory.release_reference(pages, PhysicalReferenceKind::GpuSubmission),
             Err(PhysicalMemoryError::ReferenceUnderflow),
         );
-        memory.release_owner(pages).unwrap();
+        memory.release_owner(pages).expect("test setup must succeed");
         assert_eq!(
             memory.release_owner(pages),
             Err(PhysicalMemoryError::StaleAllocation),
