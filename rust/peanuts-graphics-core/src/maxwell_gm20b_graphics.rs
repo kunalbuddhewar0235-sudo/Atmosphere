@@ -1223,6 +1223,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
             } else {
                 Gm20bOperand::FloatBits(decode_f20_bits(raw))
             };
+            known_register_constants[usize::from((raw & 0xff) as u8)] = None;
             ops.push(Gm20bGraphicsOp::FMul {
                 dst: (raw & 0xff) as u8,
                 a: Gm20bFloatSrc {
@@ -1309,6 +1310,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
                     Gm20bOperand::Register(((raw >> 39) & 0xff) as u8),
                 )
             };
+            known_register_constants[usize::from((raw & 0xff) as u8)] = None;
             ops.push(Gm20bGraphicsOp::FFma {
                 dst: (raw & 0xff) as u8,
                 a: Gm20bFloatSrc {
@@ -1361,6 +1363,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 }
                 MaxwellSm53FAddSource2::Immediate32 { bits } => Gm20bOperand::FloatBits(bits),
             };
+            known_register_constants[usize::from(decoded.destination)] = None;
             ops.push(Gm20bGraphicsOp::FAdd {
                 dst: decoded.destination,
                 a: Gm20bFloatSrc {
