@@ -5,6 +5,8 @@
 //! backend may select a native representation only after validating an exact
 //! compatible host path; otherwise it must use an uncompressed representation.
 
+use ash::vk;
+
 pub const NVN_TEXTURE_FLAGS_COMPRESSIBLE: u32 = 0x8;
 pub const TEGRA_BIG_PAGE_BYTES: u64 = 0x1_0000;
 pub const TEGRA_ZCULL_TILE_WIDTH: u64 = 32;
@@ -251,10 +253,59 @@ pub fn block_compressed_payload_size(
         .ok_or(SurfaceLayoutError::ArithmeticOverflow)
 }
 
+
+/// Map a Switch texture's block geometry to the corresponding Vulkan ASTC
+/// format. ASTC is preserved as a native block-compressed texture format;
+/// it is independent of Tegra Maxwell's framebuffer DCC metadata.
+pub fn astc_vulkan_format(block_width: u8, block_height: u8) -> Option<vk::Format> {
+    match (block_width, block_height) {
+        (4, 4) => Some(vk::Format::ASTC_4X4_UNORM_BLOCK),
+        (5, 4) => Some(vk::Format::ASTC_5X4_UNORM_BLOCK),
+        (5, 5) => Some(vk::Format::ASTC_5X5_UNORM_BLOCK),
+        (6, 5) => Some(vk::Format::ASTC_6X5_UNORM_BLOCK),
+        (6, 6) => Some(vk::Format::ASTC_6X6_UNORM_BLOCK),
+        (8, 5) => Some(vk::Format::ASTC_8X5_UNORM_BLOCK),
+        (8, 6) => Some(vk::Format::ASTC_8X6_UNORM_BLOCK),
+        (8, 8) => Some(vk::Format::ASTC_8X8_UNORM_BLOCK),
+        (10, 5) => Some(vk::Format::ASTC_10X5_UNORM_BLOCK),
+        (10, 6) => Some(vk::Format::ASTC_10X6_UNORM_BLOCK),
+        (10, 8) => Some(vk::Format::ASTC_10X8_UNORM_BLOCK),
+        (10, 10) => Some(vk::Format::ASTC_10X10_UNORM_BLOCK),
+        (12, 10) => Some(vk::Format::ASTC_12X10_UNORM_BLOCK),
+        (12, 12) => Some(vk::Format::ASTC_12X12_UNORM_BLOCK),
+        _ => None,
+    }
+}
+
+/// Select the uncompressed host VkFormat corresponding to a Switch guest
+/// format when the guest has requested Tegra-private surface compression.
+/// The Vulkan image remains a normal image on Adreno; Tegra DCC/comptags are
+/// never fabricated as Qualcomm Vulkan metadata.
+pub fn host_vulkan_format(format: GuestSurfaceFormat) -> Option<vk::Format> {
+    match format {
+        GuestSurfaceFormat::Color { bytes_per_pixel: 4 } =>
+            Some(vk::Format::R8G8B8A8_UNORM),
+        GuestSurfaceFormat::Color { bytes_per_pixel: 8 } =>
+            Some(vk::Format::R16G16B16A16_SFLOAT),
+        GuestSurfaceFormat::Color { bytes_per_pixel: 16 } =>
+            Some(vk::Format::R32G32B32A32_SFLOAT),
+        GuestSurfaceFormat::DepthStencil =>
+            Some(vk::Format::D32_SFLOAT_S8_UINT),
+        GuestSurfaceFormat::Astc { block_width, block_height, .. } =>
+            astc_vulkan_format(block_width, block_height),
+        GuestSurfaceFormat::Color { .. } | GuestSurfaceFormat::BlockCompressed { .. } => None,
+    }
+}
+
 pub fn abi_self_check() -> bool {
     NVN_TEXTURE_FLAGS_COMPRESSIBLE == 0x8
         && TEGRA_BIG_PAGE_BYTES == 0x1_0000
         && tegra_zcull_size_bytes(1920, 1080, 1) == Ok(0xffe0)
+        && astc_vulkan_format(4, 4) == Some(vk::Format::ASTC_4X4_UNORM_BLOCK)
+        && astc_vulkan_format(12, 12) == Some(vk::Format::ASTC_12X12_UNORM_BLOCK)
+        && astc_vulkan_format(7, 7).is_none()
+        && host_vulkan_format(GuestSurfaceFormat::DepthStencil)
+            == Some(vk::Format::D32_SFLOAT_S8_UINT)
 }
 
 #[cfg(test)]
