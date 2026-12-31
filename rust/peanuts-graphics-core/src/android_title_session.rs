@@ -14,7 +14,10 @@ use crate::{
         DEFAULT_GUEST_MEMORY_BUDGET_BYTES,
     },
     guest_process::GuestProcessState,
-    guest_memory_budget::{calculate_guest_memory_budget, GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES},
+    guest_memory_budget::{
+        calculate_guest_memory_budget, split_guest_memory_backing_budget,
+        GuestMemoryBudgetSample, GuestMemoryBudgetPlan, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES,
+    },
     guest_scheduler::GuestSchedulerDisposition,
     live_gpu_frame_coordinator::LiveTitleDrawBackend,
     maxwell_vulkan_graphics_pipeline::GraphicsDeviceLimits,
@@ -234,7 +237,10 @@ pub fn apply_title_memory_pressure_sample(
     }
     let plan = calculate_guest_memory_budget(sample);
     let requested = if plan.status == 0 {
-        plan.guest_memory_budget_bytes
+        // The title's guest CPU pages and native Adreno backing share one
+        // aggregate host budget. Keep three quarters available to guest RAM;
+        // the remaining quarter is reserved for the Vulkan-side allocator.
+        split_guest_memory_backing_budget(plan.guest_memory_budget_bytes).0
     } else {
         0
     };
