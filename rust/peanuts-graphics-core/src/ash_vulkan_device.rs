@@ -2001,6 +2001,14 @@ mod android {
             }
         }
 
+        /// Establish a device-wide completion boundary for fatal fence recovery
+        /// and teardown. Only after this succeeds may callers cancel retained
+        /// submissions and release guest PFN/image owners whose frame fence
+        /// could not be queried successfully.
+        pub fn wait_for_device_idle(&self) -> Result<(), vk::Result> {
+            unsafe { self.device.device_wait_idle() }
+        }
+
         /// Acquires one FIFO swapchain image, clears the color attachment,
         /// invokes `record_draws` inside the active render pass, submits on the
         /// graphics queue, and presents on the selected present queue, reporting
