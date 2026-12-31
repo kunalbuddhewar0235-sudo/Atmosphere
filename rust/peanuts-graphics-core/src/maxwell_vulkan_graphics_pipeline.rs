@@ -2754,25 +2754,25 @@ mod tests {
             content_revision: 41,
             owner: &owner,
         }];
-        assert_eq!(
+        assert!(matches!(
             VulkanGraphicsDrawExecutor::build_guest_sampled_image_descriptor_bindings(
                 &pair, Some(&stale), &limits,
-            ).err(),
-            Some(VulkanGraphicsExecutorError::InvalidNativeTextureBinding),
-        );
+            ),
+            Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding),
+        ));
         let duplicate = [binding, binding];
-        assert_eq!(
+        assert!(matches!(
             VulkanGraphicsDrawExecutor::build_guest_sampled_image_descriptor_bindings(
                 &pair, Some(&duplicate), &limits,
-            ).err(),
-            Some(VulkanGraphicsExecutorError::InvalidNativeTextureBinding),
-        );
-        assert_eq!(
+            ),
+            Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding),
+        ));
+        assert!(matches!(
             VulkanGraphicsDrawExecutor::build_guest_sampled_image_descriptor_bindings(
                 &pair, None, &limits,
-            ).err(),
-            Some(VulkanGraphicsExecutorError::MissingNativeTextureBinding),
-        );
+            ),
+            Err(VulkanGraphicsExecutorError::MissingNativeTextureBinding),
+        ));
     }
 
     #[test]
