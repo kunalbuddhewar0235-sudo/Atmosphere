@@ -20,6 +20,7 @@ use crate::nvhost_syncpoint::NvHostFence;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LiveFrameCoordinatorError {
     PreviousFrameStillInFlight,
+    BackendCancellationFailed(String),
 }
 
 #[derive(Clone, Debug)]
@@ -143,11 +144,16 @@ impl LiveTitleFrameCoordinator {
                 },
             },
             Err(fence_error) => {
-                let _ = backend
-                    .fail_submissions(in_flight.session_handle, &in_flight.submission_ids);
+                // A failed host fence wait is not proof that the device stopped
+                // executing the submitted command buffer. Keep the submission
+                // and its resource ownership in-flight; logical NvDrv failure
+                // would otherwise release resources still reachable by Vulkan.
+                let session_handle = in_flight.session_handle;
+                let submission_count = in_flight.submission_ids.len();
+                self.in_flight = Some(in_flight);
                 FrameRetireOutcome::FenceFailed {
-                    session_handle: in_flight.session_handle,
-                    submission_count: in_flight.submission_ids.len(),
+                    session_handle,
+                    submission_count,
                     error: format!("{fence_error:?}"),
                 }
             }
@@ -165,10 +171,10 @@ impl LiveTitleFrameCoordinator {
         let active = backend.active_session_handle();
         if let Some(queued) = &self.queued {
             if Some(queued.session_handle) != active {
-                if let Some(stale) = self.queued.take() {
-                    let _ = backend
-                        .fail_submissions(stale.session_handle, &stale.batch.submission_ids);
+                if let Some(stale) = self.queued.as_ref() {
+                    backend.fail_submissions(stale.session_handle, &stale.batch.submission_ids)?;
                 }
+                self.queued = None;
             }
         }
         if self.queued.is_none() {
@@ -218,10 +224,11 @@ impl LiveTitleFrameCoordinator {
         } else if retry_if_unsubmitted {
             Ok(())
         } else {
-            if let Some(queued) = self.queued.take() {
-                let _ = backend
-                    .fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+            if let Some(queued) = self.queued.as_ref() {
+                backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids)
+                    .map_err(|error| LiveFrameCoordinatorError::BackendCancellationFailed(format!("{error:?}")))?;
             }
+            self.queued = None;
             Ok(())
         }
     }
@@ -239,9 +246,15 @@ impl LiveTitleFrameCoordinator {
         B: LiveTitleDrawBackend,
     {
         let retired = self.retire_in_flight(wait_for_fence, backend);
-        if let Some(queued) = self.queued.take() {
-            let _ = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids);
+        if let Some(queued) = self.queued.as_ref() {
+            if let Err(error) = backend.fail_submissions(queued.session_handle, &queued.batch.submission_ids) {
+                return FrameRetireOutcome::BackendError {
+                    session_handle: queued.session_handle,
+                    error: format!("queued submission cancellation failed: {error:?}"),
+                };
+            }
         }
+        self.queued = None;
         retired
     }
 }
