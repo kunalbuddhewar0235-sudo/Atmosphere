@@ -2524,7 +2524,7 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager, VulkanGuestSurfaceImage, VulkanGuestTextureSampler, VulkanGuestTextureResource};
+pub use android::{TrackedGuestTexturePresent, VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager, VulkanGuestSurfaceImage, VulkanGuestTextureSampler, VulkanGuestTextureResource};
 
 #[cfg(test)]
 mod tests {
