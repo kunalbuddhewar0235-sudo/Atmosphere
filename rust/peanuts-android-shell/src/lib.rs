@@ -1033,7 +1033,13 @@ fn finish_active_frame(
             | FrameRetireOutcome::Completed { .. }
             | FrameRetireOutcome::BackendError { .. }
     );
-    let device_idle_proven = if frame_completion_proven {
+    // BackendError can follow a successful Vulkan fence but still retain the
+    // coordinator's NvDrv IDs for retry. Resolve those IDs at device-idle
+    // before tearing down the title window.
+    let coordinator_still_owns_submission = active.frame_coordinator.has_in_flight();
+    let device_idle_proven = if !coordinator_still_owns_submission
+        && frame_completion_proven
+    {
         false
     } else {
         match active._gpu.wait_for_device_idle() {
