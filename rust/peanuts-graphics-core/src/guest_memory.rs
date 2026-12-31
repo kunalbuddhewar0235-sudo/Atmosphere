@@ -4,7 +4,7 @@
 use std::alloc::{alloc, Layout};
 use std::collections::{BTreeMap, HashMap};
 use std::ptr::NonNull;
-use std::sync::RwLock;
+use std::sync::{RwLock, TryLockError};
 use crate::fallible_shared::FallibleShared;
 use crate::guest_memory_compression::{
     CompressedGuestPage, PageCompressionError, PageCompressionTier,
@@ -12,6 +12,16 @@ use crate::guest_memory_compression::{
 use crate::guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation};
 
 pub const PAGE_SIZE: usize = 4096;
+
+/// Results from a background/pressure pass over currently mapped guest pages.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestMemoryCompressionReport {
+    pub compressed_pages: usize,
+    pub skipped_busy_or_shared_pages: usize,
+    pub skipped_incompressible_pages: usize,
+    pub released_application_bytes: u64,
+    pub consumed_compressed_bytes: u64,
+}
 
 #[derive(Debug)]
 enum GuestBackingStorage {
@@ -600,13 +610,100 @@ impl GuestMemory {
         (self.cached_backing_pages.len() as u64).saturating_mul(PAGE_SIZE as u64)
     }
 
-    /// Total resident guest backing, including zeroed pages retained for reuse.
+    pub fn compressed_page_count(&self) -> usize {
+        self.regions.values().flat_map(|region| &region.pages)
+            .filter(|slot| slot.read().unwrap_or_else(|error| error.into_inner())
+                .as_ref().is_some_and(GuestBackingPage::is_compressed))
+            .count()
+    }
+
+    pub fn compressed_backing_bytes(&self) -> u64 {
+        self.regions.values().flat_map(|region| &region.pages)
+            .map(|slot| {
+                let guard = slot.read().unwrap_or_else(|error| error.into_inner());
+                match guard.as_ref().map(|page| &page.storage) {
+                    Some(GuestBackingStorage::Compressed(page)) => page.compressed_len() as u64,
+                    _ => 0,
+                }
+            })
+            .sum()
+    }
+
+    /// Total resident Application backing. When pools are enabled this is read
+    /// from the lease ledger, so a compressed page is not counted as 4 KiB RSS.
     pub fn resident_backing_bytes(&self) -> u64 {
         if let Some(pools) = &self.memory_pools {
             pools.snapshot().application_gameplay_used_bytes
         } else {
             self.committed_bytes.saturating_add(self.cached_backing_bytes())
         }
+    }
+
+    /// Compress unique, currently-unlocked resident pages. Shared aliases are
+    /// excluded because their lease can be owned by another address-space.
+    /// try_write keeps this pass non-blocking so it can run on Android pressure
+    /// callbacks without waiting behind active guest/GPU memory accesses.
+    pub fn compress_cold_backing_pages(
+        &self,
+        max_pages: usize,
+        tier: PageCompressionTier,
+    ) -> Result<GuestMemoryCompressionReport, MemoryError> {
+        let mut report = GuestMemoryCompressionReport::default();
+        if max_pages == 0 {
+            return Ok(report);
+        }
+        for region in self.regions.values() {
+            for slot in &region.pages {
+                if report.compressed_pages >= max_pages {
+                    return Ok(report);
+                }
+                if FallibleShared::strong_count(slot) != 1 {
+                    report.skipped_busy_or_shared_pages =
+                        report.skipped_busy_or_shared_pages.saturating_add(1);
+                    continue;
+                }
+                let guard_result = slot.try_write();
+                let mut guard = match guard_result {
+                    Ok(guard) => guard,
+                    Err(TryLockError::WouldBlock) => {
+                        report.skipped_busy_or_shared_pages =
+                            report.skipped_busy_or_shared_pages.saturating_add(1);
+                        continue;
+                    }
+                    Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                };
+                let Some(page) = guard.as_mut() else { continue; };
+                match page.compress(tier)? {
+                    Some(compressed_bytes) => {
+                        report.compressed_pages += 1;
+                        report.released_application_bytes = report.released_application_bytes
+                            .saturating_add(PAGE_SIZE as u64);
+                        report.consumed_compressed_bytes = report.consumed_compressed_bytes
+                            .saturating_add(compressed_bytes as u64);
+                    }
+                    None if page.is_compressed() => {}
+                    None => {
+                        report.skipped_incompressible_pages =
+                            report.skipped_incompressible_pages.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Restore a single mapped page before exposing its bytes to a guest read or
+    /// write. The per-page Application lease is reacquired before compressed
+    /// storage is released, so a failed restore leaves the compressed copy intact.
+    fn restore_slot_page(
+        &self,
+        slot: &GuestBackingSlot,
+    ) -> Result<std::sync::RwLockWriteGuard<'_, Option<GuestBackingPage>>, MemoryError> {
+        let mut guard = slot.write().unwrap_or_else(|error| error.into_inner());
+        if let Some(page) = guard.as_mut() {
+            page.ensure_resident()?;
+        }
+        Ok(guard)
     }
 
     /// Calculate physical host residency after committing more pages. Cached
