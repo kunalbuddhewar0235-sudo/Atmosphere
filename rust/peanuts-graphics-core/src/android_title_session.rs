@@ -827,6 +827,7 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
         AuthenticatedTitleRuntimeError::Catalog(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::Xci(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Process(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ThreadPolicy(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ServiceRegistrationFailed => TITLE_SESSION_LOAD_FAILED,
@@ -1131,6 +1132,180 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     };
 
     let runtime = match AuthenticatedTitleRuntime::load_from_pfs0_source(
+        &source,
+        prod_key_bytes,
+        title_key_bytes,
+        config,
+    ) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let status = runtime_error_status(&error);
+            output_ref.status = status;
+            return status;
+        }
+    };
+
+    let entropy = match OsSecureEntropy::open() {
+        Ok(entropy) => entropy,
+        Err(_) => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_ENTROPY_UNAVAILABLE;
+            return TITLE_SESSION_ENTROPY_UNAVAILABLE;
+        }
+    };
+
+    let handle = match next_session_handle() {
+        Some(handle) => handle,
+        None => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
+            return TITLE_SESSION_HANDLE_EXHAUSTED;
+        }
+    };
+
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    if sessions.len() >= MAXIMUM_ACTIVE_TITLE_SESSIONS {
+        drop(sessions);
+        let mut runtime = runtime;
+        let _ = runtime.stop_and_release();
+        output_ref.status = TITLE_SESSION_ALREADY_ACTIVE;
+        return TITLE_SESSION_ALREADY_ACTIVE;
+    }
+    if sessions.contains_key(&handle) {
+        drop(sessions);
+        let mut runtime = runtime;
+        let _ = runtime.stop_and_release();
+        output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
+        return TITLE_SESSION_HANDLE_EXHAUSTED;
+    }
+
+    let mut input_state = match hid_input_state().lock() {
+        Ok(state) => state,
+        Err(_) => {
+            drop(sessions);
+            let mut runtime = runtime;
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    *input_state = HidInputState::default();
+
+    let program_id = runtime.program_id();
+    let entry_point = runtime.entry_point();
+    sessions.insert(
+        handle,
+        ActiveTitleSession {
+            runtime,
+            entropy,
+            slices_completed: 0,
+        },
+    );
+    HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
+    drop(input_state);
+
+    *output_ref = PeanutsTitleSessionCreateReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_OK,
+        session_handle: handle,
+        program_id,
+        entry_point,
+        guest_memory_budget_bytes: memory_budget,
+    };
+    TITLE_SESSION_OK
+}
+
+/// Load a complete XCI secure-partition title and retain its process runtime.
+///
+/// # Safety
+/// owned_fd must be an open XCI descriptor transferred to this function; it is
+/// closed on all return paths. Key pointers must reference their declared
+/// readable byte ranges. output must point to one writable report structure.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn peanuts_title_session_create_from_xci_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    guest_memory_budget_bytes: u64,
+    output: *mut PeanutsTitleSessionCreateReport,
+) -> i32 {
+    if owned_fd < 0 {
+        if let Some(output) = unsafe { output.as_mut() } {
+            write_create_report(output, TITLE_SESSION_INVALID_FD);
+        }
+        return TITLE_SESSION_INVALID_FD;
+    }
+
+    let file = unsafe { File::from_raw_fd(owned_fd) };
+    let Some(output_ref) = (unsafe { output.as_mut() }) else {
+        drop(file);
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    };
+    write_create_report(output_ref, TITLE_SESSION_INVALID_ARGUMENT);
+
+    if prod_keys.is_null()
+        || prod_keys_size == 0
+        || prod_keys_size > MAXIMUM_PROD_KEYS_BYTES
+        || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
+        || (title_keys_size != 0 && title_keys.is_null())
+    {
+        output_ref.status = TITLE_SESSION_INVALID_KEYS;
+        return TITLE_SESSION_INVALID_KEYS;
+    }
+
+    // Reserve the single title slot before doing expensive authentication or
+    // mapping. Concurrent starts cannot temporarily build multiple large
+    // address spaces and then reject one only after allocation.
+    let _creation_reservation = match SessionCreationReservation::try_acquire() {
+        Ok(reservation) => reservation,
+        Err(status) => {
+            output_ref.status = status;
+            return status;
+        }
+    };
+
+    let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
+    let title_key_bytes = if title_keys_size == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(title_keys, title_keys_size) })
+    };
+
+    let source = match FileSource::from_file(file) {
+        Ok(source) => source,
+        Err(_) => {
+            output_ref.status = TITLE_SESSION_SOURCE_OPEN_FAILED;
+            return TITLE_SESSION_SOURCE_OPEN_FAILED;
+        }
+    };
+
+    let memory_budget = if guest_memory_budget_bytes == 0 {
+        DEFAULT_GUEST_MEMORY_BUDGET_BYTES
+    } else {
+        guest_memory_budget_bytes
+    };
+    if memory_budget == 0 || memory_budget > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES {
+        output_ref.status = TITLE_SESSION_INVALID_ARGUMENT;
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let config = AuthenticatedTitleRuntimeConfig {
+        guest_memory_budget_bytes: memory_budget,
+        ..AuthenticatedTitleRuntimeConfig::default()
+    };
+
+    let runtime = match AuthenticatedTitleRuntime::load_from_xci_source(
         &source,
         prod_key_bytes,
         title_key_bytes,
