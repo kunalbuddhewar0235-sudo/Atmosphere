@@ -214,6 +214,8 @@ pub enum MemoryError {
     PermissionLocked,
     InvalidMemoryAttribute,
     PhysicalMemory(PhysicalMemoryError),
+    DeviceMappingBusy,
+    StaleDeviceMapping,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +244,14 @@ pub struct GuestMemoryRegionIdentity {
 }
 
 #[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuestDeviceMappingRecord {
+    id: u64,
+    region: GuestMemoryRegionIdentity,
+    start: u64,
+    end: u64,
+}
+
 struct Region {
     end: u64,
     mapping_generation: u64,
@@ -385,6 +395,8 @@ pub struct GuestMemory {
     horizon_physical_memory: Option<SharedHorizonPhysicalMemory>,
     horizon_process_id: u64,
     horizon_pool: HorizonMemoryPool,
+    device_mappings: Vec<GuestDeviceMappingRecord>,
+    next_device_mapping_id: u64,
 }
 
 
@@ -449,6 +461,9 @@ impl GuestMemory {
     /// capacity before publication. Metadata OOM returns AllocationFailure;
     /// no partially usable snapshot is published.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        if !self.device_mappings.is_empty() {
+            return Err(MemoryError::DeviceMappingBusy);
+        }
         let total_page_slots = self.regions.values().try_fold(0usize, |total, region| {
             total.checked_add(region.pages.len()).ok_or(MemoryError::AllocationFailure)
         })?;
@@ -518,6 +533,8 @@ impl GuestMemory {
             horizon_physical_memory: self.horizon_physical_memory.clone(),
             horizon_process_id: self.horizon_process_id,
             horizon_pool: self.horizon_pool,
+            device_mappings: Vec::new(),
+            next_device_mapping_id: 1,
         })
     }
 
@@ -591,6 +608,8 @@ impl GuestMemory {
             horizon_physical_memory: None,
             horizon_process_id: 0,
             horizon_pool: HorizonMemoryPool::Application,
+            device_mappings: Vec::new(),
+            next_device_mapping_id: 1,
         })
     }
 
@@ -2059,6 +2078,55 @@ impl GuestMemory {
             .sum()
     }
 
+
+
+    /// Register a guest CPU range that is currently exported into the Tegra
+    /// device address space. Unmap is blocked until the matching GPU mapping
+    /// is retired. The returned physical-page pins cover pages already committed.
+    pub(crate) fn register_device_mapping(
+        &mut self,
+        address: u64,
+        size: usize,
+    ) -> Result<(u64, Vec<PhysicalPageReferenceLease>), MemoryError> {
+        if size == 0 || address == 0
+            || address % PAGE_SIZE as u64 != 0
+            || size % PAGE_SIZE != 0
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let identity = self.mapped_region_identity(address, size)?;
+        let end = address.checked_add(size as u64).ok_or(MemoryError::AddressOverflow)?;
+        if self.next_device_mapping_id == 0 {
+            return Err(MemoryError::StaleDeviceMapping);
+        }
+        self.device_mappings.try_reserve(1)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let pins = self.retain_physical_range(
+            address,
+            size,
+            PhysicalReferenceKind::DeviceMapping,
+        )?;
+        let id = self.next_device_mapping_id;
+        self.next_device_mapping_id = id.checked_add(1).unwrap_or(0);
+        self.device_mappings.push(GuestDeviceMappingRecord {
+            id,
+            region: identity,
+            start: address,
+            end,
+        });
+        Ok((id, pins))
+    }
+
+    pub(crate) fn release_device_mapping(&mut self, id: u64) -> Result<(), MemoryError> {
+        let index = self.device_mappings.iter().position(|mapping| mapping.id == id)
+            .ok_or(MemoryError::StaleDeviceMapping)?;
+        self.device_mappings.remove(index);
+        Ok(())
+    }
+
+    pub(crate) fn active_device_mapping_count(&self) -> usize {
+        self.device_mappings.len()
+    }
 
     /// Retain DeviceMapping references for committed physical pages in a
     /// page-aligned guest range. Uncommitted sparse pages remain zero-backed.
