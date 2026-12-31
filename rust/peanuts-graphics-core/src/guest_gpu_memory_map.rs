@@ -1191,6 +1191,68 @@ mod tests {
     }
 
     #[test]
+    fn gpu_submission_pins_pfns_after_nvgpu_unmap_until_fence_retirement() {
+        let (mut memory, physical) = guest_memory_with_horizon_pages();
+        memory.map(0x18000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .expect("guest page range");
+        memory.write(0x18000, &[0x9d]).expect("commit guest PFN");
+
+        let mut gpu_map = map();
+        let identity = gpu_map.register_guest_memory(
+            39,
+            0x18000,
+            PAGE_SIZE as u64,
+            ResourceAccess::ReadWrite,
+            &memory,
+        ).expect("register GPU object");
+        gpu_map.reserve_gpu_va_at(0x4100_0000, 1, PAGE_SIZE as u32)
+            .expect("reserve GPU VA");
+        gpu_map.map_buffer_at_with_memory(
+            &mut memory,
+            identity,
+            0,
+            PAGE_SIZE as u64,
+            0x4100_0000,
+        ).expect("map guest PFN into NvGPU VA");
+
+        gpu_map.retain_gpu_submission(77, &memory)
+            .expect("retain PFN for GPU submission");
+        assert_eq!(gpu_map.pending_gpu_submission_count(), 1);
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            1,
+        );
+
+        // The guest can unmap its NvGPU VA and CPU mapping, but the queued
+        // submission still owns a GPU reference to the committed PFN.
+        gpu_map.unmap_buffer_with_memory(&mut memory, 0x4100_0000)
+            .expect("NVGPU unmap");
+        memory.unmap(0x18000).expect("guest CPU unmap");
+        memory.trim_cached_backing_pages();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            1,
+        );
+        assert_eq!(
+            gpu_map.clear_with_memory(&mut memory),
+            Err(GuestGpuMemoryMapError::GpuSubmissionBusy),
+        );
+
+        assert!(gpu_map.retire_gpu_submission(77));
+        assert!(!gpu_map.retire_gpu_submission(77));
+        assert_eq!(gpu_map.pending_gpu_submission_count(), 0);
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+        gpu_map.clear_with_memory(&mut memory)
+            .expect("clear after fence-retired PFN pin");
+    }
+
+    #[test]
     fn process_gpu_map_clear_releases_guest_mapping_guards_before_address_space_teardown() {
         let (mut memory, physical) = guest_memory_with_horizon_pages();
         memory.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None)
