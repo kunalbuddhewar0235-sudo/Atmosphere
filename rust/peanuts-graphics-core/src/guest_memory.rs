@@ -839,7 +839,10 @@ impl GuestMemory {
                                 if let Some(staged_page) = slot.write()
                                     .unwrap_or_else(|error| error.into_inner()).take()
                                 {
-                                    self.release_backing_page(staged_page);
+                                    // A failed map has not committed its counters. Drop
+                                    // staged host/PFN backing rather than placing it
+                                    // in the resident recycle cache without accounting.
+                                    drop(staged_page);
                                 }
                             }
                         }
