@@ -1237,9 +1237,10 @@ mod tests {
             0x4000_0000,
         ).expect("map guest PFN into NvGPU VA");
 
-        gpu_map.retain_gpu_submission(77, &memory)
-            .expect("retain PFN for GPU submission");
+        gpu_map.retain_gpu_submission(77, &mut memory)
+            .expect("retain backing slots and PFNs for GPU submission");
         assert_eq!(gpu_map.pending_gpu_submission_count(), 1);
+        assert_eq!(memory.write(0x18000, &[0x2a]), Err(MemoryError::GpuWriteBusy));
         assert_eq!(
             physical.lock().unwrap_or_else(|error| error.into_inner())
                 .pool_stats(HorizonMemoryPool::Application).allocated_pages,
@@ -1262,8 +1263,8 @@ mod tests {
             Err(GuestGpuMemoryMapError::GpuSubmissionBusy),
         );
 
-        assert!(gpu_map.retire_gpu_submission(77));
-        assert!(!gpu_map.retire_gpu_submission(77));
+        assert!(gpu_map.retire_gpu_submission(77, &mut memory));
+        assert!(!gpu_map.retire_gpu_submission(77, &mut memory));
         assert_eq!(gpu_map.pending_gpu_submission_count(), 0);
         assert_eq!(
             physical.lock().unwrap_or_else(|error| error.into_inner())
