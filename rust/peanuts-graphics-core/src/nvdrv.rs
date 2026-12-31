@@ -2545,12 +2545,19 @@ impl NvDrvManager {
                 let id = read_u32(input, 0)?;
                 let thresh = read_u32(input, 4)?;
                 let timeout = read_u32(input, 8)? as i32;
-                let wait = if timeout == 0 {
-                    syncpoints.poll_wait_zero_timeout(id, thresh)
-                } else {
-                    syncpoints.poll_wait(id, thresh)
-                };
-                wait.map_err(map_err)?;
+                if timeout != 0 {
+                    // This ioctl must wait for the threshold or timeout. The
+                    // current NvDrv IPC path cannot suspend a guest thread
+                    // while releasing the runtime lock, so do not turn a
+                    // single poll into a fabricated timeout result.
+                    if syncpoints.is_reached(NvHostFence { id, value: thresh })
+                        .map_err(map_err)?
+                    {
+                        return Ok(input.to_vec());
+                    }
+                    return Err(NvDrvError::NotSupported);
+                }
+                syncpoints.poll_wait_zero_timeout(id, thresh).map_err(map_err)?;
                 Ok(input.to_vec())
             }
             NVHOST_IOCTL_CTRL_SYNCPT_WAITEX => {
@@ -2558,12 +2565,17 @@ impl NvDrvManager {
                 let id = read_u32(input, 0)?;
                 let thresh = read_u32(input, 4)?;
                 let timeout = read_u32(input, 8)? as i32;
-                let wait = if timeout == 0 {
-                    syncpoints.poll_wait_zero_timeout(id, thresh)
+                let value = if timeout != 0 {
+                    if syncpoints.is_reached(NvHostFence { id, value: thresh })
+                        .map_err(map_err)?
+                    {
+                        syncpoints.read_min(id).map_err(map_err)?
+                    } else {
+                        return Err(NvDrvError::NotSupported);
+                    }
                 } else {
-                    syncpoints.poll_wait(id, thresh)
+                    syncpoints.poll_wait_zero_timeout(id, thresh).map_err(map_err)?
                 };
-                let value = wait.map_err(map_err)?;
                 let mut output = input.to_vec();
                 write_u32(&mut output, 12, value)?;
                 Ok(output)
@@ -3567,7 +3579,11 @@ mod transfer_memory_initialization_tests {
         let wait_reply = manager.ioctl(
             ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAIT, &wait, &mut memory_api,
         );
-        assert_eq!(wait_reply.result, NvResultCode::Timeout);
+        assert_eq!(
+            wait_reply.result,
+            NvResultCode::NotImplemented,
+            "a positive-timeout wait must not be reduced to a one-shot poll",
+        );
 
         let mut wait_ex = [0u8; 16];
         write_u32(&mut wait_ex, 0, 0).unwrap();
@@ -3576,7 +3592,7 @@ mod transfer_memory_initialization_tests {
         let wait_ex_reply = manager.ioctl(
             ctrl_fd, NVHOST_IOCTL_CTRL_SYNCPT_WAITEX, &wait_ex, &mut memory_api,
         );
-        assert_eq!(wait_ex_reply.result, NvResultCode::Timeout);
+        assert_eq!(wait_ex_reply.result, NvResultCode::NotImplemented);
 
         // A threshold already reached completes successfully without a
         // timeout result.
