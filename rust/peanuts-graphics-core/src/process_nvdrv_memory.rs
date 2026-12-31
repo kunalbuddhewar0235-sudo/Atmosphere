@@ -201,3 +201,115 @@ pub fn abi_self_check() -> bool {
     core::mem::size_of::<GuestGpuMemoryObjectIdentity>() == 16
         && core::mem::size_of::<MaxwellCommandProcessorReport>() == 56
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_memory::{MemoryError, Permissions, PAGE_SIZE};
+    use crate::guest_memory_pools::{
+        GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+    };
+    use crate::horizon_physical_memory::{
+        HorizonMemoryPool, HorizonPhysicalMemory, HorizonPoolRegion, PhysicalPageRange,
+    };
+
+    fn process_with_horizon_pages() -> (
+        GuestProcessSession,
+        crate::horizon_physical_memory::SharedHorizonPhysicalMemory,
+    ) {
+        let plan = GuestMemoryPoolPlan::calculate(
+            1024 * 1024 * 1024,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).expect("test host-constrained pool plan");
+        let physical = HorizonPhysicalMemory::new(64, &[
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Application,
+                range: PhysicalPageRange { start_page: 0, page_count: 32 },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Applet,
+                range: PhysicalPageRange { start_page: 32, page_count: 16 },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::System,
+                range: PhysicalPageRange { start_page: 48, page_count: 16 },
+            },
+        ]).expect("test Horizon regions")
+            .into_shared().expect("test shared physical memory");
+        let mut memory = GuestMemory::new_with_pools_and_horizon_memory(
+            plan.application_gameplay_bytes,
+            GuestMemoryPools::new(plan),
+            physical.clone(),
+            77,
+        ).expect("test Horizon guest memory");
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .expect("map guest memory");
+        memory.write(0x1000, &[0x5a]).expect("commit backing page");
+        let mut process = GuestProcessSession::new();
+        process.create(memory).expect("create process address space");
+        (process, physical)
+    }
+
+    #[test]
+    fn process_nvdrv_map_ioctl_pins_horizon_pages_until_unmap_ioctl() {
+        let (mut process, physical) = process_with_horizon_pages();
+        let mut gpu_memory_map = GuestGpuMemoryMap::new();
+        gpu_memory_map.add_va_region(0x4000_0000, PAGE_SIZE as u32, 16)
+            .expect("add Tegra GPU VA region");
+        let mut maxwell = MaxwellCommandProcessorState::new();
+
+        let identity;
+        {
+            let mut api = ProcessNvDrvMemoryApi::new(
+                &mut process,
+                &mut gpu_memory_map,
+                &mut maxwell,
+            );
+            identity = api.register_gpu_memory(
+                17,
+                0x1000,
+                PAGE_SIZE as u64,
+                ResourceAccess::ReadWrite,
+            ).expect("NvMap registration");
+            api.reserve_gpu_va_at(0x4000_0000, 1, PAGE_SIZE as u32)
+                .expect("reserve NVGPU VA");
+            api.map_gpu_buffer(
+                identity,
+                0,
+                PAGE_SIZE as u64,
+                0x4000_0000,
+            ).expect("NvGPU map ioctl");
+        }
+
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            1,
+        );
+        assert_eq!(
+            process.address_space_mut().expect("process memory").unmap(0x1000),
+            Err(MemoryError::DeviceMappingBusy),
+        );
+
+        {
+            let mut api = ProcessNvDrvMemoryApi::new(
+                &mut process,
+                &mut gpu_memory_map,
+                &mut maxwell,
+            );
+            api.unmap_gpu_buffer(0x4000_0000).expect("NVGPU unmap ioctl");
+            api.unregister_gpu_memory(identity).expect("NvMap unregister");
+        }
+
+        let memory = process.address_space_mut().expect("process memory");
+        memory.unmap(0x1000).expect("guest unmap after NVGPU retirement");
+        memory.trim_cached_backing_pages();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+    }
+}
+
