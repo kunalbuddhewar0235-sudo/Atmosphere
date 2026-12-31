@@ -111,6 +111,7 @@ pub const NVMAP_FREE_FLAG_WAS_UNCACHED: u32 = 1;
 
 pub const NVGPU_AS_FLAG_FIXED_OFFSET: u32 = 1;
 pub const NVGPU_AS_FLAG_CACHEABLE: u32 = 1 << 2;
+pub const NVGPU_AS_FLAG_MODIFY: u32 = 1 << 8;
 pub const NVGPU_AS_MAP_SUPPORTED_FLAGS: u32 =
     NVGPU_AS_FLAG_FIXED_OFFSET | NVGPU_AS_FLAG_CACHEABLE;
 
@@ -892,6 +893,52 @@ impl NvHostAsGpuDevice {
         Ok(output)
     }
 
+    /// Switch NVGPU_AS_IOCTL_MODIFY uses the distinct 0x100 MODIFY flag and
+    /// changes the compression kind of an already-mapped VA range. The
+    /// current guest-memory/Vulkan mapping model has no Tegra kind/comptag
+    /// representation, so validate the wire layout and fail closed instead
+    /// of treating this command as a second MAP_BUFFER request.
+    fn modify_buffer(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+        require_len(input, 40)?;
+        let flags = read_u32(input, 0)?;
+        let _kind = read_u32(input, 4)?;
+        let memory_handle = read_u32(input, 8)?;
+        let page_size = read_u32(input, 12)?;
+        let buffer_offset = read_u64(input, 16)?;
+        let mapping_size = read_u64(input, 24)?;
+        let gpu_va = read_u64(input, 32)?;
+        if flags != NVGPU_AS_FLAG_MODIFY {
+            return Err(NvDrvError::InvalidFlags);
+        }
+        if memory_handle != 0 || page_size != 0 {
+            return Err(NvDrvError::InvalidArgument);
+        }
+        if mapping_size == 0
+            || buffer_offset % u64::from(DEFAULT_SMALL_PAGE_SIZE) != 0
+            || mapping_size % u64::from(DEFAULT_SMALL_PAGE_SIZE) != 0
+        {
+            return Err(NvDrvError::InvalidSize);
+        }
+        if gpu_va == 0 || gpu_va % u64::from(DEFAULT_SMALL_PAGE_SIZE) != 0 {
+            return Err(NvDrvError::InvalidAddress);
+        }
+        let requested_end = gpu_va.checked_add(mapping_size)
+            .ok_or(NvDrvError::InvalidAddress)?;
+        let mapped = self.mappings.iter().any(|mapping| {
+            let Some(mapped_bytes) = mapping.pages.checked_mul(u64::from(mapping.page_size)) else {
+                return false;
+            };
+            let Some(mapped_end) = mapping.gpu_va.checked_add(mapped_bytes) else {
+                return false;
+            };
+            gpu_va >= mapping.gpu_va && requested_end <= mapped_end
+        });
+        if !mapped {
+            return Err(NvDrvError::InvalidAddress);
+        }
+        Err(NvDrvError::NotSupported)
+    }
+
     fn map_buffer_ex<M: NvDrvMemoryApi>(
         &mut self,
         input: &[u8],
@@ -899,9 +946,8 @@ impl NvHostAsGpuDevice {
         memory: &mut M,
     ) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 40)?;
-        // Both Switch's 40-byte NVGPU_AS_IOCTL_MODIFY and the 56-byte
-        // NVGPU_AS_IOCTL_MAP_BUFFER_EX carry an in/out page_size at offset 12.
-        // Zero asks the driver to choose the default page size.
+        // NVGPU_AS_IOCTL_MAP_BUFFER_EX carries an in/out page_size at offset
+        // 0x0C. Zero asks the driver to choose the default page size.
         let flags = read_u32(input, 0)?;
         let kind = read_u32(input, 4)?;
         let memory_handle = read_u32(input, 8)?;
@@ -2680,7 +2726,7 @@ impl NvDrvManager {
             NVGPU_AS_IOCTL_ALLOC_SPACE => device.alloc_space(input, memory),
             NVGPU_AS_IOCTL_FREE_SPACE => device.free_space(input, memory),
             NVGPU_AS_IOCTL_MAP_BUFFER => device.map_buffer(input, nvmap, memory),
-            NVGPU_AS_IOCTL_MODIFY => device.map_buffer_ex(input, nvmap, memory),
+            NVGPU_AS_IOCTL_MODIFY => device.modify_buffer(input),
             NVGPU_AS_IOCTL_MAP_BUFFER_EX => device.map_buffer_ex2(input, nvmap, memory),
             NVGPU_AS_IOCTL_UNMAP_BUFFER => device.unmap_buffer(input, nvmap, memory),
             _ => Err(NvDrvError::Unsupported),
@@ -3911,23 +3957,33 @@ mod transfer_memory_initialization_tests {
         assert_eq!(manager.mapping_count(), 0);
         write_u32(&mut map, 12, 0).unwrap();
 
-        // The 40-byte MODIFY command uses the same in/out page_size word.
-        let mut modify = [0u8; 40];
-        write_u32(&mut modify, 4, u32::MAX).unwrap();
-        write_u32(&mut modify, 8, memory_handle).unwrap();
-        write_u32(&mut modify, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
-        let modified = manager.ioctl(
-            as_fd, NVGPU_AS_IOCTL_MODIFY, &modify, &mut memory_api,
+        // A 40-byte MODIFY uses flag 0x100, no NvMap handle and no page-size
+        // request. The mapped-range kind/compression transition is deliberately
+        // unsupported until Tegra kind/comptag metadata is implemented.
+        let mut base_map = [0u8; 56];
+        write_u32(&mut base_map, 8, memory_handle).unwrap();
+        write_u64(&mut base_map, 24, u64::from(DEFAULT_SMALL_PAGE_SIZE)).unwrap();
+        let base_mapping = manager.ioctl(
+            as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &base_map, &mut memory_api,
         );
-        assert_eq!(modified.result, NvResultCode::Success);
-        assert_eq!(read_u32(&modified.output, 12), Ok(DEFAULT_SMALL_PAGE_SIZE));
+        assert_eq!(base_mapping.result, NvResultCode::Success);
+        let mapped_gpu_va = read_u64(&base_mapping.output, 32).unwrap();
+
+        let mut modify = [0u8; 40];
+        write_u32(&mut modify, 0, NVGPU_AS_FLAG_MODIFY).unwrap();
+        write_u32(&mut modify, 4, 0).unwrap();
+        write_u64(&mut modify, 24, u64::from(DEFAULT_SMALL_PAGE_SIZE)).unwrap();
+        write_u64(&mut modify, 32, mapped_gpu_va).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_MODIFY, &modify, &mut memory_api,
+            ).result,
+            NvResultCode::NotSupported,
+        );
         assert_eq!(manager.mapping_count(), 1);
+
         let mut modify_unmap = [0u8; 8];
-        write_u64(
-            &mut modify_unmap,
-            0,
-            read_u64(&modified.output, 32).unwrap(),
-        ).unwrap();
+        write_u64(&mut modify_unmap, 0, mapped_gpu_va).unwrap();
         assert_eq!(
             manager.ioctl(
                 as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &modify_unmap, &mut memory_api,
