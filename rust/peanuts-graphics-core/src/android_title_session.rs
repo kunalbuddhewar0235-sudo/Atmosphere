@@ -1084,6 +1084,12 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
         return plan_status;
     }
 
+    // The report retains the aggregate cap. GuestMemory and its Application,
+    // Applet and System pools receive only the CPU-side 3/4 share; the Vulkan
+    // manager owns the disjoint GPU-side 1/4 share from the same plan.
+    let (cpu_guest_memory_budget_bytes, _) =
+        split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
+
     unsafe {
         peanuts_title_session_create_from_package_owned_fd(
             owned_fd,
@@ -1091,7 +1097,7 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
             prod_keys_size,
             title_keys,
             title_keys_size,
-            plan.guest_memory_budget_bytes,
+            cpu_guest_memory_budget_bytes,
             output,
         )
     }
@@ -2022,6 +2028,37 @@ mod tests {
     fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
         assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 4 * 1024 * 1024 * 1024);
         assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn title_launch_assigns_disjoint_cpu_gpu_shares_before_pool_planning() {
+        let plan = calculate_guest_memory_budget(GuestMemoryBudgetSample {
+            total_memory_bytes: 8 * 1024 * 1024 * 1024,
+            available_memory_bytes: 7 * 1024 * 1024 * 1024,
+            memory_threshold_bytes: 512 * 1024 * 1024,
+            low_memory: false,
+            low_ram_device: false,
+        });
+        assert_eq!(plan.status, TITLE_SESSION_OK);
+        assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
+
+        let (cpu_budget, gpu_budget) = split_guest_memory_backing_budget(
+            plan.guest_memory_budget_bytes,
+        );
+        assert_eq!(cpu_budget, 3 * 1024 * 1024 * 1024);
+        assert_eq!(gpu_budget, 1024 * 1024 * 1024);
+
+        let pools = crate::guest_memory_pools::GuestMemoryPoolPlan::calculate(
+            cpu_budget,
+            crate::guest_memory_pools::APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let cpu_pool_ceiling = pools.application_gameplay_bytes
+            + pools.application_emergency_borrow_bytes
+            + pools.applet_gameplay_bytes
+            + pools.system_core_bytes
+            + pools.system_mod_asset_heap_bytes;
+        assert_eq!(cpu_pool_ceiling, cpu_budget);
+        assert_eq!(cpu_pool_ceiling + gpu_budget, plan.guest_memory_budget_bytes);
     }
 
     #[test]
