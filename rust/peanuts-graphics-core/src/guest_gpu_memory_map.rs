@@ -509,7 +509,15 @@ impl GuestGpuMemoryMap {
             .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
 
         for mapping in self.mapping_pins.values() {
-            let blocks_cpu_writes = mapping.access.permits(ResourceAccess::WriteOnly);
+            // The current GPFIFO decoder does not expose exact per-command
+            // resource read/write sets. Every active mapping may be referenced
+            // by the submitted work, so block CPU writes for all access modes:
+            // writes would race GPU reads as well as overwrite GPU writes.
+            let blocks_cpu_writes = match mapping.access {
+                ResourceAccess::ReadOnly
+                | ResourceAccess::WriteOnly
+                | ResourceAccess::ReadWrite => true,
+            };
             match guest_memory.retain_gpu_submission_range(
                 mapping.guest_address,
                 mapping.byte_len,
