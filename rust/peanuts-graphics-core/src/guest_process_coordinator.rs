@@ -1415,6 +1415,39 @@ impl GuestProcessSessionCoordinator {
         Ok(record.ipc_runtime.nvdrv_take_pending_gpu_submission_ids())
     }
 
+    /// Retain committed physical pages for every active guest GPU mapping
+    /// before a decoded NvDrv submission is published to the frame coordinator.
+    pub fn retain_gpu_submission(
+        &mut self,
+        token: &GuestProcessToken,
+        submission_id: u64,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let ManagedGuestProcess { session, gpu_memory_map, .. } = record.as_mut();
+        let memory = session.address_space().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+        )?;
+        gpu_memory_map.retain_gpu_submission(submission_id, memory)?;
+        Ok(())
+    }
+
+    /// Retire physical-page submission references after a confirmed Vulkan
+    /// fence, or after confirmed device-idle recovery. Idempotent by design so
+    /// NvDrv syncpoint acknowledgement can be retried independently.
+    pub fn retire_gpu_submission(
+        &mut self,
+        token: &GuestProcessToken,
+        submission_id: u64,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.gpu_memory_map.retire_gpu_submission(submission_id);
+        Ok(())
+    }
+
     pub fn complete_gpu_submission(
         &mut self,
         token: &GuestProcessToken,
@@ -1423,11 +1456,18 @@ impl GuestProcessSessionCoordinator {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        // The caller reaches this method only after the Vulkan frame fence has
+        // signaled. Release PFNs first; a syncpoint bookkeeping failure can
+        // then be retried without keeping already-safe physical pages pinned.
+        record.gpu_memory_map.retire_gpu_submission(submission_id);
         let ManagedGuestProcess { session, sync_runtime, ipc_runtime, .. } = record.as_mut();
         ipc_runtime.nvdrv_complete_gpu_submission(session, sync_runtime, submission_id)
             .map_err(|_| GuestProcessCoordinatorError::NvDrv(crate::nvdrv::NvDrvError::InvalidState))
     }
 
+    /// Cancel a submission which was never accepted by vkQueueSubmit. Do not
+    /// use this to recover a submitted batch whose Vulkan fence has not
+    /// completed; such submissions must remain pinned until device-idle proof.
     pub fn fail_gpu_submission(
         &mut self,
         token: &GuestProcessToken,
@@ -1436,8 +1476,10 @@ impl GuestProcessSessionCoordinator {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id)
-            .map_err(GuestProcessCoordinatorError::NvDrv)
+        let cancelled = record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id)
+            .map_err(GuestProcessCoordinatorError::NvDrv)?;
+        record.gpu_memory_map.retire_gpu_submission(submission_id);
+        Ok(cancelled)
     }
 
     /// Capture one Maxwell shader launch from this exact process's GPU VA
