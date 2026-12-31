@@ -58,9 +58,10 @@ use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
-/// Default logical guest-memory budget. Backing pages are committed lazily;
-/// callers should tune this value from the device memory budget before launch.
-pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default logical guest-memory ceiling for Switch titles. This is a sparse
+/// address-space/backing limit, not an eager 4 GiB allocation; committed pages
+/// remain bounded by the runtime memory budget and Android host headroom.
+pub const DEFAULT_GUEST_MEMORY_BUDGET_BYTES: u64 = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 pub const DEFAULT_PROGRAM_MODULE_BASE: u64 = 0x0800_0000;
 pub const DEFAULT_MAIN_STACK_BASE: u64 = 0x6000_0000;
 pub const DEFAULT_MAIN_STACK_SIZE: usize = 1024 * 1024;
