@@ -1,16 +1,22 @@
-//! Experimental Rust-only Android NativeActivity entry point.
+//! Rust-only Android NativeActivity entry point.
 //!
-//! This shell owns Activity lifecycle, the native window and the Vulkan
-//! instance/surface/device. Swapchain creation, UI, rendering and SAF remain
-//! separate integration stages.
+//! This shell owns Activity lifecycle, native input and Vulkan presentation.
+//! The current idle surface is deliberately non-interactive; the launcher,
+//! Android document picker and authenticated title selection remain separate
+//! integration stages and are not replaced by production diagnostic content.
 
 #[cfg(target_os = "android")]
-use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+use android_activity::{
+    input::{Axis, InputEvent, KeyAction, MotionAction},
+    AndroidApp, InputStatus, MainEvent, PollEvent,
+};
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
-    active_title_session_handle, apply_title_memory_pressure_sample, AndroidTitleSessionDrawBackend,
+    active_title_session_handle, apply_title_memory_pressure_sample,
+    clear_title_hid_touches, update_title_hid_axes, update_title_hid_key,
+    update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
@@ -24,19 +30,20 @@ use peanuts_graphics_core::guest_gpu_memory_map::{
 use peanuts_graphics_core::live_gpu_frame_coordinator::{
     FrameRetireOutcome, LiveTitleFrameCoordinator,
 };
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 use peanuts_graphics_core::maxwell_shader_spirv::emit_sm53_fadd_spirv_batched;
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 use peanuts_graphics_core::maxwell_sm53_fadd::{
     lower_sm53_fadd_compute_program, MaxwellSm53FAddOptions,
 };
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddExecutor;
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
+use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::MaxwellBringupTriangleFixture;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
-    GuestBufferUploadSpec, MaxwellBringupTriangleFixture, NativeGpuBufferBinding,
-    StagedGraphicsDrawBatch, StagedGraphicsDraw, VulkanGraphicsDrawExecutor,
-    MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
+    GuestBufferUploadSpec, NativeGpuBufferBinding, StagedGraphicsDrawBatch,
+    StagedGraphicsDraw, VulkanGraphicsDrawExecutor, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::parallel_runtime_contracts::{
@@ -51,7 +58,7 @@ use peanuts_graphics_core::guest_memory_budget::{
     calculate_guest_memory_budget, split_guest_memory_backing_budget,
     GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
 };
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Present at the requested native 30/60 FPS cadence instead of rendering
@@ -269,10 +276,12 @@ mod frame_pacer_tests {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
+static GPU_MEMORY_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 static SM53_BATCH_DIAGNOSTIC_RAN: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<(), String> {
     let manager = gpu
         .create_tegra_gpu_memory_manager(
@@ -329,7 +338,7 @@ fn smoke_test_tegra_gpu_memory_ownership(gpu: &VulkanAndroidDevice) -> Result<()
     operation
 }
 
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 fn smoke_test_sm53_fadd_batched_compute(
     gpu: &VulkanAndroidDevice,
 ) -> Result<peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53DispatchSummary, String> {
@@ -920,6 +929,107 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
 }
 
 #[cfg(target_os = "android")]
+fn handle_android_input_event(
+    input: &InputEvent<'_>,
+    session_handle: Option<u64>,
+    surface_width: u32,
+    surface_height: u32,
+) -> InputStatus {
+    let Some(session_handle) = session_handle else {
+        return InputStatus::Unhandled;
+    };
+
+    match input {
+        InputEvent::KeyEvent(key) => {
+            let pressed = match key.action() {
+                KeyAction::Down => true,
+                KeyAction::Up => false,
+                _ => return InputStatus::Unhandled,
+            };
+            match update_title_hid_key(
+                session_handle,
+                key.device_id(),
+                u32::from(key.key_code()) as i32,
+                pressed,
+            ) {
+                Ok(true) => InputStatus::Handled,
+                Ok(false) | Err(_) => InputStatus::Unhandled,
+            }
+        }
+        InputEvent::MotionEvent(motion) if motion.source().is_joystick_class() => {
+            let Some(pointer) = motion.pointers().next() else {
+                return InputStatus::Unhandled;
+            };
+            match update_title_hid_axes(
+                session_handle,
+                motion.device_id(),
+                pointer.axis_value(Axis::X),
+                pointer.axis_value(Axis::Y),
+                pointer.axis_value(Axis::Z),
+                pointer.axis_value(Axis::Rz),
+                pointer.axis_value(Axis::Ltrigger),
+                pointer.axis_value(Axis::Rtrigger),
+            ) {
+                Ok(()) => InputStatus::Handled,
+                Err(_) => InputStatus::Unhandled,
+            }
+        }
+        InputEvent::MotionEvent(motion) if motion.source().is_pointer_class() => {
+            match motion.action() {
+                MotionAction::Cancel => {
+                    if clear_title_hid_touches(session_handle).is_ok() {
+                        InputStatus::Handled
+                    } else {
+                        InputStatus::Unhandled
+                    }
+                }
+                MotionAction::Down
+                | MotionAction::PointerDown
+                | MotionAction::Move
+                | MotionAction::Up
+                | MotionAction::PointerUp => {
+                    let pointer_count = motion.pointer_count();
+                    if pointer_count == 0 || surface_width == 0 || surface_height == 0 {
+                        return InputStatus::Unhandled;
+                    }
+                    let lifted_pointer = match motion.action() {
+                        MotionAction::Up | MotionAction::PointerUp => {
+                            let index = motion.pointer_index();
+                            if index >= pointer_count {
+                                return InputStatus::Unhandled;
+                            }
+                            Some(index)
+                        }
+                        _ => None,
+                    };
+
+                    for pointer in motion.pointers() {
+                        let Ok(pointer_id) = u32::try_from(pointer.pointer_id()) else {
+                            return InputStatus::Unhandled;
+                        };
+                        let active = lifted_pointer != Some(pointer.pointer_index());
+                        if update_title_hid_touch(
+                            session_handle,
+                            pointer_id,
+                            pointer.x(),
+                            pointer.y(),
+                            surface_width,
+                            surface_height,
+                            active,
+                        ).is_err() {
+                            return InputStatus::Unhandled;
+                        }
+                    }
+                    InputStatus::Handled
+                }
+                _ => InputStatus::Unhandled,
+            }
+        }
+        _ => InputStatus::Unhandled,
+    }
+}
+
+#[cfg(target_os = "android")]
 fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
     if let Some(active) = active_vulkan_window.as_mut() {
         let mut backend = AndroidTitleSessionDrawBackend;
@@ -936,6 +1046,13 @@ fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>)
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
+    // Android only buffers X/Y axes by default. Opt into the conventional
+    // right-stick and trigger axes used by game controllers.
+    app.enable_motion_axis(Axis::Z);
+    app.enable_motion_axis(Axis::Rz);
+    app.enable_motion_axis(Axis::Ltrigger);
+    app.enable_motion_axis(Axis::Rtrigger);
+
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
@@ -982,17 +1099,19 @@ pub fn android_main(app: AndroidApp) {
                                         );
                                     }
                                 }
-                                match smoke_test_tegra_gpu_memory_ownership(&gpu) {
-                                    Ok(()) => eprintln!(
-                                        "Peanuts Rust Tegra GPU backing/VA lifecycle smoke passed"
-                                    ),
-                                    Err(error) => eprintln!(
-                                        "Peanuts Rust Tegra GPU backing/VA lifecycle smoke failed: {error}"
-                                    ),
+                                // These expensive Vulkan ownership/compute checks
+                                // are opt-in diagnostics, never part of a normal
+                                // game startup or Activity resume.
+                                #[cfg(feature = "bringup-diagnostics")]
+                                if !GPU_MEMORY_DIAGNOSTIC_RAN.swap(true, Ordering::AcqRel) {
+                                    if let Err(error) = smoke_test_tegra_gpu_memory_ownership(&gpu) {
+                                        eprintln!(
+                                            "Peanuts Rust Tegra GPU backing/VA lifecycle smoke failed: {error}"
+                                        );
+                                        GPU_MEMORY_DIAGNOSTIC_RAN.store(false, Ordering::Release);
+                                    }
                                 }
-                                // This is a bring-up diagnostic, not a per-resume
-                                // benchmark. Run it once after the first Vulkan device
-                                // bootstrap and permit a retry only when it fails.
+                                #[cfg(feature = "bringup-diagnostics")]
                                 if !SM53_BATCH_DIAGNOSTIC_RAN.swap(true, Ordering::AcqRel) {
                                     if let Err(error) = smoke_test_sm53_fadd_batched_compute(&gpu)
                                         .map(|summary| {
@@ -1030,15 +1149,24 @@ pub fn android_main(app: AndroidApp) {
                                     }
                                 }
                                 let graphics_limits = gpu.graphics_device_limits();
-                                let bringup_batch = match MaxwellBringupTriangleFixture::new()
-                                    .decode_and_stage(&graphics_limits)
-                                {
-                                    Ok(batch) => Some(batch),
-                                    Err(error) => {
-                                        eprintln!("Peanuts Maxwell bring-up draw decode failed: {error}");
-                                        None
+                                #[cfg(feature = "bringup-diagnostics")]
+                                let bringup_batch = {
+                                    let result = MaxwellBringupTriangleFixture::try_new()
+                                        .map_err(|error| format!("{error:?}"))
+                                        .and_then(|fixture| {
+                                            fixture.decode_and_stage(&graphics_limits)
+                                                .map_err(|error| error.to_string())
+                                        });
+                                    match result {
+                                        Ok(batch) => Some(batch),
+                                        Err(error) => {
+                                            eprintln!("Peanuts optional Maxwell diagnostic fixture unavailable: {error}");
+                                            None
+                                        }
                                     }
                                 };
+                                #[cfg(not(feature = "bringup-diagnostics"))]
+                                let bringup_batch: Option<StagedGraphicsDrawBatch> = None;
                                 let initial_upload = bringup_batch
                                     .as_ref()
                                     .map_or(4096, |batch| batch.staging_bytes.len() as u64);
@@ -1107,10 +1235,23 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
+                    let input_session = active_title_session_handle();
+                    let (touch_width, touch_height) = app.native_window().map_or(
+                        (0, 0),
+                        |window| (
+                            window.width().max(0) as u32,
+                            window.height().max(0) as u32,
+                        ),
+                    );
                     if let Ok(mut input_events) = app.input_events_iter() {
-                        while input_events.next(|_input| {
+                        while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
-                            InputStatus::Unhandled
+                            handle_android_input_event(
+                                input,
+                                input_session,
+                                touch_width,
+                                touch_height,
+                            )
                         }) {}
                     }
                 }
