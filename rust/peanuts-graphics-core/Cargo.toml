@@ -18,6 +18,8 @@ bringup-diagnostics = []
 aes = { version = "0.9.4", features = ["zeroize"] }
 ash = { version = "0.38.0", default-features = false, features = ["debug", "std"] }
 rsa = { version = "0.10.0", default-features = false, features = ["getrandom"] }
+lz4_flex = { version = "=0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+zstandard = { version = "=0.1.9", default-features = false }
 zeroize = "1.9.2"
 
 [target.'cfg(target_os = "android")'.dependencies]
