@@ -219,9 +219,10 @@ mod android {
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError, FallibleArc,
     };
     use crate::maxwell_vulkan_graphics_pipeline::{
-        GraphicsDeviceLimits, StagedGraphicsDrawBatch, VulkanGraphicsDrawExecutor,
-        VulkanGraphicsExecutorError,
+        GraphicsDeviceLimits, GuestTextureImageOwner, StagedGraphicsDrawBatch,
+        VulkanGraphicsDrawExecutor, VulkanGraphicsExecutorError,
     };
+    use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
     use crate::maxwell_texture_state::{
         MaxwellTextureHeader, MaxwellTextureSampler, DeswizzledTexturePayload,
@@ -575,6 +576,8 @@ mod android {
         staging_memory: vk::DeviceMemory,
         command_pool: vk::CommandPool,
         fence: vk::Fence,
+        source_identity: GuestGpuBufferIdentity,
+        source_revision: u64,
     }
 
     impl PendingTextureUpload<'_> {
@@ -622,6 +625,8 @@ mod android {
         array_layers: u32,
         current_layout: vk::ImageLayout,
         pending_upload: Option<PendingTextureUpload<'manager>>,
+        source_identity: Option<GuestGpuBufferIdentity>,
+        source_revision: Option<u64>,
     }
 
     impl VulkanGuestSurfaceImage<'_> {
@@ -655,9 +660,36 @@ mod android {
                 self.pending_upload = Some(pending);
                 return Err(VulkanAndroidBootstrapError::Vulkan(error));
             }
+            self.source_identity = Some(pending.source_identity);
+            self.source_revision = Some(pending.source_revision);
             pending.destroy();
             self.current_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
             Ok(true)
+        }
+    }
+
+
+    impl GuestTextureImageOwner for VulkanGuestSurfaceImage<'_> {
+        fn guest_resource_identity(&self) -> Option<GuestGpuBufferIdentity> {
+            self.source_identity
+        }
+
+        fn guest_content_revision(&self) -> Option<u64> {
+            self.source_revision
+        }
+
+        fn image_view(&self) -> vk::ImageView {
+            self.image_view
+        }
+
+        fn image_layout(&self) -> vk::ImageLayout {
+            self.current_layout
+        }
+
+        fn is_ready_for_sampling(&self) -> bool {
+            self.ready_image_view().is_some()
+                && self.source_identity.is_some()
+                && self.source_revision.is_some()
         }
     }
 
@@ -672,6 +704,8 @@ mod android {
                     core::mem::forget(pending);
                     return;
                 }
+                self.source_identity = Some(pending.source_identity);
+                self.source_revision = Some(pending.source_revision);
                 pending.destroy();
                 self.current_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
             }
@@ -1052,6 +1086,8 @@ mod android {
                 array_layers: request.layers,
                 current_layout: vk::ImageLayout::UNDEFINED,
                 pending_upload: None,
+                source_identity: None,
+                source_revision: None,
             })
         }
 
@@ -1475,6 +1511,8 @@ mod android {
                 staging_memory,
                 command_pool,
                 fence,
+                source_identity: payload.source.identity,
+                source_revision: payload.source.content_revision,
             });
             Ok(())
         }
