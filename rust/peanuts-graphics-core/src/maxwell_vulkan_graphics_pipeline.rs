@@ -1005,14 +1005,6 @@ impl MaxwellBringupTriangleFixture {
             .map_err(|e| format!("stage buffers: {e:?}"))?;
         let mut draws = Vec::new();
         draws.try_reserve_exact(1)
-            .map_err(|_| "bring-up draw metadata allocation failed".to_owned())?;
-        draws.push(StagedGraphicsDraw {
-            plan,
-            upload_offset: 0,
-            guest_shaders: None,
-        });
-        let mut draws = Vec::new();
-        draws.try_reserve_exact(1)
             .map_err(|_| "draw descriptor allocation failed".to_owned())?;
         draws.push(StagedGraphicsDraw {
             plan,
