@@ -175,8 +175,7 @@ pub fn guest_memory_sample_from_meminfo(meminfo: &str) -> Option<GuestMemoryBudg
 
 /// Choose at most 1 GiB of native GPU backing from the GPU quarter of the
 /// aggregate guest-memory plan. CPU-side guest pages receive the other 3/4.
-pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
-    let sample = guest_memory_sample_from_meminfo(meminfo)?;
+pub fn guest_gpu_budget_from_sample(sample: GuestMemoryBudgetSample) -> Option<u64> {
     let plan = calculate_guest_memory_budget(sample);
     if plan.status != GuestMemoryBudgetStatus::Ready.code() {
         return None;
@@ -185,6 +184,10 @@ pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
     let candidate = gpu_share.min(GUEST_GPU_MEMORY_HARD_CAP_BYTES);
     let aligned = candidate - (candidate % DEVICE_GUEST_PAGE_BYTES);
     (aligned >= MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES).then_some(aligned)
+}
+
+pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
+    guest_gpu_budget_from_sample(guest_memory_sample_from_meminfo(meminfo)?)
 }
 
 #[cfg(target_os = "android")]
@@ -2000,9 +2003,12 @@ pub fn android_main(app: AndroidApp) {
             now.saturating_duration_since(previous) >= memory_policy_interval
         });
         if memory_policy_due {
+            // Reuse one host observation for both CPU and native GPU backing so
+            // the two admission limits always derive from the same aggregate plan.
+            let memory_sample = current_guest_memory_sample();
             if let (Some(session_handle), Some(sample)) = (
                 active_title_session_handle(),
-                current_guest_memory_sample(),
+                memory_sample,
             ) {
                 match apply_title_memory_pressure_sample(session_handle, sample) {
                     Ok((status, released, previous, requested, applied, committed)) => {
@@ -2022,6 +2028,31 @@ pub fn android_main(app: AndroidApp) {
                     }
                     Err(error) => {
                         eprintln!("Peanuts guest memory pressure update failed: {error}");
+                    }
+                }
+            }
+
+            // A missing/invalid/critical sample closes GPU allocation admission.
+            // Existing Vulkan allocations stay alive until normal fence-safe release.
+            let requested_gpu_budget = memory_sample
+                .and_then(guest_gpu_budget_from_sample)
+                .unwrap_or(0);
+            if let Some(active) = active_vulkan_window.as_ref() {
+                let previous_gpu_budget = active._gpu.tegra_gpu_memory_manager()
+                    .map(|manager| manager.stats().budget_bytes);
+                if let Some(previous) = previous_gpu_budget {
+                    if previous != requested_gpu_budget {
+                        if let Some(updated) = active._gpu
+                            .set_tegra_gpu_memory_budget_limit(requested_gpu_budget)
+                        {
+                            eprintln!(
+                                "Peanuts GPU backing admission update: {} -> {} MiB; live={} MiB{}",
+                                previous / (1024 * 1024),
+                                updated.budget_bytes / (1024 * 1024),
+                                updated.used_bytes / (1024 * 1024),
+                                if updated.used_bytes > updated.budget_bytes { " (retained live allocations exceed new limit)" } else { "" },
+                            );
+                        }
                     }
                 }
             }
