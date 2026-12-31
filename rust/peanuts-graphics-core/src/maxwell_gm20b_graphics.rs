@@ -846,6 +846,9 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 mask[usize::from(c)] = true;
             }
             if dst != MAXWELL_RZ {
+                for index in 0..count {
+                    known_register_constants[usize::from(dst + index)] = None;
+                }
                 ops.push(Gm20bGraphicsOp::LoadVertexGeneric {
                     dst,
                     location,
@@ -989,6 +992,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
                         });
                     }
                     reads_frag_coord = true;
+                    known_register_constants[usize::from(dst)] = None;
                     ops.push(Gm20bGraphicsOp::LoadFragCoord {
                         dst,
                         component: first_component,
@@ -1057,6 +1061,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
                         });
                     }
                     entry.components[usize::from(first_component)] = true;
+                    known_register_constants[usize::from(dst)] = None;
                     ops.push(Gm20bGraphicsOp::InterpolateGeneric {
                         dst,
                         location,
@@ -1077,9 +1082,13 @@ pub fn decode_and_lower_gm20b_graphics_program(
                     detail: "mov_partial_lane_mask",
                 });
             }
+            let dst = (raw & 0xff) as u8;
+            let src = ((raw >> 20) & 0xff) as u8;
+            known_register_constants[usize::from(dst)] =
+                known_register_constants[usize::from(src)];
             ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
-                src: Gm20bOperand::Register(((raw >> 20) & 0xff) as u8),
+                dst,
+                src: Gm20bOperand::Register(src),
             });
             continue;
         }
@@ -1094,8 +1103,10 @@ pub fn decode_and_lower_gm20b_graphics_program(
             }
             let (index, byte_offset) = decode_cbuf_ref(raw);
             let word_offset = validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
+            let dst = (raw & 0xff) as u8;
+            known_register_constants[usize::from(dst)] = None;
             ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
+                dst,
                 src: Gm20bOperand::ConstantBuffer { index, word_offset },
             });
             continue;
@@ -1112,9 +1123,12 @@ pub fn decode_and_lower_gm20b_graphics_program(
             let low = ((raw >> 20) & 0x7ffff) as u32;
             let high = ((raw >> 56) & 1) as u32;
             let signed = sign_extend_20(low | (high << 19));
+            let dst = (raw & 0xff) as u8;
+            let bits = signed as u32;
+            known_register_constants[usize::from(dst)] = Some(bits);
             ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
-                src: Gm20bOperand::FloatBits(signed as u32),
+                dst,
+                src: Gm20bOperand::FloatBits(bits),
             });
             continue;
         }
@@ -1127,9 +1141,12 @@ pub fn decode_and_lower_gm20b_graphics_program(
                     detail: "mov32i_partial_lane_mask",
                 });
             }
+            let dst = (raw & 0xff) as u8;
+            let bits = ((raw >> 20) & 0xffff_ffff) as u32;
+            known_register_constants[usize::from(dst)] = Some(bits);
             ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
-                src: Gm20bOperand::FloatBits(((raw >> 20) & 0xffff_ffff) as u32),
+                dst,
+                src: Gm20bOperand::FloatBits(bits),
             });
             continue;
         }
