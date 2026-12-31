@@ -17,9 +17,15 @@ use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
+    peanuts_title_session_create_from_package_owned_fd_with_memory_sample,
+    peanuts_title_session_run_slice, peanuts_title_session_stop_and_release,
+    PeanutsGuestMemoryBudgetReport, PeanutsTitleSessionCreateReport,
+    PeanutsTitleSessionStepReport, TITLE_SESSION_OK,
 };
 #[cfg(target_os = "android")]
-use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
+use peanuts_graphics_core::ash_vulkan_device::{
+    SwapchainPresentStatus, VulkanAndroidDevice, VulkanOverlayRect,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
 #[cfg(target_os = "android")]
@@ -54,6 +60,12 @@ use peanuts_graphics_core::tegra_gpu_memory::{
     GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
 use std::time::{Duration, Instant};
+#[cfg(target_os = "android")]
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+};
 use peanuts_graphics_core::guest_memory_budget::{
     calculate_guest_memory_budget, split_guest_memory_backing_budget,
     GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
@@ -929,6 +941,665 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
 }
 
 #[cfg(target_os = "android")]
+const LAUNCHER_INSTRUCTION_BUDGET: u64 = 100_000;
+#[cfg(target_os = "android")]
+const LAUNCHER_VISIBLE_ENTRIES: usize = 7;
+#[cfg(target_os = "android")]
+const LAUNCHER_MAX_ENTRIES: usize = 256;
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Debug)]
+struct LauncherGameEntry {
+    name: String,
+    path: PathBuf,
+}
+
+#[cfg(target_os = "android")]
+struct LauncherState {
+    games_dir: PathBuf,
+    keys_dir: PathBuf,
+    entries: Vec<LauncherGameEntry>,
+    selected_index: usize,
+    target_fps: u32,
+    status: String,
+    loading: bool,
+    load_result: Option<Receiver<Result<PeanutsTitleSessionCreateReport, String>>>,
+}
+
+#[cfg(target_os = "android")]
+impl LauncherState {
+    fn new(app: &AndroidApp) -> Self {
+        // NativeActivity exposes its app-specific external files path directly;
+        // this avoids invoking Java/SAF or adding a JNI bridge.
+        let base = app
+            .external_data_path()
+            .or_else(|| app.internal_data_path())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let games_dir = base.join("games");
+        let keys_dir = base.join("keys");
+        let mut state = Self {
+            games_dir,
+            keys_dir,
+            entries: Vec::new(),
+            selected_index: 0,
+            target_fps: 60,
+            status: String::from("COPY NSP/XCI INTO THE GAMES FOLDER"),
+            loading: false,
+            load_result: None,
+        };
+        if let Err(error) = std::fs::create_dir_all(&state.games_dir) {
+            state.status = format!("CANNOT CREATE GAME FOLDER: {error}");
+        }
+        if let Err(error) = std::fs::create_dir_all(&state.keys_dir) {
+            state.status = format!("CANNOT CREATE KEYS FOLDER: {error}");
+        }
+        state.refresh();
+        state
+    }
+
+    fn refresh(&mut self) {
+        let previous = self.entries.get(self.selected_index).map(|entry| entry.path.clone());
+        let mut entries = Vec::new();
+        match std::fs::read_dir(&self.games_dir) {
+            Ok(read_dir) => {
+                for item in read_dir.flatten() {
+                    if entries.len() >= LAUNCHER_MAX_ENTRIES {
+                        break;
+                    }
+                    let Ok(file_type) = item.file_type() else {
+                        continue;
+                    };
+                    if !file_type.is_file() || !is_supported_package_path(&item.path()) {
+                        continue;
+                    }
+                    let path = item.path();
+                    let name = path
+                        .file_name()
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| String::from("UNTITLED PACKAGE"));
+                    entries.push(LauncherGameEntry { name, path });
+                }
+                entries.sort_by(|left, right| {
+                    left.name.to_ascii_lowercase().cmp(&right.name.to_ascii_lowercase())
+                });
+            }
+            Err(error) => {
+                self.status = format!("CANNOT READ GAME FOLDER: {error}");
+            }
+        }
+        self.entries = entries;
+        self.selected_index = previous
+            .as_ref()
+            .and_then(|path| self.entries.iter().position(|entry| &entry.path == path))
+            .unwrap_or(self.selected_index)
+            .min(self.entries.len().saturating_sub(1));
+        if self.entries.is_empty() && !self.loading {
+            self.status = String::from("COPY NSP OR XCI FILES INTO THE GAMES FOLDER");
+        } else if !self.loading {
+            self.status = format!("{} PACKAGE(S) FOUND", self.entries.len());
+        }
+    }
+
+    fn visible_start(&self) -> usize {
+        self.selected_index
+            .saturating_sub(LAUNCHER_VISIBLE_ENTRIES / 2)
+            .min(self.entries.len().saturating_sub(LAUNCHER_VISIBLE_ENTRIES))
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let last = self.entries.len() - 1;
+        self.selected_index = if delta < 0 {
+            self.selected_index.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.selected_index.saturating_add(delta as usize).min(last)
+        };
+        self.status = format!(
+            "SELECTED {} OF {}",
+            self.selected_index + 1,
+            self.entries.len()
+        );
+    }
+
+    fn toggle_fps(&mut self) {
+        self.target_fps = if self.target_fps == 60 { 30 } else { 60 };
+        self.status = format!("NATIVE {} FPS SELECTED", self.target_fps);
+    }
+
+    fn launch_selected(&mut self) {
+        if self.loading {
+            return;
+        }
+        let Some(entry) = self.entries.get(self.selected_index).cloned() else {
+            self.status = String::from("SELECT A GAME PACKAGE FIRST");
+            return;
+        };
+        let keys_dir = self.keys_dir.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.load_result = Some(receiver);
+        self.loading = true;
+        self.status = format!("AUTHENTICATING {}", entry.name);
+        match thread::Builder::new()
+            .name(String::from("peanuts-title-loader"))
+            .spawn(move || {
+                let result = load_title_from_package_file(&entry.path, &keys_dir);
+                let _ = sender.send(result);
+            })
+        {
+            Ok(_) => {}
+            Err(error) => {
+                self.load_result = None;
+                self.loading = false;
+                self.status = format!("TITLE LOADER THREAD FAILED: {error}");
+            }
+        }
+    }
+
+    fn poll_load_result(&mut self) {
+        let received = match self.load_result.as_ref() {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(String::from("TITLE LOADER WORKER STOPPED")))
+                }
+                Err(TryRecvError::Empty) => None,
+            },
+            None => None,
+        };
+        let Some(result) = received else {
+            return;
+        };
+        self.load_result = None;
+        self.loading = false;
+        match result {
+            Ok(report) => {
+                self.status = format!(
+                    "TITLE READY: {:016X} / {} FPS",
+                    report.program_id,
+                    self.target_fps,
+                );
+            }
+            Err(error) => {
+                self.status = error;
+            }
+        }
+    }
+
+    fn handle_tap(&mut self, x: f32, y: f32, width: u32, height: u32) -> bool {
+        let Some((logical_x, logical_y)) = launcher_logical_point(x, y, width, height) else {
+            return false;
+        };
+        if logical_y >= 28.0 && logical_y <= 84.0 && logical_x >= 790.0 {
+            self.toggle_fps();
+            return true;
+        }
+        if logical_x >= 625.0
+            && logical_x <= 920.0
+            && logical_y >= 405.0
+            && logical_y <= 480.0
+        {
+            self.launch_selected();
+            return true;
+        }
+        if logical_x >= 28.0
+            && logical_x <= 585.0
+            && logical_y >= 150.0
+            && logical_y < 150.0 + LAUNCHER_VISIBLE_ENTRIES as f32 * 42.0
+        {
+            let row = ((logical_y - 150.0) / 42.0) as usize;
+            let index = self.visible_start().saturating_add(row);
+            if index < self.entries.len() {
+                self.selected_index = index;
+                self.status = format!("SELECTED {}", self.entries[index].name);
+            }
+            return true;
+        }
+        if logical_x >= 28.0
+            && logical_x <= 190.0
+            && logical_y >= 454.0
+            && logical_y <= 500.0
+        {
+            self.refresh();
+            return true;
+        }
+        false
+    }
+
+    fn overlay_rects(&self, width: u32, height: u32) -> Vec<VulkanOverlayRect> {
+        let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else {
+            return Vec::new();
+        };
+        let frame = [0.018, 0.028, 0.050, 1.0];
+        let panel = [0.055, 0.080, 0.125, 1.0];
+        let row = [0.075, 0.105, 0.160, 1.0];
+        let selected = [0.12, 0.28, 0.48, 1.0];
+        let button = [0.08, 0.25, 0.42, 1.0];
+        let white = [0.92, 0.95, 1.0, 1.0];
+        let muted = [0.58, 0.68, 0.80, 1.0];
+        let warning = [1.0, 0.72, 0.28, 1.0];
+
+        // Panel and row backgrounds are emitted first.
+        canvas.rect(0.0, 0.0, 960.0, 540.0, frame);
+        canvas.rect(20.0, 18.0, 920.0, 68.0, panel);
+        canvas.rect(20.0, 100.0, 570.0, 400.0, panel);
+        canvas.rect(600.0, 100.0, 340.0, 400.0, panel);
+        for row_index in 0..LAUNCHER_VISIBLE_ENTRIES {
+            let y = 150.0 + row_index as f32 * 42.0;
+            canvas.rect(30.0, y, 550.0, 38.0, row);
+        }
+        if !self.entries.is_empty() {
+            let selected_row = self.selected_index.saturating_sub(self.visible_start());
+            if selected_row < LAUNCHER_VISIBLE_ENTRIES {
+                canvas.rect(
+                    30.0,
+                    150.0 + selected_row as f32 * 42.0,
+                    550.0,
+                    38.0,
+                    selected,
+                );
+            }
+        }
+        canvas.rect(28.0, 455.0, 158.0, 36.0, button);
+        canvas.rect(625.0, 410.0, 290.0, 60.0, button);
+        canvas.rect(800.0, 33.0, 120.0, 38.0, button);
+
+        // Keep glyphs together by color so Vulkan clears each text layer in
+        // one batched command rather than issuing a command per glyph pixel.
+        canvas.text("PEANUTS ATMOSPHERE", 38.0, 34.0, 2.2, white, 28);
+        canvas.text("RUST NATIVE LAUNCHER", 40.0, 66.0, 1.25, muted, 30);
+        canvas.text("GAME LIBRARY", 40.0, 116.0, 1.7, white, 24);
+        canvas.text("TITLE DETAILS", 622.0, 116.0, 1.7, white, 24);
+        canvas.text(
+            &format!("FPS: {}", self.target_fps),
+            813.0,
+            46.0,
+            1.8,
+            white,
+            10,
+        );
+        let first = self.visible_start();
+        for (row_index, entry) in self
+            .entries
+            .iter()
+            .skip(first)
+            .take(LAUNCHER_VISIBLE_ENTRIES)
+            .enumerate()
+        {
+            let label = truncate_ascii(&entry.name, 42);
+            canvas.text(
+                &format!("{} {}", if first + row_index == self.selected_index { ">" } else { " " }, label),
+                42.0,
+                162.0 + row_index as f32 * 42.0,
+                1.55,
+                white,
+                45,
+            );
+        }
+        if let Some(entry) = self.entries.get(self.selected_index) {
+            let format = package_format_label(&entry.path);
+            canvas.text("SELECTED TITLE", 624.0, 165.0, 1.45, muted, 24);
+            canvas.text(&truncate_ascii(&entry.name, 25), 624.0, 192.0, 1.45, white, 25);
+            canvas.text(format, 624.0, 230.0, 1.45, white, 22);
+            canvas.text("AUTHENTICATED LOAD", 624.0, 266.0, 1.35, muted, 24);
+            canvas.text("PROD.KEYS REQUIRED", 624.0, 295.0, 1.35, muted, 25);
+            canvas.text("TITLE.KEYS WHEN NEEDED", 624.0, 322.0, 1.2, muted, 26);
+        } else {
+            canvas.text("NO PACKAGE SELECTED", 624.0, 180.0, 1.35, muted, 25);
+            canvas.text("COPY NSP OR XCI FILES", 624.0, 215.0, 1.2, muted, 27);
+            canvas.text("INTO THE GAMES FOLDER", 624.0, 242.0, 1.2, muted, 27);
+        }
+        canvas.text("REFRESH", 48.0, 466.0, 1.55, white, 14);
+        canvas.text(
+            if self.loading { "LOADING..." } else { "LOAD TITLE" },
+            700.0,
+            430.0,
+            1.9,
+            white,
+            20,
+        );
+        canvas.text(
+            &format!("{} TITLES", self.entries.len()),
+            40.0,
+            510.0,
+            1.2,
+            muted,
+            14,
+        );
+        canvas.text(
+            "BACK BUTTON STOPS A RUNNING TITLE",
+            240.0,
+            510.0,
+            1.2,
+            muted,
+            36,
+        );
+
+        let status = truncate_ascii(&self.status, 78);
+        canvas.text(&status, 40.0, 485.0, 1.2, warning, 78);
+        canvas.rect(0.0, 528.0, 960.0, 12.0, panel);
+        canvas.text(
+            &truncate_ascii(&format!("GAMES: {}", self.games_dir.display()), 76),
+            35.0,
+            530.0,
+            0.8,
+            muted,
+            76,
+        );
+        canvas.into_rects()
+    }
+}
+
+#[cfg(target_os = "android")]
+fn is_supported_package_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| {
+            extension.eq_ignore_ascii_case("nsp") || extension.eq_ignore_ascii_case("xci")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "android")]
+fn package_format_label(path: &Path) -> &'static str {
+    if path.extension().and_then(|value| value.to_str())
+        .map(|value| value.eq_ignore_ascii_case("xci"))
+        .unwrap_or(false)
+    {
+        "XCI GAME CARD"
+    } else {
+        "NSP PACKAGE"
+    }
+}
+
+#[cfg(target_os = "android")]
+fn truncate_ascii(value: &str, maximum: usize) -> String {
+    value.chars()
+        .take(maximum)
+        .map(|character| if character.is_ascii() { character } else { '?' })
+        .collect()
+}
+
+#[cfg(target_os = "android")]
+fn launcher_logical_point(
+    x: f32,
+    y: f32,
+    width: u32,
+    height: u32,
+) -> Option<(f32, f32)> {
+    if !x.is_finite() || !y.is_finite() || width == 0 || height == 0 {
+        return None;
+    }
+    let scale = (width as f32 / 960.0).min(height as f32 / 540.0);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let viewport_width = 960.0 * scale;
+    let viewport_height = 540.0 * scale;
+    let left = (width as f32 - viewport_width) * 0.5;
+    let top = (height as f32 - viewport_height) * 0.5;
+    if x < left || y < top || x >= left + viewport_width || y >= top + viewport_height {
+        return None;
+    }
+    Some(((x - left) / scale, (y - top) / scale))
+}
+
+#[cfg(target_os = "android")]
+struct LauncherOverlayCanvas {
+    width: u32,
+    height: u32,
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+    rects: Vec<VulkanOverlayRect>,
+}
+
+#[cfg(target_os = "android")]
+impl LauncherOverlayCanvas {
+    fn new(width: u32, height: u32) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let scale = (width as f32 / 960.0).min(height as f32 / 540.0);
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            scale,
+            offset_x: (width as f32 - 960.0 * scale) * 0.5,
+            offset_y: (height as f32 - 540.0 * scale) * 0.5,
+            rects: Vec::new(),
+        })
+    }
+
+    fn rect(&mut self, x: f32, y: f32, width: f32, height: f32, color: [f32; 4]) {
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        let left = (self.offset_x + x * self.scale).floor().max(0.0) as u32;
+        let top = (self.offset_y + y * self.scale).floor().max(0.0) as u32;
+        let right = (self.offset_x + (x + width) * self.scale)
+            .ceil()
+            .max(0.0)
+            .min(self.width as f32) as u32;
+        let bottom = (self.offset_y + (y + height) * self.scale)
+            .ceil()
+            .max(0.0)
+            .min(self.height as f32) as u32;
+        if right <= left || bottom <= top {
+            return;
+        }
+        self.rects.push(VulkanOverlayRect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+            color,
+        });
+    }
+
+    fn text(
+        &mut self,
+        value: &str,
+        x: f32,
+        y: f32,
+        cell_size: f32,
+        color: [f32; 4],
+        maximum_characters: usize,
+    ) {
+        let mut cursor_x = x;
+        for character in value.chars().take(maximum_characters) {
+            let glyph = launcher_glyph(character);
+            for (row_index, row_bits) in glyph.iter().copied().enumerate() {
+                for column in 0..5 {
+                    if row_bits & (1 << (4 - column)) != 0 {
+                        self.rect(
+                            cursor_x + column as f32 * cell_size,
+                            y + row_index as f32 * cell_size,
+                            cell_size,
+                            cell_size,
+                            color,
+                        );
+                    }
+                }
+            }
+            cursor_x += 6.0 * cell_size;
+        }
+    }
+
+    fn into_rects(self) -> Vec<VulkanOverlayRect> {
+        self.rects
+    }
+}
+
+#[cfg(target_os = "android")]
+fn launcher_glyph(character: char) -> [u8; 7] {
+    match character.to_ascii_uppercase() {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01111, 0b10000, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b10000, 0b11110, 0b00001, 0b00001, 0b11110],
+        '6' => [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
+        _ => [0; 7],
+    }
+}
+
+#[cfg(target_os = "android")]
+fn load_title_from_package_file(
+    package_path: &Path,
+    keys_dir: &Path,
+) -> Result<PeanutsTitleSessionCreateReport, String> {
+    use std::os::fd::IntoRawFd;
+
+    let sample = current_guest_memory_sample()
+        .ok_or_else(|| String::from("ANDROID MEMORY SAMPLE UNAVAILABLE"))?;
+    let prod_keys = std::fs::read(keys_dir.join("prod.keys"))
+        .map_err(|error| format!("PROD.KEYS READ FAILED: {error}"))?;
+    if prod_keys.is_empty() {
+        return Err(String::from("PROD.KEYS IS EMPTY"));
+    }
+    let title_keys = match std::fs::read(keys_dir.join("title.keys")) {
+        Ok(bytes) if bytes.is_empty() => None,
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("TITLE.KEYS READ FAILED: {error}")),
+    };
+    let package = std::fs::File::open(package_path)
+        .map_err(|error| format!("PACKAGE OPEN FAILED: {error}"))?;
+    let owned_fd = package.into_raw_fd();
+
+    let mut report = PeanutsTitleSessionCreateReport::default();
+    let mut plan = PeanutsGuestMemoryBudgetReport::default();
+    let (title_keys_pointer, title_keys_length) = title_keys.as_ref().map_or(
+        (std::ptr::null(), 0usize),
+        |bytes| (bytes.as_ptr(), bytes.len()),
+    );
+    let status = unsafe {
+        peanuts_title_session_create_from_package_owned_fd_with_memory_sample(
+            owned_fd,
+            prod_keys.as_ptr(),
+            prod_keys.len(),
+            title_keys_pointer,
+            title_keys_length,
+            sample.total_memory_bytes,
+            sample.available_memory_bytes,
+            sample.memory_threshold_bytes,
+            u32::from(sample.low_memory),
+            u32::from(sample.low_ram_device),
+            &mut report,
+            &mut plan,
+        )
+    };
+    if status != TITLE_SESSION_OK {
+        return Err(format!(
+            "TITLE LOAD FAILED: status {}, guest-memory status {}",
+            status, plan.status,
+        ));
+    }
+    Ok(report)
+}
+
+#[cfg(target_os = "android")]
+fn handle_launcher_input_event(
+    input: &InputEvent<'_>,
+    launcher: &mut LauncherState,
+    surface_width: u32,
+    surface_height: u32,
+) -> InputStatus {
+    match input {
+        InputEvent::KeyEvent(key) if key.action() == KeyAction::Down => {
+            match u32::from(key.key_code()) {
+                19 => launcher.move_selection(-1),
+                20 => launcher.move_selection(1),
+                21 | 22 => launcher.toggle_fps(),
+                23 | 66 | 96 => launcher.launch_selected(),
+                _ => return InputStatus::Unhandled,
+            }
+            InputStatus::Handled
+        }
+        InputEvent::MotionEvent(motion) if motion.source().is_pointer_class() => {
+            if motion.action() != MotionAction::Down || motion.pointer_count() == 0 {
+                return InputStatus::Unhandled;
+            }
+            let Some(pointer) = motion.pointers().next() else {
+                return InputStatus::Unhandled;
+            };
+            if launcher.handle_tap(
+                pointer.x(),
+                pointer.y(),
+                surface_width,
+                surface_height,
+            ) {
+                InputStatus::Handled
+            } else {
+                InputStatus::Unhandled
+            }
+        }
+        _ => InputStatus::Unhandled,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn stop_active_title_session(
+    active_vulkan_window: &mut Option<ActiveVulkanWindow>,
+) -> Result<(), String> {
+    if let Some(active) = active_vulkan_window.as_mut() {
+        let mut backend = AndroidTitleSessionDrawBackend;
+        log_retire_outcome(finish_active_frame(active, &mut backend));
+    }
+    let Some(session) = active_title_session_handle() else {
+        return Ok(());
+    };
+    let status = unsafe { peanuts_title_session_stop_and_release(session) };
+    if status == TITLE_SESSION_OK {
+        Ok(())
+    } else {
+        Err(format!("TITLE STOP FAILED: {status}"))
+    }
+}
+
+#[cfg(target_os = "android")]
 fn handle_android_input_event(
     input: &InputEvent<'_>,
     session_handle: Option<u64>,
@@ -1058,6 +1729,7 @@ pub fn android_main(app: AndroidApp) {
     let mut input_events_seen = 0_u64;
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
     let mut frame_pacer = FramePacer::default();
+    let mut launcher = LauncherState::new(&app);
     let mut last_memory_policy_update: Option<Instant> = None;
     let memory_policy_interval = Duration::from_secs(5);
 
@@ -1240,7 +1912,6 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
-                    let input_session = active_title_session_handle();
                     let (touch_width, touch_height) = app.native_window().map_or(
                         (0, 0),
                         |window| (
@@ -1251,12 +1922,39 @@ pub fn android_main(app: AndroidApp) {
                     if let Ok(mut input_events) = app.input_events_iter() {
                         while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
-                            handle_android_input_event(
-                                input,
-                                input_session,
-                                touch_width,
-                                touch_height,
-                            )
+                            let status = if active_title_session_handle().is_some() {
+                                let is_back = matches!(
+                                    input,
+                                    InputEvent::KeyEvent(key)
+                                        if key.action() == KeyAction::Down
+                                            && u32::from(key.key_code()) == 4
+                                );
+                                if is_back {
+                                    match stop_active_title_session(&mut active_vulkan_window) {
+                                        Ok(()) => launcher.status = String::from("TITLE STOPPED"),
+                                        Err(error) => launcher.status = error,
+                                    }
+                                    InputStatus::Handled
+                                } else {
+                                    handle_android_input_event(
+                                        input,
+                                        active_title_session_handle(),
+                                        touch_width,
+                                        touch_height,
+                                    )
+                                }
+                            } else {
+                                handle_launcher_input_event(
+                                    input,
+                                    &mut launcher,
+                                    touch_width,
+                                    touch_height,
+                                )
+                            };
+                            if frame_pacer.target_fps() != launcher.target_fps {
+                                frame_pacer.set_target_fps(launcher.target_fps);
+                            }
+                            status
                         }) {}
                     }
                 }
@@ -1317,6 +2015,7 @@ pub fn android_main(app: AndroidApp) {
             last_memory_policy_update = Some(now);
         }
 
+        launcher.poll_load_result();
         if !frame_pacer.should_render(Instant::now()) {
             continue;
         }
@@ -1328,8 +2027,48 @@ pub fn android_main(app: AndroidApp) {
         if let Some(active) = active_vulkan_window.as_mut() {
             if active._gpu.swapchain_info().is_some() {
                 let clear = [0.012, 0.020, 0.035, 1.0];
-                let mut backend = AndroidTitleSessionDrawBackend;
-                        log_retire_outcome(retire_active_frame(active, &mut backend));
+                if active_title_session_handle().is_none() {
+                    let extent = active._gpu.swapchain_info()
+                        .map(|info| info.extent)
+                        .unwrap_or_default();
+                    let overlays = launcher.overlay_rects(extent.width, extent.height);
+                    match active._gpu.present_overlay_rects_tracked(clear, &overlays) {
+                        Ok(outcome) => {
+                            if matches!(
+                                outcome.status,
+                                SwapchainPresentStatus::OutOfDate | SwapchainPresentStatus::Suboptimal
+                            ) {
+                                let width = active._window.width().max(0) as u32;
+                                let height = active._window.height().max(0) as u32;
+                                if width > 0 && height > 0 {
+                                    if let Err(error) = active._gpu.create_or_resize_swapchain(width, height) {
+                                        eprintln!("Peanuts launcher swapchain recreation failed: {error:?}");
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("Peanuts launcher presentation failed: {:?}", error.error);
+                        }
+                    }
+                } else {
+                    if let Some(session_handle) = active_title_session_handle() {
+                        let mut step = PeanutsTitleSessionStepReport::default();
+                        let status = unsafe {
+                            peanuts_title_session_run_slice(
+                                session_handle,
+                                LAUNCHER_INSTRUCTION_BUDGET,
+                                &mut step,
+                            )
+                        };
+                        if status != TITLE_SESSION_OK {
+                            eprintln!(
+                                "Peanuts guest execution slice failed for session {session_handle}: {status}"
+                            );
+                        }
+                    }
+                    let mut backend = AndroidTitleSessionDrawBackend;
+                    log_retire_outcome(retire_active_frame(active, &mut backend));
                 reconcile_guest_gpu_cache_session(active, active_title_session_handle());
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
@@ -1462,6 +2201,7 @@ pub fn android_main(app: AndroidApp) {
                             eprintln!("Peanuts Vulkan swapchain recreation failed: {error:?}");
                         }
                     }
+                }
                 }
             }
         }
