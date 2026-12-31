@@ -1586,7 +1586,17 @@ fn stop_active_title_session(
 ) -> Result<(), String> {
     if let Some(active) = active_vulkan_window.as_mut() {
         let mut backend = AndroidTitleSessionDrawBackend;
-        log_retire_outcome(finish_active_frame(active, &mut backend));
+        let outcome = finish_active_frame(active, &mut backend);
+        log_retire_outcome(outcome);
+        if active.frame_coordinator.has_queued()
+            || active.frame_coordinator.has_in_flight()
+            || active.pending_gpu_memory_submission_serial.is_some()
+            || active.in_flight_gpu_memory_submission_serial.is_some()
+        {
+            return Err(String::from(
+                "TITLE STOP DEFERRED: GPU submissions or resource pins are still owned",
+            ));
+        }
     }
     let Some(session) = active_title_session_handle() else {
         return Ok(());
@@ -1966,6 +1976,9 @@ pub fn android_main(app: AndroidApp) {
                 PollEvent::Main(MainEvent::Destroy) => {
                     if let Some(session) = active_title_session_handle() {
                         let _ = reset_title_hid_input(session);
+                    }
+                    if let Err(error) = stop_active_title_session(&mut active_vulkan_window) {
+                        eprintln!("Peanuts title session could not be fully stopped during Activity destruction: {error}");
                     }
                     shutdown_active_window(&mut active_vulkan_window);
                     destroy_requested = true;
