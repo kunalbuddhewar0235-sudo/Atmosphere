@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::guest_memory::{GuestMemory, GuestMemoryRegionIdentity, MemoryError};
+use crate::horizon_physical_memory::{PhysicalPageReferenceLease, PhysicalReferenceKind};
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::tegra_gpu_address_space::{
     AddressSpaceStats, GpuAddressSpaceError, ResolvedGpuMapping, TegraGpuAddressSpace,
@@ -220,6 +221,9 @@ struct GuestGpuMemoryObject {
 pub struct GuestGpuMemoryMap {
     address_space: TegraGpuAddressSpace,
     objects: HashMap<u32, GuestGpuMemoryObject>,
+    /// DeviceMapping references held for each mapped guest GPU VA. The
+    /// physical page run cannot be reclaimed until the NVGPU mapping is gone.
+    mapping_pins: HashMap<u64, Vec<PhysicalPageReferenceLease>>,
     next_generation: u64,
 }
 
@@ -234,6 +238,7 @@ impl GuestGpuMemoryMap {
         Self {
             address_space: TegraGpuAddressSpace::new(),
             objects: HashMap::new(),
+            mapping_pins: HashMap::new(),
             next_generation: 1,
         }
     }
@@ -421,8 +426,54 @@ impl GuestGpuMemoryMap {
         Ok(())
     }
 
-    pub fn unmap_buffer(&self, gpu_va: u64) -> Result<(), GuestGpuMemoryMapError> {
+
+    /// Production mapping path: retain the same committed guest physical pages
+    /// while the corresponding Tegra GPU VA mapping exists. New guest writes
+    /// still keep their backing through the normal GuestMemory owner lease.
+    pub fn map_buffer_at_with_memory(
+        &mut self,
+        guest_memory: &GuestMemory,
+        identity: GuestGpuMemoryObjectIdentity,
+        buffer_offset: u64,
+        mapping_size: u64,
+        gpu_va: u64,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        let object = self.checked_object(identity)?;
+        let end = buffer_offset.checked_add(mapping_size)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        if mapping_size == 0 || end > object.info.byte_len
+            || self.mapping_pins.contains_key(&gpu_va)
+        {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        self.mapping_pins.try_reserve(1)
+            .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
+        let guest_address = object.info.guest_cpu_base
+            .checked_add(buffer_offset)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        let size = usize::try_from(mapping_size)
+            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        let pins = guest_memory.retain_physical_range(
+            guest_address,
+            size,
+            PhysicalReferenceKind::DeviceMapping,
+        )?;
+        if let Err(error) = self.address_space.map_buffer_at(
+            identity.memory_handle,
+            buffer_offset,
+            mapping_size,
+            gpu_va,
+        ) {
+            drop(pins);
+            return Err(error.into());
+        }
+        self.mapping_pins.insert(gpu_va, pins);
+        Ok(())
+    }
+
+    pub fn unmap_buffer(&mut self, gpu_va: u64) -> Result<(), GuestGpuMemoryMapError> {
         self.address_space.unmap_buffer(gpu_va)?;
+        self.mapping_pins.remove(&gpu_va);
         Ok(())
     }
 
