@@ -2057,23 +2057,34 @@ pub fn android_main(app: AndroidApp) {
                     // CPU state; CPU writes must not race with outstanding GPU
                     // reads from the prior frame.
                     log_retire_outcome(retire_active_frame(active, &mut backend));
-                    if let Some(session_handle) = active_title_session_handle() {
-                        let mut step = PeanutsTitleSessionStepReport::default();
-                        let status = unsafe {
-                            peanuts_title_session_run_slice(
-                                session_handle,
-                                LAUNCHER_INSTRUCTION_BUDGET,
-                                &mut step,
-                            )
-                        };
-                        if status != TITLE_SESSION_OK {
-                            eprintln!(
-                                "Peanuts guest execution slice failed for session {session_handle}: {status}"
-                            );
+                    let guest_cpu_may_advance = !active.frame_coordinator.has_in_flight()
+                        && !active.frame_coordinator.has_queued()
+                        && active.in_flight_gpu_memory_submission_serial.is_none()
+                        && active.pending_gpu_memory_submission_serial.is_none();
+                    if guest_cpu_may_advance {
+                        if let Some(session_handle) = active_title_session_handle() {
+                            let mut step = PeanutsTitleSessionStepReport::default();
+                            let status = unsafe {
+                                peanuts_title_session_run_slice(
+                                    session_handle,
+                                    LAUNCHER_INSTRUCTION_BUDGET,
+                                    &mut step,
+                                )
+                            };
+                            if status != TITLE_SESSION_OK {
+                                eprintln!(
+                                    "Peanuts guest execution slice failed for session {session_handle}: {status}"
+                                );
+                            }
                         }
+                    } else {
+                        // A queued pre-submit retry or an unretired Vulkan
+                        // resource pin owns the previous guest-memory snapshot.
+                        // Retry/retire it before allowing another guest CPU slice.
+                        eprintln!("Peanuts guest CPU slice paused while prior GPU work remains queued or pinned");
                     }
                     reconcile_guest_gpu_cache_session(active, active_title_session_handle());
-                let graphics_limits = active._gpu.graphics_device_limits();
+                    let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
                 let mut live_stage_failed = false;
                 let live_present = match active
