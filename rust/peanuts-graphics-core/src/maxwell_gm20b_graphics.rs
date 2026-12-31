@@ -84,6 +84,9 @@ const FFMA_CBUF_MASK: u64 = 0xff80_0000_0000_0000;
 const FFMA_F20_VALUE: u64 = 0x3280_0000_0000_0000;
 const FFMA_F20_MASK: u64 = 0xfe80_0000_0000_0000;
 
+const TLD_B_VALUE: u64 = 0xdd38_0000_0000_0000;
+const TLD_B_MASK: u64 = 0xff38_0000_0000_0000;
+
 const COND_AL: u8 = 0x0f;
 
 /// Classification of the unconditional EXIT terminator supported by the
@@ -448,6 +451,8 @@ pub enum Gm20bGraphicsOp {
         mode: Gm20bIpaMode,
         saturate: bool,
     },
+    /// B197 TLD.B.LZ: 2D texel fetch with a compile-time packed NVN handle.
+    TextureFetch2DLevelZero { dst: u8, coordinate_register: u8, texture_index: u32, sampler_index: u32 },
     /// Full 32-bit `MOV` / `MOV32I`.
     Mov { dst: u8, src: Gm20bOperand },
     /// `FADD` / `FADD32I` (RN rounding only).
@@ -733,6 +738,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
     let mut constant_buffers: HashMap<u8, Gm20bConstantBufferInfo> = HashMap::new();
     constant_buffers.try_reserve(usize::from(MAXWELL_CBUF_BANKS))
         .map_err(|_| Gm20bDecodeError::AllocationFailure)?;
+    let mut known_register_constants = [None; 255];
     let mut reads_frag_coord = false;
     let mut uses_ftz = false;
     let mut seen_instruction = false;
