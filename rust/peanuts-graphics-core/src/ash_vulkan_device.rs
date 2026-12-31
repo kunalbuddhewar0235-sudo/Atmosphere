@@ -561,6 +561,7 @@ mod android {
         device: Arc<Device>,
         memory_manager: &'manager TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
         accounting_id: u64,
+        accounted_bytes: u64,
         image: vk::Image,
         image_view: vk::ImageView,
         memory: vk::DeviceMemory,
@@ -575,7 +576,7 @@ mod android {
         pub fn format(&self) -> vk::Format { self.format }
         pub fn layout(&self) -> GuestSurfaceLayout { self.layout }
         pub fn representation(&self) -> HostSurfaceRepresentation { self.representation }
-        pub fn accounted_bytes(&self) -> u64 { self.memory_manager.stats().used_bytes }
+        pub fn accounted_bytes(&self) -> u64 { self.accounted_bytes }
     }
 
     impl Drop for VulkanGuestSurfaceImage<'_> {
@@ -914,6 +915,7 @@ mod android {
                 device: Arc::clone(&self.device),
                 memory_manager,
                 accounting_id,
+                accounted_bytes: requirements.size,
                 image,
                 image_view,
                 memory,
