@@ -259,6 +259,8 @@ mod android {
         UnsupportedGuestTextureLayout,
         InvalidGuestTexturePayload,
         UnsupportedGuestTextureSampler,
+        NoHostVisibleTextureMemoryType,
+        TextureUploadAlreadyPending,
     }
 
     impl From<vk::Result> for VulkanAndroidBootstrapError {
@@ -1155,6 +1157,292 @@ mod android {
                 array_layers: 1,
                 current_layout: vk::ImageLayout::UNDEFINED,
             })
+        }
+
+
+        /// Upload a deswizzled Switch 2D texture through a dedicated staging
+        /// buffer, command pool and fence. The pending transfer is stored on
+        /// the image itself; callers must retire it before using its image view.
+        /// Dropping the image waits for the upload fence before freeing either
+        /// the image or its staging resources.
+        pub fn upload_guest_texture(
+            &self,
+            image: &mut VulkanGuestSurfaceImage<'_>,
+            payload: &DeswizzledTexturePayload,
+        ) -> Result<(), VulkanAndroidBootstrapError> {
+            if image.pending_upload.is_some() {
+                return Err(VulkanAndroidBootstrapError::TextureUploadAlreadyPending);
+            }
+            if image.current_layout != vk::ImageLayout::UNDEFINED
+                || payload.format != image.format
+                || payload.width != image.extent.width
+                || payload.height != image.extent.height
+                || u32::from(payload.mip_levels) != image.mip_levels
+                || image.array_layers != 1
+                || payload.bytes.is_empty()
+                || payload.bytes.len() as u64 > crate::maxwell_texture_state::MAX_TEXTURE_UPLOAD_BYTES
+            {
+                return Err(VulkanAndroidBootstrapError::InvalidGuestTexturePayload);
+            }
+            let copy_regions = payload.vk_buffer_image_copy_regions()
+                .map_err(|_| VulkanAndroidBootstrapError::InvalidGuestTexturePayload)?;
+            if copy_regions.len() != image.mip_levels as usize
+                || copy_regions.iter().any(|region| region.buffer_offset % 4 != 0)
+            {
+                return Err(VulkanAndroidBootstrapError::InvalidGuestTexturePayload);
+            }
+            let payload_size = u64::try_from(payload.bytes.len())
+                .map_err(|_| VulkanAndroidBootstrapError::InvalidGuestTexturePayload)?;
+            let buffer_info = vk::BufferCreateInfo::default()
+                .size(payload_size)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let staging_buffer = unsafe { self.device.create_buffer(&buffer_info, None)? };
+            let requirements = unsafe { self.device.get_buffer_memory_requirements(staging_buffer) };
+            let required = vk::MemoryPropertyFlags::HOST_VISIBLE;
+            let coherent = vk::MemoryPropertyFlags::HOST_COHERENT;
+            let memory_type_index = (0..self.memory_properties.memory_type_count)
+                .filter(|index| requirements.memory_type_bits & (1u32 << index) != 0)
+                .find(|index| self.memory_properties.memory_types[*index as usize]
+                    .property_flags.contains(required | coherent))
+                .or_else(|| (0..self.memory_properties.memory_type_count)
+                    .find(|index| {
+                        requirements.memory_type_bits & (1u32 << index) != 0
+                            && self.memory_properties.memory_types[*index as usize]
+                                .property_flags.contains(required)
+                    }));
+            let Some(memory_type_index) = memory_type_index else {
+                unsafe { self.device.destroy_buffer(staging_buffer, None); }
+                return Err(VulkanAndroidBootstrapError::NoHostVisibleTextureMemoryType);
+            };
+            let properties = self.memory_properties.memory_types[memory_type_index as usize].property_flags;
+            let accounting_id = match image.memory_manager.charge_external_backing(requirements.size) {
+                Ok(id) => id,
+                Err(_) => {
+                    unsafe { self.device.destroy_buffer(staging_buffer, None); }
+                    return Err(VulkanAndroidBootstrapError::GuestGpuMemoryBudgetExceeded);
+                }
+            };
+            let allocation_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(memory_type_index);
+            let staging_memory = match unsafe { self.device.allocate_memory(&allocation_info, None) } {
+                Ok(memory) => memory,
+                Err(error) => {
+                    let _ = image.memory_manager.release_external_backing(accounting_id);
+                    unsafe { self.device.destroy_buffer(staging_buffer, None); }
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            if let Err(error) = unsafe { self.device.bind_buffer_memory(staging_buffer, staging_memory, 0) } {
+                unsafe {
+                    self.device.free_memory(staging_memory, None);
+                    self.device.destroy_buffer(staging_buffer, None);
+                }
+                let _ = image.memory_manager.release_external_backing(accounting_id);
+                return Err(VulkanAndroidBootstrapError::Vulkan(error));
+            }
+            let mapped = match unsafe {
+                self.device.map_memory(
+                    staging_memory,
+                    0,
+                    requirements.size,
+                    vk::MemoryMapFlags::empty(),
+                )
+            } {
+                Ok(pointer) => pointer,
+                Err(error) => {
+                    unsafe {
+                        self.device.free_memory(staging_memory, None);
+                        self.device.destroy_buffer(staging_buffer, None);
+                    }
+                    let _ = image.memory_manager.release_external_backing(accounting_id);
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    payload.bytes.as_ptr(),
+                    mapped.cast::<u8>(),
+                    payload.bytes.len(),
+                );
+            }
+            if !properties.contains(coherent) {
+                let flush = vk::MappedMemoryRange::default()
+                    .memory(staging_memory)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE);
+                if let Err(error) = unsafe { self.device.flush_mapped_memory_ranges(&[flush]) } {
+                    unsafe {
+                        self.device.unmap_memory(staging_memory);
+                        self.device.free_memory(staging_memory, None);
+                        self.device.destroy_buffer(staging_buffer, None);
+                    }
+                    let _ = image.memory_manager.release_external_backing(accounting_id);
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            }
+            unsafe { self.device.unmap_memory(staging_memory); }
+
+            let pool_info = vk::CommandPoolCreateInfo::default()
+                .queue_family_index(self.graphics_queue_family)
+                .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+            let command_pool = match unsafe { self.device.create_command_pool(&pool_info, None) } {
+                Ok(pool) => pool,
+                Err(error) => {
+                    unsafe {
+                        self.device.free_memory(staging_memory, None);
+                        self.device.destroy_buffer(staging_buffer, None);
+                    }
+                    let _ = image.memory_manager.release_external_backing(accounting_id);
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            let allocate_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(command_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let command_buffer = match unsafe { self.device.allocate_command_buffers(&allocate_info) } {
+                Ok(buffers) if buffers.len() == 1 => buffers[0],
+                Ok(_) => {
+                    unsafe {
+                        self.device.destroy_command_pool(command_pool, None);
+                        self.device.free_memory(staging_memory, None);
+                        self.device.destroy_buffer(staging_buffer, None);
+                    }
+                    let _ = image.memory_manager.release_external_backing(accounting_id);
+                    return Err(VulkanAndroidBootstrapError::InitializationInvariant);
+                }
+                Err(error) => {
+                    unsafe {
+                        self.device.destroy_command_pool(command_pool, None);
+                        self.device.free_memory(staging_memory, None);
+                        self.device.destroy_buffer(staging_buffer, None);
+                    }
+                    let _ = image.memory_manager.release_external_backing(accounting_id);
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            let fence_info = vk::FenceCreateInfo::default();
+            let fence = match unsafe { self.device.create_fence(&fence_info, None) } {
+                Ok(fence) => fence,
+                Err(error) => {
+                    unsafe {
+                        self.device.destroy_command_pool(command_pool, None);
+                        self.device.free_memory(staging_memory, None);
+                        self.device.destroy_buffer(staging_buffer, None);
+                    }
+                    let _ = image.memory_manager.release_external_backing(accounting_id);
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            if let Err(error) = unsafe { self.device.begin_command_buffer(command_buffer, &begin) } {
+                unsafe {
+                    self.device.destroy_fence(fence, None);
+                    self.device.destroy_command_pool(command_pool, None);
+                    self.device.free_memory(staging_memory, None);
+                    self.device.destroy_buffer(staging_buffer, None);
+                }
+                let _ = image.memory_manager.release_external_backing(accounting_id);
+                return Err(VulkanAndroidBootstrapError::Vulkan(error));
+            }
+
+            let range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: image.mip_levels,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let to_transfer = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image.image)
+                .subresource_range(range);
+            unsafe {
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_transfer],
+                );
+                self.device.cmd_copy_buffer_to_image(
+                    command_buffer,
+                    staging_buffer,
+                    image.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copy_regions,
+                );
+            }
+            let to_sample = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image.image)
+                .subresource_range(range);
+            unsafe {
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::VERTEX_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_sample],
+                );
+            }
+            if let Err(error) = unsafe { self.device.end_command_buffer(command_buffer) } {
+                unsafe {
+                    self.device.destroy_fence(fence, None);
+                    self.device.destroy_command_pool(command_pool, None);
+                    self.device.free_memory(staging_memory, None);
+                    self.device.destroy_buffer(staging_buffer, None);
+                }
+                let _ = image.memory_manager.release_external_backing(accounting_id);
+                return Err(VulkanAndroidBootstrapError::Vulkan(error));
+            }
+            let command_buffers = [command_buffer];
+            let submit = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
+            let submit_result = {
+                let _queue_guard = self.graphics_queue_lock.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                unsafe { self.device.queue_submit(self.graphics_queue, &submit, fence) }
+            };
+            if let Err(error) = submit_result {
+                unsafe {
+                    self.device.destroy_fence(fence, None);
+                    self.device.destroy_command_pool(command_pool, None);
+                    self.device.free_memory(staging_memory, None);
+                    self.device.destroy_buffer(staging_buffer, None);
+                }
+                let _ = image.memory_manager.release_external_backing(accounting_id);
+                return Err(VulkanAndroidBootstrapError::Vulkan(error));
+            }
+
+            image.pending_upload = Some(PendingTextureUpload {
+                device: Arc::clone(&self.device),
+                memory_manager: image.memory_manager,
+                accounting_id,
+                staging_buffer,
+                staging_memory,
+                command_pool,
+                fence,
+            });
+            Ok(())
         }
 
         pub fn physical_device_name(&self) -> &str {
