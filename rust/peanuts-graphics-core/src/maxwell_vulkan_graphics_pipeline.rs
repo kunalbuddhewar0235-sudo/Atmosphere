@@ -1663,7 +1663,12 @@ impl VulkanGraphicsDrawExecutor {
             }
         };
         let Some(pipeline) = created_pipelines.pop() else {
-            unsafe { self.device.destroy_pipeline_layout(layout, None); }
+            unsafe {
+                self.device.destroy_pipeline_layout(layout, None);
+                if descriptor_set_layout != vk::DescriptorSetLayout::null() {
+                    self.device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                }
+            }
             return Err(VulkanGraphicsExecutorError::InvalidPipelineCreationResult);
         };
         // One create-info is supplied above. Treat unexpected extra handles as

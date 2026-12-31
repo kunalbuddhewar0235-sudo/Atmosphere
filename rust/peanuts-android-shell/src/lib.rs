@@ -463,7 +463,30 @@ impl GuestGpuUploadCache {
             return Err("new native guest buffer does not cover the exact guest upload".to_owned());
         }
 
-        if let Some(previous) = self.revisions.insert(key, content_revision, allocation) {
+        // Reserve room for a replaced entry and one bounded-cache eviction
+        // before publishing the new allocation. All later Vec::push calls are
+        // allocation-free, including the deferred-retirement failure path.
+        self.retired.try_reserve(2)
+            .map_err(|_| {
+                let _ = manager.release(allocation);
+                "guest GPU buffer retirement metadata allocation failed".to_owned()
+            })?;
+        let previous = match self.revisions.try_insert(key, content_revision, allocation) {
+            Ok(previous) => previous,
+            Err((error, rejected)) => {
+                match manager.release(rejected) {
+                    Ok(()) | Err(GpuMemoryError::StaleAllocation) => {}
+                    Err(release_error) => {
+                        self.retired.push(rejected);
+                        return Err(format!(
+                            "guest GPU cache metadata allocation failed ({error:?}); temporary buffer remains queued for retirement ({release_error:?})"
+                        ));
+                    }
+                }
+                return Err(format!("guest GPU cache metadata allocation failed: {error:?}"));
+            }
+        };
+        if let Some(previous) = previous {
             self.retired.push(previous);
         }
         if self.revisions.len() > MAX_GUEST_GPU_UPLOAD_CACHE_ENTRIES {
@@ -474,8 +497,13 @@ impl GuestGpuUploadCache {
         Ok(allocation)
     }
 
-    fn retire_other_sessions(&mut self, session_handle: u64) {
-        self.retired.extend(self.revisions.remove_other_sessions(session_handle));
+    fn retire_other_sessions(&mut self, session_handle: u64) -> Result<(), String> {
+        self.retired.try_reserve(self.revisions.len())
+            .map_err(|_| "guest GPU retirement metadata allocation failed".to_owned())?;
+        let stale = self.revisions.try_remove_other_sessions(session_handle)
+            .map_err(|error| format!("guest GPU session-cache retirement failed: {error:?}"))?;
+        self.retired.extend(stale);
+        Ok(())
     }
 
     fn collect_retired(
@@ -483,16 +511,23 @@ impl GuestGpuUploadCache {
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
     ) {
         let retired = core::mem::take(&mut self.retired);
+        let mut retained = Vec::new();
+        if retained.try_reserve_exact(retired.len()).is_err() {
+            self.retired = retired;
+            eprintln!("Peanuts deferred native GPU retirement kept queued: metadata allocation failed");
+            return;
+        }
         for allocation in retired {
             match manager.release(allocation) {
                 Ok(()) | Err(GpuMemoryError::StaleAllocation) => {}
-                Err(GpuMemoryError::AllocationInUse) => self.retired.push(allocation),
+                Err(GpuMemoryError::AllocationInUse) => retained.push(allocation),
                 Err(error) => {
                     eprintln!("Peanuts deferred native GPU buffer release failed: {error:?}");
-                    self.retired.push(allocation);
+                    retained.push(allocation);
                 }
             }
         }
+        self.retired = retained;
     }
 }
 
@@ -562,8 +597,8 @@ fn native_bindings_for_batch(
     let required_bindings = batch.draws.iter().try_fold(0usize, |count, draw| {
         count
             .checked_add(draw.plan.vertex_uploads.len())?
-            .checked_add(usize::from(draw.plan.index_upload.is_some()))
-            .checked_add(draw.plan.constant_buffer_uploads.len())?
+            .checked_add(usize::from(draw.plan.index_upload.is_some()))?
+            .checked_add(draw.plan.constant_buffer_uploads.len())
     }).ok_or_else(|| "native GPU binding count overflow".to_owned())?;
     let mut bindings = Vec::new();
     bindings.try_reserve_exact(required_bindings)
@@ -606,7 +641,7 @@ fn prepare_native_gpu_submission(
         }
     }
 
-    active.guest_buffer_upload_cache.retire_other_sessions(session_handle);
+    active.guest_buffer_upload_cache.retire_other_sessions(session_handle)?;
     if batch.draws.is_empty() {
         active.guest_buffer_upload_cache.collect_retired(manager);
         return Ok(Vec::new());
@@ -618,9 +653,10 @@ fn prepare_native_gpu_submission(
         return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
     }
     if active.pending_gpu_memory_submission_serial.is_none() {
-        let mut resource_ids: Vec<u64> = bindings.iter()
-            .map(|binding| binding.allocation.resource_id)
-            .collect();
+        let mut resource_ids = Vec::new();
+        resource_ids.try_reserve_exact(bindings.len())
+            .map_err(|_| "GPU resource-ID list allocation failed".to_owned())?;
+        resource_ids.extend(bindings.iter().map(|binding| binding.allocation.resource_id));
         resource_ids.sort_unstable();
         resource_ids.dedup();
         let serial = active.next_gpu_memory_submission_serial;
@@ -723,7 +759,9 @@ fn reconcile_guest_gpu_cache_session(
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-        active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0));
+        if let Err(error) = active.guest_buffer_upload_cache.retire_other_sessions(current_session.unwrap_or(0)) {
+            eprintln!("Peanuts could not retire stale guest GPU session buffers: {error}");
+        }
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
 }
