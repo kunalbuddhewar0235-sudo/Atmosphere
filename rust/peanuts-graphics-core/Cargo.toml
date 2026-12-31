@@ -10,6 +10,10 @@ description = "Rust-native guest memory, executable loading, AArch64 execution a
 name = "peanuts_graphics_core"
 crate-type = ["rlib"]
 
+[features]
+default = []
+bringup-diagnostics = []
+
 [dependencies]
 aes = { version = "0.9.4", features = ["zeroize"] }
 ash = { version = "0.38.0", default-features = false, features = ["debug", "std"] }
