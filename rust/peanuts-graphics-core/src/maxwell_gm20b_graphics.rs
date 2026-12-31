@@ -1714,7 +1714,7 @@ mod tests {
         let fs_sph = MaxwellSphHeader::pixel_with_io(
             [false; 4],
             [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
-            [false; MAXWELL_COLOR_TARGET_COUNT],
+            [[false; 4]; MAXWELL_COLOR_TARGET_COUNT],
             false,
         );
         let dynamic = encode::pack_program(
