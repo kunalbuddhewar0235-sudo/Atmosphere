@@ -119,6 +119,10 @@ pub struct GuestMemoryPoolSnapshot {
     pub system_core_limit_bytes: u64,
     pub system_mod_asset_limit_bytes: u64,
     pub application_emergency_borrow_limit_bytes: u64,
+    /// Current aggregate CPU-side admission ceiling across all three pools.
+    pub backing_budget_limit_bytes: u64,
+    /// Sum of live leases across Application, Applet and System pools.
+    pub total_used_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,6 +138,7 @@ enum AllocationClass {
 #[derive(Debug)]
 struct PoolLedger {
     plan: GuestMemoryPoolPlan,
+    backing_budget_limit_bytes: u64,
     application_gameplay_used_bytes: u64,
     applet_limit_bytes: u64,
     application_emergency_borrowed_bytes: u64,
@@ -144,6 +149,25 @@ struct PoolLedger {
 }
 
 impl PoolLedger {
+    fn checked_total_used_bytes(&self) -> Result<u64, GuestMemoryPoolError> {
+        self.application_gameplay_used_bytes
+            .checked_add(self.application_emergency_borrowed_bytes)
+            .and_then(|total| total.checked_add(self.applet_used_bytes))
+            .and_then(|total| total.checked_add(self.system_core_used_bytes))
+            .and_then(|total| total.checked_add(self.system_mod_asset_used_bytes))
+            .and_then(|total| total.checked_add(self.fatal_crash_buffer_bytes))
+            .ok_or(GuestMemoryPoolError::ArithmeticOverflow)
+    }
+
+    fn total_used_bytes(&self) -> u64 {
+        self.application_gameplay_used_bytes
+            .saturating_add(self.application_emergency_borrowed_bytes)
+            .saturating_add(self.applet_used_bytes)
+            .saturating_add(self.system_core_used_bytes)
+            .saturating_add(self.system_mod_asset_used_bytes)
+            .saturating_add(self.fatal_crash_buffer_bytes)
+    }
+
     fn snapshot(&self) -> GuestMemoryPoolSnapshot {
         GuestMemoryPoolSnapshot {
             application_gameplay_used_bytes: self.application_gameplay_used_bytes,
@@ -156,12 +180,23 @@ impl PoolLedger {
             system_core_limit_bytes: self.plan.system_core_bytes,
             system_mod_asset_limit_bytes: self.plan.system_mod_asset_heap_bytes,
             application_emergency_borrow_limit_bytes: self.plan.application_emergency_borrow_bytes,
+            backing_budget_limit_bytes: self.backing_budget_limit_bytes,
+            total_used_bytes: self.total_used_bytes(),
         }
     }
 
     fn reserve(&mut self, class: AllocationClass, bytes: u64) -> Result<(), GuestMemoryPoolError> {
         if bytes == 0 {
             return Err(GuestMemoryPoolError::InvalidAllocationSize);
+        }
+        // All pool classes share one aggregate CPU-side cap. This admission
+        // check occurs before any class counter is mutated, so a cross-pool
+        // failure is atomic and existing leases remain valid.
+        let total_after = self.checked_total_used_bytes()?
+            .checked_add(bytes)
+            .ok_or(GuestMemoryPoolError::ArithmeticOverflow)?;
+        if total_after > self.backing_budget_limit_bytes {
+            return Err(GuestMemoryPoolError::PoolExhausted);
         }
         if matches!(class, AllocationClass::SystemCoreTemporary | AllocationClass::FatalCrash) {
             let combined = self.system_core_used_bytes
@@ -329,6 +364,7 @@ impl GuestMemoryPools {
     ) -> Result<Self, GuestMemoryPoolError> {
         let ledger = FallibleShared::try_new_with(Mutex::new(PoolLedger {
             plan,
+            backing_budget_limit_bytes: plan.host_constrained_budget_bytes,
             application_gameplay_used_bytes: 0,
             applet_limit_bytes: plan.applet_gameplay_bytes,
             application_emergency_borrowed_bytes: 0,
@@ -359,6 +395,23 @@ impl GuestMemoryPools {
 
     pub fn snapshot(&self) -> GuestMemoryPoolSnapshot {
         lock_ledger(&self.ledger).snapshot()
+    }
+
+    /// Apply the dynamic CPU-side share from the same aggregate Android memory
+    /// plan used by guest pages and native GPU backing. The cap never rises above
+    /// this title's launch allocation; leases already issued are not invalidated.
+    pub fn set_backing_budget_limit(
+        &self,
+        requested_bytes: u64,
+    ) -> Result<(), GuestMemoryPoolError> {
+        let mut ledger = lock_ledger(&self.ledger);
+        let live_used = ledger.checked_total_used_bytes()?;
+        let applied = requested_bytes.min(ledger.plan.host_constrained_budget_bytes);
+        ledger.backing_budget_limit_bytes = applied;
+        if live_used > applied {
+            return Err(GuestMemoryPoolError::PoolExhausted);
+        }
+        Ok(())
     }
 
     /// Fast low-memory policy immediately shrinks the future Applet allocation
@@ -605,6 +658,77 @@ mod tests {
             .count();
         assert!(successes <= 2);
         assert_eq!(pools.snapshot().applet_used_bytes, 0);
+    }
+
+    #[test]
+    fn dynamic_cpu_limit_covers_application_applet_and_system_leases_together() {
+        let pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        let application = pools.reserve_application_page(64 * MIB).unwrap();
+        let applet = pools.allocate_applet_buffer(20 * MIB).unwrap();
+        let system = pools.allocate_system_mod_asset_buffer(12 * MIB).unwrap();
+
+        assert_eq!(pools.snapshot().total_used_bytes, 96 * MIB);
+        assert_eq!(
+            pools.set_backing_budget_limit(80 * MIB),
+            Err(GuestMemoryPoolError::PoolExhausted),
+        );
+        let reduced = pools.snapshot();
+        assert_eq!(reduced.backing_budget_limit_bytes, 80 * MIB);
+        assert_eq!(reduced.total_used_bytes, 96 * MIB);
+
+        assert_eq!(
+            pools.allocate_applet_buffer(1).err(),
+            Some(GuestMemoryPoolError::PoolExhausted),
+        );
+        assert_eq!(
+            pools.allocate_system_mod_asset_buffer(1).err(),
+            Some(GuestMemoryPoolError::PoolExhausted),
+        );
+        drop(application);
+        assert_eq!(pools.snapshot().total_used_bytes, 32 * MIB);
+
+        let more_applet = pools.allocate_applet_buffer(8 * MIB).unwrap();
+        assert_eq!(pools.snapshot().total_used_bytes, 40 * MIB);
+        drop((applet, system, more_applet));
+        assert_eq!(pools.snapshot().total_used_bytes, 0);
+    }
+
+    #[test]
+    fn concurrent_allocations_from_different_pools_share_one_aggregate_cap() {
+        let pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        pools.set_backing_budget_limit(32 * MIB).unwrap();
+        let barrier = Arc::new(Barrier::new(4));
+        let app = pools.clone();
+        let applet = pools.clone();
+        let system = pools.clone();
+        let first_barrier = barrier.clone();
+        let second_barrier = barrier.clone();
+        let third_barrier = barrier.clone();
+
+        let first = std::thread::spawn(move || {
+            let allocation = app.reserve_application_page(32 * MIB);
+            first_barrier.wait();
+            allocation.is_ok()
+        });
+        let second = std::thread::spawn(move || {
+            let allocation = applet.allocate_applet_buffer(32 * MIB);
+            second_barrier.wait();
+            allocation.is_ok()
+        });
+        let third = std::thread::spawn(move || {
+            let allocation = system.allocate_system_mod_asset_buffer(32 * MIB);
+            third_barrier.wait();
+            allocation.is_ok()
+        });
+
+        barrier.wait();
+        assert_eq!(pools.snapshot().total_used_bytes, 32 * MIB);
+        let successes = [first.join().unwrap(), second.join().unwrap(), third.join().unwrap()]
+            .into_iter()
+            .filter(|succeeded| *succeeded)
+            .count();
+        assert_eq!(successes, 1);
+        assert_eq!(pools.snapshot().total_used_bytes, 0);
     }
 
     #[test]
