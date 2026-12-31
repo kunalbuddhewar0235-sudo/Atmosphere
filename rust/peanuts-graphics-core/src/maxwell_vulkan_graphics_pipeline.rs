@@ -1016,11 +1016,8 @@ impl MaxwellBringupTriangleFixture {
     }
 }
 
-impl Default for MaxwellBringupTriangleFixture {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+// This allocating diagnostic fixture intentionally has no infallible Default
+// implementation. Call try_new() and handle allocation failure explicitly.
 
 struct SliceGpuMemoryReader<'a> {
     vertex_va: u64,
