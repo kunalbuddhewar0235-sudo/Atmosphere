@@ -1,4 +1,4 @@
-//! Persistent FFI session ownership for authenticated NSP title execution.
+//! Persistent Rust session ownership for authenticated NSP title execution.
 //!
 //! Android transfers a duplicated read-only package descriptor into this
 //! module. Rust performs metadata-NCA/CNMT/Program-NCA/NPDM/NSO loading, retains
