@@ -444,7 +444,9 @@ impl GuestMemory {
         let maximum = self.budget_bytes.max(PAGE_SIZE as u64);
         let aligned = requested_bytes.min(maximum);
         let aligned = aligned - (aligned % PAGE_SIZE as u64);
-        let applied = aligned.max(self.committed_bytes);
+        // A direct caller cannot set the ceiling beneath retained resident pages.
+        // The Android pressure path trims the recycle cache first.
+        let applied = aligned.max(self.resident_backing_bytes());
         self.backing_budget_bytes = applied;
         (previous, applied, self.committed_bytes)
     }
@@ -455,6 +457,36 @@ impl GuestMemory {
     pub fn is_empty(&self) -> bool { self.regions.is_empty() }
     pub fn cached_backing_bytes(&self) -> u64 {
         (self.cached_backing_pages.len() as u64).saturating_mul(PAGE_SIZE as u64)
+    }
+
+    /// Total resident guest backing, including zeroed pages retained for reuse.
+    pub fn resident_backing_bytes(&self) -> u64 {
+        self.committed_bytes.saturating_add(self.cached_backing_bytes())
+    }
+
+    /// Calculate physical host residency after committing more pages. Cached
+    /// pages are reused first and therefore do not increase resident bytes.
+    fn backing_after_commit(
+        &self,
+        additional_pages: usize,
+    ) -> Result<(u64, u64), MemoryError> {
+        let additional = u64::try_from(additional_pages)
+            .map_err(|_| MemoryError::BackingBudgetExceeded)?
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        let new_committed = self.committed_bytes
+            .checked_add(additional)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        let remaining_cached = self.cached_backing_pages.len()
+            .saturating_sub(additional_pages);
+        let cached_bytes = u64::try_from(remaining_cached)
+            .map_err(|_| MemoryError::BackingBudgetExceeded)?
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        let resident_after = new_committed
+            .checked_add(cached_bytes)
+            .ok_or(MemoryError::BackingBudgetExceeded)?;
+        Ok((new_committed, resident_after))
     }
 
     /// Drop recycled pages promptly when Android reports memory pressure.
@@ -563,13 +595,9 @@ impl GuestMemory {
         let first_page = if initial_bytes.is_empty() { 0 } else { initial_offset / PAGE_SIZE };
         let last_page = if initial_bytes.is_empty() { 0 } else { (initial_end - 1) / PAGE_SIZE };
         let initial_page_count = if initial_bytes.is_empty() { 0 } else { last_page - first_page + 1 };
-        let additional_backing = (initial_page_count as u64)
-            .checked_mul(PAGE_SIZE as u64)
-            .ok_or(MemoryError::BackingBudgetExceeded)?;
-        let new_committed = self.committed_bytes
-            .checked_add(additional_backing)
-            .ok_or(MemoryError::BackingBudgetExceeded)?;
-        if new_committed > self.backing_budget_bytes {
+        let (new_committed, resident_after) =
+            self.backing_after_commit(initial_page_count)?;
+        if resident_after > self.backing_budget_bytes {
             return Err(MemoryError::BackingBudgetExceeded);
         }
 
@@ -2185,13 +2213,9 @@ impl GuestMemory {
             }
         }
 
-        let additional_backing = (missing_slots.len() as u64)
-            .checked_mul(PAGE_SIZE as u64)
-            .ok_or(MemoryError::BackingBudgetExceeded)?;
-        let new_committed = self.committed_bytes
-            .checked_add(additional_backing)
-            .ok_or(MemoryError::BackingBudgetExceeded)?;
-        if new_committed > self.backing_budget_bytes {
+        let (new_committed, resident_after) =
+            self.backing_after_commit(missing_slots.len())?;
+        if resident_after > self.backing_budget_bytes {
             return Err(MemoryError::BackingBudgetExceeded);
         }
 
@@ -3010,6 +3034,57 @@ mod tests {
         assert_eq!(memory.committed_bytes(), page * 3);
     }
 
+
+    #[test]
+    fn pooled_cached_pages_remain_charged_and_are_reused_before_new_allocations() {
+        use crate::guest_memory_pools::{GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB};
+        let plan = GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_DEFAULT_BYTES).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let mut memory = GuestMemory::new_with_pools(PAGE_SIZE as u64 * 2, pools.clone()).unwrap();
+
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0xA5])).unwrap();
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
+        memory.unmap(0x1000).unwrap();
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.cached_backing_bytes(), PAGE_SIZE as u64);
+        assert_eq!(memory.resident_backing_bytes(), PAGE_SIZE as u64);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
+
+        let (_, applied, committed) = memory.set_backing_budget_limit(0);
+        assert_eq!(applied, PAGE_SIZE as u64);
+        assert_eq!(committed, 0);
+
+        memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x5A])).unwrap();
+        assert_eq!(memory.cached_backing_bytes(), 0);
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
+
+        assert_eq!(
+            memory.map(0x5000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x33])),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+        assert_eq!(memory.region_count(), 1);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, PAGE_SIZE as u64);
+    }
+
+    #[test]
+    fn trimming_pooled_backing_releases_application_quota() {
+        use crate::guest_memory_pools::{GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES, GIB};
+        let plan = GuestMemoryPoolPlan::calculate(4 * GIB, APPLET_GAMEPLAY_DEFAULT_BYTES).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let mut memory = GuestMemory::new_with_pools(PAGE_SIZE as u64 * 2, pools.clone()).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0xA5])).unwrap();
+        memory.unmap(0x1000).unwrap();
+
+        assert_eq!(memory.trim_cached_backing_pages(), PAGE_SIZE as u64);
+        assert_eq!(memory.resident_backing_bytes(), 0);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+        assert_eq!(
+            memory.map(0x3000, PAGE_SIZE, Permissions::READ_WRITE, Some(&[0x33])),
+            Err(MemoryError::BackingBudgetExceeded),
+        );
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
 
     #[test]
     fn zero_page_uses_one_fallible_host_allocation() {
