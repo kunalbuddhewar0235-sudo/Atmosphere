@@ -1276,6 +1276,29 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn external_vulkan_image_backing_shares_gpu_budget_and_releases_after_owner_drop() {
+        let manager = manager(TestBackend::default());
+        let charge = manager.charge_external_backing(0x2000)
+            .expect("external image backing charge");
+        assert_eq!(manager.stats().used_bytes, 0x2000);
+        assert_eq!(manager.stats().allocation_count, 0);
+        assert_eq!(
+            manager.charge_external_backing(16 * 1024 * 1024),
+            Err(GpuMemoryError::VramAccounting(
+                crate::memory::STATUS_HARD_CAP_EXCEEDED,
+            )),
+        );
+        manager.release_external_backing(charge)
+            .expect("external image backing release");
+        assert_eq!(manager.stats().used_bytes, 0);
+        assert_eq!(
+            manager.release_external_backing(charge),
+            Err(GpuMemoryError::VramAccounting(crate::memory::STATUS_NOT_FOUND)),
+        );
+    }
+
     #[test]
     fn vram_budget_charges_padded_backend_allocation_and_rolls_back_over_budget() {
         let backend = TestBackend::with_allocation_granularity(0x1000);
