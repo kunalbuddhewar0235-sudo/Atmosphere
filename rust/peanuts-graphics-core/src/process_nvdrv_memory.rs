@@ -48,7 +48,8 @@ impl<'a> ProcessNvDrvMemoryApi<'a> {
             | GuestGpuMemoryMapError::StaleMappingIdentity => NvDrvError::IdentityMismatch,
             GuestGpuMemoryMapError::AddressSpace(_)
             | GuestGpuMemoryMapError::GuestMemory(_)
-            | GuestGpuMemoryMapError::DeviceMappingBusy => NvDrvError::AddressSpace,
+            | GuestGpuMemoryMapError::DeviceMappingBusy
+            | GuestGpuMemoryMapError::GpuSubmissionBusy => NvDrvError::AddressSpace,
         }
     }
 }
@@ -194,6 +195,17 @@ impl NvDrvMemoryApi for ProcessNvDrvMemoryApi<'_> {
         let report = batch.report();
         drop(batch);
         Ok(report)
+    }
+
+    fn retain_gpu_submission(&mut self, submission_id: u64) -> Result<(), NvDrvError> {
+        let process: &GuestProcessSession = &*self.process;
+        let memory = process.address_space().ok_or(NvDrvError::AddressSpace)?;
+        self.gpu_memory_map.retain_gpu_submission(submission_id, memory)
+            .map_err(Self::map_error)
+    }
+
+    fn release_gpu_submission(&mut self, submission_id: u64) {
+        self.gpu_memory_map.retire_gpu_submission(submission_id);
     }
 }
 
