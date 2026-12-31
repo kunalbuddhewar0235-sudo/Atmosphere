@@ -44,7 +44,7 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Hard upper bound for transient vertex/index staging per draw batch (16 MiB)
@@ -2283,13 +2283,13 @@ mod tests {
     fn rejects_uniform_descriptor_bank_range_and_stage_count_overflow() {
         let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
 
-        let invalid_bank = BTreeMap::from([(36u32, 16u64)]);
+        let invalid_bank = HashMap::from([(36u32, 16u64)]);
         assert!(matches!(
             build_guest_uniform_descriptor_layout_bindings(&invalid_bank, &limits),
             Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
         ));
 
-        let oversized_range = BTreeMap::from([(0u32, u64::from(limits.max_uniform_buffer_range) + 1)]);
+        let oversized_range = HashMap::from([(0u32, u64::from(limits.max_uniform_buffer_range) + 1)]);
         assert!(matches!(
             build_guest_uniform_descriptor_layout_bindings(&oversized_range, &limits),
             Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
@@ -2297,7 +2297,7 @@ mod tests {
 
         let too_many_vertex_banks = (0u32..=limits.max_per_stage_descriptor_uniform_buffers)
             .map(|binding| (binding, 16u64))
-            .collect::<BTreeMap<_, _>>();
+            .collect::<HashMap<_, _>>();
         assert!(matches!(
             build_guest_uniform_descriptor_layout_bindings(&too_many_vertex_banks, &limits),
             Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
@@ -2305,7 +2305,7 @@ mod tests {
 
         let mut tight_set_limit = limits;
         tight_set_limit.max_descriptor_set_uniform_buffers = 1;
-        let two_bindings = BTreeMap::from([(1u32, 16u64), (19u32, 16u64)]);
+        let two_bindings = HashMap::from([(1u32, 16u64), (19u32, 16u64)]);
         assert!(matches!(
             build_guest_uniform_descriptor_layout_bindings(&two_bindings, &tight_set_limit),
             Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
