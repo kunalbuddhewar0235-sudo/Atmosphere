@@ -124,7 +124,7 @@ pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMe
 
 pub fn abi_self_check() -> bool {
     GUEST_MEMORY_PAGE_SIZE == 0x1000
-        && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 64 * 1024 * 1024
+        && MINIMUM_GUEST_MEMORY_BUDGET_BYTES == 256 * 1024 * 1024
         && MINIMUM_HOST_HEADROOM_BYTES == 768 * 1024 * 1024
         && MAXIMUM_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
         && MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES == 512 * 1024 * 1024
