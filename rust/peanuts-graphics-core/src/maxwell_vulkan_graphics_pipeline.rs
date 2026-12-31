@@ -69,6 +69,49 @@ pub struct GraphicsDeviceLimits {
     pub supports_triangle_fan: bool,
 }
 
+/// Calculates a centered 16:9 game viewport inside the physical display.
+/// On the Phone (3a)'s wider landscape surface this leaves side bars instead of
+/// stretching Switch output to the panel's approximately 20:9 aspect ratio.
+pub fn select_16_9_viewport(
+    extent: vk::Extent2D,
+) -> Option<(vk::Viewport, vk::Rect2D)> {
+    if extent.width == 0 || extent.height == 0 {
+        return None;
+    }
+
+    let width = u64::from(extent.width);
+    let height = u64::from(extent.height);
+    let (content_width, content_height) = if width.checked_mul(9)? > height.checked_mul(16)? {
+        (height.checked_mul(16)? / 9, height)
+    } else {
+        (width, width.checked_mul(9)? / 16)
+    };
+    if content_width == 0 || content_height == 0 {
+        return None;
+    }
+
+    let offset_x = (width - content_width) / 2;
+    let offset_y = (height - content_height) / 2;
+    let x = i32::try_from(offset_x).ok()?;
+    let y = i32::try_from(offset_y).ok()?;
+    let viewport = vk::Viewport {
+        x: x as f32,
+        y: y as f32,
+        width: content_width as f32,
+        height: content_height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = vk::Rect2D {
+        offset: vk::Offset2D { x, y },
+        extent: vk::Extent2D {
+            width: u32::try_from(content_width).ok()?,
+            height: u32::try_from(content_height).ok()?,
+        },
+    };
+    Some((viewport, scissor))
+}
+
 impl GraphicsDeviceLimits {
     /// Conservative Vulkan 1.1 baseline limits (guaranteed minimum values per
     /// Vulkan 1.1 Table 43) for deterministic host validation tests.
@@ -1551,18 +1594,10 @@ impl VulkanGraphicsDrawExecutor {
             }
         }
 
-        let viewport = [vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: extent.width as f32,
-            height: extent.height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        }];
-        let scissor = [vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent,
-        }];
+        let (viewport, scissor) = select_16_9_viewport(extent)
+            .ok_or(VulkanGraphicsExecutorError::InvalidViewportExtent)?;
+        let viewport = [viewport];
+        let scissor = [scissor];
         unsafe {
             self.device.cmd_set_viewport(command_buffer, 0, &viewport);
             self.device.cmd_set_scissor(command_buffer, 0, &scissor);
@@ -2074,5 +2109,57 @@ mod tests {
     #[test]
     fn abi_self_check_passes() {
         assert!(abi_self_check());
+    }
+}
+
+
+#[cfg(test)]
+mod device_aspect_viewport_tests {
+    use super::*;
+
+    #[test]
+    fn wide_phone_landscape_uses_centered_sixteen_nine_content() {
+        let (viewport, scissor) = select_16_9_viewport(vk::Extent2D {
+            width: 2392,
+            height: 1084,
+        }).expect("nonzero landscape extent");
+        assert_eq!(scissor.extent.width, 1927);
+        assert_eq!(scissor.extent.height, 1084);
+        assert_eq!(scissor.offset.x, 232);
+        assert_eq!(scissor.offset.y, 0);
+        assert_eq!(viewport.x, 232.0);
+        assert_eq!(viewport.y, 0.0);
+        assert_eq!(viewport.width, 1927.0);
+        assert_eq!(viewport.height, 1084.0);
+    }
+
+    #[test]
+    fn standard_sixteen_nine_surface_uses_full_extent() {
+        let (viewport, scissor) = select_16_9_viewport(vk::Extent2D {
+            width: 1920,
+            height: 1080,
+        }).expect("nonzero extent");
+        assert_eq!(scissor.offset, vk::Offset2D { x: 0, y: 0 });
+        assert_eq!(scissor.extent, vk::Extent2D { width: 1920, height: 1080 });
+        assert_eq!(viewport.width, 1920.0);
+        assert_eq!(viewport.height, 1080.0);
+    }
+
+    #[test]
+    fn portrait_surface_letterboxes_vertically_without_stretching() {
+        let (_, scissor) = select_16_9_viewport(vk::Extent2D {
+            width: 1084,
+            height: 2392,
+        }).expect("nonzero portrait extent");
+        assert_eq!(scissor.extent.width, 1084);
+        assert_eq!(scissor.extent.height, 609);
+        assert_eq!(scissor.offset.x, 0);
+        assert_eq!(scissor.offset.y, 891);
+    }
+
+    #[test]
+    fn zero_sized_surface_has_no_content_viewport() {
+        assert!(select_16_9_viewport(vk::Extent2D { width: 0, height: 1080 }).is_none());
+        assert!(select_16_9_viewport(vk::Extent2D { width: 1920, height: 0 }).is_none());
     }
 }
