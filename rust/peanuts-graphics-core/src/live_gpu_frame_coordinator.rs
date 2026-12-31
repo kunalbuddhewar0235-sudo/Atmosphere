@@ -153,27 +153,18 @@ impl LiveTitleFrameCoordinator {
                 },
             },
             Err(fence_error) => {
-                match backend.fail_submissions(
-                    in_flight.session_handle,
-                    &in_flight.submission_ids,
-                ) {
-                    Ok(()) => FrameRetireOutcome::FenceFailed {
-                        session_handle: in_flight.session_handle,
-                        submission_count: in_flight.submission_ids.len(),
-                        error: format!("{fence_error:?}"),
-                    },
-                    Err(error) => {
-                        let session_handle = in_flight.session_handle;
-                        let submission_count = in_flight.submission_ids.len();
-                        // Keep the submission IDs alive until the backend confirms
-                        // cancellation. A failed cancellation must remain retryable.
-                        self.in_flight = Some(in_flight);
-                        FrameRetireOutcome::CancellationError {
-                            session_handle,
-                            submission_count,
-                            error: format!("{error:?}"),
-                        }
-                    }
+                // A failed fence wait is not proof that the GPU stopped
+                // referencing guest pages. Do not cancel NvDrv state or drop
+                // the PFN submission leases. Keep the exact IDs in-flight so
+                // the caller can retry the fence, or explicitly prove
+                // vkDeviceWaitIdle before retiring them during device teardown.
+                let session_handle = in_flight.session_handle;
+                let submission_count = in_flight.submission_ids.len();
+                self.in_flight = Some(in_flight);
+                FrameRetireOutcome::FenceFailed {
+                    session_handle,
+                    submission_count,
+                    error: format!("{fence_error:?}"),
                 }
             }
         }
@@ -648,20 +639,30 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Submit succeeds, then fence wait fails -> cancels without advancing min_value.
+        // Submit succeeds, then fence wait fails. The work remains in-flight:
+        // min_value and PFN pins must not be retired on an unproven completion.
         coord.record_present_result(true, false, &mut backend).unwrap();
         let failed = coord.retire_in_flight(|| Err("ERROR_DEVICE_LOST"), &mut backend);
         assert!(matches!(failed, FrameRetireOutcome::FenceFailed { submission_count: 1, .. }));
+        assert!(coord.has_in_flight());
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // Unrecoverable record error cancels queued batch without wedging the loop.
-        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 1);
+        // A later successful fence wait safely releases the submission.
+        let completed = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(completed, FrameRetireOutcome::Completed { .. }));
+        assert!(!coord.has_in_flight());
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+
+        // Unrecoverable record error cancels queued work without affecting
+        // the already-retired frame's completed syncpoint.
+        assert_eq!(submit_triangle(&mut backend, gpu_fd, &inline_entry), 2);
         assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
         coord.record_present_result(false, false, &mut backend).unwrap();
         assert!(!coord.has_queued());
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
         backend.runtime.stop_and_release().unwrap();
     }
@@ -676,11 +677,10 @@ mod tests {
         assert!(coord.prepare_next_batch(&limits, &mut backend).unwrap().is_some());
         coord.record_present_result(true, false, &mut backend).unwrap();
 
-        backend.fail_next_cancellation = true;
         let failed = coord.retire_in_flight(|| Err("ERROR_DEVICE_LOST"), &mut backend);
         assert!(matches!(
             failed,
-            FrameRetireOutcome::CancellationError {
+            FrameRetireOutcome::FenceFailed {
                 session_handle: 42,
                 submission_count: 1,
                 ..
@@ -690,13 +690,13 @@ mod tests {
         assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
         assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
 
-        // The same IDs are retried; only a successful backend cancellation
-        // allows the coordinator to release the in-flight batch.
-        let retried = coord.retire_in_flight(|| Err("ERROR_DEVICE_LOST"), &mut backend);
-        assert!(matches!(retried, FrameRetireOutcome::FenceFailed { .. }));
+        // A device-lost fence wait does not cancel submitted work. The same
+        // submission remains pinned until a later successful fence/idle proof.
+        let retried = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
+        assert!(matches!(retried, FrameRetireOutcome::Completed { .. }));
         assert!(!coord.has_in_flight());
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
         backend.runtime.stop_and_release().unwrap();
     }
 
