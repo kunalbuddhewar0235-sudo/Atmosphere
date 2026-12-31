@@ -1246,20 +1246,23 @@ impl NvHostGpuDevice {
         Ok(output)
     }
 
-    fn get_syncpoint(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+    fn get_syncpoint(
+        input: &[u8],
+        syncpoints: &NvHostSyncpointTable,
+    ) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 8)?;
         let module_id = read_u32(input, 0)?;
-        // Switchbrew/libnx's GPU channel setup queries module id zero for the
-        // graphics channel. Other engine/module identifiers are not mapped
-        // by this single-channel Android runtime.
+        // The Switch channel ioctl maps module id zero to the graphics
+        // channel and returns its current completed syncpoint VALUE, not
+        // the syncpoint ID used by fences and /dev/nvhost-ctrl.
         if module_id != 0 {
             return Err(NvDrvError::NotSupported);
         }
-        let mut output = input.to_vec();
-        write_u32(
-            &mut output, 4,
+        let value = syncpoints.read_min(
             crate::nvhost_syncpoint::DEFAULT_GRAPHICS_CHANNEL_SYNCPOINT_ID,
-        )?;
+        ).map_err(|_| NvDrvError::InvalidArgument)?;
+        let mut output = input.to_vec();
+        write_u32(&mut output, 4, value)?;
         Ok(output)
     }
 
@@ -2322,7 +2325,7 @@ impl NvDrvManager {
             NVGPU_IOCTL_CHANNEL_SET_PRIORITY => device.set_priority(input),
             NVGPU_IOCTL_CHANNEL_SET_ERROR_NOTIFIER => device.set_error_notifier(input),
             NVGPU_IOCTL_CHANNEL_EVENT_ID_CONTROL => device.event_id_control(input),
-            NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT => NvHostGpuDevice::get_syncpoint(input),
+            NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT => NvHostGpuDevice::get_syncpoint(input, syncpoints),
             NVGPU_IOCTL_CHANNEL_GET_WAITBASE | NVGPU_IOCTL_CHANNEL_GET_MODMUTEX =>
                 NvHostGpuDevice::get_zero_module_value(input),
             NVGPU_IOCTL_CHANNEL_ALLOC_OBJ_CTX => NvHostGpuDevice::alloc_object_context(input),
@@ -2996,6 +2999,18 @@ mod transfer_memory_initialization_tests {
             vec![NvHostFence { id: 0, value: 3 }],
         );
         assert_eq!(manager.syncpoint_read(0), Ok(3));
+
+        // /dev/nvhost-gpu GET_SYNCPOINT returns the live counter value for
+        // module zero, not the syncpoint ID (which also happens to be zero).
+        let mut channel_syncpoint = [0u8; 8];
+        let channel_syncpoint_reply = manager.ioctl(
+            gpu_fd,
+            NVGPU_IOCTL_CHANNEL_GET_SYNCPOINT,
+            &channel_syncpoint,
+            &mut memory_api,
+        );
+        assert_eq!(channel_syncpoint_reply.result, NvResultCode::Success);
+        assert_eq!(read_u32(&channel_syncpoint_reply.output, 4), Ok(3));
 
         // A dynamic-size command whose encoded size disagrees with num_entries
         // must not submit any additional work.
