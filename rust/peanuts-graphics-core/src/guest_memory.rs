@@ -252,7 +252,6 @@ struct GuestDeviceMappingRecord {
 }
 
 #[derive(Debug)]
-#[derive(Debug)]
 struct Region {
     end: u64,
     mapping_generation: u64,
