@@ -170,8 +170,8 @@ fn current_guest_gpu_budget() -> Option<u64> {
 mod device_memory_policy_tests {
     use super::*;
 
-    const PHONE_3A_8_GIB_MEMINFO: &str = "MemTotal: 8388608 kB\\nMemAvailable: 7000000 kB\\n";
-    const PHONE_3A_PRESSURE_MEMINFO: &str = "MemTotal: 8388608 kB\\nMemAvailable: 3000000 kB\\n";
+    const PHONE_3A_8_GIB_MEMINFO: &str = "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n";
+    const PHONE_3A_PRESSURE_MEMINFO: &str = "MemTotal: 8388608 kB\nMemAvailable: 3000000 kB\n";
 
     #[test]
     fn eight_gibibyte_phone_uses_the_one_gibibyte_gpu_cap_when_headroom_is_high() {
@@ -192,9 +192,9 @@ mod device_memory_policy_tests {
 
     #[test]
     fn malformed_or_critical_meminfo_disables_new_gpu_backing() {
-        assert!(guest_gpu_budget_from_meminfo("MemTotal: invalid kB\\n").is_none());
+        assert!(guest_gpu_budget_from_meminfo("MemTotal: invalid kB\n").is_none());
         assert!(guest_gpu_budget_from_meminfo(
-            "MemTotal: 8388608 kB\\nMemAvailable: 1800000 kB\\n",
+            "MemTotal: 8388608 kB\nMemAvailable: 1800000 kB\n",
         ).is_none());
     }
 }
