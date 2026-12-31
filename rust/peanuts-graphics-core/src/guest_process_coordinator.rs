@@ -1886,7 +1886,11 @@ impl GuestProcessSessionCoordinator {
             // leases and are retired by their own owner.
             record.maxwell_shader_contexts.clear();
             record.maxwell_command_processor.clear();
-            record.gpu_memory_map.clear();
+            let memory = record.session.address_space_mut()
+                .ok_or(GuestProcessCoordinatorError::Process(
+                    GuestProcessError::AddressSpaceNotOwned,
+                ))?;
+            record.gpu_memory_map.clear_with_memory(memory)?;
             // Remove process-owned SM registrations and close their server-port
             // handles before destroying the owner address space.
             record.ipc_runtime.release_process_services(&mut record.session);
