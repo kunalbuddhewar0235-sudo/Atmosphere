@@ -408,7 +408,6 @@ impl VerifiedPackageCatalog {
             expected_hash: matched.expected_hash,
         })
     }
-}
 
     /// Stream-verify a complete XCI secure-partition NCA against its CNMT hash.
     pub fn verify_xci_nca_content_hash_default<'source>(
