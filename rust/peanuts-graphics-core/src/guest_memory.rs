@@ -135,14 +135,60 @@ impl GuestBackingPage {
     }
 
     fn zero_for_reuse(&mut self) -> Result<bool, MemoryError> {
-        if self.is_compressed() {
-            return Ok(false);
-        }
         match &mut self.storage {
-            GuestBackingStorage::Resident(bytes) => bytes.fill(0),
-            GuestBackingStorage::Compressed(_) => return Ok(false),
+            GuestBackingStorage::Resident(bytes) => {
+                bytes.fill(0);
+                Ok(true)
+            }
+            GuestBackingStorage::Compressed(_) => Ok(false),
         }
-        Ok(true)
+    }
+
+    fn write_range(&mut self, offset: usize, input: &[u8]) -> Result<(), MemoryError> {
+        let end = offset.checked_add(input.len()).ok_or(MemoryError::AddressOverflow)?;
+        if end > PAGE_SIZE {
+            return Err(MemoryError::InvalidInput);
+        }
+        self.ensure_resident()?;
+        let GuestBackingStorage::Resident(bytes) = &mut self.storage else {
+            return Err(MemoryError::CompressionFailure);
+        };
+        bytes[offset..end].copy_from_slice(input);
+        Ok(())
+    }
+
+    fn read_range(&mut self, offset: usize, output: &mut [u8]) -> Result<(), MemoryError> {
+        let end = offset.checked_add(output.len()).ok_or(MemoryError::AddressOverflow)?;
+        if end > PAGE_SIZE {
+            return Err(MemoryError::InvalidInput);
+        }
+        self.ensure_resident()?;
+        let GuestBackingStorage::Resident(bytes) = &self.storage else {
+            return Err(MemoryError::CompressionFailure);
+        };
+        output.copy_from_slice(&bytes[offset..end]);
+        Ok(())
+    }
+
+    fn fill_range(&mut self, offset: usize, length: usize, value: u8) -> Result<(), MemoryError> {
+        let end = offset.checked_add(length).ok_or(MemoryError::AddressOverflow)?;
+        if end > PAGE_SIZE {
+            return Err(MemoryError::InvalidInput);
+        }
+        self.ensure_resident()?;
+        let GuestBackingStorage::Resident(bytes) = &mut self.storage else {
+            return Err(MemoryError::CompressionFailure);
+        };
+        bytes[offset..end].fill(value);
+        Ok(())
+    }
+
+    fn fill(&mut self, value: u8) -> Result<(), MemoryError> {
+        self.fill_range(0, PAGE_SIZE, value)
+    }
+
+    fn read_all(&mut self, output: &mut [u8; PAGE_SIZE]) -> Result<(), MemoryError> {
+        self.read_range(0, output)
     }
 }
 
@@ -162,29 +208,6 @@ fn allocate_page_box(
 
 fn map_compression_error(_error: PageCompressionError) -> MemoryError {
     MemoryError::CompressionFailure
-}
-
-impl std::ops::Deref for GuestBackingPage {
-    type Target = [u8; PAGE_SIZE];
-    fn deref(&self) -> &Self::Target {
-        match &self.storage {
-            GuestBackingStorage::Resident(bytes) => bytes,
-            GuestBackingStorage::Compressed(_) => {
-                panic!("compressed guest page must be restored before access")
-            }
-        }
-    }
-}
-
-impl std::ops::DerefMut for GuestBackingPage {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match &mut self.storage {
-            GuestBackingStorage::Resident(bytes) => bytes,
-            GuestBackingStorage::Compressed(_) => {
-                panic!("compressed guest page must be restored before access")
-            }
-        }
-    }
 }
 
 fn map_pool_error(error: GuestMemoryPoolError) -> MemoryError {
