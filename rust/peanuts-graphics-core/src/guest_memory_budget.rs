@@ -6,7 +6,9 @@
 //! guest backing commitment; it is not an eager allocation or RAM reservation.
 
 pub const GUEST_MEMORY_PAGE_SIZE: u64 = 4096;
-pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// Minimum aggregate budget: 64 MiB for native GPU backing plus enough CPU-side
+/// capacity for the Application, Applet and System pools in 4 GiB mode.
+pub const MINIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 pub const MINIMUM_HOST_HEADROOM_BYTES: u64 = 768 * 1024 * 1024;
 pub const MAXIMUM_GUEST_MEMORY_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
@@ -184,6 +186,37 @@ mod tests {
         assert_eq!(plan.status, 0);
         assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
         assert_eq!(plan.guest_memory_budget_bytes % GUEST_MEMORY_PAGE_SIZE, 0);
+    }
+
+    #[test]
+    fn minimum_aggregate_budget_keeps_cpu_pools_and_gpu_share_viable() {
+        let host_reserve = 2 * 1024 * 1024 * 1024;
+        let plan = calculate_guest_memory_budget(sample(
+            8 * 1024 * 1024 * 1024,
+            host_reserve + MINIMUM_GUEST_MEMORY_BUDGET_BYTES,
+            0,
+        ));
+        assert_eq!(plan.status, GuestMemoryBudgetStatus::Ready.code());
+        assert_eq!(plan.guest_memory_budget_bytes, MINIMUM_GUEST_MEMORY_BUDGET_BYTES);
+
+        let (cpu, gpu) = split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
+        assert_eq!(gpu, 64 * 1024 * 1024);
+        let pools = crate::guest_memory_pools::GuestMemoryPoolPlan::calculate(
+            cpu,
+            crate::guest_memory_pools::APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        assert!(pools.application_gameplay_bytes
+            >= crate::guest_memory_pools::MINIMUM_APPLICATION_GAMEPLAY_BYTES);
+
+        let below_minimum = calculate_guest_memory_budget(sample(
+            8 * 1024 * 1024 * 1024,
+            host_reserve + MINIMUM_GUEST_MEMORY_BUDGET_BYTES - GUEST_MEMORY_PAGE_SIZE,
+            0,
+        ));
+        assert_eq!(
+            below_minimum.status,
+            GuestMemoryBudgetStatus::InsufficientAvailableMemory.code(),
+        );
     }
 
     #[test]
