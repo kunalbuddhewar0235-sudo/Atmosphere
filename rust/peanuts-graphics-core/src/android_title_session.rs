@@ -977,10 +977,11 @@ pub unsafe fn peanuts_title_session_trim_cached_guest_memory(
     }
 }
 
-/// Adaptive title creation for NSP/PFS0 and XCI. The same Rust-computed plan
-/// is passed directly to process-owned GuestMemory creation. A rejected plan
-/// closes the transferred descriptor before package parsing or memory creation.
 /// Adaptive authenticated package creation for NSP/PFS0 and XCI.
+///
+/// The same Rust-computed memory plan is passed to process-owned GuestMemory
+/// creation. A rejected plan closes the transferred descriptor before package
+/// parsing or memory allocation.
 ///
 /// # Safety
 /// The descriptor is transferred and closed on all return paths. Key pointers
@@ -1017,6 +1018,12 @@ pub unsafe fn peanuts_title_session_create_from_package_owned_fd_with_memory_sam
     }
 }
 
+/// Compatibility alias. This historical function name now accepts NSP/PFS0
+/// and XCI packages through the auto-detecting owned-FD package loader.
+///
+/// # Safety
+/// The descriptor is transferred and closed on all return paths. Key pointers
+/// and output pointers must reference the declared readable and writable ranges.
 pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     owned_fd: i32,
     prod_keys: *const u8,

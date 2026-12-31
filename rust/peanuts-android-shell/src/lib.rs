@@ -2052,6 +2052,11 @@ pub fn android_main(app: AndroidApp) {
                         }
                     }
                 } else {
+                    let mut backend = AndroidTitleSessionDrawBackend;
+                    // Retire the previous submission before advancing guest
+                    // CPU state; CPU writes must not race with outstanding GPU
+                    // reads from the prior frame.
+                    log_retire_outcome(retire_active_frame(active, &mut backend));
                     if let Some(session_handle) = active_title_session_handle() {
                         let mut step = PeanutsTitleSessionStepReport::default();
                         let status = unsafe {
@@ -2067,9 +2072,7 @@ pub fn android_main(app: AndroidApp) {
                             );
                         }
                     }
-                    let mut backend = AndroidTitleSessionDrawBackend;
-                    log_retire_outcome(retire_active_frame(active, &mut backend));
-                reconcile_guest_gpu_cache_session(active, active_title_session_handle());
+                    reconcile_guest_gpu_cache_session(active, active_title_session_handle());
                 let graphics_limits = active._gpu.graphics_device_limits();
                 let mut need_recreate = false;
                 let mut live_stage_failed = false;
