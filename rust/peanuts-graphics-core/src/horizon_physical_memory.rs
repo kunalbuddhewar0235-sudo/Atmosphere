@@ -623,6 +623,14 @@ pub(crate) struct PhysicalPageLease {
 }
 
 impl PhysicalPageLease {
+    pub(crate) fn from_shared_allocation(
+        memory: &SharedHorizonPhysicalMemory,
+        allocation: PhysicalPageAllocation,
+        process_id: u64,
+    ) -> Self {
+        Self { memory: memory.clone(), allocation, process_id }
+    }
+
     pub(crate) fn try_allocate(
         memory: &SharedHorizonPhysicalMemory,
         process_id: u64,
@@ -631,7 +639,7 @@ impl PhysicalPageLease {
     ) -> Result<Self, PhysicalMemoryError> {
         let allocation = lock_shared_physical_memory(memory)
             .allocate(process_id, pool, page_count, 1)?;
-        Ok(Self { memory: memory.clone(), allocation, process_id })
+        Ok(Self::from_shared_allocation(memory, allocation, process_id))
     }
 
     pub(crate) fn allocation(&self) -> PhysicalPageAllocation { self.allocation }
