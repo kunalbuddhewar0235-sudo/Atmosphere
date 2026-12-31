@@ -1376,7 +1376,8 @@ pub fn validate_vertex_fragment_linkage(
     Ok(())
 }
 
-/// Instruction encoders for constructing verified GM20B graphics program fixtures in tests.
+/// Test-only encoders for constructing verified GM20B graphics program fixtures.
+#[cfg(test)]
 pub mod encode {
     use super::*;
 
