@@ -527,7 +527,7 @@ impl GuestMemory {
 
     /// Construct process memory with both the Android resident-backing quota
     /// and a separate Switch 1 guest-physical Application-pool allocator.
-    pub fn new_with_pools_and_horizon_memory(
+    pub(crate) fn new_with_pools_and_horizon_memory(
         budget_bytes: u64,
         memory_pools: GuestMemoryPools,
         horizon_physical_memory: SharedHorizonPhysicalMemory,
@@ -2044,6 +2044,48 @@ impl GuestMemory {
             .map(|page| page.used.iter().filter(|used| **used).count())
             .sum()
     }
+
+
+    /// Retain DeviceMapping references for committed physical pages in a
+    /// page-aligned guest range. Uncommitted sparse pages remain zero-backed.
+    pub(crate) fn retain_physical_range(
+        &self,
+        address: u64,
+        size: usize,
+        kind: PhysicalReferenceKind,
+    ) -> Result<Vec<PhysicalPageReferenceLease>, MemoryError> {
+        if size == 0 || address == 0
+            || address % PAGE_SIZE as u64 != 0
+            || size % PAGE_SIZE != 0
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let (&base, region) = self.regions.range(..=address).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let offset = usize::try_from(address - base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let end = offset.checked_add(size).ok_or(MemoryError::AddressOverflow)?;
+        if address < base || end > region.size {
+            return Err(MemoryError::MissingMapping);
+        }
+        let first_page = offset / PAGE_SIZE;
+        let page_count = size / PAGE_SIZE;
+        let last_page = first_page.checked_add(page_count)
+            .ok_or(MemoryError::AddressOverflow)?;
+        let slots = region.pages.get(first_page..last_page)
+            .ok_or(MemoryError::MissingMapping)?;
+        let mut retained = Vec::new();
+        retained.try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for slot in slots {
+            let page = slot.read().unwrap_or_else(|error| error.into_inner());
+            if let Some(physical) = page.as_ref().and_then(|backing| backing._physical.as_ref()) {
+                retained.push(physical.retain(kind).map_err(map_physical_error)?);
+            }
+        }
+        Ok(retained)
+    }
+
 
     /// Check execute permission without fetching or mutating guest bytes.
     pub fn validate_execute(&self, address: u64, length: usize) -> bool {
