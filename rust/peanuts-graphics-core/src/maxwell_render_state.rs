@@ -70,6 +70,14 @@ pub struct RawScissorState {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawTextureDescriptorPoolState {
+    pub address_upper: RawMethodValue,
+    pub address_lower: RawMethodValue,
+    pub maximum_index: RawMethodValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellRenderStateSnapshot {
     pub object_class: u16,
     pub reserved: u16,
@@ -78,6 +86,10 @@ pub struct MaxwellRenderStateSnapshot {
     pub viewport_clips: [RawViewportClipState; 16],
     pub window_clips: [RawWindowClipState; 8],
     pub scissors: [RawScissorState; 16],
+    /// B197 SET_TEX_SAMPLER_POOL_A/B/C (0x155c/0x1560/0x1564).
+    pub texture_sampler_pool: RawTextureDescriptorPoolState,
+    /// B197 SET_TEX_HEADER_POOL_A/B/C (0x1574/0x1578/0x157c).
+    pub texture_header_pool: RawTextureDescriptorPoolState,
     pub viewport_z_clip: RawMethodValue,
     pub viewport_pixel: RawMethodValue,
     pub viewport_scale_offset: RawMethodValue,
@@ -213,6 +225,20 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
             0x08 => &mut scissor.vertical,
             _ => return false,
         };
+        assign(field, value);
+        return true;
+    }
+
+    let pool_field = match method {
+        0x155c => Some(&mut state.texture_sampler_pool.address_upper),
+        0x1560 => Some(&mut state.texture_sampler_pool.address_lower),
+        0x1564 => Some(&mut state.texture_sampler_pool.maximum_index),
+        0x1574 => Some(&mut state.texture_header_pool.address_upper),
+        0x1578 => Some(&mut state.texture_header_pool.address_lower),
+        0x157c => Some(&mut state.texture_header_pool.maximum_index),
+        _ => None,
+    };
+    if let Some(field) = pool_field {
         assign(field, value);
         return true;
     }
@@ -392,9 +418,9 @@ pub fn abi_self_check() -> bool {
             == RawMethodValue { raw: 0x7fc0_1234, valid: 1 }
         && core::mem::size_of::<RawMethodValue>() == 8
         && core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets) == 4
-        && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 2660
-        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 21_280
-        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 21_288
+        && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 2708
+        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 21_664
+        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 21_672
 }
 
 #[cfg(test)]
@@ -453,6 +479,33 @@ mod tests {
         assert_eq!(snapshot.viewport_pixel.raw, 0x77);
         assert_eq!(snapshot.viewport_scale_offset.raw, 0x88);
         assert_eq!(snapshot.viewport_clip_control.raw, 0x99);
+    }
+
+
+    #[test]
+    fn captures_b197_texture_header_and_sampler_pool_registers() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        bind_class(&mut state, 3);
+        let writes = [
+            write(3, 0x155c, 0x12),
+            write(3, 0x1560, 0x3456_7890),
+            write(3, 0x1564, 0x000a_bcde),
+            write(3, 0x1574, 0x34),
+            write(3, 0x1578, 0x5678_9abc),
+            write(3, 0x157c, 0x002a_bcde),
+        ];
+        for item in writes {
+            assert_eq!(apply_one(&mut state, item).unwrap().recognized_render_writes, 1);
+        }
+        let snapshot = state.subchannels[3];
+        assert_eq!(snapshot.texture_sampler_pool.address_upper.raw, 0x12);
+        assert_eq!(snapshot.texture_sampler_pool.address_lower.raw, 0x3456_7890);
+        assert_eq!(snapshot.texture_sampler_pool.maximum_index.raw, 0x000a_bcde);
+        assert_eq!(snapshot.texture_header_pool.address_upper.raw, 0x34);
+        assert_eq!(snapshot.texture_header_pool.address_lower.raw, 0x5678_9abc);
+        assert_eq!(snapshot.texture_header_pool.maximum_index.raw, 0x002a_bcde);
+        assert_eq!(snapshot.texture_header_pool.address_upper.valid, 1);
+        assert_eq!(snapshot.texture_sampler_pool.maximum_index.valid, 1);
     }
 
     #[test]
@@ -615,12 +668,12 @@ mod tests {
         assert_eq!(core::mem::size_of::<RawViewportClipState>(), 32);
         assert_eq!(core::mem::size_of::<RawWindowClipState>(), 16);
         assert_eq!(core::mem::size_of::<RawScissorState>(), 24);
-        assert_eq!(core::mem::size_of::<MaxwellRenderStateSnapshot>(), 2660);
+        assert_eq!(core::mem::size_of::<MaxwellRenderStateSnapshot>(), 2708);
         assert_eq!(core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets), 4);
-        assert_eq!(core::mem::size_of::<MaxwellRenderStateCaptureState>(), 21288);
+        assert_eq!(core::mem::size_of::<MaxwellRenderStateCaptureState>(), 21672);
         assert_eq!(
             core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count),
-            21_280
+            21_664
         );
         assert!(abi_self_check());
     }

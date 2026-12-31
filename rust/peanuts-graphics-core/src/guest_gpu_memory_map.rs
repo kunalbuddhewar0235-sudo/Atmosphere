@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use crate::guest_memory::{GuestMemory, GuestMemoryRegionIdentity, MemoryError};
+use crate::horizon_physical_memory::PhysicalPageReferenceLease;
 use crate::parallel_runtime_contracts::ResourceAccess;
 use crate::tegra_gpu_address_space::{
     AddressSpaceStats, GpuAddressSpaceError, ResolvedGpuMapping, TegraGpuAddressSpace,
@@ -193,6 +194,7 @@ pub enum GuestGpuMemoryMapError {
     MemoryObjectNotFound,
     StaleMemoryObject,
     StaleMappingIdentity,
+    DeviceMappingBusy,
     AddressSpace(GpuAddressSpaceError),
     GuestMemory(MemoryError),
 }
@@ -217,9 +219,16 @@ struct GuestGpuMemoryObject {
 /// One GPU address space owned by one guest process. Numeric memory handles
 /// may be reused only after unregister, and every registration receives a
 /// monotonically increasing generation to reject stale mappings.
+struct GuestGpuDeviceMappingPins {
+    guest_mapping_id: u64,
+    physical_pages: Vec<PhysicalPageReferenceLease>,
+}
+
 pub struct GuestGpuMemoryMap {
     address_space: TegraGpuAddressSpace,
     objects: HashMap<u32, GuestGpuMemoryObject>,
+    /// DeviceMapping references and GuestMemory unmap guards per GPU VA.
+    mapping_pins: HashMap<u64, GuestGpuDeviceMappingPins>,
     next_generation: u64,
 }
 
@@ -234,6 +243,7 @@ impl GuestGpuMemoryMap {
         Self {
             address_space: TegraGpuAddressSpace::new(),
             objects: HashMap::new(),
+            mapping_pins: HashMap::new(),
             next_generation: 1,
         }
     }
@@ -421,8 +431,73 @@ impl GuestGpuMemoryMap {
         Ok(())
     }
 
-    pub fn unmap_buffer(&self, gpu_va: u64) -> Result<(), GuestGpuMemoryMapError> {
+
+    /// Production mapping path: retain the same committed guest physical pages
+    /// while the corresponding Tegra GPU VA mapping exists. New guest writes
+    /// still keep their backing through the normal GuestMemory owner lease.
+    pub fn map_buffer_at_with_memory(
+        &mut self,
+        guest_memory: &mut GuestMemory,
+        identity: GuestGpuMemoryObjectIdentity,
+        buffer_offset: u64,
+        mapping_size: u64,
+        gpu_va: u64,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        let (object_byte_len, object_cpu_base) = {
+            let object = self.checked_object(identity)?;
+            (object.info.byte_len, object.info.guest_cpu_base)
+        };
+        let end = buffer_offset.checked_add(mapping_size)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        if mapping_size == 0 || end > object_byte_len
+            || self.mapping_pins.contains_key(&gpu_va)
+        {
+            return Err(GuestGpuMemoryMapError::InvalidArgument);
+        }
+        self.mapping_pins.try_reserve(1)
+            .map_err(|_| GuestGpuMemoryMapError::MetadataAllocationFailure)?;
+        let guest_address = object_cpu_base
+            .checked_add(buffer_offset)
+            .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
+        let size = usize::try_from(mapping_size)
+            .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
+        let (guest_mapping_id, physical_pages) =
+            guest_memory.register_device_mapping(guest_address, size)?;
+        if let Err(error) = self.address_space.map_buffer_at(
+            identity.memory_handle,
+            buffer_offset,
+            mapping_size,
+            gpu_va,
+        ) {
+            let _ = guest_memory.release_device_mapping(guest_mapping_id);
+            drop(physical_pages);
+            return Err(error.into());
+        }
+        self.mapping_pins.insert(gpu_va, GuestGpuDeviceMappingPins {
+            guest_mapping_id,
+            physical_pages,
+        });
+        Ok(())
+    }
+
+    pub fn unmap_buffer(&mut self, gpu_va: u64) -> Result<(), GuestGpuMemoryMapError> {
+        if self.mapping_pins.contains_key(&gpu_va) {
+            return Err(GuestGpuMemoryMapError::DeviceMappingBusy);
+        }
         self.address_space.unmap_buffer(gpu_va)?;
+        Ok(())
+    }
+
+    pub fn unmap_buffer_with_memory(
+        &mut self,
+        guest_memory: &mut GuestMemory,
+        gpu_va: u64,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.unmap_buffer(gpu_va)?;
+        if let Some(pins) = self.mapping_pins.remove(&gpu_va) {
+            drop(pins.physical_pages);
+            guest_memory.release_device_mapping(pins.guest_mapping_id)?;
+        }
         Ok(())
     }
 
@@ -642,7 +717,25 @@ impl GuestGpuMemoryMap {
 
     /// Drop all GPU-VA metadata at process teardown. Vulkan buffers already
     /// produced from snapshots retain their independent fence-governed leases.
+    /// Retire every guest-backed NVGPU mapping before destroying the process
+    /// address space. This releases physical page pins before GuestMemory's
+    /// unmap guards, preserving the same order as an explicit NVGPU unmap.
+    pub fn clear_with_memory(
+        &mut self,
+        guest_memory: &mut GuestMemory,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        while let Some(gpu_va) = self.mapping_pins.keys().next().copied() {
+            self.unmap_buffer_with_memory(guest_memory, gpu_va)?;
+        }
+        self.address_space.clear();
+        self.objects.clear();
+        Ok(())
+    }
+
+    /// Clear a map which has no registered GuestMemory-backed mappings.
+    /// Process teardown must use clear_with_memory() instead.
     pub fn clear(&mut self) {
+        debug_assert!(self.mapping_pins.is_empty());
         self.address_space.clear();
         self.objects.clear();
     }
@@ -657,6 +750,12 @@ pub const fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
+    use crate::guest_memory_pools::{
+        GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+    };
+    use crate::horizon_physical_memory::{
+        HorizonMemoryPool, HorizonPhysicalMemory, HorizonPoolRegion, PhysicalPageRange,
+    };
 
     fn guest_memory() -> GuestMemory {
         let mut memory = GuestMemory::new((PAGE_SIZE * 4) as u64).unwrap();
@@ -952,5 +1051,114 @@ mod tests {
         assert_eq!(resolved.memory_handle, u32::MAX);
         assert_eq!(output, [0xa5; 16]);
     }
+
+
+    fn guest_memory_with_horizon_pages() -> (GuestMemory, crate::horizon_physical_memory::SharedHorizonPhysicalMemory) {
+        let plan = GuestMemoryPoolPlan::calculate(
+            1024 * 1024 * 1024,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).expect("test host-backed pool plan");
+        let physical = HorizonPhysicalMemory::new(64, &[
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Application,
+                range: PhysicalPageRange { start_page: 0, page_count: 32 },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Applet,
+                range: PhysicalPageRange { start_page: 32, page_count: 16 },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::System,
+                range: PhysicalPageRange { start_page: 48, page_count: 16 },
+            },
+        ]).expect("test Horizon physical regions")
+            .into_shared().expect("test shared Horizon page manager");
+        let memory = GuestMemory::new_with_pools_and_horizon_memory(
+            plan.application_gameplay_bytes,
+            GuestMemoryPools::new(plan),
+            physical.clone(),
+            77,
+        ).expect("guest memory with physical pools");
+        (memory, physical)
+    }
+
+    #[test]
+    fn production_gpu_mapping_pins_committed_pfns_until_explicit_nvgpu_unmap() {
+        let (mut memory, physical) = guest_memory_with_horizon_pages();
+        memory.map(0x10000, PAGE_SIZE * 2, Permissions::READ_WRITE, None)
+            .expect("guest page range");
+        memory.write(0x10000, &[0x7b]).expect("commit first page");
+
+        let mut gpu_map = map();
+        let identity = gpu_map.register_guest_memory(
+            31,
+            0x10000,
+            (PAGE_SIZE * 2) as u64,
+            ResourceAccess::ReadWrite,
+            &memory,
+        ).expect("register GPU memory object");
+        gpu_map.reserve_gpu_va_at(0x4000_0000, 2, PAGE_SIZE as u32)
+            .expect("reserve guest GPU VA");
+        gpu_map.map_buffer_at_with_memory(
+            &mut memory,
+            identity,
+            0,
+            (PAGE_SIZE * 2) as u64,
+            0x4000_0000,
+        ).expect("map guest memory into GPU VA");
+
+        assert_eq!(memory.active_device_mapping_count(), 1);
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            1,
+        );
+        assert_eq!(memory.unmap(0x10000), Err(MemoryError::DeviceMappingBusy));
+
+        gpu_map.unmap_buffer_with_memory(&mut memory, 0x4000_0000)
+            .expect("NVGPU unmap retires page pins first");
+        assert_eq!(memory.active_device_mapping_count(), 0);
+        memory.unmap(0x10000).expect("guest unmap after NVGPU unmap");
+        memory.trim_cached_backing_pages();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+    }
+
+    #[test]
+    fn process_gpu_map_clear_releases_guest_mapping_guards_before_address_space_teardown() {
+        let (mut memory, physical) = guest_memory_with_horizon_pages();
+        memory.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .expect("guest page range");
+        memory.write(0x20000, &[0x41]).expect("commit guest page");
+
+        let mut gpu_map = map();
+        let identity = gpu_map.register_guest_memory(
+            32,
+            0x20000,
+            PAGE_SIZE as u64,
+            ResourceAccess::ReadWrite,
+            &memory,
+        ).expect("register GPU object");
+        gpu_map.reserve_gpu_va_at(0x4000_0000, 1, PAGE_SIZE as u32)
+            .expect("reserve GPU VA");
+        gpu_map.map_buffer_at_with_memory(
+            &mut memory, identity, 0, PAGE_SIZE as u64, 0x4000_0000,
+        ).expect("map GPU object");
+
+        gpu_map.clear_with_memory(&mut memory)
+            .expect("teardown clears GPU mappings with guest pins");
+        assert_eq!(memory.active_device_mapping_count(), 0);
+        memory.unmap(0x20000).expect("guest unmap after map clear");
+        memory.trim_cached_backing_pages();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+    }
+
 
 }

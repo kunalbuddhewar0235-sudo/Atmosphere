@@ -857,7 +857,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let mut memory = ProcessNvDrvMemoryApi::new(
-            &record.session,
+            &mut record.session,
             &mut record.gpu_memory_map,
             &mut record.maxwell_command_processor,
         );
@@ -876,7 +876,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let mut memory = ProcessNvDrvMemoryApi::new(
-            &record.session,
+            &mut record.session,
             &mut record.gpu_memory_map,
             &mut record.maxwell_command_processor,
         );
@@ -894,7 +894,7 @@ impl GuestProcessSessionCoordinator {
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
         let mut memory = ProcessNvDrvMemoryApi::new(
-            &record.session,
+            &mut record.session,
             &mut record.gpu_memory_map,
             &mut record.maxwell_command_processor,
         );
@@ -1184,9 +1184,15 @@ impl GuestProcessSessionCoordinator {
         gpu_va: u64,
     ) -> Result<(), GuestProcessCoordinatorError> {
         let slot = self.process_slot_for_token(token)?;
-        let record = self.processes[slot].as_ref()
+        let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        record.gpu_memory_map.map_buffer_at(identity, buffer_offset, mapping_size, gpu_va)?;
+        let memory = record.session.address_space_mut()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        record.gpu_memory_map.map_buffer_at_with_memory(
+            memory, identity, buffer_offset, mapping_size, gpu_va,
+        )?;
         Ok(())
     }
 
@@ -1196,9 +1202,13 @@ impl GuestProcessSessionCoordinator {
         gpu_va: u64,
     ) -> Result<(), GuestProcessCoordinatorError> {
         let slot = self.process_slot_for_token(token)?;
-        let record = self.processes[slot].as_ref()
+        let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        record.gpu_memory_map.unmap_buffer(gpu_va)?;
+        let memory = record.session.address_space_mut()
+            .ok_or(GuestProcessCoordinatorError::Process(
+                GuestProcessError::AddressSpaceNotOwned,
+            ))?;
+        record.gpu_memory_map.unmap_buffer_with_memory(memory, gpu_va)?;
         Ok(())
     }
 
@@ -1859,7 +1869,7 @@ impl GuestProcessSessionCoordinator {
             // release can be retried without dangling GPU references.
             {
                 let mut memory = ProcessNvDrvMemoryApi::new(
-                    &record.session,
+                    &mut record.session,
                     &mut record.gpu_memory_map,
                     &mut record.maxwell_command_processor,
                 );
@@ -1876,7 +1886,11 @@ impl GuestProcessSessionCoordinator {
             // leases and are retired by their own owner.
             record.maxwell_shader_contexts.clear();
             record.maxwell_command_processor.clear();
-            record.gpu_memory_map.clear();
+            let memory = record.session.address_space_mut()
+                .ok_or(GuestProcessCoordinatorError::Process(
+                    GuestProcessError::AddressSpaceNotOwned,
+                ))?;
+            record.gpu_memory_map.clear_with_memory(memory)?;
             // Remove process-owned SM registrations and close their server-port
             // handles before destroying the owner address space.
             record.ipc_runtime.release_process_services(&mut record.session);

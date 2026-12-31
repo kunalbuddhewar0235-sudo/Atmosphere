@@ -8,6 +8,10 @@ use std::ptr::NonNull;
 use std::sync::RwLock;
 use crate::fallible_shared::FallibleShared;
 use crate::guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation};
+use crate::horizon_physical_memory::{
+    HorizonMemoryPool, PhysicalMemoryError, PhysicalPageLease, PhysicalPageReferenceLease,
+    PhysicalReferenceKind, SharedHorizonPhysicalMemory,
+};
 
 pub const PAGE_SIZE: usize = 4096;
 
@@ -15,11 +19,16 @@ pub const PAGE_SIZE: usize = 4096;
 struct GuestBackingPage {
     bytes: Box<[u8; PAGE_SIZE]>,
     _reservation: Option<PoolReservation>,
+    _physical: Option<PhysicalPageLease>,
 }
 
 impl GuestBackingPage {
-    fn new(bytes: Box<[u8; PAGE_SIZE]>, reservation: Option<PoolReservation>) -> Self {
-        Self { bytes, _reservation: reservation }
+    fn new(
+        bytes: Box<[u8; PAGE_SIZE]>,
+        reservation: Option<PoolReservation>,
+        physical: Option<PhysicalPageLease>,
+    ) -> Self {
+        Self { bytes, _reservation: reservation, _physical: physical }
     }
 }
 
@@ -30,6 +39,13 @@ impl std::ops::Deref for GuestBackingPage {
 
 impl std::ops::DerefMut for GuestBackingPage {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.bytes }
+}
+
+fn map_physical_error(error: PhysicalMemoryError) -> MemoryError {
+    match error {
+        PhysicalMemoryError::AllocationFailure => MemoryError::AllocationFailure,
+        other => MemoryError::PhysicalMemory(other),
+    }
 }
 
 fn map_pool_error(error: GuestMemoryPoolError) -> MemoryError {
@@ -197,6 +213,9 @@ pub enum MemoryError {
     UnalignedProtection,
     PermissionLocked,
     InvalidMemoryAttribute,
+    PhysicalMemory(PhysicalMemoryError),
+    DeviceMappingBusy,
+    StaleDeviceMapping,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +241,14 @@ struct ThreadLocalPage {
 pub struct GuestMemoryRegionIdentity {
     pub base: u64,
     pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuestDeviceMappingRecord {
+    id: u64,
+    region: GuestMemoryRegionIdentity,
+    start: u64,
+    end: u64,
 }
 
 #[derive(Debug)]
@@ -364,6 +391,12 @@ pub struct GuestMemory {
     /// Optional fixed 4 GiB-mode pool ledger. Production title runtimes always
     /// use this constructor; unpooled construction remains for isolated tests.
     memory_pools: Option<GuestMemoryPools>,
+    /// Optional Horizon PFN owner for committed Application pages.
+    horizon_physical_memory: Option<SharedHorizonPhysicalMemory>,
+    horizon_process_id: u64,
+    horizon_pool: HorizonMemoryPool,
+    device_mappings: Vec<GuestDeviceMappingRecord>,
+    next_device_mapping_id: u64,
 }
 
 
@@ -394,7 +427,7 @@ fn try_clone_backing_page_with(
     // SAFETY: pointer has the correct layout and source is a valid 4 KiB page.
     unsafe {
         std::ptr::copy_nonoverlapping(source.as_ptr(), pointer.as_ptr().cast::<u8>(), PAGE_SIZE);
-        Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation))
+        Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation, None))
     }
 }
 
@@ -403,7 +436,17 @@ fn try_clone_backing_page(source: &GuestBackingPage) -> Result<GuestBackingPage,
         .map(PoolReservation::try_clone)
         .transpose()
         .map_err(map_pool_error)?;
-    try_clone_backing_page_with(source, reservation, |layout| unsafe { alloc(layout) })
+    let physical = source._physical.as_ref()
+        .map(PhysicalPageLease::try_clone)
+        .transpose()
+        .map_err(map_physical_error)?;
+    let layout = Layout::new::<[u8; PAGE_SIZE]>();
+    let pointer = NonNull::new(unsafe { alloc(layout) }.cast::<[u8; PAGE_SIZE]>())
+        .ok_or(MemoryError::AllocationFailure)?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(source.as_ptr(), pointer.as_ptr().cast::<u8>(), PAGE_SIZE);
+        Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation, physical))
+    }
 }
 
 fn try_copy_page_bytes(source: &[u8; PAGE_SIZE]) -> Result<GuestBackingPage, MemoryError> {
@@ -418,6 +461,9 @@ impl GuestMemory {
     /// capacity before publication. Metadata OOM returns AllocationFailure;
     /// no partially usable snapshot is published.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
+        if !self.device_mappings.is_empty() {
+            return Err(MemoryError::DeviceMappingBusy);
+        }
         let total_page_slots = self.regions.values().try_fold(0usize, |total, region| {
             total.checked_add(region.pages.len()).ok_or(MemoryError::AllocationFailure)
         })?;
@@ -484,11 +530,56 @@ impl GuestMemory {
             thread_local_pages,
             cached_backing_pages,
             memory_pools: self.memory_pools.clone(),
+            horizon_physical_memory: self.horizon_physical_memory.clone(),
+            horizon_process_id: self.horizon_process_id,
+            horizon_pool: self.horizon_pool,
+            device_mappings: Vec::new(),
+            next_device_mapping_id: 1,
         })
     }
 
     pub fn new(budget_bytes: u64) -> Result<Self, MemoryError> {
         Self::new_inner(budget_bytes, None)
+    }
+
+    /// Construct process memory with both the Android resident-backing quota
+    /// and a separate Switch 1 guest-physical Application-pool allocator.
+    pub(crate) fn new_with_pools_and_horizon_memory(
+        budget_bytes: u64,
+        memory_pools: GuestMemoryPools,
+        horizon_physical_memory: SharedHorizonPhysicalMemory,
+        process_id: u64,
+    ) -> Result<Self, MemoryError> {
+        if process_id == 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let mut memory = Self::new_with_pools(budget_bytes, memory_pools)?;
+        {
+            let mut physical = horizon_physical_memory.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for pool in [
+                HorizonMemoryPool::Application,
+                HorizonMemoryPool::Applet,
+                HorizonMemoryPool::System,
+            ] {
+                let maximum_pages = physical.pool_stats(pool).total_pages;
+                if maximum_pages == 0 {
+                    if pool == HorizonMemoryPool::Application {
+                        return Err(MemoryError::PhysicalMemory(PhysicalMemoryError::InvalidLayout));
+                    }
+                    continue;
+                }
+                physical.set_process_limit(crate::horizon_physical_memory::ProcessPoolLimit {
+                    process_id,
+                    pool,
+                    maximum_pages,
+                }).map_err(map_physical_error)?;
+            }
+        }
+        memory.horizon_physical_memory = Some(horizon_physical_memory);
+        memory.horizon_process_id = process_id;
+        memory.horizon_pool = HorizonMemoryPool::Application;
+        Ok(memory)
     }
 
     /// Construct title memory with every committed page charged to the
@@ -522,6 +613,11 @@ impl GuestMemory {
             thread_local_pages: Vec::new(),
             cached_backing_pages: Vec::new(),
             memory_pools,
+            horizon_physical_memory: None,
+            horizon_process_id: 0,
+            horizon_pool: HorizonMemoryPool::Application,
+            device_mappings: Vec::new(),
+            next_device_mapping_id: 1,
         })
     }
 
@@ -605,7 +701,20 @@ impl GuestMemory {
             .map(|pools| pools.reserve_application_page(PAGE_SIZE as u64))
             .transpose()
             .map_err(map_pool_error)?;
-        Self::zero_page_with_reservation(|layout| unsafe { alloc(layout) }, reservation)
+        let physical = self.horizon_physical_memory.as_ref()
+            .map(|memory| PhysicalPageLease::try_allocate(
+                memory,
+                self.horizon_process_id,
+                self.horizon_pool,
+                1,
+            ))
+            .transpose()
+            .map_err(map_physical_error)?;
+        Self::zero_page_with_allocations(
+            |layout| unsafe { alloc(layout) },
+            reservation,
+            physical,
+        )
     }
 
     fn release_backing_page(&mut self, mut page: GuestBackingPage) {
@@ -628,6 +737,14 @@ impl GuestMemory {
         allocate: impl FnOnce(Layout) -> *mut u8,
         reservation: Option<PoolReservation>,
     ) -> Result<GuestBackingPage, MemoryError> {
+        Self::zero_page_with_allocations(allocate, reservation, None)
+    }
+
+    fn zero_page_with_allocations(
+        allocate: impl FnOnce(Layout) -> *mut u8,
+        reservation: Option<PoolReservation>,
+        physical: Option<PhysicalPageLease>,
+    ) -> Result<GuestBackingPage, MemoryError> {
         let layout = Layout::new::<[u8; PAGE_SIZE]>();
         let pointer = NonNull::new(allocate(layout).cast::<[u8; PAGE_SIZE]>())
             .ok_or(MemoryError::AllocationFailure)?;
@@ -635,7 +752,7 @@ impl GuestMemory {
         // Writing the array initializes every byte before Box owns the allocation.
         unsafe {
             pointer.as_ptr().write([0; PAGE_SIZE]);
-            Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation))
+            Ok(GuestBackingPage::new(Box::from_raw(pointer.as_ptr()), reservation, physical))
         }
     }
 
@@ -730,7 +847,10 @@ impl GuestMemory {
                                 if let Some(staged_page) = slot.write()
                                     .unwrap_or_else(|error| error.into_inner()).take()
                                 {
-                                    self.release_backing_page(staged_page);
+                                    // A failed map has not committed its counters. Drop
+                                    // staged host/PFN backing rather than placing it
+                                    // in the resident recycle cache without accounting.
+                                    drop(staged_page);
                                 }
                             }
                         }
@@ -1487,8 +1607,19 @@ impl GuestMemory {
     }
 
     pub fn unmap(&mut self, base: u64) -> Result<(), MemoryError> {
-        if self.regions.get(&base).is_some_and(|region| region.thread_local_page) {
+        let current_region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+        if current_region.thread_local_page {
             return Err(MemoryError::PermissionLocked);
+        }
+        let region_end = current_region.end;
+        let region_generation = current_region.mapping_generation;
+        if self.device_mappings.iter().any(|mapping| {
+            mapping.region.base == base
+                && mapping.region.generation == region_generation
+                && mapping.start < region_end
+                && base < mapping.end
+        }) {
+            return Err(MemoryError::DeviceMappingBusy);
         }
         let region = self.regions.remove(&base).ok_or(MemoryError::MissingMapping)?;
         self.mapped_bytes = self.mapped_bytes.saturating_sub(region.end - base);
@@ -1968,6 +2099,95 @@ impl GuestMemory {
             .map(|page| page.used.iter().filter(|used| **used).count())
             .sum()
     }
+
+
+
+    /// Register a guest CPU range that is currently exported into the Tegra
+    /// device address space. Unmap is blocked until the matching GPU mapping
+    /// is retired. The returned physical-page pins cover pages already committed.
+    pub(crate) fn register_device_mapping(
+        &mut self,
+        address: u64,
+        size: usize,
+    ) -> Result<(u64, Vec<PhysicalPageReferenceLease>), MemoryError> {
+        if size == 0 || address == 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let identity = self.mapped_region_identity(address, size)?;
+        let end = address.checked_add(size as u64).ok_or(MemoryError::AddressOverflow)?;
+        if self.next_device_mapping_id == 0 {
+            return Err(MemoryError::StaleDeviceMapping);
+        }
+        self.device_mappings.try_reserve(1)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let pins = self.retain_physical_range(
+            address,
+            size,
+            PhysicalReferenceKind::DeviceMapping,
+        )?;
+        let id = self.next_device_mapping_id;
+        self.next_device_mapping_id = id.checked_add(1).unwrap_or(0);
+        self.device_mappings.push(GuestDeviceMappingRecord {
+            id,
+            region: identity,
+            start: address,
+            end,
+        });
+        Ok((id, pins))
+    }
+
+    pub(crate) fn release_device_mapping(&mut self, id: u64) -> Result<(), MemoryError> {
+        let index = self.device_mappings.iter().position(|mapping| mapping.id == id)
+            .ok_or(MemoryError::StaleDeviceMapping)?;
+        self.device_mappings.remove(index);
+        Ok(())
+    }
+
+    pub(crate) fn active_device_mapping_count(&self) -> usize {
+        self.device_mappings.len()
+    }
+
+    /// Retain DeviceMapping references for committed physical pages in a
+    /// page-aligned guest range. Uncommitted sparse pages remain zero-backed.
+    pub(crate) fn retain_physical_range(
+        &self,
+        address: u64,
+        size: usize,
+        kind: PhysicalReferenceKind,
+    ) -> Result<Vec<PhysicalPageReferenceLease>, MemoryError> {
+        if size == 0 || address == 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let (&base, region) = self.regions.range(..=address).next_back()
+            .ok_or(MemoryError::MissingMapping)?;
+        let offset = usize::try_from(address - base)
+            .map_err(|_| MemoryError::AddressOverflow)?;
+        let end = offset.checked_add(size).ok_or(MemoryError::AddressOverflow)?;
+        if address < base || end > region.size {
+            return Err(MemoryError::MissingMapping);
+        }
+        // NVGPU mappings can begin/end inside a guest page. Pin every backing
+        // page intersecting the byte interval, without widening the guest VA
+        // mapping guard itself.
+        let first_page = offset / PAGE_SIZE;
+        let last_page = end.checked_add(PAGE_SIZE - 1)
+            .ok_or(MemoryError::AddressOverflow)? / PAGE_SIZE;
+        let page_count = last_page.checked_sub(first_page)
+            .ok_or(MemoryError::AddressOverflow)?;
+        let slots = region.pages.get(first_page..last_page)
+            .ok_or(MemoryError::MissingMapping)?;
+        let mut retained = Vec::new();
+        retained.try_reserve_exact(page_count)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        for slot in slots {
+            let page = slot.read().unwrap_or_else(|error| error.into_inner());
+            if let Some(physical) = page.as_ref().and_then(|backing| backing._physical.as_ref()) {
+                retained.push(physical.retain(kind).map_err(map_physical_error)?);
+            }
+        }
+        Ok(retained)
+    }
+
 
     /// Check execute permission without fetching or mutating guest bytes.
     pub fn validate_execute(&self, address: u64, length: usize) -> bool {
@@ -3345,5 +3565,100 @@ mod fallible_ordered_map_tests {
             Err(MemoryError::OverlappingMapping),
         );
         assert_eq!(index.get(&0x1000), Some(&"original"));
+    }
+}
+
+#[cfg(test)]
+mod horizon_physical_memory_tests {
+    use super::*;
+    use crate::horizon_physical_memory::{
+        HorizonPoolRegion, PhysicalPageRange, HorizonPhysicalMemory,
+    };
+
+    fn test_physical_memory() -> SharedHorizonPhysicalMemory {
+        let physical = HorizonPhysicalMemory::new(16, &[
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Application,
+                range: PhysicalPageRange { start_page: 0, page_count: 8 },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Applet,
+                range: PhysicalPageRange { start_page: 8, page_count: 4 },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::System,
+                range: PhysicalPageRange { start_page: 12, page_count: 4 },
+            },
+        ]).expect("test physical pool map");
+        let shared = physical.into_shared().expect("test shared physical memory");
+        shared.lock().unwrap_or_else(|error| error.into_inner())
+            .set_process_limit(crate::horizon_physical_memory::ProcessPoolLimit {
+                process_id: 77,
+                pool: HorizonMemoryPool::Application,
+                maximum_pages: 8,
+            }).expect("test process page limit");
+        shared
+    }
+
+    #[test]
+    fn guest_memory_commits_application_pfns_lazily_and_returns_them_after_cache_trim() {
+        let physical = test_physical_memory();
+        let mut memory = GuestMemory::new(PAGE_SIZE as u64).expect("guest memory");
+        memory.horizon_physical_memory = Some(physical.clone());
+        memory.horizon_process_id = 77;
+        memory.map(0x10000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .expect("guest mapping");
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+        memory.write(0x10000, &[0xA5]).expect("commit guest page");
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            1,
+        );
+        memory.unmap(0x10000).expect("unmap guest range");
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            1,
+            "recycled backing retains its guest PFN until cache trim",
+        );
+        memory.trim_cached_backing_pages();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+    }
+
+    #[test]
+    fn device_mapping_pin_blocks_guest_unmap_until_mapping_is_released() {
+        let physical = test_physical_memory();
+        let mut memory = GuestMemory::new(PAGE_SIZE as u64).expect("guest memory");
+        memory.horizon_physical_memory = Some(physical.clone());
+        memory.horizon_process_id = 77;
+        memory.map(0x20000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .expect("guest mapping");
+        memory.write(0x20000, &[0x5A]).expect("commit guest page");
+
+        let (mapping_id, pins) = memory.register_device_mapping(0x20000, PAGE_SIZE)
+            .expect("register device mapping");
+        assert_eq!(pins.len(), 1);
+        assert_eq!(memory.active_device_mapping_count(), 1);
+        assert_eq!(memory.unmap(0x20000), Err(MemoryError::DeviceMappingBusy));
+
+        memory.release_device_mapping(mapping_id).expect("release device mapping");
+        drop(pins);
+        assert_eq!(memory.active_device_mapping_count(), 0);
+        memory.unmap(0x20000).expect("unmap after device retirement");
+        memory.trim_cached_backing_pages();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
     }
 }

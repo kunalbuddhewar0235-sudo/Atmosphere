@@ -1,0 +1,691 @@
+//! Horizon-style guest physical page ownership and reclamation.
+//!
+//! This models guest-visible physical pages independently of Android host
+//! residency. It does not eagerly back the configured 4 GiB address space.
+//! Page runs are logical guest-physical allocations; host backing is supplied
+//! lazily by the existing guest-memory/Vulkan backends.
+
+use crate::fallible_shared::FallibleShared;
+use std::sync::{Mutex, MutexGuard};
+
+pub(crate) type SharedHorizonPhysicalMemory = FallibleShared<Mutex<HorizonPhysicalMemory>>;
+
+pub const HORIZON_PAGE_SIZE: u64 = 0x1000;
+pub const SWITCH_1_GUEST_PHYSICAL_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT: u64 =
+    SWITCH_1_GUEST_PHYSICAL_MEMORY_BYTES / HORIZON_PAGE_SIZE;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum HorizonMemoryPool {
+    Application = 0,
+    Applet = 1,
+    System = 2,
+    SecureSystem = 3,
+    NonSecureSystem = 4,
+}
+
+const POOL_COUNT: usize = 5;
+
+impl HorizonMemoryPool {
+    const fn index(self) -> usize { self as usize }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhysicalPageRange {
+    pub start_page: u64,
+    pub page_count: u64,
+}
+
+impl PhysicalPageRange {
+    fn end_page(self) -> Option<u64> {
+        self.start_page.checked_add(self.page_count)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HorizonPoolRegion {
+    pub pool: HorizonMemoryPool,
+    pub range: PhysicalPageRange,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhysicalMemoryError {
+    InvalidLayout,
+    OverlappingRegions,
+    UnknownPool,
+    InvalidSize,
+    InvalidAlignment,
+    PoolExhausted,
+    ProcessLimitExceeded,
+    AllocationFailure,
+    StaleAllocation,
+    ReferenceUnderflow,
+    ReferenceOverflow,
+    InvalidState,
+    ArithmeticOverflow,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhysicalPageAllocation {
+    pub id: u64,
+    pub generation: u64,
+    pub pool: HorizonMemoryPool,
+    pub start_page: u64,
+    pub page_count: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhysicalReferenceKind {
+    CpuMapping,
+    DeviceMapping,
+    GpuSubmission,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HorizonPoolStats {
+    pub total_pages: u64,
+    pub free_pages: u64,
+    pub allocated_pages: u64,
+    pub live_allocations: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcessPoolLimit {
+    pub process_id: u64,
+    pub pool: HorizonMemoryPool,
+    pub maximum_pages: u64,
+}
+
+#[derive(Debug)]
+struct PoolLedger {
+    free_ranges: Vec<PhysicalPageRange>,
+    total_pages: u64,
+    allocated_pages: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AllocationRecord {
+    handle: PhysicalPageAllocation,
+    process_id: u64,
+    owner_live: bool,
+    cpu_refs: u32,
+    device_refs: u32,
+    gpu_refs: u32,
+}
+
+impl AllocationRecord {
+    fn reference_count(self) -> u64 {
+        u64::from(self.cpu_refs) + u64::from(self.device_refs) + u64::from(self.gpu_refs)
+    }
+}
+
+#[derive(Debug)]
+pub struct HorizonPhysicalMemory {
+    physical_page_count: u64,
+    pools: [PoolLedger; POOL_COUNT],
+    allocations: Vec<AllocationRecord>,
+    process_limits: Vec<ProcessPoolLimit>,
+    next_allocation_id: u64,
+    next_generation: u64,
+}
+
+impl HorizonPhysicalMemory {
+    /// Create the logical retail 4 GiB pool map used by the Android guest.
+    /// The ranges are emulator PFN indices, not host physical addresses.
+    /// Firmware-specific carveouts can instead be supplied with new().
+    pub fn switch1_retail_4gb_default() -> Result<Self, PhysicalMemoryError> {
+        const MIB_PAGES: u64 = 256;
+        const APPLICATION_PAGES: u64 = 3_285 * MIB_PAGES;
+        const APPLET_PAGES: u64 = 507 * MIB_PAGES;
+        let system_pages = SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT
+            .checked_sub(APPLICATION_PAGES)
+            .and_then(|remaining| remaining.checked_sub(APPLET_PAGES))
+            .ok_or(PhysicalMemoryError::InvalidLayout)?;
+        Self::new(SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT, &[
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Application,
+                range: PhysicalPageRange { start_page: 0, page_count: APPLICATION_PAGES },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Applet,
+                range: PhysicalPageRange {
+                    start_page: APPLICATION_PAGES,
+                    page_count: APPLET_PAGES,
+                },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::System,
+                range: PhysicalPageRange {
+                    start_page: APPLICATION_PAGES + APPLET_PAGES,
+                    page_count: system_pages,
+                },
+            },
+        ])
+    }
+
+    pub(crate) fn into_shared(self) -> Result<SharedHorizonPhysicalMemory, PhysicalMemoryError> {
+        FallibleShared::try_new(Mutex::new(self))
+            .map_err(|_| PhysicalMemoryError::AllocationFailure)
+    }
+
+    /// Build a physical-pool map from firmware/version-specific regions.
+    /// Regions must be page aligned, disjoint, and inside guest DRAM. Keeping
+    /// the system-family regions explicit avoids guessing kernel carveouts.
+    pub fn new(
+        physical_page_count: u64,
+        regions: &[HorizonPoolRegion],
+    ) -> Result<Self, PhysicalMemoryError> {
+        if physical_page_count == 0
+            || physical_page_count > SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT
+            || regions.is_empty()
+        {
+            return Err(PhysicalMemoryError::InvalidLayout);
+        }
+
+        let mut ordered = Vec::new();
+        ordered.try_reserve_exact(regions.len())
+            .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
+        ordered.extend_from_slice(regions);
+        ordered.sort_unstable_by_key(|region| region.range.start_page);
+
+        let mut pools = [
+            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
+            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
+            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
+            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
+            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
+        ];
+
+        let mut previous_end = 0u64;
+        for (index, region) in ordered.iter().enumerate() {
+            let range = region.range;
+            let end = range.end_page().ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
+            if range.page_count == 0 || end > physical_page_count {
+                return Err(PhysicalMemoryError::InvalidLayout);
+            }
+            if index != 0 && range.start_page < previous_end {
+                return Err(PhysicalMemoryError::OverlappingRegions);
+            }
+            previous_end = end;
+            let pool = &mut pools[region.pool.index()];
+            pool.free_ranges.try_reserve(1)
+                .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
+            pool.free_ranges.push(range);
+            pool.total_pages = pool.total_pages.checked_add(range.page_count)
+                .ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
+        }
+
+        Ok(Self {
+            physical_page_count,
+            pools,
+            allocations: Vec::new(),
+            process_limits: Vec::new(),
+            next_allocation_id: 1,
+            next_generation: 1,
+        })
+    }
+
+    pub fn physical_page_count(&self) -> u64 { self.physical_page_count }
+
+    /// Pages intentionally outside Application/Applet/System-family pools.
+    pub fn reserved_page_count(&self) -> u64 {
+        let pool_pages = self.pools.iter().fold(0u64, |total, pool| {
+            total.saturating_add(pool.total_pages)
+        });
+        self.physical_page_count.saturating_sub(pool_pages)
+    }
+
+    pub fn set_process_limit(
+        &mut self,
+        limit: ProcessPoolLimit,
+    ) -> Result<(), PhysicalMemoryError> {
+        if limit.process_id == 0 || limit.maximum_pages == 0 {
+            return Err(PhysicalMemoryError::InvalidSize);
+        }
+        if let Some(existing) = self.process_limits.iter_mut().find(|entry|
+            entry.process_id == limit.process_id && entry.pool == limit.pool
+        ) {
+            existing.maximum_pages = limit.maximum_pages;
+            return Ok(());
+        }
+        self.process_limits.try_reserve(1)
+            .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
+        self.process_limits.push(limit);
+        Ok(())
+    }
+
+    fn process_pages(&self, process_id: u64, pool: HorizonMemoryPool) -> u64 {
+        self.allocations.iter()
+            .filter(|record| record.process_id == process_id
+                && record.handle.pool == pool)
+            .fold(0u64, |total, record| total.saturating_add(record.handle.page_count))
+    }
+
+    pub fn allocate(
+        &mut self,
+        process_id: u64,
+        pool_kind: HorizonMemoryPool,
+        page_count: u64,
+        alignment_pages: u64,
+    ) -> Result<PhysicalPageAllocation, PhysicalMemoryError> {
+        if process_id == 0 || page_count == 0 {
+            return Err(PhysicalMemoryError::InvalidSize);
+        }
+        if alignment_pages == 0 || !alignment_pages.is_power_of_two() {
+            return Err(PhysicalMemoryError::InvalidAlignment);
+        }
+
+        if let Some(limit) = self.process_limits.iter().find(|entry|
+            entry.process_id == process_id && entry.pool == pool_kind
+        ) {
+            let next = self.process_pages(process_id, pool_kind)
+                .checked_add(page_count).ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
+            if next > limit.maximum_pages {
+                return Err(PhysicalMemoryError::ProcessLimitExceeded);
+            }
+        }
+
+        if self.next_allocation_id == 0 || self.next_generation == 0 {
+            return Err(PhysicalMemoryError::InvalidState);
+        }
+
+        // Reserve both ownership metadata and enough future free-range capacity
+        // before removing any pages. Releasing this allocation can then coalesce
+        // its range without an allocation in the retirement path.
+        self.allocations.try_reserve(1)
+            .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
+        let pool = &mut self.pools[pool_kind.index()];
+        pool.free_ranges.try_reserve(self.allocations.len() + 2)
+            .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
+
+        let mut chosen = None;
+        for (index, range) in pool.free_ranges.iter().copied().enumerate() {
+            let mask = alignment_pages - 1;
+            let aligned_start = range.start_page.checked_add(mask)
+                .ok_or(PhysicalMemoryError::ArithmeticOverflow)? & !mask;
+            let end = range.end_page().ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
+            let allocation_end = aligned_start.checked_add(page_count)
+                .ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
+            if allocation_end <= end {
+                chosen = Some((index, range, aligned_start, allocation_end, end));
+                break;
+            }
+        }
+        let (index, old, start, allocation_end, old_end) =
+            chosen.ok_or(PhysicalMemoryError::PoolExhausted)?;
+
+        let new_allocated_pages = pool.allocated_pages.checked_add(page_count)
+            .ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
+        let prefix = start - old.start_page;
+        let suffix = old_end - allocation_end;
+        match (prefix != 0, suffix != 0) {
+            (true, true) => {
+                pool.free_ranges[index] = PhysicalPageRange {
+                    start_page: old.start_page,
+                    page_count: prefix,
+                };
+                pool.free_ranges.insert(index + 1, PhysicalPageRange {
+                    start_page: allocation_end,
+                    page_count: suffix,
+                });
+            }
+            (true, false) => {
+                pool.free_ranges[index].page_count = prefix;
+            }
+            (false, true) => {
+                pool.free_ranges[index] = PhysicalPageRange {
+                    start_page: allocation_end,
+                    page_count: suffix,
+                };
+            }
+            (false, false) => { pool.free_ranges.remove(index); }
+        }
+
+        let handle = PhysicalPageAllocation {
+            id: self.next_allocation_id,
+            generation: self.next_generation,
+            pool: pool_kind,
+            start_page: start,
+            page_count,
+        };
+        self.next_allocation_id = self.next_allocation_id.checked_add(1).unwrap_or(0);
+        self.next_generation = self.next_generation.checked_add(1).unwrap_or(0);
+        pool.allocated_pages = new_allocated_pages;
+        self.allocations.push(AllocationRecord {
+            handle,
+            process_id,
+            owner_live: true,
+            cpu_refs: 0,
+            device_refs: 0,
+            gpu_refs: 0,
+        });
+        Ok(handle)
+    }
+
+    fn record_index(&self, handle: PhysicalPageAllocation) -> Result<usize, PhysicalMemoryError> {
+        self.allocations.iter().position(|record| record.handle == handle)
+            .ok_or(PhysicalMemoryError::StaleAllocation)
+    }
+
+    pub fn retain(
+        &mut self,
+        handle: PhysicalPageAllocation,
+        kind: PhysicalReferenceKind,
+    ) -> Result<(), PhysicalMemoryError> {
+        let index = self.record_index(handle)?;
+        let record = &mut self.allocations[index];
+        let refs = match kind {
+            PhysicalReferenceKind::CpuMapping => &mut record.cpu_refs,
+            PhysicalReferenceKind::DeviceMapping => &mut record.device_refs,
+            PhysicalReferenceKind::GpuSubmission => &mut record.gpu_refs,
+        };
+        *refs = refs.checked_add(1).ok_or(PhysicalMemoryError::ReferenceOverflow)?;
+        Ok(())
+    }
+
+    pub fn release_reference(
+        &mut self,
+        handle: PhysicalPageAllocation,
+        kind: PhysicalReferenceKind,
+    ) -> Result<(), PhysicalMemoryError> {
+        let index = self.record_index(handle)?;
+        let refs = match kind {
+            PhysicalReferenceKind::CpuMapping => &mut self.allocations[index].cpu_refs,
+            PhysicalReferenceKind::DeviceMapping => &mut self.allocations[index].device_refs,
+            PhysicalReferenceKind::GpuSubmission => &mut self.allocations[index].gpu_refs,
+        };
+        *refs = refs.checked_sub(1).ok_or(PhysicalMemoryError::ReferenceUnderflow)?;
+        self.reclaim_if_unowned(index);
+        Ok(())
+    }
+
+    /// Drop the process's owning reference. CPU/device/GPU mappings keep the
+    /// physical run alive until each reference is explicitly retired.
+    pub fn release_owner(
+        &mut self,
+        handle: PhysicalPageAllocation,
+    ) -> Result<(), PhysicalMemoryError> {
+        let index = self.record_index(handle)?;
+        if !self.allocations[index].owner_live {
+            return Err(PhysicalMemoryError::InvalidState);
+        }
+        self.allocations[index].owner_live = false;
+        self.reclaim_if_unowned(index);
+        Ok(())
+    }
+
+    fn reclaim_if_unowned(&mut self, index: usize) {
+        if self.allocations[index].owner_live || self.allocations[index].reference_count() != 0 {
+            return;
+        }
+        let record = self.allocations.remove(index);
+        let pool = &mut self.pools[record.handle.pool.index()];
+        let range = PhysicalPageRange {
+            start_page: record.handle.start_page,
+            page_count: record.handle.page_count,
+        };
+        let insert_at = pool.free_ranges.partition_point(|free| free.start_page < range.start_page);
+        let mut merged = range;
+        if insert_at > 0 {
+            let previous = pool.free_ranges[insert_at - 1];
+            if previous.end_page() == Some(merged.start_page) {
+                merged.start_page = previous.start_page;
+                merged.page_count += previous.page_count;
+                pool.free_ranges.remove(insert_at - 1);
+            }
+        }
+        let next_index = pool.free_ranges.partition_point(|free| free.start_page < merged.start_page);
+        if next_index < pool.free_ranges.len()
+            && merged.end_page() == Some(pool.free_ranges[next_index].start_page)
+        {
+            merged.page_count += pool.free_ranges[next_index].page_count;
+            pool.free_ranges.remove(next_index);
+        }
+        pool.free_ranges.insert(next_index, merged);
+        pool.allocated_pages = pool.allocated_pages.saturating_sub(record.handle.page_count);
+    }
+
+    pub fn pool_stats(&self, pool_kind: HorizonMemoryPool) -> HorizonPoolStats {
+        let pool = &self.pools[pool_kind.index()];
+        HorizonPoolStats {
+            total_pages: pool.total_pages,
+            free_pages: pool.total_pages.saturating_sub(pool.allocated_pages),
+            allocated_pages: pool.allocated_pages,
+            live_allocations: self.allocations.iter()
+                .filter(|record| record.handle.pool == pool_kind).count(),
+        }
+    }
+
+    pub fn allocation_reference_count(
+        &self,
+        handle: PhysicalPageAllocation,
+    ) -> Result<u64, PhysicalMemoryError> {
+        let index = self.record_index(handle)?;
+        Ok(self.allocations[index].reference_count())
+    }
+}
+
+pub fn abi_self_check() -> bool {
+    HORIZON_PAGE_SIZE == 0x1000
+        && SWITCH_1_GUEST_PHYSICAL_MEMORY_BYTES == 4 * 1024 * 1024 * 1024
+        && SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT == 1_048_576
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manager() -> HorizonPhysicalMemory {
+        HorizonPhysicalMemory::new(1024, &[
+            HorizonPoolRegion { pool: HorizonMemoryPool::Application, range: PhysicalPageRange { start_page: 0, page_count: 700 } },
+            HorizonPoolRegion { pool: HorizonMemoryPool::Applet, range: PhysicalPageRange { start_page: 700, page_count: 100 } },
+            HorizonPoolRegion { pool: HorizonMemoryPool::System, range: PhysicalPageRange { start_page: 800, page_count: 224 } },
+        ]).expect("test setup must succeed")
+    }
+
+    #[test]
+    fn rejects_overlapping_or_out_of_range_physical_pool_regions() {
+        let overlap = [
+            HorizonPoolRegion { pool: HorizonMemoryPool::Application, range: PhysicalPageRange { start_page: 0, page_count: 700 } },
+            HorizonPoolRegion { pool: HorizonMemoryPool::Applet, range: PhysicalPageRange { start_page: 699, page_count: 100 } },
+        ];
+        assert_eq!(
+            HorizonPhysicalMemory::new(1024, &overlap).err(),
+            Some(PhysicalMemoryError::OverlappingRegions),
+        );
+    }
+
+    #[test]
+    fn pool_allocations_obey_process_limits_and_page_alignment() {
+        let mut memory = manager();
+        memory.set_process_limit(ProcessPoolLimit {
+            process_id: 7,
+            pool: HorizonMemoryPool::Application,
+            maximum_pages: 64,
+        }).expect("test setup must succeed");
+        let pages = memory.allocate(7, HorizonMemoryPool::Application, 16, 16).expect("test setup must succeed");
+        assert_eq!(pages.start_page % 16, 0);
+        assert_eq!(
+            memory.allocate(7, HorizonMemoryPool::Application, 49, 1),
+            Err(PhysicalMemoryError::ProcessLimitExceeded),
+        );
+    }
+
+    #[test]
+    fn device_and_gpu_references_prevent_early_page_reclamation() {
+        let mut memory = manager();
+        let pages = memory.allocate(7, HorizonMemoryPool::Application, 32, 1).expect("test setup must succeed");
+        memory.retain(pages, PhysicalReferenceKind::DeviceMapping).expect("test setup must succeed");
+        memory.retain(pages, PhysicalReferenceKind::GpuSubmission).expect("test setup must succeed");
+        memory.release_owner(pages).expect("test setup must succeed");
+        assert_eq!(memory.pool_stats(HorizonMemoryPool::Application).allocated_pages, 32);
+        memory.release_reference(pages, PhysicalReferenceKind::GpuSubmission).expect("test setup must succeed");
+        assert_eq!(memory.pool_stats(HorizonMemoryPool::Application).allocated_pages, 32);
+        memory.release_reference(pages, PhysicalReferenceKind::DeviceMapping).expect("test setup must succeed");
+        assert_eq!(memory.pool_stats(HorizonMemoryPool::Application).allocated_pages, 0);
+        assert_eq!(memory.pool_stats(HorizonMemoryPool::Application).free_pages, 700);
+    }
+
+    #[test]
+    fn released_adjacent_runs_coalesce_for_fragmentation_recovery() {
+        let mut memory = manager();
+        let a = memory.allocate(1, HorizonMemoryPool::Application, 100, 1).expect("test setup must succeed");
+        let b = memory.allocate(1, HorizonMemoryPool::Application, 100, 1).expect("test setup must succeed");
+        memory.release_owner(a).expect("test setup must succeed");
+        memory.release_owner(b).expect("test setup must succeed");
+        let combined = memory.allocate(2, HorizonMemoryPool::Application, 200, 1).expect("test setup must succeed");
+        assert_eq!(combined.start_page, 0);
+    }
+
+
+    #[test]
+    fn process_quota_remains_charged_until_gpu_references_retire() {
+        let mut memory = manager();
+        memory.set_process_limit(ProcessPoolLimit {
+            process_id: 11,
+            pool: HorizonMemoryPool::Application,
+            maximum_pages: 32,
+        }).expect("test process limit");
+        let pages = memory.allocate(11, HorizonMemoryPool::Application, 32, 1)
+            .expect("test physical allocation");
+        memory.retain(pages, PhysicalReferenceKind::GpuSubmission)
+            .expect("test GPU pin");
+        memory.release_owner(pages).expect("release process owner");
+        assert_eq!(
+            memory.allocate(11, HorizonMemoryPool::Application, 1, 1),
+            Err(PhysicalMemoryError::ProcessLimitExceeded),
+        );
+        memory.release_reference(pages, PhysicalReferenceKind::GpuSubmission)
+            .expect("retire GPU pin");
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+        assert_eq!(
+            memory.allocate(11, HorizonMemoryPool::Application, 32, 1)
+                .expect("quota becomes reusable").page_count,
+            32,
+        );
+    }
+
+    #[test]
+    fn retail_4gb_pool_map_uses_switch_application_applet_and_remaining_system_pools() {
+        const MIB: u64 = 1024 * 1024;
+        let memory = HorizonPhysicalMemory::switch1_retail_4gb_default()
+            .expect("retail pool layout");
+        assert_eq!(memory.physical_page_count(), SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT);
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::Application).total_pages * HORIZON_PAGE_SIZE,
+            3285 * MIB,
+        );
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::Applet).total_pages * HORIZON_PAGE_SIZE,
+            507 * MIB,
+        );
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::System).total_pages * HORIZON_PAGE_SIZE,
+            304 * MIB,
+        );
+        assert_eq!(memory.reserved_page_count(), 0);
+    }
+
+    #[test]
+    fn stale_handles_and_unbalanced_reference_releases_are_rejected() {
+        let mut memory = manager();
+        let pages = memory.allocate(1, HorizonMemoryPool::Application, 8, 1).expect("test setup must succeed");
+        assert_eq!(
+            memory.release_reference(pages, PhysicalReferenceKind::GpuSubmission),
+            Err(PhysicalMemoryError::ReferenceUnderflow),
+        );
+        memory.release_owner(pages).expect("test setup must succeed");
+        assert_eq!(
+            memory.release_owner(pages),
+            Err(PhysicalMemoryError::StaleAllocation),
+        );
+    }
+}
+
+
+fn lock_shared_physical_memory(
+    memory: &SharedHorizonPhysicalMemory,
+) -> MutexGuard<'_, HorizonPhysicalMemory> {
+    memory.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// RAII owner for one guest-physical page run. The logical frames return to
+/// their originating Horizon pool only when the last backing-page owner drops.
+#[derive(Debug)]
+pub(crate) struct PhysicalPageLease {
+    memory: SharedHorizonPhysicalMemory,
+    allocation: PhysicalPageAllocation,
+    process_id: u64,
+}
+
+impl PhysicalPageLease {
+    pub(crate) fn from_shared_allocation(
+        memory: &SharedHorizonPhysicalMemory,
+        allocation: PhysicalPageAllocation,
+        process_id: u64,
+    ) -> Self {
+        Self { memory: memory.clone(), allocation, process_id }
+    }
+
+    pub(crate) fn try_allocate(
+        memory: &SharedHorizonPhysicalMemory,
+        process_id: u64,
+        pool: HorizonMemoryPool,
+        page_count: u64,
+    ) -> Result<Self, PhysicalMemoryError> {
+        let allocation = lock_shared_physical_memory(memory)
+            .allocate(process_id, pool, page_count, 1)?;
+        Ok(Self::from_shared_allocation(memory, allocation, process_id))
+    }
+
+    pub(crate) fn allocation(&self) -> PhysicalPageAllocation { self.allocation }
+
+    /// Clone backing bytes into a distinct guest-physical run for an
+    /// independent GuestMemory snapshot; aliases keep the original lease.
+    pub(crate) fn try_clone(&self) -> Result<Self, PhysicalMemoryError> {
+        Self::try_allocate(
+            &self.memory,
+            self.process_id,
+            self.allocation.pool,
+            self.allocation.page_count,
+        )
+    }
+
+    pub(crate) fn retain(
+        &self,
+        kind: PhysicalReferenceKind,
+    ) -> Result<PhysicalPageReferenceLease, PhysicalMemoryError> {
+        lock_shared_physical_memory(&self.memory).retain(self.allocation, kind)?;
+        Ok(PhysicalPageReferenceLease {
+            memory: self.memory.clone(),
+            allocation: self.allocation,
+            kind,
+        })
+    }
+}
+
+impl Drop for PhysicalPageLease {
+    fn drop(&mut self) {
+        let _ = lock_shared_physical_memory(&self.memory).release_owner(self.allocation);
+    }
+}
+
+/// A mapping/submission reference which prevents physical-frame reclamation
+/// after the owning guest virtual mapping has been released.
+#[derive(Debug)]
+pub(crate) struct PhysicalPageReferenceLease {
+    memory: SharedHorizonPhysicalMemory,
+    allocation: PhysicalPageAllocation,
+    kind: PhysicalReferenceKind,
+}
+
+impl Drop for PhysicalPageReferenceLease {
+    fn drop(&mut self) {
+        let _ = lock_shared_physical_memory(&self.memory)
+            .release_reference(self.allocation, self.kind);
+    }
+}

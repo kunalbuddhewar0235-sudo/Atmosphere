@@ -951,6 +951,44 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         Ok(())
     }
 
+    /// Charge an externally-owned Vulkan allocation (for example a VkImage)
+    /// against the same aggregate GPU budget as NvMap/VkBuffer allocations.
+    /// The returned accounting ID is intentionally pinned: the owner must not
+    /// release it until the Vulkan object and all in-flight uses are retired.
+    pub fn charge_external_backing(
+        &self,
+        bytes: u64,
+    ) -> Result<u64, GpuMemoryError<B::Error>> {
+        if bytes == 0 {
+            return Err(GpuMemoryError::InvalidAllocation);
+        }
+        let accounting_id = self.vram.allocate_id();
+        if accounting_id == 0 {
+            return Err(GpuMemoryError::AccountingIdExhausted);
+        }
+        let status = self.vram.track(accounting_id, bytes, 0, true);
+        if status != crate::memory::STATUS_OK {
+            return Err(GpuMemoryError::VramAccounting(status));
+        }
+        Ok(accounting_id)
+    }
+
+    /// Release the budget charge after the external Vulkan allocation is
+    /// destroyed and no queue submission can still reference it.
+    pub fn release_external_backing(
+        &self,
+        accounting_id: u64,
+    ) -> Result<(), GpuMemoryError<B::Error>> {
+        if accounting_id == 0 {
+            return Err(GpuMemoryError::InvalidAllocation);
+        }
+        let status = self.vram.forget(accounting_id);
+        if status != crate::memory::STATUS_OK {
+            return Err(GpuMemoryError::VramAccounting(status));
+        }
+        Ok(())
+    }
+
     /// Update the aggregate GPU share from Android memory pressure. Keep the
     /// shared-block reserve inside that total and reduce only future live
     /// allocation admission. Existing resources and submission pins survive.
@@ -1236,6 +1274,29 @@ mod tests {
             kind: crate::parallel_runtime_contracts::GpuWorkKind::Dispatch,
             command_count: 1, resource_ids: ids,
         }
+    }
+
+
+    #[test]
+    fn external_vulkan_image_backing_shares_gpu_budget_and_releases_after_owner_drop() {
+        let manager = manager(TestBackend::default());
+        let charge = manager.charge_external_backing(0x2000)
+            .expect("external image backing charge");
+        assert_eq!(manager.stats().used_bytes, 0x2000);
+        assert_eq!(manager.stats().allocation_count, 0);
+        assert_eq!(
+            manager.charge_external_backing(16 * 1024 * 1024),
+            Err(GpuMemoryError::VramAccounting(
+                crate::memory::STATUS_HARD_CAP_EXCEEDED,
+            )),
+        );
+        manager.release_external_backing(charge)
+            .expect("external image backing release");
+        assert_eq!(manager.stats().used_bytes, 0);
+        assert_eq!(
+            manager.release_external_backing(charge),
+            Err(GpuMemoryError::VramAccounting(crate::memory::STATUS_NOT_FOUND)),
+        );
     }
 
     #[test]

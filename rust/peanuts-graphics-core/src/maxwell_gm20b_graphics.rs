@@ -84,6 +84,9 @@ const FFMA_CBUF_MASK: u64 = 0xff80_0000_0000_0000;
 const FFMA_F20_VALUE: u64 = 0x3280_0000_0000_0000;
 const FFMA_F20_MASK: u64 = 0xfe80_0000_0000_0000;
 
+const TLD_B_VALUE: u64 = 0xdd38_0000_0000_0000;
+const TLD_B_MASK: u64 = 0xff38_0000_0000_0000;
+
 const COND_AL: u8 = 0x0f;
 
 /// Classification of the unconditional EXIT terminator supported by the
@@ -448,6 +451,8 @@ pub enum Gm20bGraphicsOp {
         mode: Gm20bIpaMode,
         saturate: bool,
     },
+    /// B197 TLD.B.LZ: 2D texel fetch with a compile-time packed NVN handle.
+    TextureFetch2DLevelZero { dst: u8, coordinate_register: u8, texture_index: u32, sampler_index: u32 },
     /// Full 32-bit `MOV` / `MOV32I`.
     Mov { dst: u8, src: Gm20bOperand },
     /// `FADD` / `FADD32I` (RN rounding only).
@@ -733,6 +738,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
     let mut constant_buffers: HashMap<u8, Gm20bConstantBufferInfo> = HashMap::new();
     constant_buffers.try_reserve(usize::from(MAXWELL_CBUF_BANKS))
         .map_err(|_| Gm20bDecodeError::AllocationFailure)?;
+    let mut known_register_constants = [None; 255];
     let mut reads_frag_coord = false;
     let mut uses_ftz = false;
     let mut seen_instruction = false;
@@ -840,6 +846,9 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 mask[usize::from(c)] = true;
             }
             if dst != MAXWELL_RZ {
+                for index in 0..count {
+                    known_register_constants[usize::from(dst + index)] = None;
+                }
                 ops.push(Gm20bGraphicsOp::LoadVertexGeneric {
                     dst,
                     location,
@@ -983,6 +992,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
                         });
                     }
                     reads_frag_coord = true;
+                    known_register_constants[usize::from(dst)] = None;
                     ops.push(Gm20bGraphicsOp::LoadFragCoord {
                         dst,
                         component: first_component,
@@ -1051,6 +1061,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
                         });
                     }
                     entry.components[usize::from(first_component)] = true;
+                    known_register_constants[usize::from(dst)] = None;
                     ops.push(Gm20bGraphicsOp::InterpolateGeneric {
                         dst,
                         location,
@@ -1071,9 +1082,13 @@ pub fn decode_and_lower_gm20b_graphics_program(
                     detail: "mov_partial_lane_mask",
                 });
             }
+            let dst = (raw & 0xff) as u8;
+            let src = ((raw >> 20) & 0xff) as u8;
+            known_register_constants[usize::from(dst)] =
+                known_register_constants[usize::from(src)];
             ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
-                src: Gm20bOperand::Register(((raw >> 20) & 0xff) as u8),
+                dst,
+                src: Gm20bOperand::Register(src),
             });
             continue;
         }
@@ -1088,8 +1103,10 @@ pub fn decode_and_lower_gm20b_graphics_program(
             }
             let (index, byte_offset) = decode_cbuf_ref(raw);
             let word_offset = validate_cbuf(slot_index, index, byte_offset, &mut constant_buffers)?;
+            let dst = (raw & 0xff) as u8;
+            known_register_constants[usize::from(dst)] = None;
             ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
+                dst,
                 src: Gm20bOperand::ConstantBuffer { index, word_offset },
             });
             continue;
@@ -1106,9 +1123,12 @@ pub fn decode_and_lower_gm20b_graphics_program(
             let low = ((raw >> 20) & 0x7ffff) as u32;
             let high = ((raw >> 56) & 1) as u32;
             let signed = sign_extend_20(low | (high << 19));
+            let dst = (raw & 0xff) as u8;
+            let bits = signed as u32;
+            known_register_constants[usize::from(dst)] = Some(bits);
             ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
-                src: Gm20bOperand::FloatBits(signed as u32),
+                dst,
+                src: Gm20bOperand::FloatBits(bits),
             });
             continue;
         }
@@ -1121,9 +1141,56 @@ pub fn decode_and_lower_gm20b_graphics_program(
                     detail: "mov32i_partial_lane_mask",
                 });
             }
+            let dst = (raw & 0xff) as u8;
+            let bits = ((raw >> 20) & 0xffff_ffff) as u32;
+            known_register_constants[usize::from(dst)] = Some(bits);
             ops.push(Gm20bGraphicsOp::Mov {
-                dst: (raw & 0xff) as u8,
-                src: Gm20bOperand::FloatBits(((raw >> 20) & 0xffff_ffff) as u32),
+                dst,
+                src: Gm20bOperand::FloatBits(bits),
+            });
+            continue;
+        }
+
+
+        if (raw & TLD_B_MASK) == TLD_B_VALUE {
+            require_pt_predicate(slot_index, raw)?;
+            // GM107's instruction table names AOFFI at bit 35, MS at bit 50,
+            // CL at bit 54, NODEP at bit 49 and ARRAY at bit 28. TIC itself
+            // carries the actual texture dimension and layer count.
+            if bit(raw, 35) || bit(raw, 50) || bit(raw, 54) || bit(raw, 49) || bit(raw, 28) {
+                return Err(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "tld_b_requires_no_aoffi_ms_cl_nodep_array",
+                });
+            }
+            let dst = (raw & 0xff) as u8;
+            let coordinate_register = ((raw >> 8) & 0xff) as u8;
+            let handle_register = ((raw >> 20) & 0xff) as u8;
+            if usize::from(dst) + 4 > usize::from(MAXWELL_RZ)
+                || coordinate_register == MAXWELL_RZ
+                || usize::from(coordinate_register) + 1 >= usize::from(MAXWELL_RZ)
+                || handle_register == MAXWELL_RZ
+            {
+                return Err(Gm20bDecodeError::InvalidRegisterRange {
+                    slot_index,
+                    base: dst,
+                    count: 4,
+                });
+            }
+            let packed_handle = known_register_constants[usize::from(handle_register)]
+                .ok_or(Gm20bDecodeError::UnsupportedModifier {
+                    slot_index,
+                    detail: "tld_b_dynamic_bindless_handle",
+                })?;
+            let handle = crate::maxwell_texture_state::decode_nvn_texture_handle(packed_handle);
+            for index in 0..4 {
+                known_register_constants[usize::from(dst + index)] = None;
+            }
+            ops.push(Gm20bGraphicsOp::TextureFetch2DLevelZero {
+                dst,
+                coordinate_register,
+                texture_index: handle.texture_index,
+                sampler_index: handle.sampler_index,
             });
             continue;
         }
@@ -1153,6 +1220,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
             } else {
                 Gm20bOperand::FloatBits(decode_f20_bits(raw))
             };
+            known_register_constants[usize::from((raw & 0xff) as u8)] = None;
             ops.push(Gm20bGraphicsOp::FMul {
                 dst: (raw & 0xff) as u8,
                 a: Gm20bFloatSrc {
@@ -1239,6 +1307,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
                     Gm20bOperand::Register(((raw >> 39) & 0xff) as u8),
                 )
             };
+            known_register_constants[usize::from((raw & 0xff) as u8)] = None;
             ops.push(Gm20bGraphicsOp::FFma {
                 dst: (raw & 0xff) as u8,
                 a: Gm20bFloatSrc {
@@ -1291,6 +1360,7 @@ pub fn decode_and_lower_gm20b_graphics_program(
                 }
                 MaxwellSm53FAddSource2::Immediate32 { bits } => Gm20bOperand::FloatBits(bits),
             };
+            known_register_constants[usize::from(decoded.destination)] = None;
             ops.push(Gm20bGraphicsOp::FAdd {
                 dst: decoded.destination,
                 a: Gm20bFloatSrc {
@@ -1492,6 +1562,16 @@ pub mod encode {
         with_pt(MOV32I_VALUE | u64::from(dst) | (0xfu64 << 12) | (u64::from(bits) << 20))
     }
 
+    /// Test encoder for the GM20B bindless 2D TLD.B base form.
+    pub fn tld_b_2d_lz_rgba(dst: u8, coordinate_register: u8, handle_register: u8) -> u64 {
+        with_pt(
+            TLD_B_VALUE
+                | u64::from(dst)
+                | (u64::from(coordinate_register) << 8)
+                | (u64::from(handle_register) << 20),
+        )
+    }
+
     pub fn fadd_reg(dst: u8, a: u8, b: u8) -> u64 {
         with_pt(0x5c58_0000_0000_0000 | u64::from(dst) | (u64::from(a) << 8) | (u64::from(b) << 20))
     }
@@ -1582,6 +1662,78 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT;
+
+
+    #[test]
+    fn decodes_static_handle_bindless_tld_b_2d_level_zero_fetch() {
+        let fs_sph = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            {
+                let mut outputs = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+                outputs[0] = [true; 4];
+                outputs
+            },
+            false,
+        );
+        let packed_handle = (0xabcu32 << 20) | 0x54321;
+        let fs = encode::pack_program(
+            &fs_sph,
+            &[
+                encode::mov32i(12, packed_handle),
+                encode::tld_b_2d_lz_rgba(0, 4, 12),
+                encode::exit_al(),
+            ],
+        );
+        let ir = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs)
+            .expect("static bindless TLD.B should decode");
+        assert_eq!(
+            ir.ops,
+            vec![
+                Gm20bGraphicsOp::Mov {
+                    dst: 12,
+                    src: Gm20bOperand::FloatBits(packed_handle),
+                },
+                Gm20bGraphicsOp::TextureFetch2DLevelZero {
+                    dst: 0,
+                    coordinate_register: 4,
+                    texture_index: 0x54321,
+                    sampler_index: 0xabc,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn rejects_dynamic_or_unsupported_tld_b_handles_and_layouts() {
+        let fs_sph = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            [[false; 4]; MAXWELL_COLOR_TARGET_COUNT],
+            false,
+        );
+        let dynamic = encode::pack_program(
+            &fs_sph,
+            &[encode::tld_b_2d_lz_rgba(0, 4, 12), encode::exit_al()],
+        );
+        assert!(matches!(
+            decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &dynamic),
+            Err(Gm20bDecodeError::UnsupportedModifier {
+                detail: "tld_b_dynamic_bindless_handle",
+                ..
+            })
+        ));
+
+        let array_texture = encode::tld_b_2d_lz_rgba(0, 4, 12) | (1u64 << 28);
+        let invalid = encode::pack_program(&fs_sph, &[encode::mov32i(12, 1), array_texture, encode::exit_al()]);
+        assert!(matches!(
+            decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &invalid),
+            Err(Gm20bDecodeError::UnsupportedModifier {
+                detail: "tld_b_requires_no_aoffi_ms_cl_nodep_array",
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn decodes_passthrough_pair_and_validates_linkage() {

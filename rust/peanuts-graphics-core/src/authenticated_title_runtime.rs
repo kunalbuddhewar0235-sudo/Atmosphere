@@ -58,6 +58,7 @@ use crate::guest_thread_create::{
     GuestThreadEntropySource,
 };
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
+use crate::horizon_physical_memory::HorizonPhysicalMemory;
 use crate::metadata_nca_loader::{
     discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
 };
@@ -362,10 +363,19 @@ impl AuthenticatedTitleRuntime {
             config.guest_memory_budget_bytes,
             APPLET_GAMEPLAY_DEFAULT_BYTES,
         )?;
-        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
-        let memory = GuestMemory::new_with_pools(
+        let mut memory_pools = GuestMemoryPools::try_new(pool_plan)?;
+        // A title owns one logical Switch 1 4 GiB guest DRAM allocator.
+        // Host-backed GuestMemory pages commit lazily into its Application pool.
+        let horizon_physical_memory = HorizonPhysicalMemory::switch1_retail_4gb_default()
+            .map_err(|_| AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .into_shared()
+            .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+        memory_pools.attach_horizon_physical_memory(horizon_physical_memory.clone(), 1)?;
+        let memory = GuestMemory::new_with_pools_and_horizon_memory(
             pool_plan.application_gameplay_bytes,
             memory_pools.clone(),
+            horizon_physical_memory,
+            1,
         )?;
         let mut coordinator = GuestProcessSessionCoordinator::new();
         let token = coordinator.create_process(memory)?;
