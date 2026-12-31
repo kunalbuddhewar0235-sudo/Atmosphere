@@ -48,8 +48,9 @@ pub fn detect_package_format(
     Err(PackageFormatError::Unsupported)
 }
 
-/// Raw-pointer Rust API for callers that already own bounded prefix buffers.
-/// This function uses the Rust ABI; it is not a C ABI or JNI entry point.
+/// Diagnostic-only raw-pointer Rust API. Available in tests or when
+/// bringup-diagnostics is explicitly enabled.
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub unsafe fn peanuts_diagnostic_detect_package_format(
     file_size: u64,
     package_prefix: *const u8,
