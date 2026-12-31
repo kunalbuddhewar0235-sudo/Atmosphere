@@ -1053,8 +1053,12 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
     }
 }
 
-/// Load a complete NSP/PFS0 title and retain its process runtime.
+/// Load an authenticated NSP/PFS0 or XCI title from an owned descriptor.
 ///
+/// # Safety
+/// The descriptor is transferred to this function and closed on every return
+/// path. Key pointers must reference their declared readable byte ranges.
+/// output must point to one writable report structure.
 /// # Safety
 /// owned_fd must be an open descriptor transferred to this function; it is
 /// closed on all return paths. Key pointers must reference their declared
@@ -1089,6 +1093,11 @@ pub unsafe fn peanuts_title_session_create_from_package_owned_fd(
 
 /// Compatibility alias retained for existing NSP/PFS0 callers. Despite its
 /// historical name, this path now auto-detects both PFS0/NSP and XCI packages.
+///
+/// # Safety
+/// The descriptor is transferred to this function and closed on every return
+/// path. Key pointers must reference their declared readable byte ranges.
+/// output must point to one writable report structure.
 pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     owned_fd: i32,
     prod_keys: *const u8,
