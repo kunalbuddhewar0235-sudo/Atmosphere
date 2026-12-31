@@ -717,7 +717,25 @@ impl GuestGpuMemoryMap {
 
     /// Drop all GPU-VA metadata at process teardown. Vulkan buffers already
     /// produced from snapshots retain their independent fence-governed leases.
+    /// Retire every guest-backed NVGPU mapping before destroying the process
+    /// address space. This releases physical page pins before GuestMemory's
+    /// unmap guards, preserving the same order as an explicit NVGPU unmap.
+    pub fn clear_with_memory(
+        &mut self,
+        guest_memory: &mut GuestMemory,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        while let Some(gpu_va) = self.mapping_pins.keys().next().copied() {
+            self.unmap_buffer_with_memory(guest_memory, gpu_va)?;
+        }
+        self.address_space.clear();
+        self.objects.clear();
+        Ok(())
+    }
+
+    /// Clear a map which has no registered GuestMemory-backed mappings.
+    /// Process teardown must use clear_with_memory() instead.
     pub fn clear(&mut self) {
+        debug_assert!(self.mapping_pins.is_empty());
         self.address_space.clear();
         self.objects.clear();
     }
