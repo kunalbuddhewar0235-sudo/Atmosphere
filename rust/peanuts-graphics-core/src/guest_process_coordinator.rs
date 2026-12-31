@@ -7,7 +7,9 @@
 //! recreated address space and prevents a repeated start callback from
 //! re-signaling a handle after ResetSignal.
 
+use std::alloc::{alloc, dealloc, Layout};
 use std::collections::HashMap;
+use std::ptr::NonNull;
 
 use crate::a64_cpu::A64State;
 use crate::guest_handles::GuestHandle;
@@ -137,6 +139,47 @@ impl From<GuestThreadTransactionError> for GuestProcessCoordinatorError {
     }
 }
 
+struct RawAllocationGuard {
+    pointer: NonNull<u8>,
+    layout: Layout,
+}
+
+impl Drop for RawAllocationGuard {
+    fn drop(&mut self) {
+        // SAFETY: the pointer was allocated with this exact layout and has not
+        // been transferred to Box when this guard is dropped.
+        unsafe { dealloc(self.pointer.as_ptr(), self.layout); }
+    }
+}
+
+fn try_box_with_allocator<T>(
+    build: impl FnOnce() -> T,
+    allocate: impl FnOnce(Layout) -> *mut u8,
+) -> Result<Box<T>, ()> {
+    let layout = Layout::new::<T>();
+    if layout.size() == 0 {
+        return Ok(Box::new(build()));
+    }
+    let pointer = NonNull::new(allocate(layout).cast::<T>()).ok_or(())?;
+    let guard = RawAllocationGuard {
+        pointer: pointer.cast(),
+        layout,
+    };
+    // SAFETY: the allocation is aligned for T, has sufficient size, and is
+    // uniquely owned by the guard until the initialized value becomes a Box.
+    unsafe { pointer.as_ptr().write(build()); }
+    let boxed = unsafe { Box::from_raw(pointer.as_ptr()) };
+    core::mem::forget(guard);
+    Ok(boxed)
+}
+
+fn try_box<T>(build: impl FnOnce() -> T) -> Result<Box<T>, ()> {
+    try_box_with_allocator(build, |layout| {
+        // SAFETY: Layout was constructed for the target type; null is handled.
+        unsafe { alloc(layout) }
+    })
+}
+
 struct ManagedGuestProcess {
     process_id: u64,
     session: GuestProcessSession,
@@ -217,6 +260,10 @@ impl GuestProcessSessionCoordinator {
                 .try_reserve(1)
                 .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
         }
+        // A process rollback may return a popped/new slot to this vector.
+        self.free_slots
+            .try_reserve(1)
+            .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
 
         let mut thread_resources = GuestThreadResourceManager::new()
             .map_err(GuestProcessCoordinatorError::ThreadResourceInitialization)?;
@@ -243,8 +290,7 @@ impl GuestProcessSessionCoordinator {
             return Err(GuestProcessCoordinatorError::ThreadResources(error));
         }
 
-        let slot = self.free_slots.pop().unwrap_or(self.processes.len());
-        let record = Box::new(ManagedGuestProcess {
+        let record = match try_box(|| ManagedGuestProcess {
             process_id,
             session,
             scheduler: GuestRoundRobinScheduler::new(),
@@ -256,7 +302,15 @@ impl GuestProcessSessionCoordinator {
             maxwell_command_processor: MaxwellCommandProcessorState::default(),
             next_maxwell_shader_context_id: 1,
             main_thread_policy: None,
-        });
+        }) {
+            Ok(record) => record,
+            Err(()) => {
+                let _ = self.manager.terminate_process(&token);
+                let _ = self.manager.release_process(&mut token);
+                return Err(GuestProcessCoordinatorError::OutOfResource);
+            }
+        };
+        let slot = self.free_slots.pop().unwrap_or(self.processes.len());
 
         if slot == self.processes.len() {
             self.processes.push(Some(record));
@@ -2145,6 +2199,42 @@ impl GuestProcessSessionCoordinator {
             && GuestProcessState::Empty as u8 == 0
             && GuestProcessState::Stopped as u8 == 6
             && GuestProcessState::Faulted as u8 == 7
+    }
+}
+
+#[cfg(test)]
+mod fallible_box_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn failed_process_record_allocation_returns_before_constructing_the_record() {
+        let constructed = AtomicBool::new(false);
+        let result = try_box_with_allocator(
+            || {
+                constructed.store(true, Ordering::SeqCst);
+                7u64
+            },
+            |_layout| core::ptr::null_mut(),
+        );
+        assert!(result.is_err());
+        assert!(!constructed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fallible_process_record_box_owns_and_drops_its_value() {
+        use std::sync::atomic::AtomicUsize;
+        struct DropProbe(&'static AtomicUsize);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        DROPS.store(0, Ordering::SeqCst);
+        let boxed = try_box(|| DropProbe(&DROPS)).unwrap();
+        drop(boxed);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
     }
 }
 
