@@ -533,6 +533,58 @@ mod tests {
         assert_eq!(combined.start_page, 0);
     }
 
+
+    #[test]
+    fn process_quota_remains_charged_until_gpu_references_retire() {
+        let mut memory = manager();
+        memory.set_process_limit(ProcessPoolLimit {
+            process_id: 11,
+            pool: HorizonMemoryPool::Application,
+            maximum_pages: 32,
+        }).expect("test process limit");
+        let pages = memory.allocate(11, HorizonMemoryPool::Application, 32, 1)
+            .expect("test physical allocation");
+        memory.retain(pages, PhysicalReferenceKind::GpuSubmission)
+            .expect("test GPU pin");
+        memory.release_owner(pages).expect("release process owner");
+        assert_eq!(
+            memory.allocate(11, HorizonMemoryPool::Application, 1, 1),
+            Err(PhysicalMemoryError::ProcessLimitExceeded),
+        );
+        memory.release_reference(pages, PhysicalReferenceKind::GpuSubmission)
+            .expect("retire GPU pin");
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+        assert_eq!(
+            memory.allocate(11, HorizonMemoryPool::Application, 32, 1)
+                .expect("quota becomes reusable").page_count,
+            32,
+        );
+    }
+
+    #[test]
+    fn retail_4gb_pool_map_uses_switch_application_applet_and_remaining_system_pools() {
+        const MIB: u64 = 1024 * 1024;
+        let memory = HorizonPhysicalMemory::switch1_retail_4gb_default()
+            .expect("retail pool layout");
+        assert_eq!(memory.physical_page_count(), SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT);
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::Application).total_pages * HORIZON_PAGE_SIZE,
+            3285 * MIB,
+        );
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::Applet).total_pages * HORIZON_PAGE_SIZE,
+            507 * MIB,
+        );
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::System).total_pages * HORIZON_PAGE_SIZE,
+            304 * MIB,
+        );
+        assert_eq!(memory.reserved_page_count(), 0);
+    }
+
     #[test]
     fn stale_handles_and_unbalanced_reference_releases_are_rejected() {
         let mut memory = manager();
