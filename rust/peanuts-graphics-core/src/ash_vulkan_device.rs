@@ -9,6 +9,27 @@
 
 use ash::vk;
 
+/// Vulkan vendor ID reported by Qualcomm Adreno implementations on Android.
+pub const QUALCOMM_VULKAN_VENDOR_ID: u32 = 0x5143;
+
+/// Prefer the phone's integrated Qualcomm GPU, while retaining a generic
+/// device-class fallback for development and other Android devices.
+pub fn physical_device_score(device_type: vk::PhysicalDeviceType, vendor_id: u32) -> u32 {
+    let class_score = match device_type {
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 400,
+        vk::PhysicalDeviceType::DISCRETE_GPU => 300,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 200,
+        _ => 100,
+    };
+    if vendor_id == QUALCOMM_VULKAN_VENDOR_ID
+        && device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+    {
+        class_score + 1_000
+    } else {
+        class_score
+    }
+}
+
 pub fn queue_supports_graphics_compute_present(
     flags: vk::QueueFlags,
     supports_present: bool,
@@ -17,25 +38,29 @@ pub fn queue_supports_graphics_compute_present(
         && supports_present
 }
 
-/// Selects a supported 8-bit UNORM surface format, preferring BGRA.
-///
-/// If the implementation reports the single-format UNDEFINED sentinel, the
-/// caller may choose a concrete format in the advertised color space.
+/// Selects the highest-precision supported SDR UNORM surface format.
+/// Prefer 10-bit output on panels such as the Nothing Phone (3a), then fall
+/// back to the broadly supported 8-bit BGRA/RGBA formats.
 pub fn select_surface_format(
     formats: &[vk::SurfaceFormatKHR],
 ) -> Option<vk::SurfaceFormatKHR> {
     if formats.is_empty() {
         return None;
     }
+    let preferred_color_space = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+    let preferred_formats = [
+        vk::Format::A2B10G10R10_UNORM_PACK32,
+        vk::Format::A2R10G10B10_UNORM_PACK32,
+        vk::Format::B8G8R8A8_UNORM,
+        vk::Format::R8G8B8A8_UNORM,
+    ];
     if formats.len() == 1 && formats[0].format == vk::Format::UNDEFINED {
         return Some(vk::SurfaceFormatKHR {
-            format: vk::Format::B8G8R8A8_UNORM,
+            format: preferred_formats[0],
             color_space: formats[0].color_space,
         });
     }
-
-    let preferred_color_space = vk::ColorSpaceKHR::SRGB_NONLINEAR;
-    for format in [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] {
+    for format in preferred_formats {
         if let Some(choice) = formats.iter().copied().find(|candidate| {
             candidate.format == format && candidate.color_space == preferred_color_space
         }) {
@@ -331,14 +356,10 @@ mod android {
                 continue;
             };
 
-            // Prefer integrated GPUs for this Android handheld target, but keep
-            // other Vulkan-capable device types eligible as a fallback.
-            let score = match properties.device_type {
-                vk::PhysicalDeviceType::INTEGRATED_GPU => 4,
-                vk::PhysicalDeviceType::DISCRETE_GPU => 3,
-                vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
-                _ => 1,
-            };
+            let score = super::physical_device_score(
+                properties.device_type,
+                properties.vendor_id,
+            );
             let choice = PhysicalDeviceChoice {
                 physical_device,
                 graphics_family,
@@ -1477,13 +1498,45 @@ mod tests {
     }
 
     #[test]
+    fn ten_bit_surface_format_is_preferred_when_supported() {
+        let formats = [
+            vk::SurfaceFormatKHR {
+                format: vk::Format::B8G8R8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+            vk::SurfaceFormatKHR {
+                format: vk::Format::A2B10G10R10_UNORM_PACK32,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+        ];
+        assert_eq!(
+            select_surface_format(&formats).map(|format| format.format),
+            Some(vk::Format::A2B10G10R10_UNORM_PACK32),
+        );
+    }
+
+    #[test]
+    fn adreno_integrated_gpu_is_preferred_with_generic_fallbacks() {
+        assert!(
+            physical_device_score(
+                vk::PhysicalDeviceType::INTEGRATED_GPU,
+                QUALCOMM_VULKAN_VENDOR_ID,
+            ) > physical_device_score(vk::PhysicalDeviceType::INTEGRATED_GPU, 0x13B5)
+        );
+        assert!(
+            physical_device_score(vk::PhysicalDeviceType::INTEGRATED_GPU, 0x13B5)
+                > physical_device_score(vk::PhysicalDeviceType::DISCRETE_GPU, 0x10DE)
+        );
+    }
+
+    #[test]
     fn undefined_surface_format_uses_a_concrete_unorm_choice() {
         let formats = [vk::SurfaceFormatKHR {
             format: vk::Format::UNDEFINED,
             color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
         }];
         let choice = select_surface_format(&formats).unwrap();
-        assert_eq!(choice.format, vk::Format::B8G8R8A8_UNORM);
+        assert_eq!(choice.format, vk::Format::A2B10G10R10_UNORM_PACK32);
     }
 
     #[test]
