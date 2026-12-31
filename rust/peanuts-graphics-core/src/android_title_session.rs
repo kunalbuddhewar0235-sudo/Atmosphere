@@ -980,6 +980,43 @@ pub unsafe fn peanuts_title_session_trim_cached_guest_memory(
 /// Adaptive title creation for NSP/PFS0 and XCI. The same Rust-computed plan
 /// is passed directly to process-owned GuestMemory creation. A rejected plan
 /// closes the transferred descriptor before package parsing or memory creation.
+/// Adaptive authenticated package creation for NSP/PFS0 and XCI.
+///
+/// # Safety
+/// The descriptor is transferred and closed on all return paths. Key pointers
+/// and output pointers must reference the declared readable and writable ranges.
+pub unsafe fn peanuts_title_session_create_from_package_owned_fd_with_memory_sample(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionCreateReport,
+    plan_output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
+    unsafe {
+        peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            total_memory_bytes,
+            available_memory_bytes,
+            memory_threshold_bytes,
+            low_memory,
+            low_ram_device,
+            output,
+            plan_output,
+        )
+    }
+}
+
 pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     owned_fd: i32,
     prod_keys: *const u8,
