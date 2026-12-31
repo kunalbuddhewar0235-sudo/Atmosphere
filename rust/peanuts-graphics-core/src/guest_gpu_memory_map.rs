@@ -194,6 +194,7 @@ pub enum GuestGpuMemoryMapError {
     MemoryObjectNotFound,
     StaleMemoryObject,
     StaleMappingIdentity,
+    DeviceMappingBusy,
     AddressSpace(GpuAddressSpaceError),
     GuestMemory(MemoryError),
 }
@@ -218,12 +219,16 @@ struct GuestGpuMemoryObject {
 /// One GPU address space owned by one guest process. Numeric memory handles
 /// may be reused only after unregister, and every registration receives a
 /// monotonically increasing generation to reject stale mappings.
+struct GuestGpuDeviceMappingPins {
+    guest_mapping_id: u64,
+    physical_pages: Vec<PhysicalPageReferenceLease>,
+}
+
 pub struct GuestGpuMemoryMap {
     address_space: TegraGpuAddressSpace,
     objects: HashMap<u32, GuestGpuMemoryObject>,
-    /// DeviceMapping references held for each mapped guest GPU VA. The
-    /// physical page run cannot be reclaimed until the NVGPU mapping is gone.
-    mapping_pins: HashMap<u64, Vec<PhysicalPageReferenceLease>>,
+    /// DeviceMapping references and GuestMemory unmap guards per GPU VA.
+    mapping_pins: HashMap<u64, GuestGpuDeviceMappingPins>,
     next_generation: u64,
 }
 
@@ -432,7 +437,7 @@ impl GuestGpuMemoryMap {
     /// still keep their backing through the normal GuestMemory owner lease.
     pub fn map_buffer_at_with_memory(
         &mut self,
-        guest_memory: &GuestMemory,
+        guest_memory: &mut GuestMemory,
         identity: GuestGpuMemoryObjectIdentity,
         buffer_offset: u64,
         mapping_size: u64,
@@ -453,27 +458,43 @@ impl GuestGpuMemoryMap {
             .ok_or(GuestGpuMemoryMapError::InvalidArgument)?;
         let size = usize::try_from(mapping_size)
             .map_err(|_| GuestGpuMemoryMapError::InvalidArgument)?;
-        let pins = guest_memory.retain_physical_range(
-            guest_address,
-            size,
-            PhysicalReferenceKind::DeviceMapping,
-        )?;
+        let (guest_mapping_id, physical_pages) =
+            guest_memory.register_device_mapping(guest_address, size)?;
         if let Err(error) = self.address_space.map_buffer_at(
             identity.memory_handle,
             buffer_offset,
             mapping_size,
             gpu_va,
         ) {
-            drop(pins);
+            let _ = guest_memory.release_device_mapping(guest_mapping_id);
+            drop(physical_pages);
             return Err(error.into());
         }
-        self.mapping_pins.insert(gpu_va, pins);
+        self.mapping_pins.insert(gpu_va, GuestGpuDeviceMappingPins {
+            guest_mapping_id,
+            physical_pages,
+        });
         Ok(())
     }
 
     pub fn unmap_buffer(&mut self, gpu_va: u64) -> Result<(), GuestGpuMemoryMapError> {
+        if self.mapping_pins.contains_key(&gpu_va) {
+            return Err(GuestGpuMemoryMapError::DeviceMappingBusy);
+        }
         self.address_space.unmap_buffer(gpu_va)?;
-        self.mapping_pins.remove(&gpu_va);
+        Ok(())
+    }
+
+    pub fn unmap_buffer_with_memory(
+        &mut self,
+        guest_memory: &mut GuestMemory,
+        gpu_va: u64,
+    ) -> Result<(), GuestGpuMemoryMapError> {
+        self.address_space.unmap_buffer(gpu_va)?;
+        if let Some(pins) = self.mapping_pins.remove(&gpu_va) {
+            guest_memory.release_device_mapping(pins.guest_mapping_id)?;
+            drop(pins.physical_pages);
+        }
         Ok(())
     }
 
