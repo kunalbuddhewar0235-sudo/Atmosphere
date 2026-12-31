@@ -21,8 +21,9 @@ mod launcher_framebuffer;
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
     peanuts_title_session_create_from_pfs0_owned_fd,
-    peanuts_title_session_stop_and_release, PeanutsTitleSessionCreateReport,
-    TITLE_SESSION_OK,
+    peanuts_title_session_run_slice, peanuts_title_session_stop_and_release,
+    PeanutsTitleSessionCreateReport, PeanutsTitleSessionStepReport,
+    MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE, TITLE_SESSION_OK,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
@@ -141,6 +142,10 @@ impl Default for FramePacer {
 const GUEST_GPU_MEMORY_HARD_CAP_BYTES: u64 = 1024 * 1024 * 1024;
 const MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 const DEVICE_GUEST_PAGE_BYTES: u64 = 4096;
+/// Bounded interpreter work per rendered frame. This is a bring-up budget,
+/// not a claim of full Switch CPU throughput.
+#[cfg(target_os = "android")]
+const GUEST_INSTRUCTIONS_PER_FRAME: u64 = 100_000;
 
 /// Read MemTotal/MemAvailable from Linux procfs without JNI or platform FFI.
 fn meminfo_field_bytes(meminfo: &str, field_name: &str) -> Option<u64> {
@@ -1414,16 +1419,27 @@ pub fn android_main(app: AndroidApp) {
                         ),
                     );
                     let mut launch_requested = false;
+                    let mut stop_title_requested = false;
                     if let Ok(mut input_events) = app.input_events_iter() {
                         while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
                             if input_session.is_some() {
-                                handle_android_input_event(
+                                if matches!(
                                     input,
-                                    input_session,
-                                    touch_width,
-                                    touch_height,
-                                )
+                                    InputEvent::KeyEvent(key)
+                                        if key.action() == KeyAction::Down
+                                            && u32::from(key.key_code()) == 4
+                                ) {
+                                    stop_title_requested = true;
+                                    InputStatus::Handled
+                                } else {
+                                    handle_android_input_event(
+                                        input,
+                                        input_session,
+                                        touch_width,
+                                        touch_height,
+                                    )
+                                }
                             } else {
                                 let (status, should_launch) = handle_launcher_input_event(
                                     input,
@@ -1437,7 +1453,20 @@ pub fn android_main(app: AndroidApp) {
                             }
                         }) {}
                     }
-                    if launch_requested {
+                    if stop_title_requested {
+                        if let Some(handle) = input_session {
+                            // Retire Vulkan work before releasing the runtime
+                            // that owns guest resources pinned by those submissions.
+                            shutdown_active_window(&mut active_vulkan_window);
+                            let status = unsafe { peanuts_title_session_stop_and_release(handle) };
+                            if status == TITLE_SESSION_OK {
+                                launcher.set_status("Title stopped. Select another NSP package.");
+                            } else {
+                                launcher.set_status(format!("Title stop failed (status {status})."));
+                            }
+                        }
+                    }
+                    if launch_requested && active_title_session_handle().is_none() {
                         if let Err(error) = launch_selected_nsp(&app, &mut launcher) {
                             launcher.set_status(error);
                         } else {
@@ -1534,6 +1563,41 @@ pub fn android_main(app: AndroidApp) {
             }
             frame_pacer.frame_rendered(Instant::now());
             continue;
+        }
+
+        // Advance the authenticated guest scheduler once per paced frame.
+        // A fixed instruction budget keeps UI input, Vulkan presentation and
+        // Android low-memory callbacks responsive while the CPU backend is still
+        // a bring-up interpreter rather than a full-speed Switch CPU core.
+        if let Some(session_handle) = active_title_session_handle() {
+            let mut step = PeanutsTitleSessionStepReport::default();
+            let budget = GUEST_INSTRUCTIONS_PER_FRAME
+                .min(MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE);
+            let status = unsafe {
+                peanuts_title_session_run_slice(session_handle, budget, &mut step)
+            };
+            if status != TITLE_SESSION_OK {
+                eprintln!("Peanuts guest CPU slice failed (status {status}); stopping the title session.");
+                shutdown_active_window(&mut active_vulkan_window);
+                let _ = unsafe { peanuts_title_session_stop_and_release(session_handle) };
+                launcher.set_status(format!("Guest execution stopped (status {status})."));
+                continue;
+            }
+            if step.process_state == 6 || step.process_state == 7 {
+                eprintln!(
+                    "Peanuts guest process reached terminal state {} after {} slices.",
+                    step.process_state,
+                    step.slices_completed
+                );
+                shutdown_active_window(&mut active_vulkan_window);
+                let _ = unsafe { peanuts_title_session_stop_and_release(session_handle) };
+                launcher.set_status(if step.process_state == 7 {
+                    "Guest process faulted. Check the runtime log."
+                } else {
+                    "Guest process exited."
+                });
+                continue;
+            }
         }
 
         // Android event polling remains responsive, and the launcher selection
