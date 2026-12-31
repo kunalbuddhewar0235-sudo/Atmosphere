@@ -219,7 +219,8 @@ mod android {
         AshVulkanBufferMemoryBackend, AshVulkanMemoryError, FallibleArc,
     };
     use crate::maxwell_vulkan_graphics_pipeline::{
-        GraphicsDeviceLimits, GuestTextureImageOwner, StagedGraphicsDrawBatch,
+        GraphicsDeviceLimits, GuestTextureImageOwner, NativeGuestTextureBinding,
+        NativeGpuBufferBinding, RecordedGuestTextureLeases, StagedGraphicsDrawBatch,
         VulkanGraphicsDrawExecutor, VulkanGraphicsExecutorError,
     };
     use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
@@ -240,6 +241,15 @@ mod android {
     use std::ops::Deref;
     use std::ptr::NonNull;
     use std::sync::{Arc, Mutex};
+
+    /// A tracked draw result and the sampled-image owners referenced by its
+    /// command buffer. When the outcome reports submitted GPU work, keep the
+    /// lease token alive until wait_for_in_flight_frame has completed.
+    /// The token is returned even for presentation errors after queue submission.
+    pub struct TrackedGuestTexturePresent<'a> {
+        pub outcome: Result<super::SwapchainPresentOutcome, super::SwapchainPresentError>,
+        pub texture_leases: Option<RecordedGuestTextureLeases<'a>>,
+    }
 
     #[derive(Debug)]
     pub enum VulkanAndroidBootstrapError {
@@ -2381,6 +2391,65 @@ mod android {
                     submitted: false,
                 }),
             }
+        }
+
+        /// Executes a production Maxwell draw using native vertex/index/UBO
+        /// buffers and sampled guest texture images. The returned lease token
+        /// keeps all texture owners borrowed until the caller observes the
+        /// in-flight frame fence signal. Unlike the older wrappers, this also
+        /// preserves the token when presentation fails after queue submission.
+        pub fn present_graphics_draws_with_native_resources_tracked<'a>(
+            &mut self,
+            clear_color: [f32; 4],
+            executor: &mut VulkanGraphicsDrawExecutor,
+            batch: &StagedGraphicsDrawBatch,
+            native_buffers: &[NativeGpuBufferBinding],
+            native_textures: &'a [NativeGuestTextureBinding<'a>],
+        ) -> TrackedGuestTexturePresent<'a> {
+            let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
+            let mut texture_leases: Option<RecordedGuestTextureLeases<'a>> = None;
+            let status = self.present_frame_with_recorder_tracked(
+                clear_color,
+                |cmd, format, render_pass, extent| {
+                    match executor.record_draws_with_native_resources(
+                        cmd,
+                        format,
+                        render_pass,
+                        extent,
+                        batch,
+                        native_buffers,
+                        native_textures,
+                    ) {
+                        Ok(leases) => {
+                            texture_leases = Some(leases);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            let vk_err = match &error {
+                                VulkanGraphicsExecutorError::Vulkan(err) => *err,
+                                _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                            };
+                            executor_error = Some(error);
+                            Err(vk_err)
+                        }
+                    }
+                },
+            );
+            let outcome = match (status, executor_error) {
+                (Ok(outcome), None) => Ok(outcome),
+                (Err(error), _) => Err(error),
+                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
+                    Err(super::SwapchainPresentError {
+                        error,
+                        submitted: false,
+                    })
+                }
+                (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
+                    error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    submitted: false,
+                }),
+            };
+            TrackedGuestTexturePresent { outcome, texture_leases }
         }
 
         /// Executes one validated, staged Maxwell graphics draw batch inside
