@@ -899,20 +899,18 @@ impl NvHostAsGpuDevice {
         memory: &mut M,
     ) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 40)?;
-        // Switch NVGPU_AS_IOCTL_MODIFY carries a reserved word at
-        // offset 12, not the Linux page_size in/out field.
+        // Both Switch's 40-byte NVGPU_AS_IOCTL_MODIFY and the 56-byte
+        // NVGPU_AS_IOCTL_MAP_BUFFER_EX carry an in/out page_size at offset 12.
+        // Zero asks the driver to choose the default page size.
         let flags = read_u32(input, 0)?;
         let kind = read_u32(input, 4)?;
         let memory_handle = read_u32(input, 8)?;
-        let reserved = read_u32(input, 12)?;
+        let requested_page_size = read_u32(input, 12)?;
         let buffer_offset_signed = read_i64(input, 16)?;
         let mapping_size_in = read_u64(input, 24)?;
         let fixed_offset_signed = read_i64(input, 32)?;
         if flags & !NVGPU_AS_MAP_SUPPORTED_FLAGS != 0 {
             return Err(NvDrvError::InvalidFlags);
-        }
-        if reserved != 0 {
-            return Err(NvDrvError::InvalidPadding);
         }
         if flags & NVGPU_AS_FLAG_CACHEABLE != 0 {
             // Guest/GPU cache coherency is not implemented. Never silently
@@ -933,9 +931,15 @@ impl NvHostAsGpuDevice {
         } else {
             mapping_size_in
         };
-        // Switch's 40-byte MAP_BUFFER_EX structure has no page_size
-        // parameter; page granularity follows the NvMap allocation alignment.
-        let page_size = object_alignment;
+        // Match the NvMap object's allocation alignment when Switch passes
+        // page_size=0; reject explicit page sizes this backing cannot satisfy.
+        let page_size = if requested_page_size == 0 {
+            object_alignment
+        } else if requested_page_size == object_alignment {
+            requested_page_size
+        } else {
+            return Err(NvDrvError::InvalidSize);
+        };
         if page_size < DEFAULT_SMALL_PAGE_SIZE || !page_size.is_power_of_two()
             || mapping_size == 0
             || buffer_offset % u64::from(page_size) != 0
@@ -1020,6 +1024,7 @@ impl NvHostAsGpuDevice {
             return Err(error);
         }
         let mut output = input.to_vec();
+        write_u32(&mut output, 12, page_size)?;
         write_u64(&mut output, 32, gpu_va as i64 as u64)?;
         Ok(output)
     }
@@ -3844,6 +3849,7 @@ mod transfer_memory_initialization_tests {
         );
         assert_eq!(mapped.result, NvResultCode::Success);
         assert_eq!(mapped.output.len(), 56);
+        assert_eq!(read_u32(&mapped.output, 12), Ok(DEFAULT_SMALL_PAGE_SIZE));
         assert_eq!(read_u64(&mapped.output, 32), Ok(0x8000_0000));
         assert_eq!(manager.mapping_count(), 1);
 
@@ -3856,6 +3862,66 @@ mod transfer_memory_initialization_tests {
             NvResultCode::Success,
         );
 
+        // A caller may request the selected page size explicitly as well.
+        write_u32(&mut map, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        let explicit_page_size = manager.ioctl(
+            as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map, &mut memory_api,
+        );
+        assert_eq!(explicit_page_size.result, NvResultCode::Success);
+        assert_eq!(
+            read_u32(&explicit_page_size.output, 12),
+            Ok(DEFAULT_SMALL_PAGE_SIZE),
+        );
+        let mut explicit_unmap = [0u8; 8];
+        write_u64(
+            &mut explicit_unmap,
+            0,
+            read_u64(&explicit_page_size.output, 32).unwrap(),
+        ).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &explicit_unmap, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+
+        // Unsupported explicit page sizes fail before publishing a mapping.
+        write_u32(&mut map, 12, 1).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_MAP_BUFFER_EX, &map, &mut memory_api,
+            ).result,
+            NvResultCode::InvalidSize,
+        );
+        assert_eq!(manager.mapping_count(), 0);
+        write_u32(&mut map, 12, 0).unwrap();
+
+        // The 40-byte MODIFY command uses the same in/out page_size word.
+        let mut modify = [0u8; 40];
+        write_u32(&mut modify, 4, u32::MAX).unwrap();
+        write_u32(&mut modify, 8, memory_handle).unwrap();
+        write_u32(&mut modify, 12, DEFAULT_SMALL_PAGE_SIZE).unwrap();
+        let modified = manager.ioctl(
+            as_fd, NVGPU_AS_IOCTL_MODIFY, &modify, &mut memory_api,
+        );
+        assert_eq!(modified.result, NvResultCode::Success);
+        assert_eq!(read_u32(&modified.output, 12), Ok(DEFAULT_SMALL_PAGE_SIZE));
+        assert_eq!(manager.mapping_count(), 1);
+        let mut modify_unmap = [0u8; 8];
+        write_u64(
+            &mut modify_unmap,
+            0,
+            read_u64(&modified.output, 32).unwrap(),
+        ).unwrap();
+        assert_eq!(
+            manager.ioctl(
+                as_fd, NVGPU_AS_IOCTL_UNMAP_BUFFER, &modify_unmap, &mut memory_api,
+            ).result,
+            NvResultCode::Success,
+        );
+        assert_eq!(manager.mapping_count(), 0);
+
+        // The Switch-only extended fields remain fail-closed until characterized.
         write_u64(&mut map, 40, 1).unwrap();
         assert_eq!(
             manager.ioctl(
