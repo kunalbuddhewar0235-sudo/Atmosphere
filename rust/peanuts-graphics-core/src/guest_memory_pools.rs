@@ -698,31 +698,42 @@ mod tests {
         let pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
         pools.set_backing_budget_limit(32 * MIB).unwrap();
         let barrier = Arc::new(Barrier::new(4));
+        let release_barrier = Arc::new(Barrier::new(4));
         let app = pools.clone();
         let applet = pools.clone();
         let system = pools.clone();
         let first_barrier = barrier.clone();
         let second_barrier = barrier.clone();
         let third_barrier = barrier.clone();
+        let first_release = release_barrier.clone();
+        let second_release = release_barrier.clone();
+        let third_release = release_barrier.clone();
 
         let first = std::thread::spawn(move || {
             let allocation = app.reserve_application_page(32 * MIB);
+            let succeeded = allocation.is_ok();
             first_barrier.wait();
-            allocation.is_ok()
+            first_release.wait();
+            succeeded
         });
         let second = std::thread::spawn(move || {
             let allocation = applet.allocate_applet_buffer(32 * MIB);
+            let succeeded = allocation.is_ok();
             second_barrier.wait();
-            allocation.is_ok()
+            second_release.wait();
+            succeeded
         });
         let third = std::thread::spawn(move || {
             let allocation = system.allocate_system_mod_asset_buffer(32 * MIB);
+            let succeeded = allocation.is_ok();
             third_barrier.wait();
-            allocation.is_ok()
+            third_release.wait();
+            succeeded
         });
 
         barrier.wait();
         assert_eq!(pools.snapshot().total_used_bytes, 32 * MIB);
+        release_barrier.wait();
         let successes = [first.join().unwrap(), second.join().unwrap(), third.join().unwrap()]
             .into_iter()
             .filter(|succeeded| *succeeded)
