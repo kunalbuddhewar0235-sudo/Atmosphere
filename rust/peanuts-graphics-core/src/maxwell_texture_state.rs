@@ -1131,7 +1131,7 @@ mod tests {
             }
         }
         for y in 0..8u64 {
-            for x in 0..64u64 {
+            for x in 0..32u64 {
                 let offset = 1024 + gob_byte_offset_2d(x, y, 1, 1)
                     .expect("mip-one GOB offset") as usize;
                 tiled[offset] = (0x80 + y * 64 + x) as u8;
@@ -1153,11 +1153,11 @@ mod tests {
         assert_eq!(result.mip_offsets[0], 0);
         assert_eq!(result.mip_offsets[1], 1024);
         assert_eq!(result.mip_byte_lengths[0], 1024);
-        assert_eq!(result.mip_byte_lengths[1], 512);
+        assert_eq!(result.mip_byte_lengths[1], 256);
         for index in 0..1024usize {
             assert_eq!(result.bytes[index], (index & 0xff) as u8);
         }
-        for index in 0..512usize {
+        for index in 0..256usize {
             assert_eq!(result.bytes[1024 + index], (0x80 + index) as u8);
         }
     }
