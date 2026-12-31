@@ -23,7 +23,7 @@ No exact `Spanner CG`, `Spanner`, or corresponding module/function name was foun
 
 The original active branch exposed `maxwell_gm20b_graphics::encode` unconditionally and also built a synthetic passthrough VS/FS pair during the production `abi_self_check()`. That made a fake shader fixture part of normal startup validation even though it was not a Switch game shader.
 
-This branch moves both the instruction encoders and `build_gm20b_passthrough_program_pair()` behind `#[cfg(test)]`. The production `abi_self_check()` now checks the fixed GM20B ABI constants without generating or decoding synthetic shader bytes. Unit tests continue to exercise decoder/linkage behavior with the fixture. The separate B197 triangle remains gated behind unit tests or the opt-in `bringup-diagnostics` feature.
+This branch moves both the instruction encoders and `build_gm20b_passthrough_program_pair()` behind `#[cfg(test)]`. The GM20B and SPIR-V production `abi_self_check()` functions now check fixed ABI constants only; neither generates, decodes, nor emits synthetic guest shaders at startup. Unit tests continue to exercise decoder, linkage, bootstrap SPIR-V, and guest SPIR-V behavior with test fixtures. The separate B197 triangle remains gated behind unit tests or the opt-in `bringup-diagnostics` feature.
 
 ## Switch-fidelity gaps — not yet implemented
 
