@@ -253,6 +253,29 @@ impl LiveTitleFrameCoordinator {
         }
     }
 
+    /// Cancel an in-flight submission only after the caller has separately
+    /// confirmed vkDeviceWaitIdle succeeded. A failed fence wait alone is not
+    /// sufficient proof that GPU references to guest PFNs have ended.
+    pub fn cancel_in_flight_after_device_idle<B: LiveTitleDrawBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<(), LiveFrameCoordinatorError> {
+        let Some(in_flight) = self.in_flight.as_ref() else {
+            return Ok(());
+        };
+        if let Err(error) = backend.fail_submissions(
+            in_flight.session_handle,
+            &in_flight.submission_ids,
+        ) {
+            return Err(LiveFrameCoordinatorError::BackendCancellationFailed {
+                session_handle: in_flight.session_handle,
+                error: format!("{error:?}"),
+            });
+        }
+        self.in_flight = None;
+        Ok(())
+    }
+
     /// Retire any already-submitted GPU batch via its fence and cancel any
     /// unsubmitted queued batch on window termination or teardown.
     pub fn finish_and_cancel_all<F, E, B>(
@@ -668,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn fence_failure_retains_in_flight_batch_when_backend_cancellation_fails() {
+    fn fence_failure_keeps_pfns_pinned_until_device_idle_cancellation() {
         let (mut backend, gpu_fd, inline_entry) = setup_runtime_with_triangle();
         let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
         let mut coord = LiveTitleFrameCoordinator::new();
@@ -692,11 +715,10 @@ mod tests {
 
         // A device-lost fence wait does not cancel submitted work. The same
         // submission remains pinned until a later successful fence/idle proof.
-        let retried = coord.retire_in_flight(|| Ok::<(), &str>(()), &mut backend);
-        assert!(matches!(retried, FrameRetireOutcome::Completed { .. }));
+        coord.cancel_in_flight_after_device_idle(&mut backend).unwrap();
         assert!(!coord.has_in_flight());
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 1);
-        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 1);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read(0).unwrap(), 0);
+        assert_eq!(backend.runtime.nvdrv_syncpoint_read_max(0).unwrap(), 0);
         backend.runtime.stop_and_release().unwrap();
     }
 
