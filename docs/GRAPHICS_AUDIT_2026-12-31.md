@@ -13,7 +13,7 @@ No exact `Spanner CG`, `Spanner`, or corresponding module/function name was foun
 
 ## What is currently hardware-oriented
 
-- The implementation uses B197-style Maxwell pushbuffer/method state and a GM20B shader-program decoder. Unknown GPU methods are rejected instead of being silently interpreted.
+- The implementation captures B197-style Maxwell pushbuffer/method state and has a GM20B shader-program decoder. Unknown GPU methods are left unhandled rather than assigned guessed meanings; full method semantics are not implemented.
 - The GM20B decoder reads an SPHv3 program image and validates the declared shader I/O. It has a deliberately narrow Vertex/Fragment instruction subset and rejects unsupported predicates, opcodes, modifiers, SPH features, and branch control flow.
 - The Vulkan path translates accepted shader IR to SPIR-V and rejects unsupported shader/draw interfaces rather than silently substituting a test shader for a guest shader.
 - Production guest-buffer recording uses generation/revision-qualified native Vulkan buffers. It rejects missing guest shaders on that path and does not bind the shared bring-up staging buffer.
