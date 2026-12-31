@@ -285,7 +285,7 @@ mod tests {
                 17,
                 0x1000,
                 PAGE_SIZE as u64,
-                ResourceAccess::ReadWrite,
+                ResourceAccess::ReadOnly,
             ).expect("NvMap registration");
             api.reserve_gpu_va_at(0x4000_0000, 1, PAGE_SIZE as u32)
                 .expect("reserve NVGPU VA");
