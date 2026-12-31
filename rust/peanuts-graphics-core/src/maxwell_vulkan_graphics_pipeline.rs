@@ -27,6 +27,7 @@ use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::maxwell_gm20b_graphics::{
     decode_and_lower_gm20b_graphics_program, validate_vertex_fragment_linkage, Gm20bDecodeError,
+    Gm20bGraphicsIr, Gm20bGraphicsOp,
     MAXWELL_CBUF_BANKS,
 };
 #[cfg(any(test, feature = "bringup-diagnostics"))]
@@ -2609,6 +2610,7 @@ mod tests {
             fragment_digest: [2; 32],
             vertex_inputs: HashMap::new(),
             constant_buffers: HashMap::from([(1, 48)]),
+            texture_bindings: Vec::new(),
         };
         let native = NativeGpuBufferBinding::from_native_parts(
             GpuAllocationIdentity {
