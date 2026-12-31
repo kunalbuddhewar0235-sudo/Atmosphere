@@ -1599,8 +1599,19 @@ impl GuestMemory {
     }
 
     pub fn unmap(&mut self, base: u64) -> Result<(), MemoryError> {
-        if self.regions.get(&base).is_some_and(|region| region.thread_local_page) {
+        let current_region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+        if current_region.thread_local_page {
             return Err(MemoryError::PermissionLocked);
+        }
+        let region_end = current_region.end;
+        let region_generation = current_region.mapping_generation;
+        if self.device_mappings.iter().any(|mapping| {
+            mapping.region.base == base
+                && mapping.region.generation == region_generation
+                && mapping.start < region_end
+                && base < mapping.end
+        }) {
+            return Err(MemoryError::DeviceMappingBusy);
         }
         let region = self.regions.remove(&base).ok_or(MemoryError::MissingMapping)?;
         self.mapped_bytes = self.mapped_bytes.saturating_sub(region.end - base);
