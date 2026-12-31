@@ -272,6 +272,70 @@ struct GuestUniformBufferDescriptorBinding {
     buffer_info: vk::DescriptorBufferInfo,
 }
 
+/// Owner contract for one Vulkan image used by a translated guest texture fetch.
+/// Implementations must report the guest allocation identity/revision they were
+/// uploaded from, and must not report ready until the upload fence has retired.
+pub trait GuestTextureImageOwner {
+    fn guest_resource_identity(&self) -> Option<GuestGpuBufferIdentity>;
+    fn guest_content_revision(&self) -> Option<u64>;
+    fn image_view(&self) -> vk::ImageView;
+    fn image_layout(&self) -> vk::ImageLayout;
+    fn is_ready_for_sampling(&self) -> bool;
+}
+
+/// Validated mapping from one compile-time TIC index to a fence-retained image
+/// owner. The owner borrow is returned in RecordedGuestTextureLeases after
+/// recording, so the caller must keep that token alive until the queue fence.
+#[derive(Clone, Copy)]
+pub struct NativeGuestTextureBinding<'a> {
+    pub texture_index: u32,
+    pub guest_identity: GuestGpuBufferIdentity,
+    pub content_revision: u64,
+    pub owner: &'a dyn GuestTextureImageOwner,
+}
+
+impl<'a> NativeGuestTextureBinding<'a> {
+    pub fn new(
+        texture_index: u32,
+        guest_identity: GuestGpuBufferIdentity,
+        content_revision: u64,
+        owner: &'a dyn GuestTextureImageOwner,
+    ) -> Option<Self> {
+        if !owner.is_ready_for_sampling()
+            || owner.image_view() == vk::ImageView::null()
+            || owner.image_layout() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            || owner.guest_resource_identity() != Some(guest_identity)
+            || owner.guest_content_revision() != Some(content_revision)
+        {
+            return None;
+        }
+        Some(Self {
+            texture_index,
+            guest_identity,
+            content_revision,
+            owner,
+        })
+    }
+}
+
+/// Keep these leases alive until the command buffer that used the sampled image
+/// has completed. Dropping the token releases the Rust borrows of the images.
+pub struct RecordedGuestTextureLeases<'a> {
+    owners: Vec<&'a dyn GuestTextureImageOwner>,
+}
+
+impl RecordedGuestTextureLeases<'_> {
+    pub fn len(&self) -> usize { self.owners.len() }
+    pub fn is_empty(&self) -> bool { self.owners.is_empty() }
+}
+
+#[derive(Clone, Copy)]
+struct GuestSampledImageDescriptorBinding<'a> {
+    binding: u32,
+    image_info: vk::DescriptorImageInfo,
+    owner: &'a dyn GuestTextureImageOwner,
+}
+
 impl NativeGpuBufferBinding {
     /// Construct a binding only from a validated manager allocation and its
     /// native backend handle. The declared VkBuffer range is the logical size,
@@ -2005,6 +2069,86 @@ impl VulkanGraphicsDrawExecutor {
 
         if descriptors.len() != binding_count {
             return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+        }
+        Ok(descriptors)
+    }
+
+
+    fn build_guest_sampled_image_descriptor_bindings<'a>(
+        pair: &CompiledGuestGraphicsShaderPair,
+        native_textures: Option<&'a [NativeGuestTextureBinding<'a>]>,
+        limits: &GraphicsDeviceLimits,
+    ) -> Result<Vec<GuestSampledImageDescriptorBinding<'a>>, VulkanGraphicsExecutorError> {
+        if pair.texture_bindings.is_empty() {
+            if native_textures.is_some_and(|bindings| !bindings.is_empty()) {
+                return Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding);
+            }
+            return Ok(Vec::new());
+        }
+        let native_textures = native_textures
+            .ok_or(VulkanGraphicsExecutorError::MissingNativeTextureBinding)?;
+        if pair.texture_bindings.len() > MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE * 2
+            || pair.texture_bindings.len() > limits.max_descriptor_set_sampled_images as usize
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor);
+        }
+
+        let unique_tics = pair.texture_bindings.iter()
+            .map(|binding| binding.texture_index)
+            .collect::<BTreeSet<_>>();
+        if unique_tics.len() != native_textures.len() {
+            return Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding);
+        }
+        for (index, texture) in native_textures.iter().enumerate() {
+            if native_textures[..index].iter()
+                .any(|previous| previous.texture_index == texture.texture_index)
+                || !unique_tics.contains(&texture.texture_index)
+                || !texture.owner.is_ready_for_sampling()
+                || texture.owner.image_view() == vk::ImageView::null()
+                || texture.owner.image_layout() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                || texture.owner.guest_resource_identity() != Some(texture.guest_identity)
+                || texture.owner.guest_content_revision() != Some(texture.content_revision)
+            {
+                return Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding);
+            }
+        }
+
+        let mut descriptors = Vec::new();
+        descriptors.try_reserve_exact(pair.texture_bindings.len())
+            .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
+        let mut stage_counts = [0u32; 2];
+        let mut previous_binding = None;
+        for descriptor in &pair.texture_bindings {
+            let (stage_index, stage_flags) = match descriptor.stage {
+                ShaderStage::Vertex => (0usize, vk::ShaderStageFlags::VERTEX),
+                ShaderStage::Fragment => (1usize, vk::ShaderStageFlags::FRAGMENT),
+                _ => return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor),
+            };
+            stage_counts[stage_index] = stage_counts[stage_index].checked_add(1)
+                .ok_or(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor)?;
+            let stage_limit = limits.max_per_stage_descriptor_sampled_images
+                .min(MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE as u32);
+            if stage_counts[stage_index] > stage_limit
+                || descriptor.descriptor_binding < GUEST_TEXTURE_DESCRIPTOR_BINDING_BASE
+                || descriptor.descriptor_binding >= GUEST_TEXTURE_DESCRIPTOR_BINDING_BASE
+                    + (MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE * 2) as u32
+                || previous_binding.is_some_and(|previous| previous >= descriptor.descriptor_binding)
+            {
+                return Err(VulkanGraphicsExecutorError::InvalidSampledImageDescriptor);
+            }
+            previous_binding = Some(descriptor.descriptor_binding);
+            let native = native_textures.iter()
+                .find(|binding| binding.texture_index == descriptor.texture_index)
+                .ok_or(VulkanGraphicsExecutorError::MissingNativeTextureBinding)?;
+            let _ = stage_flags;
+            descriptors.push(GuestSampledImageDescriptorBinding {
+                binding: descriptor.descriptor_binding,
+                image_info: vk::DescriptorImageInfo::default()
+                    .sampler(vk::Sampler::null())
+                    .image_view(native.owner.image_view())
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                owner: native.owner,
+            });
         }
         Ok(descriptors)
     }
