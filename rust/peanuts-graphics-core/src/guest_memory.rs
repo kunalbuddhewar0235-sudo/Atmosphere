@@ -2,7 +2,8 @@
 //! Logical mappings reserve guest address space; 4 KiB host backing pages are
 //! committed lazily on writes, keeping large guest heaps sparse.
 use std::alloc::{alloc, Layout};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::ops::{Bound, RangeBounds};
 use std::ptr::NonNull;
 use std::sync::RwLock;
 use crate::fallible_shared::FallibleShared;
@@ -241,6 +242,99 @@ struct Region {
     write_version: u64,
 }
 
+/// Sorted guest-region metadata with fallible growth. A Vec-backed index keeps
+/// address-order/range semantics while allowing every insertion to reserve
+/// capacity before publishing a mapping. GuestMemory's region count is bounded
+/// indirectly by its mapped-byte and per-page metadata budgets.
+#[derive(Debug, Default)]
+struct FallibleOrderedMap<K, V> {
+    entries: Vec<(K, V)>,
+}
+
+impl<K: Ord, V> FallibleOrderedMap<K, V> {
+    fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn try_reserve(&mut self, additional: usize) -> Result<(), MemoryError> {
+        self.entries.try_reserve(additional)
+            .map_err(|_| MemoryError::AllocationFailure)
+    }
+
+    fn try_insert(&mut self, key: K, value: V) -> Result<(), MemoryError> {
+        self.try_insert_with(key, value, |entries, additional| {
+            entries.try_reserve(additional).map_err(|_| ())
+        })
+    }
+
+    fn try_insert_with(
+        &mut self,
+        key: K,
+        value: V,
+        reserve: impl FnOnce(&mut Vec<(K, V)>, usize) -> Result<(), ()>,
+    ) -> Result<(), MemoryError> {
+        let index = match self.entries.binary_search_by(|(existing, _)| existing.cmp(&key)) {
+            Ok(_) => return Err(MemoryError::OverlappingMapping),
+            Err(index) => index,
+        };
+        reserve(&mut self.entries, 1)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        self.entries.insert(index, (key, value));
+        Ok(())
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.binary_search_by(|(existing, _)| existing.cmp(key))
+            .ok()
+            .map(|index| &self.entries[index].1)
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let index = self.entries.binary_search_by(|(existing, _)| existing.cmp(key)).ok()?;
+        Some(&mut self.entries[index].1)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let index = self.entries.binary_search_by(|(existing, _)| existing.cmp(key)).ok()?;
+        Some(self.entries.remove(index).1)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.entries.iter().map(|(key, value)| (key, value))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.iter().map(|(_, value)| value)
+    }
+
+    fn range<R>(&self, bounds: R) -> impl DoubleEndedIterator<Item = (&K, &V)> + '_
+    where
+        R: RangeBounds<K>,
+    {
+        let start = match bounds.start_bound() {
+            Bound::Included(bound) => self.entries.partition_point(|(key, _)| key < bound),
+            Bound::Excluded(bound) => self.entries.partition_point(|(key, _)| key <= bound),
+            Bound::Unbounded => 0,
+        };
+        let end = match bounds.end_bound() {
+            Bound::Included(bound) => self.entries.partition_point(|(key, _)| key <= bound),
+            Bound::Excluded(bound) => self.entries.partition_point(|(key, _)| key < bound),
+            Bound::Unbounded => self.entries.len(),
+        };
+        assert!(start <= end, "invalid ordered-map range");
+        self.entries[start..end].iter().map(|(key, value)| (key, value))
+    }
+}
+
+
 /// Stable ABI/layout guard for the native Switch thread-local-region allocator.
 pub fn thread_local_abi_self_check() -> bool {
     PAGE_SIZE == 0x1000
@@ -259,7 +353,7 @@ pub struct GuestMemory {
     backing_budget_bytes: u64,
     mapped_bytes: u64,
     committed_bytes: u64,
-    regions: BTreeMap<u64, Region>,
+    regions: FallibleOrderedMap<u64, Region>,
     next_mapping_generation: u64,
     thread_local_pages: Vec<ThreadLocalPage>,
     /// Recycled, zeroed 4 KiB pages. Bounded to 4 MiB to cap retained RSS.
@@ -318,7 +412,7 @@ impl GuestMemory {
     /// Create an independent snapshot. All fallible Vec/HashMap/page-copy
     /// allocations return AllocationFailure before a snapshot is published.
     /// FallibleShared page owners and Vec/HashMap capacity are checked before
-    /// publication. The ordered BTreeMap node allocator has no stable fallible
+    /// publication. The ordered fallible ordered region index has explicit fallible
     /// insertion API; its explicit policy is process-fatal OOM (no Result is
     /// returned and no partially usable snapshot is published).
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
@@ -327,9 +421,10 @@ impl GuestMemory {
         })?;
         let mut cloned_slots = HashMap::<usize, GuestBackingSlot>::new();
         cloned_slots.try_reserve(total_page_slots).map_err(|_| MemoryError::AllocationFailure)?;
-        let mut regions = BTreeMap::new();
+        let mut regions = FallibleOrderedMap::new();
+        regions.try_reserve(self.regions.len())?;
 
-        for (base, region) in &self.regions {
+        for (base, region) in self.regions.iter() {
             let mut pages = Vec::new();
             pages.try_reserve_exact(region.pages.len())
                 .map_err(|_| MemoryError::AllocationFailure)?;
@@ -349,7 +444,7 @@ impl GuestMemory {
                 pages.push(cloned_slot);
             }
 
-            regions.insert(*base, Region {
+            regions.try_insert(*base, Region {
                 end: region.end,
                 mapping_generation: region.mapping_generation,
                 size: region.size,
@@ -362,7 +457,7 @@ impl GuestMemory {
                 shared_alias: region.shared_alias,
                 ipc_staging: region.ipc_staging,
                 write_version: region.write_version,
-            });
+            })?;
         }
 
         let mut thread_local_pages = Vec::new();
@@ -420,7 +515,7 @@ impl GuestMemory {
             backing_budget_bytes: budget_bytes.max(PAGE_SIZE as u64),
             mapped_bytes: 0,
             committed_bytes: 0,
-            regions: BTreeMap::new(),
+            regions: FallibleOrderedMap::new(),
             next_mapping_generation: 1,
             thread_local_pages: Vec::new(),
             cached_backing_pages: Vec::new(),
@@ -645,15 +740,16 @@ impl GuestMemory {
                 *pages[page_index].write().unwrap_or_else(|error| error.into_inner()) = Some(page);
             }
         }
-        // BTreeMap insertion uses the global allocator's fail-stop OOM policy.
-        // All pages and metadata are staged before this final publication; counters
-        // and mapping generation advance only after it succeeds.
-        self.regions.insert(base, Region {
+        // The sorted region index reserves fallibly before publication.
+        // Page backing and per-region metadata are staged first. The sorted
+        // index reserves fallibly; failure drops staged pages/leases without
+        // changing counters or publishing a partial mapping.
+        self.regions.try_insert(base, Region {
             end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(), memory_attributes, pages,
             shared_alias: false, ipc_staging: false, write_version: 1,
-        });
+        })?;
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         self.committed_bytes = new_committed;
@@ -752,7 +848,7 @@ impl GuestMemory {
         if mapping_generation == 0 {
             return Err(MemoryError::MappingGenerationExhausted);
         }
-        self.regions.insert(destination, Region {
+        self.regions.try_insert(destination, Region {
             end,
             mapping_generation,
             size,
@@ -765,7 +861,7 @@ impl GuestMemory {
             shared_alias: true,
             ipc_staging: false,
             write_version: 1,
-        });
+        })?;
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
@@ -845,9 +941,9 @@ impl GuestMemory {
             return Err(MemoryError::MappingGenerationExhausted);
         }
 
-        // As in map_with_data, BTreeMap node OOM is process-fatal; the alias
+        // As in map_with_data, ordered-index allocation failure is recoverable; the alias
         // vectors are staged and no source mapping state is modified here.
-        self.regions.insert(destination, Region {
+        self.regions.try_insert(destination, Region {
             end,
             mapping_generation,
             size,
@@ -860,7 +956,7 @@ impl GuestMemory {
             shared_alias: true,
             ipc_staging: false,
             write_version: initial_revision.max(1),
-        });
+        })?;
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
@@ -1605,7 +1701,7 @@ impl GuestMemory {
         if !shared_page_ids.is_empty() {
             affected.try_reserve_exact(self.regions.len())
                 .map_err(|_| MemoryError::AllocationFailure)?;
-            for (region_base, region) in &self.regions {
+            for (region_base, region) in self.regions.iter() {
                 if region.pages.iter().any(|slot| {
                     shared_page_ids.binary_search(&(FallibleShared::as_ptr(slot) as usize)).is_ok()
                 }) {
@@ -3195,4 +3291,57 @@ mod tests {
         ));
     }
 
+}
+
+
+#[cfg(test)]
+mod fallible_ordered_map_tests {
+    use super::*;
+
+    #[test]
+    fn ordered_region_index_preserves_sorted_and_double_ended_range_queries() {
+        let mut index = FallibleOrderedMap::new();
+        index.try_insert(0x3000u64, "third").unwrap();
+        index.try_insert(0x1000u64, "first").unwrap();
+        index.try_insert(0x2000u64, "second").unwrap();
+
+        let keys = index.range(0x1000..=0x2000)
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>();
+        assert_eq!(keys, vec![0x1000, 0x2000]);
+        assert_eq!(
+            index.range(..=0x2000).next_back().map(|(key, value)| (*key, *value)),
+            Some((0x2000, "second")),
+        );
+        assert_eq!(
+            index.range(0x2000..).next().map(|(key, value)| (*key, *value)),
+            Some((0x2000, "second")),
+        );
+        assert_eq!(index.get(&0x3000), Some(&"third"));
+        assert_eq!(index.remove(&0x2000), Some("second"));
+        assert_eq!(index.get(&0x2000), None);
+    }
+
+    #[test]
+    fn ordered_region_index_reserve_failure_does_not_publish_staged_entry() {
+        let mut index = FallibleOrderedMap::new();
+        index.try_insert(0x2000u64, "existing").unwrap();
+
+        let result = index.try_insert_with(0x1000, "staged", |_entries, _additional| Err(()));
+        assert_eq!(result, Err(MemoryError::AllocationFailure));
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.get(&0x2000), Some(&"existing"));
+        assert_eq!(index.get(&0x1000), None);
+    }
+
+    #[test]
+    fn ordered_region_index_rejects_duplicate_keys_without_mutation() {
+        let mut index = FallibleOrderedMap::new();
+        index.try_insert(0x1000u64, "original").unwrap();
+        assert_eq!(
+            index.try_insert(0x1000, "replacement"),
+            Err(MemoryError::OverlappingMapping),
+        );
+        assert_eq!(index.get(&0x1000), Some(&"original"));
+    }
 }
