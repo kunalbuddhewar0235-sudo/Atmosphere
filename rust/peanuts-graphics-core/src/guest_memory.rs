@@ -554,19 +554,27 @@ impl GuestMemory {
             return Err(MemoryError::InvalidInput);
         }
         let mut memory = Self::new_with_pools(budget_bytes, memory_pools)?;
-        let pool_limit = {
+        {
             let mut physical = horizon_physical_memory.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let maximum_pages = physical.pool_stats(HorizonMemoryPool::Application).total_pages;
-            physical.set_process_limit(crate::horizon_physical_memory::ProcessPoolLimit {
-                process_id,
-                pool: HorizonMemoryPool::Application,
-                maximum_pages,
-            }).map_err(map_physical_error)?;
-            maximum_pages
-        };
-        if pool_limit == 0 {
-            return Err(MemoryError::PhysicalMemory(PhysicalMemoryError::InvalidLayout));
+            for pool in [
+                HorizonMemoryPool::Application,
+                HorizonMemoryPool::Applet,
+                HorizonMemoryPool::System,
+            ] {
+                let maximum_pages = physical.pool_stats(pool).total_pages;
+                if maximum_pages == 0 {
+                    if pool == HorizonMemoryPool::Application {
+                        return Err(MemoryError::PhysicalMemory(PhysicalMemoryError::InvalidLayout));
+                    }
+                    continue;
+                }
+                physical.set_process_limit(crate::horizon_physical_memory::ProcessPoolLimit {
+                    process_id,
+                    pool,
+                    maximum_pages,
+                }).map_err(map_physical_error)?;
+            }
         }
         memory.horizon_physical_memory = Some(horizon_physical_memory);
         memory.horizon_process_id = process_id;
