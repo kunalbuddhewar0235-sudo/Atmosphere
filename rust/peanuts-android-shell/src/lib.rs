@@ -395,6 +395,22 @@ struct GuestGpuUploadCache {
 
 #[cfg(target_os = "android")]
 impl GuestGpuUploadCache {
+    fn release_unpublished_allocation(
+        &mut self,
+        manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+        allocation: GpuAllocationIdentity,
+    ) -> Option<String> {
+        match manager.release(allocation) {
+            Ok(()) | Err(GpuMemoryError::StaleAllocation) => None,
+            Err(error) => {
+                // upload_or_reuse reserves retirement capacity before allocation,
+                // so failed rollback remains tracked without another allocation.
+                self.retired.push(allocation);
+                Some(format!("deferred native GPU allocation release failed: {error:?}"))
+            }
+        }
+    }
+
     fn upload_or_reuse(
         &mut self,
         manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
@@ -440,8 +456,11 @@ impl GuestGpuUploadCache {
         let allocation = manager.allocate(byte_len, 16, ResourceAccess::ReadOnly)
             .map_err(|error| format!("native guest buffer allocation failed: {error:?}"))?;
         if let Err(error) = manager.write_cpu(allocation, 0, bytes) {
-            let _ = manager.release(allocation);
-            return Err(format!("native guest buffer upload failed: {error:?}"));
+            let cleanup = self.release_unpublished_allocation(manager, allocation);
+            return Err(match cleanup {
+                Some(cleanup) => format!("native guest buffer upload failed: {error:?}; {cleanup}"),
+                None => format!("native guest buffer upload failed: {error:?}"),
+            });
         }
         let resolved = match manager.resolve_native_gpu_address(
             allocation.gpu_virtual_address,
@@ -450,8 +469,11 @@ impl GuestGpuUploadCache {
         ) {
             Ok(resolved) => resolved,
             Err(error) => {
-                let _ = manager.release(allocation);
-                return Err(format!("new native guest buffer validation failed: {error:?}"));
+                let cleanup = self.release_unpublished_allocation(manager, allocation);
+                return Err(match cleanup {
+                    Some(cleanup) => format!("new native guest buffer validation failed: {error:?}; {cleanup}"),
+                    None => format!("new native guest buffer validation failed: {error:?}"),
+                });
             }
         };
         if resolved.allocation != allocation
@@ -461,23 +483,21 @@ impl GuestGpuUploadCache {
             || resolved.native_handle == 0
             || resolved.native_byte_len < byte_len
         {
-            let _ = manager.release(allocation);
-            return Err("new native guest buffer does not cover the exact guest upload".to_owned());
+            let cleanup = self.release_unpublished_allocation(manager, allocation);
+            return Err(match cleanup {
+                Some(cleanup) => format!("new native guest buffer does not cover the exact guest upload; {cleanup}"),
+                None => "new native guest buffer does not cover the exact guest upload".to_owned(),
+            });
         }
 
         let previous = match self.revisions.try_insert(key, content_revision, allocation) {
             Ok(previous) => previous,
             Err((error, rejected)) => {
-                match manager.release(rejected) {
-                    Ok(()) | Err(GpuMemoryError::StaleAllocation) => {}
-                    Err(release_error) => {
-                        self.retired.push(rejected);
-                        return Err(format!(
-                            "guest GPU cache metadata allocation failed ({error:?}); temporary buffer remains queued for retirement ({release_error:?})"
-                        ));
-                    }
-                }
-                return Err(format!("guest GPU cache metadata allocation failed: {error:?}"));
+                let cleanup = self.release_unpublished_allocation(manager, rejected);
+                return Err(match cleanup {
+                    Some(cleanup) => format!("guest GPU cache metadata allocation failed: {error:?}; {cleanup}"),
+                    None => format!("guest GPU cache metadata allocation failed: {error:?}"),
+                });
             }
         };
         if let Some(previous) = previous {

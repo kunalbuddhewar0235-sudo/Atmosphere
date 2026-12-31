@@ -136,7 +136,7 @@ impl GraphicsDeviceLimits {
             max_framebuffer_height: 4096,
             max_per_stage_descriptor_uniform_buffers: 12,
             max_descriptor_set_uniform_buffers: 72,
-            max_uniform_buffer_range: 65_536,
+            max_uniform_buffer_range: 16_384,
             min_uniform_buffer_offset_alignment: 256,
             non_coherent_atom_size: 256,
             supports_uint8_index: false,
@@ -2210,6 +2210,10 @@ mod tests {
     #[test]
     fn builds_stage_qualified_uniform_descriptor_layouts_with_device_limits() {
         let constant_buffers = BTreeMap::from([(1u32, 48u64), (19u32, 80u64)]);
+        assert_eq!(
+            GraphicsDeviceLimits::vulkan_1_1_minimum().max_uniform_buffer_range,
+            16_384,
+        );
         let bindings = build_guest_uniform_descriptor_layout_bindings(
             &constant_buffers,
             &GraphicsDeviceLimits::vulkan_1_1_minimum(),
