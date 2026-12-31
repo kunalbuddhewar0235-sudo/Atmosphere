@@ -16,6 +16,10 @@ use crate::cnmt_catalog::{
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
 use crate::guest_memory_budget::MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
+use crate::guest_memory_pools::{
+    GuestMemoryPoolError, GuestMemoryPoolPlan, GuestMemoryPoolSnapshot, GuestMemoryPools,
+    PoolBuffer, PoolReservation, APPLET_GAMEPLAY_DEFAULT_BYTES,
+};
 use crate::guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity};
 use crate::maxwell_shader_execution_context::{
     MaxwellShaderExecutionContext, MaxwellShaderExecutionContextInput,
@@ -75,6 +79,7 @@ pub const DEFAULT_NSO_ENTRY_NAME: &str = "main";
 pub enum AuthenticatedTitleRuntimeError {
     InvalidConfiguration,
     Memory(MemoryError),
+    MemoryPools(GuestMemoryPoolError),
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
     Pfs0(Pfs0Error),
@@ -108,6 +113,9 @@ pub struct PendingGpuDrawBatch {
 
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
     fn from(value: MemoryError) -> Self { Self::Memory(value) }
+}
+impl From<GuestMemoryPoolError> for AuthenticatedTitleRuntimeError {
+    fn from(value: GuestMemoryPoolError) -> Self { Self::MemoryPools(value) }
 }
 impl From<CatalogValidationError> for AuthenticatedTitleRuntimeError {
     fn from(value: CatalogValidationError) -> Self { Self::Catalog(value) }
@@ -205,6 +213,9 @@ pub struct AuthenticatedTitleRuntime {
         GuestGraphicsShaderCacheKey,
         std::sync::Arc<CompiledGuestGraphicsShaderPair>,
     >,
+    /// Shared pool ledger for fixed 4 GiB-mode application/applet/system limits.
+    /// Test runtimes built around pre-existing synthetic GuestMemory may omit it.
+    memory_pools: Option<GuestMemoryPools>,
     released: bool,
 }
 
@@ -264,7 +275,15 @@ impl AuthenticatedTitleRuntime {
         let catalog: VerifiedPackageCatalog =
             reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
 
-        let memory = GuestMemory::new(config.guest_memory_budget_bytes)?;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_budget_bytes,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        )?;
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
+        let memory = GuestMemory::new_with_pools(
+            pool_plan.application_gameplay_bytes,
+            memory_pools.clone(),
+        )?;
         let mut coordinator = GuestProcessSessionCoordinator::new();
         let token = coordinator.create_process(memory)?;
 
@@ -286,7 +305,9 @@ impl AuthenticatedTitleRuntime {
             config.module_base,
         )?;
 
-        Self::publish_loaded_program(coordinator, token, loaded_program, &config)
+        Self::publish_loaded_program(
+            coordinator, token, loaded_program, &config, Some(memory_pools),
+        )
     }
 
     #[cfg(test)]
@@ -296,7 +317,7 @@ impl AuthenticatedTitleRuntime {
         loaded_program: LoadedAuthenticatedProgramNso,
         config: &AuthenticatedTitleRuntimeConfig,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
-        Self::publish_loaded_program(coordinator, token, loaded_program, config)
+        Self::publish_loaded_program(coordinator, token, loaded_program, config, None)
     }
 
     fn publish_loaded_program(
@@ -304,6 +325,7 @@ impl AuthenticatedTitleRuntime {
         token: GuestProcessToken,
         loaded_program: LoadedAuthenticatedProgramNso,
         config: &AuthenticatedTitleRuntimeConfig,
+        memory_pools: Option<GuestMemoryPools>,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         let expected_program_id = loaded_program.npdm.program_id();
         let thread_policy = AuthenticatedGuestThreadCreatePolicy::from_authenticated_npdm(
@@ -333,6 +355,7 @@ impl AuthenticatedTitleRuntime {
             thread_policy,
             dispatcher,
             guest_graphics_shader_cache: std::collections::HashMap::new(),
+            memory_pools,
             released: false,
         })
     }
@@ -386,6 +409,97 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.thread_resource_snapshot(&self.token)?)
+    }
+
+    /// Return a snapshot of the title's Application/Applet/System pool ledger.
+    pub fn memory_pool_snapshot(
+        &self,
+    ) -> Result<GuestMemoryPoolSnapshot, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .snapshot())
+    }
+
+    /// Reduce the future Applet allocation limit without invalidating live leases.
+    pub fn apply_memory_pool_low_memory_pressure(
+        &self,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .apply_low_memory_pressure()?;
+        Ok(())
+    }
+
+    pub fn restore_memory_pool_applet_limit(&self) {
+        if let Some(pools) = &self.memory_pools {
+            pools.restore_applet_gameplay_limit();
+        }
+    }
+
+    pub fn allocate_applet_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .allocate_applet_buffer(bytes)?)
+    }
+
+    pub fn allocate_system_mod_asset_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .allocate_system_mod_asset_buffer(bytes)?)
+    }
+
+    pub fn borrow_system_temporary(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .borrow_system_temporary(bytes)?)
+    }
+
+    pub fn reserve_system_temporary(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolReservation, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .reserve_system_temporary(bytes)?)
+    }
+
+    pub fn borrow_application_emergency(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .borrow_application_emergency(bytes)?)
+    }
+
+    pub fn allocate_fatal_crash_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolBuffer, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .allocate_fatal_crash_buffer(bytes)?)
     }
 
     /// Release cached, unmapped host backing pages. Active guest mappings,
@@ -1434,6 +1548,7 @@ pub(crate) mod tests {
             token,
             loaded,
             &config,
+            None,
         ).unwrap()
     }
 
@@ -1738,7 +1853,7 @@ pub(crate) mod tests {
             ..AuthenticatedTitleRuntimeConfig::default()
         };
         let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program(
-            coordinator, token, loaded, &config,
+            coordinator, token, loaded, &config, None,
         ).unwrap();
 
         let nvmap_fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
@@ -1984,7 +2099,7 @@ pub(crate) mod tests {
             ..AuthenticatedTitleRuntimeConfig::default()
         };
         let mut runtime = AuthenticatedTitleRuntime::publish_loaded_program(
-            coordinator, token, loaded, &config,
+            coordinator, token, loaded, &config, None,
         ).unwrap();
 
         let nvmap_fd = runtime.nvdrv_open(NvDrvDevice::NvMap).unwrap();
