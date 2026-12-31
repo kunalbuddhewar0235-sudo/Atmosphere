@@ -9,6 +9,9 @@ use std::alloc::Layout;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard};
 use crate::fallible_shared::FallibleShared;
+use crate::horizon_physical_memory::{
+    HorizonMemoryPool, PhysicalMemoryError, PhysicalPageLease, SharedHorizonPhysicalMemory,
+};
 
 pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * MIB;
@@ -36,6 +39,7 @@ pub enum GuestMemoryPoolError {
     EmergencyBorrowLimitExceeded,
     ArithmeticOverflow,
     AllocationFailure,
+    PhysicalMemory(PhysicalMemoryError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,6 +260,25 @@ impl PoolLedger {
     }
 }
 
+
+fn physical_pool_for_class(class: AllocationClass) -> Option<HorizonMemoryPool> {
+    match class {
+        AllocationClass::ApplicationGameplay => None,
+        AllocationClass::ApplicationEmergency => Some(HorizonMemoryPool::Application),
+        AllocationClass::Applet => Some(HorizonMemoryPool::Applet),
+        AllocationClass::SystemCoreTemporary
+        | AllocationClass::SystemModAsset
+        | AllocationClass::FatalCrash => Some(HorizonMemoryPool::System),
+    }
+}
+
+fn map_physical_pool_error(error: PhysicalMemoryError) -> GuestMemoryPoolError {
+    match error {
+        PhysicalMemoryError::AllocationFailure => GuestMemoryPoolError::AllocationFailure,
+        other => GuestMemoryPoolError::PhysicalMemory(other),
+    }
+}
+
 fn lock_ledger(ledger: &Mutex<PoolLedger>) -> MutexGuard<'_, PoolLedger> {
     ledger.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -265,6 +288,9 @@ struct PoolLease {
     ledger: FallibleShared<Mutex<PoolLedger>>,
     class: AllocationClass,
     bytes: u64,
+    /// Physical PFN lease for Applet/System/emergency/crash-owned buffers.
+    /// Application guest pages use GuestMemory's own page lease instead.
+    _physical: Option<PhysicalPageLease>,
 }
 
 impl Drop for PoolLease {
@@ -283,10 +309,15 @@ pub struct PoolReservation {
 impl PoolLease {
     fn try_clone(&self) -> Result<Self, GuestMemoryPoolError> {
         lock_ledger(&self.ledger).reserve(self.class, self.bytes)?;
+        let physical = self._physical.as_ref()
+            .map(PhysicalPageLease::try_clone)
+            .transpose()
+            .map_err(GuestMemoryPoolError::PhysicalMemory)?;
         Ok(Self {
             ledger: self.ledger.clone(),
             class: self.class,
             bytes: self.bytes,
+            _physical: physical,
         })
     }
 }
@@ -319,6 +350,77 @@ impl PoolBuffer {
         })
     }
 
+    fn try_new_with_physical(
+        ledger: &FallibleShared<Mutex<PoolLedger>>,
+        physical_memory: Option<&SharedHorizonPhysicalMemory>,
+        process_id: u64,
+        class: AllocationClass,
+        bytes: u64,
+    ) -> Result<Self, GuestMemoryPoolError> {
+        Self::try_new_with_physical_and_allocator(
+            ledger,
+            physical_memory,
+            process_id,
+            class,
+            bytes,
+            |size| {
+                let mut storage = Vec::new();
+                storage.try_reserve_exact(size)
+                    .map_err(|_| GuestMemoryPoolError::AllocationFailure)?;
+                storage.resize(size, 0);
+                Ok(storage)
+            },
+        )
+    }
+
+    fn try_new_with_physical_and_allocator(
+        ledger: &FallibleShared<Mutex<PoolLedger>>,
+        physical_memory: Option<&SharedHorizonPhysicalMemory>,
+        process_id: u64,
+        class: AllocationClass,
+        bytes: u64,
+        allocate: impl FnOnce(usize) -> Result<Vec<u8>, GuestMemoryPoolError>,
+    ) -> Result<Self, GuestMemoryPoolError> {
+        let size = usize::try_from(bytes).map_err(|_| GuestMemoryPoolError::AllocationFailure)?;
+        lock_ledger(ledger).reserve(class, bytes)?;
+        let physical = match physical_memory {
+            Some(memory) => {
+                let pool = physical_pool_for_class(class)
+                    .ok_or(GuestMemoryPoolError::PhysicalMemory(PhysicalMemoryError::InvalidSize))?;
+                let page_count = bytes.checked_add(crate::horizon_physical_memory::HORIZON_PAGE_SIZE - 1)
+                    .ok_or(GuestMemoryPoolError::ArithmeticOverflow)?
+                    / crate::horizon_physical_memory::HORIZON_PAGE_SIZE;
+                let result = memory.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .allocate(process_id, pool, page_count, 1);
+                match result {
+                    Ok(allocation) => Some(PhysicalPageLease::from_shared_allocation(
+                        memory, allocation, process_id,
+                    )),
+                    Err(error) => {
+                        lock_ledger(ledger).release(class, bytes);
+                        return Err(map_physical_pool_error(error));
+                    }
+                }
+            }
+            None => None,
+        };
+        let lease = PoolLease {
+            ledger: ledger.clone(),
+            class,
+            bytes,
+            _physical: physical,
+        };
+        let storage = match allocate(size) {
+            Ok(storage) => storage,
+            Err(error) => return Err(error),
+        };
+        if storage.len() != size {
+            return Err(GuestMemoryPoolError::AllocationFailure);
+        }
+        Ok(Self { bytes: storage, _lease: lease })
+    }
+
     /// Injectable allocator boundary used to prove that a failed host allocation
     /// drops its already-acquired quota lease before returning to the caller.
     fn try_new_with(
@@ -327,14 +429,9 @@ impl PoolBuffer {
         bytes: u64,
         allocate: impl FnOnce(usize) -> Result<Vec<u8>, GuestMemoryPoolError>,
     ) -> Result<Self, GuestMemoryPoolError> {
-        let size = usize::try_from(bytes).map_err(|_| GuestMemoryPoolError::AllocationFailure)?;
-        lock_ledger(ledger).reserve(class, bytes)?;
-        let lease = PoolLease { ledger: ledger.clone(), class, bytes };
-        let storage = allocate(size)?;
-        if storage.len() != size {
-            return Err(GuestMemoryPoolError::AllocationFailure);
-        }
-        Ok(Self { bytes: storage, _lease: lease })
+        Self::try_new_with_physical_and_allocator(
+            ledger, None, 0, class, bytes, allocate,
+        )
     }
 
     pub fn len(&self) -> usize { self.bytes.len() }
@@ -355,6 +452,8 @@ impl DerefMut for PoolBuffer {
 #[derive(Clone, Debug)]
 pub struct GuestMemoryPools {
     ledger: FallibleShared<Mutex<PoolLedger>>,
+    horizon_physical_memory: Option<SharedHorizonPhysicalMemory>,
+    horizon_process_id: u64,
 }
 
 impl GuestMemoryPools {
@@ -374,7 +473,7 @@ impl GuestMemoryPools {
             fatal_crash_buffer_bytes: 0,
         }), allocate)
         .map_err(|_| GuestMemoryPoolError::AllocationFailure)?;
-        Ok(Self { ledger })
+        Ok(Self { ledger, horizon_physical_memory: None, horizon_process_id: 0 })
     }
 
     /// Create the shared pool ledger without an infallible host allocation.
@@ -387,6 +486,19 @@ impl GuestMemoryPools {
     #[cfg(test)]
     pub fn new(plan: GuestMemoryPoolPlan) -> Self {
         Self::try_new(plan).expect("test pool ledger allocation must succeed")
+    }
+
+    pub(crate) fn attach_horizon_physical_memory(
+        &mut self,
+        physical_memory: SharedHorizonPhysicalMemory,
+        process_id: u64,
+    ) -> Result<(), GuestMemoryPoolError> {
+        if process_id == 0 || self.horizon_physical_memory.is_some() {
+            return Err(GuestMemoryPoolError::PhysicalMemory(PhysicalMemoryError::InvalidState));
+        }
+        self.horizon_physical_memory = Some(physical_memory);
+        self.horizon_process_id = process_id;
+        Ok(())
     }
 
     pub fn plan(&self) -> GuestMemoryPoolPlan {
@@ -443,12 +555,19 @@ impl GuestMemoryPools {
                 ledger: self.ledger.clone(),
                 class: AllocationClass::ApplicationGameplay,
                 bytes,
+                _physical: None,
             },
         })
     }
 
     pub fn allocate_applet_buffer(&self, bytes: u64) -> Result<PoolBuffer, GuestMemoryPoolError> {
-        PoolBuffer::try_new(&self.ledger, AllocationClass::Applet, bytes)
+        PoolBuffer::try_new_with_physical(
+            &self.ledger,
+            self.horizon_physical_memory.as_ref(),
+            self.horizon_process_id,
+            AllocationClass::Applet,
+            bytes,
+        )
     }
 
     /// Allocate from the 32 MiB System base heap for mod/asset redirection.
@@ -456,7 +575,13 @@ impl GuestMemoryPools {
         &self,
         bytes: u64,
     ) -> Result<PoolBuffer, GuestMemoryPoolError> {
-        PoolBuffer::try_new(&self.ledger, AllocationClass::SystemModAsset, bytes)
+        PoolBuffer::try_new_with_physical(
+            &self.ledger,
+            self.horizon_physical_memory.as_ref(),
+            self.horizon_process_id,
+            AllocationClass::SystemModAsset,
+            bytes,
+        )
     }
 
     /// Temporary memlet-style borrow. The buffer is zero-initialized and its
@@ -465,7 +590,13 @@ impl GuestMemoryPools {
         &self,
         bytes: u64,
     ) -> Result<PoolBuffer, GuestMemoryPoolError> {
-        PoolBuffer::try_new(&self.ledger, AllocationClass::SystemCoreTemporary, bytes)
+        PoolBuffer::try_new_with_physical(
+            &self.ledger,
+            self.horizon_physical_memory.as_ref(),
+            self.horizon_process_id,
+            AllocationClass::SystemCoreTemporary,
+            bytes,
+        )
     }
 
     /// Reserve System-core quota around a subsystem's own temporary allocations,
@@ -475,11 +606,38 @@ impl GuestMemoryPools {
         bytes: u64,
     ) -> Result<PoolReservation, GuestMemoryPoolError> {
         lock_ledger(&self.ledger).reserve(AllocationClass::SystemCoreTemporary, bytes)?;
+        let physical = match self.horizon_physical_memory.as_ref() {
+            Some(memory) => {
+                let page_count = bytes.checked_add(crate::horizon_physical_memory::HORIZON_PAGE_SIZE - 1)
+                    .ok_or(GuestMemoryPoolError::ArithmeticOverflow)?
+                    / crate::horizon_physical_memory::HORIZON_PAGE_SIZE;
+                let allocation = memory.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .allocate(
+                        self.horizon_process_id,
+                        HorizonMemoryPool::System,
+                        page_count,
+                        1,
+                    )
+                    .map_err(map_physical_pool_error);
+                match allocation {
+                    Ok(allocation) => Some(PhysicalPageLease::from_shared_allocation(
+                        memory, allocation, self.horizon_process_id,
+                    )),
+                    Err(error) => {
+                        lock_ledger(&self.ledger).release(AllocationClass::SystemCoreTemporary, bytes);
+                        return Err(error);
+                    }
+                }
+            }
+            None => None,
+        };
         Ok(PoolReservation {
             _lease: PoolLease {
                 ledger: self.ledger.clone(),
                 class: AllocationClass::SystemCoreTemporary,
                 bytes,
+                _physical: physical,
             },
         })
     }
@@ -490,7 +648,13 @@ impl GuestMemoryPools {
         &self,
         bytes: u64,
     ) -> Result<PoolBuffer, GuestMemoryPoolError> {
-        PoolBuffer::try_new(&self.ledger, AllocationClass::ApplicationEmergency, bytes)
+        PoolBuffer::try_new_with_physical(
+            &self.ledger,
+            self.horizon_physical_memory.as_ref(),
+            self.horizon_process_id,
+            AllocationClass::ApplicationEmergency,
+            bytes,
+        )
     }
 
     /// Allocate fatal/crash data only when a fault is being captured. The default
@@ -499,7 +663,13 @@ impl GuestMemoryPools {
         &self,
         bytes: u64,
     ) -> Result<PoolBuffer, GuestMemoryPoolError> {
-        PoolBuffer::try_new(&self.ledger, AllocationClass::FatalCrash, bytes)
+        PoolBuffer::try_new_with_physical(
+            &self.ledger,
+            self.horizon_physical_memory.as_ref(),
+            self.horizon_process_id,
+            AllocationClass::FatalCrash,
+            bytes,
+        )
     }
 }
 
