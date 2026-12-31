@@ -126,6 +126,44 @@ pub struct HorizonPhysicalMemory {
 }
 
 impl HorizonPhysicalMemory {
+    /// Create the logical retail 4 GiB pool map used by the Android guest.
+    /// The ranges are emulator PFN indices, not host physical addresses.
+    /// Firmware-specific carveouts can instead be supplied with new().
+    pub fn switch1_retail_4gb_default() -> Result<Self, PhysicalMemoryError> {
+        const MIB_PAGES: u64 = 256;
+        const APPLICATION_PAGES: u64 = 3_285 * MIB_PAGES;
+        const APPLET_PAGES: u64 = 507 * MIB_PAGES;
+        let system_pages = SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT
+            .checked_sub(APPLICATION_PAGES)
+            .and_then(|remaining| remaining.checked_sub(APPLET_PAGES))
+            .ok_or(PhysicalMemoryError::InvalidLayout)?;
+        Self::new(SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT, &[
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Application,
+                range: PhysicalPageRange { start_page: 0, page_count: APPLICATION_PAGES },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::Applet,
+                range: PhysicalPageRange {
+                    start_page: APPLICATION_PAGES,
+                    page_count: APPLET_PAGES,
+                },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::System,
+                range: PhysicalPageRange {
+                    start_page: APPLICATION_PAGES + APPLET_PAGES,
+                    page_count: system_pages,
+                },
+            },
+        ])
+    }
+
+    pub(crate) fn into_shared(self) -> Result<SharedHorizonPhysicalMemory, PhysicalMemoryError> {
+        FallibleShared::try_new(Mutex::new(self))
+            .map_err(|_| PhysicalMemoryError::AllocationFailure)
+    }
+
     /// Build a physical-pool map from firmware/version-specific regions.
     /// Regions must be page aligned, disjoint, and inside guest DRAM. Keeping
     /// the system-family regions explicit avoids guessing kernel carveouts.
@@ -185,6 +223,14 @@ impl HorizonPhysicalMemory {
 
     pub fn physical_page_count(&self) -> u64 { self.physical_page_count }
 
+    /// Pages intentionally outside Application/Applet/System-family pools.
+    pub fn reserved_page_count(&self) -> u64 {
+        let pool_pages = self.pools.iter().fold(0u64, |total, pool| {
+            total.saturating_add(pool.total_pages)
+        });
+        self.physical_page_count.saturating_sub(pool_pages)
+    }
+
     pub fn set_process_limit(
         &mut self,
         limit: ProcessPoolLimit,
@@ -207,7 +253,7 @@ impl HorizonPhysicalMemory {
     fn process_pages(&self, process_id: u64, pool: HorizonMemoryPool) -> u64 {
         self.allocations.iter()
             .filter(|record| record.process_id == process_id
-                && record.handle.pool == pool && record.owner_live)
+                && record.handle.pool == pool)
             .fold(0u64, |total, record| total.saturating_add(record.handle.page_count))
     }
 
@@ -500,5 +546,81 @@ mod tests {
             memory.release_owner(pages),
             Err(PhysicalMemoryError::StaleAllocation),
         );
+    }
+}
+
+
+fn lock_shared_physical_memory(
+    memory: &SharedHorizonPhysicalMemory,
+) -> MutexGuard<'_, HorizonPhysicalMemory> {
+    memory.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// RAII owner for one guest-physical page run. The logical frames return to
+/// their originating Horizon pool only when the last backing-page owner drops.
+#[derive(Debug)]
+pub(crate) struct PhysicalPageLease {
+    memory: SharedHorizonPhysicalMemory,
+    allocation: PhysicalPageAllocation,
+    process_id: u64,
+}
+
+impl PhysicalPageLease {
+    pub(crate) fn try_allocate(
+        memory: &SharedHorizonPhysicalMemory,
+        process_id: u64,
+        pool: HorizonMemoryPool,
+        page_count: u64,
+    ) -> Result<Self, PhysicalMemoryError> {
+        let allocation = lock_shared_physical_memory(memory)
+            .allocate(process_id, pool, page_count, 1)?;
+        Ok(Self { memory: memory.clone(), allocation, process_id })
+    }
+
+    pub(crate) fn allocation(&self) -> PhysicalPageAllocation { self.allocation }
+
+    /// Clone backing bytes into a distinct guest-physical run for an
+    /// independent GuestMemory snapshot; aliases keep the original lease.
+    pub(crate) fn try_clone(&self) -> Result<Self, PhysicalMemoryError> {
+        Self::try_allocate(
+            &self.memory,
+            self.process_id,
+            self.allocation.pool,
+            self.allocation.page_count,
+        )
+    }
+
+    pub(crate) fn retain(
+        &self,
+        kind: PhysicalReferenceKind,
+    ) -> Result<PhysicalPageReferenceLease, PhysicalMemoryError> {
+        lock_shared_physical_memory(&self.memory).retain(self.allocation, kind)?;
+        Ok(PhysicalPageReferenceLease {
+            memory: self.memory.clone(),
+            allocation: self.allocation,
+            kind,
+        })
+    }
+}
+
+impl Drop for PhysicalPageLease {
+    fn drop(&mut self) {
+        let _ = lock_shared_physical_memory(&self.memory).release_owner(self.allocation);
+    }
+}
+
+/// A mapping/submission reference which prevents physical-frame reclamation
+/// after the owning guest virtual mapping has been released.
+#[derive(Debug)]
+pub(crate) struct PhysicalPageReferenceLease {
+    memory: SharedHorizonPhysicalMemory,
+    allocation: PhysicalPageAllocation,
+    kind: PhysicalReferenceKind,
+}
+
+impl Drop for PhysicalPageReferenceLease {
+    fn drop(&mut self) {
+        let _ = lock_shared_physical_memory(&self.memory)
+            .release_reference(self.allocation, self.kind);
     }
 }
