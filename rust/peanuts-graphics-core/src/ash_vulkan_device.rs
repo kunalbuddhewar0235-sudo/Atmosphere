@@ -223,6 +223,9 @@ mod android {
         VulkanGraphicsExecutorError,
     };
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
+    use crate::maxwell_texture_state::{
+        MaxwellTextureHeader, MaxwellTextureSampler, DeswizzledTexturePayload,
+    };
     use crate::switch1_gpu_compression::{
         choose_host_surface_representation, host_vulkan_format, plan_guest_surface,
         GuestSurfaceLayout, GuestSurfaceRequest, HostSurfaceRepresentation, SurfaceLayoutError,
@@ -233,7 +236,7 @@ mod android {
     use std::marker::PhantomData;
     use std::ops::Deref;
     use std::ptr::NonNull;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Debug)]
     pub enum VulkanAndroidBootstrapError {
@@ -253,6 +256,9 @@ mod android {
         UnsupportedGuestSurfaceUsage,
         NoCompatibleImageMemoryType,
         GuestGpuMemoryBudgetExceeded,
+        UnsupportedGuestTextureLayout,
+        InvalidGuestTexturePayload,
+        UnsupportedGuestTextureSampler,
     }
 
     impl From<vk::Result> for VulkanAndroidBootstrapError {
@@ -568,6 +574,10 @@ mod android {
         format: vk::Format,
         layout: GuestSurfaceLayout,
         representation: HostSurfaceRepresentation,
+        extent: vk::Extent2D,
+        mip_levels: u32,
+        array_layers: u32,
+        current_layout: vk::ImageLayout,
     }
 
     impl VulkanGuestSurfaceImage<'_> {
@@ -577,6 +587,9 @@ mod android {
         pub fn layout(&self) -> GuestSurfaceLayout { self.layout }
         pub fn representation(&self) -> HostSurfaceRepresentation { self.representation }
         pub fn accounted_bytes(&self) -> u64 { self.accounted_bytes }
+        pub fn mip_levels(&self) -> u32 { self.mip_levels }
+        pub fn extent(&self) -> vk::Extent2D { self.extent }
+        pub fn current_layout(&self) -> vk::ImageLayout { self.current_layout }
     }
 
     impl Drop for VulkanGuestSurfaceImage<'_> {
@@ -614,6 +627,7 @@ mod android {
         non_coherent_atom_size: u64,
         graphics_limits: GraphicsDeviceLimits,
         physical_device_name: String,
+        graphics_queue_lock: Mutex<()>,
         buffer_memory_backend: Option<AshVulkanBufferMemoryBackend>,
         gpu_memory_manager: Option<TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>>,
         swapchain: Option<AndroidVulkanSwapchain>,
@@ -770,6 +784,7 @@ mod android {
                 non_coherent_atom_size: atom_size,
                 graphics_limits,
                 physical_device_name,
+                graphics_queue_lock: Mutex::new(()),
                 buffer_memory_backend: Some(buffer_memory_backend),
                 gpu_memory_manager: None,
                 swapchain: None,
@@ -922,6 +937,10 @@ mod android {
                 format,
                 layout,
                 representation,
+                extent: vk::Extent2D { width: request.width, height: request.height },
+                mip_levels: 1,
+                array_layers: request.layers,
+                current_layout: vk::ImageLayout::UNDEFINED,
             })
         }
 
