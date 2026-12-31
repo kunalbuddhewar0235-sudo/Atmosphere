@@ -2297,7 +2297,7 @@ impl GuestMemory {
         let mut touched_regions = Vec::<u64>::new();
         touched_regions.try_reserve_exact(self.regions.len())
             .map_err(|_| MemoryError::AllocationFailure)?;
-        for (base, region) in &self.regions {
+        for (base, region) in self.regions.iter() {
             if region.pages.iter().any(|slot| {
                 touched_page_ids.binary_search(&(FallibleShared::as_ptr(slot) as usize)).is_ok()
             }) {
