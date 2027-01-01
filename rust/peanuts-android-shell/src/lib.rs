@@ -2894,12 +2894,49 @@ fn load_title_from_package_file(
     }
 
     if status != TITLE_SESSION_OK {
+        let detail_len = (report.failure_detail_len as usize)
+            .min(report.failure_detail.len());
+        let detail = String::from_utf8_lossy(&report.failure_detail[..detail_len]);
+        if detail.is_empty() {
+            return Err(format!(
+                "TITLE LOAD FAILED: status {}, guest-memory status {}",
+                status, plan.status,
+            ));
+        }
         return Err(format!(
-            "TITLE LOAD FAILED: status {}, guest-memory status {}",
-            status, plan.status,
+            "TITLE LOAD FAILED: status {}, guest-memory status {}; {}",
+            status, plan.status, detail,
         ));
     }
     Ok(report)
+}
+
+#[cfg(target_os = "android")]
+fn title_execution_failure_detail(report: PeanutsTitleSessionStepReport) -> String {
+    let reason = if report.status != TITLE_SESSION_OK {
+        format!("GUEST EXECUTION API FAILED WITH STATUS {}", report.status)
+    } else {
+        match report.cpu_fault_kind {
+            1 => String::from("GUEST MEMORY ACCESS FAULT"),
+            2 => String::from("MISALIGNED AARCH64 PROGRAM COUNTER"),
+            3 => String::from("AARCH64 PROGRAM COUNTER OVERFLOW"),
+            4 => format!(
+                "UNSUPPORTED AARCH64 INSTRUCTION 0x{:08X}",
+                report.fault_instruction,
+            ),
+            _ if report.disposition == 4 => String::from("GUEST PROCESS FAULTED"),
+            _ => format!(
+                "GUEST PROCESS STOPPED (state {}, disposition {})",
+                report.process_state,
+                report.disposition,
+            ),
+        }
+    };
+    format!(
+        "TITLE STOPPED: {}; thread {}",
+        reason,
+        report.thread_id,
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -3193,6 +3230,7 @@ pub fn android_main(app: AndroidApp) {
     let mut launcher = LauncherState::new(&app);
     let mut last_storage_access_check = Instant::now();
     let mut last_memory_policy_update: Option<Instant> = None;
+    let mut pending_title_fault: Option<PeanutsTitleSessionStepReport> = None;
     let memory_policy_interval = Duration::from_secs(5);
 
     while !destroy_requested {
@@ -3644,9 +3682,13 @@ pub fn android_main(app: AndroidApp) {
                                 )
                             };
                             if status != TITLE_SESSION_OK {
+                                step.status = status;
+                                pending_title_fault.get_or_insert(step);
                                 eprintln!(
                                     "Peanuts guest execution slice failed for session {session_handle}: {status}"
                                 );
+                            } else if step.process_state == 7 || step.disposition == 4 {
+                                pending_title_fault.get_or_insert(step);
                             }
                         }
                     } else {
@@ -3833,6 +3875,18 @@ pub fn android_main(app: AndroidApp) {
                         }
                     }
                 }
+                }
+            }
+        }
+        if let Some(report) = pending_title_fault {
+            let detail = title_execution_failure_detail(report);
+            match stop_active_title_session(&mut active_vulkan_window) {
+                Ok(()) => {
+                    pending_title_fault = None;
+                    launcher.status = detail;
+                }
+                Err(error) => {
+                    launcher.status = format!("{detail}; {error}");
                 }
             }
         }
