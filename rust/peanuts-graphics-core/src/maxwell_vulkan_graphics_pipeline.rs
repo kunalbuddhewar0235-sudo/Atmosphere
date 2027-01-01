@@ -22,9 +22,9 @@
 //! this path. One single-layer PITCH B197 RT0 target is supported through an
 //! offscreen Vulkan color attachment and native guest-buffer upload/writeback.
 //! General control flow, filtered sampler instructions, block-linear/array
-//! render targets, MRT, depth/stencil, constant-color and dual-source blend
-//! factors, logic operations, and full Maxwell viewport/scissor translation
-//! remain unsupported and must fail closed.
+//! render targets, MRT, depth/stencil, dual-source blend factors, logic
+//! operations, and full Maxwell viewport/scissor translation remain unsupported
+//! and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_blend_state::{
@@ -1980,7 +1980,11 @@ impl VulkanGraphicsDrawExecutor {
         let color_blend_attachment = [blend_state.to_vulkan()];
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
             .attachments(&color_blend_attachment);
-        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+        ];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
@@ -2523,12 +2527,14 @@ impl VulkanGraphicsDrawExecutor {
                 fragment_module,
                 fragment_digest,
             )?;
+            let blend_constants = blend_state.blend_constants();
             unsafe {
                 self.device.cmd_bind_pipeline(
                     command_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
                     pipeline,
                 );
+                self.device.cmd_set_blend_constants(command_buffer, &blend_constants);
             }
             if let Some(pair) = guest_pair {
                 self.bind_guest_resources(
@@ -3566,6 +3572,7 @@ mod tests {
             destination_alpha: vk::BlendFactor::ZERO,
             alpha_operation: vk::BlendOp::ADD,
             write_mask: vk::ColorComponentFlags::RGBA,
+            blend_constant_bits: [0; 4],
         };
         let base = compute_pipeline_cache_key_with_blend(
             42, vk::Format::R8G8B8A8_UNORM, [1; 32], [2; 32], disabled,
