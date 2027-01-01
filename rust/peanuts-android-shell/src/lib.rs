@@ -1464,7 +1464,9 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
 #[cfg(target_os = "android")]
 const LAUNCHER_INSTRUCTION_BUDGET: u64 = 100_000;
 #[cfg(target_os = "android")]
-const LAUNCHER_VISIBLE_ENTRIES: usize = 7;
+const LAUNCHER_VISIBLE_ENTRIES: usize = 5;
+#[cfg(target_os = "android")]
+const LAUNCHER_DOCK_ACTIONS: usize = 7;
 #[cfg(target_os = "android")]
 const LAUNCHER_MAX_ENTRIES: usize = 256;
 
@@ -1478,6 +1480,13 @@ struct LauncherGameEntry {
 #[cfg(target_os = "android")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LauncherScreen { Library, Browser, KeyManager, ContentManager }
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LauncherFocus {
+    GameTiles,
+    SystemDock,
+}
 
 #[cfg(target_os = "android")]
 const BROWSER_VISIBLE_ENTRIES: usize = 7;
@@ -1512,6 +1521,8 @@ struct LauncherState {
     browser_truncated: bool,
     browser_touch: Option<BrowserTouchState>,
     content_selected_index: usize,
+    home_focus: LauncherFocus,
+    dock_selected_index: usize,
     shared_root_accessible: bool,
     registry_dir: PathBuf,
     settings_file: PathBuf,
@@ -1553,6 +1564,8 @@ impl LauncherState {
             browser_entries: Vec::new(), browser_selected_index: 0,
             browser_scroll_offset: 0, browser_truncated: false, browser_touch: None,
             content_selected_index: 0,
+            home_focus: LauncherFocus::GameTiles,
+            dock_selected_index: 0,
             shared_root_accessible, registry_dir, settings_file,
             #[cfg(feature = "graphics-diagnostics")]
             diagnostics_open: false,
@@ -1634,6 +1647,41 @@ impl LauncherState {
     fn toggle_fps(&mut self) {
         self.target_fps = if self.target_fps == 60 { 30 } else { 60 };
         self.status = format!("NATIVE {} FPS SELECTED", self.target_fps);
+    }
+
+    fn activate_dock_action(&mut self) {
+        match self.dock_selected_index {
+            0 => self.launch_selected(),
+            1 => self.open_browser(storage::BrowserMode::GameFolder),
+            2 => {
+                self.screen = LauncherScreen::KeyManager;
+                self.status = String::from("CONSOLE KEY MANAGER");
+            }
+            3 => {
+                if self.entries.get(self.selected_index).is_some() {
+                    self.content_selected_index = 0;
+                    self.screen = LauncherScreen::ContentManager;
+                } else {
+                    self.status = String::from("SELECT A GAME BEFORE OPENING CONTENT");
+                }
+            }
+            4 => self.toggle_fps(),
+            5 => {
+                #[cfg(feature = "graphics-diagnostics")]
+                {
+                    self.diagnostics_open = true;
+                    self.diagnostic_requested = false;
+                    self.diagnostic_report = None;
+                    self.status = String::from("GRAPHICS DIAGNOSTICS");
+                }
+                #[cfg(not(feature = "graphics-diagnostics"))]
+                {
+                    self.status = String::from("GRAPHICS DIAGNOSTICS NOT INCLUDED IN THIS BUILD");
+                }
+            }
+            6 => self.refresh(),
+            _ => {}
+        }
     }
 
     fn launch_selected(&mut self) {
@@ -1742,44 +1790,34 @@ impl LauncherState {
             return true;
         }
 
-        if logical_y >= 28.0 && logical_y <= 84.0 && logical_x >= 790.0 {
-            self.toggle_fps();
-            return true;
-        }
-        if logical_x >= 625.0
-            && logical_x <= 920.0
-            && logical_y >= 405.0
-            && logical_y <= 480.0
+        if (132.0..385.0).contains(&logical_y)
+            && (34.0..912.0).contains(&logical_x)
         {
-            self.launch_selected();
-            return true;
-        }
-        if logical_x >= 28.0
-            && logical_x <= 585.0
-            && logical_y >= 150.0
-            && logical_y < 150.0 + LAUNCHER_VISIBLE_ENTRIES as f32 * 42.0
-        {
-            let row = ((logical_y - 150.0) / 42.0) as usize;
-            let index = self.visible_start().saturating_add(row);
-            if index < self.entries.len() {
-                self.selected_index = index;
-                self.status = format!("SELECTED {}", self.entries[index].name);
-            }
-            return true;
-        }
-        if logical_y >= 454.0 && logical_y <= 500.0 {
-            if (28.0..150.0).contains(&logical_x) { self.refresh(); return true; }
-            if (155.0..285.0).contains(&logical_x) { self.open_browser(storage::BrowserMode::GameFolder); return true; }
-            if (292.0..387.0).contains(&logical_x) { self.screen = LauncherScreen::KeyManager; return true; }
-            if (394.0..540.0).contains(&logical_x) {
-                if self.entries.get(self.selected_index).is_some() {
-                    self.content_selected_index = 0;
-                    self.screen = LauncherScreen::ContentManager;
-                } else {
-                    self.status = String::from("SELECT A BASE GAME FIRST");
+            let slot = ((logical_x - 34.0) / 178.0) as usize;
+            if slot < LAUNCHER_VISIBLE_ENTRIES {
+                let tile_left = 34.0 + slot as f32 * 178.0;
+                if logical_x < tile_left + 164.0 {
+                    let index = self.visible_start().saturating_add(slot);
+                    if index < self.entries.len() {
+                        self.selected_index = index;
+                        self.home_focus = LauncherFocus::GameTiles;
+                        self.status = format!("SELECTED {}", self.entries[index].name);
+                    }
                 }
-                return true;
             }
+            return true;
+        }
+        if (414.0..496.0).contains(&logical_y) && (30.0..942.0).contains(&logical_x) {
+            let slot = ((logical_x - 30.0) / 132.0) as usize;
+            if slot < LAUNCHER_DOCK_ACTIONS {
+                let dock_left = 30.0 + slot as f32 * 132.0;
+                if logical_x < dock_left + 120.0 {
+                    self.home_focus = LauncherFocus::SystemDock;
+                    self.dock_selected_index = slot;
+                    self.activate_dock_action();
+                }
+            }
+            return true;
         }
         false
     }
@@ -2027,14 +2065,14 @@ impl LauncherState {
 
     fn settings_overlay_rects(&self, width: u32, height: u32) -> Vec<VulkanOverlayRect> {
         let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else { return Vec::new(); };
-        let frame = [0.018, 0.028, 0.050, 1.0];
-        let panel = [0.055, 0.080, 0.125, 1.0];
-        let row = [0.075, 0.105, 0.160, 1.0];
-        let selected = [0.12, 0.28, 0.48, 1.0];
-        let button = [0.08, 0.25, 0.42, 1.0];
-        let white = [0.92, 0.95, 1.0, 1.0];
-        let muted = [0.58, 0.68, 0.80, 1.0];
-        let warning = [1.0, 0.72, 0.28, 1.0];
+        let frame = [0.88, 0.92, 0.96, 1.0];
+        let panel = [0.98, 0.99, 1.0, 1.0];
+        let row = [0.91, 0.94, 0.97, 1.0];
+        let selected = [0.72, 0.91, 0.97, 1.0];
+        let button = [0.02, 0.62, 0.79, 1.0];
+        let white = [0.09, 0.15, 0.23, 1.0];
+        let muted = [0.34, 0.42, 0.52, 1.0];
+        let warning = [0.78, 0.30, 0.14, 1.0];
         canvas.rect(0.0, 0.0, 960.0, 540.0, frame);
         canvas.rect(20.0, 18.0, 920.0, 68.0, panel);
         canvas.rect(20.0, 100.0, 680.0, 400.0, panel);
@@ -2337,132 +2375,134 @@ impl LauncherState {
         let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else {
             return Vec::new();
         };
-        let frame = [0.018, 0.028, 0.050, 1.0];
-        let panel = [0.055, 0.080, 0.125, 1.0];
-        let row = [0.075, 0.105, 0.160, 1.0];
-        let selected = [0.12, 0.28, 0.48, 1.0];
-        let button = [0.08, 0.25, 0.42, 1.0];
-        let white = [0.92, 0.95, 1.0, 1.0];
-        let muted = [0.58, 0.68, 0.80, 1.0];
-        let warning = [1.0, 0.72, 0.28, 1.0];
+        // Original Switch 1-inspired home layout in a fixed 16:9 canvas.
+        // The UI uses native Vulkan overlay rectangles and original vector-like cover art.
+        let background = [0.88, 0.92, 0.96, 1.0];
+        let surface = [0.98, 0.99, 1.0, 1.0];
+        let surface_alt = [0.91, 0.94, 0.97, 1.0];
+        let ink = [0.09, 0.15, 0.23, 1.0];
+        let muted = [0.34, 0.42, 0.52, 1.0];
+        let accent = [0.02, 0.62, 0.79, 1.0];
+        let accent_light = [0.72, 0.91, 0.97, 1.0];
+        let orange = [0.93, 0.39, 0.24, 1.0];
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let shadow = [0.76, 0.82, 0.89, 1.0];
 
-        // Panel and row backgrounds are emitted first.
-        canvas.rect(0.0, 0.0, 960.0, 540.0, frame);
-        canvas.rect(20.0, 18.0, 920.0, 68.0, panel);
-        canvas.rect(20.0, 100.0, 570.0, 400.0, panel);
-        canvas.rect(600.0, 100.0, 340.0, 400.0, panel);
-        for row_index in 0..LAUNCHER_VISIBLE_ENTRIES {
-            let y = 150.0 + row_index as f32 * 42.0;
-            canvas.rect(30.0, y, 550.0, 38.0, row);
-        }
-        if !self.entries.is_empty() {
-            let selected_row = self.selected_index.saturating_sub(self.visible_start());
-            if selected_row < LAUNCHER_VISIBLE_ENTRIES {
-                canvas.rect(
-                    30.0,
-                    150.0 + selected_row as f32 * 42.0,
-                    550.0,
-                    38.0,
-                    selected,
-                );
+        canvas.rect(0.0, 0.0, 960.0, 540.0, background);
+
+        // Profile and console-status strip.
+        canvas.rect(0.0, 0.0, 960.0, 82.0, surface);
+        canvas.rect(28.0, 20.0, 42.0, 42.0, accent);
+        canvas.rect(33.0, 25.0, 32.0, 32.0, [0.04, 0.42, 0.57, 1.0]);
+        canvas.text("P", 42.0, 29.0, 3.1, white, 1);
+        canvas.text("PEANUTS ATMOSPHERE", 84.0, 24.0, 1.35, ink, 28);
+        canvas.text("PLAYER 1  |  ANDROID ARM64", 84.0, 49.0, 0.82, muted, 34);
+        canvas.rect(730.0, 22.0, 200.0, 40.0, surface_alt);
+        canvas.text("NATIVE", 748.0, 29.0, 0.92, muted, 12);
+        canvas.text(&format!("{} FPS", self.target_fps), 817.0, 28.0, 1.2, accent, 10);
+
+        // Main title row and horizontally browsable game tiles.
+        canvas.text("PLAY", 34.0, 99.0, 1.65, ink, 10);
+        canvas.text("RECENT GAMES", 105.0, 103.0, 0.92, muted, 20);
+        canvas.text(&format!("{} TITLES", self.entries.len()), 818.0, 103.0, 0.9, muted, 16);
+
+        let first = self.visible_start();
+        if self.entries.is_empty() {
+            canvas.rect(30.0, 132.0, 900.0, 226.0, surface);
+            canvas.rect(44.0, 146.0, 172.0, 198.0, accent_light);
+            canvas.rect(64.0, 166.0, 132.0, 158.0, [0.82, 0.91, 0.96, 1.0]);
+            canvas.text("+", 112.0, 202.0, 5.0, accent, 1);
+            canvas.text("NO GAMES IN LIBRARY", 244.0, 192.0, 1.55, ink, 30);
+            canvas.text("SELECT FOLDER TO ADD YOUR NSP OR XCI FILES", 244.0, 232.0, 0.92, muted, 52);
+            canvas.text("THEN CHOOSE A GAME TILE TO LOAD IT", 244.0, 262.0, 0.92, muted, 46);
+        } else {
+            for (slot, entry) in self.entries.iter().skip(first)
+                .take(LAUNCHER_VISIBLE_ENTRIES).enumerate()
+            {
+                let x = 34.0 + slot as f32 * 178.0;
+                let y = 136.0;
+                let is_selected = first + slot == self.selected_index;
+                let (cover, accent_a, accent_b) = launcher_cover_palette(&entry.name);
+
+                // Soft shadow and cyan focus ring surround the active game tile.
+                canvas.rect(x - 1.0, y + 5.0, 166.0, 220.0, shadow);
+                if is_selected && self.home_focus == LauncherFocus::GameTiles {
+                    canvas.rect(x - 4.0, y - 4.0, 172.0, 226.0, accent);
+                    canvas.rect(x - 1.0, y - 1.0, 166.0, 220.0, white);
+                } else {
+                    canvas.rect(x, y, 164.0, 218.0, white);
+                }
+                canvas.rect(x + 3.0, y + 3.0, 158.0, 212.0, cover);
+
+                // Abstract cover composition with a filename-derived palette.
+                canvas.rect(x + 3.0, y + 3.0, 158.0, 10.0, accent_a);
+                canvas.rect(x + 14.0, y + 29.0, 136.0, 5.0, accent_b);
+                canvas.rect(x + 14.0, y + 43.0, 92.0, 4.0, [0.88, 0.92, 0.96, 0.88]);
+                canvas.rect(x + 14.0, y + 58.0, 18.0, 82.0, accent_a);
+                canvas.rect(x + 39.0, y + 70.0, 108.0, 16.0, accent_b);
+                canvas.rect(x + 55.0, y + 94.0, 92.0, 12.0, accent_a);
+                canvas.rect(x + 39.0, y + 114.0, 64.0, 10.0, accent_b);
+                canvas.rect(x + 111.0, y + 111.0, 36.0, 24.0, accent_a);
+                canvas.rect(x + 14.0, y + 145.0, 136.0, 62.0, [0.035, 0.07, 0.12, 0.94]);
+
+                let initial = entry.name.chars().find(|character| character.is_ascii_alphanumeric())
+                    .map(|character| character.to_ascii_uppercase())
+                    .unwrap_or('G');
+                let initial = initial.to_string();
+                canvas.text(&initial, x + 64.0, y + 67.0, 6.2, white, 1);
+
+                let extension = entry.path.extension().and_then(|value| value.to_str())
+                    .unwrap_or("PKG").to_ascii_uppercase();
+                canvas.text(&truncate_ascii(&extension, 4), x + 119.0, y + 17.0, 0.72, white, 5);
+                canvas.text(&truncate_ascii(&entry.name, 20), x + 12.0, y + 164.0, 1.08, white, 22);
+                canvas.text(package_format_label(&entry.path), x + 12.0, y + 188.0, 0.58, accent_light, 24);
             }
         }
-        canvas.rect(28.0, 455.0, 120.0, 36.0, button);
-        canvas.rect(155.0, 455.0, 130.0, 36.0, button);
-        canvas.rect(292.0, 455.0, 95.0, 36.0, button);
-        canvas.rect(394.0, 455.0, 145.0, 36.0, button);
-        canvas.rect(625.0, 410.0, 290.0, 60.0, button);
-        canvas.rect(800.0, 33.0, 120.0, 38.0, button);
 
-        // Keep glyphs together by color so Vulkan clears each text layer in
-        // one batched command rather than issuing a command per glyph pixel.
-        canvas.text("PEANUTS ATMOSPHERE", 38.0, 34.0, 2.2, white, 28);
-        canvas.text("RUST NATIVE LAUNCHER", 40.0, 66.0, 1.25, muted, 30);
-        canvas.text("GAME LIBRARY", 40.0, 116.0, 1.7, white, 24);
-        canvas.text("TITLE DETAILS", 622.0, 116.0, 1.7, white, 24);
-        canvas.text(
-            &format!("FPS: {}", self.target_fps),
-            813.0,
-            46.0,
-            1.8,
-            white,
-            10,
-        );
-        let first = self.visible_start();
-        for (row_index, entry) in self
-            .entries
-            .iter()
-            .skip(first)
-            .take(LAUNCHER_VISIBLE_ENTRIES)
-            .enumerate()
-        {
-            let label = truncate_ascii(&entry.name, 42);
+        // A live system-action dock inspired by the Switch home action rail.
+        canvas.rect(18.0, 402.0, 924.0, 94.0, surface);
+        let dock_labels = ["PLAY", "FOLDER", "KEYS", "CONTENT", "FPS", "DIAG", "REFRESH"];
+        let fps_glyph = if self.target_fps == 60 { "60" } else { "30" };
+        let dock_glyphs = ["A", "F", "K", "C", fps_glyph, "T", "R"];
+        for index in 0..LAUNCHER_DOCK_ACTIONS {
+            let x = 30.0 + index as f32 * 132.0;
+            let selected = self.home_focus == LauncherFocus::SystemDock
+                && self.dock_selected_index == index;
+            if selected {
+                canvas.rect(x - 3.0, 411.0, 126.0, 76.0, accent);
+                canvas.rect(x, 414.0, 120.0, 70.0, accent_light);
+            } else {
+                canvas.rect(x, 414.0, 120.0, 70.0, surface_alt);
+            }
+            let glyph_x = x + if dock_glyphs[index].len() > 1 { 48.0 } else { 54.0 };
+            canvas.rect(x + 44.0, 420.0, 32.0, 27.0, if selected { accent } else { white });
             canvas.text(
-                &format!("{} {}", if first + row_index == self.selected_index { ">" } else { " " }, label),
-                42.0,
-                162.0 + row_index as f32 * 42.0,
-                1.55,
-                white,
-                45,
+                dock_glyphs[index],
+                glyph_x,
+                426.0,
+                if dock_glyphs[index].len() > 1 { 1.05 } else { 1.75 },
+                if selected { white } else { accent },
+                2,
             );
+            canvas.text(dock_labels[index], x + 8.0, 458.0, 0.78, ink, 17);
         }
-        if let Some(entry) = self.entries.get(self.selected_index) {
-            let format = package_format_label(&entry.path);
-            canvas.text("SELECTED TITLE", 624.0, 165.0, 1.45, muted, 24);
-            canvas.text(&truncate_ascii(&entry.name, 25), 624.0, 192.0, 1.45, white, 25);
-            canvas.text(format, 624.0, 230.0, 1.45, white, 22);
-            canvas.text("AUTHENTICATED LOAD", 624.0, 266.0, 1.35, muted, 24);
-            canvas.text("PROD.KEYS REQUIRED", 624.0, 295.0, 1.35, muted, 25);
-            canvas.text("TITLE.KEYS WHEN NEEDED", 624.0, 322.0, 1.2, muted, 26);
-            canvas.text(if self.keys_dir.join("prod.keys").is_file() { "PROD.KEYS IMPORTED" } else { "PROD.KEYS MISSING" }, 624.0, 350.0, 0.95, if self.keys_dir.join("prod.keys").is_file() { white } else { warning }, 28);
-            canvas.text(if self.keys_dir.join("title.keys").is_file() { "TITLE.KEYS IMPORTED" } else { "TITLE.KEYS OPTIONAL" }, 624.0, 375.0, 0.95, muted, 28);
-        } else {
-            canvas.text("NO PACKAGE SELECTED", 624.0, 180.0, 1.35, muted, 25);
-            canvas.text("COPY NSP OR XCI FILES", 624.0, 215.0, 1.2, muted, 27);
-            canvas.text("INTO THE GAMES FOLDER", 624.0, 242.0, 1.2, muted, 27);
-            canvas.text(if self.keys_dir.join("prod.keys").is_file() { "PROD.KEYS IMPORTED" } else { "PROD.KEYS MISSING" }, 624.0, 290.0, 0.95, if self.keys_dir.join("prod.keys").is_file() { white } else { warning }, 28);
-            canvas.text(if self.keys_dir.join("title.keys").is_file() { "TITLE.KEYS IMPORTED" } else { "TITLE.KEYS OPTIONAL" }, 624.0, 318.0, 0.95, muted, 28);
-        }
-        canvas.text("REFRESH", 48.0, 466.0, 1.1, white, 14);
-        canvas.text("FOLDER", 184.0, 466.0, 1.1, white, 12);
-        canvas.text("KEYS", 318.0, 466.0, 1.1, white, 10);
-        canvas.text("CONTENT", 423.0, 466.0, 1.0, white, 15);
-        canvas.text(
-            if self.loading { "LOADING..." } else { "LOAD TITLE" },
-            700.0,
-            430.0,
-            1.9,
-            white,
-            20,
-        );
-        canvas.text(
-            &format!("{} TITLES", self.entries.len()),
-            40.0,
-            510.0,
-            1.2,
-            muted,
-            14,
-        );
-        canvas.text(
-            "BACK BUTTON STOPS A RUNNING TITLE",
-            240.0,
-            510.0,
-            1.2,
-            muted,
-            36,
-        );
 
-        let status = truncate_ascii(&self.status, 78);
-        canvas.text(&status, 40.0, 485.0, 1.2, warning, 78);
-        canvas.rect(0.0, 528.0, 960.0, 12.0, panel);
+        // D-pad instructions and current loading state.
         canvas.text(
-            &truncate_ascii(&format!("GAMES: {}", self.games_dir.display()), 76),
-            35.0,
-            530.0,
-            0.8,
+            "LEFT/RIGHT SELECT  UP GAMES  DOWN DOCK  A OPEN",
+            32.0,
+            508.0,
+            0.78,
             muted,
-            76,
+            58,
         );
+        let status = truncate_ascii(&self.status, 45);
+        canvas.text(&status, 650.0, 508.0, 0.72, if self.loading { orange } else { muted }, 45);
+        if self.loading {
+            canvas.rect(32.0, 493.0, 896.0, 2.0, accent_light);
+            canvas.rect(32.0, 493.0, 180.0, 2.0, accent);
+        }
+
         canvas.into_rects()
     }
 }
@@ -2495,6 +2535,25 @@ fn package_format_label(path: &Path) -> &'static str {
         "XCI GAME CARD"
     } else {
         "NSP PACKAGE"
+    }
+}
+
+#[cfg(target_os = "android")]
+fn launcher_cover_palette(name: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    // Original geometric cover colors derived from the selected filename.
+    // This renderer does not bundle Nintendo or third-party game cover art.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    match hash % 6 {
+        0 => ([0.08, 0.18, 0.32, 1.0], [0.12, 0.64, 0.76, 1.0], [0.92, 0.49, 0.28, 1.0]),
+        1 => ([0.22, 0.12, 0.30, 1.0], [0.72, 0.30, 0.56, 1.0], [0.95, 0.73, 0.38, 1.0]),
+        2 => ([0.08, 0.25, 0.22, 1.0], [0.32, 0.70, 0.48, 1.0], [0.82, 0.84, 0.46, 1.0]),
+        3 => ([0.20, 0.18, 0.36, 1.0], [0.40, 0.48, 0.84, 1.0], [0.90, 0.54, 0.39, 1.0]),
+        4 => ([0.28, 0.16, 0.10, 1.0], [0.84, 0.46, 0.22, 1.0], [0.92, 0.78, 0.45, 1.0]),
+        _ => ([0.09, 0.23, 0.32, 1.0], [0.22, 0.62, 0.82, 1.0], [0.77, 0.85, 0.92, 1.0]),
     }
 }
 
@@ -2664,6 +2723,8 @@ fn launcher_glyph(character: char) -> [u8; 7] {
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
         '>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
         '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
         _ => [0; 7],
@@ -2789,10 +2850,23 @@ fn handle_launcher_input_event(
                 return InputStatus::Handled;
             }
             match key_code {
-                19 => launcher.move_selection(-1),
-                20 => launcher.move_selection(1),
-                21 | 22 => launcher.toggle_fps(),
-                23 | 66 | 96 => launcher.launch_selected(),
+                19 => launcher.home_focus = LauncherFocus::GameTiles,
+                20 => launcher.home_focus = LauncherFocus::SystemDock,
+                21 if launcher.home_focus == LauncherFocus::GameTiles => launcher.move_selection(-1),
+                22 if launcher.home_focus == LauncherFocus::GameTiles => launcher.move_selection(1),
+                21 if launcher.home_focus == LauncherFocus::SystemDock => {
+                    launcher.dock_selected_index = launcher.dock_selected_index.saturating_sub(1);
+                }
+                22 if launcher.home_focus == LauncherFocus::SystemDock => {
+                    launcher.dock_selected_index = launcher.dock_selected_index.saturating_add(1)
+                        .min(LAUNCHER_DOCK_ACTIONS - 1);
+                }
+                23 | 66 | 96 if launcher.home_focus == LauncherFocus::GameTiles => {
+                    launcher.launch_selected();
+                }
+                23 | 66 | 96 if launcher.home_focus == LauncherFocus::SystemDock => {
+                    launcher.activate_dock_action();
+                }
                 _ => return InputStatus::Unhandled,
             }
             InputStatus::Handled
