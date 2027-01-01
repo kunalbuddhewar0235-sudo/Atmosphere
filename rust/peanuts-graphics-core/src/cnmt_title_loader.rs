@@ -196,6 +196,7 @@ fn load_verified_cnmt_from_pfs0_archive(
     let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
     parsed.summary.trailing_digest_verified = 1;
     drop(bytes);
+    drop(_input_reservation);
 
     let retained_bytes = core::mem::size_of::<VerifiedCnmt>()
         .checked_add(parsed.content_records.capacity().checked_mul(
