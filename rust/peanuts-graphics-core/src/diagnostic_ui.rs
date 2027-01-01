@@ -707,7 +707,7 @@ impl DiagnosticUiModel {
         if pools.snapshot().total_used_bytes != 0 {
             return (DiagnosticTestState::Failed, "POOL LEASES DID NOT RELEASE AFTER DROP");
         }
-        (DiagnosticTestState::Passed, "4 GIB PLAN, 3 LAZY GUEST PAGES CHARGED/READ BACK/RECLAIMED, APPLET/SYSTEM RESERVATION AND RELEASE VERIFIED")
+        (DiagnosticTestState::Passed, "4 GIB PLAN, 3 LAZY GUEST PAGES CHARGED/READ BACK, REUSE-CACHED ON UNMAP AND RECLAIMED ON PRESSURE TRIM, APPLET/SYSTEM VERIFIED")
     }
 
     /// Exercises the same live pool ledger used by the title runtime. These
