@@ -975,9 +975,10 @@ pub struct AuthenticatedTitleRuntime {
     /// Immutable package sources remain open for the complete title-session
     /// lifetime so a guest filesystem service can expose authenticated content
     /// without reopening mutable user-selected paths.
-    retained_base_package: Option<FileSource>,
-    retained_update_packages: Vec<FileSource>,
-    retained_add_on_packages: Vec<FileSource>,
+    retained_base_package: Option<std::sync::Arc<FileSource>>,
+    retained_update_packages: Vec<std::sync::Arc<FileSource>>,
+    retained_add_on_packages: Vec<std::sync::Arc<FileSource>>,
+    authenticated_fsp_backend: Option<std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>>,
     released: bool,
 }
 
@@ -1675,6 +1676,7 @@ impl AuthenticatedTitleRuntime {
             retained_base_package: None,
             retained_update_packages: Vec::new(),
             retained_add_on_packages: Vec::new(),
+            authenticated_fsp_backend: None,
             released: false,
         })
     }
