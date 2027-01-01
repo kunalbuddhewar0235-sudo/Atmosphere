@@ -1715,8 +1715,8 @@ impl DiagnosticUiModel {
             if self.environment.guest_title_active { [0.42, 0.16, 0.16, 1.0] } else { [0.12, 0.32, 0.22, 1.0] })?;
         let title_button = if self.title_launch_pending { "LOADING TITLE..." }
             else if self.environment.guest_title_active { "STOP TITLE" }
-            else if self.title_can_start() { "START AUTHENTICATED TITLE" }
-            else { "SELECT PACKAGE AND KEYS" };
+            else if self.title_can_start() { "START TITLE SESSION" }
+            else { "SELECT NSP/KEYS" };
         g.text(638.0, 448.0, title_button, 1.1, white, 260.0)?;
         Ok(())
     }
@@ -1932,7 +1932,7 @@ impl DiagnosticUiModel {
         }
         if self.title_picker_mode == TitlePickerMode::TitleKeys {
             g.rect(36.0, 440.0, 270.0, 42.0, [0.10, 0.32, 0.50, 1.0])?;
-            g.text(52.0, 455.0, "SKIP OPTIONAL TITLE.KEYS", 1.05, white, 240.0)?;
+            g.text(52.0, 455.0, "SKIP TITLE.KEYS", 1.05, white, 240.0)?;
         } else {
             g.rect(36.0, 440.0, 270.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
             g.text(55.0, 455.0, "CANCEL", 1.25, white, 230.0)?;
