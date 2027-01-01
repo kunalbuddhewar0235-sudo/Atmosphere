@@ -8,7 +8,6 @@
 
 pub mod romfs;
 pub mod nca_ivfc;
-pub mod nca_ivfc;
 pub mod graphics_batch;
 pub mod memory;
 pub mod horizon_physical_memory;
@@ -226,6 +225,8 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && nca_ctr_reader::abi_self_check()
             && nca_fs_header::abi_self_check()
             && nca_filesystem::abi_self_check()
+            && nca_ivfc::abi_self_check()
+            && romfs::abi_self_check()
             && nca_title_keys::abi_self_check()
             && ticket::abi_self_check()
             && ticket_pki::abi_self_check()

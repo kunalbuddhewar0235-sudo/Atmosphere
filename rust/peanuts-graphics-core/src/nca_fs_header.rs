@@ -262,6 +262,7 @@ impl NcaFsHeaderMetadata {
     }
 }
 
+impl NcaFsHeaderMetadata {
     pub fn validate_contiguous_hashed_romfs(&self) -> Result<(), NcaFsHeaderError> {
         if self.fs_type != NcaFsType::RomFs
             || self.hash_type != NcaHashType::HierarchicalIntegrity
@@ -283,6 +284,8 @@ impl NcaFsHeaderMetadata {
         }
         Ok(())
     }
+
+}
 
 /// Verify a contiguous PartitionFS section and return its PFS0 data region.
 ///
