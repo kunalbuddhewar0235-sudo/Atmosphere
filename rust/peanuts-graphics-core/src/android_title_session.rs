@@ -2188,8 +2188,8 @@ pub unsafe fn peanuts_title_session_stop_and_release(
 
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<usize>() == 8
-        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 40
-        && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
+        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 304
+        && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 72
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
         && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
