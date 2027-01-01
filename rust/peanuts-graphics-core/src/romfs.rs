@@ -226,7 +226,9 @@ impl<'a> RomFsArchive<'a> {
         let _hash_sibling_offset = read_u32(self.source, record + 24, self.source_len)?;
         let name_len = read_u32(self.source, record + 28, self.source_len)?;
         let name = read_name(self.source, self.file_meta, metadata_offset, name_len, ROMFS_FILE_RECORD_SIZE, self.source_len)?;
-        if !self.file_data.contains(data_offset, data_size) {
+        if data_offset > self.file_data.size
+            || data_size > self.file_data.size - data_offset
+        {
             return Err(RomFsError::RegionOutOfBounds);
         }
         Ok(RomFsFile { metadata_offset, parent_offset, name, data_offset, data_size, sibling_offset })
@@ -486,6 +488,6 @@ mod tests {
         put32(&mut bytes, file_meta_offset + 4, 0);
         let source = SliceSource::new(&bytes);
         let archive = RomFsArchive::parse(&source).unwrap();
-        assert_eq!(archive.open_file("missing"), Err(RomFsError::DirectoryCycle));
+        assert!(matches!(archive.open_file("missing"), Err(RomFsError::DirectoryCycle)));
     }
 }
