@@ -433,6 +433,8 @@ mod android {
         images: Vec<vk::Image>,
         image_views: Vec<vk::ImageView>,
         render_pass: vk::RenderPass,
+        load_render_pass: vk::RenderPass,
+        transfer_dst_supported: bool,
         framebuffers: Vec<vk::Framebuffer>,
         // One render-finished semaphore per swapchain image. Reacquiring an
         // image guarantees its previous presentation wait has consumed it.
@@ -449,6 +451,7 @@ mod android {
                 for framebuffer in self.framebuffers.drain(..) {
                     self.device.destroy_framebuffer(framebuffer, None);
                 }
+                self.device.destroy_render_pass(self.load_render_pass, None);
                 self.device.destroy_render_pass(self.render_pass, None);
                 for view in self.image_views.drain(..) {
                     self.device.destroy_image_view(view, None);
@@ -2101,6 +2104,14 @@ mod android {
                 .swapchain
                 .as_ref()
                 .map_or(vk::SwapchainKHR::null(), |current| current.handle);
+            let transfer_dst_supported =
+                capabilities.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST);
+            let image_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | if transfer_dst_supported {
+                    vk::ImageUsageFlags::TRANSFER_DST
+                } else {
+                    vk::ImageUsageFlags::empty()
+                };
             let create_info = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface)
                 .min_image_count(image_count)
@@ -2108,7 +2119,7 @@ mod android {
                 .image_color_space(surface_format.color_space)
                 .image_extent(extent)
                 .image_array_layers(1)
-                .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                .image_usage(image_usage)
                 .image_sharing_mode(sharing_mode)
                 .queue_family_indices(queue_indices)
                 .pre_transform(capabilities.current_transform)
@@ -2212,6 +2223,37 @@ mod android {
                 }
             };
 
+            // A compatible LOAD pass lets an offscreen guest target be
+            // blitted to the acquired swapchain image before presentation.
+            let load_attachment = [vk::AttachmentDescription::default()
+                .format(surface_format.format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)];
+            let load_render_pass_info = vk::RenderPassCreateInfo::default()
+                .attachments(&load_attachment)
+                .subpasses(std::slice::from_ref(&subpass))
+                .dependencies(&dependency);
+            let load_render_pass = match unsafe {
+                self.device.create_render_pass(&load_render_pass_info, None)
+            } {
+                Ok(render_pass) => render_pass,
+                Err(error) => {
+                    unsafe {
+                        self.device.destroy_render_pass(render_pass, None);
+                        for view in image_views.drain(..) {
+                            self.device.destroy_image_view(view, None);
+                        }
+                        loader.destroy_swapchain(handle, None);
+                    }
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+
             // framebuffers was reserved above before the first image view exists.
             for view in image_views.iter().copied() {
                 let attachments = [view];
@@ -2228,6 +2270,7 @@ mod android {
                             for framebuffer in framebuffers.drain(..) {
                                 self.device.destroy_framebuffer(framebuffer, None);
                             }
+                            self.device.destroy_render_pass(load_render_pass, None);
                             self.device.destroy_render_pass(render_pass, None);
                             for view in image_views.drain(..) { self.device.destroy_image_view(view, None); }
                             loader.destroy_swapchain(handle, None);
@@ -2250,6 +2293,7 @@ mod android {
                             for framebuffer in framebuffers.drain(..) {
                                 self.device.destroy_framebuffer(framebuffer, None);
                             }
+                            self.device.destroy_render_pass(load_render_pass, None);
                             self.device.destroy_render_pass(render_pass, None);
                             for view in image_views.drain(..) { self.device.destroy_image_view(view, None); }
                             loader.destroy_swapchain(handle, None);
@@ -2273,6 +2317,8 @@ mod android {
                 images,
                 image_views,
                 render_pass,
+                load_render_pass,
+                transfer_dst_supported,
                 framebuffers,
                 render_finished_semaphores,
                 info,
