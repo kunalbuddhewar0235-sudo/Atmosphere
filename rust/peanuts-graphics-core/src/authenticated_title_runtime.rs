@@ -121,6 +121,20 @@ pub struct PendingGpuDrawBatch {
     _shader_memory_reservations: Vec<std::sync::Arc<PoolReservation>>,
 }
 
+fn reserve_compiled_shader_memory(
+    pools: Option<&GuestMemoryPools>,
+    compiled: &CompiledGuestGraphicsShaderPair,
+) -> Result<Option<std::sync::Arc<PoolReservation>>, PendingDrawStageError> {
+    let Some(pools) = pools else {
+        return Ok(None);
+    };
+    let bytes = compiled.resident_memory_bytes()
+        .ok_or(PendingDrawStageError::AllocationFailure)?;
+    let reservation = pools.reserve_system_core(bytes.max(1))
+        .map_err(PendingDrawStageError::MemoryPool)?;
+    Ok(Some(std::sync::Arc::new(reservation)))
+}
+
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
     fn from(value: MemoryError) -> Self { Self::Memory(value) }
 }
@@ -1240,16 +1254,10 @@ impl AuthenticatedTitleRuntime {
             (None, None) => return Err(PendingDrawStageError::GuestShaderStageConfiguration),
         }.map_err(PendingDrawStageError::GuestShaderTranslation)?;
         let compiled = std::sync::Arc::new(compiled);
-        let reservation = match self.memory_pools.as_ref() {
-            Some(pools) => {
-                let bytes = compiled.resident_memory_bytes()
-                    .ok_or(PendingDrawStageError::AllocationFailure)?;
-                let reservation = pools.reserve_system_core(bytes.max(1))
-                    .map_err(PendingDrawStageError::MemoryPool)?;
-                Some(std::sync::Arc::new(reservation))
-            }
-            None => None,
-        };
+        let reservation = reserve_compiled_shader_memory(
+            self.memory_pools.as_ref(),
+            &compiled,
+        )?;
         Ok(Some((key, compiled, reservation)))
     }
 
@@ -1678,6 +1686,47 @@ pub(crate) mod tests {
             &config,
             None,
         ).unwrap()
+    }
+
+    #[test]
+    fn compiled_shader_system_reservation_lives_until_last_gpu_batch_owner_drops() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+        use crate::maxwell_vulkan_graphics_pipeline::SpirvShaderModule;
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let compiled = CompiledGuestGraphicsShaderPair {
+            vertex_spirv: SpirvShaderModule {
+                words: vec![0x0723_0203, 0x0001_0300, 0x5045_4101, 1, 0],
+                batch_lane_count: None,
+            },
+            fragment_spirv: SpirvShaderModule {
+                words: vec![0x0723_0203, 0x0001_0300, 0x5045_4101, 1, 0],
+                batch_lane_count: None,
+            },
+            vertex_digest: [0; 32],
+            fragment_digest: [0; 32],
+            vertex_inputs: std::collections::HashMap::new(),
+            constant_buffers: std::collections::HashMap::new(),
+        };
+        let expected_bytes = compiled.resident_memory_bytes().unwrap();
+        let lease = reserve_compiled_shader_memory(Some(&pools), &compiled)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pools.snapshot().system_core_used_bytes, expected_bytes);
+
+        let gpu_batch_lease = std::sync::Arc::clone(&lease);
+        drop(lease);
+        assert_eq!(pools.snapshot().system_core_used_bytes, expected_bytes);
+
+        drop(gpu_batch_lease);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
     }
 
     #[test]
