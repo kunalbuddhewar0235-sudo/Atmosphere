@@ -1603,6 +1603,59 @@ pub(crate) mod tests {
         authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).unwrap()
     }
 
+    pub(crate) fn initialized_runtime_with_memory_pools() -> AuthenticatedTitleRuntime {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+        const NOP: u32 = 0xD503_201F;
+        const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(pool_plan).unwrap();
+        let mut memory = GuestMemory::new_with_pools(
+            pool_plan.application_gameplay_bytes,
+            pools.clone(),
+        ).unwrap();
+        let code = [NOP, SVC_EXIT_PROCESS]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code)).unwrap();
+
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let token = coordinator.create_process(memory).unwrap();
+        let loaded = LoadedAuthenticatedProgramNso {
+            module: LoadedNsoModule {
+                module_base: 0x1000,
+                image_size: PAGE_SIZE as u64,
+                text_address: 0x1000,
+                rodata_address: None,
+                data_address: None,
+                bss_address: None,
+                mapped_segment_count: 1,
+                mapped_bytes: PAGE_SIZE as u64,
+            },
+            npdm: authenticated_test_metadata(),
+        };
+        let config = AuthenticatedTitleRuntimeConfig {
+            guest_memory_budget_bytes: pool_plan.application_gameplay_bytes,
+            main_stack_base: 0x3000,
+            main_stack_size: PAGE_SIZE,
+            module_base: 0x1000,
+            ..AuthenticatedTitleRuntimeConfig::default()
+        };
+        AuthenticatedTitleRuntime::publish_loaded_program(
+            coordinator,
+            token,
+            loaded,
+            &config,
+            Some(pools),
+        ).unwrap()
+    }
+
     fn initialized_runtime() -> AuthenticatedTitleRuntime {
         const NOP: u32 = 0xD503_201F;
         const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
