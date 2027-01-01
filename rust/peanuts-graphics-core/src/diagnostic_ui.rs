@@ -226,6 +226,11 @@ impl Geometry {
         color: [f32; 4],
         max_width: f32,
     ) -> Result<(), DiagnosticUiError> {
+        // At the logical UI scale, one bitmap-font pixel was sub-physical-
+        // pixel on the phone. Scale the glyph itself and its layout budget
+        // together so labels remain readable without changing their anchors.
+        let scale = scale * 2.0;
+        let max_width = max_width * 2.0;
         let start_x = x;
         for character in text.chars() {
             if character == '\n' {
@@ -243,8 +248,8 @@ impl Geometry {
                         self.rect(
                             x + column as f32 * scale,
                             y + row_index as f32 * scale,
-                            scale * 0.78,
-                            scale * 0.78,
+                            scale * 0.96,
+                            scale * 0.96,
                             color,
                         )?;
                     }
