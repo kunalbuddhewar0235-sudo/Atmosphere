@@ -22,6 +22,8 @@ pub enum MaxwellColorTargetError {
     InvalidFormatRegister,
     InvalidThirdDimensionRegister,
     InvalidLayerOffsetRegister,
+    UnsupportedRenderTargetShape,
+    RenderTargetSizeOverflow,
     DisabledTarget,
     UnsupportedFormat(u8),
     UnsupportedMemoryLayout(u32),
@@ -93,6 +95,30 @@ pub struct MaxwellColorTargetDescriptor {
     pub raw_array_pitch: u32,
     pub layer_offset: u16,
     pub raw_memory_layout: u32,
+}
+
+impl MaxwellColorTargetDescriptor {
+    /// Byte length required by the first executable render-target path.
+    /// This path supports only one 2D PITCH surface with no array/depth layers.
+    /// Block-linear targets require a Tegra GOB writeback transform and are
+    /// intentionally rejected rather than written in the wrong guest layout.
+    pub fn pitch_writeback_byte_len(self) -> Result<u64, MaxwellColorTargetError> {
+        if self.layout != MaxwellColorTargetLayout::Pitch
+            || self.third_dimension != 1
+            || self.third_dimension_is_depth
+            || self.raw_array_pitch != 0
+            || self.layer_offset != 0
+        {
+            return Err(MaxwellColorTargetError::UnsupportedRenderTargetShape);
+        }
+        if self.width == 0 || self.height == 0 || self.format.bytes_per_pixel == 0 {
+            return Err(MaxwellColorTargetError::InvalidDimensions);
+        }
+        u64::from(self.width)
+            .checked_mul(u64::from(self.height))
+            .and_then(|pixels| pixels.checked_mul(u64::from(self.format.bytes_per_pixel)))
+            .ok_or(MaxwellColorTargetError::RenderTargetSizeOverflow)
+    }
 }
 
 fn require_valid(value: crate::maxwell_render_state::RawMethodValue, name: &'static str)
@@ -286,6 +312,30 @@ mod tests {
         let enabled = decode_enabled_color_targets(&snapshot).expect("enabled targets");
         assert!(enabled[0].is_some());
         assert!(enabled[1].is_none());
+    }
+
+
+    #[test]
+    fn computes_pitch_surface_writeback_size_and_rejects_tiled_or_layered_targets() {
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].format = value(0x47);
+        snapshot.color_targets[0].memory_layout = value(1 << 12);
+        let target = decode_color_target(&snapshot, 0).expect("valid pitch surface");
+        assert_eq!(target.pitch_writeback_byte_len(), Ok(1280 * 720 * 4));
+
+        let mut tiled = target;
+        tiled.layout = MaxwellColorTargetLayout::BlockLinear { block_height_gobs_log2: 1 };
+        assert_eq!(
+            tiled.pitch_writeback_byte_len(),
+            Err(MaxwellColorTargetError::UnsupportedRenderTargetShape),
+        );
+
+        let mut layered = target;
+        layered.third_dimension = 2;
+        assert_eq!(
+            layered.pitch_writeback_byte_len(),
+            Err(MaxwellColorTargetError::UnsupportedRenderTargetShape),
+        );
     }
 
     #[test]
