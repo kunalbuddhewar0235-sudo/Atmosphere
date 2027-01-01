@@ -1126,14 +1126,15 @@ fn collect_diagnostic_environment(
 #[cfg(target_os = "android")]
 fn export_diagnostic_logs(ui: &mut DiagnosticUiModel) {
     let report = ui.export_text();
-    match write_diagnostic_report(Path::new(DIAGNOSTIC_DOWNLOAD_DIRECTORY), &report) {
+    let directory = ui.selected_export_directory().to_path_buf();
+    match write_diagnostic_report(&directory, &report) {
         Ok(path) => {
             let path_text = path.to_string_lossy().into_owned();
             ui.export_succeeded(&path_text);
             eprintln!("Peanuts diagnostics exported to {path_text}");
         }
         Err(error) => ui.export_failed(&format!(
-            "{error}. ENABLE ALL FILES ACCESS: SETTINGS > APPS > SPECIAL APP ACCESS > ALL FILES ACCESS > PEANUTS ATMOSPHERE.",
+            "{error}. Grant All files access in Settings > Apps > Special app access > All files access, then choose an accessible folder.",
         )),
     }
 }
@@ -1155,10 +1156,15 @@ fn dispatch_diagnostic_ui_action(
             ui.run_test(id);
             InputStatus::Handled
         }
-        DiagnosticUiAction::ExportLogs => {
+        DiagnosticUiAction::OpenFolderPicker => {
+            ui.open_folder_picker();
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::SaveLogsToFolder => {
             export_diagnostic_logs(ui);
             InputStatus::Handled
         }
+        DiagnosticUiAction::CancelFolderPicker => InputStatus::Handled,
         DiagnosticUiAction::ClearLogs => {
             ui.clear_logs();
             InputStatus::Handled
