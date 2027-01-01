@@ -1789,28 +1789,18 @@ pub fn authenticate_retail_npdm_with_memory_pools(
     if image.len() < NPDM_HEADER_SIZE || image.len() > MAXIMUM_NPDM_SIZE {
         return Err(NpdmError::InvalidImageSize);
     }
-    let image_bytes = u64::try_from(image.len()).map_err(|_| NpdmError::AllocationFailure)?;
-    // Parser scratch includes the stable NPDM snapshot, KAC/FAC/SAC decode
-    // vectors and hash-set working storage. The retained multiplier covers
-    // owned capability, filesystem-owner and service-policy collections.
-    let workspace_bytes = image_bytes.checked_mul(32)
-        .ok_or(NpdmError::AllocationFailure)?;
-    let retained_bytes = image_bytes.checked_mul(16)
-        .ok_or(NpdmError::AllocationFailure)?;
-    let retained = memory_pools.reserve_system_core(retained_bytes)
-        .map_err(|_| NpdmError::SystemMemoryBudgetExceeded)?;
-    let _workspace = memory_pools.reserve_system_temporary(workspace_bytes)
-        .map_err(|_| NpdmError::SystemMemoryBudgetExceeded)?;
-
     let key_generation = read_u32(image, 0x04).ok_or(NpdmError::InvalidImageSize)?;
     let root = match key_generation {
         0 => parse_hex_256(RETAIL_ROOT_GENERATION_0_HEX)?,
         1 => parse_hex_256(RETAIL_ROOT_GENERATION_1_HEX)?,
         _ => return Err(NpdmError::UnsupportedKeyGeneration),
     };
-    let mut metadata = authenticate_with_modulus(image, &root, key_generation)?;
-    metadata._memory_reservation = Some(retained);
-    Ok(metadata)
+    authenticate_with_modulus_and_memory_pools(
+        image,
+        &root,
+        key_generation,
+        memory_pools,
+    )
 }
 
 /// Fixed contract check for NPDM format bounds, RSA sizes and supported retail
