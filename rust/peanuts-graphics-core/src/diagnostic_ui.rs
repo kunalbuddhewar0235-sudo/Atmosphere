@@ -777,16 +777,19 @@ impl DiagnosticUiModel {
         g.text(52.0, 164.0, "PHYSICAL DEVICE", 1.2, muted, 250.0)?;
         g.text(52.0, 189.0, name, 1.7, white, 820.0)?;
         let swapchain = if self.environment.swapchain_ready {
-            format!("{} x {}  /  {} IMAGES", self.environment.swapchain_width,
+            format!("{} X {} / {} IMAGES", self.environment.swapchain_width,
                 self.environment.swapchain_height, self.environment.swapchain_images)
         } else { "NOT READY".to_owned() };
         let manager = if self.environment.gpu_manager_ready { "READY" } else { "UNAVAILABLE" };
-        let values = [
-            ("VULKAN DEVICE", if self.environment.vulkan_ready { "INITIALIZED" } else { "NOT INITIALIZED" }),
-            ("SWAPCHAIN", &swapchain),
+        let gpu_budget = format!("{} MIB", self.environment.gpu_budget_bytes / (1024 * 1024));
+        let gpu_used = format!("{} MIB", self.environment.gpu_used_bytes / (1024 * 1024));
+        let vulkan_state = if self.environment.vulkan_ready { "INITIALIZED" } else { "NOT INITIALIZED" };
+        let values: [(&str, &str); 5] = [
+            ("VULKAN DEVICE", vulkan_state),
+            ("SWAPCHAIN", swapchain.as_str()),
             ("GPU MEMORY MANAGER", manager),
-            ("GPU BUDGET", &format!("{} MIB", self.environment.gpu_budget_bytes / (1024 * 1024))),
-            ("GPU LIVE USAGE", &format!("{} MIB", self.environment.gpu_used_bytes / (1024 * 1024))),
+            ("GPU BUDGET", gpu_budget.as_str()),
+            ("GPU LIVE USAGE", gpu_used.as_str()),
         ];
         for (index, (label, value)) in values.iter().enumerate() {
             let y = 246.0 + index as f32 * 43.0;
