@@ -14678,10 +14678,11 @@ mod fsp_ipc_tests {
         assert_eq!(read_u64(&body, 0), Some(application_id));
 
         let event_req = empty_request();
+        let mut sync_runtime = GuestSyncRuntime::new();
         let mut first_handle = None;
         result = RESULT_SUCCESS;
         ipc.dispatch_aoc_cmif(
-            &mut process, &event_req, &mut GuestSyncRuntime::new(), 8, &[],
+            &mut process, &event_req, &mut sync_runtime, 8, &[],
             &mut body, &mut body_len, &mut first_handle, &mut result,
         ).unwrap();
         assert_eq!(result, RESULT_SUCCESS);
@@ -14692,7 +14693,7 @@ mod fsp_ipc_tests {
         let mut second_handle = None;
         result = RESULT_SUCCESS;
         ipc.dispatch_aoc_cmif(
-            &mut process, &event_req, &mut GuestSyncRuntime::new(), 8, &[],
+            &mut process, &event_req, &mut sync_runtime, 8, &[],
             &mut body, &mut body_len, &mut second_handle, &mut result,
         ).unwrap();
         assert_eq!(result, RESULT_SUCCESS);
@@ -14705,7 +14706,7 @@ mod fsp_ipc_tests {
         let mut process_event_handle = None;
         result = RESULT_SUCCESS;
         ipc.dispatch_aoc_cmif(
-            &mut process, &pid_event_req, &mut GuestSyncRuntime::new(), 10, &[],
+            &mut process, &pid_event_req, &mut sync_runtime, 10, &[],
             &mut body, &mut body_len, &mut process_event_handle, &mut result,
         ).unwrap();
         assert_eq!(result, RESULT_SUCCESS);
