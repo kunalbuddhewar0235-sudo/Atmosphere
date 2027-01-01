@@ -18,9 +18,10 @@
 //!
 //! SCOPE BOUNDARY:
 //! Straight-line GM20B Vertex/Fragment programs with reflected uniform-buffer
-//! descriptors execute through this path. General control flow, textures and
-//! samplers, depth/stencil, and complete render-target/blend/viewport/scissor
-//! translation remain unsupported and must fail closed.
+//! descriptors and the bounded B197 TLD.B.LZ texture-fetch subset execute through
+//! this path. General control flow, filtered sampler instructions, guest color
+//! target import/writeback, MRT, depth/stencil, blend state and full viewport/
+//! scissor translation remain unsupported and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 #[cfg(any(test, feature = "bringup-diagnostics"))]
@@ -39,6 +40,7 @@ use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
 use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
+use crate::maxwell_render_target_state::decode_enabled_color_targets;
 use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription, MaxwellVulkanVertexAttribute,
     MaxwellVulkanVertexBinding,
@@ -734,7 +736,28 @@ pub enum Gm20bShaderCompileError {
     VertexSpirv(SpirvEmitError),
     FragmentSpirv(SpirvEmitError),
     UnsupportedTextureBinding,
+    UnsupportedColorTargetOutput(u8),
+    UnsupportedFragmentDepthOutput,
     AllocationFailure,
+}
+
+/// Validate the fragment output interface supported by the current
+/// single-color-attachment presenter. The shader IR already carries the exact
+/// SPH OMAP masks; checking them here prevents RT1..RT7 from being silently
+/// discarded by a one-attachment Vulkan render pass.
+pub fn validate_fragment_output_targets(
+    outputs: &[[bool; 4]; crate::maxwell_gm20b_graphics::MAXWELL_COLOR_TARGET_COUNT],
+    writes_depth: bool,
+) -> Result<(), Gm20bShaderCompileError> {
+    for (index, components) in outputs.iter().enumerate().skip(1) {
+        if components.iter().any(|enabled| *enabled) {
+            return Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(index as u8));
+        }
+    }
+    if writes_depth {
+        return Err(Gm20bShaderCompileError::UnsupportedFragmentDepthOutput);
+    }
+    Ok(())
 }
 
 /// One compile-time-known bindless TIC reference used by TLD.B.
@@ -778,6 +801,10 @@ impl CompiledGuestGraphicsShaderPair {
                 .map_err(Gm20bShaderCompileError::FragmentDecode)?;
         validate_vertex_fragment_linkage(&vs_ir, &fs_ir)
             .map_err(Gm20bShaderCompileError::Linkage)?;
+        validate_fragment_output_targets(
+            &fs_ir.fragment_color_outputs,
+            fs_ir.fragment_depth_register.is_some(),
+        )?;
 
         let vertex_spirv =
             emit_gm20b_graphics_spirv(&vs_ir).map_err(Gm20bShaderCompileError::VertexSpirv)?;
@@ -1299,6 +1326,8 @@ pub enum VulkanGraphicsExecutorError {
     MissingNativeTextureBinding,
     InvalidNativeTextureBinding,
     InvalidSampledImageDescriptor,
+    InvalidGuestRenderTarget,
+    GuestRenderTargetNotBound,
     InvalidNativeResourceBinding,
     DescriptorSetCacheFull,
     InvalidUniformBufferDescriptor,
@@ -2364,6 +2393,16 @@ impl VulkanGraphicsDrawExecutor {
         let staging_handle = self.upload_buffer.buffer;
         for (draw_index, draw) in batch.draws.iter().enumerate() {
             let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
+            let guest_targets = decode_enabled_color_targets(&draw.render_state_snapshot)
+                .map_err(|_| VulkanGraphicsExecutorError::InvalidGuestRenderTarget)?;
+            if guest_targets.iter().any(Option::is_some) {
+                // The presenter currently records into the Android swapchain
+                // framebuffer. It does not import the guest target's GPU VA,
+                // allocate the corresponding guest VkImage, or write the
+                // resolved pixels back to Horizon memory. Reject configured
+                // guest targets until that resource path is connected.
+                return Err(VulkanGraphicsExecutorError::GuestRenderTargetNotBound);
+            }
             let draw_native_textures = if let Some(groups) = native_textures_per_draw {
                 Some(groups[draw_index].as_slice())
             } else {
@@ -2692,6 +2731,28 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::maxwell_command_processor::MaxwellCommandProcessorState;
+
+    #[test]
+    fn permits_only_the_single_presenter_color_output() {
+        let mut outputs = [[false; 4]; crate::maxwell_gm20b_graphics::MAXWELL_COLOR_TARGET_COUNT];
+        outputs[0] = [true, true, true, true];
+        assert_eq!(validate_fragment_output_targets(&outputs, false), Ok(()));
+
+        outputs[3][1] = true;
+        assert_eq!(
+            validate_fragment_output_targets(&outputs, false),
+            Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(3)),
+        );
+    }
+
+    #[test]
+    fn rejects_fragment_depth_output_until_a_depth_attachment_exists() {
+        let outputs = [[false; 4]; crate::maxwell_gm20b_graphics::MAXWELL_COLOR_TARGET_COUNT];
+        assert_eq!(
+            validate_fragment_output_targets(&outputs, true),
+            Err(Gm20bShaderCompileError::UnsupportedFragmentDepthOutput),
+        );
+    }
 
     #[test]
     fn builds_stage_qualified_uniform_descriptor_layouts_with_device_limits() {
