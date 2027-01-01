@@ -178,8 +178,8 @@ impl HidSharedMemory {
             .map(|pools| pools.reserve_system_core(HID_SHARED_MEMORY_SIZE as u64))
             .transpose()
             .map_err(HidSharedMemoryError::MemoryPool)?;
-        if let Some(pools) = memory_pools {
-            shared_region.use_system_core_pool(pools);
+        if let Some(pools) = memory_pools.as_ref() {
+            shared_region.use_system_core_pool(pools.clone());
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(HID_SHARED_MEMORY_SIZE)
@@ -187,6 +187,12 @@ impl HidSharedMemory {
         bytes.resize(HID_SHARED_MEMORY_SIZE, 0);
         shared_region.read_into(0, &mut bytes)
             .map_err(HidSharedMemoryError::Memory)?;
+        if memory_pools.is_some() {
+            // Materialize any sparse imported pages now, so a guest write before
+            // the next HID publish cannot commit an unaccounted/Application page.
+            shared_region.write_all(&bytes)
+                .map_err(HidSharedMemoryError::Memory)?;
+        }
         Ok(Self {
             object_id,
             bytes,
