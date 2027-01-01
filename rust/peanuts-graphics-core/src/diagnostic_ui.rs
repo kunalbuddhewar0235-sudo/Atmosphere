@@ -785,8 +785,50 @@ impl DiagnosticUiModel {
             return (DiagnosticTestState::Failed, "AGGREGATE RESERVATIONS DID NOT FULLY RECLAIM");
         }
 
+        // Exercise physical host backing under a reduced resident ceiling.
+        // Existing committed pages must survive pressure; only new page
+        // commitment is rejected until the caller releases resident pages.
+        let mut guest_memory = match GuestMemory::new_with_pools(64 * 1024, pools.clone()) {
+            Ok(memory) => memory,
+            Err(_) => return (DiagnosticTestState::Failed, "PRESSURE GUEST MEMORY CONSTRUCTION FAILED"),
+        };
+        let base = 0x0200_0000;
+        if guest_memory.map(base, PAGE_SIZE * 8, Permissions::READ_WRITE, None).is_err() {
+            return (DiagnosticTestState::Failed, "PRESSURE GUEST VIRTUAL MAPPING FAILED");
+        }
+        let retained_payload = [0x35u8; PAGE_SIZE * 3];
+        if guest_memory.write(base, &retained_payload).is_err() {
+            return (DiagnosticTestState::Failed, "PRESSURE BASELINE PAGE COMMIT FAILED");
+        }
+        let (previous_limit, applied_limit, committed) =
+            guest_memory.set_backing_budget_limit((PAGE_SIZE * 2) as u64);
+        if previous_limit != 64 * 1024
+            || applied_limit != (PAGE_SIZE * 3) as u64
+            || committed != (PAGE_SIZE * 3) as u64
+        {
+            return (DiagnosticTestState::Failed, "MEMORY PRESSURE DID NOT PRESERVE THE RESIDENT-PAGE FLOOR");
+        }
+        let rejected_page = [0x91u8; PAGE_SIZE];
+        if guest_memory.write(base + (PAGE_SIZE * 3) as u64, &rejected_page)
+            != Err(crate::guest_memory::MemoryError::BackingBudgetExceeded)
+        {
+            return (DiagnosticTestState::Failed, "MEMORY PRESSURE ALLOWED NEW BACKING ABOVE THE RETAINED-PAGE FLOOR");
+        }
+        let mut retained_readback = [0u8; PAGE_SIZE * 3];
+        if guest_memory.read(base, &mut retained_readback).is_err()
+            || retained_readback != retained_payload
+        {
+            return (DiagnosticTestState::Failed, "MEMORY PRESSURE DAMAGED ALREADY-COMMITTED GUEST PAGES");
+        }
+        if guest_memory.unmap(base).is_err()
+            || guest_memory.committed_bytes() != 0
+            || pools.snapshot().application_gameplay_used_bytes != 0
+        {
+            return (DiagnosticTestState::Failed, "PRESSURE-RETAINED GUEST PAGES DID NOT RECLAIM ON UNMAP");
+        }
+
         (DiagnosticTestState::Passed,
-            "APPLICATION/SYSTEM EXHAUSTION, APPLET CLAMP, AGGREGATE REJECTION AND ROLLBACK VERIFIED")
+            "APPLICATION/SYSTEM EXHAUSTION, APPLET CLAMP, AGGREGATE REJECTION, RESIDENT-PAGE PRESSURE FLOOR AND ROLLBACK VERIFIED")
     }
 
     pub fn passed_count(&self) -> usize {
@@ -1478,6 +1520,7 @@ mod tests {
         ui.run_test("pool-pressure");
         let result = ui.tests().iter().find(|test| test.id == "pool-pressure").unwrap();
         assert_eq!(result.state, DiagnosticTestState::Passed, "{}", result.detail);
+        assert!(result.detail.contains("RESIDENT-PAGE PRESSURE FLOOR"));
         assert!(result.elapsed_micros > 0);
     }
 
