@@ -397,7 +397,7 @@ pub struct DiagnosticUiModel {
 impl Default for DiagnosticUiModel {
     fn default() -> Self {
         let mut tests = Vec::new();
-        let _ = tests.try_reserve_exact(5);
+        let _ = tests.try_reserve_exact(6);
         tests.push(DiagnosticTestResult {
             id: "core-self-check", title: "RUST CORE SELF-CHECK",
             state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
@@ -416,6 +416,10 @@ impl Default for DiagnosticUiModel {
         });
         tests.push(DiagnosticTestResult {
             id: "pool-pressure", title: "POOL PRESSURE AND ROLLBACK",
+            state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
+        });
+        tests.push(DiagnosticTestResult {
+            id: "active-title-pools", title: "ACTIVE TITLE MEMORY POOLS",
             state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
         });
         Self {
@@ -523,7 +527,7 @@ impl DiagnosticUiModel {
     pub fn run_all_tests(&mut self) {
         let ids = [
             "core-self-check", "memory-pools", "pool-pressure",
-            "vulkan-swapchain",
+            "active-title-pools", "vulkan-swapchain",
         ];
         for id in ids {
             self.run_test(id);
@@ -547,6 +551,7 @@ impl DiagnosticUiModel {
             }
             "memory-pools" => self.run_memory_pool_check(),
             "pool-pressure" => self.run_pool_pressure_check(),
+            "active-title-pools" => self.run_active_title_pool_check(),
             "vulkan-swapchain" => {
                 if self.environment.vulkan_ready && self.environment.swapchain_ready
                     && self.environment.swapchain_width > 0
@@ -700,6 +705,46 @@ impl DiagnosticUiModel {
             return false;
         }
         true
+    }
+
+    fn run_active_title_pool_check(&self) -> (DiagnosticTestState, &'static str) {
+        if !self.environment.guest_title_active {
+            return (
+                DiagnosticTestState::Skipped,
+                "NO ACTIVE TITLE SESSION; LAUNCH A TITLE THEN RUN THIS TEST",
+            );
+        }
+        let Some(pools) = self.environment.guest_memory_pools else {
+            return (
+                DiagnosticTestState::Failed,
+                "ACTIVE TITLE SESSION HAS NO READABLE MEMORY-POOL SNAPSHOT",
+            );
+        };
+        let accounted = pools.application_used_bytes
+            .checked_add(pools.applet_used_bytes)
+            .and_then(|value| value.checked_add(pools.system_core_used_bytes))
+            .and_then(|value| value.checked_add(pools.system_mod_asset_used_bytes));
+        let within_limits = pools.application_limit_bytes > 0
+            && pools.applet_limit_bytes > 0
+            && pools.system_core_limit_bytes > 0
+            && pools.system_mod_asset_limit_bytes > 0
+            && pools.emergency_borrow_limit_bytes <= pools.application_limit_bytes
+            && pools.emergency_borrowed_bytes <= pools.emergency_borrow_limit_bytes
+            && pools.application_used_bytes <= pools.application_limit_bytes
+            && pools.applet_used_bytes <= pools.applet_limit_bytes
+            && pools.system_core_used_bytes <= pools.system_core_limit_bytes
+            && pools.system_mod_asset_used_bytes <= pools.system_mod_asset_limit_bytes
+            && pools.aggregate_used_bytes <= pools.aggregate_limit_bytes;
+        if !within_limits || accounted != Some(pools.aggregate_used_bytes) {
+            return (
+                DiagnosticTestState::Failed,
+                "LIVE TITLE POOL LIMIT OR AGGREGATE ACCOUNTING INVARIANT FAILED",
+            );
+        }
+        (
+            DiagnosticTestState::Passed,
+            "LIVE TITLE POOL SNAPSHOT VALID; ALL POOLS WITHIN LIMITS AND AGGREGATE ACCOUNTING MATCHES",
+        )
     }
 
     fn run_memory_pool_check(&self) -> (DiagnosticTestState, &'static str) {
@@ -1021,6 +1066,8 @@ impl DiagnosticUiModel {
             let _ = writeln!(output, "SYSTEM MOD/ASSET POOL: {} / {} BYTES", pools.system_mod_asset_used_bytes, pools.system_mod_asset_limit_bytes);
             let _ = writeln!(output, "EMERGENCY BORROW: {} / {} BYTES", pools.emergency_borrowed_bytes, pools.emergency_borrow_limit_bytes);
             let _ = writeln!(output, "AGGREGATE CPU BACKING: {} / {} BYTES", pools.aggregate_used_bytes, pools.aggregate_limit_bytes);
+        } else if self.environment.guest_title_active {
+            let _ = writeln!(output, "LIVE GUEST POOL USAGE: UNAVAILABLE (ACTIVE TITLE SNAPSHOT FAILED)");
         } else {
             let _ = writeln!(output, "LIVE GUEST POOL USAGE: UNAVAILABLE (NO ACTIVE TITLE SESSION)");
         }
@@ -1243,13 +1290,14 @@ impl DiagnosticUiModel {
                     return DiagnosticUiAction::RunAllTests;
                 }
                 if (145.0..415.0).contains(&py) {
-                    let row = ((py - 145.0) / 52.0).floor() as usize;
+                    let row = ((py - 145.0) / 44.0).floor() as usize;
                     return match row {
                         0 => DiagnosticUiAction::RunTest("core-self-check"),
                         1 => DiagnosticUiAction::RunTest("memory-pools"),
                         2 => DiagnosticUiAction::RunTest("vulkan-swapchain"),
                         3 => DiagnosticUiAction::RunTest("guest-gpu-memory"),
                         4 => DiagnosticUiAction::RunTest("pool-pressure"),
+                        5 => DiagnosticUiAction::RunTest("active-title-pools"),
                         _ => DiagnosticUiAction::None,
                     };
                 }
@@ -1346,11 +1394,11 @@ impl DiagnosticUiModel {
     ) -> Result<(), DiagnosticUiError> {
         g.text(36.0, 122.0, "ON-DEVICE DIAGNOSTIC SUITE", 1.8, white, 480.0)?;
         for (index, test) in self.tests.iter().enumerate() {
-            let y = 142.0 + index as f32 * 52.0;
-            g.rect(36.0, y, 878.0, 44.0, panel_alt)?;
-            g.text(52.0, y + 5.0, test.title, 1.25, white, 520.0)?;
-            g.text(660.0, y + 5.0, test.state.label(), 1.35, test.state.color(), 90.0)?;
-            g.text(52.0, y + 27.0, &test.detail, 0.82, muted, 790.0)?;
+            let y = 142.0 + index as f32 * 44.0;
+            g.rect(36.0, y, 878.0, 40.0, panel_alt)?;
+            g.text(52.0, y + 4.0, test.title, 1.18, white, 520.0)?;
+            g.text(660.0, y + 4.0, test.state.label(), 1.25, test.state.color(), 90.0)?;
+            g.text(52.0, y + 23.0, &test.detail, 0.72, muted, 790.0)?;
         }
         g.rect(36.0, 430.0, 195.0, 48.0, [0.10, 0.32, 0.50, 1.0])?;
         g.text(55.0, 448.0, "RUN ALL TESTS", 1.4, white, 170.0)?;
@@ -1654,12 +1702,84 @@ mod tests {
     }
 
     #[test]
-    fn last_test_row_remains_touch_accessible() {
+    fn pool_pressure_and_active_title_test_rows_remain_touch_accessible() {
         let mut ui = DiagnosticUiModel::default();
         ui.select_tab(DiagnosticTab::Tests);
-        // Logical y=390 is inside the fifth test row, not the Run All button.
-        let action = ui.handle_touch(100.0, 390.0, UI_WIDTH as u32, UI_HEIGHT as u32);
-        assert_eq!(action, DiagnosticUiAction::RunTest("pool-pressure"));
+        // The six compact rows end before the Run All button.
+        assert_eq!(
+            ui.handle_touch(100.0, 340.0, UI_WIDTH as u32, UI_HEIGHT as u32),
+            DiagnosticUiAction::RunTest("pool-pressure"),
+        );
+        assert_eq!(
+            ui.handle_touch(100.0, 390.0, UI_WIDTH as u32, UI_HEIGHT as u32),
+            DiagnosticUiAction::RunTest("active-title-pools"),
+        );
+    }
+
+    #[test]
+    fn active_title_pool_check_skips_without_a_running_title() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.run_test("active-title-pools");
+        let result = ui.tests().iter()
+            .find(|test| test.id == "active-title-pools").unwrap();
+        assert_eq!(result.state, DiagnosticTestState::Skipped);
+        assert!(result.detail.contains("NO ACTIVE TITLE SESSION"));
+    }
+
+    #[test]
+    fn active_title_pool_check_validates_live_pool_limits_and_aggregate() {
+        let mut ui = DiagnosticUiModel::default();
+        let pools = DiagnosticPoolUsage {
+            application_used_bytes: 4_096,
+            application_limit_bytes: 1_024 * 1_024,
+            applet_used_bytes: 2_048,
+            applet_limit_bytes: 16 * 1_024 * 1_024,
+            system_core_used_bytes: 1_024,
+            system_core_limit_bytes: 12 * 1_024 * 1_024,
+            system_mod_asset_used_bytes: 512,
+            system_mod_asset_limit_bytes: 32 * 1_024 * 1_024,
+            emergency_borrowed_bytes: 512,
+            emergency_borrow_limit_bytes: 10 * 1_024 * 1_024,
+            aggregate_used_bytes: 7_680,
+            aggregate_limit_bytes: 3 * 1_024 * 1_024 * 1_024,
+        };
+        ui.update_environment(DiagnosticEnvironment {
+            guest_title_active: true,
+            guest_memory_pools: Some(pools),
+            ..DiagnosticEnvironment::default()
+        });
+        ui.run_test("active-title-pools");
+        let result = ui.tests().iter()
+            .find(|test| test.id == "active-title-pools").unwrap();
+        assert_eq!(result.state, DiagnosticTestState::Passed, "{}", result.detail);
+    }
+
+    #[test]
+    fn active_title_pool_check_rejects_pool_overrun_and_aggregate_mismatch() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.update_environment(DiagnosticEnvironment {
+            guest_title_active: true,
+            guest_memory_pools: Some(DiagnosticPoolUsage {
+                application_used_bytes: 4_096,
+                application_limit_bytes: 1_024,
+                applet_used_bytes: 0,
+                applet_limit_bytes: 16 * 1_024 * 1_024,
+                system_core_used_bytes: 0,
+                system_core_limit_bytes: 12 * 1_024 * 1_024,
+                system_mod_asset_used_bytes: 0,
+                system_mod_asset_limit_bytes: 32 * 1_024 * 1_024,
+                emergency_borrowed_bytes: 0,
+                emergency_borrow_limit_bytes: 10 * 1_024 * 1_024,
+                aggregate_used_bytes: 4_096,
+                aggregate_limit_bytes: 3 * 1_024 * 1_024 * 1_024,
+            }),
+            ..DiagnosticEnvironment::default()
+        });
+        ui.run_test("active-title-pools");
+        let result = ui.tests().iter()
+            .find(|test| test.id == "active-title-pools").unwrap();
+        assert_eq!(result.state, DiagnosticTestState::Failed);
+        assert!(result.detail.contains("INVARIANT FAILED"));
     }
 
     #[test]
