@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 use std::time::Instant;
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::guest_memory_pools::{
-    GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+    GuestMemoryPoolError, GuestMemoryPoolPlan, GuestMemoryPools,
+    APPLET_GAMEPLAY_DEFAULT_BYTES, APPLET_GAMEPLAY_MIN_BYTES,
     MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
 };
 use crate::maxwell_vulkan_graphics_pipeline::{
@@ -395,6 +396,10 @@ impl Default for DiagnosticUiModel {
             id: "guest-gpu-memory", title: "NATIVE GPU MEMORY MANAGER",
             state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
         });
+        tests.push(DiagnosticTestResult {
+            id: "pool-pressure", title: "POOL PRESSURE AND ROLLBACK",
+            state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
+        });
         Self {
             selected_tab: DiagnosticTab::Dashboard,
             tests,
@@ -470,7 +475,10 @@ impl DiagnosticUiModel {
     }
 
     pub fn run_all_tests(&mut self) {
-        let ids = ["core-self-check", "memory-pools", "vulkan-swapchain", "guest-gpu-memory"];
+        let ids = [
+            "core-self-check", "memory-pools", "pool-pressure",
+            "vulkan-swapchain", "guest-gpu-memory",
+        ];
         for id in ids {
             self.run_test(id);
         }
@@ -492,6 +500,7 @@ impl DiagnosticUiModel {
                 }
             }
             "memory-pools" => self.run_memory_pool_check(),
+            "pool-pressure" => self.run_pool_pressure_check(),
             "vulkan-swapchain" => {
                 if self.environment.vulkan_ready && self.environment.swapchain_ready
                     && self.environment.swapchain_width > 0
@@ -568,6 +577,91 @@ impl DiagnosticUiModel {
             return (DiagnosticTestState::Failed, "POOL LEASES DID NOT RELEASE AFTER DROP");
         }
         (DiagnosticTestState::Passed, "4 GIB PLAN, APPLET/SYSTEM RESERVATION AND RELEASE VERIFIED")
+    }
+
+    /// Exercises the same live pool ledger used by the title runtime. These
+    /// are bounded reservations (Application/System) plus a small Applet
+    /// pressure probe; this does not claim to simulate Android LMK pressure.
+    fn run_pool_pressure_check(&self) -> (DiagnosticTestState, &'static str) {
+        let plan = match GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ) {
+            Ok(plan) => plan,
+            Err(_) => return (DiagnosticTestState::Failed, "4 GIB PRESSURE PLAN REJECTED"),
+        };
+        let pools = match GuestMemoryPools::try_new(plan) {
+            Ok(pools) => pools,
+            Err(_) => return (DiagnosticTestState::Failed, "POOL LEDGER CREATION FAILED"),
+        };
+
+        let application = match pools.reserve_application_page(plan.application_gameplay_bytes) {
+            Ok(lease) => lease,
+            Err(_) => return (DiagnosticTestState::Failed, "APPLICATION POOL COULD NOT REACH ITS CONFIGURED LIMIT"),
+        };
+        if pools.reserve_application_page(1).err() != Some(GuestMemoryPoolError::PoolExhausted) {
+            return (DiagnosticTestState::Failed, "APPLICATION POOL DID NOT REJECT OVER-LIMIT RESERVATION");
+        }
+        drop(application);
+        if pools.snapshot().application_gameplay_used_bytes != 0 {
+            return (DiagnosticTestState::Failed, "APPLICATION RESERVATION DID NOT ROLL BACK ON DROP");
+        }
+
+        let system = match pools.reserve_system_core(plan.system_core_bytes) {
+            Ok(lease) => lease,
+            Err(_) => return (DiagnosticTestState::Failed, "SYSTEM CORE POOL COULD NOT REACH ITS CONFIGURED LIMIT"),
+        };
+        if pools.reserve_system_temporary(1).err() != Some(GuestMemoryPoolError::PoolExhausted) {
+            return (DiagnosticTestState::Failed, "SYSTEM CORE DID NOT REJECT OVER-LIMIT RESERVATION");
+        }
+        drop(system);
+        if pools.snapshot().system_core_used_bytes != 0 {
+            return (DiagnosticTestState::Failed, "SYSTEM CORE RESERVATION DID NOT ROLL BACK ON DROP");
+        }
+
+        let applet_probe = match pools.allocate_applet_buffer(4096) {
+            Ok(buffer) => buffer,
+            Err(_) => return (DiagnosticTestState::Failed, "APPLET PRESSURE PROBE ALLOCATION FAILED"),
+        };
+        if pools.apply_low_memory_pressure().is_err() {
+            return (DiagnosticTestState::Failed, "APPLET LOW-MEMORY CLAMP REJECTED VALID LIVE ALLOCATION");
+        }
+        if pools.allocate_applet_buffer(APPLET_GAMEPLAY_MIN_BYTES).is_ok() {
+            return (DiagnosticTestState::Failed, "APPLET LOW-MEMORY CLAMP ALLOWED AN OVER-LIMIT ALLOCATION");
+        }
+        drop(applet_probe);
+        if pools.snapshot().applet_used_bytes != 0 {
+            return (DiagnosticTestState::Failed, "APPLET PROBE DID NOT RELEASE AFTER PRESSURE");
+        }
+        pools.restore_applet_gameplay_limit();
+
+        pools.set_backing_budget_limit(64 * 1024)
+            .map_err(|_| ())
+            .ok();
+        let aggregate_application = match pools.reserve_application_page(32 * 1024) {
+            Ok(lease) => lease,
+            Err(_) => return (DiagnosticTestState::Failed, "AGGREGATE APPLICATION RESERVATION FAILED"),
+        };
+        let aggregate_system = match pools.reserve_system_temporary(32 * 1024) {
+            Ok(lease) => lease,
+            Err(_) => return (DiagnosticTestState::Failed, "AGGREGATE SYSTEM RESERVATION FAILED"),
+        };
+        let at_limit = pools.snapshot();
+        if at_limit.total_used_bytes != 64 * 1024 {
+            return (DiagnosticTestState::Failed, "AGGREGATE ACCOUNTING DID NOT REACH EXACT TEST LIMIT");
+        }
+        if pools.reserve_system_temporary(1).err() != Some(GuestMemoryPoolError::PoolExhausted) {
+            return (DiagnosticTestState::Failed, "AGGREGATE BACKING LIMIT DID NOT REJECT EXTRA BYTE");
+        }
+        drop(aggregate_system);
+        drop(aggregate_application);
+        let final_snapshot = pools.snapshot();
+        if final_snapshot.total_used_bytes != 0 {
+            return (DiagnosticTestState::Failed, "AGGREGATE RESERVATIONS DID NOT FULLY RECLAIM");
+        }
+
+        (DiagnosticTestState::Passed,
+            "APPLICATION/SYSTEM EXHAUSTION, APPLET CLAMP, AGGREGATE REJECTION AND ROLLBACK VERIFIED")
     }
 
     pub fn passed_count(&self) -> usize {
@@ -679,13 +773,14 @@ impl DiagnosticUiModel {
                 if (420.0..490.0).contains(&py) && px < 250.0 {
                     return DiagnosticUiAction::RunAllTests;
                 }
-                if (145.0..425.0).contains(&py) {
-                    let row = ((py - 145.0) / 72.0).floor() as usize;
+                if (145.0..415.0).contains(&py) {
+                    let row = ((py - 145.0) / 52.0).floor() as usize;
                     return match row {
                         0 => DiagnosticUiAction::RunTest("core-self-check"),
                         1 => DiagnosticUiAction::RunTest("memory-pools"),
                         2 => DiagnosticUiAction::RunTest("vulkan-swapchain"),
                         3 => DiagnosticUiAction::RunTest("guest-gpu-memory"),
+                        4 => DiagnosticUiAction::RunTest("pool-pressure"),
                         _ => DiagnosticUiAction::None,
                     };
                 }
@@ -777,11 +872,11 @@ impl DiagnosticUiModel {
     ) -> Result<(), DiagnosticUiError> {
         g.text(36.0, 122.0, "ON-DEVICE DIAGNOSTIC SUITE", 1.8, white, 480.0)?;
         for (index, test) in self.tests.iter().enumerate() {
-            let y = 145.0 + index as f32 * 72.0;
-            g.rect(36.0, y, 878.0, 58.0, panel_alt)?;
-            g.text(52.0, y + 12.0, test.title, 1.45, white, 520.0)?;
-            g.text(660.0, y + 12.0, test.state.label(), 1.5, test.state.color(), 90.0)?;
-            g.text(52.0, y + 36.0, &test.detail, 1.0, muted, 790.0)?;
+            let y = 142.0 + index as f32 * 52.0;
+            g.rect(36.0, y, 878.0, 44.0, panel_alt)?;
+            g.text(52.0, y + 5.0, test.title, 1.25, white, 520.0)?;
+            g.text(660.0, y + 5.0, test.state.label(), 1.35, test.state.color(), 90.0)?;
+            g.text(52.0, y + 27.0, &test.detail, 0.82, muted, 790.0)?;
         }
         g.rect(36.0, 430.0, 195.0, 48.0, [0.10, 0.32, 0.50, 1.0])?;
         g.text(55.0, 448.0, "RUN ALL TESTS", 1.4, white, 170.0)?;
@@ -1028,9 +1123,18 @@ mod tests {
     fn last_test_row_remains_touch_accessible() {
         let mut ui = DiagnosticUiModel::default();
         ui.select_tab(DiagnosticTab::Tests);
-        // Logical y=400 is inside the fourth test row, not the Run All button.
-        let action = ui.handle_touch(100.0, 400.0, UI_WIDTH as u32, UI_HEIGHT as u32);
-        assert_eq!(action, DiagnosticUiAction::RunTest("guest-gpu-memory"));
+        // Logical y=390 is inside the fifth test row, not the Run All button.
+        let action = ui.handle_touch(100.0, 390.0, UI_WIDTH as u32, UI_HEIGHT as u32);
+        assert_eq!(action, DiagnosticUiAction::RunTest("pool-pressure"));
+    }
+
+    #[test]
+    fn pool_pressure_test_rejects_exhaustion_and_reclaims_all_reservations() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.run_test("pool-pressure");
+        let result = ui.tests().iter().find(|test| test.id == "pool-pressure").unwrap();
+        assert_eq!(result.state, DiagnosticTestState::Passed, "{}", result.detail);
+        assert!(result.elapsed_micros > 0);
     }
 
     #[test]
