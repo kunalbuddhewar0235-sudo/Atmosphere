@@ -57,8 +57,7 @@ use peanuts_graphics_core::parallel_runtime_contracts::{
 use peanuts_graphics_core::tegra_gpu_memory::{
     GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use peanuts_graphics_core::guest_memory_budget::{
     calculate_guest_memory_budget, split_guest_memory_backing_budget,
@@ -184,83 +183,21 @@ pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
     guest_gpu_budget_from_sample(guest_memory_sample_from_meminfo(meminfo)?)
 }
 
-/// Start a short-lived loopback HTTP endpoint so Android's browser can save the
-/// diagnostic report into its normal public Downloads area. The file itself is
-/// never exposed on the network interface: the listener binds to 127.0.0.1 only.
-fn start_local_diagnostic_download(report: String) -> Result<String, String> {
-    const SERVER_LIFETIME: Duration = Duration::from_secs(5 * 60);
-    const MAX_REQUEST_BYTES: usize = 4096;
+/// Public shared-storage destination used only for the user's explicit
+/// diagnostic export. The directory is readable from ordinary file managers.
+pub const DIAGNOSTIC_DOWNLOAD_DIRECTORY: &str =
+    "/storage/emulated/0/Download/PeanutsAtmosphere";
 
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|error| format!("LOCAL DOWNLOAD LISTENER: {error}"))?;
-    listener.set_nonblocking(true)
-        .map_err(|error| format!("LOCAL DOWNLOAD SOCKET: {error}"))?;
-    let port = listener.local_addr()
-        .map_err(|error| format!("LOCAL DOWNLOAD ADDRESS: {error}"))?
-        .port();
-
-    std::thread::Builder::new()
-        .name("peanuts-log-download".to_owned())
-        .spawn(move || {
-            let deadline = Instant::now() + SERVER_LIFETIME;
-            while Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((mut stream, _peer)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                        let mut request = [0u8; MAX_REQUEST_BYTES];
-                        let mut received = 0usize;
-                        while received < request.len() {
-                            match stream.read(&mut request[received..]) {
-                                Ok(0) => break,
-                                Ok(count) => {
-                                    received += count;
-                                    if request[..received].windows(4)
-                                        .any(|window| window == b"\r\n\r\n")
-                                    {
-                                        break;
-                                    }
-                                }
-                                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                                Err(_) => break,
-                            }
-                        }
-
-                        let request_text = String::from_utf8_lossy(&request[..received]);
-                        let request_line = request_text.lines().next().unwrap_or_default();
-                        if request_line.starts_with("GET /peanuts-diagnostics.txt ")
-                            || request_line.starts_with("GET / ")
-                        {
-                            let body = report.as_bytes();
-                            let header = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"peanuts-diagnostics.txt\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                                body.len(),
-                            );
-                            let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(body);
-                            let _ = stream.flush();
-                            break;
-                        }
-
-                        let body = b"Peanuts Atmosphere diagnostics download is ready. Open /peanuts-diagnostics.txt.";
-                        let header = format!(
-                            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len(),
-                        );
-                        let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(body);
-                        let _ = stream.flush();
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-        .map_err(|error| format!("START DOWNLOAD WORKER: {error}"))?;
-
-    Ok(format!("http://127.0.0.1:{port}/peanuts-diagnostics.txt"))
+pub fn write_diagnostic_report(
+    directory: &Path,
+    report: &str,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(directory)
+        .map_err(|error| format!("CREATE DOWNLOAD DIRECTORY: {error}"))?;
+    let path = directory.join("peanuts-diagnostics.txt");
+    std::fs::write(&path, report.as_bytes())
+        .map_err(|error| format!("WRITE DIAGNOSTIC REPORT: {error}"))?;
+    Ok(path)
 }
 
 #[cfg(target_os = "android")]
@@ -324,25 +261,27 @@ mod device_memory_policy_tests {
 #[cfg(test)]
 mod diagnostic_download_tests {
     use super::*;
-    use std::net::TcpStream;
 
     #[test]
-    fn local_download_endpoint_returns_the_complete_report_as_an_attachment() {
-        let report = "PEANUTS TEST REPORT\nRESULTS: 4 PASS / 0 FAIL\n".to_owned();
-        let url = start_local_diagnostic_download(report.clone()).unwrap();
-        let address = url.strip_prefix("http://")
-            .and_then(|value| value.split('/').next())
-            .unwrap();
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        stream.write_all(
-            b"GET /peanuts-diagnostics.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-        ).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("Content-Disposition: attachment; filename=\"peanuts-diagnostics.txt\""));
-        assert!(response.ends_with(&report));
+    fn diagnostic_report_is_written_to_a_user_visible_download_folder() {
+        let directory = std::env::temp_dir()
+            .join(format!("peanuts-diagnostics-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let report = "PEANUTS TEST REPORT\nRESULTS: 5 PASS / 0 FAIL\n";
+
+        let path = write_diagnostic_report(&directory, report).unwrap();
+
+        assert_eq!(path.file_name().and_then(|name| name.to_str()),
+            Some("peanuts-diagnostics.txt"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn shared_download_directory_is_outside_android_data() {
+        let path = Path::new(DIAGNOSTIC_DOWNLOAD_DIRECTORY);
+        assert!(path.ends_with("Download/PeanutsAtmosphere"));
+        assert!(!path.to_string_lossy().contains("/Android/data/"));
     }
 }
 
@@ -1185,31 +1124,23 @@ fn collect_diagnostic_environment(
 }
 
 #[cfg(target_os = "android")]
-fn export_diagnostic_logs(app: &AndroidApp, ui: &mut DiagnosticUiModel) {
+fn export_diagnostic_logs(ui: &mut DiagnosticUiModel) {
     let report = ui.export_text();
-    // Keep an app-private backup when possible, but never make user access
-    // depend on Android/data being browsable by the device's file manager.
-    if let Some(directory) = app.external_data_path().or_else(|| app.internal_data_path()) {
-        if std::fs::create_dir_all(&directory).is_ok() {
-            let path = directory.join("peanuts-diagnostics.txt");
-            if let Err(error) = std::fs::write(&path, report.as_bytes()) {
-                eprintln!("Peanuts diagnostics private backup unavailable: {error}");
-            }
+    match write_diagnostic_report(Path::new(DIAGNOSTIC_DOWNLOAD_DIRECTORY), &report) {
+        Ok(path) => {
+            let path_text = path.to_string_lossy().into_owned();
+            ui.export_succeeded(&path_text);
+            eprintln!("Peanuts diagnostics exported to {path_text}");
         }
-    }
-    match start_local_diagnostic_download(report) {
-        Ok(url) => {
-            ui.export_succeeded(&url);
-            eprintln!("Peanuts diagnostics download is ready at {url}");
-        }
-        Err(error) => ui.export_failed(&error),
+        Err(error) => ui.export_failed(&format!(
+            "{error}. ENABLE ALL FILES ACCESS: SETTINGS > APPS > SPECIAL APP ACCESS > ALL FILES ACCESS > PEANUTS ATMOSPHERE.",
+        )),
     }
 }
 
 #[cfg(target_os = "android")]
 fn dispatch_diagnostic_ui_action(
     action: DiagnosticUiAction,
-    app: &AndroidApp,
     ui: &mut DiagnosticUiModel,
 ) -> InputStatus {
     match action {
@@ -1225,7 +1156,7 @@ fn dispatch_diagnostic_ui_action(
             InputStatus::Handled
         }
         DiagnosticUiAction::ExportLogs => {
-            export_diagnostic_logs(app, ui);
+            export_diagnostic_logs(ui);
             InputStatus::Handled
         }
         DiagnosticUiAction::ClearLogs => {
@@ -1238,7 +1169,6 @@ fn dispatch_diagnostic_ui_action(
 #[cfg(target_os = "android")]
 fn handle_diagnostic_ui_input(
     input: &InputEvent<'_>,
-    app: &AndroidApp,
     ui: &mut DiagnosticUiModel,
     surface_width: u32,
     surface_height: u32,
@@ -1258,7 +1188,7 @@ fn handle_diagnostic_ui_input(
     };
     let previous_revision = ui.revision();
     let action = ui.handle_touch(pointer.x(), pointer.y(), surface_width, surface_height);
-    let action_status = dispatch_diagnostic_ui_action(action, app, ui);
+    let action_status = dispatch_diagnostic_ui_action(action, ui);
     if ui.revision() != previous_revision && action_status == InputStatus::Unhandled {
         InputStatus::Handled
     } else {
@@ -1521,7 +1451,6 @@ pub fn android_main(app: AndroidApp) {
                             input_events_seen = input_events_seen.saturating_add(1);
                             let ui_status = handle_diagnostic_ui_input(
                                 input,
-                                &app,
                                 &mut diagnostic_ui,
                                 touch_width,
                                 touch_height,
