@@ -725,6 +725,7 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guest_memory::PAGE_SIZE;
 
     #[test]
     fn touch_ring_matches_sixteen_active_slots_and_seventeen_backing_slots() {
