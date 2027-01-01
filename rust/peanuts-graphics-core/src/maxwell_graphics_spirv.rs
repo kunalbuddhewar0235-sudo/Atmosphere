@@ -1150,14 +1150,15 @@ pub fn remap_dual_source_fragment_output(
     let mut output_ids = Vec::new();
     let mut location_decorations = Vec::<(u32, u32, usize)>::new();
     let mut index_targets = Vec::<u32>::new();
+    let metadata_capacity = words.len() / 4 + 1;
     output_ids
-        .try_reserve_exact(words.len() / 8)
+        .try_reserve_exact(metadata_capacity)
         .map_err(|_| DualSourceOutputRemapError::AllocationFailure)?;
     location_decorations
-        .try_reserve_exact(words.len() / 12)
+        .try_reserve_exact(metadata_capacity)
         .map_err(|_| DualSourceOutputRemapError::AllocationFailure)?;
     index_targets
-        .try_reserve_exact(words.len() / 16)
+        .try_reserve_exact(metadata_capacity)
         .map_err(|_| DualSourceOutputRemapError::AllocationFailure)?;
 
     let mut cursor = 5usize;
@@ -1215,9 +1216,10 @@ pub fn remap_dual_source_fragment_output(
     if primary.is_none() {
         return Err(DualSourceOutputRemapError::MissingPrimaryOutput);
     }
+    let (primary_id, _) = primary.ok_or(DualSourceOutputRemapError::MissingPrimaryOutput)?;
     let (secondary_id, secondary_decoration_offset) =
         secondary.ok_or(DualSourceOutputRemapError::MissingSecondaryOutput)?;
-    if index_targets.contains(&secondary_id) {
+    if index_targets.contains(&primary_id) || index_targets.contains(&secondary_id) {
         return Err(DualSourceOutputRemapError::AlreadyIndexedOutput);
     }
 
@@ -1338,6 +1340,95 @@ mod tests {
             cursor += count;
         }
         out
+    }
+
+    fn dual_source_test_fragment_module(
+        include_secondary: bool,
+        pre_index_secondary: bool,
+    ) -> SpirvShaderModule {
+        let mut body = Vec::new();
+        emit(&mut body, OP_CAPABILITY, &[CAPABILITY_SHADER]);
+        emit(
+            &mut body,
+            OP_MEMORY_MODEL,
+            &[ADDRESSING_MODEL_LOGICAL, MEMORY_MODEL_GLSL450],
+        );
+        let mut entry = vec![
+            EXECUTION_MODEL_FRAGMENT,
+            1,
+            ENTRY_MAIN_WORDS[0],
+            ENTRY_MAIN_WORDS[1],
+            5,
+        ];
+        if include_secondary {
+            entry.push(6);
+        }
+        emit(&mut body, OP_ENTRY_POINT, &entry);
+        emit(
+            &mut body,
+            OP_EXECUTION_MODE,
+            &[1, EXECUTION_MODE_ORIGIN_UPPER_LEFT],
+        );
+        emit(&mut body, OP_DECORATE, &[5, DECORATION_LOCATION, 0]);
+        if include_secondary {
+            emit(&mut body, OP_DECORATE, &[6, DECORATION_LOCATION, 1]);
+            if pre_index_secondary {
+                emit(&mut body, OP_DECORATE, &[6, DECORATION_INDEX, 0]);
+            }
+        }
+        emit(&mut body, OP_TYPE_VOID, &[2]);
+        emit(&mut body, OP_TYPE_FLOAT, &[3, 32]);
+        emit(&mut body, OP_TYPE_VECTOR, &[4, 3, 4]);
+        emit(&mut body, OP_TYPE_POINTER, &[7, STORAGE_CLASS_OUTPUT, 4]);
+        emit(&mut body, OP_TYPE_FUNCTION, &[8, 2]);
+        emit(&mut body, OP_VARIABLE, &[7, 5, STORAGE_CLASS_OUTPUT]);
+        if include_secondary {
+            emit(&mut body, OP_VARIABLE, &[7, 6, STORAGE_CLASS_OUTPUT]);
+        }
+        emit(&mut body, OP_FUNCTION, &[2, 1, FUNCTION_CONTROL_NONE, 8]);
+        emit(&mut body, OP_LABEL, &[9]);
+        emit(&mut body, OP_RETURN, &[]);
+        emit(&mut body, OP_FUNCTION_END, &[]);
+        finalize_module(10, body).expect("valid dual-source test module")
+    }
+
+    #[test]
+    fn remaps_maxwell_secondary_output_to_location_zero_index_one() {
+        let module = dual_source_test_fragment_module(true, false);
+        let remapped = remap_dual_source_fragment_output(&module)
+            .expect("dual-source fragment output remap");
+        assert_eq!(remapped.validate(), Ok(()));
+
+        let locations = find_opcodes(remapped.words(), OP_DECORATE)
+            .into_iter()
+            .filter(|decoration| decoration.len() == 3 && decoration[1] == DECORATION_LOCATION)
+            .map(|decoration| (decoration[0], decoration[2]))
+            .collect::<Vec<_>>();
+        assert!(locations.contains(&(5, 0)));
+        assert!(locations.contains(&(6, 0)));
+        assert!(!locations.iter().any(|(_, location)| *location == 1));
+
+        let indices = find_opcodes(remapped.words(), OP_DECORATE)
+            .into_iter()
+            .filter(|decoration| decoration.len() == 3 && decoration[1] == DECORATION_INDEX)
+            .map(|decoration| (decoration[0], decoration[2]))
+            .collect::<Vec<_>>();
+        assert_eq!(indices, vec![(6, 1)]);
+    }
+
+    #[test]
+    fn rejects_missing_or_already_indexed_secondary_outputs() {
+        let missing = dual_source_test_fragment_module(false, false);
+        assert_eq!(
+            remap_dual_source_fragment_output(&missing),
+            Err(DualSourceOutputRemapError::MissingSecondaryOutput),
+        );
+
+        let indexed = dual_source_test_fragment_module(true, true);
+        assert_eq!(
+            remap_dual_source_fragment_output(&indexed),
+            Err(DualSourceOutputRemapError::AlreadyIndexedOutput),
+        );
     }
 
     #[test]
