@@ -604,10 +604,26 @@ impl DiagnosticUiModel {
         {
             return DiagnosticUiAction::None;
         }
-        let px = x * UI_WIDTH / screen_width as f32;
-        let py = y * UI_HEIGHT / screen_height as f32;
+        // Match the exact centered 16:9 Vulkan viewport. Touches in the
+        // letterbox bars are not mapped onto visible controls.
+        let width = screen_width as f32;
+        let height = screen_height as f32;
+        let (content_width, content_height) = if width * 9.0 > height * 16.0 {
+            (height * 16.0 / 9.0, height)
+        } else {
+            (width, width * 9.0 / 16.0)
+        };
+        let offset_x = (width - content_width) * 0.5;
+        let offset_y = (height - content_height) * 0.5;
+        if x < offset_x || x >= offset_x + content_width
+            || y < offset_y || y >= offset_y + content_height
+        {
+            return DiagnosticUiAction::None;
+        }
+        let px = (x - offset_x) * UI_WIDTH / content_width;
+        let py = (y - offset_y) * UI_HEIGHT / content_height;
         if (52.0..96.0).contains(&py) {
-            let index = (px / 155.0).floor() as usize;
+            let index = ((px - 18.0) / 155.0).floor().max(0.0) as usize;
             if let Some(tab) = DiagnosticTab::ALL.get(index).copied() {
                 self.select_tab(tab);
             }
@@ -620,10 +636,10 @@ impl DiagnosticUiModel {
                 else { DiagnosticUiAction::None }
             }
             DiagnosticTab::Tests => {
-                if (395.0..470.0).contains(&py) && px < 250.0 {
+                if (420.0..490.0).contains(&py) && px < 250.0 {
                     return DiagnosticUiAction::RunAllTests;
                 }
-                if (145.0..370.0).contains(&py) {
+                if (145.0..425.0).contains(&py) {
                     let row = ((py - 145.0) / 72.0).floor() as usize;
                     return match row {
                         0 => DiagnosticUiAction::RunTest("core-self-check"),
@@ -635,7 +651,7 @@ impl DiagnosticUiModel {
                 }
                 DiagnosticUiAction::None
             }
-            DiagnosticTab::Logs if py >= 395.0 && py <= 470.0 => {
+            DiagnosticTab::Logs if py >= 430.0 && py <= 490.0 => {
                 if px < 250.0 { DiagnosticUiAction::ExportLogs }
                 else if px < 470.0 { DiagnosticUiAction::ClearLogs }
                 else { DiagnosticUiAction::None }
@@ -753,7 +769,7 @@ impl DiagnosticUiModel {
                 g.rect(36.0, y, 878.0, 52.0, panel_alt)?;
                 g.text(52.0, y + 8.0, label, 1.25, white, 300.0)?;
                 g.text(640.0, y + 8.0, &format!("{} MIB LIMIT", ceiling / (1024 * 1024)), 1.1, muted, 230.0)?;
-                let bar_width = 560.0 * allocated as f32 / ceiling.max(1) as f32;
+                let bar_width = 560.0 * allocated as f32 / MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES as f32;
                 g.rect(52.0, y + 31.0, 560.0, 6.0, [0.14, 0.18, 0.24, 1.0])?;
                 g.rect(52.0, y + 31.0, bar_width, 6.0, color)?;
             }
@@ -893,6 +909,28 @@ mod tests {
         let x = 2.0 * 155.0 + 40.0;
         ui.handle_touch(x, 64.0, UI_WIDTH as u32, UI_HEIGHT as u32);
         assert_eq!(ui.selected_tab(), DiagnosticTab::Memory);
+    }
+
+    #[test]
+    fn touch_hit_testing_uses_centered_16_by_9_viewport_and_rejects_letterbox() {
+        let mut ui = DiagnosticUiModel::default();
+        // 2400x1080 is 20:9. A centered 16:9 viewport is 1920x1080,
+        // leaving 240px bars on each side. Tap the Memory tab inside viewport.
+        ui.handle_touch(240.0 + 2.0 * 155.0 + 40.0, 64.0, 2400, 1080);
+        assert_eq!(ui.selected_tab(), DiagnosticTab::Memory);
+        // This tap falls in the left letterbox and must not select a tab.
+        ui.select_tab(DiagnosticTab::Dashboard);
+        ui.handle_touch(100.0, 64.0, 2400, 1080);
+        assert_eq!(ui.selected_tab(), DiagnosticTab::Dashboard);
+    }
+
+    #[test]
+    fn last_test_row_remains_touch_accessible() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.select_tab(DiagnosticTab::Tests);
+        // Logical y=400 is inside the fourth test row, not the Run All button.
+        let action = ui.handle_touch(100.0, 400.0, UI_WIDTH as u32, UI_HEIGHT as u32);
+        assert_eq!(action, DiagnosticUiAction::RunTest("guest-gpu-memory"));
     }
 
     #[test]
