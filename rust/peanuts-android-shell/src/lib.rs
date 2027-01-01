@@ -21,7 +21,7 @@ use peanuts_graphics_core::android_title_session::{
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
 use peanuts_graphics_core::diagnostic_ui::{
-    DiagnosticEnvironment, DiagnosticLogLevel, DiagnosticPoolUsage, DiagnosticTab,
+    DiagnosticEnvironment, DiagnosticLogLevel, DiagnosticPoolUsage,
     DiagnosticUiAction, DiagnosticUiModel,
 };
 #[cfg(target_os = "android")]
@@ -1243,6 +1243,9 @@ fn collect_diagnostic_environment(
         gpu_memory_host_reserve_bytes: memory_diagnostic.host_reserve_bytes,
         gpu_requested_budget_bytes: memory_diagnostic.requested_budget_bytes,
         gpu_manager_detail: memory_diagnostic.detail.clone(),
+        gpu_probe_complete: false,
+        gpu_probe_passed: false,
+        gpu_probe_detail: String::new(),
         guest_title_active: title_active,
         guest_memory_pools,
     }
@@ -1523,6 +1526,7 @@ pub fn android_main(app: AndroidApp) {
                                         eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}");
                                     }
                                 }
+                                #[cfg(feature = "bringup-diagnostics")]
                                 let graphics_limits = gpu.graphics_device_limits();
                                 diagnostic_ui.update_environment(collect_diagnostic_environment(
                                     &gpu,
