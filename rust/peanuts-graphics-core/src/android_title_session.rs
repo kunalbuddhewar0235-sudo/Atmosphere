@@ -499,6 +499,28 @@ pub fn title_hid_input_snapshot(session_handle: u64) -> Result<HidInputSnapshot,
     Ok(state.snapshot())
 }
 
+/// Snapshot actual Application/Applet/System pool usage and launch-time ceilings
+/// for the active title. Diagnostic UI uses this instead of estimating live use.
+pub fn title_memory_pool_snapshot(
+    session_handle: u64,
+) -> Result<(
+    crate::guest_memory_pools::GuestMemoryPoolSnapshot,
+    crate::guest_memory_pools::GuestMemoryPoolPlan,
+), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    let snapshot = session.runtime.memory_pool_snapshot()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    let plan = session.runtime.memory_pool_plan()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    Ok((snapshot, plan))
+}
+
 pub unsafe fn peanuts_title_session_hid_update_key(
     session_handle: u64, device_id: i32, android_key_code: i32,
     pressed: u32, output_mapped: *mut u32,
