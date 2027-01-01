@@ -43,7 +43,7 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Hard upper bound for transient vertex/index staging per draw batch (16 MiB)
@@ -631,6 +631,7 @@ pub enum Gm20bShaderCompileError {
     Linkage(Gm20bDecodeError),
     VertexSpirv(SpirvEmitError),
     FragmentSpirv(SpirvEmitError),
+    AllocationFailure,
 }
 
 /// Validated, linked, SPIR-V 1.3 vertex/fragment shader pair translated from raw
@@ -641,13 +642,37 @@ pub struct CompiledGuestGraphicsShaderPair {
     pub fragment_spirv: SpirvShaderModule,
     pub vertex_digest: [u8; 32],
     pub fragment_digest: [u8; 32],
-    pub vertex_inputs: BTreeMap<u8, [bool; 4]>,
+    pub vertex_inputs: HashMap<u8, [bool; 4]>,
     /// Descriptor binding -> minimum byte range. Vertex banks use 0..18;
     /// fragment banks use 18..36 so equal bank indices remain stage-distinct.
-    pub constant_buffers: BTreeMap<u32, u64>,
+    pub constant_buffers: HashMap<u32, u64>,
 }
 
 impl CompiledGuestGraphicsShaderPair {
+    /// Upper bound on the owned heap storage retained by this compiled pair.
+    ///
+    /// This includes the backing capacities of both SPIR-V word buffers and
+    /// conservative bucket/control-byte storage for the descriptor maps. The
+    /// returned value is suitable for a persistent System-core pool lease.
+    pub fn resident_memory_bytes(&self) -> Option<u64> {
+        let vertex_words = self.vertex_spirv.words.capacity()
+            .checked_mul(core::mem::size_of::<u32>())?;
+        let fragment_words = self.fragment_spirv.words.capacity()
+            .checked_mul(core::mem::size_of::<u32>())?;
+        let vertex_input_buckets = self.vertex_inputs.capacity().checked_mul(2)?;
+        let constant_buffer_buckets = self.constant_buffers.capacity().checked_mul(2)?;
+        let vertex_input_bytes = vertex_input_buckets
+            .checked_mul(core::mem::size_of::<(u8, [bool; 4])>() + 1)?;
+        let constant_buffer_bytes = constant_buffer_buckets
+            .checked_mul(core::mem::size_of::<(u32, u64)>() + 1)?;
+        let total = core::mem::size_of::<Self>()
+            .checked_add(vertex_words)?
+            .checked_add(fragment_words)?
+            .checked_add(vertex_input_bytes)?
+            .checked_add(constant_buffer_bytes)?;
+        u64::try_from(total).ok()
+    }
+
     /// Decodes, validates linkage, and emits SPIR-V 1.3 for a raw GM20B VS/FS pair.
     /// Fails closed on any unsupported SPH field, opcode, linkage gap, or invalid SPIR-V.
     pub fn from_gm20b_programs(
@@ -669,16 +694,24 @@ impl CompiledGuestGraphicsShaderPair {
         let vertex_digest = spirv_digest(&vertex_spirv);
         let fragment_digest = spirv_digest(&fragment_spirv);
 
-        let mut constant_buffers: BTreeMap<u32, u64> = BTreeMap::new();
-        for (&idx, &info) in &vs_ir.constant_buffers {
-            constant_buffers.insert(u32::from(idx), info.min_bytes());
+        let mut constant_buffers: HashMap<u32, u64> = HashMap::new();
+        constant_buffers.try_reserve(usize::from(MAXWELL_CBUF_BANKS) * 2)
+            .map_err(|_| Gm20bShaderCompileError::AllocationFailure)?;
+        // Each stage exposes exactly 18 constant-buffer banks. Walk numeric
+        // order for deterministic descriptor keys despite hash-backed storage.
+        for idx in 0..MAXWELL_CBUF_BANKS {
+            if let Some(info) = vs_ir.constant_buffers.get(&idx) {
+                constant_buffers.insert(u32::from(idx), info.min_bytes());
+            }
         }
         let fragment_binding_base = u32::from(MAXWELL_CBUF_BANKS);
-        for (&idx, &info) in &fs_ir.constant_buffers {
-            let descriptor_binding = fragment_binding_base
-                .checked_add(u32::from(idx))
-                .ok_or(Gm20bShaderCompileError::FragmentSpirv(SpirvEmitError::TooManyIds))?;
-            constant_buffers.insert(descriptor_binding, info.min_bytes());
+        for idx in 0..MAXWELL_CBUF_BANKS {
+            if let Some(info) = fs_ir.constant_buffers.get(&idx) {
+                let descriptor_binding = fragment_binding_base
+                    .checked_add(u32::from(idx))
+                    .ok_or(Gm20bShaderCompileError::FragmentSpirv(SpirvEmitError::TooManyIds))?;
+                constant_buffers.insert(descriptor_binding, info.min_bytes());
+            }
         }
 
         Ok(Self {
@@ -730,7 +763,11 @@ pub fn validate_draw_inputs_for_guest_shaders(
     plan: &VulkanDrawCommandPlan,
     shaders: &CompiledGuestGraphicsShaderPair,
 ) -> Result<(), VulkanGraphicsPlanError> {
-    for &loc in shaders.vertex_inputs.keys() {
+    for location in 0..crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT {
+        let loc = location as u8;
+        if !shaders.vertex_inputs.contains_key(&loc) {
+            continue;
+        }
         let Some(attr) = plan.attributes.iter().find(|a| a.location == u32::from(loc)) else {
             return Err(VulkanGraphicsPlanError::IncompatibleGuestShaderInput);
         };
@@ -1162,7 +1199,7 @@ impl Drop for OwnedGraphicsPipeline {
 }
 
 fn build_guest_uniform_descriptor_layout_bindings(
-    constant_buffers: &BTreeMap<u32, u64>,
+    constant_buffers: &HashMap<u32, u64>,
     limits: &GraphicsDeviceLimits,
 ) -> Result<Vec<vk::DescriptorSetLayoutBinding<'static>>, VulkanGraphicsExecutorError> {
     if constant_buffers.len() > MAX_GUEST_UBO_BINDINGS_PER_PIPELINE
@@ -1173,12 +1210,18 @@ fn build_guest_uniform_descriptor_layout_bindings(
     let vertex_bank_count = u32::from(crate::maxwell_gm20b_graphics::MAXWELL_CBUF_BANKS);
     let maximum_binding = vertex_bank_count.checked_mul(2)
         .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+    if constant_buffers.keys().any(|binding| *binding >= maximum_binding) {
+        return Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor);
+    }
     let mut stage_counts = [0u32; 2];
     let mut layout_bindings = Vec::new();
     layout_bindings.try_reserve_exact(constant_buffers.len())
         .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
 
-    for (&binding, &range) in constant_buffers {
+    for binding in 0..maximum_binding {
+        let Some(&range) = constant_buffers.get(&binding) else {
+            continue;
+        };
         let (stage_index, stage_flags) = if binding < vertex_bank_count {
             (0usize, vk::ShaderStageFlags::VERTEX)
         } else if binding < maximum_binding {
@@ -1535,7 +1578,7 @@ impl VulkanGraphicsDrawExecutor {
     fn ensure_pipeline(
         &mut self,
         plan: &VulkanDrawCommandPlan,
-        constant_buffers: Option<&BTreeMap<u32, u64>>,
+        constant_buffers: Option<&HashMap<u32, u64>>,
         color_format: vk::Format,
         render_pass: vk::RenderPass,
         vertex_module: vk::ShaderModule,
@@ -1760,7 +1803,13 @@ impl VulkanGraphicsDrawExecutor {
             .map_err(|_| VulkanGraphicsExecutorError::AllocationFailure)?;
         let alignment = limits.min_uniform_buffer_offset_alignment.max(1);
 
-        for (&descriptor_binding, &minimum_bytes) in &pair.constant_buffers {
+        let vertex_bank_count = u32::from(MAXWELL_CBUF_BANKS);
+        let maximum_binding = vertex_bank_count.checked_mul(2)
+            .ok_or(VulkanGraphicsExecutorError::ArithmeticOverflow)?;
+        for descriptor_binding in 0..maximum_binding {
+            let Some(&minimum_bytes) = pair.constant_buffers.get(&descriptor_binding) else {
+                continue;
+            };
             let mut matching = plan.constant_buffer_uploads.iter().filter(|spec| {
                 spec.descriptor_binding == Some(descriptor_binding)
                     && spec.binding_id.is_none()
@@ -2204,7 +2253,7 @@ mod tests {
 
     #[test]
     fn builds_stage_qualified_uniform_descriptor_layouts_with_device_limits() {
-        let constant_buffers = BTreeMap::from([(1u32, 48u64), (19u32, 80u64)]);
+        let constant_buffers = HashMap::from([(1u32, 48u64), (19u32, 80u64)]);
         assert_eq!(
             GraphicsDeviceLimits::vulkan_1_1_minimum().max_uniform_buffer_range,
             16_384,
@@ -2227,13 +2276,13 @@ mod tests {
     fn rejects_uniform_descriptor_bank_range_and_stage_count_overflow() {
         let limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
 
-        let invalid_bank = BTreeMap::from([(36u32, 16u64)]);
+        let invalid_bank = HashMap::from([(36u32, 16u64)]);
         assert!(matches!(
             build_guest_uniform_descriptor_layout_bindings(&invalid_bank, &limits),
             Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
         ));
 
-        let oversized_range = BTreeMap::from([(0u32, u64::from(limits.max_uniform_buffer_range) + 1)]);
+        let oversized_range = HashMap::from([(0u32, u64::from(limits.max_uniform_buffer_range) + 1)]);
         assert!(matches!(
             build_guest_uniform_descriptor_layout_bindings(&oversized_range, &limits),
             Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
@@ -2241,7 +2290,7 @@ mod tests {
 
         let too_many_vertex_banks = (0u32..=limits.max_per_stage_descriptor_uniform_buffers)
             .map(|binding| (binding, 16u64))
-            .collect::<BTreeMap<_, _>>();
+            .collect::<HashMap<_, _>>();
         assert!(matches!(
             build_guest_uniform_descriptor_layout_bindings(&too_many_vertex_banks, &limits),
             Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
@@ -2249,7 +2298,7 @@ mod tests {
 
         let mut tight_set_limit = limits;
         tight_set_limit.max_descriptor_set_uniform_buffers = 1;
-        let two_bindings = BTreeMap::from([(1u32, 16u64), (19u32, 16u64)]);
+        let two_bindings = HashMap::from([(1u32, 16u64), (19u32, 16u64)]);
         assert!(matches!(
             build_guest_uniform_descriptor_layout_bindings(&two_bindings, &tight_set_limit),
             Err(VulkanGraphicsExecutorError::InvalidUniformBufferDescriptor)
@@ -2298,8 +2347,8 @@ mod tests {
             fragment_spirv: emit_bootstrap_graphics_shader_pair().unwrap().fragment,
             vertex_digest: [1; 32],
             fragment_digest: [2; 32],
-            vertex_inputs: BTreeMap::new(),
-            constant_buffers: BTreeMap::from([(1, 48), (19, 80)]),
+            vertex_inputs: HashMap::new(),
+            constant_buffers: HashMap::from([(1, 48), (19, 80)]),
         };
         let native_buffers = [
             NativeGpuBufferBinding::from_native_parts(
@@ -2378,8 +2427,8 @@ mod tests {
             fragment_spirv: emit_bootstrap_graphics_shader_pair().unwrap().fragment,
             vertex_digest: [1; 32],
             fragment_digest: [2; 32],
-            vertex_inputs: BTreeMap::new(),
-            constant_buffers: BTreeMap::from([(1, 48)]),
+            vertex_inputs: HashMap::new(),
+            constant_buffers: HashMap::from([(1, 48)]),
         };
         let native = NativeGpuBufferBinding::from_native_parts(
             GpuAllocationIdentity {

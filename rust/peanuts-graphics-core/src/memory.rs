@@ -1,9 +1,9 @@
 //! Hard-capped Vulkan/guest-GPU allocation accounting with safe LRU eviction planning.
 //!
-//! The manager deliberately does not destroy Vulkan objects. The C++ Vulkan owner
-//! must first prove that an allocation has no outstanding lease and that its last
-//! submission has completed, then destroy the object and call `forget`. This keeps
-//! Vulkan lifetime rules on the side that owns VkDevice and submission fences.
+//! The manager deliberately does not destroy Vulkan objects. The Rust Vulkan
+//! device owner must first prove that an allocation has no outstanding lease and
+//! that its last submission has completed, then destroy the object and call
+//! `forget`. Vulkan lifetime rules stay with the owner of VkDevice and its fences.
 
 use std::alloc::{alloc, Layout};
 use std::collections::HashMap;
@@ -379,6 +379,24 @@ impl VramManager {
         plan
     }
 
+    /// Change the GPU backing admission ceiling after a fresh Android memory sample.
+    /// A zero ceiling suspends new allocations. Live Vulkan resources are never
+    /// destroyed here: when the new ceiling is below current usage, existing
+    /// allocations remain accounted and normal fence-safe retirement releases them.
+    pub fn set_budget_limit(&self, budget_bytes: u64) -> MemoryStats {
+        let mut state = self.lock();
+        state.budget_bytes = budget_bytes;
+        state.soft_limit_bytes = budget_bytes
+            .saturating_mul(u64::from(DEFAULT_SOFT_LIMIT_PERCENT))
+            / 100;
+        MemoryStats {
+            budget_bytes: state.budget_bytes,
+            soft_limit_bytes: state.soft_limit_bytes,
+            used_bytes: state.used_bytes,
+            allocation_count: state.allocations.len() as u64,
+        }
+    }
+
     pub fn stats(&self) -> MemoryStats {
         let state = self.lock();
         MemoryStats {
@@ -646,6 +664,26 @@ mod tests {
             stats.soft_limit_bytes,
             DEFAULT_VRAM_BUDGET_BYTES * 80 / 100
         );
+    }
+
+    #[test]
+    fn lowering_the_budget_blocks_new_allocations_without_releasing_live_backings() {
+        let manager = VramManager::new(100, 80).unwrap();
+        assert_eq!(manager.track(1, 80, 0, false), STATUS_OK);
+
+        let reduced = manager.set_budget_limit(32);
+        assert_eq!(reduced.budget_bytes, 32);
+        assert_eq!(reduced.soft_limit_bytes, 25);
+        assert_eq!(reduced.used_bytes, 80);
+        assert_eq!(manager.track(2, 1, 0, false), STATUS_HARD_CAP_EXCEEDED);
+        assert_eq!(manager.stats().used_bytes, 80);
+
+        assert_eq!(manager.forget(1), STATUS_OK);
+        assert_eq!(manager.track(2, 32, 0, false), STATUS_OK);
+        let suspended = manager.set_budget_limit(0);
+        assert_eq!(suspended.budget_bytes, 0);
+        assert_eq!(suspended.used_bytes, 32);
+        assert_eq!(manager.track(3, 1, 0, false), STATUS_HARD_CAP_EXCEEDED);
     }
 
     #[test]
