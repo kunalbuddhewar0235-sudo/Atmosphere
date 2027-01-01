@@ -3016,17 +3016,30 @@ mod tests {
             .expect("RT1 moves to Location 0 Index 1");
         assert_eq!(remapped.validate(), Ok(()));
 
-        let decorations = super::spirv_decorations_for_test(remapped.words());
-        assert!(decorations.iter().any(|decoration| {
-            decoration.len() == 3
-                && decoration[1] == 30
-                && decoration[2] == 0
-        }));
-        assert!(decorations.iter().any(|decoration| {
-            decoration.len() == 3
-                && decoration[1] == 32
-                && decoration[2] == 1
-        }));
+        let words = remapped.words();
+        let mut location_zero_count = 0;
+        let mut location_one_count = 0;
+        let mut index_one_count = 0;
+        let mut cursor = 5usize;
+        while cursor < words.len() {
+            let count = (words[cursor] >> 16) as usize;
+            let opcode = (words[cursor] & 0xffff) as u16;
+            if opcode == 71 && count == 4 {
+                let decoration = words[cursor + 2];
+                let value = words[cursor + 3];
+                if decoration == 30 && value == 0 {
+                    location_zero_count += 1;
+                } else if decoration == 30 && value == 1 {
+                    location_one_count += 1;
+                } else if decoration == 32 && value == 1 {
+                    index_one_count += 1;
+                }
+            }
+            cursor += count;
+        }
+        assert_eq!(location_zero_count, 2);
+        assert_eq!(location_one_count, 0);
+        assert_eq!(index_one_count, 1);
     }
 
     #[test]
