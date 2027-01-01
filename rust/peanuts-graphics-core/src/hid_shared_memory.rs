@@ -857,4 +857,44 @@ mod tests {
         assert_eq!(pools.snapshot().system_core_used_bytes, 0);
     }
 
+    #[test]
+    fn failed_import_releases_staged_system_core_leases_without_populating_source() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, SYSTEM_CORE_DISCIPLINE_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let filler_bytes = SYSTEM_CORE_DISCIPLINE_BYTES
+            - HID_SHARED_MEMORY_SIZE as u64
+            - PAGE_SIZE as u64;
+        let filler = pools.reserve_system_core(filler_bytes).unwrap();
+        let sparse = GuestMemorySharedRegion::try_zeroed(HID_SHARED_MEMORY_SIZE).unwrap();
+
+        let result = HidSharedMemory::from_shared_region_with_memory_pools(
+            0x99,
+            sparse.clone(),
+            pools.clone(),
+        );
+        assert!(matches!(
+            result,
+            Err(HidSharedMemoryError::Memory(MemoryError::BackingBudgetExceeded)),
+        ));
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            filler_bytes,
+        );
+
+        let mut observed = vec![0xFF; HID_SHARED_MEMORY_SIZE];
+        sparse.read_into(0, &mut observed).unwrap();
+        assert!(observed.iter().all(|byte| *byte == 0));
+
+        drop(filler);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
 }
