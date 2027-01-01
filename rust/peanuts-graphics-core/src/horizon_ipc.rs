@@ -6023,12 +6023,12 @@ impl GuestIpcRuntime {
                 } else {
                     let (write_handle, read_handle) =
                         sync_runtime.create_event_pair(process, false)
-                            .map_err(|_| HorizonIpcError::OutOfResource)?;
+                            .map_err(HorizonIpcError::Synchronization)?;
                     self.aoc_change_event = Some((write_handle, read_handle));
                     read_handle
                 };
                 let client_handle = sync_runtime.duplicate_handle(process, read_handle)
-                    .map_err(|_| HorizonIpcError::OutOfResource)?;
+                    .map_err(HorizonIpcError::Synchronization)?;
                 *output_handle = Some((client_handle, true));
             }
             _ => *result = RESULT_NOT_SUPPORTED,
