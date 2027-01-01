@@ -6,6 +6,7 @@
 //! each mapped guest view, never the full 256 KiB block per frame.
 
 use crate::guest_memory::{GuestMemory, GuestMemorySharedRegion, MemoryError, Permissions};
+use crate::guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation};
 use crate::hid_input::{HidInputSnapshot, MAXIMUM_TOUCH_POINTS};
 
 pub const HID_SHARED_MEMORY_SIZE: usize = 0x40000;
@@ -59,6 +60,7 @@ pub enum HidSharedMemoryError {
     InvalidMapping,
     MappingLimit,
     AllocationFailure,
+    MemoryPool(GuestMemoryPoolError),
     Memory(MemoryError),
 }
 
@@ -74,6 +76,9 @@ impl From<MemoryError> for HidSharedMemoryError {
 pub struct HidSharedMemory {
     object_id: u64,
     bytes: Vec<u8>,
+    /// Persistent accounting for the host-side producer mirror. Shared page
+    /// backing carries separate System-core leases on each committed page.
+    _bytes_reservation: Option<PoolReservation>,
     shared_region: Option<GuestMemorySharedRegion>,
     mapped_bases: [u64; 4],
     mapped_count: usize,
@@ -91,9 +96,27 @@ pub struct HidSharedMemory {
 
 impl HidSharedMemory {
     pub fn new(object_id: u64) -> Result<Self, HidSharedMemoryError> {
+        Self::new_inner(object_id, None)
+    }
+
+    pub(crate) fn new_with_memory_pools(
+        object_id: u64,
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, HidSharedMemoryError> {
+        Self::new_inner(object_id, Some(memory_pools))
+    }
+
+    fn new_inner(
+        object_id: u64,
+        memory_pools: Option<GuestMemoryPools>,
+    ) -> Result<Self, HidSharedMemoryError> {
         if object_id == 0 {
             return Err(HidSharedMemoryError::InvalidArgument);
         }
+        let bytes_reservation = memory_pools.as_ref()
+            .map(|pools| pools.reserve_system_core(HID_SHARED_MEMORY_SIZE as u64))
+            .transpose()
+            .map_err(HidSharedMemoryError::MemoryPool)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(HID_SHARED_MEMORY_SIZE)
             .map_err(|_| HidSharedMemoryError::AllocationFailure)?;
@@ -101,6 +124,7 @@ impl HidSharedMemory {
         let mut value = Self {
             object_id,
             bytes,
+            _bytes_reservation: bytes_reservation,
             shared_region: None,
             mapped_bases: [0; 4],
             mapped_count: 0,
@@ -116,8 +140,14 @@ impl HidSharedMemory {
             dirty: true,
         };
         value.initialize_layout();
-        value.shared_region = Some(GuestMemorySharedRegion::try_from_bytes(&value.bytes)
-            .map_err(HidSharedMemoryError::Memory)?);
+        value.shared_region = Some(match memory_pools {
+            Some(pools) => GuestMemorySharedRegion::try_from_bytes_with_system_core_pool(
+                &value.bytes,
+                pools,
+            ).map_err(HidSharedMemoryError::Memory)?,
+            None => GuestMemorySharedRegion::try_from_bytes(&value.bytes)
+                .map_err(HidSharedMemoryError::Memory)?,
+        });
         Ok(value)
     }
 
@@ -125,8 +155,31 @@ impl HidSharedMemory {
         object_id: u64,
         shared_region: GuestMemorySharedRegion,
     ) -> Result<Self, HidSharedMemoryError> {
+        Self::from_shared_region_inner(object_id, shared_region, None)
+    }
+
+    pub(crate) fn from_shared_region_with_memory_pools(
+        object_id: u64,
+        shared_region: GuestMemorySharedRegion,
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, HidSharedMemoryError> {
+        Self::from_shared_region_inner(object_id, shared_region, Some(memory_pools))
+    }
+
+    fn from_shared_region_inner(
+        object_id: u64,
+        mut shared_region: GuestMemorySharedRegion,
+        memory_pools: Option<GuestMemoryPools>,
+    ) -> Result<Self, HidSharedMemoryError> {
         if object_id == 0 || shared_region.size() != HID_SHARED_MEMORY_SIZE {
             return Err(HidSharedMemoryError::InvalidArgument);
+        }
+        let bytes_reservation = memory_pools.as_ref()
+            .map(|pools| pools.reserve_system_core(HID_SHARED_MEMORY_SIZE as u64))
+            .transpose()
+            .map_err(HidSharedMemoryError::MemoryPool)?;
+        if let Some(pools) = memory_pools {
+            shared_region.use_system_core_pool(pools);
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(HID_SHARED_MEMORY_SIZE)
@@ -137,6 +190,7 @@ impl HidSharedMemory {
         Ok(Self {
             object_id,
             bytes,
+            _bytes_reservation: bytes_reservation,
             shared_region: Some(shared_region),
             mapped_bases: [0; 4],
             mapped_count: 0,
