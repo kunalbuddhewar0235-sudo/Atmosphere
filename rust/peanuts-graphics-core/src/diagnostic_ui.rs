@@ -715,15 +715,15 @@ impl DiagnosticUiModel {
 
     pub fn export_succeeded(&mut self, url: &str) {
         self.download_url = Some(url.to_owned());
-        self.status_message = "DOWNLOAD LINK READY - OPEN IN CHROME".to_owned();
-        self.push_log(DiagnosticLogLevel::Info, "DIAGNOSTIC DOWNLOAD LINK READY");
+        self.status_message = "SAVED TO SHARED DOWNLOADS".to_owned();
+        self.push_log(DiagnosticLogLevel::Info, "DIAGNOSTIC REPORT SAVED TO SHARED DOWNLOADS");
         self.select_tab(DiagnosticTab::Logs);
         self.touch_revision();
     }
 
     pub fn export_failed(&mut self, detail: &str) {
         self.download_url = None;
-        self.status_message = format!("LOG DOWNLOAD FAILED: {detail}");
+        self.status_message = format!("LOG SAVE FAILED: {detail}");
         self.push_log(DiagnosticLogLevel::Error, &self.status_message.clone());
         self.select_tab(DiagnosticTab::Logs);
         self.touch_revision();
@@ -861,7 +861,7 @@ impl DiagnosticUiModel {
         g.rect(36.0, 414.0, 195.0, 54.0, [0.10, 0.32, 0.50, 1.0])?;
         g.text(56.0, 435.0, "RUN ALL TESTS", 1.55, white, 165.0)?;
         g.rect(248.0, 414.0, 195.0, 54.0, [0.12, 0.18, 0.26, 1.0])?;
-        g.text(267.0, 435.0, "DOWNLOAD LOGS", 1.35, white, 170.0)?;
+        g.text(267.0, 435.0, "SAVE LOGS", 1.35, white, 170.0)?;
         g.text(470.0, 432.0, &self.status_message, 1.25, accent, 440.0)?;
         Ok(())
     }
@@ -1010,14 +1010,16 @@ impl DiagnosticUiModel {
             g.text(176.0, y, &entry.message, 1.0, white, 400.0)?;
         }
         if let Some(url) = self.download_url.as_deref() {
-            g.text(36.0, 355.0, "OPEN CHROME ON THIS PHONE AND VISIT:", 1.0, muted, 820.0)?;
+            g.text(36.0, 355.0, "REPORT SAVED TO SHARED DOWNLOADS:", 1.0, muted, 820.0)?;
             g.text(36.0, 381.0, url, 1.05, [0.30, 0.68, 0.98, 1.0], 820.0)?;
-            g.text(36.0, 407.0, "CHROME WILL DOWNLOAD THE REPORT TO DOWNLOADS.", 0.95, muted, 820.0)?;
+            g.text(36.0, 407.0, "OPEN FILES > DOWNLOADS > PEANUTS ATMOSPHERE.", 0.95, muted, 820.0)?;
         } else {
-            g.text(36.0, 378.0, "TAP DOWNLOAD LOGS TO CREATE A LINK OPENABLE IN CHROME.", 1.0, muted, 820.0)?;
+            g.text(36.0, 350.0, "ENABLE ALL FILES ACCESS TO SAVE DIRECTLY TO DOWNLOADS.", 0.95, muted, 820.0)?;
+            g.text(36.0, 380.0, "SETTINGS > APPS > SPECIAL APP ACCESS > ALL FILES ACCESS.", 0.9, muted, 820.0)?;
+            g.text(36.0, 407.0, "ALLOW PEANUTS ATMOSPHERE, THEN TAP SAVE LOGS.", 0.9, muted, 820.0)?;
         }
         g.rect(36.0, 440.0, 195.0, 42.0, [0.10, 0.32, 0.50, 1.0])?;
-        g.text(55.0, 455.0, "DOWNLOAD LOGS", 1.25, white, 175.0)?;
+        g.text(55.0, 455.0, "SAVE LOGS", 1.25, white, 175.0)?;
         g.rect(248.0, 440.0, 195.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
         g.text(268.0, 455.0, "CLEAR LOGS", 1.35, white, 170.0)?;
         g.text(470.0, 455.0, &format!("{} ENTRIES / {} DROPPED",
@@ -1148,11 +1150,11 @@ mod tests {
     #[test]
     fn successful_log_download_stores_the_url_and_shows_it_on_logs_tab() {
         let mut ui = DiagnosticUiModel::default();
-        let url = "http://127.0.0.1:43829/peanuts-diagnostics.txt";
-        ui.export_succeeded(url);
+        let path = "/storage/emulated/0/Download/PeanutsAtmosphere/peanuts-diagnostics.txt";
+        ui.export_succeeded(path);
         assert_eq!(ui.selected_tab(), DiagnosticTab::Logs);
-        assert_eq!(ui.download_url(), Some(url));
-        assert!(ui.status_message.contains("DOWNLOAD LINK READY"));
+        assert_eq!(ui.download_url(), Some(path));
+        assert!(ui.status_message.contains("SAVED TO SHARED DOWNLOADS"));
     }
 
     #[test]
