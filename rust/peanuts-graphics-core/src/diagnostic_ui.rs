@@ -202,8 +202,11 @@ impl Geometry {
         self.indices.try_reserve(6).map_err(|_| DiagnosticUiError::AllocationFailure)?;
         let x0 = (x / UI_WIDTH) * 2.0 - 1.0;
         let x1 = ((x + width) / UI_WIDTH) * 2.0 - 1.0;
-        let y0 = 1.0 - (y / UI_HEIGHT) * 2.0;
-        let y1 = 1.0 - ((y + height) / UI_HEIGHT) * 2.0;
+        // Vulkan uses a framebuffer origin at the upper-left with a
+        // positive-height viewport. NDC -1 therefore maps to the top edge;
+        // increasing logical UI y must increase framebuffer y.
+        let y0 = (y / UI_HEIGHT) * 2.0 - 1.0;
+        let y1 = ((y + height) / UI_HEIGHT) * 2.0 - 1.0;
         let base = u16::try_from(self.vertices.len())
             .map_err(|_| DiagnosticUiError::TooManyVertices)?;
         self.vertices.push([x0, y0, 0.0, color[0], color[1], color[2], color[3]]);
@@ -977,6 +980,16 @@ fn glyph_rows(character: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_geometry_uses_top_left_origin_for_positive_height_vulkan_viewport() {
+        let mut geometry = Geometry::new();
+        geometry.rect(0.0, 0.0, 10.0, 10.0, [1.0, 1.0, 1.0, 1.0]).unwrap();
+        assert_eq!(geometry.vertices[0][1], -1.0);
+        assert!(geometry.vertices[2][1] > geometry.vertices[0][1]);
+        let expected_bottom = 20.0 / UI_HEIGHT - 1.0;
+        assert!((geometry.vertices[2][1] - expected_bottom).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn touch_navigation_selects_the_requested_tab() {
