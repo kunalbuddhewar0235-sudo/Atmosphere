@@ -20,6 +20,7 @@ use peanuts_graphics_core::android_title_session::{
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
+#[cfg(target_os = "android")]
 use peanuts_graphics_core::diagnostic_ui::{
     DiagnosticEnvironment, DiagnosticLogLevel, DiagnosticPoolUsage,
     DiagnosticUiAction, DiagnosticUiModel,
@@ -354,14 +355,14 @@ mod device_memory_policy_tests {
         ).unwrap();
         let initial_diagnostic = guest_gpu_budget_diagnostic_from_sample(initial);
         let later = guest_memory_sample_from_meminfo(
-            "MemTotal: 8388608 kB\nMemAvailable: 7600000 kB\n",
+            "MemTotal: 8388608 kB\nMemAvailable: 6000000 kB\n",
         ).unwrap();
         let mut initialized = initial_diagnostic.clone();
         initialized.manager_ready = true;
         let refreshed = refresh_gpu_memory_budget_diagnostic(&initialized, later);
         assert!(refreshed.manager_ready);
         assert_eq!(refreshed.total_memory_bytes, 8 * 1024 * 1024 * 1024);
-        assert_eq!(refreshed.available_memory_bytes, 7_600_000 * 1024);
+        assert_eq!(refreshed.available_memory_bytes, 6_000_000 * 1024);
         assert_ne!(refreshed.requested_budget_bytes, initial_diagnostic.requested_budget_bytes);
         assert!(refreshed.detail.contains("latest Android memory sample"));
     }
