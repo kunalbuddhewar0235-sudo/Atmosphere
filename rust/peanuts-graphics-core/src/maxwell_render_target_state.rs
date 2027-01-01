@@ -1,9 +1,8 @@
 //! Decoder and validation for B197 color-target surface descriptors.
 //!
-//! This module preserves the guest target's address, format and tiling state
-//! without claiming that the current swapchain presenter writes those guest
-//! allocations. Only formats and layouts with known Vulkan representations are
-//! admitted; target execution/writeback remains a separate backend step.
+//! This module preserves guest addresses, formats and tiling state, and defines
+//! the bounded single-layer PITCH subset used by the Vulkan offscreen target.
+//! Block-linear, layered, depth and multi-target surfaces remain separate work.
 
 use crate::maxwell_render_state::{
     MaxwellRenderStateSnapshot, RawColorTargetState,
