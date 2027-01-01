@@ -572,6 +572,11 @@ impl<'a> RomFsOverlay<'a> {
         Ok(merged)
     }
 
+    /// Path-named alias consistent with RomFsArchive's directory API.
+    pub fn read_directory_path(&self, path: &str) -> Result<Vec<RomFsDirectoryEntry>, RomFsError> {
+        self.read_directory(path)
+    }
+
     pub fn read_file(&self, path: &str, maximum_bytes: u64) -> Result<Vec<u8>, RomFsError> {
         let source = self.open_file(path)?;
         if source.len() > maximum_bytes || source.len() > usize::MAX as u64 {
