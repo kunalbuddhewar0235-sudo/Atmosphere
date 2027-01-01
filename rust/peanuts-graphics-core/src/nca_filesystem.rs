@@ -485,6 +485,7 @@ pub fn with_verified_nca_filesystem<R>(
         None,
         false,
         None,
+        NcaFsType::PartitionFs,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -515,6 +516,7 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
         None,
         false,
         None,
+        NcaFsType::PartitionFs,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -544,6 +546,7 @@ pub fn with_authenticated_nca_filesystem<R>(
         None,
         true,
         None,
+        NcaFsType::PartitionFs,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -573,6 +576,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
         None,
         true,
         None,
+        NcaFsType::PartitionFs,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -602,6 +606,7 @@ pub fn with_authenticated_nca_filesystem_with_decrypted_header<R>(
         None,
         true,
         None,
+        NcaFsType::PartitionFs,
         filesystem_index,
         consume,
     )
@@ -629,6 +634,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>
         None,
         true,
         None,
+        NcaFsType::PartitionFs,
         filesystem_index,
         consume,
     )
@@ -731,6 +737,7 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
         Some(prod_keys_contents),
         true,
         None,
+        NcaFsType::PartitionFs,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
