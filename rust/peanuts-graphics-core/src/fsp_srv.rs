@@ -71,10 +71,14 @@ pub trait FspReadOnlyBackend: Send + Sync {
 /// are tolerated, but absolute paths, empty interior components, dot segments,
 /// backslashes, NULs and control characters are rejected.
 pub fn normalize_fsp_path(path: &str) -> Result<String, FspError> {
-    if path.len() > MAX_FSP_PATH_BYTES || path.contains('\0') || path.starts_with('/') {
+    if path.len() > MAX_FSP_PATH_BYTES || path.contains('\0') || path.starts_with("//") {
         return Err(FspError::InvalidPath);
     }
-    let trimmed = path.trim_matches('/');
+    // FSP paths are rooted in the mounted filesystem. Accept one leading
+    // separator (including the root-only path) and one trailing separator,
+    // but reject repeated interior separators as malformed components.
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    let trimmed = relative.strip_suffix('/').unwrap_or(relative);
     if trimmed.is_empty() {
         return Ok(String::new());
     }
@@ -222,9 +226,10 @@ mod tests {
     #[test]
     fn path_normalization_rejects_traversal_and_accepts_root() {
         assert_eq!(normalize_fsp_path(""), Ok(String::new()));
-        assert_eq!(normalize_fsp_path("romfs:/"), Ok("romfs:".to_owned()));
+        assert_eq!(normalize_fsp_path("/"), Ok(String::new()));
+        assert_eq!(normalize_fsp_path("/a/b/"), Ok("a/b".to_owned()));
         assert_eq!(normalize_fsp_path("a/b"), Ok("a/b".to_owned()));
-        for path in ["../secret", "a/../secret", "a//b", "a\\b", "/absolute", "bad\0path"] {
+        for path in ["../secret", "a/../secret", "a//b", "a\\b", "//absolute", "bad\0path"] {
             assert_eq!(normalize_fsp_path(path), Err(FspError::InvalidPath), "{path:?}");
         }
     }
