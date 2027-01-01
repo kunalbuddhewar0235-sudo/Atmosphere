@@ -29,7 +29,7 @@ use crate::{
     guest_thread_create::GuestThreadEntropySource,
     nca_prod_keys::MAXIMUM_PROD_KEYS_BYTES,
     nca_title_keys::MAXIMUM_TITLE_KEYS_BYTES,
-    package::{FileSource, ReadAt},
+    package::FileSource,
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
