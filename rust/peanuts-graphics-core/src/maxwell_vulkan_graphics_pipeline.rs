@@ -23,16 +23,16 @@
 //! translation remain unsupported and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
-#[cfg(any(test, feature = "bringup-diagnostics"))]
+#[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::maxwell_gm20b_graphics::{
     decode_and_lower_gm20b_graphics_program, validate_vertex_fragment_linkage, Gm20bDecodeError,
     MAXWELL_CBUF_BANKS,
 };
-#[cfg(any(test, feature = "bringup-diagnostics"))]
+#[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
 use crate::maxwell_graphics_spirv::emit_bootstrap_graphics_shader_pair;
 use crate::maxwell_graphics_spirv::emit_gm20b_graphics_spirv;
-#[cfg(any(test, feature = "bringup-diagnostics"))]
+#[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
 use crate::maxwell_pushbuffer::{PACKET_IMMEDIATE, PACKET_INCREMENTING};
 use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
@@ -884,7 +884,7 @@ fn spirv_digest(module: &SpirvShaderModule) -> [u8; 32] {
 /// Rust `NativeActivity` shell to prove end-to-end decoding from raw Maxwell
 /// command-stream packets through `MaxwellCommandProcessorState` and into real
 /// `vkCmdDrawIndexed` execution. It is NOT commercial game content.
-#[cfg(any(test, feature = "bringup-diagnostics"))]
+#[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
 pub struct MaxwellBringupTriangleFixture {
     pub vertex_gpu_va: u64,
     pub index_gpu_va: u64,
@@ -894,12 +894,12 @@ pub struct MaxwellBringupTriangleFixture {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, feature = "bringup-diagnostics"))]
+#[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
 pub enum MaxwellBringupFixtureError {
     MetadataAllocationFailure,
 }
 
-#[cfg(any(test, feature = "bringup-diagnostics"))]
+#[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
 impl MaxwellBringupTriangleFixture {
     /// Convenience constructor available only to host unit tests.
     /// Production callers must use try_new() and handle allocation failure.
@@ -1426,13 +1426,13 @@ pub struct VulkanGraphicsDrawExecutor {
     graphics_limits: GraphicsDeviceLimits,
     descriptor_pool: vk::DescriptorPool,
     descriptor_sets_allocated_this_frame: usize,
-    #[cfg(any(test, feature = "bringup-diagnostics"))]
+    #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
     vertex_module: vk::ShaderModule,
-    #[cfg(any(test, feature = "bringup-diagnostics"))]
+    #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
     fragment_module: vk::ShaderModule,
-    #[cfg(any(test, feature = "bringup-diagnostics"))]
+    #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
     vertex_digest: [u8; 32],
-    #[cfg(any(test, feature = "bringup-diagnostics"))]
+    #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
     fragment_digest: [u8; 32],
     guest_shader_modules: HashMap<[u8; 32], OwnedCachedShaderModule>,
     cached_guest_shader_words: usize,
@@ -1448,7 +1448,7 @@ impl VulkanGraphicsDrawExecutor {
         initial_upload_capacity: u64,
         graphics_limits: GraphicsDeviceLimits,
     ) -> Result<Self, VulkanGraphicsExecutorError> {
-        #[cfg(any(test, feature = "bringup-diagnostics"))]
+        #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
         let (vertex_module, fragment_module, vertex_digest, fragment_digest) = {
             let pair = emit_bootstrap_graphics_shader_pair()?;
             let vertex_digest = spirv_digest(&pair.vertex);
@@ -1476,7 +1476,7 @@ impl VulkanGraphicsDrawExecutor {
         ) {
             Ok(buffer) => buffer,
             Err(error) => {
-                #[cfg(any(test, feature = "bringup-diagnostics"))]
+                #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
                 unsafe {
                     device.destroy_shader_module(fragment_module, None);
                     device.destroy_shader_module(vertex_module, None);
@@ -1489,7 +1489,7 @@ impl VulkanGraphicsDrawExecutor {
             Ok(pool) => pool,
             Err(error) => {
                 drop(upload_buffer);
-                #[cfg(any(test, feature = "bringup-diagnostics"))]
+                #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
                 unsafe {
                     device.destroy_shader_module(fragment_module, None);
                     device.destroy_shader_module(vertex_module, None);
@@ -1505,13 +1505,13 @@ impl VulkanGraphicsDrawExecutor {
             graphics_limits,
             descriptor_pool,
             descriptor_sets_allocated_this_frame: 0,
-            #[cfg(any(test, feature = "bringup-diagnostics"))]
+            #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
             vertex_module,
-            #[cfg(any(test, feature = "bringup-diagnostics"))]
+            #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
             fragment_module,
-            #[cfg(any(test, feature = "bringup-diagnostics"))]
+            #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
             vertex_digest,
-            #[cfg(any(test, feature = "bringup-diagnostics"))]
+            #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
             fragment_digest,
             guest_shader_modules: HashMap::new(),
             cached_guest_shader_words: 0,
@@ -1979,7 +1979,7 @@ impl VulkanGraphicsDrawExecutor {
         // In normal builds, reject shaderless batches before uploading buffers or
         // recording viewport/scissor state. The bootstrap path exists only for
         // unit tests and explicit bring-up diagnostics.
-        #[cfg(not(any(test, feature = "bringup-diagnostics")))]
+        #[cfg(not(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui")))]
         if default_guest_shaders.is_none()
             && batch.draws.iter().any(|draw| draw.guest_shaders.is_none())
         {
@@ -2046,7 +2046,7 @@ impl VulkanGraphicsDrawExecutor {
                     )?;
                     (vertex_module, vertex_digest, fragment_module, fragment_digest)
                 } else {
-                    #[cfg(any(test, feature = "bringup-diagnostics"))]
+                    #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
                     {
                         validate_bootstrap_passthrough_inputs(&draw.plan)?;
                         (
@@ -2056,7 +2056,7 @@ impl VulkanGraphicsDrawExecutor {
                             self.fragment_digest,
                         )
                     }
-                    #[cfg(not(any(test, feature = "bringup-diagnostics")))]
+                    #[cfg(not(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui")))]
                     {
                         return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
                     }
@@ -2251,7 +2251,7 @@ impl Drop for VulkanGraphicsDrawExecutor {
             if self.descriptor_pool != vk::DescriptorPool::null() {
                 self.device.destroy_descriptor_pool(self.descriptor_pool, None);
             }
-            #[cfg(any(test, feature = "bringup-diagnostics"))]
+            #[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
             {
                 if self.fragment_module != vk::ShaderModule::null() {
                     self.device.destroy_shader_module(self.fragment_module, None);
