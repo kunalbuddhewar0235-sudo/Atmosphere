@@ -77,7 +77,7 @@ pub const MAX_GUEST_UBO_BINDINGS_PER_PIPELINE: usize =
 /// Total retained guest SPIR-V words per device (16 MiB).
 pub const MAX_CACHED_GUEST_SHADER_WORDS: usize = 4 * 1024 * 1024;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 1;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GraphicsDeviceLimits {
