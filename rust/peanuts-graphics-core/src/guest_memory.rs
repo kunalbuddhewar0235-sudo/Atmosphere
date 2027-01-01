@@ -872,7 +872,7 @@ impl GuestMemory {
         memory_attributes.try_reserve_exact(attributes.len())
             .map_err(|_| MemoryError::AllocationFailure)?;
         memory_attributes.extend_from_slice(attributes);
-        Ok(GuestMemorySharedRegion { size, pages, memory_attributes })
+        Ok(GuestMemorySharedRegion { size, pages, memory_attributes, system_core_pool: None })
     }
 
     /// Map a kernel-owned shared page region into this address space. All
