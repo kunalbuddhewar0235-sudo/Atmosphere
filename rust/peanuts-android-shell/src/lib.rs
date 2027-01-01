@@ -1304,9 +1304,13 @@ fn finish_active_frame(
     };
     if frame_completion_proven || device_idle_proven {
         active.guest_texture_resources.clear();
+        active.guest_color_target.take();
     } else {
         let unsafe_to_drop = core::mem::take(&mut active.guest_texture_resources);
         core::mem::forget(unsafe_to_drop);
+        if let Some(unsafe_target) = active.guest_color_target.take() {
+            core::mem::forget(unsafe_target);
+        }
     }
 
     if let Some(serial) = active.pending_gpu_memory_submission_serial {
