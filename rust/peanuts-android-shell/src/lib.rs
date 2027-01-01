@@ -1493,6 +1493,16 @@ const BROWSER_VISIBLE_ENTRIES: usize = 7;
 
 #[cfg(target_os = "android")]
 #[derive(Clone, Copy, Debug)]
+struct HomeTouchState {
+    start_x: f32,
+    start_y: f32,
+    last_x: f32,
+    drag_accumulator: f32,
+    moved: bool,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug)]
 struct BrowserTouchState {
     start_x: f32,
     start_y: f32,
@@ -1520,6 +1530,7 @@ struct LauncherState {
     browser_scroll_offset: usize,
     browser_truncated: bool,
     browser_touch: Option<BrowserTouchState>,
+    home_touch: Option<HomeTouchState>,
     content_selected_index: usize,
     home_focus: LauncherFocus,
     dock_selected_index: usize,
@@ -1563,6 +1574,7 @@ impl LauncherState {
             screen: LauncherScreen::Library, browser_mode: None, browser_dir,
             browser_entries: Vec::new(), browser_selected_index: 0,
             browser_scroll_offset: 0, browser_truncated: false, browser_touch: None,
+            home_touch: None,
             content_selected_index: 0,
             home_focus: LauncherFocus::GameTiles,
             dock_selected_index: 0,
@@ -1903,6 +1915,81 @@ impl LauncherState {
             self.browser_selected_index + 1,
             self.browser_entries.len(),
         );
+    }
+
+    fn begin_home_touch(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if self.screen != LauncherScreen::Library {
+            return false;
+        }
+        let Some((logical_x, logical_y)) = launcher_logical_point(x, y, width, height) else {
+            return false;
+        };
+        if !(132.0..385.0).contains(&logical_y)
+            || !(34.0..912.0).contains(&logical_x)
+        {
+            return false;
+        }
+        self.home_touch = Some(HomeTouchState {
+            start_x: x,
+            start_y: y,
+            last_x: logical_x,
+            drag_accumulator: 0.0,
+            moved: false,
+        });
+        true
+    }
+
+    fn move_home_touch(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some((logical_x, _)) = launcher_logical_point(x, y, width, height) else {
+            return self.home_touch.is_some();
+        };
+        let Some(touch) = self.home_touch.as_mut() else {
+            return false;
+        };
+        touch.drag_accumulator += logical_x - touch.last_x;
+        touch.last_x = logical_x;
+        if (logical_x - launcher_logical_point(
+            touch.start_x, touch.start_y, width, height,
+        ).map(|point| point.0).unwrap_or(logical_x)).abs() > 12.0 {
+            touch.moved = true;
+        }
+
+        if touch.drag_accumulator <= -54.0 {
+            let steps = (-touch.drag_accumulator / 54.0).floor() as usize;
+            touch.drag_accumulator += steps as f32 * 54.0;
+            self.move_selection(steps.min(isize::MAX as usize) as isize);
+        } else if touch.drag_accumulator >= 54.0 {
+            let steps = (touch.drag_accumulator / 54.0).floor() as usize;
+            touch.drag_accumulator -= steps as f32 * 54.0;
+            self.move_selection(-(steps.min(isize::MAX as usize) as isize));
+        }
+        true
+    }
+
+    fn end_home_touch(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some(touch) = self.home_touch.take() else {
+            return false;
+        };
+        if !touch.moved {
+            self.handle_tap(touch.start_x, touch.start_y, width, height);
+        }
+        true
     }
 
     fn begin_browser_touch(
@@ -2882,6 +2969,8 @@ fn handle_launcher_input_event(
                 MotionAction::Down => {
                     if launcher.begin_browser_touch(
                         pointer.x(), pointer.y(), surface_width, surface_height,
+                    ) || launcher.begin_home_touch(
+                        pointer.x(), pointer.y(), surface_width, surface_height,
                     ) {
                         InputStatus::Handled
                     } else if launcher.handle_tap(
@@ -2895,6 +2984,8 @@ fn handle_launcher_input_event(
                 MotionAction::Move => {
                     if launcher.move_browser_touch(
                         pointer.x(), pointer.y(), surface_width, surface_height,
+                    ) || launcher.move_home_touch(
+                        pointer.x(), pointer.y(), surface_width, surface_height,
                     ) {
                         InputStatus::Handled
                     } else {
@@ -2902,7 +2993,9 @@ fn handle_launcher_input_event(
                     }
                 }
                 MotionAction::Up | MotionAction::PointerUp => {
-                    if launcher.end_browser_touch(surface_width, surface_height) {
+                    if launcher.end_browser_touch(surface_width, surface_height)
+                        || launcher.end_home_touch(surface_width, surface_height)
+                    {
                         InputStatus::Handled
                     } else {
                         InputStatus::Unhandled
@@ -2910,7 +3003,12 @@ fn handle_launcher_input_event(
                 }
                 MotionAction::Cancel => {
                     let was_browsing = launcher.browser_touch.take().is_some();
-                    if was_browsing { InputStatus::Handled } else { InputStatus::Unhandled }
+                    let was_on_home = launcher.home_touch.take().is_some();
+                    if was_browsing || was_on_home {
+                        InputStatus::Handled
+                    } else {
+                        InputStatus::Unhandled
+                    }
                 }
                 _ => InputStatus::Unhandled,
             }
