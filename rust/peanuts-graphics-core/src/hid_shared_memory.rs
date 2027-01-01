@@ -775,4 +775,86 @@ mod tests {
             RING_HEADER_SIZE + RING_STORAGE_SLOT_COUNT * NPAD_STORAGE_SIZE,
         );
     }
+
+    #[test]
+    fn hid_mirror_and_shared_pages_are_charged_to_system_core_until_last_owner_releases() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let shared = HidSharedMemory::new_with_memory_pools(0x77, pools.clone()).unwrap();
+        let expected_total = (HID_SHARED_MEMORY_SIZE as u64) * 2;
+        assert_eq!(pools.snapshot().system_core_used_bytes, expected_total);
+
+        let backing = shared.export_shared_region().unwrap();
+        let mut guest = GuestMemory::new_with_pools(
+            HID_SHARED_MEMORY_SIZE as u64,
+            pools.clone(),
+        ).unwrap();
+        guest.map_shared_region_alias(
+            0x10000,
+            &backing,
+            Permissions::READ_WRITE,
+        ).unwrap();
+
+        drop(backing);
+        drop(shared);
+        // The mirror is gone, but the guest alias still owns the shared pages.
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            HID_SHARED_MEMORY_SIZE as u64,
+        );
+
+        guest.unmap(0x10000).unwrap();
+        // GuestMemory deliberately retains a bounded recycle cache, so its
+        // System-core page reservations remain charged until that cache trims.
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            HID_SHARED_MEMORY_SIZE as u64,
+        );
+        assert_eq!(guest.trim_cached_backing_pages(), HID_SHARED_MEMORY_SIZE as u64);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn imported_sparse_hid_pages_are_materialized_and_charged_to_receiver_system_pool() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let sparse = GuestMemorySharedRegion::try_zeroed(HID_SHARED_MEMORY_SIZE).unwrap();
+        let imported = HidSharedMemory::from_shared_region_with_memory_pools(
+            0x88,
+            sparse,
+            pools.clone(),
+        ).unwrap();
+
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            (HID_SHARED_MEMORY_SIZE as u64) * 2,
+        );
+        let backing = imported.export_shared_region().unwrap();
+        drop(imported);
+        // The producer mirror is released, but the exported backing retains
+        // all page leases until the last shared owner disappears.
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            HID_SHARED_MEMORY_SIZE as u64,
+        );
+        drop(backing);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
 }
