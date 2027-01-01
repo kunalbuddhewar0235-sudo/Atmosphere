@@ -200,6 +200,28 @@ fn guest_gpu_budget_diagnostic_from_sample(
     diagnostic
 }
 
+fn refresh_gpu_memory_budget_diagnostic(
+    previous: &GuestGpuMemoryInitDiagnostic,
+    sample: GuestMemoryBudgetSample,
+) -> GuestGpuMemoryInitDiagnostic {
+    let mut next = guest_gpu_budget_diagnostic_from_sample(sample);
+    next.manager_ready = previous.manager_ready;
+    if previous.manager_ready {
+        if next.requested_budget_bytes == 0 {
+            next.detail = format!(
+                "{}; existing Vulkan manager retained; new GPU allocations are suspended until headroom recovers",
+                next.detail,
+            );
+        } else {
+            next.detail = format!(
+                "{}; existing Vulkan manager budget refreshed from the latest Android memory sample",
+                next.detail,
+            );
+        }
+    }
+    next
+}
+
 #[cfg(target_os = "android")]
 fn initialize_native_gpu_memory_manager(
     gpu: &mut VulkanAndroidDevice,
@@ -316,6 +338,39 @@ mod device_memory_policy_tests {
 
     const PHONE_3A_8_GIB_MEMINFO: &str = "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n";
     const PHONE_3A_PRESSURE_MEMINFO: &str = "MemTotal: 8388608 kB\nMemAvailable: 3000000 kB\n";
+
+    #[test]
+    fn gpu_budget_refresh_uses_latest_sample_and_preserves_manager_state() {
+        let initial = guest_memory_sample_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n",
+        ).unwrap();
+        let initial_diagnostic = guest_gpu_budget_diagnostic_from_sample(initial);
+        let later = guest_memory_sample_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 7600000 kB\n",
+        ).unwrap();
+        let mut initialized = initial_diagnostic.clone();
+        initialized.manager_ready = true;
+        let refreshed = refresh_gpu_memory_budget_diagnostic(&initialized, later);
+        assert!(refreshed.manager_ready);
+        assert_eq!(refreshed.total_memory_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(refreshed.available_memory_bytes, 7_600_000 * 1024);
+        assert_ne!(refreshed.requested_budget_bytes, initial_diagnostic.requested_budget_bytes);
+        assert!(refreshed.detail.contains("latest Android memory sample"));
+    }
+
+    #[test]
+    fn invalid_latest_gpu_sample_closes_budget_without_claiming_manager_was_destroyed() {
+        let initial = guest_memory_sample_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n",
+        ).unwrap();
+        let mut initialized = guest_gpu_budget_diagnostic_from_sample(initial);
+        initialized.manager_ready = true;
+        let invalid = GuestMemoryBudgetSample::default();
+        let refreshed = refresh_gpu_memory_budget_diagnostic(&initialized, invalid);
+        assert_eq!(refreshed.requested_budget_bytes, 0);
+        assert!(refreshed.manager_ready);
+        assert!(refreshed.detail.contains("new GPU allocations are suspended"));
+    }
 
     #[test]
     fn gpu_budget_diagnostic_records_host_headroom_and_requested_gpu_share() {
@@ -1756,10 +1811,11 @@ pub fn android_main(app: AndroidApp) {
                 }
             }
 
-            // A missing/invalid/critical sample closes GPU allocation admission.
-            // Existing Vulkan allocations stay alive until normal fence-safe release.
+            // Keep all displayed GPU memory values tied to this same fresh
+            // Android sample. The old UI mixed a live manager limit with the
+            // original startup request, which produced contradictory reports.
             let requested_gpu_budget = guest_gpu_budget_from_sample(memory_sample).unwrap_or(0);
-            if let Some(active) = active_vulkan_window.as_ref() {
+            if let Some(active) = active_vulkan_window.as_mut() {
                 let previous_gpu_budget = active._gpu.tegra_gpu_memory_manager()
                     .map(|manager| manager.total_budget_bytes());
                 if let Some(previous) = previous_gpu_budget {
@@ -1767,17 +1823,38 @@ pub fn android_main(app: AndroidApp) {
                         if let Some(updated) = active._gpu
                             .set_tegra_gpu_memory_budget_limit(requested_gpu_budget)
                         {
-                            eprintln!(
-                                "Peanuts GPU aggregate budget update: {} -> {} MiB; live={} MiB / {} MiB{}",
+                            let message = format!(
+                                "GPU MEMORY BUDGET REFRESHED: {} -> {} MiB; live={} MiB / {} MiB{}",
                                 previous / (1024 * 1024),
                                 updated.total_budget_bytes / (1024 * 1024),
                                 updated.used_bytes / (1024 * 1024),
                                 updated.budget_bytes / (1024 * 1024),
                                 if updated.used_bytes > updated.budget_bytes { " (retained live allocations exceed new limit)" } else { "" },
                             );
+                            diagnostic_ui.push_log(DiagnosticLogLevel::Info, &message);
+                            eprintln!("Peanuts {message}");
                         }
                     }
                 }
+
+                let mut current = refresh_gpu_memory_budget_diagnostic(
+                    &active.gpu_memory_diagnostic,
+                    memory_sample,
+                );
+                let manager_stats = active._gpu.tegra_gpu_memory_manager()
+                    .map(|manager| manager.stats());
+                current.manager_ready = manager_stats.is_some();
+                if let Some(stats) = manager_stats {
+                    current.requested_budget_bytes = stats.total_budget_bytes;
+                    current.detail = format!(
+                        "{}; active manager budget={} MiB; live={} MiB; allocatable={} MiB",
+                        current.detail,
+                        stats.total_budget_bytes / (1024 * 1024),
+                        stats.used_bytes / (1024 * 1024),
+                        stats.budget_bytes / (1024 * 1024),
+                    );
+                }
+                active.gpu_memory_diagnostic = current;
             }
             last_memory_policy_update = Some(now);
         }
