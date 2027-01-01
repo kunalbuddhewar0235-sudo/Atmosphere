@@ -11,6 +11,7 @@ use crate::{
         ParsedCnmt, CNMT_MAXIMUM_FILE_SIZE,
     },
     cnmt_digest::verify_cnmt_digest,
+    cnmt_extended_header::{parse_cnmt_extended_metadata, CnmtExtendedMetadataSummaryFfi},
     nca_fs_header::NcaVerifiedDataSource,
     package::{
         pfs0::{Pfs0Archive, Pfs0Error},
@@ -29,6 +30,7 @@ pub enum VerifiedCnmtLoadError {
     SourceRead(SourceReadError),
     Digest(i32),
     Parse(i32),
+    ExtendedHeader(i32),
 }
 
 /// CNMT data exposed only after both the containing NCA section and the
@@ -36,6 +38,7 @@ pub enum VerifiedCnmtLoadError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedCnmt {
     summary: CnmtSummaryFfi,
+    extended_metadata: CnmtExtendedMetadataSummaryFfi,
     content_records: Vec<CnmtContentRecordFfi>,
     content_meta_records: Vec<CnmtContentMetaRecordFfi>,
 }
@@ -43,6 +46,10 @@ pub struct VerifiedCnmt {
 impl VerifiedCnmt {
     pub fn summary(&self) -> &CnmtSummaryFfi {
         &self.summary
+    }
+
+    pub fn extended_metadata(&self) -> &CnmtExtendedMetadataSummaryFfi {
+        &self.extended_metadata
     }
 
     pub fn content_records(&self) -> &[CnmtContentRecordFfi] {
@@ -62,6 +69,7 @@ impl VerifiedCnmt {
         content_meta_records: Vec<CnmtContentMetaRecordFfi>,
     ) -> Self {
         Self {
+            extended_metadata: CnmtExtendedMetadataSummaryFfi::default(),
             summary,
             content_records,
             content_meta_records,
@@ -139,11 +147,14 @@ fn load_verified_cnmt_from_pfs0_archive(
     }
 
     verify_cnmt_digest(&bytes).map_err(VerifiedCnmtLoadError::Digest)?;
+    let extended_metadata = parse_cnmt_extended_metadata(&bytes)
+        .map_err(VerifiedCnmtLoadError::ExtendedHeader)?;
     let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
     parsed.summary.trailing_digest_verified = 1;
 
     Ok(VerifiedCnmt {
         summary: parsed.summary,
+        extended_metadata,
         content_records: parsed.content_records,
         content_meta_records: parsed.content_meta_records,
     })
