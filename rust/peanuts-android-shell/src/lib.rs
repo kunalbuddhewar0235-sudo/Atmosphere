@@ -1682,23 +1682,28 @@ fn dispatch_diagnostic_ui_action(
     active_window: &mut Option<ActiveVulkanWindow>,
     title_launch_sender: &Sender<TitleLaunchResult>,
 ) -> InputStatus {
-    let gpu = active_window.as_ref().map(|active| &active._gpu);
-    let gpu_initialization_detail = active_window.as_ref()
-        .map_or("VULKAN DEVICE HAS NOT BEEN INITIALIZED", |active| {
-            active.gpu_memory_diagnostic.detail.as_str()
-        });
     match action {
         DiagnosticUiAction::None => InputStatus::Unhandled,
         DiagnosticUiAction::RunAllTests => {
             ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ALL ON-DEVICE DIAGNOSTICS");
             ui.run_all_tests();
-            run_and_record_gpu_memory_probe(ui, gpu, gpu_initialization_detail);
+            let gpu = active_window.as_ref().map(|active| &active._gpu);
+            let detail = active_window.as_ref()
+                .map_or("VULKAN DEVICE HAS NOT BEEN INITIALIZED", |active| {
+                    active.gpu_memory_diagnostic.detail.as_str()
+                });
+            run_and_record_gpu_memory_probe(ui, gpu, detail);
             InputStatus::Handled
         }
         DiagnosticUiAction::RunTest(id) => {
             ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ONE ON-DEVICE DIAGNOSTIC");
             if id == "guest-gpu-memory" {
-                run_and_record_gpu_memory_probe(ui, gpu, gpu_initialization_detail);
+                let gpu = active_window.as_ref().map(|active| &active._gpu);
+                let detail = active_window.as_ref()
+                    .map_or("VULKAN DEVICE HAS NOT BEEN INITIALIZED", |active| {
+                        active.gpu_memory_diagnostic.detail.as_str()
+                    });
+                run_and_record_gpu_memory_probe(ui, gpu, detail);
             } else if id == "active-title-pools" {
                 if let Some(active) = active_window.as_ref() {
                     ui.update_environment(collect_diagnostic_environment(
