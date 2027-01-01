@@ -2064,6 +2064,12 @@ pub fn android_main(app: AndroidApp) {
                 PollEvent::Main(MainEvent::Destroy) => {
                     if let Some(session) = active_title_session_handle() {
                         let _ = reset_title_hid_input(session);
+                        // Confirm fence retirement and release live pool leases
+                        // before the NativeActivity process is torn down.
+                        stop_authenticated_title(
+                            &mut diagnostic_ui,
+                            &mut active_vulkan_window,
+                        );
                     }
                     shutdown_active_window(&mut active_vulkan_window);
                     destroy_requested = true;
