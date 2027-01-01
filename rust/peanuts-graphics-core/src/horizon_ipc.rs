@@ -39,7 +39,7 @@ use crate::nvdrv::{
 };
 use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
 use crate::fsp_srv::{
-    decode_fsp_path_buffer, encode_directory_entry, FspDirectoryEntry, FspEntryType,
+    decode_fsp_path_buffer, encode_directory_entry, FspDirectoryEntry,
     FspReadOnlyBackend, MAX_FSP_OPEN_FILE_BYTES, MAX_FSP_READ_BYTES,
     HORIZON_DIRECTORY_ENTRY_SIZE,
 };
