@@ -723,6 +723,43 @@ pub fn read_authenticated_nca_romfs_file(
     }
 }
 
+/// Reads direct children from a CNMT-hash-matched, production-Sign1
+/// authenticated NCA RomFS. The complete section IVFC tree is verified before
+/// any directory metadata is exposed. Entries are returned in name order.
+pub fn read_authenticated_nca_romfs_directory(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+) -> Result<Vec<crate::romfs::RomFsDirectoryEntry>, NcaFilesystemOpenError> {
+    match title_keys_contents {
+        Some(title_keys) => with_authenticated_nca_romfs_with_title_keys(
+            entry,
+            prod_keys_contents,
+            title_keys,
+            filesystem_index,
+            |verified, _, _| {
+                let archive = crate::romfs::RomFsArchive::parse(verified)
+                    .map_err(NcaFilesystemOpenError::RomFs)?;
+                archive.read_directory_path(path)
+                    .map_err(NcaFilesystemOpenError::RomFs)
+            },
+        )?,
+        None => with_authenticated_nca_romfs(
+            entry,
+            prod_keys_contents,
+            filesystem_index,
+            |verified, _, _| {
+                let archive = crate::romfs::RomFsArchive::parse(verified)
+                    .map_err(NcaFilesystemOpenError::RomFs)?;
+                archive.read_directory_path(path)
+                    .map_err(NcaFilesystemOpenError::RomFs)
+            },
+        )?,
+    }
+}
+
 /// Opens an authenticated NCA filesystem of either supported kind:
 /// PFS0 with Hierarchical-SHA256 or unpatched RomFS with six-level IVFC.
 pub fn with_authenticated_nca_filesystem_auto<R>(
