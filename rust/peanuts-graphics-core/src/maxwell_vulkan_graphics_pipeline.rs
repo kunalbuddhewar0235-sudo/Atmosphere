@@ -40,7 +40,10 @@ use crate::maxwell_gm20b_graphics::{
 };
 #[cfg(any(test, feature = "bringup-diagnostics"))]
 use crate::maxwell_graphics_spirv::emit_bootstrap_graphics_shader_pair;
-use crate::maxwell_graphics_spirv::emit_gm20b_graphics_spirv;
+use crate::maxwell_graphics_spirv::{
+    emit_gm20b_graphics_spirv, remap_dual_source_fragment_output,
+    DualSourceOutputRemapError,
+};
 #[cfg(any(test, feature = "bringup-diagnostics"))]
 use crate::maxwell_pushbuffer::{PACKET_IMMEDIATE, PACKET_INCREMENTING};
 use crate::maxwell_shader_ir::ShaderStage;
@@ -96,6 +99,10 @@ pub struct GraphicsDeviceLimits {
     pub non_coherent_atom_size: u64,
     pub supports_uint8_index: bool,
     pub supports_triangle_fan: bool,
+    /// True only when VkDevice was created with the optional dualSrcBlend feature.
+    pub supports_dual_src_blend: bool,
+    /// Vulkan maxFragmentDualSrcAttachments; dual-source blending needs at least one.
+    pub max_fragment_dual_src_attachments: u32,
 }
 
 /// Calculates a centered 16:9 game viewport inside the physical display.
@@ -161,6 +168,8 @@ impl GraphicsDeviceLimits {
             non_coherent_atom_size: 256,
             supports_uint8_index: false,
             supports_triangle_fan: true,
+            supports_dual_src_blend: false,
+            max_fragment_dual_src_attachments: 0,
         }
     }
 
@@ -186,7 +195,17 @@ impl GraphicsDeviceLimits {
             non_coherent_atom_size: limits.non_coherent_atom_size.max(1),
             supports_uint8_index,
             supports_triangle_fan,
+            supports_dual_src_blend: false,
+            max_fragment_dual_src_attachments: limits.max_fragment_dual_src_attachments,
         }
+    }
+
+    /// Record dual-source support only when the feature will be enabled on
+    /// VkDevice and the physical device reports at least one dual-source target.
+    pub fn with_dual_src_blend_feature(mut self, enabled: bool) -> Self {
+        self.supports_dual_src_blend =
+            enabled && self.max_fragment_dual_src_attachments >= 1;
+        self
     }
 }
 
@@ -746,6 +765,7 @@ pub enum Gm20bShaderCompileError {
     FragmentSpirv(SpirvEmitError),
     UnsupportedTextureBinding,
     UnsupportedColorTargetOutput(u8),
+    MissingPrimaryColorOutputForDualSource,
     UnsupportedFragmentDepthOutput,
     AllocationFailure,
 }
@@ -758,7 +778,34 @@ pub fn validate_fragment_output_targets(
     outputs: &[[bool; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT],
     writes_depth: bool,
 ) -> Result<(), Gm20bShaderCompileError> {
+    validate_fragment_output_targets_impl(outputs, writes_depth, false)
+}
+
+/// Shader compilation permits guest RT1 to be present as a *candidate* for
+/// dual-source blending. The draw-time blend state decides whether RT1 is
+/// remapped to Vulkan Location 0 / Index 1 or rejected as unsupported MRT.
+fn validate_fragment_output_targets_for_shader(
+    outputs: &[[bool; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT],
+    writes_depth: bool,
+) -> Result<(), Gm20bShaderCompileError> {
+    validate_fragment_output_targets_impl(outputs, writes_depth, true)
+}
+
+fn validate_fragment_output_targets_impl(
+    outputs: &[[bool; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT],
+    writes_depth: bool,
+    allow_secondary_source_candidate: bool,
+) -> Result<(), Gm20bShaderCompileError> {
+    if allow_secondary_source_candidate
+        && outputs[1].iter().any(|enabled| *enabled)
+        && !outputs[0].iter().any(|enabled| *enabled)
+    {
+        return Err(Gm20bShaderCompileError::MissingPrimaryColorOutputForDualSource);
+    }
     for (index, components) in outputs.iter().enumerate().skip(1) {
+        if index == 1 && allow_secondary_source_candidate {
+            continue;
+        }
         if components.iter().any(|enabled| *enabled) {
             return Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(index as u8));
         }
@@ -809,6 +856,30 @@ pub fn validate_guest_blend_state(
     decode_guest_blend_state(snapshot).map(|_| ())
 }
 
+/// Enforce Vulkan's optional dual-source feature/limit and the shader's
+/// secondary output contract before a pipeline or draw command is recorded.
+pub fn validate_dual_source_blend_request(
+    blend_state: GuestColorBlendAttachment,
+    limits: &GraphicsDeviceLimits,
+    has_secondary_fragment_output: bool,
+) -> Result<(), VulkanGraphicsExecutorError> {
+    if blend_state.uses_dual_source() {
+        if !limits.supports_dual_src_blend
+            || limits.max_fragment_dual_src_attachments < 1
+        {
+            return Err(VulkanGraphicsExecutorError::DualSourceBlendUnsupported);
+        }
+        if !has_secondary_fragment_output {
+            return Err(VulkanGraphicsExecutorError::MissingDualSourceFragmentOutput);
+        }
+    } else if has_secondary_fragment_output {
+        // RT1 is not a second framebuffer attachment in this single-target
+        // backend. Without SRC1 factors it would be unsupported MRT.
+        return Err(VulkanGraphicsExecutorError::UnexpectedSecondaryFragmentOutput);
+    }
+    Ok(())
+}
+
 /// One compile-time-known bindless TIC reference used by TLD.B.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestTextureDescriptorBinding {
@@ -834,6 +905,9 @@ pub struct CompiledGuestGraphicsShaderPair {
     /// fragment banks use 18..36 so equal bank indices remain stage-distinct.
     pub constant_buffers: HashMap<u32, u64>,
     pub texture_bindings: Vec<GuestTextureDescriptorBinding>,
+    /// True when SPH OMAP writes guest RT1; it is only usable as the secondary
+    /// source when this draw's blend factors include SRC1.
+    pub has_secondary_fragment_output: bool,
 }
 
 impl CompiledGuestGraphicsShaderPair {
@@ -850,10 +924,12 @@ impl CompiledGuestGraphicsShaderPair {
                 .map_err(Gm20bShaderCompileError::FragmentDecode)?;
         validate_vertex_fragment_linkage(&vs_ir, &fs_ir)
             .map_err(Gm20bShaderCompileError::Linkage)?;
-        validate_fragment_output_targets(
+        validate_fragment_output_targets_for_shader(
             &fs_ir.fragment_color_outputs,
             fs_ir.fragment_depth_register.is_some(),
         )?;
+        let has_secondary_fragment_output =
+            fs_ir.fragment_color_outputs[1].iter().any(|enabled| *enabled);
 
         let vertex_spirv =
             emit_gm20b_graphics_spirv(&vs_ir).map_err(Gm20bShaderCompileError::VertexSpirv)?;
@@ -915,6 +991,7 @@ impl CompiledGuestGraphicsShaderPair {
             vertex_inputs: vs_ir.vertex_inputs,
             constant_buffers,
             texture_bindings,
+            has_secondary_fragment_output,
         })
     }
 }
@@ -1401,6 +1478,10 @@ pub enum VulkanGraphicsExecutorError {
     InvalidGuestBlendState,
     GuestBlendStateNotSupported(u8),
     GuestBlendState(MaxwellBlendStateError),
+    DualSourceBlendUnsupported,
+    MissingDualSourceFragmentOutput,
+    UnexpectedSecondaryFragmentOutput,
+    DualSourceOutputRemap(DualSourceOutputRemapError),
     InvalidNativeResourceBinding,
     DescriptorSetCacheFull,
     InvalidUniformBufferDescriptor,
