@@ -349,12 +349,27 @@ fn validate_pfs0_catalog(
                 }
                 Err(error) => return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(error)),
             };
-            if actual_content_type != record.content_type {
+            if record.content_type == crate::cnmt::CNMT_CONTENT_TYPE_DELTA_FRAGMENT
+                && allow_bktr_update_metadata
+            {
+                // DeltaFragment rows are authenticated by the complete CNMT
+                // hash and NCA header Sign1, but are not standalone filesystems
+                // that this runtime mounts. Do not compare their independent
+                // CNMT enum value to an NCA header enum value.
+                let _ = actual_content_type;
+                let _ = filesystem_metadata;
+                continue;
+            }
+            if !crate::cnmt::nca_content_type_matches_cnmt(
+                record.content_type,
+                actual_content_type,
+            ) {
                 return Err(AuthenticatedTitleRuntimeError::NcaContentTypeMismatch {
                     expected: record.content_type,
                     actual: actual_content_type,
                 });
             }
+            let _ = filesystem_metadata;
             let _ = filesystem_metadata;
         }
     }
