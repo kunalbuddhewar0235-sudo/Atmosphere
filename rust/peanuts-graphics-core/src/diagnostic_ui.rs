@@ -793,12 +793,12 @@ impl DiagnosticUiModel {
         let live = self.environment.guest_memory_pools;
         let rows = if let Some(snapshot) = live {
             [
-                ("APPLICATION", snapshot.application_gameplay_used_bytes,
+                ("APPLICATION", snapshot.application_used_bytes,
                     plan.application_gameplay_bytes, [0.28, 0.62, 0.92, 1.0]),
                 ("APPLET", snapshot.applet_used_bytes,
                     snapshot.applet_limit_bytes, [0.36, 0.72, 0.52, 1.0]),
                 ("SYSTEM CORE", snapshot.system_core_used_bytes.saturating_add(
-                    snapshot.fatal_crash_buffer_bytes),
+                    0),
                     snapshot.system_core_limit_bytes, [0.86, 0.66, 0.25, 1.0]),
                 ("SYSTEM MOD/ASSET", snapshot.system_mod_asset_used_bytes,
                     snapshot.system_mod_asset_limit_bytes, accent),
@@ -836,13 +836,13 @@ impl DiagnosticUiModel {
         if let Some(snapshot) = live {
             g.text(52.0, 435.0, &format!(
                 "TOTAL LIVE: {} / {} MIB",
-                snapshot.total_used_bytes / (1024 * 1024),
-                snapshot.backing_budget_limit_bytes / (1024 * 1024),
+                snapshot.aggregate_used_bytes / (1024 * 1024),
+                snapshot.aggregate_limit_bytes / (1024 * 1024),
             ), 1.1, accent, 420.0)?;
             g.text(52.0, 463.0, &format!(
                 "EMERGENCY BORROW: {} / {} MIB",
-                snapshot.application_emergency_borrowed_bytes / (1024 * 1024),
-                snapshot.application_emergency_borrow_limit_bytes / (1024 * 1024),
+                snapshot.emergency_borrowed_bytes / (1024 * 1024),
+                snapshot.emergency_borrow_limit_bytes / (1024 * 1024),
             ), 1.1, muted, 600.0)?;
         } else {
             g.text(52.0, 445.0, "CAPACITY POLICY ONLY; LIVE USAGE REQUIRES AN ACTIVE TITLE SESSION.",
