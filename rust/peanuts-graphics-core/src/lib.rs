@@ -6,6 +6,7 @@
 //! The application consumes it as a Rust library; it does not require a
 //! Kotlin, Java, C++, JNI, or project-owned native-language bridge.
 
+pub mod romfs;
 pub mod graphics_batch;
 pub mod memory;
 pub mod horizon_physical_memory;
