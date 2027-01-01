@@ -1155,8 +1155,12 @@ mod android {
             }
             let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
             let sampler_anisotropy_supported = choice.features.sampler_anisotropy == vk::TRUE;
+            let dual_src_blend_supported =
+                choice.features.dual_src_blend == vk::TRUE
+                    && choice.properties.limits.max_fragment_dual_src_attachments >= 1;
             let enabled_features = vk::PhysicalDeviceFeatures::default()
-                .sampler_anisotropy(sampler_anisotropy_supported);
+                .sampler_anisotropy(sampler_anisotropy_supported)
+                .dual_src_blend(dual_src_blend_supported);
             let device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_infos)
                 .enabled_extension_names(&device_extensions)
@@ -1178,7 +1182,8 @@ mod android {
                 &choice.properties,
                 false,
                 true,
-            );
+            )
+            .with_dual_src_blend_feature(dual_src_blend_supported);
             // Ash's Device is a borrowed dispatch wrapper around the same raw
             // VkDevice. Give the memory backend its own fallibly allocated
             // owner so a host allocation failure can be returned as a status.
