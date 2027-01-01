@@ -14,6 +14,7 @@ pub enum MaxwellBlendStateError {
     UnsupportedBlendTarget(u8),
     MissingRegister(&'static str),
     InvalidSeparateAlpha(u32),
+    InvalidColorWriteMask(u32),
     UnsupportedBlendOperation { field: &'static str, raw: u32 },
     UnsupportedBlendFactor { field: &'static str, raw: u32 },
     IllegalBlendFactorUse { field: &'static str, raw: u32 },
@@ -29,6 +30,7 @@ pub struct GuestColorBlendAttachment {
     pub source_alpha: vk::BlendFactor,
     pub destination_alpha: vk::BlendFactor,
     pub alpha_operation: vk::BlendOp,
+    pub write_mask: vk::ColorComponentFlags,
 }
 
 impl GuestColorBlendAttachment {
@@ -41,6 +43,7 @@ impl GuestColorBlendAttachment {
             source_alpha: vk::BlendFactor::ONE,
             destination_alpha: vk::BlendFactor::ZERO,
             alpha_operation: vk::BlendOp::ADD,
+            write_mask: vk::ColorComponentFlags::RGBA,
         }
     }
 
@@ -53,11 +56,11 @@ impl GuestColorBlendAttachment {
             .src_alpha_blend_factor(self.source_alpha)
             .dst_alpha_blend_factor(self.destination_alpha)
             .alpha_blend_op(self.alpha_operation)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
+            .color_write_mask(self.write_mask)
     }
 
     /// Stable words included in the Vulkan pipeline-cache key.
-    pub fn cache_key_words(self) -> [u32; 7] {
+    pub fn cache_key_words(self) -> [u32; 8] {
         [
             u32::from(self.enabled),
             self.source_color.as_raw() as u32,
@@ -66,6 +69,7 @@ impl GuestColorBlendAttachment {
             self.source_alpha.as_raw() as u32,
             self.destination_alpha.as_raw() as u32,
             self.alpha_operation.as_raw() as u32,
+            self.write_mask.as_raw() as u32,
         ]
     }
 }
@@ -141,8 +145,34 @@ fn decode_factor(
     Ok(factor)
 }
 
+fn decode_color_write_mask(
+    value: RawMethodValue,
+) -> Result<vk::ColorComponentFlags, MaxwellBlendStateError> {
+    // An unwritten CT_WRITE register retains the all-components-enabled
+    // default. The active register fields are single bits at 0/4/8/12.
+    let raw = if value.valid == 0 { 0x1111 } else { value.raw };
+    if raw & !0x1111 != 0 {
+        return Err(MaxwellBlendStateError::InvalidColorWriteMask(raw));
+    }
+    let mut mask = vk::ColorComponentFlags::empty();
+    if raw & 0x0001 != 0 {
+        mask |= vk::ColorComponentFlags::R;
+    }
+    if raw & 0x0010 != 0 {
+        mask |= vk::ColorComponentFlags::G;
+    }
+    if raw & 0x0100 != 0 {
+        mask |= vk::ColorComponentFlags::B;
+    }
+    if raw & 0x1000 != 0 {
+        mask |= vk::ColorComponentFlags::A;
+    }
+    Ok(mask)
+}
+
 fn decode_enabled_target(
     target: &RawBlendTargetState,
+    write_mask: vk::ColorComponentFlags,
 ) -> Result<GuestColorBlendAttachment, MaxwellBlendStateError> {
     let separate_alpha = required(target.separate_alpha, "separate_alpha")?;
     if separate_alpha > 1 {
@@ -195,6 +225,7 @@ fn decode_enabled_target(
         source_alpha,
         destination_alpha,
         alpha_operation,
+        write_mask,
     })
 }
 
@@ -208,6 +239,8 @@ fn decode_enabled_target(
 pub fn decode_guest_blend_attachment(
     snapshot: &MaxwellRenderStateSnapshot,
 ) -> Result<GuestColorBlendAttachment, MaxwellBlendStateError> {
+    let write_mask = decode_color_write_mask(snapshot.color_write_masks[0])?;
+
     for (index, target) in snapshot.blend_targets.iter().enumerate() {
         if target.enable.valid == 0 {
             continue;
@@ -225,13 +258,16 @@ pub fn decode_guest_blend_attachment(
 
     let target = &snapshot.blend_targets[0];
     if target.enable.valid == 0 || target.enable.raw == 0 {
-        return Ok(GuestColorBlendAttachment::disabled());
+        let mut disabled = GuestColorBlendAttachment::disabled();
+        disabled.write_mask = write_mask;
+        return Ok(disabled);
     }
-    decode_enabled_target(target)
+    decode_enabled_target(target, write_mask)
 }
 
 pub fn abi_self_check() -> bool {
     GuestColorBlendAttachment::disabled().cache_key_words()[0] == 0
+        && GuestColorBlendAttachment::disabled().cache_key_words()[7] == 0x1111
         && core::mem::size_of::<GuestColorBlendAttachment>() <= 32
 }
 
@@ -351,6 +387,23 @@ mod tests {
                 field: "alpha_operation",
                 raw: 0xdead,
             }),
+        );
+    }
+
+    #[test]
+    fn translates_component_write_masks_and_rejects_reserved_bits() {
+        let mut snapshot = rgba8_blending_snapshot();
+        snapshot.color_write_masks[0] = value(0x0101);
+        let state = decode_guest_blend_attachment(&snapshot).expect("R and B writes");
+        assert_eq!(
+            state.write_mask,
+            vk::ColorComponentFlags::R | vk::ColorComponentFlags::B,
+        );
+
+        snapshot.color_write_masks[0] = value(0x0002);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::InvalidColorWriteMask(0x0002)),
         );
     }
 
