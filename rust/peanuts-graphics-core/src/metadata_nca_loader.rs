@@ -7,6 +7,7 @@
 //! entry is accepted after its own trailing digest and structural checks.
 
 use crate::guest_memory_pools::GuestMemoryPools;
+use crate::nca_main_header::NcaMainHeaderMetadataFfi;
 
 use crate::{
     cnmt_catalog::is_canonical_nca_entry_name,
@@ -16,7 +17,7 @@ use crate::{
         VerifiedCnmt, VerifiedCnmtLoadError,
     },
     nca_filesystem::{
-        inspect_nca_content_type, with_authenticated_metadata_nca_filesystem_from_package_entry,
+        inspect_nca_header_metadata, with_authenticated_metadata_nca_filesystem_from_package_entry,
         with_authenticated_metadata_nca_filesystem_from_package_entry_with_memory_pools,
         NcaFilesystemOpenError, NCA_CONTENT_TYPE_META,
     },
@@ -41,10 +42,46 @@ pub enum MetadataNcaDiscoveryError {
     NoAuthenticatedMetadataNca {
         candidates_scanned: usize,
         first_header_error: Option<NcaFilesystemOpenError>,
+        /// Decrypted structural header data for successfully parsed candidates.
+        /// These summaries are diagnostic only and are not authentication results.
+        candidate_headers: Vec<NcaCandidateHeaderSummary>,
     },
+    CandidateDiagnosticsAllocationFailed,
     MultipleAuthenticatedMetadataNcas,
     NcaFilesystem(NcaFilesystemOpenError),
     Cnmt(VerifiedCnmtLoadError),
+}
+
+/// Compact structural header summary for one canonical NCA package candidate.
+/// Values are reported only to diagnose candidate filtering; they do not mark
+/// the NCA as authenticated or establish trust in its contents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NcaCandidateHeaderSummary {
+    pub entry_name: String,
+    pub format_version: u8,
+    pub content_type: u8,
+    pub program_id: u64,
+    pub proper_key_generation: u8,
+    pub has_rights_id: bool,
+    pub section_count: u32,
+    pub section_header_hashes_verified: usize,
+}
+
+fn candidate_header_summary(
+    entry_name: &str,
+    metadata: NcaMainHeaderMetadataFfi,
+    section_header_hashes_verified: usize,
+) -> NcaCandidateHeaderSummary {
+    NcaCandidateHeaderSummary {
+        entry_name: entry_name.to_owned(),
+        format_version: metadata.format_version,
+        content_type: metadata.content_type,
+        program_id: metadata.program_id,
+        proper_key_generation: metadata.proper_key_generation,
+        has_rights_id: metadata.has_rights_id != 0,
+        section_count: metadata.section_count,
+        section_header_hashes_verified,
+    }
 }
 
 /// Discover and authenticate the unique metadata NCA in an NSP/PFS0 package.
@@ -103,6 +140,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
     .map_err(MetadataNcaDiscoveryError::Pfs0)?;
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
+    let mut candidate_headers = Vec::new();
     let mut selected: Option<VerifiedCnmt> = None;
 
     for entry in package.entries() {
@@ -117,16 +155,24 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
         let entry_source = package
             .entry_source(&entry.name)
             .map_err(MetadataNcaDiscoveryError::Pfs0)?;
-        let content_type = match inspect_nca_content_type(&entry_source, prod_keys_contents) {
-            Ok(content_type) => content_type,
-            Err(error) => {
-                if first_header_error.is_none() {
-                    first_header_error = Some(error);
+        let (metadata, section_header_hashes_verified) =
+            match inspect_nca_header_metadata(&entry_source, prod_keys_contents) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    if first_header_error.is_none() {
+                        first_header_error = Some(error);
+                    }
+                    continue;
                 }
-                continue;
-            }
-        };
-        if content_type != NCA_CONTENT_TYPE_META {
+            };
+        candidate_headers.try_reserve(1)
+            .map_err(|_| MetadataNcaDiscoveryError::CandidateDiagnosticsAllocationFailed)?;
+        candidate_headers.push(candidate_header_summary(
+            &entry.name,
+            metadata,
+            section_header_hashes_verified,
+        ));
+        if metadata.content_type != NCA_CONTENT_TYPE_META {
             continue;
         }
 
@@ -166,6 +212,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
     selected.ok_or(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
         candidates_scanned,
         first_header_error,
+        candidate_headers,
     })
 }
 
@@ -215,6 +262,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
     let inspection = XciReader::parse(source).map_err(MetadataNcaDiscoveryError::Xci)?;
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
+    let mut candidate_headers = Vec::new();
     let mut selected: Option<VerifiedCnmt> = None;
 
     for entry in &inspection.secure_entries {
@@ -229,16 +277,24 @@ fn discover_verified_cnmt_from_xci_package_inner(
         let entry_source = inspection
             .content_source(&entry.name)
             .map_err(MetadataNcaDiscoveryError::Xci)?;
-        let content_type = match inspect_nca_content_type(&entry_source, prod_keys_contents) {
-            Ok(content_type) => content_type,
-            Err(error) => {
-                if first_header_error.is_none() {
-                    first_header_error = Some(error);
+        let (metadata, section_header_hashes_verified) =
+            match inspect_nca_header_metadata(&entry_source, prod_keys_contents) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    if first_header_error.is_none() {
+                        first_header_error = Some(error);
+                    }
+                    continue;
                 }
-                continue;
-            }
-        };
-        if content_type != NCA_CONTENT_TYPE_META {
+            };
+        candidate_headers.try_reserve(1)
+            .map_err(|_| MetadataNcaDiscoveryError::CandidateDiagnosticsAllocationFailed)?;
+        candidate_headers.push(candidate_header_summary(
+            &entry.name,
+            metadata,
+            section_header_hashes_verified,
+        ));
+        if metadata.content_type != NCA_CONTENT_TYPE_META {
             continue;
         }
 
@@ -278,6 +334,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
     selected.ok_or(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
         candidates_scanned,
         first_header_error,
+        candidate_headers,
     })
 }
 
@@ -343,6 +400,7 @@ mod tests {
             Err(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
                 candidates_scanned,
                 first_header_error: Some(_),
+                ..
             }) => assert_eq!(candidates_scanned, 1),
             other => panic!("unexpected discovery result: {other:?}"),
         }
