@@ -38,6 +38,11 @@ use crate::nvdrv::{
     MAX_NVHOST_GPFIFO_INLINE_BYTES,
 };
 use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
+use crate::fsp_srv::{
+    decode_fsp_path_buffer, encode_directory_entry, FspDirectoryEntry, FspEntryType,
+    FspReadOnlyBackend, MAX_FSP_OPEN_FILE_BYTES, MAX_FSP_READ_BYTES,
+    HORIZON_DIRECTORY_ENTRY_SIZE,
+};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -152,6 +157,23 @@ enum IpcServiceKind {
     AppletResource = 2,
     NvDrv = 3,
     Registered = 4,
+    FspProxy = 5,
+    FspFileSystem = 6,
+    FspFile = 7,
+    FspDirectory = 8,
+}
+
+#[derive(Clone, Debug)]
+enum FspObjectState {
+    File(Arc<[u8]>),
+    Directory { entries: Vec<FspDirectoryEntry>, cursor: usize },
+}
+
+#[derive(Clone, Debug)]
+struct FspObjectEntry {
+    session_object_id: u64,
+    domain_object_id: u32,
+    state: FspObjectState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -741,6 +763,7 @@ fn builtin_service_for_name(name: &[u8; 8]) -> Option<IpcServiceKind> {
     match name {
         b"hid\0\0\0\0\0" | b"hid:sys\0" => Some(IpcServiceKind::Hid),
         b"nvdrv\0\0\0" => Some(IpcServiceKind::NvDrv),
+        b"fsp-srv\0" => Some(IpcServiceKind::FspProxy),
         _ => None,
     }
 }
@@ -801,6 +824,8 @@ pub struct GuestIpcRuntime {
     /// authenticated-title NativeActivity bridge.
     nvdrv: NvDrvManager,
     nvdrv_events: Vec<NvDrvEventEndpoint>,
+    fsp_backend: Option<Arc<dyn FspReadOnlyBackend>>,
+    fsp_objects: Vec<FspObjectEntry>,
     /// Copy-handle alias retained by INvDrvServices::Initialize until NvDrv teardown.
     nvdrv_transfer_memory_handle: Option<u32>,
     hid_shared_memory: Option<HidSharedMemory>,
@@ -836,6 +861,8 @@ impl GuestIpcRuntime {
             next_object_id: 1,
             nvdrv: NvDrvManager::new(),
             nvdrv_events: Vec::new(),
+            fsp_backend: None,
+            fsp_objects: Vec::new(),
             nvdrv_transfer_memory_handle: None,
             hid_shared_memory: None,
             session_leases: Vec::new(),
@@ -855,6 +882,25 @@ impl GuestIpcRuntime {
             pending_ipc_wakeups: VecDeque::new(),
             next_ipc_wakeup_sequence: 1,
         }
+    }
+
+    /// Install an immutable authenticated title filesystem for this process.
+    /// File handles retain Arc-backed content, and unmounting invalidates all
+    /// outstanding FSP objects before releasing the backend.
+    pub fn mount_read_only_fsp_filesystem(
+        &mut self,
+        backend: Arc<dyn FspReadOnlyBackend>,
+    ) -> Result<(), HorizonIpcError> {
+        if self.fsp_backend.is_some() || !self.fsp_objects.is_empty() {
+            return Err(HorizonIpcError::InvalidState);
+        }
+        self.fsp_backend = Some(backend);
+        Ok(())
+    }
+
+    pub fn unmount_read_only_fsp_filesystem(&mut self) {
+        self.fsp_objects.clear();
+        self.fsp_backend = None;
     }
 
     fn allocate_object_id(&mut self) -> Result<u64, HorizonIpcError> {
@@ -2117,6 +2163,8 @@ impl GuestIpcRuntime {
                 *slot = None;
             }
         }
+        self.fsp_objects.retain(|object| self.sessions.iter().flatten()
+            .any(|session| session.object_id == object.session_object_id));
         self.prune_orphaned_sm_client_registrations(process);
         self.prune_orphaned_sm_services(process);
         self.prune_orphaned_shared_memories(process);
@@ -4963,7 +5011,21 @@ impl GuestIpcRuntime {
                     .ok_or(HorizonIpcError::InvalidHandle)?;
                 let service = domain_parent.service_for_domain_object(object_id)
                     .ok_or(HorizonIpcError::InvalidHandle)?;
-                let (_, handle) = self.insert_session(process, service)?;
+                let (copied_object_id, handle) = self.insert_session(process, service)?;
+                if matches!(service, IpcServiceKind::FspFile | IpcServiceKind::FspDirectory) {
+                    let state = self.fsp_objects.iter()
+                        .find(|object| object.session_object_id == domain_parent.object_id
+                            && object.domain_object_id == object_id)
+                        .map(|object| object.state.clone())
+                        .ok_or(HorizonIpcError::InvalidHandle)?;
+                    self.fsp_objects.try_reserve(1)
+                        .map_err(|_| HorizonIpcError::OutOfResource)?;
+                    self.fsp_objects.push(FspObjectEntry {
+                        session_object_id: copied_object_id,
+                        domain_object_id: 0,
+                        state,
+                    });
+                }
                 if service == IpcServiceKind::AppletResource {
                     let Some(shared_memory_object_id) =
                         domain_parent.applet_resource_shared_memory_object_id
@@ -5053,9 +5115,14 @@ impl GuestIpcRuntime {
                     let entry = self.sessions.get_mut(session_index)
                         .and_then(Option::as_mut)
                         .ok_or(HorizonIpcError::InvalidHandle)?;
+                    let parent_object_id = entry.object_id;
                     if !entry.remove_domain_object(object_id) {
                         return Err(HorizonIpcError::InvalidHandle);
                     }
+                    self.fsp_objects.retain(|object| {
+                        object.session_object_id != parent_object_id
+                            || object.domain_object_id != object_id
+                    });
                     let mut reply = CmifReply::empty();
                     write_u64(&mut reply.raw, 0, 0);
                     reply.raw_len = 8;
@@ -5102,7 +5169,12 @@ impl GuestIpcRuntime {
         if domain_input_objects.count != 0 {
             return Err(HorizonIpcError::UnsupportedMessage);
         }
-        if service != IpcServiceKind::NvDrv
+        let is_fsp_service = matches!(
+            service,
+            IpcServiceKind::FspProxy | IpcServiceKind::FspFileSystem
+                | IpcServiceKind::FspFile | IpcServiceKind::FspDirectory
+        );
+        if service != IpcServiceKind::NvDrv && !is_fsp_service
             && (request.send_count != 0 || request.receive_count != 0
                 || request.exchange_count != 0 || request.receive_static_mode != 0
                 || request.receive_static_count != 0
@@ -5482,6 +5554,15 @@ impl GuestIpcRuntime {
                 } else {
                     result = RESULT_NOT_SUPPORTED;
                 }
+            }
+            IpcServiceKind::FspProxy | IpcServiceKind::FspFileSystem
+            | IpcServiceKind::FspFile | IpcServiceKind::FspDirectory => {
+                self.dispatch_fsp_cmif(
+                    process, session_index, session, service, domain, domain_object_id,
+                    request, command_id, payload, &mut body, &mut body_len,
+                    &mut output_domain_ids, &mut output_domain_count, &mut output_handle,
+                    &mut result,
+                )?;
             }
             IpcServiceKind::NvDrv => {
                 self.dispatch_nvdrv_cmif(
