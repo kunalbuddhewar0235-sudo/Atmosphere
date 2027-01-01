@@ -332,6 +332,23 @@ pub fn load_nso_module(
     load_nso_module_transactional(archive, memory, module_base, None, |_, _| Ok(()))
 }
 
+/// Maps an NSO with all temporary compressed segment output charged to the
+/// title's Application-pool ledger.
+pub fn load_nso_module_with_memory_pools(
+    archive: &NsoArchive<'_>,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    memory_pools: &GuestMemoryPools,
+) -> Result<LoadedNsoModule, NsoLoadError> {
+    load_nso_module_transactional(
+        archive,
+        memory,
+        module_base,
+        Some(memory_pools),
+        |_, _| Ok(()),
+    )
+}
+
 /// Maps an NSO and applies supported AArch64 RELATIVE relocations in the same
 /// rollback transaction. MOD0 is provided as a checked image-relative offset.
 pub fn load_nso_module_with_mod0_relative_relocations(
@@ -398,7 +415,14 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{guest_memory::Permissions, package::SliceSource};
+    use crate::{
+        guest_memory::Permissions,
+        guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        },
+        package::SliceSource,
+    };
 
     fn put32(bytes: &mut [u8], offset: usize, value: u32) {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -664,6 +688,68 @@ mod tests {
         assert_eq!(loaded.rodata_address, None);
         assert_eq!(loaded.data_address, None);
         assert_eq!(loaded.bss_address, None);
+    }
+
+    #[test]
+    fn pool_aware_compressed_loader_releases_temporary_output_after_mapping() {
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let bytes = compressed_text_fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new_with_pools(1024 * 1024, pools.clone()).unwrap();
+
+        let loaded = load_nso_module_with_memory_pools(
+            &archive,
+            &mut memory,
+            0x0240_0000,
+            &pools,
+        ).unwrap();
+
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(
+            pools.snapshot().application_gameplay_used_bytes,
+            memory.committed_bytes(),
+            "temporary decompression output must be released after copying",
+        );
+        let mut text = [0u8; 4];
+        memory.read(loaded.text_address, &mut text).unwrap();
+        assert_eq!(&text, b"TEXT");
+        drop(memory);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn pool_aware_compressed_loader_rolls_back_when_temporary_output_is_exhausted() {
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let blocker = pools.reserve_application_temporary(
+            pools.plan().application_gameplay_bytes,
+        ).unwrap();
+        let bytes = compressed_text_fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new_with_pools(1024 * 1024, pools.clone()).unwrap();
+
+        assert_eq!(
+            load_nso_module_with_memory_pools(
+                &archive,
+                &mut memory,
+                0x0240_0000,
+                &pools,
+            ),
+            Err(NsoLoadError::MemoryPool(GuestMemoryPoolError::PoolExhausted)),
+        );
+        assert!(memory.is_empty());
+        assert_eq!(memory.mapped_bytes(), 0);
+        drop(blocker);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
     }
 
     #[test]
