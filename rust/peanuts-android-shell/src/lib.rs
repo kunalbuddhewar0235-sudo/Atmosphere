@@ -61,6 +61,161 @@ use peanuts_graphics_core::guest_memory_budget::{
 #[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Bounded diagnostics state for the Android testing interface. The model
+/// keeps test execution, log history, and report counts independent from the
+/// Android event loop so long-running tests can be dispatched asynchronously.
+pub mod diagnostics_ui {
+    use std::collections::VecDeque;
+
+    pub const MAX_DIAGNOSTIC_LOG_ENTRIES: usize = 256;
+    pub const MAX_DIAGNOSTIC_LOG_BYTES: usize = 512;
+    pub const MAX_DIAGNOSTIC_TESTS: usize = 32;
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum DiagnosticTab { #[default] Dashboard, Tests, Memory, Gpu, Logs, Reports }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum DiagnosticTestState { NotRun, Running, Passed, Failed, Skipped }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct DiagnosticTestResult {
+        pub id: &'static str,
+        pub state: DiagnosticTestState,
+        pub detail: String,
+        pub elapsed_micros: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum DiagnosticLogLevel { Trace, Info, Warning, Error }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct DiagnosticLogEntry {
+        pub sequence: u64,
+        pub level: DiagnosticLogLevel,
+        pub message: String,
+    }
+
+    #[derive(Debug, Default)]
+    pub struct DiagnosticLogBuffer {
+        entries: VecDeque<DiagnosticLogEntry>,
+        next_sequence: u64,
+        dropped_entries: u64,
+    }
+
+    impl DiagnosticLogBuffer {
+        pub fn push(&mut self, level: DiagnosticLogLevel, message: &str) {
+            let mut end = message.len().min(MAX_DIAGNOSTIC_LOG_BYTES);
+            while !message.is_char_boundary(end) { end -= 1; }
+            if self.entries.len() == MAX_DIAGNOSTIC_LOG_ENTRIES {
+                self.entries.pop_front();
+                self.dropped_entries = self.dropped_entries.saturating_add(1);
+            }
+            self.next_sequence = self.next_sequence.saturating_add(1);
+            self.entries.push_back(DiagnosticLogEntry {
+                sequence: self.next_sequence,
+                level,
+                message: message[..end].to_owned(),
+            });
+        }
+        pub fn entries(&self) -> impl Iterator<Item = &DiagnosticLogEntry> { self.entries.iter() }
+        pub fn dropped_entries(&self) -> u64 { self.dropped_entries }
+        pub fn clear(&mut self) { self.entries.clear(); }
+    }
+
+    #[derive(Debug, Default)]
+    pub struct DiagnosticsUiModel {
+        pub selected_tab: DiagnosticTab,
+        pub tests: Vec<DiagnosticTestResult>,
+        pub logs: DiagnosticLogBuffer,
+        pub running_test: Option<&'static str>,
+        pub report_sequence: u64,
+    }
+
+    impl DiagnosticsUiModel {
+        pub fn select_tab(&mut self, tab: DiagnosticTab) { self.selected_tab = tab; }
+
+        pub fn register_test(&mut self, id: &'static str) -> bool {
+            if self.tests.iter().any(|test| test.id == id)
+                || self.tests.len() == MAX_DIAGNOSTIC_TESTS { return false; }
+            self.tests.push(DiagnosticTestResult {
+                id, state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
+            });
+            true
+        }
+
+        pub fn begin_test(&mut self, id: &'static str) -> bool {
+            if self.running_test.is_some() { return false; }
+            let Some(test) = self.tests.iter_mut().find(|test| test.id == id) else { return false; };
+            test.state = DiagnosticTestState::Running;
+            test.detail.clear();
+            test.elapsed_micros = 0;
+            self.running_test = Some(id);
+            true
+        }
+
+        pub fn finish_test(&mut self, id: &'static str, state: DiagnosticTestState,
+            detail: String, elapsed_micros: u64) -> bool {
+            if !matches!(state, DiagnosticTestState::Passed | DiagnosticTestState::Failed | DiagnosticTestState::Skipped)
+                || self.running_test != Some(id) { return false; }
+            let Some(test) = self.tests.iter_mut().find(|test| test.id == id) else { return false; };
+            test.state = state;
+            test.detail = detail;
+            test.elapsed_micros = elapsed_micros;
+            self.running_test = None;
+            self.report_sequence = self.report_sequence.saturating_add(1);
+            true
+        }
+
+        pub fn passed_count(&self) -> usize {
+            self.tests.iter().filter(|test| test.state == DiagnosticTestState::Passed).count()
+        }
+        pub fn failed_count(&self) -> usize {
+            self.tests.iter().filter(|test| test.state == DiagnosticTestState::Failed).count()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_lifecycle_tracks_results_and_prevents_overlapping_runs() {
+            let mut ui = DiagnosticsUiModel::default();
+            ui.select_tab(DiagnosticTab::Tests);
+            assert_eq!(ui.selected_tab, DiagnosticTab::Tests);
+            assert!(ui.register_test("memory-pool"));
+            assert!(ui.register_test("vulkan-memory"));
+            assert!(ui.begin_test("memory-pool"));
+            assert!(!ui.begin_test("vulkan-memory"));
+            assert!(ui.finish_test("memory-pool", DiagnosticTestState::Passed,
+                "reservation and rollback passed".to_owned(), 125));
+            assert_eq!(ui.passed_count(), 1);
+            assert_eq!(ui.failed_count(), 0);
+            assert_eq!(ui.report_sequence, 1);
+        }
+
+        #[test]
+        fn log_history_is_bounded_and_counts_evictions() {
+            let mut logs = DiagnosticLogBuffer::default();
+            for index in 0..=MAX_DIAGNOSTIC_LOG_ENTRIES {
+                logs.push(DiagnosticLogLevel::Info, &format!("entry {index}"));
+            }
+            assert_eq!(logs.entries().count(), MAX_DIAGNOSTIC_LOG_ENTRIES);
+            assert_eq!(logs.dropped_entries(), 1);
+            assert_eq!(logs.entries().next().unwrap().message, "entry 1");
+        }
+
+        #[test]
+        fn log_truncation_preserves_utf8_boundaries() {
+            let mut logs = DiagnosticLogBuffer::default();
+            logs.push(DiagnosticLogLevel::Error, &"é".repeat(300));
+            let entry = logs.entries().next().unwrap();
+            assert!(entry.message.is_char_boundary(entry.message.len()));
+            assert!(entry.message.len() <= MAX_DIAGNOSTIC_LOG_BYTES);
+        }
+    }
+}
+
 /// Present at the requested native 30/60 FPS cadence instead of rendering
 /// on every short Android event-poll wakeup (which could drive ~120 FPS).
 #[derive(Clone, Copy, Debug)]
