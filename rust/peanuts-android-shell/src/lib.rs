@@ -318,6 +318,32 @@ mod device_memory_policy_tests {
     const PHONE_3A_PRESSURE_MEMINFO: &str = "MemTotal: 8388608 kB\nMemAvailable: 3000000 kB\n";
 
     #[test]
+    fn gpu_budget_diagnostic_records_host_headroom_and_requested_gpu_share() {
+        let sample = guest_memory_sample_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n",
+        ).unwrap();
+        let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
+        assert_eq!(diagnostic.total_memory_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(diagnostic.available_memory_bytes, 7_000_000 * 1024);
+        assert_eq!(diagnostic.host_reserve_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(diagnostic.requested_budget_bytes, 1024 * 1024 * 1024);
+        assert!(diagnostic.detail.contains("requested GPU=1024 MiB"));
+        assert!(!diagnostic.manager_ready, "budget calculation does not itself initialize Vulkan");
+    }
+
+    #[test]
+    fn insufficient_headroom_diagnostic_explains_why_gpu_backing_was_disabled() {
+        let sample = guest_memory_sample_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 1500000 kB\n",
+        ).unwrap();
+        let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
+        assert_eq!(diagnostic.requested_budget_bytes, 0);
+        assert!(diagnostic.detail.contains("available host memory is below"));
+        assert!(diagnostic.detail.contains("available=1500 MiB"));
+        assert!(diagnostic.detail.contains("reserve=2048 MiB"));
+    }
+
+    #[test]
     fn eight_gibibyte_phone_splits_four_gibibytes_between_cpu_and_gpu() {
         let sample = guest_memory_sample_from_meminfo(PHONE_3A_8_GIB_MEMINFO).unwrap();
         let plan = calculate_guest_memory_budget(sample);
@@ -1428,6 +1454,7 @@ pub fn android_main(app: AndroidApp) {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     shutdown_active_window(&mut active_vulkan_window);
+                    diagnostic_ui.reset_gpu_memory_probe();
                     native_window_available = app.native_window().is_some();
                     if let Some(window) = app.native_window() {
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
