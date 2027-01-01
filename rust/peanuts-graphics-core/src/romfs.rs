@@ -326,7 +326,7 @@ impl<'a> RomFsArchive<'a> {
     /// Enumerate direct children only. The walk is bounded by the metadata
     /// table capacity and detects cycles, invalid parent links and duplicate
     /// names instead of trusting the RomFS sibling chains.
-    pub fn read_directory(&self, path: &str) -> Result<Vec<RomFsDirectoryEntry>, RomFsError> {
+    pub fn read_directory_path(&self, path: &str) -> Result<Vec<RomFsDirectoryEntry>, RomFsError> {
         let components = Self::path_components(path)?;
         let directory = self.resolve_directory(&components)?;
         let mut entries = Vec::new();
@@ -538,7 +538,7 @@ impl<'a> RomFsOverlay<'a> {
         for layer in self.layers.iter() {
             match layer.entry_type(path) {
                 Ok(RomFsEntryType::Directory) => {
-                    for child in layer.read_directory(path)? {
+                    for child in layer.read_directory_path(path)? {
                         if let Some(existing) = merged.iter_mut().find(|entry| entry.name == child.name) {
                             *existing = child;
                         } else {
@@ -670,14 +670,14 @@ mod tests {
         assert_eq!(archive.entry_type("/"), Ok(RomFsEntryType::Directory));
         assert_eq!(archive.entry_type("control.nacp"), Ok(RomFsEntryType::File));
         assert_eq!(
-            archive.read_directory("/").unwrap(),
+            archive.read_directory_path("/").unwrap(),
             vec![RomFsDirectoryEntry {
                 name: "control.nacp".to_owned(),
                 entry_type: RomFsEntryType::File,
                 file_size: 9,
             }],
         );
-        assert_eq!(archive.read_directory("control.nacp"), Err(RomFsError::ExpectedDirectory));
+        assert_eq!(archive.read_directory_path("control.nacp"), Err(RomFsError::ExpectedDirectory));
     }
 
     #[test]
@@ -692,7 +692,7 @@ mod tests {
         overlay.push_layer(&base).unwrap();
         overlay.push_layer(&update).unwrap();
 
-        let entries = overlay.read_directory("/").unwrap();
+        let entries = overlay.read_directory_path("/").unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "shared.nacp");
         assert_eq!(entries[0].entry_type, RomFsEntryType::File);
