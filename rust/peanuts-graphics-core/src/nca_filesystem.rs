@@ -190,12 +190,23 @@ fn read_and_decrypt_nca_header(
 /// Read the decrypted NCA content type for candidate filtering only.
 /// This is structural metadata, not authentication; callers must subsequently
 /// use the authenticated filesystem opener before trusting any NCA contents.
+pub(crate) fn inspect_nca_header_metadata(
+    entry: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+) -> Result<(NcaMainHeaderMetadataFfi, usize), NcaFilesystemOpenError> {
+    let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
+    Ok((decrypted.metadata, decrypted.section_header_hashes_verified))
+}
+
+/// Read only the decrypted content type for candidate filtering. The returned
+/// field is structural metadata, not authentication; callers must subsequently
+/// use the authenticated filesystem opener before trusting any NCA contents.
 pub(crate) fn inspect_nca_content_type(
     entry: &dyn ReadAt,
     prod_keys_contents: &[u8],
 ) -> Result<u8, NcaFilesystemOpenError> {
-    let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
-    Ok(decrypted.metadata.content_type)
+    inspect_nca_header_metadata(entry, prod_keys_contents)
+        .map(|(metadata, _)| metadata.content_type)
 }
 
 pub const NCA_CONTENT_TYPE_META: u8 = 1;
