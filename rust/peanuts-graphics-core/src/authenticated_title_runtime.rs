@@ -1694,7 +1694,7 @@ pub(crate) mod tests {
             GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
             MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
         };
-        use crate::maxwell_vulkan_graphics_pipeline::SpirvShaderModule;
+        use crate::maxwell_shader_spirv::SpirvShaderModule;
 
         let plan = GuestMemoryPoolPlan::calculate(
             MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
