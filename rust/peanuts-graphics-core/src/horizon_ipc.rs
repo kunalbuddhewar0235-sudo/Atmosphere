@@ -14420,9 +14420,9 @@ mod fsp_ipc_tests {
 
         let mut process = process_with_memory();
         write_memory(&mut process, 0x10_000, b"romfs/data.bin\0");
-        let (filesystem_object_id, _filesystem_handle) =
+        let (_filesystem_object_id, filesystem_handle) =
             ipc.insert_session(&mut process, IpcServiceKind::FspFileSystem).unwrap();
-        let filesystem_index = ipc.session_index_for_object(filesystem_object_id).unwrap();
+        let filesystem_index = ipc.session_index_for_handle(&process, filesystem_handle).unwrap();
         let filesystem_session = ipc.sessions[filesystem_index].unwrap();
 
         let mut open_request = empty_request();
