@@ -68,6 +68,7 @@ use crate::metadata_nca_loader::{
     MetadataNcaDiscoveryError,
 };
 use crate::nca_filesystem::{
+    read_authenticated_nca_romfs_file,
     with_authenticated_nca_filesystem, with_authenticated_nca_filesystem_with_title_keys,
     NcaFilesystemOpenError,
 };
@@ -336,6 +337,96 @@ fn validate_pfs0_catalog(
         }
     }
     Ok(())
+}
+
+/// Reads one file from a verified RomFS NCA within a package. The outer
+/// package entry is selected by its CNMT content ID, its complete NCA hash is
+/// streamed and compared with CNMT, and the NCA opener then checks Sign1 and
+/// all IVFC levels before exposing the requested file bytes.
+fn read_romfs_file_from_pfs0_package(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+    maximum_file_bytes: u64,
+) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+    let cnmt = discover_verified_cnmt_from_pfs0_package(
+        source,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+    )
+    .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+    let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+    let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)
+        .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
+    let matched = catalog.verify_nca_content_hash_default(&package, content_id)
+        .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+    read_authenticated_nca_romfs_file(
+        &matched,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+        path,
+        maximum_file_bytes,
+    )
+    .map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)
+}
+
+/// Reads an authenticated RomFS file from an NSP/PFS0 package or XCI secure
+/// partition. This is a read-only content primitive; it does not register a
+/// guest filesystem object or apply BKTR patch relocation.
+fn read_romfs_file_from_package_source(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+    maximum_file_bytes: u64,
+) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+    if !source.is_stable() || source.len() < 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let source_len = source.len();
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0, &mut magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic == b"PFS0" {
+        return read_romfs_file_from_pfs0_package(
+            source,
+            content_id,
+            prod_keys_contents,
+            title_keys_contents,
+            filesystem_index,
+            path,
+            maximum_file_bytes,
+        );
+    }
+
+    const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+    if source_len < XCI_CARD_MAGIC_OFFSET + 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let mut card_magic = [0u8; 4];
+    source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &card_magic != b"HEAD" {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let secure_source = XciSecurePackageSource::new(source)
+        .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
+    read_romfs_file_from_pfs0_package(
+        &secure_source,
+        content_id,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+        path,
+        maximum_file_bytes,
+    )
 }
 
 /// One authenticated title instance. The coordinator owns the process,
@@ -652,6 +743,75 @@ impl AuthenticatedTitleRuntime {
     /// Authenticated add-on source by the original input-order index.
     pub fn retained_add_on_package_source(&self, index: usize) -> Option<&dyn ReadAt> {
         self.retained_add_on_packages.get(index).map(|source| source as &dyn ReadAt)
+    }
+
+    /// Read an authenticated file from one NCA RomFS in the base package.
+    /// content_id is a CNMT content ID from that same package.
+    pub fn read_base_romfs_file(
+        &self,
+        content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+        maximum_file_bytes: u64,
+    ) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let source = self.retained_base_package.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        read_romfs_file_from_package_source(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path, maximum_file_bytes,
+        )
+    }
+
+    /// Read an authenticated file from an originally selected update package.
+    /// BKTR patch sections are rejected until their relocation layer exists.
+    pub fn read_update_romfs_file(
+        &self,
+        package_index: usize,
+        content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+        maximum_file_bytes: u64,
+    ) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let source = self.retained_update_packages.get(package_index)
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        read_romfs_file_from_package_source(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path, maximum_file_bytes,
+        )
+    }
+
+    /// Read an authenticated file from an originally selected AddOnContent
+    /// package. This does not expose the content to a guest until the Horizon
+    /// FSP-SRV mount service is implemented.
+    pub fn read_add_on_romfs_file(
+        &self,
+        package_index: usize,
+        content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+        maximum_file_bytes: u64,
+    ) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let source = self.retained_add_on_packages.get(package_index)
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        read_romfs_file_from_package_source(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path, maximum_file_bytes,
+        )
     }
 
     /// Reconcile and load a selected program from PFS0, then publish its
