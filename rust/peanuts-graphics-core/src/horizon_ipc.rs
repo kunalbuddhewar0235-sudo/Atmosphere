@@ -837,6 +837,7 @@ pub struct GuestIpcRuntime {
     fsp_add_on_backends: Vec<(u64, Arc<dyn FspReadOnlyBackend>)>,
     aoc_application_id: Option<u64>,
     aoc_add_on_content_indices: Vec<u32>,
+    aoc_change_event: Option<(u32, u32)>,
     fsp_objects: Vec<FspObjectEntry>,
     /// Copy-handle alias retained by INvDrvServices::Initialize until NvDrv teardown.
     nvdrv_transfer_memory_handle: Option<u32>,
@@ -877,6 +878,7 @@ impl GuestIpcRuntime {
             fsp_add_on_backends: Vec::new(),
             aoc_application_id: None,
             aoc_add_on_content_indices: Vec::new(),
+            aoc_change_event: None,
             fsp_objects: Vec::new(),
             nvdrv_transfer_memory_handle: None,
             hid_shared_memory: None,
@@ -5622,8 +5624,8 @@ impl GuestIpcRuntime {
             }
             IpcServiceKind::AocManager => {
                 self.dispatch_aoc_cmif(
-                    process, request, command_id, payload, &mut body, &mut body_len,
-                    &mut output_handle, &mut result,
+                    process, request, sync_runtime, command_id, payload,
+                    &mut body, &mut body_len, &mut output_handle, &mut result,
                 )?;
             }
             IpcServiceKind::FspProxy | IpcServiceKind::FspFileSystem
@@ -5901,9 +5903,10 @@ impl GuestIpcRuntime {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_aoc_cmif(
-        &self,
+        &mut self,
         process: &mut GuestProcessSession,
         request: &ParsedHipcMessage,
+        sync_runtime: &mut GuestSyncRuntime,
         command_id: u32,
         payload: &[u8],
         body: &mut [u8; 24],
@@ -5917,7 +5920,7 @@ impl GuestIpcRuntime {
             *result = RESULT_NOT_SUPPORTED;
             return Ok(());
         };
-        let needs_pid = matches!(command_id, 2 | 3 | 5 | 7);
+        let needs_pid = matches!(command_id, 2 | 3 | 5 | 7 | 10);
         if request.has_pid != needs_pid
             || (needs_pid && request.process_id.is_none())
             || request.pointer_count != 0 || request.send_count != 0
@@ -5953,6 +5956,12 @@ impl GuestIpcRuntime {
                     read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)? as usize,
                     0usize,
                 )
+            }
+            8 | 10 => {
+                if !payload.is_empty() || request.receive_count != 0 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                (application_id, 0usize, 0usize)
             }
             _ => {
                 *result = RESULT_NOT_SUPPORTED;
@@ -6007,6 +6016,20 @@ impl GuestIpcRuntime {
                 if !self.aoc_add_on_content_indices.contains(&index) {
                     *result = RESULT_NOT_SUPPORTED;
                 }
+            }
+            8 | 10 => {
+                let read_handle = if let Some((_, read_handle)) = self.aoc_change_event {
+                    read_handle
+                } else {
+                    let (write_handle, read_handle) =
+                        sync_runtime.create_event_pair(process, false)
+                            .map_err(|_| HorizonIpcError::OutOfResource)?;
+                    self.aoc_change_event = Some((write_handle, read_handle));
+                    read_handle
+                };
+                let client_handle = sync_runtime.duplicate_handle(process, read_handle)
+                    .map_err(|_| HorizonIpcError::OutOfResource)?;
+                *output_handle = Some((client_handle, true));
             }
             _ => *result = RESULT_NOT_SUPPORTED,
         }
@@ -14653,6 +14676,40 @@ mod fsp_ipc_tests {
         ipc.dispatch_aoc_cmif(&mut process, &req, 5, &application_id.to_le_bytes(),
             &mut body, &mut body_len, &mut handle, &mut result).unwrap();
         assert_eq!(read_u64(&body, 0), Some(application_id));
+
+        let event_req = empty_request();
+        let mut first_handle = None;
+        result = RESULT_SUCCESS;
+        ipc.dispatch_aoc_cmif(
+            &mut process, &event_req, &mut GuestSyncRuntime::new(), 8, &[],
+            &mut body, &mut body_len, &mut first_handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert!(first_handle.is_some_and(|(_, is_copy)| is_copy));
+        let first_handle = first_handle.unwrap().0;
+        assert!(matches!(process.handle_object(first_handle), Ok(GuestHandleObject::Event { .. })));
+
+        let mut second_handle = None;
+        result = RESULT_SUCCESS;
+        ipc.dispatch_aoc_cmif(
+            &mut process, &event_req, &mut GuestSyncRuntime::new(), 8, &[],
+            &mut body, &mut body_len, &mut second_handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert!(second_handle.is_some_and(|(_, is_copy)| is_copy));
+        assert_ne!(first_handle, second_handle.unwrap().0);
+
+        let mut pid_event_req = empty_request();
+        pid_event_req.has_pid = true;
+        pid_event_req.process_id = Some(0x1234);
+        let mut process_event_handle = None;
+        result = RESULT_SUCCESS;
+        ipc.dispatch_aoc_cmif(
+            &mut process, &pid_event_req, &mut GuestSyncRuntime::new(), 10, &[],
+            &mut body, &mut body_len, &mut process_event_handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert!(process_event_handle.is_some_and(|(_, is_copy)| is_copy));
     }
 
     #[test]
