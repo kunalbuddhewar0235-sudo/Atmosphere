@@ -755,6 +755,13 @@ impl AuthenticatedTitleRomFsBackend {
                         ));
                     }
                     Ok(entry_type) if index + 1 == prefixes.len() => return Ok(entry_type),
+                    // The final File arm is unreachable for a non-empty valid
+                    // prefix list, but keeps the guarded match exhaustive.
+                    Ok(RomFsEntryType::File) => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
                     Ok(RomFsEntryType::Directory) => {}
                     Err(error) if is_missing_romfs_entry(&error) => {}
                     Err(error) => return Err(error),
@@ -832,6 +839,11 @@ impl AuthenticatedTitleRomFsBackend {
                     Ok(RomFsEntryType::File) if index + 1 == prefixes.len() => {
                         return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
                             NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
+                        ));
+                    }
+                    Ok(RomFsEntryType::File) => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
                         ));
                     }
                     Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
