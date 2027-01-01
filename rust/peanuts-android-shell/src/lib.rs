@@ -1130,8 +1130,14 @@ fn handle_diagnostic_ui_input(
     let Some(pointer) = motion.pointers().nth(pointer_index) else {
         return InputStatus::Unhandled;
     };
+    let previous_revision = ui.revision();
     let action = ui.handle_touch(pointer.x(), pointer.y(), surface_width, surface_height);
-    dispatch_diagnostic_ui_action(action, app, ui)
+    let action_status = dispatch_diagnostic_ui_action(action, app, ui);
+    if ui.revision() != previous_revision && action_status == InputStatus::Unhandled {
+        InputStatus::Handled
+    } else {
+        action_status
+    }
 }
 
 #[cfg(target_os = "android")]
