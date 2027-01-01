@@ -1087,15 +1087,11 @@ mod tests {
         );
         raw.words[0] |= (0 << 19) | (2 << 22) | (5 << 25) | (7 << 28);
         let header = decode_texture_header(raw).expect("valid swizzled TIC");
-        assert_eq!(
-            header.vk_component_mapping(),
-            Ok(vk::ComponentMapping {
-                r: vk::ComponentSwizzle::ZERO,
-                g: vk::ComponentSwizzle::R,
-                b: vk::ComponentSwizzle::A,
-                a: vk::ComponentSwizzle::ONE,
-            }),
-        );
+        let mapping = header.vk_component_mapping().expect("valid component mapping");
+        assert_eq!(mapping.r, vk::ComponentSwizzle::ZERO);
+        assert_eq!(mapping.g, vk::ComponentSwizzle::R);
+        assert_eq!(mapping.b, vk::ComponentSwizzle::A);
+        assert_eq!(mapping.a, vk::ComponentSwizzle::ONE);
 
         raw.words[0] &= !(0x7 << 28);
         raw.words[0] |= 6 << 28;
