@@ -17,6 +17,7 @@ pub enum MaxwellColorTargetError {
     InvalidUpperAddress,
     InvalidAddress,
     InvalidDimensions,
+    InvalidPitchStride,
     InvalidWidthRegister,
     InvalidHeightRegister,
     InvalidFormatRegister,
@@ -98,11 +99,10 @@ pub struct MaxwellColorTargetDescriptor {
 }
 
 impl MaxwellColorTargetDescriptor {
-    /// Byte length required by the first executable render-target path.
-    /// This path supports only one 2D PITCH surface with no array/depth layers.
-    /// Block-linear targets require a Tegra GOB writeback transform and are
-    /// intentionally rejected rather than written in the wrong guest layout.
-    pub fn pitch_writeback_byte_len(self) -> Result<u64, MaxwellColorTargetError> {
+    /// B197 WIDTH is a byte stride for PITCH layout and a pixel width for
+    /// BLOCKLINEAR layout. The executable pitch-only subset preserves the full
+    /// row stride, including pixels outside the guest viewport.
+    pub fn pitch_bytes_per_row(self) -> Result<u32, MaxwellColorTargetError> {
         if self.layout != MaxwellColorTargetLayout::Pitch
             || self.third_dimension != 1
             || self.third_dimension_is_depth
@@ -114,9 +114,25 @@ impl MaxwellColorTargetDescriptor {
         if self.width == 0 || self.height == 0 || self.format.bytes_per_pixel == 0 {
             return Err(MaxwellColorTargetError::InvalidDimensions);
         }
-        u64::from(self.width)
+        if self.width % 64 != 0 {
+            return Err(MaxwellColorTargetError::InvalidPitchStride);
+        }
+        if self.width % u32::from(self.format.bytes_per_pixel) != 0 {
+            return Err(MaxwellColorTargetError::InvalidPitchStride);
+        }
+        Ok(self.width)
+    }
+
+    pub fn logical_width_pixels(self) -> Result<u32, MaxwellColorTargetError> {
+        self.pitch_bytes_per_row()
+            .map(|pitch| pitch / u32::from(self.format.bytes_per_pixel))
+    }
+
+    /// Complete guest byte span for the PITCH surface, including its row padding.
+    pub fn pitch_writeback_byte_len(self) -> Result<u64, MaxwellColorTargetError> {
+        let pitch = self.pitch_bytes_per_row()?;
+        u64::from(pitch)
             .checked_mul(u64::from(self.height))
-            .and_then(|pixels| pixels.checked_mul(u64::from(self.format.bytes_per_pixel)))
             .ok_or(MaxwellColorTargetError::RenderTargetSizeOverflow)
     }
 }
@@ -319,9 +335,19 @@ mod tests {
     fn computes_pitch_surface_writeback_size_and_rejects_tiled_or_layered_targets() {
         let mut snapshot = target_snapshot();
         snapshot.color_targets[0].format = value(0x47);
+        snapshot.color_targets[0].width = value(5120);
         snapshot.color_targets[0].memory_layout = value(1 << 12);
         let target = decode_color_target(&snapshot, 0).expect("valid pitch surface");
-        assert_eq!(target.pitch_writeback_byte_len(), Ok(1280 * 720 * 4));
+        assert_eq!(target.pitch_bytes_per_row(), Ok(5120));
+        assert_eq!(target.logical_width_pixels(), Ok(1280));
+        assert_eq!(target.pitch_writeback_byte_len(), Ok(5120 * 720));
+
+        let mut invalid_stride = target;
+        invalid_stride.width = 5119;
+        assert_eq!(
+            invalid_stride.pitch_bytes_per_row(),
+            Err(MaxwellColorTargetError::InvalidPitchStride),
+        );
 
         let mut tiled = target;
         tiled.layout = MaxwellColorTargetLayout::BlockLinear { block_height_gobs_log2: 1 };
