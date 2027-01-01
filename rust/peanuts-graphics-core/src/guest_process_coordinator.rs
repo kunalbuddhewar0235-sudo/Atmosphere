@@ -57,6 +57,7 @@ use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::package::pfs0::Pfs0Archive;
 use crate::title_program_loader::{
     load_program_nso_with_authenticated_npdm_from_verified_title,
+    load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools,
     AuthenticatedProgramNsoLoadError, LoadedAuthenticatedProgramNso,
 };
 
@@ -458,24 +459,41 @@ impl GuestProcessSessionCoordinator {
                 GuestProcessError::InvalidState,
             ));
         }
+        let memory_pools = record.session.memory_pools();
         let memory = record.session.address_space_mut().ok_or(
             GuestProcessCoordinatorError::Process(GuestProcessError::InvalidState),
         )?;
 
-        load_program_nso_with_authenticated_npdm_from_verified_title(
-            package,
-            cnmt,
-            catalog,
-            prod_keys_contents,
-            title_keys_contents,
-            program_id_offset,
-            filesystem_index,
-            npdm_entry_name,
-            nso_entry_name,
-            memory,
-            module_base,
-        )
-        .map_err(GuestProcessCoordinatorError::AuthenticatedProgramLoad)
+        let result = match memory_pools.as_ref() {
+            Some(pools) => load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools(
+                package,
+                cnmt,
+                catalog,
+                prod_keys_contents,
+                title_keys_contents,
+                program_id_offset,
+                filesystem_index,
+                npdm_entry_name,
+                nso_entry_name,
+                memory,
+                module_base,
+                pools,
+            ),
+            None => load_program_nso_with_authenticated_npdm_from_verified_title(
+                package,
+                cnmt,
+                catalog,
+                prod_keys_contents,
+                title_keys_contents,
+                program_id_offset,
+                filesystem_index,
+                npdm_entry_name,
+                nso_entry_name,
+                memory,
+                module_base,
+            ),
+        };
+        result.map_err(GuestProcessCoordinatorError::AuthenticatedProgramLoad)
     }
 
     /// Bind an already verified Program NCA/NPDM/NSO loader result to this
