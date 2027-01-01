@@ -59,7 +59,9 @@ use crate::guest_thread_create::{
 };
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::metadata_nca_loader::{
-    discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
+    discover_verified_cnmt_from_pfs0_package_with_memory_pools,
+    discover_verified_cnmt_from_xci_package_with_memory_pools,
+    MetadataNcaDiscoveryError,
 };
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{
@@ -261,20 +263,27 @@ impl AuthenticatedTitleRuntime {
         config: AuthenticatedTitleRuntimeConfig,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         config.validate()?;
-        let cnmt = discover_verified_cnmt_from_pfs0_package(
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_budget_bytes,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        )?;
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
+        let cnmt = discover_verified_cnmt_from_pfs0_package_with_memory_pools(
             source,
             prod_keys_contents,
             title_keys_contents,
             config.filesystem_index,
+            &memory_pools,
         )
         .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
         let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
-        Self::load_from_verified_package(
+        Self::load_from_verified_package_with_memory_pools(
             &package,
             &cnmt,
             prod_keys_contents,
             title_keys_contents,
             config,
+            memory_pools,
         )
     }
 
@@ -337,23 +346,30 @@ impl AuthenticatedTitleRuntime {
         config: AuthenticatedTitleRuntimeConfig,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         config.validate()?;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_budget_bytes,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        )?;
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
         let secure_package = XciSecurePackageSource::new(source)
             .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
-        let cnmt = discover_verified_cnmt_from_pfs0_package(
-            &secure_package,
+        let cnmt = discover_verified_cnmt_from_xci_package_with_memory_pools(
+            source,
             prod_keys_contents,
             title_keys_contents,
             config.filesystem_index,
+            &memory_pools,
         )
         .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
         let package = Pfs0Archive::parse(&secure_package)
             .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
-        Self::load_from_verified_package(
+        Self::load_from_verified_package_with_memory_pools(
             &package,
             &cnmt,
             prod_keys_contents,
             title_keys_contents,
             config,
+            memory_pools,
         )
     }
 
@@ -373,19 +389,38 @@ impl AuthenticatedTitleRuntime {
         config: AuthenticatedTitleRuntimeConfig,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         config.validate()?;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_budget_bytes,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        )?;
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
+        Self::load_from_verified_package_with_memory_pools(
+            package,
+            cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+            memory_pools,
+        )
+    }
+
+    fn load_from_verified_package_with_memory_pools(
+        package: &Pfs0Archive<'_>,
+        cnmt: &VerifiedCnmt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
 
         // Reconcile every CNMT row against the immutable outer PFS0 metadata
         // before opening the selected program NCA.
         let catalog: VerifiedPackageCatalog =
             reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
 
-        let pool_plan = GuestMemoryPoolPlan::calculate(
-            config.guest_memory_budget_bytes,
-            APPLET_GAMEPLAY_DEFAULT_BYTES,
-        )?;
-        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
         let memory = GuestMemory::new_with_pools(
-            pool_plan.application_gameplay_bytes,
+            memory_pools.plan().application_gameplay_bytes,
             memory_pools.clone(),
         )?;
         let mut coordinator = GuestProcessSessionCoordinator::new();
