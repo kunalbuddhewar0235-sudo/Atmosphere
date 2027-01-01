@@ -88,6 +88,18 @@ fn candidate_header_summary(
     })
 }
 
+fn nca_content_type_label(content_type: u8) -> &'static str {
+    match content_type {
+        0 => "Program",
+        1 => "Meta",
+        2 => "Control",
+        3 => "Manual",
+        4 => "Data",
+        5 => "PublicData",
+        _ => "Unknown",
+    }
+}
+
 impl MetadataNcaDiscoveryError {
     /// Short, bounded-enough diagnostic text for the Android log's 384-byte
     /// per-entry limit. Candidate IDs are abbreviated; the complete names
@@ -109,8 +121,8 @@ impl MetadataNcaDiscoveryError {
                     use std::fmt::Write as _;
                     let _ = write!(
                         &mut summary,
-                        ";{content_id_prefix}:t{}:v{}:p{:016x}:k{}:fs{}:hv{}",
-                        candidate.content_type,
+                        ";{content_id_prefix}:{}:v{}:p{:016x}:k{}:fs{}:hv{}",
+                        nca_content_type_label(candidate.content_type),
                         candidate.format_version,
                         candidate.program_id,
                         candidate.proper_key_generation,
@@ -121,6 +133,9 @@ impl MetadataNcaDiscoveryError {
                 if candidate_headers.len() > 4 {
                     use std::fmt::Write as _;
                     let _ = write!(&mut summary, ";+{}", candidate_headers.len() - 4);
+                }
+                if !candidate_headers.iter().any(|candidate| candidate.content_type == NCA_CONTENT_TYPE_META) {
+                    summary.push_str(";NO_META_NCA");
                 }
                 summary
             }
@@ -421,6 +436,17 @@ mod tests {
         archive.extend_from_slice(&strings);
         archive.extend_from_slice(&payload);
         archive
+    }
+
+    #[test]
+    fn nca_content_type_labels_match_switch_header_values() {
+        assert_eq!(nca_content_type_label(0), "Program");
+        assert_eq!(nca_content_type_label(1), "Meta");
+        assert_eq!(nca_content_type_label(2), "Control");
+        assert_eq!(nca_content_type_label(3), "Manual");
+        assert_eq!(nca_content_type_label(4), "Data");
+        assert_eq!(nca_content_type_label(5), "PublicData");
+        assert_eq!(nca_content_type_label(6), "Unknown");
     }
 
     #[test]
