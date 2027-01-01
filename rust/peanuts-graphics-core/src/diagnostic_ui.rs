@@ -1223,7 +1223,6 @@ impl DiagnosticUiModel {
         let host_available = format!("{} MIB", self.environment.gpu_memory_available_bytes / (1024 * 1024));
         let host_reserve = format!("{} MIB", self.environment.gpu_memory_host_reserve_bytes / (1024 * 1024));
         let requested_budget = format!("{} MIB", self.environment.gpu_requested_budget_bytes / (1024 * 1024));
-        let gpu_budget = format!("{} MIB", self.environment.gpu_budget_bytes / (1024 * 1024));
         let gpu_used = if self.environment.gpu_manager_ready {
             format!("{} MIB", self.environment.gpu_used_bytes / (1024 * 1024))
         } else { "UNAVAILABLE".to_owned() };
