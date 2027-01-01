@@ -1185,7 +1185,7 @@ mod tests {
         let package = Pfs0Archive::parse(&package_source).unwrap();
         let matched = make_matched_entry(&package, &nca);
 
-        assert_eq!(
+        assert!(matches!(
             with_verified_nca_filesystem_with_title_keys(
                 &matched,
                 keys.as_bytes(),
@@ -1194,9 +1194,13 @@ mod tests {
                 |_, _, _| (),
             ),
             Err(NcaFilesystemOpenError::FileSystemHeader(
-                NcaFsHeaderError::IntegrityNotVerified
+                NcaFsHeaderError::IntegrityVerificationFailed {
+                    error_code: 19,
+                    error_name: "MASTER_HASH_MISMATCH",
+                    ..
+                }
             ))
-        );
+        ));
     }
 
     #[test]
