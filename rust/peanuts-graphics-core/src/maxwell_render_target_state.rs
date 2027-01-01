@@ -83,8 +83,10 @@ pub struct MaxwellColorTargetDescriptor {
     /// Raw third-dimension extent. Its interpretation is selected separately.
     pub third_dimension: u32,
     pub third_dimension_is_depth: bool,
-    pub array_pitch_bytes: u32,
-    pub layer_offset: u16,
+    /// Raw B197 array-pitch register; its layout-specific unit has not yet
+    /// been converted into a byte stride.
+    pub raw_array_pitch: u32,
+    pub layer_offset: u32,
     pub raw_memory_layout: u32,
 }
 
@@ -131,6 +133,11 @@ pub fn decode_color_target(
     let block_height_log2 = ((raw_memory_layout >> 4) & 0xf) as u8;
     let block_depth_log2 = ((raw_memory_layout >> 8) & 0xf) as u8;
     let layout_kind = (raw_memory_layout >> 12) & 1;
+    const DECODED_MEMORY_LAYOUT_MASK: u32 = 0x0001_1fff;
+    let unknown_layout_bits = raw_memory_layout & !DECODED_MEMORY_LAYOUT_MASK;
+    if unknown_layout_bits != 0 {
+        return Err(MaxwellColorTargetError::UnsupportedMemoryLayout(unknown_layout_bits));
+    }
     let third_dimension_is_depth = ((raw_memory_layout >> 16) & 1) != 0;
     if block_width_log2 > 5 || block_height_log2 > 5 || block_depth_log2 > 5 {
         return Err(MaxwellColorTargetError::UnsupportedBlockGeometry {
@@ -177,8 +184,8 @@ pub fn decode_color_target(
         layout,
         third_dimension: require_valid(target.third_dimension, "third_dimension")?,
         third_dimension_is_depth,
-        array_pitch_bytes: require_valid(target.array_pitch, "array_pitch")?,
-        layer_offset: require_valid(target.layer_offset, "layer_offset")? as u16,
+        raw_array_pitch: require_valid(target.array_pitch, "array_pitch")?,
+        layer_offset: require_valid(target.layer_offset, "layer_offset")?,
         raw_memory_layout,
     })
 }
