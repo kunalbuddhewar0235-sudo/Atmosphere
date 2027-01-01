@@ -2974,6 +2974,31 @@ mod tests {
     }
 
     #[test]
+    fn admits_rt1_only_as_a_candidate_secondary_source_not_as_mrt() {
+        let mut outputs = [[false; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT];
+        outputs[0] = [true; 4];
+        outputs[1] = [true; 4];
+        assert_eq!(
+            validate_fragment_output_targets(&outputs, false),
+            Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(1)),
+        );
+        assert_eq!(validate_fragment_output_targets_for_shader(&outputs, false), Ok(()));
+
+        outputs[0] = [false; 4];
+        assert_eq!(
+            validate_fragment_output_targets_for_shader(&outputs, false),
+            Err(Gm20bShaderCompileError::MissingPrimaryColorOutputForDualSource),
+        );
+
+        outputs[0] = [true; 4];
+        outputs[2] = [true, false, false, false];
+        assert_eq!(
+            validate_fragment_output_targets_for_shader(&outputs, false),
+            Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(2)),
+        );
+    }
+
+    #[test]
     fn rejects_guest_color_targets_until_guest_image_writeback_is_connected() {
         let mut snapshot = MaxwellRenderStateSnapshot::default();
         assert!(validate_guest_render_target_binding(&snapshot).is_ok());
@@ -3024,6 +3049,44 @@ mod tests {
             validate_guest_blend_state(&snapshot),
             Err(VulkanGraphicsExecutorError::InvalidGuestBlendState),
         ));
+    }
+
+    #[test]
+    fn validates_dual_source_feature_limit_and_shader_output_contract() {
+        let mut blend = GuestColorBlendAttachment::disabled();
+        blend.enabled = true;
+        blend.source_color = vk::BlendFactor::SRC1_COLOR;
+        let mut limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+
+        assert!(matches!(
+            validate_dual_source_blend_request(blend, &limits, true),
+            Err(VulkanGraphicsExecutorError::DualSourceBlendUnsupported),
+        ));
+
+        limits.supports_dual_src_blend = true;
+        limits.max_fragment_dual_src_attachments = 1;
+        assert!(matches!(
+            validate_dual_source_blend_request(blend, &limits, false),
+            Err(VulkanGraphicsExecutorError::MissingDualSourceFragmentOutput),
+        ));
+        assert!(validate_dual_source_blend_request(blend, &limits, true).is_ok());
+
+        blend.source_color = vk::BlendFactor::SRC_ALPHA;
+        assert!(matches!(
+            validate_dual_source_blend_request(blend, &limits, true),
+            Err(VulkanGraphicsExecutorError::UnexpectedSecondaryFragmentOutput),
+        ));
+        assert!(validate_dual_source_blend_request(blend, &limits, false).is_ok());
+    }
+
+    #[test]
+    fn requires_both_enabled_feature_and_nonzero_attachment_limit() {
+        let mut limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        limits.max_fragment_dual_src_attachments = 1;
+        assert!(!limits.with_dual_src_blend_feature(false).supports_dual_src_blend);
+        assert!(limits.with_dual_src_blend_feature(true).supports_dual_src_blend);
+        limits.max_fragment_dual_src_attachments = 0;
+        assert!(!limits.with_dual_src_blend_feature(true).supports_dual_src_blend);
     }
 
     #[test]
