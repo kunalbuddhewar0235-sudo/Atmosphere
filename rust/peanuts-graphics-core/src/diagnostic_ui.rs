@@ -794,11 +794,10 @@ impl DiagnosticUiModel {
         let rows = if let Some(snapshot) = live {
             [
                 ("APPLICATION", snapshot.application_used_bytes,
-                    plan.application_gameplay_bytes, [0.28, 0.62, 0.92, 1.0]),
+                    plan.application_pool_bytes, [0.28, 0.62, 0.92, 1.0]),
                 ("APPLET", snapshot.applet_used_bytes,
                     snapshot.applet_limit_bytes, [0.36, 0.72, 0.52, 1.0]),
-                ("SYSTEM CORE", snapshot.system_core_used_bytes.saturating_add(
-                    0),
+                ("SYSTEM CORE", snapshot.system_core_used_bytes,
                     snapshot.system_core_limit_bytes, [0.86, 0.66, 0.25, 1.0]),
                 ("SYSTEM MOD/ASSET", snapshot.system_mod_asset_used_bytes,
                     snapshot.system_mod_asset_limit_bytes, accent),
