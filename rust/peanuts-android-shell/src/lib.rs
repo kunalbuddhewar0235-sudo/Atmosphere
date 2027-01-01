@@ -1267,15 +1267,12 @@ fn handle_android_input_event(
 }
 
 #[cfg(target_os = "android")]
-fn collect_diagnostic_environment(
-    gpu: &VulkanAndroidDevice,
-    title_active: bool,
-    memory_diagnostic: &GuestGpuMemoryInitDiagnostic,
-) -> DiagnosticEnvironment {
-    let swapchain = gpu.swapchain_info();
-    let stats = gpu.tegra_gpu_memory_manager().map(|manager| manager.stats());
-    let guest_memory_pools = active_title_session_handle()
-        .and_then(|handle| title_memory_pool_snapshot(handle).ok())
+fn collect_active_title_pool_usage() -> (bool, Option<DiagnosticPoolUsage>) {
+    let Some(handle) = active_title_session_handle() else {
+        return (false, None);
+    };
+    let pools = title_memory_pool_snapshot(handle)
+        .ok()
         .map(|(snapshot, plan)| DiagnosticPoolUsage {
             application_used_bytes: snapshot.application_gameplay_used_bytes
                 .saturating_add(snapshot.application_emergency_borrowed_bytes),
@@ -1292,6 +1289,26 @@ fn collect_diagnostic_environment(
             aggregate_used_bytes: snapshot.total_used_bytes,
             aggregate_limit_bytes: snapshot.backing_budget_limit_bytes,
         });
+    (true, pools)
+}
+
+#[cfg(target_os = "android")]
+fn refresh_diagnostic_title_pool_snapshot(ui: &mut DiagnosticUiModel) {
+    let (active, pools) = collect_active_title_pool_usage();
+    let mut environment = ui.environment().clone();
+    environment.guest_title_active = active;
+    environment.guest_memory_pools = pools;
+    ui.update_environment(environment);
+}
+
+#[cfg(target_os = "android")]
+fn collect_diagnostic_environment(
+    gpu: &VulkanAndroidDevice,
+    memory_diagnostic: &GuestGpuMemoryInitDiagnostic,
+) -> DiagnosticEnvironment {
+    let swapchain = gpu.swapchain_info();
+    let stats = gpu.tegra_gpu_memory_manager().map(|manager| manager.stats());
+    let (title_active, guest_memory_pools) = collect_active_title_pool_usage();
     DiagnosticEnvironment {
         vulkan_ready: true,
         swapchain_ready: swapchain.is_some(),
@@ -1422,6 +1439,9 @@ fn dispatch_diagnostic_ui_action(
             if id == "guest-gpu-memory" {
                 run_and_record_gpu_memory_probe(ui, gpu, gpu_initialization_detail);
             } else {
+                if id == "active-title-pools" {
+                    refresh_diagnostic_title_pool_snapshot(ui);
+                }
                 ui.run_test(id);
             }
             InputStatus::Handled
@@ -1594,7 +1614,6 @@ pub fn android_main(app: AndroidApp) {
                                 let graphics_limits = gpu.graphics_device_limits();
                                 diagnostic_ui.update_environment(collect_diagnostic_environment(
                                     &gpu,
-                                    active_title_session_handle().is_some(),
                                     &gpu_memory_diagnostic,
                                 ));
                                 diagnostic_ui.push_log(
@@ -1777,7 +1796,6 @@ pub fn android_main(app: AndroidApp) {
             if let Some(active) = active_vulkan_window.as_ref() {
                 diagnostic_ui.update_environment(collect_diagnostic_environment(
                     &active._gpu,
-                    active_title_session_handle().is_some(),
                     &active.gpu_memory_diagnostic,
                 ));
             }
