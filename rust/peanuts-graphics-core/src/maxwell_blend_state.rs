@@ -1,11 +1,13 @@
-//! B197 per-render-target blend-state decoding for the bounded Vulkan path.
+//! B197 shared and per-render-target blend-state decoding for the bounded Vulkan path.
 //!
 //! This module translates only blend operations and factors whose semantics
 //! are represented directly by Vulkan. Constant blend colors and dual-source
 //! factors remain rejected until their guest state and shader outputs are
 //! captured and translated. Unknown values never silently become defaults.
 
-use crate::maxwell_render_state::{MaxwellRenderStateSnapshot, RawBlendTargetState, RawMethodValue};
+use crate::maxwell_render_state::{
+    MaxwellRenderStateSnapshot, RawBlendTargetState, RawGlobalBlendState, RawMethodValue,
+};
 use ash::vk;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,7 +18,6 @@ pub enum MaxwellBlendStateError {
     InvalidSeparateAlpha(u32),
     InvalidColorWriteMask(u32),
     InvalidBlendStatePerTargetMode(u32),
-    SharedBlendStateModeUnsupported,
     UnsupportedBlendOperation { field: &'static str, raw: u32 },
     UnsupportedBlendFactor { field: &'static str, raw: u32 },
     IllegalBlendFactorUse { field: &'static str, raw: u32 },
@@ -172,26 +173,65 @@ fn decode_color_write_mask(
     Ok(mask)
 }
 
-fn decode_enabled_target(
-    target: &RawBlendTargetState,
+#[derive(Clone, Copy, Debug)]
+struct RawBlendEquation {
+    separate_alpha: RawMethodValue,
+    color_operation: RawMethodValue,
+    color_source_factor: RawMethodValue,
+    color_destination_factor: RawMethodValue,
+    alpha_operation: RawMethodValue,
+    alpha_source_factor: RawMethodValue,
+    alpha_destination_factor: RawMethodValue,
+}
+
+impl From<&RawBlendTargetState> for RawBlendEquation {
+    fn from(target: &RawBlendTargetState) -> Self {
+        Self {
+            separate_alpha: target.separate_alpha,
+            color_operation: target.color_operation,
+            color_source_factor: target.color_source_factor,
+            color_destination_factor: target.color_destination_factor,
+            alpha_operation: target.alpha_operation,
+            alpha_source_factor: target.alpha_source_factor,
+            alpha_destination_factor: target.alpha_destination_factor,
+        }
+    }
+}
+
+impl From<&RawGlobalBlendState> for RawBlendEquation {
+    fn from(global: &RawGlobalBlendState) -> Self {
+        Self {
+            separate_alpha: global.separate_alpha,
+            color_operation: global.color_operation,
+            color_source_factor: global.color_source_factor,
+            color_destination_factor: global.color_destination_factor,
+            alpha_operation: global.alpha_operation,
+            alpha_source_factor: global.alpha_source_factor,
+            alpha_destination_factor: global.alpha_destination_factor,
+        }
+    }
+}
+
+fn decode_enabled_equation(
+    raw: RawBlendEquation,
     write_mask: vk::ColorComponentFlags,
 ) -> Result<GuestColorBlendAttachment, MaxwellBlendStateError> {
-    let separate_alpha = required(target.separate_alpha, "separate_alpha")?;
+    let separate_alpha = required(raw.separate_alpha, "separate_alpha")?;
     if separate_alpha > 1 {
         return Err(MaxwellBlendStateError::InvalidSeparateAlpha(separate_alpha));
     }
 
     let color_operation = decode_operation(
-        required(target.color_operation, "color_operation")?,
+        required(raw.color_operation, "color_operation")?,
         "color_operation",
     )?;
     let source_color = decode_factor(
-        required(target.color_source_factor, "color_source_factor")?,
+        required(raw.color_source_factor, "color_source_factor")?,
         "color_source_factor",
         true,
     )?;
     let destination_color = decode_factor(
-        required(target.color_destination_factor, "color_destination_factor")?,
+        required(raw.color_destination_factor, "color_destination_factor")?,
         "color_destination_factor",
         false,
     )?;
@@ -199,23 +239,22 @@ fn decode_enabled_target(
     let (alpha_operation, source_alpha, destination_alpha) = if separate_alpha == 1 {
         (
             decode_operation(
-                required(target.alpha_operation, "alpha_operation")?,
+                required(raw.alpha_operation, "alpha_operation")?,
                 "alpha_operation",
             )?,
             decode_factor(
-                required(target.alpha_source_factor, "alpha_source_factor")?,
+                required(raw.alpha_source_factor, "alpha_source_factor")?,
                 "alpha_source_factor",
                 true,
             )?,
             decode_factor(
-                required(target.alpha_destination_factor, "alpha_destination_factor")?,
+                required(raw.alpha_destination_factor, "alpha_destination_factor")?,
                 "alpha_destination_factor",
                 false,
             )?,
         )
     } else {
-        // With separate-alpha disabled, B197 uses the color equation/factors
-        // for alpha as well.
+        // With separate-alpha disabled, B197 reuses the color equation/factors.
         (color_operation, source_color, destination_color)
     };
 
@@ -231,13 +270,12 @@ fn decode_enabled_target(
     })
 }
 
-/// Translate the currently supported B197 blending state for RT0.
+/// Translate B197 blending for the live single-attachment RT0 renderer.
 ///
-/// The live renderer has one color attachment. A blend-enabled RT1..RT7 is
-/// rejected rather than silently applying a blend state to the wrong target.
-/// Unwritten enable registers retain the hardware's disabled-state behaviour;
-/// when RT0 blending is enabled, every register needed by its selected mode
-/// must have been captured explicitly.
+/// SET_BLEND(0) supplies the enable bit in both modes. With
+/// SET_BLEND_STATE_PER_TARGET clear, the common 0x133c..0x1358 equation bank
+/// is used. With it set, RT0's 0x1e00..0x1e18 per-target bank is used.
+/// Other enabled render targets remain rejected because MRT is not implemented.
 pub fn decode_guest_blend_attachment(
     snapshot: &MaxwellRenderStateSnapshot,
 ) -> Result<GuestColorBlendAttachment, MaxwellBlendStateError> {
@@ -258,27 +296,19 @@ pub fn decode_guest_blend_attachment(
         }
     }
 
-    let target = &snapshot.blend_targets[0];
-    if target.enable.valid == 0 || target.enable.raw == 0 {
+    let target_zero = &snapshot.blend_targets[0];
+    if target_zero.enable.valid == 0 || target_zero.enable.raw == 0 {
         let mut disabled = GuestColorBlendAttachment::disabled();
         disabled.write_mask = write_mask;
         return Ok(disabled);
     }
 
-    // The global B197 mode bit chooses the independent per-target register
-    // bank at 0x1e00+ versus the shared legacy blend registers at 0x1340+.
-    // Until the shared-register bank is translated, do not interpret it as
-    // per-target state or silently render with unrelated defaults.
-    if snapshot.blend_state_per_target.valid == 0 {
-        return Err(MaxwellBlendStateError::MissingRegister("blend_state_per_target"));
+    let mode = required(snapshot.blend_state_per_target, "blend_state_per_target")?;
+    match mode {
+        0 => decode_enabled_equation(RawBlendEquation::from(&snapshot.global_blend), write_mask),
+        1 => decode_enabled_equation(RawBlendEquation::from(target_zero), write_mask),
+        raw => Err(MaxwellBlendStateError::InvalidBlendStatePerTargetMode(raw)),
     }
-    match snapshot.blend_state_per_target.raw {
-        0 => return Err(MaxwellBlendStateError::SharedBlendStateModeUnsupported),
-        1 => {}
-        raw => return Err(MaxwellBlendStateError::InvalidBlendStatePerTargetMode(raw)),
-    }
-
-    decode_enabled_target(target, write_mask)
 }
 
 pub fn abi_self_check() -> bool {
@@ -409,18 +439,63 @@ mod tests {
     }
 
     #[test]
-    fn rejects_shared_blend_register_mode_until_global_bank_is_decoded() {
-        let mut snapshot = rgba8_blending_snapshot();
+    fn translates_shared_global_blend_equations_and_factors() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.blend_targets[0].enable = value(1);
         snapshot.blend_state_per_target = value(0);
-        assert_eq!(
-            decode_guest_blend_attachment(&snapshot),
-            Err(MaxwellBlendStateError::SharedBlendStateModeUnsupported),
-        );
+        snapshot.global_blend = RawGlobalBlendState {
+            separate_alpha: value(1),
+            color_operation: value(0x800a),
+            color_source_factor: value(0x4302),
+            color_destination_factor: value(0x4303),
+            alpha_operation: value(0x8008),
+            alpha_source_factor: value(0x4001),
+            alpha_destination_factor: value(0x4000),
+        };
 
-        snapshot.blend_state_per_target.valid = 0;
+        let state = decode_guest_blend_attachment(&snapshot)
+            .expect("shared/global B197 blend bank");
+        assert!(state.enabled);
+        assert_eq!(state.color_operation, vk::BlendOp::SUBTRACT);
+        assert_eq!(state.source_color, vk::BlendFactor::SRC_ALPHA);
+        assert_eq!(state.destination_color, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        assert_eq!(state.alpha_operation, vk::BlendOp::MAX);
+        assert_eq!(state.source_alpha, vk::BlendFactor::ONE);
+        assert_eq!(state.destination_alpha, vk::BlendFactor::ZERO);
+    }
+
+    #[test]
+    fn shared_mode_reuses_color_equation_when_global_separate_alpha_is_disabled() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.blend_targets[0].enable = value(1);
+        snapshot.blend_state_per_target = value(0);
+        snapshot.global_blend = RawGlobalBlendState {
+            separate_alpha: value(0),
+            color_operation: value(0x8006),
+            color_source_factor: value(0x4302),
+            color_destination_factor: value(0x4303),
+            ..RawGlobalBlendState::default()
+        };
+        let state = decode_guest_blend_attachment(&snapshot)
+            .expect("shared color/alpha blend equation");
+        assert_eq!(state.alpha_operation, state.color_operation);
+        assert_eq!(state.source_alpha, state.source_color);
+        assert_eq!(state.destination_alpha, state.destination_color);
+    }
+
+    #[test]
+    fn shared_mode_requires_captured_mode_and_selected_global_registers() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.blend_targets[0].enable = value(1);
         assert_eq!(
             decode_guest_blend_attachment(&snapshot),
             Err(MaxwellBlendStateError::MissingRegister("blend_state_per_target")),
+        );
+
+        snapshot.blend_state_per_target = value(0);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::MissingRegister("separate_alpha")),
         );
 
         snapshot.blend_state_per_target = value(2);
