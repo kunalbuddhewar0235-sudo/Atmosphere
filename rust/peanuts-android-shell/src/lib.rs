@@ -1815,11 +1815,11 @@ impl LauncherState {
     }
 
     fn overlay_rects(&self, width: u32, height: u32) -> Vec<VulkanOverlayRect> {
-        let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else {
         #[cfg(feature = "graphics-diagnostics")]
         if self.diagnostics_open {
             return self.diagnostics_overlay_rects(width, height);
         }
+        let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else {
             return Vec::new();
         };
         let frame = [0.018, 0.028, 0.050, 1.0];
