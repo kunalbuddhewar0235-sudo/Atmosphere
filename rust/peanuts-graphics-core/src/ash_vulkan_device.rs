@@ -3053,9 +3053,6 @@ mod android {
                         target.record_pitch_upload(&device, command_buffer);
                     }
                     let target_begin = vk::RenderPassBeginInfo::default()
-                        color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
-                    }];
-                    let target_begin = vk::RenderPassBeginInfo::default()
                         .render_pass(target.render_pass())
                         .framebuffer(target.framebuffer())
                         .render_area(vk::Rect2D {
