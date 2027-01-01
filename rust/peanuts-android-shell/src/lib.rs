@@ -26,7 +26,8 @@ use peanuts_graphics_core::android_title_session::{
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{
-    SwapchainPresentStatus, VulkanAndroidDevice, VulkanGuestTextureResource, VulkanOverlayRect,
+    SwapchainPresentStatus, VulkanAndroidDevice, VulkanGuestColorTarget,
+    VulkanGuestTextureResource, VulkanOverlayRect,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
@@ -661,6 +662,81 @@ fn native_bindings_for_batch(
 }
 
 #[cfg(target_os = "android")]
+fn prepare_guest_color_target_for_batch(
+    active: &mut ActiveVulkanWindow,
+    batch: &StagedGraphicsDrawBatch,
+    manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+) -> Result<Option<GpuAllocationIdentity>, String> {
+    if batch.draws.is_empty() {
+        active.guest_color_target = None;
+        return Ok(None);
+    }
+    let mut selected = None;
+    let mut saw_unconfigured = false;
+    for draw in &batch.draws {
+        let targets = peanuts_graphics_core::maxwell_render_target_state::decode_enabled_color_targets(
+            &draw.render_state_snapshot,
+        ).map_err(|error| format!("B197 render-target descriptor rejected: {error:?}"))?;
+        if targets.iter().skip(1).any(Option::is_some) {
+            return Err("guest draw batch uses unsupported MRT color targets".to_owned());
+        }
+        match targets[0] {
+            Some(descriptor) => {
+                if saw_unconfigured || selected.is_some_and(|prior| prior != descriptor) {
+                    return Err("guest draw batch changes B197 color-target state between draws".to_owned());
+                }
+                selected = Some(descriptor);
+            }
+            None => {
+                if selected.is_some() {
+                    return Err("guest draw batch mixes configured and unconfigured color targets".to_owned());
+                }
+                saw_unconfigured = true;
+            }
+        }
+    }
+
+    let Some(descriptor) = selected else {
+        active.guest_color_target = None;
+        return Ok(None);
+    };
+    let byte_len = descriptor.pitch_writeback_byte_len()
+        .map_err(|error| format!("B197 target layout is not executable: {error:?}"))?;
+    let resolved = manager.resolve_native_gpu_address(
+        descriptor.gpu_address,
+        byte_len,
+        ResourceAccess::WriteOnly,
+    ).map_err(|error| format!("B197 target guest range is not a native writable allocation: {error:?}"))?;
+    let end = resolved.allocation_offset.checked_add(byte_len)
+        .ok_or_else(|| "B197 target allocation range overflow".to_owned())?;
+    if resolved.requested_bytes != byte_len
+        || resolved.contiguous_bytes < byte_len
+        || end > resolved.allocation.byte_len
+    {
+        return Err("B197 target guest range exceeds its exact writable allocation".to_owned());
+    }
+
+    let already_bound = active.guest_color_target.as_ref().is_some_and(|target| {
+        target.descriptor() == descriptor
+            && target.allocation() == resolved.allocation
+            && target.allocation_offset() == resolved.allocation_offset
+            && target.writeback_byte_len() == byte_len
+    });
+    if !already_bound {
+        let target = active._gpu.create_guest_color_target(manager, descriptor)
+            .map_err(|error| format!("B197 guest color-target Vulkan allocation failed: {error:?}"))?;
+        if target.allocation() != resolved.allocation
+            || target.allocation_offset() != resolved.allocation_offset
+            || target.writeback_byte_len() != byte_len
+        {
+            return Err("created guest color target did not retain the resolved allocation range".to_owned());
+        }
+        active.guest_color_target = Some(target);
+    }
+    Ok(Some(resolved.allocation))
+}
+
+#[cfg(target_os = "android")]
 fn prepare_native_gpu_submission(
     active: &mut ActiveVulkanWindow,
     batch: &StagedGraphicsDrawBatch,
@@ -695,13 +771,30 @@ fn prepare_native_gpu_submission(
     if bindings.is_empty() {
         return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
     }
+    let guest_target_allocation = prepare_guest_color_target_for_batch(
+        active, batch, manager,
+    )?;
+    if let Some(target) = guest_target_allocation {
+        if bindings.iter().any(|binding| binding.allocation.resource_id == target.resource_id) {
+            return Err("guest color target aliases a vertex/index/constant-buffer read resource".to_owned());
+        }
+    }
     if active.pending_gpu_memory_submission_serial.is_none() {
         let mut resource_ids = Vec::new();
-        resource_ids.try_reserve_exact(bindings.len())
+        resource_ids.try_reserve_exact(bindings.len().saturating_add(usize::from(guest_target_allocation.is_some())))
             .map_err(|_| "GPU resource-ID list allocation failed".to_owned())?;
         resource_ids.extend(bindings.iter().map(|binding| binding.allocation.resource_id));
+        if let Some(target) = guest_target_allocation {
+            resource_ids.push(target.resource_id);
+        }
         resource_ids.sort_unstable();
         resource_ids.dedup();
+        let mut gpu_write_resource_ids = Vec::new();
+        if let Some(target) = guest_target_allocation {
+            gpu_write_resource_ids.try_reserve_exact(1)
+                .map_err(|_| "GPU write resource-ID metadata allocation failed".to_owned())?;
+            gpu_write_resource_ids.push(target.resource_id);
+        }
         let serial = active.next_gpu_memory_submission_serial;
         if serial == 0 {
             return Err("native GPU submission serial space exhausted".to_owned());
@@ -715,7 +808,7 @@ fn prepare_native_gpu_submission(
             command_count,
             resource_ids,
         };
-        manager.prepare_submission(&submission, &[])
+        manager.prepare_submission(&submission, &gpu_write_resource_ids)
             .map_err(|error| format!("native GPU resource pin/flush preparation failed: {error:?}"))?;
         active.pending_gpu_memory_submission_serial = Some(serial);
         active.pending_gpu_memory_session_handle = Some(session_handle);
@@ -1202,6 +1295,7 @@ struct ActiveVulkanWindow {
     graphics_executor: Option<VulkanGraphicsDrawExecutor>,
     bringup_batch: Option<StagedGraphicsDrawBatch>,
     guest_buffer_upload_cache: GuestGpuUploadCache,
+    guest_color_target: Option<VulkanGuestColorTarget>,
     next_gpu_memory_submission_serial: u64,
     pending_gpu_memory_submission_serial: Option<u64>,
     pending_gpu_memory_session_handle: Option<u64>,
@@ -2172,6 +2266,7 @@ pub fn android_main(app: AndroidApp) {
                                     graphics_executor,
                                     bringup_batch,
                                     guest_buffer_upload_cache: GuestGpuUploadCache::default(),
+                                    guest_color_target: None,
                                     next_gpu_memory_submission_serial: 1,
                                     pending_gpu_memory_submission_serial: None,
                                     pending_gpu_memory_session_handle: None,
