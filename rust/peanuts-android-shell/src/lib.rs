@@ -1186,19 +1186,16 @@ fn collect_diagnostic_environment(
 
 #[cfg(target_os = "android")]
 fn export_diagnostic_logs(app: &AndroidApp, ui: &mut DiagnosticUiModel) {
-    let Some(directory) = app.external_data_path().or_else(|| app.internal_data_path()) else {
-        ui.export_failed("ANDROID APP DATA DIRECTORY UNAVAILABLE");
-        return;
-    };
-    if let Err(error) = std::fs::create_dir_all(&directory) {
-        ui.export_failed(&format!("CREATE DIRECTORY: {error}"));
-        return;
-    }
-    let path = directory.join("peanuts-diagnostics.txt");
     let report = ui.export_text();
-    if let Err(error) = std::fs::write(&path, report.as_bytes()) {
-        ui.export_failed(&format!("PRIVATE BACKUP WRITE: {error}"));
-        return;
+    // Keep an app-private backup when possible, but never make user access
+    // depend on Android/data being browsable by the device's file manager.
+    if let Some(directory) = app.external_data_path().or_else(|| app.internal_data_path()) {
+        if std::fs::create_dir_all(&directory).is_ok() {
+            let path = directory.join("peanuts-diagnostics.txt");
+            if let Err(error) = std::fs::write(&path, report.as_bytes()) {
+                eprintln!("Peanuts diagnostics private backup unavailable: {error}");
+            }
+        }
     }
     match start_local_diagnostic_download(report) {
         Ok(url) => {
