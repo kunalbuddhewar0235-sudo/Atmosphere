@@ -635,9 +635,9 @@ impl DiagnosticUiModel {
         }
         pools.restore_applet_gameplay_limit();
 
-        pools.set_backing_budget_limit(64 * 1024)
-            .map_err(|_| ())
-            .ok();
+        if pools.set_backing_budget_limit(64 * 1024).is_err() {
+            return (DiagnosticTestState::Failed, "AGGREGATE TEST BUDGET COULD NOT BE APPLIED");
+        }
         let aggregate_application = match pools.reserve_application_page(32 * 1024) {
             Ok(lease) => lease,
             Err(_) => return (DiagnosticTestState::Failed, "AGGREGATE APPLICATION RESERVATION FAILED"),
