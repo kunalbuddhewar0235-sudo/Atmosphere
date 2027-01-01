@@ -73,6 +73,8 @@ use std::{
     sync::mpsc::{self, Sender},
     thread,
 };
+#[cfg(target_os = "android")]
+use zeroize::Zeroizing;
 use std::time::{Duration, Instant};
 use peanuts_graphics_core::guest_memory_budget::{
     calculate_guest_memory_budget, split_guest_memory_backing_budget,
@@ -1450,7 +1452,7 @@ struct TitleLaunchResult {
 }
 
 #[cfg(target_os = "android")]
-fn read_title_key_file(path: &Path, maximum_bytes: usize) -> Result<Vec<u8>, String> {
+fn read_title_key_file(path: &Path, maximum_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     let file = File::open(path)
         .map_err(|error| format!("OPEN KEY FILE {}: {error}", path.display()))?;
     let metadata = file.metadata()
@@ -1463,7 +1465,7 @@ fn read_title_key_file(path: &Path, maximum_bytes: usize) -> Result<Vec<u8>, Str
     }
     let expected = usize::try_from(metadata.len())
         .map_err(|_| format!("KEY FILE TOO LARGE FOR HOST: {}", path.display()))?;
-    let mut bytes = Vec::new();
+    let mut bytes = Zeroizing::new(Vec::new());
     bytes.try_reserve_exact(expected)
         .map_err(|_| format!("KEY FILE BUFFER ALLOCATION FAILED: {}", path.display()))?;
     file.take(maximum_bytes as u64 + 1)
