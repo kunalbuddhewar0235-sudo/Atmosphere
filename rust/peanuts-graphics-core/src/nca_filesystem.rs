@@ -723,6 +723,41 @@ pub fn read_authenticated_nca_romfs_file(
     }
 }
 
+/// Resolve a path's entry type only after production Sign1 and the complete
+/// six-level IVFC tree are verified. This is used by the package overlay resolver
+/// to detect update files that shadow lower-priority base directories.
+pub fn read_authenticated_nca_romfs_entry_type(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+) -> Result<crate::romfs::RomFsEntryType, NcaFilesystemOpenError> {
+    match title_keys_contents {
+        Some(title_keys) => with_authenticated_nca_romfs_with_title_keys(
+            entry,
+            prod_keys_contents,
+            title_keys,
+            filesystem_index,
+            |verified, _, _| {
+                let archive = crate::romfs::RomFsArchive::parse(verified)
+                    .map_err(NcaFilesystemOpenError::RomFs)?;
+                archive.entry_type(path).map_err(NcaFilesystemOpenError::RomFs)
+            },
+        )?,
+        None => with_authenticated_nca_romfs(
+            entry,
+            prod_keys_contents,
+            filesystem_index,
+            |verified, _, _| {
+                let archive = crate::romfs::RomFsArchive::parse(verified)
+                    .map_err(NcaFilesystemOpenError::RomFs)?;
+                archive.entry_type(path).map_err(NcaFilesystemOpenError::RomFs)
+            },
+        )?,
+    }
+}
+
 /// Reads direct children from a CNMT-hash-matched, production-Sign1
 /// authenticated NCA RomFS. The complete section IVFC tree is verified before
 /// any directory metadata is exposed. Entries are returned in name order.
