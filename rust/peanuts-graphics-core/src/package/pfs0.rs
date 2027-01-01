@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use super::{bounded_vec, read_u32_le, read_u64_le, safe_entry_name, try_clone_string, EntryNameError, ReadAt, SourceReadError};
+use crate::guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation};
 
 pub const HEADER_SIZE: u64 = 0x10;
 pub const ENTRY_SIZE: u64 = 0x18;
@@ -34,6 +35,7 @@ pub enum Pfs0Error {
     FileTooLarge,
     FileReadFailed,
     AllocationFailure,
+    MemoryPool(GuestMemoryPoolError),
     InvalidChunkSize,
     VisitorRejected,
 }
@@ -52,10 +54,28 @@ pub struct Pfs0Archive<'a> {
     entries: Vec<Pfs0Entry>,
     data_region_offset: u64,
     data_region_size: u64,
+    _memory_reservation: Option<PoolReservation>,
 }
 
 impl<'a> Pfs0Archive<'a> {
     pub fn parse(source: &'a dyn ReadAt) -> Result<Self, Pfs0Error> {
+        Self::parse_inner(source, None)
+    }
+
+    /// Parse a package while charging the entry table, string table, retained
+    /// entry names, duplicate-name set, and range-validation workspace to the
+    /// live System pool. The lease follows the parsed archive's lifetime.
+    pub fn parse_with_memory_pools(
+        source: &'a dyn ReadAt,
+        memory_pools: &GuestMemoryPools,
+    ) -> Result<Self, Pfs0Error> {
+        Self::parse_inner(source, Some(memory_pools))
+    }
+
+    fn parse_inner(
+        source: &'a dyn ReadAt,
+        memory_pools: Option<&GuestMemoryPools>,
+    ) -> Result<Self, Pfs0Error> {
         if !source.is_stable() {
             return Err(Pfs0Error::SourceChanged);
         }
@@ -116,6 +136,42 @@ impl<'a> Pfs0Archive<'a> {
         }
 
         let count = entry_count as usize;
+        let memory_reservation = match memory_pools {
+            Some(pools) => {
+                let count_bytes = u64::from(entry_count);
+                let retained_entry_bytes = count_bytes
+                    .checked_mul(core::mem::size_of::<Pfs0Entry>() as u64)
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                let range_workspace_bytes = count_bytes
+                    .checked_mul(core::mem::size_of::<(u64, u64)>() as u64)
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                // One cloned String lives in the duplicate-name HashSet. The
+                // extra 64 bytes per entry conservatively cover its hash-table
+                // bucket/control metadata and spare capacity.
+                let duplicate_name_bytes = count_bytes
+                    .checked_mul((core::mem::size_of::<String>() as u64) + 64)
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                // The raw string table plus the retained entry names and the
+                // temporary duplicate-name copies can each be as large as the
+                // complete bounded input string table.
+                let string_storage_bytes = u64::from(string_table_size)
+                    .checked_mul(3)
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                let reserve_bytes = entry_table_size
+                    .checked_add(retained_entry_bytes)
+                    .and_then(|value| value.checked_add(range_workspace_bytes))
+                    .and_then(|value| value.checked_add(duplicate_name_bytes))
+                    .and_then(|value| value.checked_add(string_storage_bytes))
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                if reserve_bytes == 0 {
+                    None
+                } else {
+                    Some(pools.reserve_system_temporary(reserve_bytes)
+                        .map_err(Pfs0Error::MemoryPool)?)
+                }
+            }
+            None => None,
+        };
         let mut entries = Vec::new();
         entries.try_reserve_exact(count).map_err(|_| Pfs0Error::AllocationFailure)?;
         let mut names = HashSet::new();
@@ -182,6 +238,7 @@ impl<'a> Pfs0Archive<'a> {
             entries,
             data_region_offset,
             data_region_size,
+            _memory_reservation: memory_reservation,
         })
     }
 
@@ -382,6 +439,41 @@ mod tests {
         archive.extend_from_slice(&strings);
         archive.extend_from_slice(&data);
         archive
+    }
+
+    #[test]
+    fn pool_aware_parse_charges_metadata_until_archive_drop() {
+        let bytes = make_archive(&[("first.nca", b"one"), ("second.nca", b"two-two")]);
+        let source = SliceSource::new(&bytes);
+        let plan = crate::guest_memory_pools::GuestMemoryPoolPlan::calculate(
+            256 * 1024 * 1024,
+            crate::guest_memory_pools::APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let before = pools.snapshot().system_core_used_bytes;
+        let archive = Pfs0Archive::parse_with_memory_pools(&source, &pools).unwrap();
+        let reserved = pools.snapshot().system_core_used_bytes - before;
+        assert!(reserved > 0);
+        assert_eq!(archive.entries().len(), 2);
+        drop(archive);
+        assert_eq!(pools.snapshot().system_core_used_bytes, before);
+    }
+
+    #[test]
+    fn pool_exhaustion_rejects_pfs0_metadata_before_materialization() {
+        let bytes = make_archive(&[("first.nca", b"one")]);
+        let source = SliceSource::new(&bytes);
+        let plan = crate::guest_memory_pools::GuestMemoryPoolPlan::calculate(
+            256 * 1024 * 1024,
+            crate::guest_memory_pools::APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let system_limit = pools.snapshot().system_core_limit_bytes;
+        let _occupied = pools.reserve_system_temporary(system_limit).unwrap();
+        assert!(matches!(
+            Pfs0Archive::parse_with_memory_pools(&source, &pools),
+            Err(Pfs0Error::MemoryPool(GuestMemoryPoolError::PoolExhausted))
+        ));
     }
 
     #[test]
