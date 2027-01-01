@@ -1430,6 +1430,7 @@ fn dispatch_diagnostic_ui_action(
         DiagnosticUiAction::None => InputStatus::Unhandled,
         DiagnosticUiAction::RunAllTests => {
             ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ALL ON-DEVICE DIAGNOSTICS");
+            refresh_diagnostic_title_pool_snapshot(ui);
             ui.run_all_tests();
             run_and_record_gpu_memory_probe(ui, gpu, gpu_initialization_detail);
             InputStatus::Handled
