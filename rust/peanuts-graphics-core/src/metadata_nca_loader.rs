@@ -10,7 +10,9 @@ use crate::guest_memory_pools::GuestMemoryPools;
 use crate::nca_main_header::NcaMainHeaderMetadataFfi;
 
 use crate::{
-    cnmt_catalog::is_canonical_nca_entry_name,
+    cnmt_catalog::{
+        is_canonical_metadata_nca_entry_name, is_canonical_nca_entry_name,
+    },
     cnmt_title_loader::{
         load_verified_cnmt_from_nca_pfs0_auto,
         load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools,
@@ -99,6 +101,13 @@ fn has_nca_extension(name: &str) -> bool {
     bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".nca")
 }
 
+/// Metadata discovery accepts ordinary canonical NCA names as well as the
+/// standard content-ID `.cnmt.nca` filename. The decrypted header still
+/// determines whether an entry is actually a Meta NCA.
+fn is_metadata_nca_discovery_candidate_name(name: &str) -> bool {
+    is_canonical_nca_entry_name(name) || is_canonical_metadata_nca_entry_name(name)
+}
+
 fn nca_content_type_label(content_type: u8) -> &'static str {
     match content_type {
         0 => "Program",
@@ -159,8 +168,10 @@ impl MetadataNcaDiscoveryError {
 
 /// Discover and authenticate the unique metadata NCA in an NSP/PFS0 package.
 ///
-/// Only canonical lower-case content-ID NCA names are examined. The content
-/// type byte is used to avoid RSA work on ordinary Program/Control/Data NCAs,
+/// Only canonical lower-case content-ID `.nca` and `.cnmt.nca` names are
+/// examined. The filename selects discovery candidates; the decrypted content
+/// type byte must still identify a Meta NCA before authentication is attempted.
+/// The content type byte is used to avoid RSA work on ordinary NCAs,
 /// but a Meta candidate is returned only after production header Sign1,
 /// section HTree integrity, a unique CNMT filename, CNMT digest verification,
 /// and CNMT structural parsing all pass.
@@ -224,7 +235,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
         if has_nca_name {
             nca_named_entry_count += 1;
         }
-        if !is_canonical_nca_entry_name(&entry.name) {
+        if !is_metadata_nca_discovery_candidate_name(&entry.name) {
             if has_nca_name {
                 noncanonical_nca_name_count += 1;
             }
@@ -359,7 +370,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
         if has_nca_name {
             nca_named_entry_count += 1;
         }
-        if !is_canonical_nca_entry_name(&entry.name) {
+        if !is_metadata_nca_discovery_candidate_name(&entry.name) {
             if has_nca_name {
                 noncanonical_nca_name_count += 1;
             }
@@ -533,6 +544,58 @@ mod tests {
                 candidate_headers,
             }) => {
                 assert_eq!(package_entry_count, 2);
+                assert_eq!(nca_named_entry_count, 1);
+                assert_eq!(noncanonical_nca_name_count, 1);
+                assert_eq!(candidates_scanned, 0);
+                assert!(first_header_error.is_none());
+                assert!(candidate_headers.is_empty());
+            }
+            other => panic!("unexpected discovery result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scans_canonical_cnmt_nca_filename_before_header_authentication() {
+        let bytes = make_pfs0(&[(
+            "00112233445566778899aabbccddeeff.cnmt.nca",
+            b"not an NCA image",
+        )]);
+        let source = SliceSource::new(&bytes);
+        match discover_verified_cnmt_from_pfs0_package(&source, b"", None, 0) {
+            Err(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
+                package_entry_count,
+                nca_named_entry_count,
+                noncanonical_nca_name_count,
+                candidates_scanned,
+                first_header_error: Some(_),
+                candidate_headers,
+            }) => {
+                assert_eq!(package_entry_count, 1);
+                assert_eq!(nca_named_entry_count, 1);
+                assert_eq!(noncanonical_nca_name_count, 0);
+                assert_eq!(candidates_scanned, 1);
+                assert!(candidate_headers.is_empty());
+            }
+            other => panic!("unexpected discovery result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_uppercase_meta_nca_suffix_as_noncanonical() {
+        let bytes = make_pfs0(&[(
+            "00112233445566778899aabbccddeeff.CNMT.NCA",
+            b"not an NCA image",
+        )]);
+        let source = SliceSource::new(&bytes);
+        match discover_verified_cnmt_from_pfs0_package(&source, b"", None, 0) {
+            Err(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
+                nca_named_entry_count,
+                noncanonical_nca_name_count,
+                candidates_scanned,
+                first_header_error,
+                candidate_headers,
+                ..
+            }) => {
                 assert_eq!(nca_named_entry_count, 1);
                 assert_eq!(noncanonical_nca_name_count, 1);
                 assert_eq!(candidates_scanned, 0);
