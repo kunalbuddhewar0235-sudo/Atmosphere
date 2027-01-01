@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub const MAX_FSP_PATH_BYTES: usize = 0x300;
 pub const MAX_FSP_READ_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_FSP_OPEN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const HORIZON_DIRECTORY_ENTRY_SIZE: usize = 0x310;
 pub const HORIZON_DIRECTORY_ENTRY_NAME_SIZE: usize = 0x301;
 
