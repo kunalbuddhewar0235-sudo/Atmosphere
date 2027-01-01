@@ -1246,13 +1246,17 @@ mod tests {
                 0,
                 |_, _, _| (),
             ),
-            Err(NcaFilesystemOpenError::FileSystemHeader(
-                NcaFsHeaderError::IntegrityVerificationFailed {
+            Err(NcaFilesystemOpenError::SectionIntegrityFailure {
+                cause: NcaFsHeaderError::IntegrityVerificationFailed {
                     error_code: 19,
                     error_name: "MASTER_HASH_MISMATCH",
                     ..
-                }
-            ))
+                },
+                filesystem_index: 0,
+                has_rights_id: true,
+                key_source: "title.keys",
+                ..
+            })
         ));
     }
 
