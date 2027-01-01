@@ -218,9 +218,11 @@ fn refresh_gpu_memory_budget_diagnostic(
                 next.detail,
             );
         }
-    } else if previous.detail.contains("GPU MEMORY MANAGER INITIALIZATION FAILED") {
+    } else if previous.detail.contains("GPU MEMORY MANAGER INITIALIZATION FAILED")
+        || previous.detail.contains("GPU MEMORY MANAGER RETRY FAILED")
+    {
         next.detail = format!(
-            "{}; manager remains unavailable after its previous initialization failure: {}",
+            "{}; native Vulkan manager remains unavailable; last initialization state: {}",
             next.detail,
             previous.detail,
         );
@@ -1878,9 +1880,11 @@ pub fn android_main(app: AndroidApp) {
                 current.manager_ready = manager_stats.is_some();
                 if let Some(stats) = manager_stats {
                     current.requested_budget_bytes = stats.total_budget_bytes;
+                    let current_sample_detail =
+                        guest_gpu_budget_diagnostic_from_sample(memory_sample).detail;
                     current.detail = format!(
-                        "{}; active manager budget={} MiB; live={} MiB; allocatable={} MiB",
-                        current.detail,
+                        "{}; native Vulkan-backed manager active; budget={} MiB; live={} MiB; allocatable={} MiB",
+                        current_sample_detail,
                         stats.total_budget_bytes / (1024 * 1024),
                         stats.used_bytes / (1024 * 1024),
                         stats.budget_bytes / (1024 * 1024),
