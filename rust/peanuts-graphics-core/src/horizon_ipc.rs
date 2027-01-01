@@ -103,6 +103,8 @@ const POINTER_BUFFER_SIZE: u32 = 0x8000;
 
 const RESULT_SUCCESS: u64 = 0;
 const RESULT_NOT_SUPPORTED: u64 = GuestSyncSvcResult::InvalidState as u64;
+// AOC uses the AM module's ApplicationRecordNotFound error (0x4A80).
+const RESULT_APPLICATION_RECORD_NOT_FOUND: u64 = 0x0000_4a80;
 
 // Atmosphere/Nintendo SM module is 0x15. Result descriptors are encoded in
 // the upper bits exactly like the service-manager result definitions.
@@ -5934,6 +5936,9 @@ impl GuestIpcRuntime {
         {
             return Err(HorizonIpcError::UnsupportedMessage);
         }
+        if needs_pid && !request.process_id.is_some_and(|pid| process.owns_address_space(pid)) {
+            return Err(HorizonIpcError::InvalidHandle);
+        }
         let (requested_application_id, offset, maximum) = match command_id {
             0 | 2 | 4 | 5 => {
                 if payload.len() != 8 || request.receive_count != 0 {
@@ -5982,17 +5987,20 @@ impl GuestIpcRuntime {
                 *body_len = 4;
             }
             1 | 3 => {
+                if offset > self.aoc_add_on_content_indices.len() {
+                    *result = RESULT_APPLICATION_RECORD_NOT_FOUND;
+                    return Ok(());
+                }
                 let output = request.receive_buffers[0];
                 let size = usize::try_from(output.size).map_err(|_| HorizonIpcError::InvalidMessage)?;
                 if size > crate::fsp_srv::MAX_FSP_READ_BYTES || size % 4 != 0 {
                     return Err(HorizonIpcError::InvalidPointer);
                 }
                 let capacity = size / 4;
-                let count = if offset >= self.aoc_add_on_content_indices.len() {
-                    0
-                } else {
-                    maximum.min(capacity).min(self.aoc_add_on_content_indices.len() - offset)
-                };
+                // offset == len is a successful empty list; only offset > len
+                // returns ApplicationRecordNotFound above.
+                let count = maximum.min(capacity)
+                    .min(self.aoc_add_on_content_indices.len() - offset);
                 let byte_len = count.checked_mul(4).ok_or(HorizonIpcError::InvalidMessage)?;
                 if byte_len != 0 {
                     if output.address == 0 {
@@ -6018,7 +6026,7 @@ impl GuestIpcRuntime {
             6 | 7 => {
                 let index = u32::try_from(offset).map_err(|_| HorizonIpcError::InvalidMessage)?;
                 if !self.aoc_add_on_content_indices.contains(&index) {
-                    *result = RESULT_NOT_SUPPORTED;
+                    *result = RESULT_APPLICATION_RECORD_NOT_FOUND;
                 }
             }
             8 | 10 => {
@@ -14788,13 +14796,13 @@ mod fsp_ipc_tests {
 
     #[test]
     fn aoc_u_counts_and_lists_selected_add_on_indices() {
-        let application_id = 0x0100_0000_0000_1000u64;
+        let application_id = 0x0100_0000_0000_0000u64;
         let mut ipc = GuestIpcRuntime::new();
         let mut backend = FspMemoryBackend::new();
         backend.insert_file("dlc.bin", Arc::<[u8]>::from(&b"dlc"[..])).unwrap();
         let backend: Arc<dyn FspReadOnlyBackend> = Arc::new(backend);
         ipc.mount_add_on_content_filesystems(application_id, vec![2, 1],
-            vec![(application_id + 1, backend)]).unwrap();
+            vec![(application_id + 0x1001, backend)]).unwrap();
         let mut process = process_with_memory();
         let mut sync_runtime = GuestSyncRuntime::new();
         let mut req = empty_request();
@@ -14826,10 +14834,51 @@ mod fsp_ipc_tests {
         assert_eq!(read_u32(&list, 0), Some(1));
         assert_eq!(read_u32(&list, 4), Some(2));
 
+        // The exact end offset is a successful empty list.
+        write_u32(&mut payload, 0, 2);
+        result = RESULT_SUCCESS;
+        ipc.dispatch_aoc_cmif(&mut process, &list_req, &mut sync_runtime, 3, &payload,
+            &mut body, &mut body_len, &mut handle, &mut result).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(read_u32(&body, 0), Some(0));
+
+        // An offset beyond the end is a distinct AOC error.
+        write_u32(&mut payload, 0, 3);
+        result = RESULT_SUCCESS;
+        ipc.dispatch_aoc_cmif(&mut process, &list_req, &mut sync_runtime, 3, &payload,
+            &mut body, &mut body_len, &mut handle, &mut result).unwrap();
+        assert_eq!(result, RESULT_APPLICATION_RECORD_NOT_FOUND);
+
+        // PID-bearing calls must address this process, not another process.
+        let mut wrong_pid = req;
+        wrong_pid.process_id = Some(0x5678);
+        assert_eq!(
+            ipc.dispatch_aoc_cmif(
+                &mut process, &wrong_pid, &mut sync_runtime, 2, &application_id.to_le_bytes(),
+                &mut body, &mut body_len, &mut handle, &mut result,
+            ),
+            Err(HorizonIpcError::InvalidHandle),
+        );
+
+        // Prepare succeeds for a selected index and returns the exact AOC
+        // record-not-found result for an absent one.
+        let mut prepare_payload = [0u8; 12];
+        write_u32(&mut prepare_payload, 0, 1);
+        write_u64(&mut prepare_payload, 4, application_id);
+        result = RESULT_SUCCESS;
+        ipc.dispatch_aoc_cmif(&mut process, &req, &mut sync_runtime, 7, &prepare_payload,
+            &mut body, &mut body_len, &mut handle, &mut result).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        write_u32(&mut prepare_payload, 0, 9);
+        result = RESULT_SUCCESS;
+        ipc.dispatch_aoc_cmif(&mut process, &req, &mut sync_runtime, 7, &prepare_payload,
+            &mut body, &mut body_len, &mut handle, &mut result).unwrap();
+        assert_eq!(result, RESULT_APPLICATION_RECORD_NOT_FOUND);
+
         result = RESULT_SUCCESS;
         ipc.dispatch_aoc_cmif(&mut process, &req, &mut sync_runtime, 5, &application_id.to_le_bytes(),
             &mut body, &mut body_len, &mut handle, &mut result).unwrap();
-        assert_eq!(read_u64(&body, 0), Some(application_id));
+        assert_eq!(read_u64(&body, 0), Some(application_id + 0x1000));
 
         let event_req = empty_request();
         let mut first_handle = None;
@@ -14868,8 +14917,8 @@ mod fsp_ipc_tests {
 
     #[test]
     fn fsp_proxy_opens_add_on_data_filesystem_by_program_id() {
-        let application_id = 0x0100_0000_0000_1000u64;
-        let dlc_title_id = application_id + 1;
+        let application_id = 0x0100_0000_0000_0000u64;
+        let dlc_title_id = application_id + 0x1001;
         let mut backend = FspMemoryBackend::new();
         backend.insert_file("dlc.bin", Arc::<[u8]>::from(&b"dlc"[..])).unwrap();
         let backend: Arc<dyn FspReadOnlyBackend> = Arc::new(backend);
