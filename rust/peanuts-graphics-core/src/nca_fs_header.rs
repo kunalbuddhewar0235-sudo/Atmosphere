@@ -1,8 +1,8 @@
-//! Safe parsing of NCA filesystem headers and verified PFS0 data views.
+//! Safe parsing of NCA filesystem headers and verified PartitionFS/RomFS data views.
 //!
-//! This module deliberately exposes only the contiguous, two-layer
-//! HierarchicalSha256Hash PFS0 path. Sparse, compression, patch, extended-CTR,
-//! AES-XTS, and other hash layouts are rejected rather than misinterpreted.
+//! PartitionFS supports the contiguous two-layer HierarchicalSha256Hash layout.
+//! RomFS supports the six-level HierarchicalIntegrity IVFC layout. BKTR patch,
+//! sparse, compression, extended-CTR and AES-XTS transforms remain fail-closed.
 
 use crate::{
     nca_section_integrity::NcaSectionIntegrityResultFfi,
@@ -76,7 +76,9 @@ pub enum NcaFsHeaderError {
     InvalidRegion,
     UnsupportedStorageTransform,
     UnsupportedPfs0Layout,
+    UnsupportedRomFsLayout,
     IntegrityNotVerified,
+    Ivfc(crate::nca_ivfc::NcaIvfcError),
     SourceChanged,
     SectionRangeInvalid,
     DataRegionOutOfBounds,
@@ -184,10 +186,19 @@ pub fn parse_nca_fs_header(bytes: &[u8]) -> Result<NcaFsHeaderMetadata, NcaFsHea
         other => return Err(NcaFsHeaderError::InvalidMetadataHashType(other)),
     };
 
-    let hash_region = parse_region(bytes, 0x30)?;
-    let data_region = parse_region(bytes, 0x40)?;
-    let hash_block_size = read_u32(bytes, 0x28);
-    let hash_layer_count = read_u32(bytes, 0x2c);
+    // In a RomFS/HierarchicalIntegrity header these offsets belong to IVFC
+    // level descriptors, not to the two-region PFS0 hash superblock.
+    let (hash_region, data_region, hash_block_size, hash_layer_count) =
+        if fs_type == NcaFsType::RomFs && hash_type == NcaHashType::HierarchicalIntegrity {
+            (NcaFsRegion::default(), NcaFsRegion::default(), 0, 0)
+        } else {
+            (
+                parse_region(bytes, 0x30)?,
+                parse_region(bytes, 0x40)?,
+                read_u32(bytes, 0x28),
+                read_u32(bytes, 0x2c),
+            )
+        };
 
     let has_patch_layer =
         read_u64(bytes, PATCH_INFO_OFFSET) != 0
@@ -251,6 +262,28 @@ impl NcaFsHeaderMetadata {
     }
 }
 
+    pub fn validate_contiguous_hashed_romfs(&self) -> Result<(), NcaFsHeaderError> {
+        if self.fs_type != NcaFsType::RomFs
+            || self.hash_type != NcaHashType::HierarchicalIntegrity
+            || !matches!(
+                self.encryption_type,
+                NcaEncryptionType::None | NcaEncryptionType::AesCtr
+            )
+            || !matches!(
+                self.metadata_hash_type,
+                NcaMetadataHashType::None | NcaMetadataHashType::HierarchicalIntegrity
+            )
+        {
+            return Err(NcaFsHeaderError::UnsupportedRomFsLayout);
+        }
+        // Game-update BKTR relocation, sparse sections and compressed sections
+        // require separate translation layers; never read them as flat IVFC.
+        if self.has_patch_layer || self.has_sparse_layer || self.has_compression_layer {
+            return Err(NcaFsHeaderError::UnsupportedStorageTransform);
+        }
+        Ok(())
+    }
+
 /// Verify a contiguous PartitionFS section and return its PFS0 data region.
 ///
 /// The integrity result is produced internally and cannot be supplied or
@@ -302,6 +335,41 @@ pub fn verify_nca_section_and_open_pfs0<'a>(
     )
 }
 
+/// Verify a plain NCA RomFS section through its six-level IVFC chain and
+/// return only the authenticated leaf RomFS data range.
+pub fn verify_nca_section_and_open_romfs<'a>(
+    fs_header: &[u8],
+    fs_info: crate::nca_section_integrity::NcaFileSystemInfoFfi,
+    nca_entry_size: u64,
+    plaintext_section: &'a dyn ReadAt,
+) -> Result<NcaVerifiedDataSource<'a>, NcaFsHeaderError> {
+    let metadata = parse_nca_fs_header(fs_header)?;
+    metadata.validate_contiguous_hashed_romfs()?;
+    if !plaintext_section.is_stable() {
+        return Err(NcaFsHeaderError::SourceChanged);
+    }
+    let start_sector = u64::from(fs_info.start_sector);
+    let end_sector = u64::from(fs_info.end_sector);
+    if start_sector == 0 || end_sector <= start_sector {
+        return Err(NcaFsHeaderError::SectionRangeInvalid);
+    }
+    let start_bytes = start_sector.checked_mul(NCA_SECTOR_SIZE)
+        .ok_or(NcaFsHeaderError::SectionRangeInvalid)?;
+    let end_bytes = end_sector.checked_mul(NCA_SECTOR_SIZE)
+        .ok_or(NcaFsHeaderError::SectionRangeInvalid)?;
+    if end_bytes > nca_entry_size {
+        return Err(NcaFsHeaderError::SectionRangeInvalid);
+    }
+    let expected_section_size = end_bytes.checked_sub(start_bytes)
+        .ok_or(NcaFsHeaderError::SectionRangeInvalid)?;
+    if plaintext_section.len() != expected_section_size {
+        return Err(NcaFsHeaderError::SourceChanged);
+    }
+    let ivfc = crate::nca_ivfc::verify_nca_romfs_ivfc(fs_header, plaintext_section)
+        .map_err(NcaFsHeaderError::Ivfc)?;
+    NcaVerifiedDataSource::from_verified_ivfc_level(plaintext_section, &ivfc.leaf)
+}
+
 /// Read-only view of the data region from a successfully verified NCA section.
 /// Its fields and integrity-result constructor are private so callers cannot
 /// mint a verified view by constructing an FFI result structure themselves.
@@ -313,6 +381,30 @@ pub struct NcaVerifiedDataSource<'a> {
 }
 
 impl<'a> NcaVerifiedDataSource<'a> {
+    pub(crate) fn from_verified_ivfc_level(
+        source: &'a dyn ReadAt,
+        level: &crate::nca_ivfc::VerifiedIvfcLevel,
+    ) -> Result<Self, NcaFsHeaderError> {
+        if !source.is_stable() {
+            return Err(NcaFsHeaderError::SourceChanged);
+        }
+        let source_len = source.len();
+        let end = level.offset().checked_add(level.size())
+            .ok_or(NcaFsHeaderError::DataRegionOutOfBounds)?;
+        if level.size() == 0 || end > source_len {
+            return Err(NcaFsHeaderError::DataRegionOutOfBounds);
+        }
+        if !source.is_stable() || source.len() != source_len {
+            return Err(NcaFsHeaderError::SourceChanged);
+        }
+        Ok(Self {
+            source,
+            source_len,
+            data_offset: level.offset(),
+            data_size: level.size(),
+        })
+    }
+
     fn from_integrity_result(
         source: &'a dyn ReadAt,
         metadata: &NcaFsHeaderMetadata,
