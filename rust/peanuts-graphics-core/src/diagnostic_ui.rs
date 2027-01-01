@@ -2293,12 +2293,16 @@ mod tests {
         let base = std::env::temp_dir()
             .join(format!("peanuts-title-picker-skip-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("game.nsp"), b"fixture").unwrap();
         std::fs::write(base.join("prod.keys"), b"keys").unwrap();
         let mut ui = DiagnosticUiModel::default();
         ui.open_title_picker_at(base.clone());
-        ui.selected_title_package = Some(base.join("game.nsp"));
-        ui.title_picker_mode = TitlePickerMode::ProdKeys;
+        assert_eq!(ui.title_picker_entries.len(), 1);
         ui.enter_title_picker_entry(0);
+        assert_eq!(ui.selected_title_package().unwrap().file_name().unwrap(), "game.nsp");
+        assert_eq!(ui.title_picker_mode, TitlePickerMode::ProdKeys);
+        ui.enter_title_picker_entry(0);
+        assert_eq!(ui.selected_prod_keys().unwrap().file_name().unwrap(), "prod.keys");
         assert_eq!(ui.title_picker_mode, TitlePickerMode::TitleKeys);
         ui.skip_title_keys();
         assert!(ui.title_can_start());
