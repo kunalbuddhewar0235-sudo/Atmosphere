@@ -49,9 +49,11 @@ impl Region {
         self.offset.checked_add(self.size).ok_or(RomFsError::RegionOutOfBounds)
     }
 
-    fn contains(self, offset: u64, size: u64) -> bool {
-        offset >= self.offset
-            && offset.checked_add(size).is_some_and(|end| end <= self.offset.saturating_add(self.size))
+    /// Tests an offset relative to this region (RomFS metadata offsets are
+    /// region-relative, unlike the section's absolute offsets).
+    fn contains(self, relative_offset: u64, size: u64) -> bool {
+        relative_offset <= self.size
+            && size <= self.size - relative_offset
     }
 }
 
