@@ -77,6 +77,24 @@ pub enum NcaFsHeaderError {
     UnsupportedStorageTransform,
     UnsupportedPfs0Layout,
     IntegrityNotVerified,
+    IntegrityVerificationFailed {
+        error_code: i32,
+        error_name: &'static str,
+        blocks_verified: u64,
+        mismatch_block_index: Option<u64>,
+        failing_block_offset_bytes: Option<u64>,
+        section_start_sector: u32,
+        section_end_sector: u32,
+        section_offset_bytes: u64,
+        data_offset_bytes: u64,
+        data_size_bytes: u64,
+        hash_block_size: u32,
+        hash_region_offset: u64,
+        hash_region_size: u64,
+        data_region_offset: u64,
+        data_region_size: u64,
+        encryption_type: NcaEncryptionType,
+    },
     SourceChanged,
     SectionRangeInvalid,
     DataRegionOutOfBounds,
@@ -293,6 +311,63 @@ pub fn verify_nca_section_and_open_pfs0_with_memory_pools<'a>(
     )
 }
 
+fn integrity_error_name(error: i32) -> &'static str {
+    match error {
+        1 => "INVALID_INPUT",
+        2 => "HEADER_TOO_SMALL",
+        3 => "INVALID_SECTION_RANGE",
+        4 => "SECTION_OUT_OF_BOUNDS",
+        5 => "INVALID_FILE_SYSTEM_TYPE",
+        6 => "UNSUPPORTED_HASH_TYPE",
+        7 => "UNSUPPORTED_ENCRYPTION_TYPE",
+        10 => "UNSUPPORTED_STORAGE_TRANSFORM",
+        11 => "INVALID_LAYER_COUNT",
+        12 => "INVALID_BLOCK_SIZE",
+        13 => "INVALID_REGION",
+        14 => "REGIONS_OVERLAP",
+        15 => "HASH_REGION_TOO_LARGE",
+        16 => "HASH_REGION_TOO_SMALL",
+        17 => "ALLOCATION_FAILURE",
+        18 => "SOURCE_READ_FAILURE",
+        19 => "MASTER_HASH_MISMATCH",
+        20 => "DATA_HASH_MISMATCH",
+        21 => "SYSTEM_MEMORY_BUDGET_EXCEEDED",
+        _ => "UNKNOWN_INTEGRITY_ERROR",
+    }
+}
+
+fn integrity_verification_error(
+    integrity: &NcaSectionIntegrityResultFfi,
+    metadata: &NcaFsHeaderMetadata,
+    start_sector: u32,
+    end_sector: u32,
+) -> NcaFsHeaderError {
+    let mismatch_block_index = (integrity.mismatch_block_index != u64::MAX)
+        .then_some(integrity.mismatch_block_index);
+    let failing_block_offset_bytes = mismatch_block_index
+        .and_then(|index| index.checked_mul(u64::from(metadata.hash_block_size)))
+        .and_then(|offset| integrity.data_offset_bytes.checked_add(offset));
+
+    NcaFsHeaderError::IntegrityVerificationFailed {
+        error_code: integrity.error,
+        error_name: integrity_error_name(integrity.error),
+        blocks_verified: integrity.blocks_verified,
+        mismatch_block_index,
+        failing_block_offset_bytes,
+        section_start_sector: start_sector,
+        section_end_sector: end_sector,
+        section_offset_bytes: integrity.section_offset_bytes,
+        data_offset_bytes: integrity.data_offset_bytes,
+        data_size_bytes: integrity.data_size_bytes,
+        hash_block_size: metadata.hash_block_size,
+        hash_region_offset: metadata.hash_region.offset,
+        hash_region_size: metadata.hash_region.size,
+        data_region_offset: metadata.data_region.offset,
+        data_region_size: metadata.data_region.size,
+        encryption_type: metadata.encryption_type,
+    }
+}
+
 fn verify_nca_section_and_open_pfs0_inner<'a>(
     fs_header: &[u8],
     fs_info: crate::nca_section_integrity::NcaFileSystemInfoFfi,
@@ -328,7 +403,15 @@ fn verify_nca_section_and_open_pfs0_inner<'a>(
         aes_ctr_plaintext_reads,
         memory_pools,
     );
-    if integrity.error != 0 || integrity.blocks_verified == 0 {
+    if integrity.error != 0 {
+        return Err(integrity_verification_error(
+            &integrity,
+            &metadata,
+            fs_info.start_sector,
+            fs_info.end_sector,
+        ));
+    }
+    if integrity.blocks_verified == 0 {
         return Err(NcaFsHeaderError::IntegrityNotVerified);
     }
 
@@ -360,7 +443,15 @@ impl<'a> NcaVerifiedDataSource<'a> {
         integrity: &NcaSectionIntegrityResultFfi,
     ) -> Result<Self, NcaFsHeaderError> {
         metadata.validate_contiguous_hashed_pfs0()?;
-        if integrity.error != 0 || integrity.blocks_verified == 0 {
+        if integrity.error != 0 {
+            return Err(integrity_verification_error(
+                integrity,
+                metadata,
+                start_sector as u32,
+                end_sector as u32,
+            ));
+        }
+        if integrity.blocks_verified == 0 {
             return Err(NcaFsHeaderError::IntegrityNotVerified);
         }
         if !source.is_stable() {
@@ -561,6 +652,16 @@ mod tests {
     }
 
     #[test]
+    fn maps_integrity_failure_codes_to_actionable_names() {
+        assert_eq!(integrity_error_name(17), "ALLOCATION_FAILURE");
+        assert_eq!(integrity_error_name(18), "SOURCE_READ_FAILURE");
+        assert_eq!(integrity_error_name(19), "MASTER_HASH_MISMATCH");
+        assert_eq!(integrity_error_name(20), "DATA_HASH_MISMATCH");
+        assert_eq!(integrity_error_name(21), "SYSTEM_MEMORY_BUDGET_EXCEEDED");
+        assert_eq!(integrity_error_name(-1), "UNKNOWN_INTEGRITY_ERROR");
+    }
+
+    #[test]
     fn parses_supported_partitionfs_header_and_layout() {
         let header = pfs0_header();
         let parsed = parse_nca_fs_header(&header).unwrap();
@@ -637,16 +738,35 @@ mod tests {
         storage[data_start] ^= 0x80;
         let section = SliceSource::new(&storage[0xC00..0x5C00]);
 
-        assert_eq!(
-            verify_nca_section_and_open_pfs0(
-                &fs_header,
-                info,
-                storage.len() as u64,
-                &section,
-                false,
-            ).err(),
-            Some(NcaFsHeaderError::IntegrityNotVerified)
-        );
+        let error = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        ).unwrap_err();
+
+        assert!(matches!(
+            error,
+            NcaFsHeaderError::IntegrityVerificationFailed {
+                error_code: 20,
+                error_name: "DATA_HASH_MISMATCH",
+                blocks_verified: 0,
+                mismatch_block_index: Some(0),
+                failing_block_offset_bytes: Some(0x1C00),
+                section_start_sector: 6,
+                section_end_sector: 6 + 0x5000 / 0x200,
+                section_offset_bytes: 0xC00,
+                data_offset_bytes: 0x1C00,
+                data_size_bytes: 0x805,
+                hash_block_size: 0x400,
+                hash_region_offset: 0x200,
+                hash_region_size: 0x60,
+                data_region_offset: 0x1000,
+                data_region_size: 0x805,
+                encryption_type: NcaEncryptionType::None,
+            }
+        ));
     }
 
     #[test]
