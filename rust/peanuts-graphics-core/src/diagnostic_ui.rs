@@ -396,7 +396,7 @@ pub struct DiagnosticUiModel {
 impl Default for DiagnosticUiModel {
     fn default() -> Self {
         let mut tests = Vec::new();
-        let _ = tests.try_reserve_exact(4);
+        let _ = tests.try_reserve_exact(5);
         tests.push(DiagnosticTestResult {
             id: "core-self-check", title: "RUST CORE SELF-CHECK",
             state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
@@ -460,11 +460,30 @@ impl DiagnosticUiModel {
         }
     }
 
-    pub fn update_environment(&mut self, environment: DiagnosticEnvironment) {
+    pub fn update_environment(&mut self, mut environment: DiagnosticEnvironment) {
+        // Runtime snapshots refresh more often than the user-triggered GPU
+        // probe. Keep the last probe result across those snapshots.
+        if !environment.gpu_probe_complete && self.environment.gpu_probe_complete {
+            environment.gpu_probe_complete = true;
+            environment.gpu_probe_passed = self.environment.gpu_probe_passed;
+            environment.gpu_probe_detail = self.environment.gpu_probe_detail.clone();
+        }
         if self.environment != environment {
             self.environment = environment;
             self.touch_revision();
         }
+    }
+
+    pub fn reset_gpu_memory_probe(&mut self) {
+        self.environment.gpu_probe_complete = false;
+        self.environment.gpu_probe_passed = false;
+        self.environment.gpu_probe_detail.clear();
+        if let Some(test) = self.tests.iter_mut().find(|test| test.id == "guest-gpu-memory") {
+            test.state = DiagnosticTestState::NotRun;
+            test.detail.clear();
+            test.elapsed_micros = 0;
+        }
+        self.touch_revision();
     }
 
     pub fn push_log(&mut self, level: DiagnosticLogLevel, message: &str) {
@@ -1476,6 +1495,43 @@ mod tests {
         assert_eq!(ui.selected_tab(), DiagnosticTab::Logs);
         assert_eq!(ui.export_path(), Some(path));
         assert!(ui.status_message.contains("SAVED TO SELECTED FOLDER"));
+    }
+
+    #[test]
+    fn gpu_probe_result_survives_periodic_environment_refresh() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.record_gpu_memory_probe(
+            Ok("4 KiB Vulkan buffer round-trip verified".to_owned()),
+            250,
+        );
+        ui.update_environment(DiagnosticEnvironment {
+            vulkan_ready: true,
+            gpu_manager_ready: true,
+            gpu_budget_bytes: 64 * 1024 * 1024,
+            ..DiagnosticEnvironment::default()
+        });
+        let test = ui.tests().iter().find(|test| test.id == "guest-gpu-memory").unwrap();
+        assert_eq!(test.state, DiagnosticTestState::Passed);
+        assert!(ui.environment().gpu_probe_complete);
+        assert!(ui.environment().gpu_probe_passed);
+        assert!(ui.environment().gpu_probe_detail.contains("round-trip"));
+    }
+
+    #[test]
+    fn unavailable_gpu_probe_is_a_failure_with_the_actual_initialization_reason() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.update_environment(DiagnosticEnvironment {
+            gpu_manager_detail: "GPU BACKING DISABLED: available host memory below reserve".to_owned(),
+            ..DiagnosticEnvironment::default()
+        });
+        ui.record_gpu_memory_probe(
+            Err(format!("NATIVE GPU MEMORY MANAGER UNAVAILABLE: {}", ui.environment().gpu_manager_detail)),
+            40,
+        );
+        let test = ui.tests().iter().find(|test| test.id == "guest-gpu-memory").unwrap();
+        assert_eq!(test.state, DiagnosticTestState::Failed);
+        assert!(test.detail.contains("below reserve"));
+        assert!(ui.failed_count() > 0);
     }
 
     #[test]
