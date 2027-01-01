@@ -1211,6 +1211,11 @@ impl AuthenticatedTitleRuntime {
                         NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
                     ));
                 }
+                Ok(RomFsEntryType::File) => {
+                    return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                        NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                    ));
+                }
                 Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
                     update_directory_exists = true;
                 }
