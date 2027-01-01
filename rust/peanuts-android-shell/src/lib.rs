@@ -2501,11 +2501,22 @@ pub fn android_main(app: AndroidApp) {
                                 match gpu.create_or_resize_swapchain(width, height) {
                                     Ok(swapchain) => {
                                         eprintln!(
-                                            "Peanuts Vulkan initialized: {}; swapchain {}x{} with {} images",
+                                            "Peanuts Vulkan initialized: {}; window {}x{}, swapchain {}x{} with {} images; Android surface transform {:?}, selected pre-transform {:?}{}",
                                             gpu.physical_device_name(),
+                                            window.width().max(0),
+                                            window.height().max(0),
                                             swapchain.extent.width,
                                             swapchain.extent.height,
-                                            swapchain.image_count
+                                            swapchain.image_count,
+                                            swapchain.current_transform,
+                                            swapchain.pre_transform,
+                                            if swapchain.current_transform != swapchain.pre_transform {
+                                                " (Android compositor handles display rotation)"
+                                            } else if swapchain.current_transform != swapchain.pre_transform {
+                                                " (Android compositor handles display rotation)"
+                                            } else {
+                                                ""
+                                            }
                                         );
                                     }
                                     Err(error) => {

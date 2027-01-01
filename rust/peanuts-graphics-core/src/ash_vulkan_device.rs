@@ -99,6 +99,26 @@ pub fn select_surface_extent(
     Some(vk::Extent2D { width, height })
 }
 
+/// Prefer an identity pre-transform when Android supports it. This keeps the
+/// renderer's coordinates in the window's display orientation and lets Android
+/// rotate the completed frame. Matching currentTransform instead opts into
+/// application-side pre-rotation, which this clear-rectangle launcher does not
+/// implement and previously caused a sideways UI on rotated Android displays.
+pub fn select_surface_pre_transform(
+    supported: vk::SurfaceTransformFlagsKHR,
+    current: vk::SurfaceTransformFlagsKHR,
+) -> Option<vk::SurfaceTransformFlagsKHR> {
+    if supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+        Some(vk::SurfaceTransformFlagsKHR::IDENTITY)
+    } else if supported.contains(current) {
+        // This is a compatibility fallback for surfaces that do not expose
+        // IDENTITY. Callers can detect it because pre_transform == current.
+        Some(current)
+    } else {
+        None
+    }
+}
+
 /// Uses minImageCount + 1 while respecting a nonzero surface maximum.
 pub fn choose_swapchain_image_count(minimum: u32, maximum: u32) -> Option<u32> {
     let preferred = minimum.checked_add(1)?;
@@ -130,6 +150,10 @@ pub struct SwapchainInfo {
     pub format: vk::Format,
     pub color_space: vk::ColorSpaceKHR,
     pub extent: vk::Extent2D,
+    /// Orientation reported by Android relative to the display's natural orientation.
+    pub current_transform: vk::SurfaceTransformFlagsKHR,
+    /// Transform selected for the swapchain. IDENTITY delegates rotation to Android.
+    pub pre_transform: vk::SurfaceTransformFlagsKHR,
     pub image_count: u32,
     pub present_mode: vk::PresentModeKHR,
 }
@@ -304,6 +328,7 @@ mod android {
         NoSurfaceFormats,
         NoFifoPresentMode,
         NoColorAttachmentUsage,
+        NoSupportedSurfaceTransform,
         InvalidWindowExtent,
         NoCompositeAlphaMode,
         InitializationInvariant,
@@ -2580,6 +2605,12 @@ mod android {
                 return Err(VulkanAndroidBootstrapError::NoColorAttachmentUsage);
             }
 
+            let pre_transform = select_surface_pre_transform(
+                capabilities.supported_transforms,
+                capabilities.current_transform,
+            )
+            .ok_or(VulkanAndroidBootstrapError::NoSupportedSurfaceTransform)?;
+
             let formats = unsafe {
                 self.surface_loader.get_physical_device_surface_formats(
                     self.physical_device,
@@ -2651,7 +2682,7 @@ mod android {
                 .image_usage(image_usage)
                 .image_sharing_mode(sharing_mode)
                 .queue_family_indices(queue_indices)
-                .pre_transform(capabilities.current_transform)
+                .pre_transform(pre_transform)
                 .composite_alpha(composite_alpha)
                 .present_mode(vk::PresentModeKHR::FIFO)
                 .clipped(true)
@@ -2836,6 +2867,8 @@ mod android {
                 format: surface_format.format,
                 color_space: surface_format.color_space,
                 extent,
+                current_transform: capabilities.current_transform,
+                pre_transform,
                 image_count: images.len() as u32,
                 present_mode: vk::PresentModeKHR::FIFO,
             };
@@ -3871,6 +3904,37 @@ mod tests {
             1920,
         );
         assert_eq!(extent, Some(vk::Extent2D { width: 720, height: 1280 }));
+    }
+
+    #[test]
+    fn identity_pre_transform_is_preferred_for_compositor_rotation() {
+        let supported = vk::SurfaceTransformFlagsKHR::IDENTITY
+            | vk::SurfaceTransformFlagsKHR::ROTATE_90;
+        assert_eq!(
+            select_surface_pre_transform(
+                supported,
+                vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            ),
+            Some(vk::SurfaceTransformFlagsKHR::IDENTITY),
+        );
+    }
+
+    #[test]
+    fn current_transform_is_used_only_when_identity_is_unavailable() {
+        assert_eq!(
+            select_surface_pre_transform(
+                vk::SurfaceTransformFlagsKHR::ROTATE_90,
+                vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            ),
+            Some(vk::SurfaceTransformFlagsKHR::ROTATE_90),
+        );
+        assert_eq!(
+            select_surface_pre_transform(
+                vk::SurfaceTransformFlagsKHR::ROTATE_180,
+                vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            ),
+            None,
+        );
     }
 
     #[test]
