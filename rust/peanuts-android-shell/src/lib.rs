@@ -2,8 +2,9 @@
 //!
 //! This shell owns Activity lifecycle, native input, a Rust-rendered package
 //! library, authenticated title selection, guest execution and Vulkan presentation.
-//! Packages are selected from the app-specific games folder. The Android SAF
-//! picker is intentionally excluded while this runtime forbids Java/JNI bridges.
+//! The launcher includes a Rust-rendered filesystem browser. Android's
+//! all-files-access settings screen is invoked from Rust only; no Java/Kotlin
+//! application classes or source files are shipped.
 
 #[cfg(target_os = "android")]
 use android_activity::{
@@ -70,6 +71,7 @@ use peanuts_graphics_core::tegra_gpu_memory::{
     GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
 use std::time::{Duration, Instant};
+mod storage;
 #[cfg(target_os = "android")]
 use std::{
     path::{Path, PathBuf},
@@ -1474,6 +1476,13 @@ struct LauncherGameEntry {
 }
 
 #[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LauncherScreen { Library, Browser, KeyManager, ContentManager }
+
+#[cfg(target_os = "android")]
+const BROWSER_VISIBLE_ENTRIES: usize = 7;
+
+#[cfg(target_os = "android")]
 struct LauncherState {
     games_dir: PathBuf,
     keys_dir: PathBuf,
@@ -1483,6 +1492,14 @@ struct LauncherState {
     status: String,
     loading: bool,
     load_result: Option<Receiver<Result<PeanutsTitleSessionCreateReport, String>>>,
+    screen: LauncherScreen,
+    browser_mode: Option<storage::BrowserMode>,
+    browser_dir: PathBuf,
+    browser_entries: Vec<storage::BrowserEntry>,
+    browser_selected_index: usize,
+    storage_access: bool,
+    registry_dir: PathBuf,
+    settings_file: PathBuf,
     #[cfg(feature = "graphics-diagnostics")]
     diagnostics_open: bool,
     #[cfg(feature = "graphics-diagnostics")]
@@ -1494,23 +1511,32 @@ struct LauncherState {
 #[cfg(target_os = "android")]
 impl LauncherState {
     fn new(app: &AndroidApp) -> Self {
-        // NativeActivity exposes its app-specific external files path directly;
-        // this avoids invoking Java/SAF or adding a JNI bridge.
-        let base = app
-            .external_data_path()
-            .or_else(|| app.internal_data_path())
+        let private_base = app.internal_data_path()
+            .or_else(|| app.external_data_path())
             .unwrap_or_else(|| PathBuf::from("."));
-        let games_dir = base.join("games");
-        let keys_dir = base.join("keys");
+        let external_base = app.external_data_path().unwrap_or_else(|| private_base.clone());
+        let settings_dir = private_base.join("settings");
+        let settings_file = settings_dir.join("game-folder.path");
+        let default_games_dir = external_base.join("games");
+        let games_dir = std::fs::read_to_string(&settings_file)
+            .ok().map(PathBuf::from).filter(|path| path.is_dir())
+            .unwrap_or(default_games_dir);
+        // Console keys stay in app-private internal storage.
+        let keys_dir = private_base.join("keys");
+        let registry_dir = private_base.join("content");
+        let _ = std::fs::create_dir_all(&settings_dir);
+        let _ = std::fs::create_dir_all(&games_dir);
+        let _ = std::fs::create_dir_all(&keys_dir);
+        let storage_access = storage::shared_storage_is_accessible();
+        let browser_dir = if storage_access { storage::shared_storage_root() } else { games_dir.clone() };
         let mut state = Self {
-            games_dir,
-            keys_dir,
-            entries: Vec::new(),
-            selected_index: 0,
+            games_dir, keys_dir, entries: Vec::new(), selected_index: 0,
             target_fps: 60,
-            status: String::from("COPY NSP/XCI INTO THE GAMES FOLDER"),
-            loading: false,
-            load_result: None,
+            status: String::from("SELECT A GAME FOLDER AND IMPORT YOUR CONSOLE KEYS"),
+            loading: false, load_result: None,
+            screen: LauncherScreen::Library, browser_mode: None, browser_dir,
+            browser_entries: Vec::new(), browser_selected_index: 0,
+            storage_access, registry_dir, settings_file,
             #[cfg(feature = "graphics-diagnostics")]
             diagnostics_open: false,
             #[cfg(feature = "graphics-diagnostics")]
@@ -1518,12 +1544,6 @@ impl LauncherState {
             #[cfg(feature = "graphics-diagnostics")]
             diagnostic_report: None,
         };
-        if let Err(error) = std::fs::create_dir_all(&state.games_dir) {
-            state.status = format!("CANNOT CREATE GAME FOLDER: {error}");
-        }
-        if let Err(error) = std::fs::create_dir_all(&state.keys_dir) {
-            state.status = format!("CANNOT CREATE KEYS FOLDER: {error}");
-        }
         state.refresh();
         state
     }
@@ -1659,9 +1679,10 @@ impl LauncherState {
     }
 
     fn handle_tap(&mut self, x: f32, y: f32, width: u32, height: u32) -> bool {
-        let Some((logical_x, logical_y)) = launcher_logical_point(x, y, width, height) else {
-            return false;
-        };
+        let Some((logical_x, logical_y)) = launcher_logical_point(x, y, width, height) else { return false; };
+        if self.screen != LauncherScreen::Library {
+            return self.handle_subscreen_tap(logical_x, logical_y);
+        }
         #[cfg(feature = "graphics-diagnostics")]
         if self.diagnostics_open {
             if logical_x >= 790.0 && logical_y >= 445.0 && logical_y <= 510.0 {
@@ -1708,26 +1729,257 @@ impl LauncherState {
             }
             return true;
         }
-        if logical_x >= 28.0
-            && logical_x <= 190.0
-            && logical_y >= 454.0
-            && logical_y <= 500.0
-        {
-            self.refresh();
-            return true;
-        }
-        #[cfg(feature = "graphics-diagnostics")]
-        if logical_x >= 205.0
-            && logical_x <= 435.0
-            && logical_y >= 454.0
-            && logical_y <= 500.0
-        {
-            self.diagnostics_open = true;
-            self.diagnostic_requested = false;
-            self.status = String::from("READY: ISOLATED RT0 PITCH DIAGNOSTIC");
-            return true;
+        if logical_y >= 454.0 && logical_y <= 500.0 {
+            if (28.0..150.0).contains(&logical_x) { self.refresh(); return true; }
+            if (155.0..285.0).contains(&logical_x) { self.open_browser(storage::BrowserMode::GameFolder); return true; }
+            if (292.0..387.0).contains(&logical_x) { self.screen = LauncherScreen::KeyManager; return true; }
+            if (394.0..540.0).contains(&logical_x) {
+                if self.entries.get(self.selected_index).is_some() { self.screen = LauncherScreen::ContentManager; }
+                else { self.status = String::from("SELECT A BASE GAME FIRST"); }
+                return true;
+            }
         }
         false
+    }
+
+    fn open_browser(&mut self, mode: storage::BrowserMode) {
+        self.browser_mode = Some(mode);
+        self.screen = LauncherScreen::Browser;
+        self.browser_selected_index = 0;
+        self.browser_dir = if self.storage_access { storage::shared_storage_root() } else { self.games_dir.clone() };
+        self.refresh_browser();
+    }
+
+    fn refresh_browser(&mut self) {
+        let Some(mode) = self.browser_mode else { return; };
+        match storage::list_browser_entries(&self.browser_dir, mode) {
+            Ok(entries) => {
+                self.browser_entries = entries;
+                self.browser_selected_index = self.browser_selected_index.min(self.browser_entries.len().saturating_sub(1));
+                self.status = if self.browser_entries.is_empty() {
+                    String::from("NO MATCHING FILES OR FOLDERS HERE")
+                } else { format!("{} ITEMS FOUND", self.browser_entries.len()) };
+            }
+            Err(error) => {
+                self.browser_entries.clear();
+                self.browser_selected_index = 0;
+                self.status = format!("CANNOT READ THIS FOLDER: {error}");
+            }
+        }
+    }
+
+    fn browser_visible_start(&self) -> usize {
+        self.browser_selected_index.saturating_sub(BROWSER_VISIBLE_ENTRIES / 2)
+            .min(self.browser_entries.len().saturating_sub(BROWSER_VISIBLE_ENTRIES))
+    }
+
+    fn close_subscreen(&mut self) {
+        self.screen = match self.screen {
+            LauncherScreen::Browser => match self.browser_mode {
+                Some(storage::BrowserMode::ProdKeys | storage::BrowserMode::TitleKeys) => LauncherScreen::KeyManager,
+                Some(storage::BrowserMode::UpdatePackage | storage::BrowserMode::DlcPackage) => LauncherScreen::ContentManager,
+                _ => LauncherScreen::Library,
+            },
+            LauncherScreen::KeyManager | LauncherScreen::ContentManager | LauncherScreen::Library => LauncherScreen::Library,
+        };
+        self.browser_mode = None;
+        self.refresh();
+    }
+
+    fn browser_parent(&mut self) {
+        if let Some(parent) = self.browser_dir.parent().map(Path::to_path_buf) {
+            self.browser_dir = parent;
+            self.browser_selected_index = 0;
+            self.refresh_browser();
+        } else { self.close_subscreen(); }
+    }
+
+    fn choose_browser_entry(&mut self, index: usize) {
+        let Some(mode) = self.browser_mode else { return; };
+        let Some(entry) = self.browser_entries.get(index).cloned() else { return; };
+        if entry.is_directory {
+            self.browser_dir = entry.path;
+            self.browser_selected_index = 0;
+            self.refresh_browser();
+            return;
+        }
+        match mode {
+            storage::BrowserMode::GameFolder => {}
+            storage::BrowserMode::ProdKeys | storage::BrowserMode::TitleKeys => {
+                match storage::import_key_file(&entry.path, &self.keys_dir, mode) {
+                    Ok(path) => self.status = format!("IMPORTED {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                    Err(error) => self.status = error,
+                }
+                self.screen = LauncherScreen::KeyManager;
+                self.browser_mode = None;
+            }
+            storage::BrowserMode::UpdatePackage | storage::BrowserMode::DlcPackage => {
+                let Some(base) = self.entries.get(self.selected_index) else {
+                    self.status = String::from("SELECT A BASE GAME FIRST");
+                    return;
+                };
+                let kind = if mode == storage::BrowserMode::UpdatePackage { storage::ContentKind::Update } else { storage::ContentKind::Dlc };
+                match storage::register_content_package(&self.registry_dir, &base.path, &entry.path, kind) {
+                    Ok(()) => self.status = String::from("PACKAGE REGISTERED; NOT MOUNTED YET"),
+                    Err(error) => self.status = error,
+                }
+                self.screen = LauncherScreen::ContentManager;
+                self.browser_mode = None;
+            }
+        }
+    }
+
+    fn use_current_game_folder(&mut self) {
+        if self.browser_mode != Some(storage::BrowserMode::GameFolder) { return; }
+        if !self.browser_dir.is_dir() {
+            self.status = String::from("SELECTED GAME FOLDER IS NOT ACCESSIBLE");
+            return;
+        }
+        self.games_dir = self.browser_dir.clone();
+        match std::fs::write(&self.settings_file, self.games_dir.to_string_lossy().as_bytes()) {
+            Ok(()) => {
+                self.screen = LauncherScreen::Library;
+                self.browser_mode = None;
+                self.status = String::from("GAME FOLDER SAVED");
+                self.refresh();
+            }
+            Err(error) => self.status = format!("GAME FOLDER SETTINGS SAVE FAILED: {error}"),
+        }
+    }
+
+    fn settings_overlay_rects(&self, width: u32, height: u32) -> Vec<VulkanOverlayRect> {
+        let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else { return Vec::new(); };
+        let frame = [0.018, 0.028, 0.050, 1.0];
+        let panel = [0.055, 0.080, 0.125, 1.0];
+        let row = [0.075, 0.105, 0.160, 1.0];
+        let selected = [0.12, 0.28, 0.48, 1.0];
+        let button = [0.08, 0.25, 0.42, 1.0];
+        let white = [0.92, 0.95, 1.0, 1.0];
+        let muted = [0.58, 0.68, 0.80, 1.0];
+        let warning = [1.0, 0.72, 0.28, 1.0];
+        canvas.rect(0.0, 0.0, 960.0, 540.0, frame);
+        canvas.rect(20.0, 18.0, 920.0, 68.0, panel);
+        canvas.rect(20.0, 100.0, 680.0, 400.0, panel);
+        canvas.rect(710.0, 100.0, 230.0, 400.0, panel);
+
+        match self.screen {
+            LauncherScreen::Browser => {
+                let mode = self.browser_mode.unwrap_or(storage::BrowserMode::GameFolder);
+                let heading = match mode {
+                    storage::BrowserMode::GameFolder => "SELECT GAME FOLDER",
+                    storage::BrowserMode::ProdKeys => "IMPORT PROD.KEYS",
+                    storage::BrowserMode::TitleKeys => "IMPORT TITLE.KEYS",
+                    storage::BrowserMode::UpdatePackage => "SELECT GAME UPDATE",
+                    storage::BrowserMode::DlcPackage => "SELECT GAME DLC",
+                };
+                canvas.text(heading, 38.0, 42.0, 1.9, white, 35);
+                canvas.text(&truncate_ascii(&self.browser_dir.to_string_lossy(), 72), 40.0, 116.0, 1.0, muted, 72);
+                for visible in 0..BROWSER_VISIBLE_ENTRIES {
+                    let y = 150.0 + visible as f32 * 42.0;
+                    let index = self.browser_visible_start() + visible;
+                    let Some(entry) = self.browser_entries.get(index) else { break; };
+                    canvas.rect(30.0, y, 660.0, 38.0, if index == self.browser_selected_index { selected } else { row });
+                    canvas.text(&truncate_ascii(&format!("{} {}", if entry.is_directory { "DIR" } else { "FILE" }, entry.name), 70), 42.0, y + 8.0, 1.1, white, 70);
+                }
+                canvas.text("TAP FOLDER TO OPEN", 728.0, 160.0, 0.9, muted, 30);
+                canvas.text("USE CURRENT FOLDER", 728.0, 190.0, 0.9, muted, 30);
+                canvas.text(if self.storage_access { "SHARED STORAGE OK" } else { "STORAGE ACCESS NEEDED" }, 728.0, 245.0, 0.9, warning, 30);
+                canvas.text("KEYS COPIED TO", 728.0, 300.0, 0.9, muted, 30);
+                canvas.text("PRIVATE APP STORAGE", 728.0, 326.0, 0.9, muted, 30);
+                canvas.rect(28.0, 455.0, 120.0, 36.0, button);
+                canvas.rect(165.0, 455.0, 220.0, 36.0, button);
+                canvas.rect(475.0, 455.0, 170.0, 36.0, if self.storage_access { row } else { button });
+                canvas.rect(800.0, 455.0, 120.0, 36.0, button);
+                canvas.text("UP", 70.0, 466.0, 1.1, white, 8);
+                canvas.text(if mode == storage::BrowserMode::GameFolder { "USE THIS FOLDER" } else { "OPEN SELECTED" }, 190.0, 466.0, 1.0, white, 22);
+                canvas.text(if self.storage_access { "REFRESH" } else { "GRANT ACCESS" }, 490.0, 466.0, 0.95, white, 24);
+                canvas.text("CANCEL", 825.0, 466.0, 1.0, white, 12);
+            }
+            LauncherScreen::KeyManager => {
+                canvas.text("CONSOLE KEY IMPORT", 38.0, 42.0, 1.9, white, 35);
+                canvas.rect(40.0, 190.0, 600.0, 56.0, button);
+                canvas.rect(40.0, 300.0, 600.0, 56.0, button);
+                canvas.rect(800.0, 455.0, 120.0, 36.0, button);
+                canvas.text(if self.keys_dir.join("prod.keys").is_file() { "PROD.KEYS IMPORTED" } else { "PROD.KEYS MISSING" }, 48.0, 150.0, 1.3, if self.keys_dir.join("prod.keys").is_file() { white } else { warning }, 34);
+                canvas.text(if self.keys_dir.join("title.keys").is_file() { "TITLE.KEYS IMPORTED" } else { "TITLE.KEYS OPTIONAL" }, 48.0, 265.0, 1.2, muted, 36);
+                canvas.text("CHOOSE PROD.KEYS FILE", 70.0, 212.0, 1.3, white, 35);
+                canvas.text("CHOOSE TITLE.KEYS FILE", 70.0, 322.0, 1.3, white, 35);
+                canvas.text("BACK", 840.0, 466.0, 1.0, white, 10);
+                canvas.text("KEY FILES STAY IN PRIVATE APP STORAGE", 42.0, 405.0, 1.0, muted, 46);
+            }
+            LauncherScreen::ContentManager => {
+                canvas.text("GAME CONTENT MANAGER", 38.0, 42.0, 1.9, white, 36);
+                if let Some(base) = self.entries.get(self.selected_index) {
+                    canvas.text(&truncate_ascii(&base.name, 64), 42.0, 126.0, 1.1, muted, 64);
+                    let links = storage::read_content_packages(&self.registry_dir, &base.path);
+                    let updates = links.iter().filter(|(kind, _)| *kind == storage::ContentKind::Update).count();
+                    let dlc = links.iter().filter(|(kind, _)| *kind == storage::ContentKind::Dlc).count();
+                    canvas.text(&format!("REGISTERED UPDATES: {updates}"), 48.0, 185.0, 1.25, white, 32);
+                    canvas.text(&format!("REGISTERED DLC: {dlc}"), 48.0, 230.0, 1.25, white, 32);
+                    let mut y = 275.0;
+                    for (kind, path) in links.iter().take(3) {
+                        let label = format!("{} {}", if *kind == storage::ContentKind::Update { "UPDATE" } else { "DLC" }, path.file_name().unwrap_or_default().to_string_lossy());
+                        canvas.text(&truncate_ascii(&label, 62), 48.0, y, 0.9, muted, 62);
+                        y += 30.0;
+                    }
+                } else {
+                    canvas.text("SELECT A BASE GAME FIRST", 48.0, 185.0, 1.2, warning, 36);
+                }
+                canvas.rect(40.0, 355.0, 260.0, 52.0, button);
+                canvas.rect(325.0, 355.0, 260.0, 52.0, button);
+                canvas.rect(800.0, 455.0, 120.0, 36.0, button);
+                canvas.text("ADD UPDATE", 82.0, 375.0, 1.2, white, 24);
+                canvas.text("ADD DLC", 390.0, 375.0, 1.2, white, 20);
+                canvas.text("BACK", 840.0, 466.0, 1.0, white, 10);
+                canvas.text("SELECTED CONTENT IS NOT MOUNTED BY THIS BUILD", 42.0, 440.0, 0.85, warning, 54);
+            }
+            LauncherScreen::Library => {}
+        }
+        canvas.text(&truncate_ascii(&self.status, 78), 40.0, 520.0, 0.95, warning, 78);
+        canvas.into_rects()
+    }
+
+    fn handle_subscreen_tap(&mut self, x: f32, y: f32) -> bool {
+        match self.screen {
+            LauncherScreen::Library => false,
+            LauncherScreen::Browser => {
+                let mode = self.browser_mode.unwrap_or(storage::BrowserMode::GameFolder);
+                if y >= 445.0 && x >= 790.0 { self.close_subscreen(); return true; }
+                if y >= 445.0 && (475.0..645.0).contains(&x) {
+                    if !self.storage_access {
+                        self.status = String::from("OPENING ANDROID STORAGE ACCESS SETTINGS");
+                    } else { self.refresh_browser(); }
+                    return true;
+                }
+                if y >= 445.0 && (165.0..385.0).contains(&x) {
+                    if mode == storage::BrowserMode::GameFolder { self.use_current_game_folder(); }
+                    else { self.choose_browser_entry(self.browser_selected_index); }
+                    return true;
+                }
+                if y >= 445.0 && x <= 150.0 { self.browser_parent(); return true; }
+                if (150.0..440.0).contains(&y) && (30.0..690.0).contains(&x) {
+                    let row = ((y - 150.0) / 42.0) as usize;
+                    self.choose_browser_entry(self.browser_visible_start().saturating_add(row));
+                    return true;
+                }
+                true
+            }
+            LauncherScreen::KeyManager => {
+                if y >= 445.0 && x >= 790.0 { self.screen = LauncherScreen::Library; }
+                else if (180.0..250.0).contains(&y) && (40.0..640.0).contains(&x) { self.open_browser(storage::BrowserMode::ProdKeys); }
+                else if (290.0..360.0).contains(&y) && (40.0..640.0).contains(&x) { self.open_browser(storage::BrowserMode::TitleKeys); }
+                true
+            }
+            LauncherScreen::ContentManager => {
+                if y >= 445.0 && x >= 790.0 { self.screen = LauncherScreen::Library; }
+                else if (350.0..415.0).contains(&y) && (40.0..300.0).contains(&x) {
+                    if !self.entries.is_empty() { self.open_browser(storage::BrowserMode::UpdatePackage); }
+                } else if (350.0..415.0).contains(&y) && (325.0..585.0).contains(&x) {
+                    if !self.entries.is_empty() { self.open_browser(storage::BrowserMode::DlcPackage); }
+                }
+                true
+            }
+        }
     }
 
     #[cfg(feature = "graphics-diagnostics")]
@@ -1819,6 +2071,9 @@ impl LauncherState {
         if self.diagnostics_open {
             return self.diagnostics_overlay_rects(width, height);
         }
+        if self.screen != LauncherScreen::Library {
+            return self.settings_overlay_rects(width, height);
+        }
         let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else {
             return Vec::new();
         };
@@ -1852,10 +2107,11 @@ impl LauncherState {
                 );
             }
         }
-        canvas.rect(28.0, 455.0, 158.0, 36.0, button);
+        canvas.rect(28.0, 455.0, 120.0, 36.0, button);
+        canvas.rect(155.0, 455.0, 130.0, 36.0, button);
+        canvas.rect(292.0, 455.0, 95.0, 36.0, button);
+        canvas.rect(394.0, 455.0, 145.0, 36.0, button);
         canvas.rect(625.0, 410.0, 290.0, 60.0, button);
-        #[cfg(feature = "graphics-diagnostics")]
-        canvas.rect(205.0, 455.0, 230.0, 36.0, button);
         canvas.rect(800.0, 33.0, 120.0, 38.0, button);
 
         // Keep glyphs together by color so Vulkan clears each text layer in
@@ -1898,14 +2154,19 @@ impl LauncherState {
             canvas.text("AUTHENTICATED LOAD", 624.0, 266.0, 1.35, muted, 24);
             canvas.text("PROD.KEYS REQUIRED", 624.0, 295.0, 1.35, muted, 25);
             canvas.text("TITLE.KEYS WHEN NEEDED", 624.0, 322.0, 1.2, muted, 26);
+            canvas.text(if self.keys_dir.join("prod.keys").is_file() { "PROD.KEYS IMPORTED" } else { "PROD.KEYS MISSING" }, 624.0, 350.0, 0.95, if self.keys_dir.join("prod.keys").is_file() { white } else { warning }, 28);
+            canvas.text(if self.keys_dir.join("title.keys").is_file() { "TITLE.KEYS IMPORTED" } else { "TITLE.KEYS OPTIONAL" }, 624.0, 375.0, 0.95, muted, 28);
         } else {
             canvas.text("NO PACKAGE SELECTED", 624.0, 180.0, 1.35, muted, 25);
             canvas.text("COPY NSP OR XCI FILES", 624.0, 215.0, 1.2, muted, 27);
             canvas.text("INTO THE GAMES FOLDER", 624.0, 242.0, 1.2, muted, 27);
+            canvas.text(if self.keys_dir.join("prod.keys").is_file() { "PROD.KEYS IMPORTED" } else { "PROD.KEYS MISSING" }, 624.0, 290.0, 0.95, if self.keys_dir.join("prod.keys").is_file() { white } else { warning }, 28);
+            canvas.text(if self.keys_dir.join("title.keys").is_file() { "TITLE.KEYS IMPORTED" } else { "TITLE.KEYS OPTIONAL" }, 624.0, 318.0, 0.95, muted, 28);
         }
-        canvas.text("REFRESH", 48.0, 466.0, 1.55, white, 14);
-        #[cfg(feature = "graphics-diagnostics")]
-        canvas.text("GRAPHICS TESTS", 222.0, 466.0, 1.2, white, 18);
+        canvas.text("REFRESH", 48.0, 466.0, 1.1, white, 14);
+        canvas.text("FOLDER", 184.0, 466.0, 1.1, white, 12);
+        canvas.text("KEYS", 318.0, 466.0, 1.1, white, 10);
+        canvas.text("CONTENT", 423.0, 466.0, 1.0, white, 15);
         canvas.text(
             if self.loading { "LOADING..." } else { "LOAD TITLE" },
             700.0,
@@ -2150,6 +2411,38 @@ fn launcher_glyph(character: char) -> [u8; 7] {
 }
 
 #[cfg(target_os = "android")]
+fn request_android_all_files_access(app: &AndroidApp) -> Result<(), String> {
+    let app = app.clone();
+    // SAFETY: AndroidApp exposes this valid process-wide VM pointer.
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    app.run_on_java_main_thread(Box::new(move || {
+        let result = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            use jni::objects::{Global, JObject, JValue};
+            use jni::{jni_sig, jni_str};
+
+            let raw_activity = app.activity_as_ptr() as jni::sys::jobject;
+            // SAFETY: this is the unowned global Activity reference documented
+            // by android-activity and the cloned AndroidApp remains alive here.
+            let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw_activity)? };
+            let intent = env.new_object(jni_str!("android/content/Intent"), jni_sig!("()V"), &[])?;
+            let action = env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
+            let action_object: JObject = action.into();
+            env.call_method(&intent, jni_str!("setAction"), jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"), &[JValue::Object(&action_object)])?;
+            let package_text = env.new_string("package:com.peanuts.atmosphere")?;
+            let package_object: JObject = package_text.into();
+            let uri = env.call_static_method(jni_str!("android/net/Uri"), jni_str!("parse"), jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"), &[JValue::Object(&package_object)])?.l()?;
+            env.call_method(&intent, jni_str!("setData"), jni_sig!("(Landroid/net/Uri;)Landroid/content/Intent;"), &[JValue::Object(&uri)])?;
+            env.call_method(activity.as_ref(), jni_str!("startActivity"), jni_sig!("(Landroid/content/Intent;)V"), &[JValue::Object(&intent)])?;
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("Peanuts could not open Android storage access settings: {error}");
+        }
+    }));
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
 fn load_title_from_package_file(
     package_path: &Path,
     keys_dir: &Path,
@@ -2214,6 +2507,16 @@ fn handle_launcher_input_event(
     match input {
         InputEvent::KeyEvent(key) if key.action() == KeyAction::Down => {
             let key_code = u32::from(key.key_code());
+            if launcher.screen != LauncherScreen::Library {
+                match key_code {
+                    4 => launcher.close_subscreen(),
+                    19 => launcher.browser_selected_index = launcher.browser_selected_index.saturating_sub(1),
+                    20 => launcher.browser_selected_index = launcher.browser_selected_index.saturating_add(1).min(launcher.browser_entries.len().saturating_sub(1)),
+                    23 | 66 | 96 if launcher.screen == LauncherScreen::Browser => launcher.choose_browser_entry(launcher.browser_selected_index),
+                    _ => return InputStatus::Unhandled,
+                }
+                return InputStatus::Handled;
+            }
             #[cfg(feature = "graphics-diagnostics")]
             if launcher.diagnostics_open {
                 match key_code {
@@ -2422,6 +2725,7 @@ pub fn android_main(app: AndroidApp) {
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
     let mut frame_pacer = FramePacer::default();
     let mut launcher = LauncherState::new(&app);
+    let mut last_storage_access_check = Instant::now();
     let mut last_memory_policy_update: Option<Instant> = None;
     let memory_policy_interval = Duration::from_secs(5);
 
@@ -2724,8 +3028,26 @@ pub fn android_main(app: AndroidApp) {
             }
         });
 
-        if destroy_requested {
-            break;
+        if destroy_requested { break; }
+
+        if launcher.status == "OPENING ANDROID STORAGE ACCESS SETTINGS" {
+            match request_android_all_files_access(&app) {
+                Ok(()) => launcher.status = String::from("ENABLE ALL FILES ACCESS, THEN RETURN HERE"),
+                Err(error) => launcher.status = error,
+            }
+        }
+        if last_storage_access_check.elapsed() >= Duration::from_secs(1) {
+            let accessible = storage::shared_storage_is_accessible();
+            if accessible != launcher.storage_access {
+                launcher.storage_access = accessible;
+                if accessible && launcher.screen == LauncherScreen::Browser {
+                    launcher.browser_dir = storage::shared_storage_root();
+                    launcher.browser_selected_index = 0;
+                    launcher.refresh_browser();
+                }
+                launcher.status = if accessible { String::from("SHARED STORAGE ACCESS GRANTED") } else { String::from("SHARED STORAGE ACCESS NOT GRANTED") };
+            }
+            last_storage_access_check = Instant::now();
         }
 
         // Refresh the process-owned guest backing ceiling after memory pressure

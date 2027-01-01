@@ -19,3 +19,4 @@ peanuts-graphics-core = { path = "../peanuts-graphics-core" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "=0.6.2", default-features = false, features = ["native-activity"] }
+jni = { version = "=0.22.5" }
