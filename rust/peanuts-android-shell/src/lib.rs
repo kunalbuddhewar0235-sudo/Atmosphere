@@ -339,7 +339,7 @@ mod device_memory_policy_tests {
         let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
         assert_eq!(diagnostic.requested_budget_bytes, 0);
         assert!(diagnostic.detail.contains("available host memory is below"));
-        assert!(diagnostic.detail.contains("available=1500 MiB"));
+        assert!(diagnostic.detail.contains("available=1464 MiB"));
         assert!(diagnostic.detail.contains("reserve=2048 MiB"));
     }
 
