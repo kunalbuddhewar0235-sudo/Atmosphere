@@ -267,7 +267,8 @@ pub fn decode_guest_blend_attachment(
 
 pub fn abi_self_check() -> bool {
     GuestColorBlendAttachment::disabled().cache_key_words()[0] == 0
-        && GuestColorBlendAttachment::disabled().cache_key_words()[7] == 0x1111
+        && GuestColorBlendAttachment::disabled().cache_key_words()[7]
+            == vk::ColorComponentFlags::RGBA.as_raw() as u32
         && core::mem::size_of::<GuestColorBlendAttachment>() <= 32
 }
 
