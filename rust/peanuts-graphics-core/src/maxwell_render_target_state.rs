@@ -10,9 +10,9 @@ use crate::maxwell_render_state::{
 };
 use ash::vk;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub const MAX_GUEST_COLOR_TARGET_BYTES: u64 = 64 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaxwellColorTargetError {
     InvalidTargetIndex,
     MissingRegister(&'static str),
