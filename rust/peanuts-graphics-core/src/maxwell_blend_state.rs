@@ -212,10 +212,40 @@ impl From<&RawGlobalBlendState> for RawBlendEquation {
     }
 }
 
+impl RawBlendEquation {
+    /// Maxwell3D reset defaults: separate alpha off; ADD with ONE/ZERO for
+    /// both color and alpha. The guest need not rewrite untouched registers.
+    fn with_hardware_defaults(mut self) -> Self {
+        if self.separate_alpha.valid == 0 {
+            self.separate_alpha = RawMethodValue { raw: 0, valid: 1 };
+        }
+        if self.color_operation.valid == 0 {
+            self.color_operation = RawMethodValue { raw: 1, valid: 1 };
+        }
+        if self.color_source_factor.valid == 0 {
+            self.color_source_factor = RawMethodValue { raw: 2, valid: 1 };
+        }
+        if self.color_destination_factor.valid == 0 {
+            self.color_destination_factor = RawMethodValue { raw: 1, valid: 1 };
+        }
+        if self.alpha_operation.valid == 0 {
+            self.alpha_operation = RawMethodValue { raw: 1, valid: 1 };
+        }
+        if self.alpha_source_factor.valid == 0 {
+            self.alpha_source_factor = RawMethodValue { raw: 2, valid: 1 };
+        }
+        if self.alpha_destination_factor.valid == 0 {
+            self.alpha_destination_factor = RawMethodValue { raw: 1, valid: 1 };
+        }
+        self
+    }
+}
+
 fn decode_enabled_equation(
     raw: RawBlendEquation,
     write_mask: vk::ColorComponentFlags,
 ) -> Result<GuestColorBlendAttachment, MaxwellBlendStateError> {
+    let raw = raw.with_hardware_defaults();
     let separate_alpha = required(raw.separate_alpha, "separate_alpha")?;
     if separate_alpha > 1 {
         return Err(MaxwellBlendStateError::InvalidSeparateAlpha(separate_alpha));
@@ -303,7 +333,12 @@ pub fn decode_guest_blend_attachment(
         return Ok(disabled);
     }
 
-    let mode = required(snapshot.blend_state_per_target, "blend_state_per_target")?;
+    // The B197 mode bit is reset to zero (shared/global blending).
+    let mode = if snapshot.blend_state_per_target.valid == 0 {
+        0
+    } else {
+        snapshot.blend_state_per_target.raw
+    };
     match mode {
         0 => decode_enabled_equation(RawBlendEquation::from(&snapshot.global_blend), write_mask),
         1 => decode_enabled_equation(RawBlendEquation::from(target_zero), write_mask),
@@ -484,20 +519,39 @@ mod tests {
     }
 
     #[test]
-    fn shared_mode_requires_captured_mode_and_selected_global_registers() {
+    fn shared_mode_uses_maxwell_reset_defaults_when_registers_are_unwritten() {
         let mut snapshot = MaxwellRenderStateSnapshot::default();
         snapshot.blend_targets[0].enable = value(1);
-        assert_eq!(
-            decode_guest_blend_attachment(&snapshot),
-            Err(MaxwellBlendStateError::MissingRegister("blend_state_per_target")),
-        );
 
-        snapshot.blend_state_per_target = value(0);
-        assert_eq!(
-            decode_guest_blend_attachment(&snapshot),
-            Err(MaxwellBlendStateError::MissingRegister("separate_alpha")),
-        );
+        let state = decode_guest_blend_attachment(&snapshot)
+            .expect("shared mode and blend equation use Maxwell reset defaults");
+        assert!(state.enabled);
+        assert_eq!(state.color_operation, vk::BlendOp::ADD);
+        assert_eq!(state.source_color, vk::BlendFactor::ONE);
+        assert_eq!(state.destination_color, vk::BlendFactor::ZERO);
+        assert_eq!(state.alpha_operation, vk::BlendOp::ADD);
+        assert_eq!(state.source_alpha, vk::BlendFactor::ONE);
+        assert_eq!(state.destination_alpha, vk::BlendFactor::ZERO);
+    }
 
+    #[test]
+    fn independent_mode_uses_maxwell_reset_defaults_for_unwritten_rt0_equation() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.blend_targets[0].enable = value(1);
+        snapshot.blend_state_per_target = value(1);
+
+        let state = decode_guest_blend_attachment(&snapshot)
+            .expect("independent mode's RT0 equation has Maxwell reset defaults");
+        assert!(state.enabled);
+        assert_eq!(state.color_operation, vk::BlendOp::ADD);
+        assert_eq!(state.source_color, vk::BlendFactor::ONE);
+        assert_eq!(state.destination_color, vk::BlendFactor::ZERO);
+    }
+
+    #[test]
+    fn rejects_invalid_blend_mode_selector_values() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.blend_targets[0].enable = value(1);
         snapshot.blend_state_per_target = value(2);
         assert_eq!(
             decode_guest_blend_attachment(&snapshot),
