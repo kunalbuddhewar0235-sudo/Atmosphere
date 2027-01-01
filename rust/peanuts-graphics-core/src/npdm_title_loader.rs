@@ -223,6 +223,7 @@ mod tests {
                 &archive,
                 DEFAULT_NPDM_ENTRY_NAME,
                 0x0100_0000_0000_9999,
+                None,
                 |bytes| authenticate_npdm_with_trust_modulus_for_tests(bytes, &modulus, 0),
             )
             .err(),
@@ -245,6 +246,7 @@ mod tests {
                 &archive,
                 "missing.npdm",
                 0x0100_0000_0000_1234,
+                None,
                 |bytes| authenticate_npdm_with_trust_modulus_for_tests(bytes, &modulus, 0),
             )
             .err(),
@@ -260,6 +262,7 @@ mod tests {
                 &oversized_pfs0,
                 DEFAULT_NPDM_ENTRY_NAME,
                 0x0100_0000_0000_1234,
+                None,
                 |bytes| authenticate_npdm_with_trust_modulus_for_tests(bytes, &modulus, 0),
             )
             .err(),
@@ -276,6 +279,7 @@ mod tests {
                 &invalid_pfs0,
                 DEFAULT_NPDM_ENTRY_NAME,
                 0x0100_0000_0000_1234,
+                None,
                 |bytes| authenticate_npdm_with_trust_modulus_for_tests(bytes, &modulus, 0),
             )
             .err(),
