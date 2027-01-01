@@ -1038,17 +1038,28 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
         return plan_status;
     }
 
-    unsafe {
+    // Keep the report's total unchanged, but pass only the CPU-side share
+    // into GuestMemoryPools. The Adreno allocator receives the disjoint GPU
+    // quarter from the same plan through the shell's GPU-budget update path.
+    let (cpu_guest_memory_budget_bytes, _) =
+        split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
+    let status = unsafe {
         peanuts_title_session_create_from_pfs0_owned_fd(
             owned_fd,
             prod_keys,
             prod_keys_size,
             title_keys,
             title_keys_size,
-            plan.guest_memory_budget_bytes,
+            cpu_guest_memory_budget_bytes,
             output,
         )
+    };
+    if status == TITLE_SESSION_OK {
+        if let Some(report) = unsafe { output.as_mut() } {
+            report.guest_memory_budget_bytes = plan.guest_memory_budget_bytes;
+        }
     }
+    status
 }
 
 /// Load a complete NSP/PFS0 title and retain its process runtime.
