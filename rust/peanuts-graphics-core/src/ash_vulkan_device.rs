@@ -168,6 +168,45 @@ pub struct SwapchainPresentError {
     pub submitted: bool,
 }
 
+#[cfg(feature = "graphics-diagnostics")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VulkanGuestColorTargetDiagnosticStatus {
+    #[default]
+    NotRun,
+    Passed,
+    Failed,
+}
+
+#[cfg(feature = "graphics-diagnostics")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VulkanGuestColorTargetDiagnosticReport {
+    pub buffer_allocation: VulkanGuestColorTargetDiagnosticStatus,
+    pub image_allocation: VulkanGuestColorTargetDiagnosticStatus,
+    pub buffer_to_image_upload: VulkanGuestColorTargetDiagnosticStatus,
+    pub color_attachment_clear: VulkanGuestColorTargetDiagnosticStatus,
+    pub image_to_buffer_writeback: VulkanGuestColorTargetDiagnosticStatus,
+    pub fence_completion: VulkanGuestColorTargetDiagnosticStatus,
+    pub readback_validation: VulkanGuestColorTargetDiagnosticStatus,
+    pub resource_reclamation: VulkanGuestColorTargetDiagnosticStatus,
+    pub failure: Option<&'static str>,
+    pub vulkan_error: Option<vk::Result>,
+}
+
+#[cfg(feature = "graphics-diagnostics")]
+impl VulkanGuestColorTargetDiagnosticReport {
+    pub fn passed(self) -> bool {
+        self.buffer_allocation == VulkanGuestColorTargetDiagnosticStatus::Passed
+            && self.image_allocation == VulkanGuestColorTargetDiagnosticStatus::Passed
+            && self.buffer_to_image_upload == VulkanGuestColorTargetDiagnosticStatus::Passed
+            && self.color_attachment_clear == VulkanGuestColorTargetDiagnosticStatus::Passed
+            && self.image_to_buffer_writeback == VulkanGuestColorTargetDiagnosticStatus::Passed
+            && self.fence_completion == VulkanGuestColorTargetDiagnosticStatus::Passed
+            && self.readback_validation == VulkanGuestColorTargetDiagnosticStatus::Passed
+            && self.resource_reclamation == VulkanGuestColorTargetDiagnosticStatus::Passed
+            && self.failure.is_none()
+    }
+}
+
 pub fn abi_self_check() -> bool {
     queue_supports_graphics_compute_present(
         vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
@@ -1587,6 +1626,335 @@ mod android {
         /// single-layer 2D Switch texture header. The image is created with all
         /// declared mips and transfer-destination/sample usage; data remains
         /// UNDEFINED until a fence-owned upload ticket completes.
+        /// Run an isolated B197 RT0 PITCH upload/attachment/writeback test.
+        ///
+        /// The test seeds a temporary 64x4 RGBA8 guest buffer, uploads it to a
+        /// Vulkan image, clears only its first pixel through the LOAD render
+        /// pass, writes it back, waits for a real queue fence and verifies that
+        /// untouched pixels survive. It never reads or modifies title memory.
+        #[cfg(feature = "graphics-diagnostics")]
+        pub fn run_guest_color_target_pitch_diagnostic(
+            &self,
+        ) -> VulkanGuestColorTargetDiagnosticReport {
+            use super::{
+                VulkanGuestColorTargetDiagnosticReport as Report,
+                VulkanGuestColorTargetDiagnosticStatus as Status,
+            };
+
+            let mut report = Report::default();
+            let Some(manager) = self.gpu_memory_manager.as_ref() else {
+                report.failure = Some("DEVICE GPU MEMORY MANAGER UNAVAILABLE");
+                report.buffer_allocation = Status::Failed;
+                return report;
+            };
+            if let Err(error) = unsafe { self.device.device_wait_idle() } {
+                report.failure = Some("INITIAL DEVICE-IDLE CHECK FAILED");
+                report.vulkan_error = Some(error);
+                return report;
+            }
+
+            let baseline = manager.stats();
+            let allocation = match manager.allocate(4096, 4096, ResourceAccess::ReadWrite) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    report.failure = Some("ISOLATED GUEST BUFFER ALLOCATION FAILED");
+                    report.buffer_allocation = Status::Failed;
+                    return report;
+                }
+            };
+            report.buffer_allocation = Status::Passed;
+
+            let cleanup = |target: Option<VulkanGuestColorTarget>,
+                           command_pool: Option<vk::CommandPool>,
+                           fence: Option<vk::Fence>| -> bool {
+                drop(target);
+                unsafe {
+                    if let Some(fence) = fence {
+                        self.device.destroy_fence(fence, None);
+                    }
+                    if let Some(pool) = command_pool {
+                        self.device.destroy_command_pool(pool, None);
+                    }
+                }
+                manager.release(allocation).is_ok()
+            };
+            let verify_reclamation = |released: bool| {
+                let after = manager.stats();
+                released
+                    && after.allocation_count == baseline.allocation_count
+                    && after.used_bytes == baseline.used_bytes
+            };
+
+            let mut seed = [0u8; 1024];
+            for pixel in seed.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+            }
+            if manager.write_cpu(allocation, 0, &seed).is_err()
+                || manager.flush_cpu_writes(allocation, 0, seed.len() as u64).is_err()
+            {
+                report.failure = Some("GUEST BUFFER INITIALIZATION OR FLUSH FAILED");
+                let released = cleanup(None, None, None);
+                report.resource_reclamation = if verify_reclamation(released) {
+                    Status::Passed
+                } else {
+                    Status::Failed
+                };
+                return report;
+            }
+
+            let descriptor = MaxwellColorTargetDescriptor {
+                index: 0,
+                gpu_address: allocation.gpu_virtual_address,
+                width: 256,
+                height: 4,
+                format: crate::maxwell_render_target_state::MaxwellColorTargetFormat {
+                    raw: 0xd5,
+                    vk_format: vk::Format::R8G8B8A8_UNORM,
+                    bytes_per_pixel: 4,
+                },
+                layout: crate::maxwell_render_target_state::MaxwellColorTargetLayout::Pitch,
+                third_dimension: 1,
+                third_dimension_is_depth: false,
+                raw_array_pitch: 0,
+                layer_offset: 0,
+                raw_memory_layout: 1 << 12,
+            };
+            let target = match self.create_guest_color_target(manager, descriptor) {
+                Ok(target) => target,
+                Err(_) => {
+                    report.failure = Some("B197 RT0 VULKAN IMAGE OR ATTACHMENT CREATION FAILED");
+                    let released = cleanup(None, None, None);
+                    report.resource_reclamation = if verify_reclamation(released) {
+                        Status::Passed
+                    } else {
+                        Status::Failed
+                    };
+                    return report;
+                }
+            };
+            report.image_allocation = Status::Passed;
+
+            let pool_info = vk::CommandPoolCreateInfo::default()
+                .queue_family_index(self.graphics_queue_family)
+                .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+            let command_pool = match unsafe { self.device.create_command_pool(&pool_info, None) } {
+                Ok(pool) => pool,
+                Err(error) => {
+                    report.failure = Some("DIAGNOSTIC COMMAND POOL CREATION FAILED");
+                    report.vulkan_error = Some(error);
+                    let released = cleanup(Some(target), None, None);
+                    report.resource_reclamation = if verify_reclamation(released) {
+                        Status::Passed
+                    } else {
+                        Status::Failed
+                    };
+                    return report;
+                }
+            };
+            let allocate_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(command_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let command_buffer = match unsafe { self.device.allocate_command_buffers(&allocate_info) } {
+                Ok(buffers) if buffers.len() == 1 => buffers[0],
+                Ok(_) => {
+                    report.failure = Some("DIAGNOSTIC COMMAND BUFFER COUNT WAS INVALID");
+                    let released = cleanup(Some(target), Some(command_pool), None);
+                    report.resource_reclamation = if verify_reclamation(released) {
+                        Status::Passed
+                    } else {
+                        Status::Failed
+                    };
+                    return report;
+                }
+                Err(error) => {
+                    report.failure = Some("DIAGNOSTIC COMMAND BUFFER ALLOCATION FAILED");
+                    report.vulkan_error = Some(error);
+                    let released = cleanup(Some(target), Some(command_pool), None);
+                    report.resource_reclamation = if verify_reclamation(released) {
+                        Status::Passed
+                    } else {
+                        Status::Failed
+                    };
+                    return report;
+                }
+            };
+            let fence = match unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+                Ok(fence) => fence,
+                Err(error) => {
+                    report.failure = Some("DIAGNOSTIC FENCE CREATION FAILED");
+                    report.vulkan_error = Some(error);
+                    let released = cleanup(Some(target), Some(command_pool), None);
+                    report.resource_reclamation = if verify_reclamation(released) {
+                        Status::Passed
+                    } else {
+                        Status::Failed
+                    };
+                    return report;
+                }
+            };
+
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            if let Err(error) = unsafe { self.device.begin_command_buffer(command_buffer, &begin) } {
+                report.failure = Some("DIAGNOSTIC COMMAND BUFFER BEGIN FAILED");
+                report.vulkan_error = Some(error);
+                let released = cleanup(Some(target), Some(command_pool), Some(fence));
+                report.resource_reclamation = if verify_reclamation(released) {
+                    Status::Passed
+                } else {
+                    Status::Failed
+                };
+                return report;
+            }
+
+            unsafe {
+                target.record_pitch_upload(&self.device, command_buffer);
+                let target_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(target.render_pass())
+                    .framebuffer(target.framebuffer())
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: target.extent(),
+                    });
+                self.device.cmd_begin_render_pass(
+                    command_buffer,
+                    &target_begin,
+                    vk::SubpassContents::INLINE,
+                );
+                let clear_attachments = [vk::ClearAttachment::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .color_attachment(0)
+                    .clear_value(vk::ClearValue {
+                        color: vk::ClearColorValue {
+                            float32: [1.0, 0.0, 0.0, 1.0],
+                        },
+                    })];
+                let clear_rects = [vk::ClearRect::default()
+                    .rect(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width: 1, height: 1 },
+                    })
+                    .base_array_layer(0)
+                    .layer_count(1)];
+                self.device.cmd_clear_attachments(
+                    command_buffer,
+                    &clear_attachments,
+                    &clear_rects,
+                );
+                self.device.cmd_end_render_pass(command_buffer);
+                target.record_pitch_writeback(&self.device, command_buffer);
+            }
+            if let Err(error) = unsafe { self.device.end_command_buffer(command_buffer) } {
+                report.failure = Some("DIAGNOSTIC COMMAND BUFFER RECORDING FAILED");
+                report.vulkan_error = Some(error);
+                let released = cleanup(Some(target), Some(command_pool), Some(fence));
+                report.resource_reclamation = if verify_reclamation(released) {
+                    Status::Passed
+                } else {
+                    Status::Failed
+                };
+                return report;
+            }
+
+            let command_buffers = [command_buffer];
+            let submit = [vk::SubmitInfo::default().command_buffers(&command_buffers)];
+            let submit_result = {
+                let _queue_guard = self.graphics_queue_lock.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                unsafe { self.device.queue_submit(self.graphics_queue, &submit, fence) }
+            };
+            if let Err(error) = submit_result {
+                report.failure = Some("DIAGNOSTIC GPU QUEUE SUBMISSION FAILED");
+                report.vulkan_error = Some(error);
+                let released = cleanup(Some(target), Some(command_pool), Some(fence));
+                report.resource_reclamation = if verify_reclamation(released) {
+                    Status::Passed
+                } else {
+                    Status::Failed
+                };
+                return report;
+            }
+
+            if let Err(error) = unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) } {
+                report.failure = Some("DIAGNOSTIC FENCE WAIT FAILED");
+                report.vulkan_error = Some(error);
+                match unsafe { self.device.device_wait_idle() } {
+                    Ok(()) => {
+                        let released = cleanup(Some(target), Some(command_pool), Some(fence));
+                        report.resource_reclamation = if verify_reclamation(released) {
+                            Status::Passed
+                        } else {
+                            Status::Failed
+                        };
+                    }
+                    Err(_) => {
+                        // Never destroy resources while queue completion is unknown.
+                        core::mem::forget(target);
+                        core::mem::forget(command_pool);
+                        core::mem::forget(fence);
+                        report.resource_reclamation = Status::Failed;
+                        report.failure = Some("FENCE AND DEVICE-IDLE PROOFS FAILED; GPU RESOURCES RETAINED");
+                    }
+                }
+                report.fence_completion = Status::Failed;
+                return report;
+            }
+            report.fence_completion = Status::Passed;
+
+            match manager.read_cpu(allocation, 0, seed.len()) {
+                Ok(readback) if readback.len() == seed.len() => {
+                    let first_pixel_matches = readback[0..4] == [255, 0, 0, 255];
+                    let untouched_pixels_preserved = readback[4..]
+                        .chunks_exact(4)
+                        .all(|pixel| pixel == [0x11, 0x22, 0x33, 0x44]);
+                    report.color_attachment_clear = if first_pixel_matches {
+                        Status::Passed
+                    } else {
+                        Status::Failed
+                    };
+                    report.buffer_to_image_upload = if untouched_pixels_preserved {
+                        Status::Passed
+                    } else {
+                        Status::Failed
+                    };
+                    report.image_to_buffer_writeback = if first_pixel_matches
+                        && untouched_pixels_preserved
+                    {
+                        Status::Passed
+                    } else {
+                        Status::Failed
+                    };
+                    report.readback_validation = if first_pixel_matches
+                        && untouched_pixels_preserved
+                    {
+                        Status::Passed
+                    } else {
+                        Status::Failed
+                    };
+                    if report.readback_validation != Status::Passed {
+                        report.failure = Some("RT0 PIXEL READBACK DID NOT MATCH EXPECTED TEST PATTERN");
+                    }
+                }
+                _ => {
+                    report.failure = Some("RT0 GUEST BUFFER READBACK FAILED");
+                    report.readback_validation = Status::Failed;
+                    report.image_to_buffer_writeback = Status::Failed;
+                }
+            }
+
+            let released = cleanup(Some(target), Some(command_pool), Some(fence));
+            report.resource_reclamation = if verify_reclamation(released) {
+                Status::Passed
+            } else {
+                Status::Failed
+            };
+            if report.resource_reclamation != Status::Passed && report.failure.is_none() {
+                report.failure = Some("RT0 GPU RESOURCES WERE NOT FULLY RECLAIMED");
+            }
+            report
+        }
+
         pub fn create_guest_texture_image(
             &self,
             memory_manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
