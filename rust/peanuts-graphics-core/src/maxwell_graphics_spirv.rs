@@ -1,10 +1,10 @@
 //! SPIR-V 1.3 vertex and fragment shader emitters for Maxwell-to-Vulkan graphics.
 //!
 //! Includes:
-//! 1. The bootstrap passthrough shader pair (`emit_bootstrap_*`), used ONLY
-//!    when no guest Maxwell shaders are attached to the draw.
-//! 2. `emit_gm20b_graphics_spirv`, emitting validated SPIR-V 1.3 for verified
-//!    single-block Switch GM20B Vertex and Fragment IR produced by
+//! 1. A bootstrap passthrough pair (`emit_bootstrap_*`) available only to unit
+//!    tests and the explicit `bringup-diagnostics` feature; it is not a guest shader.
+//! 2. `emit_gm20b_graphics_spirv`, emitting validated SPIR-V 1.3 for the supported
+//!    Switch GM20B Vertex and Fragment IR subset produced by
 //!    `maxwell_gm20b_graphics::decode_and_lower_gm20b_graphics_program`.
 //!
 //! Bootstrap interface contract:
@@ -130,6 +130,7 @@ fn finalize_module(bound: u32, body: Vec<u32>) -> Result<SpirvShaderModule, Spir
 /// - `location = 0`: `vec3<f32>` position (`xyz`, extended with `w = 1.0`)
 /// - `location = 1`: `vec4<f32>` RGBA color
 /// and emitting `BuiltIn Position` (`vec4<f32>`) and `location = 0` color.
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub fn emit_bootstrap_passthrough_vertex_spirv() -> Result<SpirvShaderModule, SpirvEmitError> {
     let mut next_id = 1u32;
     let mut alloc = || -> Result<u32, SpirvEmitError> {
@@ -215,6 +216,7 @@ pub fn emit_bootstrap_passthrough_vertex_spirv() -> Result<SpirvShaderModule, Sp
 
 /// Emits a SPIR-V 1.3 fragment shader forwarding interpolated `location = 0`
 /// `vec4<f32>` color directly to color attachment `location = 0`.
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub fn emit_bootstrap_passthrough_fragment_spirv() -> Result<SpirvShaderModule, SpirvEmitError> {
     let mut next_id = 1u32;
     let mut alloc = || -> Result<u32, SpirvEmitError> {
@@ -275,11 +277,13 @@ pub fn emit_bootstrap_passthrough_fragment_spirv() -> Result<SpirvShaderModule, 
 }
 
 /// Paired vertex/fragment SPIR-V modules matching the bootstrap passthrough ABI.
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub struct BootstrapGraphicsShaderPair {
     pub vertex: SpirvShaderModule,
     pub fragment: SpirvShaderModule,
 }
 
+#[cfg(any(test, feature = "bringup-diagnostics"))]
 pub fn emit_bootstrap_graphics_shader_pair() -> Result<BootstrapGraphicsShaderPair, SpirvEmitError> {
     Ok(BootstrapGraphicsShaderPair {
         vertex: emit_bootstrap_passthrough_vertex_spirv()?,
@@ -948,29 +952,15 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
     finalize_module(b.next_id, words)
 }
 
+/// Checks SPIR-V emitter ABI constants without generating synthetic guest shaders.
+/// Full bootstrap and GM20B shader emission behavior is covered by unit tests.
 pub fn abi_self_check() -> bool {
-    let Ok(pair) = emit_bootstrap_graphics_shader_pair() else {
-        return false;
-    };
-    let (vs_bytes, fs_bytes) = crate::maxwell_gm20b_graphics::build_gm20b_passthrough_program_pair();
-    let Ok(vs_ir) = crate::maxwell_gm20b_graphics::decode_and_lower_gm20b_graphics_program(
-        ShaderStage::Vertex,
-        &vs_bytes,
-    ) else {
-        return false;
-    };
-    let Ok(fs_ir) = crate::maxwell_gm20b_graphics::decode_and_lower_gm20b_graphics_program(
-        ShaderStage::Fragment,
-        &fs_bytes,
-    ) else {
-        return false;
-    };
-    pair.vertex.validate().is_ok()
-        && pair.fragment.validate().is_ok()
-        && pair.vertex.words().first() == Some(&SPIRV_MAGIC)
-        && pair.fragment.words().first() == Some(&SPIRV_MAGIC)
-        && emit_gm20b_graphics_spirv(&vs_ir).is_ok()
-        && emit_gm20b_graphics_spirv(&fs_ir).is_ok()
+    SPIRV_MAGIC == 0x0723_0203
+        && SPIRV_VERSION_1_3 == 0x0001_0300
+        && CAPABILITY_SHADER == 1
+        && EXECUTION_MODEL_VERTEX == 0
+        && EXECUTION_MODEL_FRAGMENT == 4
+        && EXECUTION_MODE_ORIGIN_UPPER_LEFT == 7
 }
 
 #[cfg(test)]

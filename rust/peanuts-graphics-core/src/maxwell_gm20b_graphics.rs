@@ -1376,7 +1376,8 @@ pub fn validate_vertex_fragment_linkage(
     Ok(())
 }
 
-/// Instruction encoders for constructing verified GM20B graphics program fixtures in tests.
+/// Test-only encoders for constructing GM20B decoder fixtures.
+#[cfg(test)]
 pub mod encode {
     use super::*;
 
@@ -1501,8 +1502,9 @@ pub mod encode {
     }
 }
 
-/// Builds a verified passthrough GM20B Vertex + Fragment shader program pair matching
-/// `MaxwellBringupTriangleFixture` (`location 0 = vec3<f32> position`, `location 1 = vec4<f32> color`).
+/// Builds a synthetic passthrough GM20B Vertex + Fragment pair for decoder tests.
+/// This is not a game shader and must not be run as a production startup check.
+#[cfg(test)]
 pub fn build_gm20b_passthrough_program_pair() -> (Vec<u8>, Vec<u8>) {
     use crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT;
     let mut vs_in = [[false; 4]; MAXWELL_GENERIC_ATTR_COUNT];
@@ -1543,15 +1545,13 @@ pub fn build_gm20b_passthrough_program_pair() -> (Vec<u8>, Vec<u8>) {
     (vs_bytes, fs_bytes)
 }
 
+/// Checks the fixed GM20B ABI constants without constructing synthetic shaders.
+/// Decoder and linkage behavior is covered by the `#[cfg(test)]` fixture suite.
 pub fn abi_self_check() -> bool {
-    let (vs, fs) = build_gm20b_passthrough_program_pair();
-    let Ok(vs_ir) = decode_and_lower_gm20b_graphics_program(ShaderStage::Vertex, &vs) else {
-        return false;
-    };
-    let Ok(fs_ir) = decode_and_lower_gm20b_graphics_program(ShaderStage::Fragment, &fs) else {
-        return false;
-    };
-    validate_vertex_fragment_linkage(&vs_ir, &fs_ir).is_ok()
+    MAXWELL_PT == 7
+        && MAXWELL_RZ == u8::MAX
+        && MAXWELL_CBUF_BANKS == 18
+        && MAXWELL_COLOR_TARGET_COUNT > 0
 }
 
 #[cfg(test)]
