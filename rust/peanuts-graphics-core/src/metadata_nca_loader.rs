@@ -11,7 +11,9 @@ use crate::guest_memory_pools::GuestMemoryPools;
 use crate::{
     cnmt_catalog::is_canonical_nca_entry_name,
     cnmt_title_loader::{
-        load_verified_cnmt_from_nca_pfs0_auto, VerifiedCnmt, VerifiedCnmtLoadError,
+        load_verified_cnmt_from_nca_pfs0_auto,
+        load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools,
+        VerifiedCnmt, VerifiedCnmtLoadError,
     },
     nca_filesystem::{
         inspect_nca_content_type, with_authenticated_metadata_nca_filesystem_from_package_entry,
@@ -132,7 +134,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
                 filesystem_index,
                 pools,
                 |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto(verified_data)
+                    load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(verified_data, pools)
                 },
             ),
             None => with_authenticated_metadata_nca_filesystem_from_package_entry(
@@ -244,7 +246,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
                 filesystem_index,
                 pools,
                 |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto(verified_data)
+                    load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(verified_data, pools)
                 },
             ),
             None => with_authenticated_metadata_nca_filesystem_from_package_entry(
