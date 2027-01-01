@@ -835,6 +835,34 @@ impl GuestProcessSessionCoordinator {
         Ok(step)
     }
 
+    /// Attach an authenticated read-only RomFS backend to this process's FSP-SRV.
+    /// This is process-owned IPC state; the Arc pins the backend until all FSP
+    /// sessions and their open file/directory objects are retired.
+    pub fn mount_read_only_fsp_filesystem(
+        &mut self,
+        token: &GuestProcessToken,
+        backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot]
+            .as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.mount_read_only_fsp_filesystem(backend)
+            .map_err(GuestProcessCoordinatorError::Ipc)
+    }
+
+    pub fn unmount_read_only_fsp_filesystem(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot]
+            .as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.unmount_read_only_fsp_filesystem();
+        Ok(())
+    }
+
     pub fn nvdrv_open(
         &mut self,
         token: &GuestProcessToken,
