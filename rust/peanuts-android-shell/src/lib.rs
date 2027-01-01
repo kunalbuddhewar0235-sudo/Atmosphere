@@ -662,13 +662,34 @@ fn native_bindings_for_batch(
 }
 
 #[cfg(target_os = "android")]
+fn cancel_prepared_native_gpu_submission(
+    active: &mut ActiveVulkanWindow,
+    manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+) -> Result<(), String> {
+    let Some(serial) = active.pending_gpu_memory_submission_serial else {
+        return Ok(());
+    };
+    manager.cancel_submission(serial)
+        .map_err(|error| format!("prepared native GPU submission {serial} cancellation failed: {error:?}"))?;
+    active.pending_gpu_memory_submission_serial = None;
+    active.pending_gpu_memory_session_handle = None;
+    active.pending_gpu_memory_resource_ids.clear();
+    active.pending_gpu_memory_write_resource_ids.clear();
+    active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
 fn prepare_guest_color_target_for_batch(
     active: &mut ActiveVulkanWindow,
     batch: &StagedGraphicsDrawBatch,
     manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
 ) -> Result<Option<GpuAllocationIdentity>, String> {
     if batch.draws.is_empty() {
-        active.guest_color_target = None;
+        if active.guest_color_target.is_some() {
+            cancel_prepared_native_gpu_submission(active, manager)?;
+            active.guest_color_target = None;
+        }
         return Ok(None);
     }
     let mut selected = None;
@@ -697,7 +718,10 @@ fn prepare_guest_color_target_for_batch(
     }
 
     let Some(descriptor) = selected else {
-        active.guest_color_target = None;
+        if active.guest_color_target.is_some() {
+            cancel_prepared_native_gpu_submission(active, manager)?;
+            active.guest_color_target = None;
+        }
         return Ok(None);
     };
     let byte_len = descriptor.pitch_writeback_byte_len()
@@ -723,6 +747,7 @@ fn prepare_guest_color_target_for_batch(
             && target.writeback_byte_len() == byte_len
     });
     if !already_bound {
+        cancel_prepared_native_gpu_submission(active, manager)?;
         let target = active._gpu.create_guest_color_target(manager, descriptor)
             .map_err(|error| format!("B197 guest color-target Vulkan allocation failed: {error:?}"))?;
         if target.allocation() != resolved.allocation
@@ -1299,6 +1324,8 @@ struct ActiveVulkanWindow {
     next_gpu_memory_submission_serial: u64,
     pending_gpu_memory_submission_serial: Option<u64>,
     pending_gpu_memory_session_handle: Option<u64>,
+    pending_gpu_memory_resource_ids: Vec<u64>,
+    pending_gpu_memory_write_resource_ids: Vec<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
     // Keep images alive across the draw submission until the real frame fence
     // signals. This field drops before VulkanAndroidDevice destroys VkDevice.
@@ -2270,6 +2297,8 @@ pub fn android_main(app: AndroidApp) {
                                     next_gpu_memory_submission_serial: 1,
                                     pending_gpu_memory_submission_serial: None,
                                     pending_gpu_memory_session_handle: None,
+                                    pending_gpu_memory_resource_ids: Vec::new(),
+                                    pending_gpu_memory_write_resource_ids: Vec::new(),
                                     in_flight_gpu_memory_submission_serial: None,
                                     guest_texture_resources: Vec::new(),
                                     _gpu: gpu,
