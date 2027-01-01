@@ -14410,6 +14410,8 @@ mod fsp_ipc_tests {
         memory.map(0x10_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
         let mut process = GuestProcessSession::new();
         process.create(memory).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
         process
     }
 
