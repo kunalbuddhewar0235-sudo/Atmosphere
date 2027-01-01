@@ -112,6 +112,9 @@ pub struct MaxwellRenderStateSnapshot {
     pub viewport_pixel: RawMethodValue,
     pub viewport_scale_offset: RawMethodValue,
     pub viewport_clip_control: RawMethodValue,
+    /// B197 SET_CT_WRITE(i) at 0x1a00 + i*4; one enable bit per component
+    /// at bit positions 0, 4, 8 and 12.
+    pub color_write_masks: [RawMethodValue; 8],
 }
 
 #[repr(C)]
@@ -254,6 +257,16 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
             return false;
         };
         assign(&mut target.enable, value);
+        return true;
+    }
+
+    // Eight per-target component write masks, R/G/B/A at bits 0/4/8/12.
+    if (0x1a00..0x1a20).contains(&method) {
+        let index = usize::from(method - 0x1a00) / 4;
+        let Some(mask) = state.color_write_masks.get_mut(index) else {
+            return false;
+        };
+        assign(mask, value);
         return true;
     }
 
@@ -471,9 +484,9 @@ pub fn abi_self_check() -> bool {
         && core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets) == 4
         && core::mem::size_of::<RawBlendTargetState>() == 64
         && core::mem::offset_of!(MaxwellRenderStateSnapshot, blend_targets) == 580
-        && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 3220
-        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 25_760
-        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 25_768
+        && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 3284
+        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 26_272
+        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 26_280
 }
 
 #[cfg(test)]
@@ -541,6 +554,7 @@ mod tests {
         bind_class(&mut state, 0);
         let writes = [
             write(0, 0x136c, 1),
+            write(0, 0x1a0c, 0x1111),
             write(0, 0x1e60, 1),
             write(0, 0x1e64, 0x8006),
             write(0, 0x1e68, 0x4302),
@@ -562,6 +576,10 @@ mod tests {
         assert_eq!(target.alpha_source_factor, RawMethodValue { raw: 0x4302, valid: 1 });
         assert_eq!(target.alpha_destination_factor, RawMethodValue { raw: 0x4001, valid: 1 });
         assert_eq!(state.subchannels[0].blend_targets[0].enable.valid, 0);
+        assert_eq!(
+            state.subchannels[0].color_write_masks[3],
+            RawMethodValue { raw: 0x1111, valid: 1 },
+        );
     }
 
     #[test]
@@ -751,13 +769,13 @@ mod tests {
         assert_eq!(core::mem::size_of::<RawWindowClipState>(), 16);
         assert_eq!(core::mem::size_of::<RawScissorState>(), 24);
         assert_eq!(core::mem::size_of::<RawBlendTargetState>(), 64);
-        assert_eq!(core::mem::size_of::<MaxwellRenderStateSnapshot>(), 3220);
+        assert_eq!(core::mem::size_of::<MaxwellRenderStateSnapshot>(), 3284);
         assert_eq!(core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets), 4);
         assert_eq!(core::mem::offset_of!(MaxwellRenderStateSnapshot, blend_targets), 580);
-        assert_eq!(core::mem::size_of::<MaxwellRenderStateCaptureState>(), 25768);
+        assert_eq!(core::mem::size_of::<MaxwellRenderStateCaptureState>(), 26280);
         assert_eq!(
             core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count),
-            25_760
+            26_272
         );
         assert!(abi_self_check());
     }
