@@ -40,7 +40,9 @@ use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
 use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
-use crate::maxwell_render_target_state::decode_enabled_color_targets;
+use crate::maxwell_render_target_state::{
+    decode_enabled_color_targets, MaxwellColorTargetDescriptor,
+};
 use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription, MaxwellVulkanVertexAttribute,
     MaxwellVulkanVertexBinding,
@@ -2369,6 +2371,7 @@ impl VulkanGraphicsDrawExecutor {
         native_buffers: Option<&[NativeGpuBufferBinding]>,
         native_textures: Option<&'a [NativeGuestTextureBinding<'a>]>,
         native_textures_per_draw: Option<&'a [Vec<NativeGuestTextureBinding<'a>>]>,
+        guest_render_target: Option<MaxwellColorTargetDescriptor>,
     ) -> Result<Vec<&'a dyn GuestTextureImageOwner>, VulkanGraphicsExecutorError> {
         // In normal builds, reject shaderless batches before uploading buffers or
         // recording viewport/scissor state. The bootstrap path exists only for
@@ -2431,11 +2434,17 @@ impl VulkanGraphicsDrawExecutor {
         let staging_handle = self.upload_buffer.buffer;
         for (draw_index, draw) in batch.draws.iter().enumerate() {
             let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
-            // The presenter currently records into the Android swapchain
-            // framebuffer. It does not import the guest target's GPU VA,
-            // allocate the corresponding guest VkImage, or write the
-            // resolved pixels back to Horizon memory.
-            validate_guest_render_target_binding(&draw.render_state_snapshot)?;
+            if let Some(expected_target) = guest_render_target {
+                let targets = decode_enabled_color_targets(&draw.render_state_snapshot)
+                    .map_err(|_| VulkanGraphicsExecutorError::InvalidGuestRenderTarget)?;
+                if targets[0] != Some(expected_target)
+                    || targets.iter().skip(1).any(Option::is_some)
+                {
+                    return Err(VulkanGraphicsExecutorError::GuestRenderTargetNotBound);
+                }
+            } else {
+                validate_guest_render_target_binding(&draw.render_state_snapshot)?;
+            }
             validate_guest_blend_state(&draw.render_state_snapshot)?;
             let draw_native_textures = if let Some(groups) = native_textures_per_draw {
                 Some(groups[draw_index].as_slice())
@@ -2597,6 +2606,7 @@ impl VulkanGraphicsDrawExecutor {
             None,
             None,
             None,
+            None,
         ).map(|_| ())
     }
 
@@ -2628,6 +2638,7 @@ impl VulkanGraphicsDrawExecutor {
             None,
             None,
             None,
+            None,
         ).map(|_| ())
     }
 
@@ -2654,6 +2665,7 @@ impl VulkanGraphicsDrawExecutor {
             batch,
             None,
             Some(native_buffers),
+            None,
             None,
             None,
         ).map(|_| ())
@@ -2686,6 +2698,47 @@ impl VulkanGraphicsDrawExecutor {
             Some(native_buffers),
             Some(native_textures),
             None,
+            None,
+        )?;
+        Ok(RecordedGuestTextureLeases { owners })
+    }
+
+    /// Records production guest draws into one validated B197 guest PITCH
+    /// color target. Every draw in the batch must reference the exact same
+    /// target descriptor; the caller owns attachment begin/end and writeback
+    /// and must keep the target alive through the submission fence.
+    pub fn record_draws_with_native_texture_groups_to_guest_target<'a>(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        native_buffers: &[NativeGpuBufferBinding],
+        native_textures_per_draw: &'a [Vec<NativeGuestTextureBinding<'a>>],
+        target: MaxwellColorTargetDescriptor,
+    ) -> Result<RecordedGuestTextureLeases<'a>, VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0
+            || extent.width != target.width
+            || extent.height != target.height
+            || color_format != target.format.vk_format
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        if native_textures_per_draw.len() != batch.draws.len() {
+            return Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding);
+        }
+        let owners = self.record_draws_inner(
+            command_buffer,
+            color_format,
+            render_pass,
+            extent,
+            batch,
+            None,
+            Some(native_buffers),
+            None,
+            Some(native_textures_per_draw),
+            Some(target),
         )?;
         Ok(RecordedGuestTextureLeases { owners })
     }
@@ -2719,6 +2772,7 @@ impl VulkanGraphicsDrawExecutor {
             Some(native_buffers),
             None,
             Some(native_textures_per_draw),
+            None,
         )?;
         Ok(RecordedGuestTextureLeases { owners })
     }
