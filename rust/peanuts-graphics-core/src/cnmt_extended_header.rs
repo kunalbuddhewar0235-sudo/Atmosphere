@@ -243,6 +243,41 @@ fn parse_inner(bytes:&[u8],i:&CnmtExtendedHeaderInputFfi,out:&mut CnmtExtendedMe
     }
 }
 
+/// Safely validates and decodes the title relationship fields in a plaintext CNMT.
+/// The caller must supply bytes that have already passed the containing NCA
+/// section and trailing CNMT digest checks; this function itself validates the
+/// header/record layout and every supported type-specific extended header.
+pub fn parse_cnmt_extended_metadata(
+    bytes: &[u8],
+) -> Result<CnmtExtendedMetadataSummaryFfi, i32> {
+    if bytes.len() > MAX_FILE || bytes.len() < CNMT_HEADER + DIGEST {
+        return Err(INVALID_INPUT);
+    }
+    let extended_header_size = u16le(bytes, 0x0e);
+    let content_count = usize::from(u16le(bytes, 0x10));
+    let content_meta_count = usize::from(u16le(bytes, 0x12));
+    let records_end = CNMT_HEADER
+        .checked_add(usize::from(extended_header_size))
+        .and_then(|value| value.checked_add(content_count.checked_mul(CONTENT_RECORD)?))
+        .and_then(|value| value.checked_add(content_meta_count.checked_mul(META_RECORD)?))
+        .ok_or(LAYOUT_OUT_OF_BOUNDS)?;
+    let digest_start = bytes.len().checked_sub(DIGEST).ok_or(INVALID_INPUT)?;
+    if records_end > digest_start {
+        return Err(LAYOUT_OUT_OF_BOUNDS);
+    }
+    let input = CnmtExtendedHeaderInputFfi {
+        content_meta_type: bytes[0x0c],
+        reserved: 0,
+        extended_header_size,
+        content_count,
+        content_meta_count,
+        opaque_extended_data_bytes: digest_start - records_end,
+    };
+    let mut summary = CnmtExtendedMetadataSummaryFfi::default();
+    let status = parse_inner(bytes, &input, &mut summary);
+    if status == OK { Ok(summary) } else { Err(status) }
+}
+
 /// # Safety
 /// bytes must point to size readable bytes; input and output must be aligned.
 pub unsafe fn peanuts_cnmt_extended_header_parse(

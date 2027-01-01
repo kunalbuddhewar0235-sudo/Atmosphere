@@ -18,11 +18,22 @@
 //!
 //! SCOPE BOUNDARY:
 //! Straight-line GM20B Vertex/Fragment programs with reflected uniform-buffer
-//! descriptors execute through this path. General control flow, textures and
-//! samplers, depth/stencil, and complete render-target/blend/viewport/scissor
+//! descriptors and the bounded B197 TLD.B.LZ texture-fetch subset execute through
+//! this path. One single-layer PITCH B197 RT0 target is supported through an
+//! offscreen Vulkan color attachment and native guest-buffer upload/writeback.
+//! General control flow, filtered sampler instructions, block-linear/array
+//! render targets, MRT, depth/stencil, and full Maxwell viewport/scissor
 //! translation remain unsupported and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use crate::maxwell_blend_state::{
+    decode_guest_blend_attachment as decode_b197_blend_attachment, GuestColorBlendAttachment,
+    MaxwellBlendStateError,
+};
+use crate::maxwell_logic_op_state::{
+    decode_guest_logic_op as decode_b197_logic_op, vk_format_supports_logic_op,
+    GuestLogicOpState, MaxwellLogicOpStateError,
+};
 #[cfg(any(test, feature = "bringup-diagnostics"))]
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::maxwell_gm20b_graphics::{
@@ -32,12 +43,19 @@ use crate::maxwell_gm20b_graphics::{
 };
 #[cfg(any(test, feature = "bringup-diagnostics"))]
 use crate::maxwell_graphics_spirv::emit_bootstrap_graphics_shader_pair;
-use crate::maxwell_graphics_spirv::emit_gm20b_graphics_spirv;
+use crate::maxwell_graphics_spirv::{
+    emit_gm20b_graphics_spirv, remap_dual_source_fragment_output,
+    DualSourceOutputRemapError,
+};
 #[cfg(any(test, feature = "bringup-diagnostics"))]
 use crate::maxwell_pushbuffer::{PACKET_IMMEDIATE, PACKET_INCREMENTING};
 use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_spirv::{SpirvEmitError, SpirvShaderModule};
 use crate::maxwell_vertex_format::{BackendTopology, BackendVertexFormat};
+use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
+use crate::maxwell_render_target_state::{
+    decode_enabled_color_targets, MaxwellColorTargetDescriptor,
+};
 use crate::maxwell_vulkan_draw_description::{
     GuestGpuMemoryReader, MaxwellVulkanDrawDescription, MaxwellVulkanVertexAttribute,
     MaxwellVulkanVertexBinding,
@@ -45,7 +63,7 @@ use crate::maxwell_vulkan_draw_description::{
 use crate::parallel_runtime_contracts::GpuAllocationIdentity;
 use crate::sha256::Sha256;
 use ash::{vk, vk::Handle, Device};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Hard upper bound for transient vertex/index staging per draw batch (16 MiB)
@@ -65,7 +83,7 @@ pub const MAX_GUEST_UBO_BINDINGS_PER_PIPELINE: usize =
 /// Total retained guest SPIR-V words per device (16 MiB).
 pub const MAX_CACHED_GUEST_SHADER_WORDS: usize = 4 * 1024 * 1024;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 1;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GraphicsDeviceLimits {
@@ -84,6 +102,12 @@ pub struct GraphicsDeviceLimits {
     pub non_coherent_atom_size: u64,
     pub supports_uint8_index: bool,
     pub supports_triangle_fan: bool,
+    /// True only when VkDevice was created with the optional dualSrcBlend feature.
+    pub supports_dual_src_blend: bool,
+    /// True only when VkDevice was created with the optional logicOp feature.
+    pub supports_logic_op: bool,
+    /// Vulkan maxFragmentDualSrcAttachments; dual-source blending needs at least one.
+    pub max_fragment_dual_src_attachments: u32,
 }
 
 /// Calculates a centered 16:9 game viewport inside the physical display.
@@ -149,6 +173,9 @@ impl GraphicsDeviceLimits {
             non_coherent_atom_size: 256,
             supports_uint8_index: false,
             supports_triangle_fan: true,
+            supports_dual_src_blend: false,
+            supports_logic_op: false,
+            max_fragment_dual_src_attachments: 0,
         }
     }
 
@@ -174,7 +201,24 @@ impl GraphicsDeviceLimits {
             non_coherent_atom_size: limits.non_coherent_atom_size.max(1),
             supports_uint8_index,
             supports_triangle_fan,
+            supports_dual_src_blend: false,
+            supports_logic_op: false,
+            max_fragment_dual_src_attachments: limits.max_fragment_dual_src_attachments,
         }
+    }
+
+    /// Record dual-source support only when the feature will be enabled on
+    /// VkDevice and the physical device reports at least one dual-source target.
+    pub fn with_dual_src_blend_feature(mut self, enabled: bool) -> Self {
+        self.supports_dual_src_blend =
+            enabled && self.max_fragment_dual_src_attachments >= 1;
+        self
+    }
+
+    /// Record the optional logicOp feature only after it has been enabled on VkDevice.
+    pub fn with_logic_op_feature(mut self, enabled: bool) -> Self {
+        self.supports_logic_op = enabled;
+        self
     }
 }
 
@@ -240,6 +284,9 @@ pub struct VulkanDrawCommandPlan {
 pub struct StagedGraphicsDraw {
     pub plan: VulkanDrawCommandPlan,
     pub upload_offset: u64,
+    /// Exact B197 texture/sampler pool state captured when this draw trigger
+    /// was decoded. It must not be replaced by a later pushbuffer's state.
+    pub render_state_snapshot: MaxwellRenderStateSnapshot,
     /// Exact guest shader pair captured for this draw. None is reserved for
     /// explicit bootstrap/bring-up draws with no guest shaders attached.
     pub guest_shaders: Option<Arc<CompiledGuestGraphicsShaderPair>>,
@@ -729,7 +776,155 @@ pub enum Gm20bShaderCompileError {
     Linkage(Gm20bDecodeError),
     VertexSpirv(SpirvEmitError),
     FragmentSpirv(SpirvEmitError),
+    UnsupportedTextureBinding,
+    UnsupportedColorTargetOutput(u8),
+    MissingPrimaryColorOutputForDualSource,
+    UnsupportedFragmentDepthOutput,
     AllocationFailure,
+}
+
+/// Validate the fragment output interface supported by the current
+/// single-color-attachment presenter. The shader IR already carries the exact
+/// SPH OMAP masks; checking them here prevents RT1..RT7 from being silently
+/// discarded by a one-attachment Vulkan render pass.
+pub fn validate_fragment_output_targets(
+    outputs: &[[bool; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT],
+    writes_depth: bool,
+) -> Result<(), Gm20bShaderCompileError> {
+    validate_fragment_output_targets_impl(outputs, writes_depth, false)
+}
+
+/// Shader compilation permits guest RT1 to be present as a *candidate* for
+/// dual-source blending. The draw-time blend state decides whether RT1 is
+/// remapped to Vulkan Location 0 / Index 1 or rejected as unsupported MRT.
+fn validate_fragment_output_targets_for_shader(
+    outputs: &[[bool; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT],
+    writes_depth: bool,
+) -> Result<(), Gm20bShaderCompileError> {
+    validate_fragment_output_targets_impl(outputs, writes_depth, true)
+}
+
+fn validate_fragment_output_targets_impl(
+    outputs: &[[bool; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT],
+    writes_depth: bool,
+    allow_secondary_source_candidate: bool,
+) -> Result<(), Gm20bShaderCompileError> {
+    if allow_secondary_source_candidate
+        && outputs[1].iter().any(|enabled| *enabled)
+        && !outputs[0].iter().any(|enabled| *enabled)
+    {
+        return Err(Gm20bShaderCompileError::MissingPrimaryColorOutputForDualSource);
+    }
+    for (index, components) in outputs.iter().enumerate().skip(1) {
+        if index == 1 && allow_secondary_source_candidate {
+            continue;
+        }
+        if components.iter().any(|enabled| *enabled) {
+            return Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(index as u8));
+        }
+    }
+    if writes_depth {
+        return Err(Gm20bShaderCompileError::UnsupportedFragmentDepthOutput);
+    }
+    Ok(())
+}
+
+/// Validate the default swapchain-only recording path. Guest-target recording
+/// uses the separate PITCH target API and verifies that every draw references
+/// the exact target whose image/buffer lifetime is pinned through the frame fence.
+/// Keep this validation independent so it can be exercised without a VkDevice.
+pub fn validate_guest_render_target_binding(
+    snapshot: &MaxwellRenderStateSnapshot,
+) -> Result<(), VulkanGraphicsExecutorError> {
+    let targets = decode_enabled_color_targets(snapshot)
+        .map_err(|_| VulkanGraphicsExecutorError::InvalidGuestRenderTarget)?;
+    if targets.iter().any(Option::is_some) {
+        return Err(VulkanGraphicsExecutorError::GuestRenderTargetNotBound);
+    }
+    Ok(())
+}
+
+/// Decode and validate B197 blend state for the bounded single-attachment Vulkan path. The
+/// per-target B197 enable value is a one-bit boolean; any other payload is
+/// malformed, while an enabled target requires blend factors/ops to be
+/// translated into VkPipelineColorBlendAttachmentState before recording.
+fn decode_guest_blend_state(
+    snapshot: &MaxwellRenderStateSnapshot,
+) -> Result<GuestColorBlendAttachment, VulkanGraphicsExecutorError> {
+    decode_b197_blend_attachment(snapshot).map_err(|error| match error {
+        MaxwellBlendStateError::UnsupportedBlendTarget(index) => {
+            VulkanGraphicsExecutorError::GuestBlendStateNotSupported(index)
+        }
+        MaxwellBlendStateError::InvalidBlendEnable { .. }
+        | MaxwellBlendStateError::InvalidSeparateAlpha(_) => {
+            VulkanGraphicsExecutorError::InvalidGuestBlendState
+        }
+        other => VulkanGraphicsExecutorError::GuestBlendState(other),
+    })
+}
+
+pub fn validate_guest_blend_state(
+    snapshot: &MaxwellRenderStateSnapshot,
+) -> Result<(), VulkanGraphicsExecutorError> {
+    decode_guest_blend_state(snapshot).map(|_| ())
+}
+
+/// Validate the Vulkan feature and RT0 format requirements for an enabled
+/// Maxwell logic operation. When enabled, Vulkan applies the logical operation
+/// and treats all attachment blending as disabled; both guest state banks are
+/// still retained in the pipeline description.
+pub fn validate_guest_logic_op_request(
+    logic_op_state: GuestLogicOpState,
+    limits: &GraphicsDeviceLimits,
+    color_format: vk::Format,
+) -> Result<(), VulkanGraphicsExecutorError> {
+    if !logic_op_state.enabled {
+        return Ok(());
+    }
+    if !limits.supports_logic_op {
+        return Err(VulkanGraphicsExecutorError::GuestLogicOpUnsupported);
+    }
+    if !vk_format_supports_logic_op(color_format) {
+        return Err(VulkanGraphicsExecutorError::GuestLogicOpFormatUnsupported(color_format));
+    }
+    Ok(())
+}
+
+/// Decode the exact B197 register snapshot and validate the active Vulkan
+/// device/format contract before selecting or creating a graphics pipeline.
+pub fn validate_guest_logic_op_state(
+    snapshot: &MaxwellRenderStateSnapshot,
+    limits: &GraphicsDeviceLimits,
+    color_format: vk::Format,
+) -> Result<GuestLogicOpState, VulkanGraphicsExecutorError> {
+    let state = decode_b197_logic_op(snapshot)
+        .map_err(VulkanGraphicsExecutorError::GuestLogicOpState)?;
+    validate_guest_logic_op_request(state, limits, color_format)?;
+    Ok(state)
+}
+
+/// Enforce Vulkan's optional dual-source feature/limit and the shader's
+/// secondary output contract before a pipeline or draw command is recorded.
+pub fn validate_dual_source_blend_request(
+    blend_state: GuestColorBlendAttachment,
+    limits: &GraphicsDeviceLimits,
+    has_secondary_fragment_output: bool,
+) -> Result<(), VulkanGraphicsExecutorError> {
+    if blend_state.uses_dual_source() {
+        if !limits.supports_dual_src_blend
+            || limits.max_fragment_dual_src_attachments < 1
+        {
+            return Err(VulkanGraphicsExecutorError::DualSourceBlendUnsupported);
+        }
+        if !has_secondary_fragment_output {
+            return Err(VulkanGraphicsExecutorError::MissingDualSourceFragmentOutput);
+        }
+    } else if has_secondary_fragment_output {
+        // RT1 is not a second framebuffer attachment in this single-target
+        // backend. Without SRC1 factors it would be unsupported MRT.
+        return Err(VulkanGraphicsExecutorError::UnexpectedSecondaryFragmentOutput);
+    }
+    Ok(())
 }
 
 /// One compile-time-known bindless TIC reference used by TLD.B.
@@ -737,6 +932,7 @@ pub enum Gm20bShaderCompileError {
 pub struct GuestTextureDescriptorBinding {
     pub stage: ShaderStage,
     pub texture_index: u32,
+    pub sampler_index: u32,
     pub descriptor_binding: u32,
 }
 
@@ -756,6 +952,9 @@ pub struct CompiledGuestGraphicsShaderPair {
     /// fragment banks use 18..36 so equal bank indices remain stage-distinct.
     pub constant_buffers: HashMap<u32, u64>,
     pub texture_bindings: Vec<GuestTextureDescriptorBinding>,
+    /// True when SPH OMAP writes guest RT1; it is only usable as the secondary
+    /// source when this draw's blend factors include SRC1.
+    pub has_secondary_fragment_output: bool,
 }
 
 impl CompiledGuestGraphicsShaderPair {
@@ -772,6 +971,12 @@ impl CompiledGuestGraphicsShaderPair {
                 .map_err(Gm20bShaderCompileError::FragmentDecode)?;
         validate_vertex_fragment_linkage(&vs_ir, &fs_ir)
             .map_err(Gm20bShaderCompileError::Linkage)?;
+        validate_fragment_output_targets_for_shader(
+            &fs_ir.fragment_color_outputs,
+            fs_ir.fragment_depth_register.is_some(),
+        )?;
+        let has_secondary_fragment_output =
+            fs_ir.fragment_color_outputs[1].iter().any(|enabled| *enabled);
 
         let vertex_spirv =
             emit_gm20b_graphics_spirv(&vs_ir).map_err(Gm20bShaderCompileError::VertexSpirv)?;
@@ -814,6 +1019,16 @@ impl CompiledGuestGraphicsShaderPair {
             ShaderStage::Fragment,
             &mut texture_bindings,
         )?;
+        // Fail closed when the same TIC is paired with different TSC entries
+        // between stages; this bounded translator has one image-owner binding.
+        for (index, binding) in texture_bindings.iter().enumerate() {
+            if texture_bindings[..index].iter().any(|prior| {
+                prior.texture_index == binding.texture_index
+                    && prior.sampler_index != binding.sampler_index
+            }) {
+                return Err(Gm20bShaderCompileError::UnsupportedTextureBinding);
+            }
+        }
 
         Ok(Self {
             vertex_spirv,
@@ -823,6 +1038,7 @@ impl CompiledGuestGraphicsShaderPair {
             vertex_inputs: vs_ir.vertex_inputs,
             constant_buffers,
             texture_bindings,
+            has_secondary_fragment_output,
         })
     }
 }
@@ -833,10 +1049,18 @@ fn collect_guest_texture_bindings(
     stage: ShaderStage,
     output: &mut Vec<GuestTextureDescriptorBinding>,
 ) -> Result<(), Gm20bShaderCompileError> {
-    let mut indices = BTreeSet::new();
+    let mut indices = BTreeMap::<u32, u32>::new();
     for op in &ir.ops {
-        if let Gm20bGraphicsOp::TextureFetch2DLevelZero { texture_index, .. } = op {
-            indices.insert(*texture_index);
+        if let Gm20bGraphicsOp::TextureFetch2DLevelZero {
+            texture_index, sampler_index, ..
+        } = op {
+            if let Some(previous) = indices.insert(*texture_index, *sampler_index) {
+                // The current SPIR-V subset emits one image binding per TIC.
+                // It does not model multiple TSCs aliasing one TIC.
+                if previous != *sampler_index {
+                    return Err(Gm20bShaderCompileError::UnsupportedTextureBinding);
+                }
+            }
         }
     }
     if indices.len() > MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE {
@@ -848,12 +1072,13 @@ fn collect_guest_texture_bindings(
             + MAX_GUEST_TEXTURE_BINDINGS_PER_STAGE as u32,
         _ => return Err(Gm20bShaderCompileError::AllocationFailure),
     };
-    for (slot, texture_index) in indices.into_iter().enumerate() {
+    for (slot, (texture_index, sampler_index)) in indices.into_iter().enumerate() {
         let descriptor_binding = stage_base.checked_add(slot as u32)
             .ok_or(Gm20bShaderCompileError::AllocationFailure)?;
         output.push(GuestTextureDescriptorBinding {
             stage,
             texture_index,
+            sampler_index,
             descriptor_binding,
         });
     }
@@ -993,12 +1218,56 @@ pub fn compute_pipeline_cache_key(
     vertex_shader_digest: [u8; 32],
     fragment_shader_digest: [u8; 32],
 ) -> [u8; 32] {
+    compute_pipeline_cache_key_with_blend(
+        compatibility_key,
+        color_format,
+        vertex_shader_digest,
+        fragment_shader_digest,
+        GuestColorBlendAttachment::disabled(),
+    )
+}
+
+/// Pipeline keys include translated blend factors, operations, enablement and
+/// the component write mask so changed guest state cannot reuse a stale pipeline.
+pub fn compute_pipeline_cache_key_with_blend(
+    compatibility_key: u64,
+    color_format: vk::Format,
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    blend_state: GuestColorBlendAttachment,
+) -> [u8; 32] {
+    compute_pipeline_cache_key_with_blend_and_logic(
+        compatibility_key,
+        color_format,
+        vertex_shader_digest,
+        fragment_shader_digest,
+        blend_state,
+        GuestLogicOpState::disabled(),
+    )
+}
+
+/// Extend the graphics pipeline key with B197 logic-op enable and operation
+/// state. Blend constants remain dynamic and are intentionally not hashed.
+pub fn compute_pipeline_cache_key_with_blend_and_logic(
+    compatibility_key: u64,
+    color_format: vk::Format,
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    blend_state: GuestColorBlendAttachment,
+    logic_op_state: GuestLogicOpState,
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
     hash.update(&compatibility_key.to_le_bytes());
     hash.update(&color_format.as_raw().to_le_bytes());
     hash.update(&vertex_shader_digest);
     hash.update(&fragment_shader_digest);
+    for word in blend_state.cache_key_words() {
+        hash.update(&word.to_le_bytes());
+    }
+    for word in logic_op_state.cache_key_words() {
+        hash.update(&word.to_le_bytes());
+    }
     hash.finalize()
 }
 
@@ -1187,6 +1456,7 @@ impl MaxwellBringupTriangleFixture {
         draws.push(StagedGraphicsDraw {
             plan,
             upload_offset: 0,
+            render_state_snapshot: events[0].render_state,
             guest_shaders: None,
         });
         Ok(StagedGraphicsDrawBatch { draws, staging_bytes })
@@ -1273,6 +1543,18 @@ pub enum VulkanGraphicsExecutorError {
     MissingNativeTextureBinding,
     InvalidNativeTextureBinding,
     InvalidSampledImageDescriptor,
+    InvalidGuestRenderTarget,
+    GuestRenderTargetNotBound,
+    InvalidGuestBlendState,
+    GuestBlendStateNotSupported(u8),
+    GuestBlendState(MaxwellBlendStateError),
+    DualSourceBlendUnsupported,
+    MissingDualSourceFragmentOutput,
+    UnexpectedSecondaryFragmentOutput,
+    DualSourceOutputRemap(DualSourceOutputRemapError),
+    GuestLogicOpState(MaxwellLogicOpStateError),
+    GuestLogicOpUnsupported,
+    GuestLogicOpFormatUnsupported(vk::Format),
     InvalidNativeResourceBinding,
     DescriptorSetCacheFull,
     InvalidUniformBufferDescriptor,
@@ -1798,16 +2080,20 @@ impl VulkanGraphicsDrawExecutor {
         guest_pair: Option<&CompiledGuestGraphicsShaderPair>,
         color_format: vk::Format,
         render_pass: vk::RenderPass,
+        blend_state: GuestColorBlendAttachment,
+        logic_op_state: GuestLogicOpState,
         vertex_module: vk::ShaderModule,
         vertex_digest: [u8; 32],
         fragment_module: vk::ShaderModule,
         fragment_digest: [u8; 32],
     ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::DescriptorSetLayout), VulkanGraphicsExecutorError> {
-        let key = compute_pipeline_cache_key(
+        let key = compute_pipeline_cache_key_with_blend_and_logic(
             plan.compatibility_key,
             color_format,
             vertex_digest,
             fragment_digest,
+            blend_state,
+            logic_op_state,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline, existing.descriptor_set_layout));
@@ -1847,12 +2133,18 @@ impl VulkanGraphicsDrawExecutor {
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let color_blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(false)];
+        let color_blend_attachment = [blend_state.to_vulkan()];
+        // Per Vulkan's framebuffer rules, enabling logicOp suppresses blending
+        // for attachments even when the guest's separate blend state is enabled.
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(logic_op_state.enabled)
+            .logic_op(logic_op_state.operation)
             .attachments(&color_blend_attachment);
-        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic_states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+        ];
         let dynamic_state =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
@@ -2275,6 +2567,8 @@ impl VulkanGraphicsDrawExecutor {
         default_guest_shaders: Option<&CompiledGuestGraphicsShaderPair>,
         native_buffers: Option<&[NativeGpuBufferBinding]>,
         native_textures: Option<&'a [NativeGuestTextureBinding<'a>]>,
+        native_textures_per_draw: Option<&'a [Vec<NativeGuestTextureBinding<'a>>]>,
+        guest_render_target: Option<MaxwellColorTargetDescriptor>,
     ) -> Result<Vec<&'a dyn GuestTextureImageOwner>, VulkanGraphicsExecutorError> {
         // In normal builds, reject shaderless batches before uploading buffers or
         // recording viewport/scissor state. The bootstrap path exists only for
@@ -2298,6 +2592,9 @@ impl VulkanGraphicsDrawExecutor {
             && batch.draws.iter().any(|draw| draw.guest_shaders.is_none())
         {
             return Err(VulkanGraphicsExecutorError::MissingGuestShaderForDraw);
+        }
+        if native_textures_per_draw.is_some_and(|groups| groups.len() != batch.draws.len()) {
+            return Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding);
         }
         // Production guest draws must use the exact native buffers resolved
         // from the guest allocation manager. The shared staging buffer remains
@@ -2332,21 +2629,60 @@ impl VulkanGraphicsDrawExecutor {
         }
 
         let staging_handle = self.upload_buffer.buffer;
-        for draw in &batch.draws {
+        for (draw_index, draw) in batch.draws.iter().enumerate() {
             let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
+            if let Some(expected_target) = guest_render_target {
+                let targets = decode_enabled_color_targets(&draw.render_state_snapshot)
+                    .map_err(|_| VulkanGraphicsExecutorError::InvalidGuestRenderTarget)?;
+                if targets[0] != Some(expected_target)
+                    || targets.iter().skip(1).any(Option::is_some)
+                {
+                    return Err(VulkanGraphicsExecutorError::GuestRenderTargetNotBound);
+                }
+            } else {
+                validate_guest_render_target_binding(&draw.render_state_snapshot)?;
+            }
+            let blend_state = decode_guest_blend_state(&draw.render_state_snapshot)?;
+            let logic_op_state = validate_guest_logic_op_state(
+                &draw.render_state_snapshot,
+                &self.graphics_limits,
+                color_format,
+            )?;
+            let draw_native_textures = if let Some(groups) = native_textures_per_draw {
+                Some(groups[draw_index].as_slice())
+            } else {
+                native_textures
+            };
             let (vertex_module, vertex_digest, fragment_module, fragment_digest) =
                 if let Some(pair) = guest_pair {
                     validate_draw_inputs_for_guest_shaders(&draw.plan, pair)?;
+                    validate_dual_source_blend_request(
+                        blend_state,
+                        &self.graphics_limits,
+                        pair.has_secondary_fragment_output,
+                    )?;
                     let (vertex_module, vertex_digest) = self.get_or_create_guest_shader_module(
                         &pair.vertex_spirv,
                         pair.vertex_digest,
                     )?;
-                    let (fragment_module, fragment_digest) = self.get_or_create_guest_shader_module(
-                        &pair.fragment_spirv,
-                        pair.fragment_digest,
-                    )?;
+                    let (fragment_module, fragment_digest) = if blend_state.uses_dual_source() {
+                        let remapped = remap_dual_source_fragment_output(&pair.fragment_spirv)
+                            .map_err(VulkanGraphicsExecutorError::DualSourceOutputRemap)?;
+                        let remapped_digest = spirv_digest(&remapped);
+                        self.get_or_create_guest_shader_module(&remapped, remapped_digest)?
+                    } else {
+                        self.get_or_create_guest_shader_module(
+                            &pair.fragment_spirv,
+                            pair.fragment_digest,
+                        )?
+                    };
                     (vertex_module, vertex_digest, fragment_module, fragment_digest)
                 } else {
+                    validate_dual_source_blend_request(
+                        blend_state,
+                        &self.graphics_limits,
+                        false,
+                    )?;
                     #[cfg(any(test, feature = "bringup-diagnostics"))]
                     {
                         validate_bootstrap_passthrough_inputs(&draw.plan)?;
@@ -2367,17 +2703,21 @@ impl VulkanGraphicsDrawExecutor {
                 guest_pair,
                 color_format,
                 render_pass,
+                blend_state,
+                logic_op_state,
                 vertex_module,
                 vertex_digest,
                 fragment_module,
                 fragment_digest,
             )?;
+            let blend_constants = blend_state.blend_constants();
             unsafe {
                 self.device.cmd_bind_pipeline(
                     command_buffer,
                     vk::PipelineBindPoint::GRAPHICS,
                     pipeline,
                 );
+                self.device.cmd_set_blend_constants(command_buffer, &blend_constants);
             }
             if let Some(pair) = guest_pair {
                 self.bind_guest_resources(
@@ -2387,7 +2727,7 @@ impl VulkanGraphicsDrawExecutor {
                     pair,
                     &draw.plan,
                     native_buffers,
-                    native_textures,
+                    draw_native_textures,
                     &mut retained_texture_owners,
                 )?;
             } else if !draw.plan.constant_buffer_uploads.is_empty() {
@@ -2488,6 +2828,8 @@ impl VulkanGraphicsDrawExecutor {
             None,
             None,
             None,
+            None,
+            None,
         ).map(|_| ())
     }
 
@@ -2518,6 +2860,8 @@ impl VulkanGraphicsDrawExecutor {
             Some(guest_shaders),
             None,
             None,
+            None,
+            None,
         ).map(|_| ())
     }
 
@@ -2544,6 +2888,8 @@ impl VulkanGraphicsDrawExecutor {
             batch,
             None,
             Some(native_buffers),
+            None,
+            None,
             None,
         ).map(|_| ())
     }
@@ -2574,6 +2920,84 @@ impl VulkanGraphicsDrawExecutor {
             None,
             Some(native_buffers),
             Some(native_textures),
+            None,
+            None,
+        )?;
+        Ok(RecordedGuestTextureLeases { owners })
+    }
+
+    /// Records production guest draws into one validated B197 guest PITCH
+    /// color target. Every draw in the batch must reference the exact same
+    /// target descriptor; the caller owns attachment begin/end and writeback
+    /// and must keep the target alive through the submission fence.
+    pub fn record_draws_with_native_texture_groups_to_guest_target<'a>(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        native_buffers: &[NativeGpuBufferBinding],
+        native_textures_per_draw: &'a [Vec<NativeGuestTextureBinding<'a>>],
+        target: MaxwellColorTargetDescriptor,
+    ) -> Result<RecordedGuestTextureLeases<'a>, VulkanGraphicsExecutorError> {
+        let logical_width = target.logical_width_pixels()
+            .map_err(|_| VulkanGraphicsExecutorError::InvalidGuestRenderTarget)?;
+        if extent.width == 0 || extent.height == 0
+            || extent.width != logical_width
+            || extent.height != target.height
+            || color_format != target.format.vk_format
+        {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        if native_textures_per_draw.len() != batch.draws.len() {
+            return Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding);
+        }
+        let owners = self.record_draws_inner(
+            command_buffer,
+            color_format,
+            render_pass,
+            extent,
+            batch,
+            None,
+            Some(native_buffers),
+            None,
+            Some(native_textures_per_draw),
+            Some(target),
+        )?;
+        Ok(RecordedGuestTextureLeases { owners })
+    }
+
+    /// Records a production guest draw with a separate texture-owner set for
+    /// each staged draw. Draw-local texture state is captured from that draw's
+    /// B197 snapshot; this prevents one draw's TIC bindings leaking into another.
+    pub fn record_draws_with_native_texture_groups<'a>(
+        &mut self,
+        command_buffer: vk::CommandBuffer,
+        color_format: vk::Format,
+        render_pass: vk::RenderPass,
+        extent: vk::Extent2D,
+        batch: &StagedGraphicsDrawBatch,
+        native_buffers: &[NativeGpuBufferBinding],
+        native_textures_per_draw: &'a [Vec<NativeGuestTextureBinding<'a>>],
+    ) -> Result<RecordedGuestTextureLeases<'a>, VulkanGraphicsExecutorError> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidViewportExtent);
+        }
+        if native_textures_per_draw.len() != batch.draws.len() {
+            return Err(VulkanGraphicsExecutorError::InvalidNativeTextureBinding);
+        }
+        let owners = self.record_draws_inner(
+            command_buffer,
+            color_format,
+            render_pass,
+            extent,
+            batch,
+            None,
+            Some(native_buffers),
+            None,
+            Some(native_textures_per_draw),
+            None,
         )?;
         Ok(RecordedGuestTextureLeases { owners })
     }
@@ -2620,6 +3044,214 @@ pub fn abi_self_check() -> bool {
 mod tests {
     use super::*;
     use crate::maxwell_command_processor::MaxwellCommandProcessorState;
+
+    #[test]
+    fn permits_only_the_single_presenter_color_output() {
+        let mut outputs = [[false; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT];
+        outputs[0] = [true, true, true, true];
+        assert_eq!(validate_fragment_output_targets(&outputs, false), Ok(()));
+
+        outputs[3][1] = true;
+        assert_eq!(
+            validate_fragment_output_targets(&outputs, false),
+            Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(3)),
+        );
+    }
+
+    #[test]
+    fn compiles_and_remaps_guest_rt1_as_vulkan_dual_source_output() {
+        use crate::maxwell_gm20b_graphics::encode;
+        use crate::maxwell_sph::{
+            MaxwellSphHeader, SphInterpMode, MAXWELL_COLOR_TARGET_COUNT,
+            MAXWELL_GENERIC_ATTR_COUNT,
+        };
+
+        let (vertex_program, _) =
+            crate::maxwell_gm20b_graphics::build_gm20b_passthrough_program_pair();
+        let mut outputs = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        outputs[0] = [true; 4];
+        outputs[1] = [true; 4];
+        let fragment_sph = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            outputs,
+            false,
+        );
+        let fragment_program = encode::pack_program(
+            &fragment_sph,
+            &[
+                encode::mov32i(0, 0.25_f32.to_bits()),
+                encode::mov32i(1, 0.5_f32.to_bits()),
+                encode::mov32i(2, 0.75_f32.to_bits()),
+                encode::mov32i(3, 1.0_f32.to_bits()),
+                encode::mov32i(4, 0.5_f32.to_bits()),
+                encode::mov32i(5, 0.25_f32.to_bits()),
+                encode::mov32i(6, 1.0_f32.to_bits()),
+                encode::mov32i(7, 1.0_f32.to_bits()),
+                encode::exit_al(),
+            ],
+        );
+
+        let pair = CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+            &vertex_program,
+            &fragment_program,
+        )
+        .expect("RT0 and RT1 candidate outputs compile");
+        assert!(pair.has_secondary_fragment_output);
+        let remapped = remap_dual_source_fragment_output(&pair.fragment_spirv)
+            .expect("RT1 moves to Location 0 Index 1");
+        assert_eq!(remapped.validate(), Ok(()));
+
+        let words = remapped.words();
+        let mut location_zero_count = 0;
+        let mut location_one_count = 0;
+        let mut index_one_count = 0;
+        let mut cursor = 5usize;
+        while cursor < words.len() {
+            let count = (words[cursor] >> 16) as usize;
+            let opcode = (words[cursor] & 0xffff) as u16;
+            if opcode == 71 && count == 4 {
+                let decoration = words[cursor + 2];
+                let value = words[cursor + 3];
+                if decoration == 30 && value == 0 {
+                    location_zero_count += 1;
+                } else if decoration == 30 && value == 1 {
+                    location_one_count += 1;
+                } else if decoration == 32 && value == 1 {
+                    index_one_count += 1;
+                }
+            }
+            cursor += count;
+        }
+        assert_eq!(location_zero_count, 2);
+        assert_eq!(location_one_count, 0);
+        assert_eq!(index_one_count, 1);
+    }
+
+    #[test]
+    fn admits_rt1_only_as_a_candidate_secondary_source_not_as_mrt() {
+        let mut outputs = [[false; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT];
+        outputs[0] = [true; 4];
+        outputs[1] = [true; 4];
+        assert_eq!(
+            validate_fragment_output_targets(&outputs, false),
+            Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(1)),
+        );
+        assert_eq!(validate_fragment_output_targets_for_shader(&outputs, false), Ok(()));
+
+        outputs[0] = [false; 4];
+        assert_eq!(
+            validate_fragment_output_targets_for_shader(&outputs, false),
+            Err(Gm20bShaderCompileError::MissingPrimaryColorOutputForDualSource),
+        );
+
+        outputs[0] = [true; 4];
+        outputs[2] = [true, false, false, false];
+        assert_eq!(
+            validate_fragment_output_targets_for_shader(&outputs, false),
+            Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(2)),
+        );
+    }
+
+    #[test]
+    fn rejects_guest_color_targets_until_guest_image_writeback_is_connected() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        assert!(validate_guest_render_target_binding(&snapshot).is_ok());
+
+        let valid = |raw| crate::maxwell_render_state::RawMethodValue { raw, valid: 1 };
+        snapshot.color_targets[0] = crate::maxwell_render_state::RawColorTargetState {
+            address_upper: valid(1),
+            address_lower: valid(0x2000),
+            width: valid(1280),
+            height: valid(720),
+            format: valid(0xca),
+            memory_layout: valid(2 << 4),
+            third_dimension: valid(1),
+            array_pitch: valid(0),
+            layer_offset: valid(0),
+        };
+        assert!(matches!(
+            validate_guest_render_target_binding(&snapshot),
+            Err(VulkanGraphicsExecutorError::GuestRenderTargetNotBound),
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_guest_color_target_descriptors() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.color_targets[2].format =
+            crate::maxwell_render_state::RawMethodValue { raw: 0xca, valid: 1 };
+        assert!(matches!(
+            validate_guest_render_target_binding(&snapshot),
+            Err(VulkanGraphicsExecutorError::InvalidGuestRenderTarget),
+        ));
+    }
+
+    #[test]
+    fn permits_disabled_blend_targets_and_rejects_enabled_or_malformed_state() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        assert!(validate_guest_blend_state(&snapshot).is_ok());
+
+        let valid = |raw| crate::maxwell_render_state::RawMethodValue { raw, valid: 1 };
+        snapshot.blend_targets[2].enable = valid(1);
+        assert!(matches!(
+            validate_guest_blend_state(&snapshot),
+            Err(VulkanGraphicsExecutorError::GuestBlendStateNotSupported(2)),
+        ));
+
+        snapshot.blend_targets[2].enable = valid(2);
+        assert!(matches!(
+            validate_guest_blend_state(&snapshot),
+            Err(VulkanGraphicsExecutorError::InvalidGuestBlendState),
+        ));
+    }
+
+    #[test]
+    fn validates_dual_source_feature_limit_and_shader_output_contract() {
+        let mut blend = GuestColorBlendAttachment::disabled();
+        blend.enabled = true;
+        blend.source_color = vk::BlendFactor::SRC1_COLOR;
+        let mut limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+
+        assert!(matches!(
+            validate_dual_source_blend_request(blend, &limits, true),
+            Err(VulkanGraphicsExecutorError::DualSourceBlendUnsupported),
+        ));
+
+        limits.supports_dual_src_blend = true;
+        limits.max_fragment_dual_src_attachments = 1;
+        assert!(matches!(
+            validate_dual_source_blend_request(blend, &limits, false),
+            Err(VulkanGraphicsExecutorError::MissingDualSourceFragmentOutput),
+        ));
+        assert!(validate_dual_source_blend_request(blend, &limits, true).is_ok());
+
+        blend.source_color = vk::BlendFactor::SRC_ALPHA;
+        assert!(matches!(
+            validate_dual_source_blend_request(blend, &limits, true),
+            Err(VulkanGraphicsExecutorError::UnexpectedSecondaryFragmentOutput),
+        ));
+        assert!(validate_dual_source_blend_request(blend, &limits, false).is_ok());
+    }
+
+    #[test]
+    fn requires_both_enabled_feature_and_nonzero_attachment_limit() {
+        let mut limits = GraphicsDeviceLimits::vulkan_1_1_minimum();
+        limits.max_fragment_dual_src_attachments = 1;
+        assert!(!limits.with_dual_src_blend_feature(false).supports_dual_src_blend);
+        assert!(limits.with_dual_src_blend_feature(true).supports_dual_src_blend);
+        limits.max_fragment_dual_src_attachments = 0;
+        assert!(!limits.with_dual_src_blend_feature(true).supports_dual_src_blend);
+    }
+
+    #[test]
+    fn rejects_fragment_depth_output_until_a_depth_attachment_exists() {
+        let outputs = [[false; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT];
+        assert_eq!(
+            validate_fragment_output_targets(&outputs, true),
+            Err(Gm20bShaderCompileError::UnsupportedFragmentDepthOutput),
+        );
+    }
 
     #[test]
     fn builds_stage_qualified_uniform_descriptor_layouts_with_device_limits() {
@@ -2708,8 +3340,10 @@ mod tests {
             texture_bindings: vec![GuestTextureDescriptorBinding {
                 stage: ShaderStage::Fragment,
                 texture_index: 7,
+                sampler_index: 9,
                 descriptor_binding: 68,
             }],
+            has_secondary_fragment_output: false,
         }
     }
 
@@ -2865,6 +3499,7 @@ mod tests {
             vertex_inputs: HashMap::new(),
             constant_buffers: HashMap::from([(1, 48), (19, 80)]),
             texture_bindings: Vec::new(),
+            has_secondary_fragment_output: false,
         };
         let native_buffers = [
             NativeGpuBufferBinding::from_native_parts(
@@ -2946,6 +3581,7 @@ mod tests {
             vertex_inputs: HashMap::new(),
             constant_buffers: HashMap::from([(1, 48)]),
             texture_bindings: Vec::new(),
+            has_secondary_fragment_output: false,
         };
         let native = NativeGpuBufferBinding::from_native_parts(
             GpuAllocationIdentity {
@@ -3241,6 +3877,127 @@ mod tests {
             base,
             compute_pipeline_cache_key(42, vk::Format::B8G8R8A8_UNORM, [1; 32], [9; 32])
         );
+    }
+
+    #[test]
+    fn pipeline_cache_key_changes_for_blend_equations_and_component_masks() {
+        let disabled = GuestColorBlendAttachment::disabled();
+        let enabled = GuestColorBlendAttachment {
+            enabled: true,
+            source_color: vk::BlendFactor::SRC_ALPHA,
+            destination_color: vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            color_operation: vk::BlendOp::ADD,
+            source_alpha: vk::BlendFactor::ONE,
+            destination_alpha: vk::BlendFactor::ZERO,
+            alpha_operation: vk::BlendOp::ADD,
+            write_mask: vk::ColorComponentFlags::RGBA,
+            blend_constant_bits: [0; 4],
+        };
+        let base = compute_pipeline_cache_key_with_blend(
+            42, vk::Format::R8G8B8A8_UNORM, [1; 32], [2; 32], disabled,
+        );
+        let blended = compute_pipeline_cache_key_with_blend(
+            42, vk::Format::R8G8B8A8_UNORM, [1; 32], [2; 32], enabled,
+        );
+        let masked = compute_pipeline_cache_key_with_blend(
+            42,
+            vk::Format::R8G8B8A8_UNORM,
+            [1; 32],
+            [2; 32],
+            GuestColorBlendAttachment {
+                write_mask: vk::ColorComponentFlags::R | vk::ColorComponentFlags::B,
+                ..disabled
+            },
+        );
+        assert_ne!(base, blended);
+        assert_ne!(base, masked);
+        assert_ne!(blended, masked);
+    }
+
+    #[test]
+    fn validates_logic_op_feature_and_format_requirements() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.logic_op.enable = crate::maxwell_render_state::RawMethodValue {
+            raw: 1,
+            valid: 1,
+        };
+        snapshot.logic_op.operation = crate::maxwell_render_state::RawMethodValue {
+            raw: 0x1506,
+            valid: 1,
+        };
+        let no_feature = GraphicsDeviceLimits::vulkan_1_1_minimum();
+
+        assert!(matches!(
+            validate_guest_logic_op_state(
+                &snapshot,
+                &no_feature,
+                vk::Format::R8G8B8A8_UNORM,
+            ),
+            Err(VulkanGraphicsExecutorError::GuestLogicOpUnsupported),
+        ));
+
+        let limits = no_feature.with_logic_op_feature(true);
+        let decoded = validate_guest_logic_op_state(
+            &snapshot,
+            &limits,
+            vk::Format::R8G8B8A8_UNORM,
+        )
+        .expect("enabled XOR logic-op request is supported");
+        assert_eq!(
+            decoded,
+            GuestLogicOpState {
+                enabled: true,
+                operation: vk::LogicOp::XOR,
+            },
+        );
+        assert!(matches!(
+            validate_guest_logic_op_state(
+                &snapshot,
+                &limits,
+                vk::Format::R32G32B32A32_SFLOAT,
+            ),
+            Err(VulkanGraphicsExecutorError::GuestLogicOpFormatUnsupported(
+                vk::Format::R32G32B32A32_SFLOAT
+            )),
+        ));
+
+        snapshot.logic_op.enable.raw = 2;
+        assert!(matches!(
+            validate_guest_logic_op_state(
+                &snapshot,
+                &limits,
+                vk::Format::R8G8B8A8_UNORM,
+            ),
+            Err(VulkanGraphicsExecutorError::GuestLogicOpState(
+                MaxwellLogicOpStateError::InvalidEnable(2)
+            )),
+        ));
+    }
+
+    #[test]
+    fn pipeline_cache_key_changes_for_logic_op_enable_and_operation() {
+        let blend = GuestColorBlendAttachment::disabled();
+        let disabled = GuestLogicOpState::disabled();
+        let xor = GuestLogicOpState {
+            enabled: true,
+            operation: vk::LogicOp::XOR,
+        };
+        let invert = GuestLogicOpState {
+            enabled: true,
+            operation: vk::LogicOp::INVERT,
+        };
+        let key = |logic| {
+            compute_pipeline_cache_key_with_blend_and_logic(
+                42,
+                vk::Format::R8G8B8A8_UNORM,
+                [1; 32],
+                [2; 32],
+                blend,
+                logic,
+            )
+        };
+        assert_ne!(key(disabled), key(xor));
+        assert_ne!(key(xor), key(invert));
     }
 
     #[test]

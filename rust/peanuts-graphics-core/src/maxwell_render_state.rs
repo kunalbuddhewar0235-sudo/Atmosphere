@@ -76,12 +76,55 @@ pub struct RawTextureDescriptorPoolState {
     pub maximum_index: RawMethodValue,
 }
 
+/// Raw B197 per-render-target blend state. Values remain unnormalized until
+/// a dedicated factor/operation translator validates their exact enum domain.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawBlendTargetState {
+    /// B197 SET_BLEND(i) at 0x1360 + i*4.
+    pub enable: RawMethodValue,
+    /// B197 per-target blend bank at 0x1e00 + i*0x20.
+    pub separate_alpha: RawMethodValue,
+    pub color_operation: RawMethodValue,
+    pub color_source_factor: RawMethodValue,
+    pub color_destination_factor: RawMethodValue,
+    pub alpha_operation: RawMethodValue,
+    pub alpha_source_factor: RawMethodValue,
+    pub alpha_destination_factor: RawMethodValue,
+}
+
+/// Raw B197 shared/global blend equation bank.
+///
+/// B197 uses this bank when SET_BLEND_STATE_PER_TARGET (0x12e4) is zero.
+/// Per-target SET_BLEND(i) registers still supply the render-target enable bits.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawGlobalBlendState {
+    pub separate_alpha: RawMethodValue,
+    pub color_operation: RawMethodValue,
+    pub color_source_factor: RawMethodValue,
+    pub color_destination_factor: RawMethodValue,
+    pub alpha_operation: RawMethodValue,
+    pub alpha_source_factor: RawMethodValue,
+    pub alpha_destination_factor: RawMethodValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawLogicOpState {
+    /// B197 SET_LOGIC_OP (0x19C4): zero disables framebuffer logic operations.
+    pub enable: RawMethodValue,
+    /// B197 SET_LOGIC_OP_OP (0x19C8): Maxwell enum value 0x1500..0x150F.
+    pub operation: RawMethodValue,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellRenderStateSnapshot {
     pub object_class: u16,
     pub reserved: u16,
     pub color_targets: [RawColorTargetState; 8],
+    pub blend_targets: [RawBlendTargetState; 8],
     pub viewport_transforms: [RawViewportTransformState; 16],
     pub viewport_clips: [RawViewportClipState; 16],
     pub window_clips: [RawWindowClipState; 8],
@@ -94,6 +137,20 @@ pub struct MaxwellRenderStateSnapshot {
     pub viewport_pixel: RawMethodValue,
     pub viewport_scale_offset: RawMethodValue,
     pub viewport_clip_control: RawMethodValue,
+    /// B197 SET_CT_WRITE(i) at 0x1a00 + i*4; one enable bit per component
+    /// at bit positions 0, 4, 8 and 12.
+    pub color_write_masks: [RawMethodValue; 8],
+    /// B197 SET_BLEND_STATE_PER_TARGET at 0x12e4 selects independent
+    /// per-render-target equations instead of shared global blend state.
+    pub blend_state_per_target: RawMethodValue,
+    /// Shared B197 blend equations/factors (methods 0x133c..0x1358).
+    pub global_blend: RawGlobalBlendState,
+    /// B197 BLEND_COLOR RGBA float bit patterns at 0x131c/0x1320/0x1324/0x1328.
+    /// These are the standard Vulkan blend constants, not iterated-blend inputs.
+    pub blend_color: [RawMethodValue; 4],
+    /// B197 SET_LOGIC_OP enable/op state at methods 0x19C4 and 0x19C8.
+    /// Appended to preserve offsets of previously published render-state fields.
+    pub logic_op: RawLogicOpState,
 }
 
 #[repr(C)]
@@ -225,6 +282,90 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
             0x08 => &mut scissor.vertical,
             _ => return false,
         };
+        assign(field, value);
+        return true;
+    }
+
+    // Eight per-target blend-enable methods, one word per render target.
+    if (0x1360..0x1380).contains(&method) {
+        let index = usize::from(method - 0x1360) / 4;
+        let Some(target) = state.blend_targets.get_mut(index) else {
+            return false;
+        };
+        assign(&mut target.enable, value);
+        return true;
+    }
+
+    // Eight per-target component write masks, R/G/B/A at bits 0/4/8/12.
+    if (0x1a00..0x1a20).contains(&method) {
+        let index = usize::from(method - 0x1a00) / 4;
+        let Some(mask) = state.color_write_masks.get_mut(index) else {
+            return false;
+        };
+        assign(mask, value);
+        return true;
+    }
+
+    // Eight per-target blend-state groups, each 0x20 bytes:
+    // separate-alpha, color op/src/dst, alpha op/src/dst.
+    if (0x1e00..0x1f00).contains(&method) {
+        let relative = usize::from(method - 0x1e00);
+        let index = relative / 0x20;
+        let slot = relative % 0x20;
+        let Some(target) = state.blend_targets.get_mut(index) else {
+            return false;
+        };
+        let field = match slot {
+            0x00 => &mut target.separate_alpha,
+            0x04 => &mut target.color_operation,
+            0x08 => &mut target.color_source_factor,
+            0x0c => &mut target.color_destination_factor,
+            0x10 => &mut target.alpha_operation,
+            0x14 => &mut target.alpha_source_factor,
+            0x18 => &mut target.alpha_destination_factor,
+            _ => return false,
+        };
+        assign(field, value);
+        return true;
+    }
+
+    // B197 BLEND_COLOR is four IEEE-754 float words (R/G/B/A).
+    if (0x131c..=0x1328).contains(&method) && (method - 0x131c) % 4 == 0 {
+        let index = usize::from(method - 0x131c) / 4;
+        let Some(component) = state.blend_color.get_mut(index) else {
+            return false;
+        };
+        assign(component, value);
+        return true;
+    }
+
+    if method == 0x19c4 {
+        assign(&mut state.logic_op.enable, value);
+        return true;
+    }
+    if method == 0x19c8 {
+        assign(&mut state.logic_op.operation, value);
+        return true;
+    }
+
+    if method == 0x12e4 {
+        assign(&mut state.blend_state_per_target, value);
+        return true;
+    }
+
+    // Shared/global B197 blend bank. 0x1354 is SET_GLOBAL_COLOR_KEY, not a
+    // blend factor; the global alpha destination coefficient is at 0x1358.
+    let global_blend_field = match method {
+        0x133c => Some(&mut state.global_blend.separate_alpha),
+        0x1340 => Some(&mut state.global_blend.color_operation),
+        0x1344 => Some(&mut state.global_blend.color_source_factor),
+        0x1348 => Some(&mut state.global_blend.color_destination_factor),
+        0x134c => Some(&mut state.global_blend.alpha_operation),
+        0x1350 => Some(&mut state.global_blend.alpha_source_factor),
+        0x1358 => Some(&mut state.global_blend.alpha_destination_factor),
+        _ => None,
+    };
+    if let Some(field) = global_blend_field {
         assign(field, value);
         return true;
     }
@@ -411,16 +552,37 @@ pub fn abi_self_check() -> bool {
         method: 0x0808,
         value: 0x7fc0_1234,
     };
+    let logic_enable = MaxwellMethodWrite {
+        subchannel: 0,
+        method: 0x19c4,
+        value: 1,
+    };
+    let logic_operation = MaxwellMethodWrite {
+        subchannel: 0,
+        method: 0x19c8,
+        value: 0x1506,
+    };
     apply_one(&mut state, class).is_ok()
         && apply_one(&mut state, color).is_ok()
-        && state.write_count == 2
+        && apply_one(&mut state, logic_enable).is_ok()
+        && apply_one(&mut state, logic_operation).is_ok()
+        && state.write_count == 4
         && state.subchannels[0].color_targets[0].width
             == RawMethodValue { raw: 0x7fc0_1234, valid: 1 }
+        && state.subchannels[0].logic_op.enable == RawMethodValue { raw: 1, valid: 1 }
+        && state.subchannels[0].logic_op.operation == RawMethodValue { raw: 0x1506, valid: 1 }
         && core::mem::size_of::<RawMethodValue>() == 8
         && core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets) == 4
-        && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 2708
-        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 21_664
-        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 21_672
+        && core::mem::size_of::<RawBlendTargetState>() == 64
+        && core::mem::size_of::<RawGlobalBlendState>() == 56
+        && core::mem::offset_of!(MaxwellRenderStateSnapshot, blend_targets) == 580
+        && core::mem::offset_of!(MaxwellRenderStateSnapshot, global_blend) == 3292
+        && core::mem::offset_of!(MaxwellRenderStateSnapshot, blend_color) == 3348
+        && core::mem::offset_of!(MaxwellRenderStateSnapshot, logic_op) == 3380
+        && core::mem::size_of::<RawLogicOpState>() == 16
+        && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 3396
+        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 27_168
+        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 27_176
 }
 
 #[cfg(test)]
@@ -481,6 +643,101 @@ mod tests {
         assert_eq!(snapshot.viewport_clip_control.raw, 0x99);
     }
 
+
+    #[test]
+    fn captures_b197_blend_enable_and_per_target_factor_operation_banks() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        bind_class(&mut state, 0);
+        let writes = [
+            write(0, 0x136c, 1),
+            write(0, 0x12e4, 1),
+            write(0, 0x1a0c, 0x1111),
+            write(0, 0x1e60, 1),
+            write(0, 0x1e64, 0x8006),
+            write(0, 0x1e68, 0x4302),
+            write(0, 0x1e6c, 0x4001),
+            write(0, 0x1e70, 0x8006),
+            write(0, 0x1e74, 0x4302),
+            write(0, 0x1e78, 0x4001),
+        ];
+        for item in writes {
+            assert_eq!(apply_one(&mut state, item).unwrap().recognized_render_writes, 1);
+        }
+        let target = state.subchannels[0].blend_targets[3];
+        assert_eq!(target.enable, RawMethodValue { raw: 1, valid: 1 });
+        assert_eq!(target.separate_alpha, RawMethodValue { raw: 1, valid: 1 });
+        assert_eq!(target.color_operation, RawMethodValue { raw: 0x8006, valid: 1 });
+        assert_eq!(target.color_source_factor, RawMethodValue { raw: 0x4302, valid: 1 });
+        assert_eq!(target.color_destination_factor, RawMethodValue { raw: 0x4001, valid: 1 });
+        assert_eq!(target.alpha_operation, RawMethodValue { raw: 0x8006, valid: 1 });
+        assert_eq!(target.alpha_source_factor, RawMethodValue { raw: 0x4302, valid: 1 });
+        assert_eq!(target.alpha_destination_factor, RawMethodValue { raw: 0x4001, valid: 1 });
+        assert_eq!(state.subchannels[0].blend_targets[0].enable.valid, 0);
+        assert_eq!(
+            state.subchannels[0].blend_state_per_target,
+            RawMethodValue { raw: 1, valid: 1 },
+        );
+        assert_eq!(
+            state.subchannels[0].color_write_masks[3],
+            RawMethodValue { raw: 0x1111, valid: 1 },
+        );
+    }
+
+    #[test]
+    fn captures_b197_standard_blend_color_rgba_float_words() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        bind_class(&mut state, 0);
+        let values = [0.125_f32, 0.25_f32, 0.5_f32, 0.75_f32];
+        let writes = [
+            write(0, 0x131c, values[0].to_bits()),
+            write(0, 0x1320, values[1].to_bits()),
+            write(0, 0x1324, values[2].to_bits()),
+            write(0, 0x1328, values[3].to_bits()),
+        ];
+        for item in writes {
+            assert_eq!(apply_one(&mut state, item).unwrap().recognized_render_writes, 1);
+        }
+        for (index, value) in values.iter().enumerate() {
+            assert_eq!(
+                state.subchannels[0].blend_color[index],
+                RawMethodValue { raw: value.to_bits(), valid: 1 },
+            );
+        }
+    }
+
+    #[test]
+    fn captures_b197_shared_global_blend_equations_and_factors() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        bind_class(&mut state, 1);
+        let writes = [
+            write(1, 0x133c, 1),
+            write(1, 0x1340, 0x800a),
+            write(1, 0x1344, 0x4302),
+            write(1, 0x1348, 0x4303),
+            write(1, 0x134c, 0x8008),
+            write(1, 0x1350, 0x4001),
+            write(1, 0x1354, 0xdead_beef), // Global color key, not a blend factor.
+            write(1, 0x1358, 0x4000),
+            write(1, 0x12e4, 0),
+            write(1, 0x1360, 1),
+        ];
+        for item in writes {
+            let report = apply_one(&mut state, item).unwrap();
+            if item.method != 0x1354 {
+                assert_eq!(report.recognized_render_writes, 1);
+            }
+        }
+        let snapshot = state.subchannels[1];
+        assert_eq!(snapshot.blend_state_per_target, RawMethodValue { raw: 0, valid: 1 });
+        assert_eq!(snapshot.blend_targets[0].enable, RawMethodValue { raw: 1, valid: 1 });
+        assert_eq!(snapshot.global_blend.separate_alpha, RawMethodValue { raw: 1, valid: 1 });
+        assert_eq!(snapshot.global_blend.color_operation, RawMethodValue { raw: 0x800a, valid: 1 });
+        assert_eq!(snapshot.global_blend.color_source_factor, RawMethodValue { raw: 0x4302, valid: 1 });
+        assert_eq!(snapshot.global_blend.color_destination_factor, RawMethodValue { raw: 0x4303, valid: 1 });
+        assert_eq!(snapshot.global_blend.alpha_operation, RawMethodValue { raw: 0x8008, valid: 1 });
+        assert_eq!(snapshot.global_blend.alpha_source_factor, RawMethodValue { raw: 0x4001, valid: 1 });
+        assert_eq!(snapshot.global_blend.alpha_destination_factor, RawMethodValue { raw: 0x4000, valid: 1 });
+    }
 
     #[test]
     fn captures_b197_texture_header_and_sampler_pool_registers() {
@@ -661,6 +918,26 @@ mod tests {
     }
 
     #[test]
+    fn captures_b197_logic_op_enable_and_operation_registers() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        bind_class(&mut state, 0);
+        let writes = [
+            write(0, 0x19c4, 1),
+            write(0, 0x19c8, 0x1506),
+        ];
+        for item in writes {
+            assert_eq!(apply_one(&mut state, item).unwrap().recognized_render_writes, 1);
+        }
+        assert_eq!(
+            state.subchannels[0].logic_op,
+            RawLogicOpState {
+                enable: RawMethodValue { raw: 1, valid: 1 },
+                operation: RawMethodValue { raw: 0x1506, valid: 1 },
+            },
+        );
+    }
+
+    #[test]
     fn abi_layout_matches_cpp_storage_contract() {
         assert_eq!(core::mem::size_of::<RawMethodValue>(), 8);
         assert_eq!(core::mem::size_of::<RawColorTargetState>(), 72);
@@ -668,12 +945,19 @@ mod tests {
         assert_eq!(core::mem::size_of::<RawViewportClipState>(), 32);
         assert_eq!(core::mem::size_of::<RawWindowClipState>(), 16);
         assert_eq!(core::mem::size_of::<RawScissorState>(), 24);
-        assert_eq!(core::mem::size_of::<MaxwellRenderStateSnapshot>(), 2708);
+        assert_eq!(core::mem::size_of::<RawBlendTargetState>(), 64);
+        assert_eq!(core::mem::size_of::<RawGlobalBlendState>(), 56);
+        assert_eq!(core::mem::size_of::<RawLogicOpState>(), 16);
+        assert_eq!(core::mem::size_of::<MaxwellRenderStateSnapshot>(), 3396);
         assert_eq!(core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets), 4);
-        assert_eq!(core::mem::size_of::<MaxwellRenderStateCaptureState>(), 21672);
+        assert_eq!(core::mem::offset_of!(MaxwellRenderStateSnapshot, blend_targets), 580);
+        assert_eq!(core::mem::offset_of!(MaxwellRenderStateSnapshot, global_blend), 3292);
+        assert_eq!(core::mem::offset_of!(MaxwellRenderStateSnapshot, blend_color), 3348);
+        assert_eq!(core::mem::offset_of!(MaxwellRenderStateSnapshot, logic_op), 3380);
+        assert_eq!(core::mem::size_of::<MaxwellRenderStateCaptureState>(), 27176);
         assert_eq!(
             core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count),
-            21_664
+            27_168
         );
         assert!(abi_self_check());
     }

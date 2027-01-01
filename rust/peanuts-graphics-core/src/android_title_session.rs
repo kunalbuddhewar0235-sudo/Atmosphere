@@ -6,6 +6,7 @@
 //! execution slices. One active title is allowed to bound device memory use.
 
 use crate::{
+    a64_cpu::{CpuExit, CpuFault},
     guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity},
     parallel_runtime_contracts::ResourceAccess,
     authenticated_title_runtime::{
@@ -60,9 +61,11 @@ pub const MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE: u64 = 1_000_000;
 pub const MAXIMUM_ACTIVE_TITLE_SESSIONS: usize = 1;
 pub const MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES: u64 = MAXIMUM_GUEST_MEMORY_BUDGET_BYTES;
 pub const MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+/// Bound extra package descriptors retained or inspected during one launch.
+pub const MAXIMUM_TITLE_CONTENT_PACKAGES: usize = 32;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeanutsTitleSessionCreateReport {
     pub abi_version: u32,
     pub status: i32,
@@ -70,6 +73,26 @@ pub struct PeanutsTitleSessionCreateReport {
     pub program_id: u64,
     pub entry_point: u64,
     pub guest_memory_budget_bytes: u64,
+    /// Bounded Rust diagnostic for the exact package/key/authentication gate.
+    pub failure_detail: [u8; 256],
+    pub failure_detail_len: u32,
+    pub reserved: u32,
+}
+
+impl Default for PeanutsTitleSessionCreateReport {
+    fn default() -> Self {
+        Self {
+            abi_version: 0,
+            status: 0,
+            session_handle: 0,
+            program_id: 0,
+            entry_point: 0,
+            guest_memory_budget_bytes: 0,
+            failure_detail: [0; 256],
+            failure_detail_len: 0,
+            reserved: 0,
+        }
+    }
 }
 
 /// Rust-computed guest-memory plan. Android passes only raw ActivityManager
@@ -135,6 +158,13 @@ pub struct PeanutsTitleSessionStepReport {
     pub slices_completed: u64,
     pub requeued: u32,
     pub reserved: u32,
+    /// 0 none, 1 slice budget, 2 SVC, 3 halt, 4 CPU fault.
+    pub cpu_exit_kind: u32,
+    /// 0 none, 1 guest-memory, 2 misaligned PC, 3 address overflow,
+    /// 4 unsupported AArch64 instruction.
+    pub cpu_fault_kind: u32,
+    pub fault_instruction: u32,
+    pub svc_immediate: u32,
 }
 
 struct OsSecureEntropy {
@@ -819,12 +849,105 @@ fn next_session_handle() -> Option<u64> {
         .ok()
 }
 
+fn publish_authenticated_title_runtime(
+    mut runtime: AuthenticatedTitleRuntime,
+    memory_budget: u64,
+    output_ref: &mut PeanutsTitleSessionCreateReport,
+) -> i32 {
+    let entropy = match OsSecureEntropy::open() {
+        Ok(entropy) => entropy,
+        Err(error) => {
+            let _ = runtime.stop_and_release();
+            return write_create_failure(
+                output_ref,
+                TITLE_SESSION_ENTROPY_UNAVAILABLE,
+                &format!("SECURE GUEST THREAD ENTROPY UNAVAILABLE: {error:?}"),
+            );
+        }
+    };
+
+    let handle = match next_session_handle() {
+        Some(handle) => handle,
+        None => {
+            let _ = runtime.stop_and_release();
+            return write_create_failure(
+                output_ref,
+                TITLE_SESSION_HANDLE_EXHAUSTED,
+                "TITLE SESSION HANDLE SPACE EXHAUSTED",
+            );
+        }
+    };
+
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            let _ = runtime.stop_and_release();
+            return write_create_failure(
+                output_ref,
+                TITLE_SESSION_REGISTRY_POISONED,
+                "TITLE SESSION REGISTRY LOCK POISONED",
+            );
+        }
+    };
+    if sessions.len() >= MAXIMUM_ACTIVE_TITLE_SESSIONS {
+        drop(sessions);
+        let _ = runtime.stop_and_release();
+        output_ref.status = TITLE_SESSION_ALREADY_ACTIVE;
+        return TITLE_SESSION_ALREADY_ACTIVE;
+    }
+    if sessions.contains_key(&handle) {
+        drop(sessions);
+        let _ = runtime.stop_and_release();
+        output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
+        return TITLE_SESSION_HANDLE_EXHAUSTED;
+    }
+
+    let mut input_state = match hid_input_state().lock() {
+        Ok(state) => state,
+        Err(_) => {
+            drop(sessions);
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    *input_state = HidInputState::default();
+
+    let program_id = runtime.program_id();
+    let entry_point = runtime.entry_point();
+    sessions.insert(
+        handle,
+        ActiveTitleSession {
+            runtime,
+            entropy,
+            slices_completed: 0,
+        },
+    );
+    HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
+    drop(input_state);
+
+    *output_ref = PeanutsTitleSessionCreateReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_OK,
+        session_handle: handle,
+        program_id,
+        entry_point,
+        guest_memory_budget_bytes: memory_budget,
+        ..PeanutsTitleSessionCreateReport::default()
+    };
+    TITLE_SESSION_OK
+}
+
 fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
     match error {
         AuthenticatedTitleRuntimeError::InvalidConfiguration => TITLE_SESSION_INVALID_ARGUMENT,
         AuthenticatedTitleRuntimeError::Memory(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MemoryPools(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Catalog(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::ContentSetResolution(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::NcaContentHash(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::NcaContentTypeMismatch { .. } => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::XciPackageSource(_) => TITLE_SESSION_LOAD_FAILED,
@@ -855,6 +978,36 @@ fn write_create_report(output: &mut PeanutsTitleSessionCreateReport, status: i32
         status,
         ..PeanutsTitleSessionCreateReport::default()
     };
+}
+
+fn write_create_failure(
+    output: &mut PeanutsTitleSessionCreateReport,
+    status: i32,
+    detail: &str,
+) -> i32 {
+    output.status = status;
+    let mut length = detail.len().min(output.failure_detail.len());
+    while !detail.is_char_boundary(length) {
+        length -= 1;
+    }
+    output.failure_detail[..length].copy_from_slice(&detail.as_bytes()[..length]);
+    output.failure_detail_len = length as u32;
+    status
+}
+
+fn cpu_exit_diagnostic_fields(exit: Option<&CpuExit>) -> (u32, u32, u32, u32) {
+    match exit {
+        None => (0, 0, 0, 0),
+        Some(CpuExit::SliceBudgetExhausted) => (1, 0, 0, 0),
+        Some(CpuExit::SupervisorCall { immediate }) => (2, 0, 0, u32::from(*immediate)),
+        Some(CpuExit::Halted) => (3, 0, 0, 0),
+        Some(CpuExit::Fault(CpuFault::Memory(_))) => (4, 1, 0, 0),
+        Some(CpuExit::Fault(CpuFault::MisalignedProgramCounter)) => (4, 2, 0, 0),
+        Some(CpuExit::Fault(CpuFault::AddressOverflow)) => (4, 3, 0, 0),
+        Some(CpuExit::Fault(CpuFault::UnsupportedInstruction(instruction))) => {
+            (4, 4, *instruction, 0)
+        }
+    }
 }
 
 /// Compute a device-aware title memory budget from raw Android memory readings.
@@ -1225,84 +1378,156 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         }
     };
 
-    let entropy = match OsSecureEntropy::open() {
-        Ok(entropy) => entropy,
-        Err(_) => {
-            let mut runtime = runtime;
-            let _ = runtime.stop_and_release();
-            output_ref.status = TITLE_SESSION_ENTROPY_UNAVAILABLE;
-            return TITLE_SESSION_ENTROPY_UNAVAILABLE;
-        }
-    };
+    publish_authenticated_title_runtime(runtime, memory_budget, output_ref)
+}
 
-    let handle = match next_session_handle() {
-        Some(handle) => handle,
-        None => {
-            let mut runtime = runtime;
-            let _ = runtime.stop_and_release();
-            output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
-            return TITLE_SESSION_HANDLE_EXHAUSTED;
+/// Create one title session from a base package and explicitly selected
+/// update/AddOnContent package files. Every file is owned by this call and is
+/// dropped on every failure path. This is an internal Rust API; no JNI/Java
+/// bridge or external C ABI is added.
+///
+/// Update package CNMTs are relationship-checked against the base Application
+/// and the newest matching patch is selected. Add-on CNMTs and all their NCA
+/// hashes are validated; available authenticated Data RomFS backends are
+/// mounted through the title's FSP-SRV/AOC routes before the session is published.
+pub fn peanuts_title_session_create_from_package_set_files_with_memory_sample(
+    base_file: File,
+    update_files: Vec<File>,
+    add_on_files: Vec<File>,
+    prod_key_bytes: &[u8],
+    title_key_bytes: Option<&[u8]>,
+    sample: GuestMemoryBudgetSample,
+    output: &mut PeanutsTitleSessionCreateReport,
+    plan_output: Option<&mut PeanutsGuestMemoryBudgetReport>,
+) -> i32 {
+    write_create_report(output, TITLE_SESSION_INVALID_ARGUMENT);
+    if prod_key_bytes.is_empty()
+        || prod_key_bytes.len() > MAXIMUM_PROD_KEYS_BYTES
+        || title_key_bytes.is_some_and(|bytes| bytes.len() > MAXIMUM_TITLE_KEYS_BYTES)
+        || update_files.len() > MAXIMUM_TITLE_CONTENT_PACKAGES
+        || add_on_files.len() > MAXIMUM_TITLE_CONTENT_PACKAGES
+    {
+        if let Some(plan) = plan_output {
+            *plan = PeanutsGuestMemoryBudgetReport {
+                abi_version: TITLE_SESSION_ABI_VERSION,
+                status: TITLE_SESSION_INVALID_ARGUMENT,
+                ..PeanutsGuestMemoryBudgetReport::default()
+            };
         }
-    };
-
-    let mut sessions = match registry().lock() {
-        Ok(sessions) => sessions,
-        Err(_) => {
-            let mut runtime = runtime;
-            let _ = runtime.stop_and_release();
-            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
-            return TITLE_SESSION_REGISTRY_POISONED;
-        }
-    };
-    if sessions.len() >= MAXIMUM_ACTIVE_TITLE_SESSIONS {
-        drop(sessions);
-        let mut runtime = runtime;
-        let _ = runtime.stop_and_release();
-        output_ref.status = TITLE_SESSION_ALREADY_ACTIVE;
-        return TITLE_SESSION_ALREADY_ACTIVE;
+        return write_create_failure(
+            output,
+            TITLE_SESSION_INVALID_KEYS,
+            "KEY INPUT IS EMPTY OR EXCEEDS THE SUPPORTED SIZE",
+        );
     }
-    if sessions.contains_key(&handle) {
-        drop(sessions);
-        let mut runtime = runtime;
-        let _ = runtime.stop_and_release();
-        output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
-        return TITLE_SESSION_HANDLE_EXHAUSTED;
+
+    let mut plan = PeanutsGuestMemoryBudgetReport::default();
+    let plan_status = unsafe {
+        peanuts_guest_memory_budget_plan(
+            sample.total_memory_bytes,
+            sample.available_memory_bytes,
+            sample.memory_threshold_bytes,
+            if sample.low_memory { 1 } else { 0 },
+            if sample.low_ram_device { 1 } else { 0 },
+            &mut plan,
+        )
+    };
+    if let Some(output_plan) = plan_output {
+        *output_plan = plan;
+    }
+    if plan_status != TITLE_SESSION_OK {
+        return write_create_failure(
+            output,
+            plan_status,
+            &format!("GUEST MEMORY BUDGET PLAN REJECTED THE DEVICE SAMPLE (status {plan_status})"),
+        );
     }
 
-    let mut input_state = match hid_input_state().lock() {
-        Ok(state) => state,
-        Err(_) => {
-            drop(sessions);
-            let mut runtime = runtime;
-            let _ = runtime.stop_and_release();
-            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
-            return TITLE_SESSION_REGISTRY_POISONED;
+    let (cpu_guest_memory_budget_bytes, _) =
+        split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
+    if cpu_guest_memory_budget_bytes == 0
+        || cpu_guest_memory_budget_bytes > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES
+    {
+        return write_create_failure(
+            output,
+            TITLE_SESSION_INVALID_ARGUMENT,
+            "COMPUTED CPU GUEST-MEMORY BUDGET IS OUT OF RANGE",
+        );
+    }
+
+    let _creation_reservation = match SessionCreationReservation::try_acquire() {
+        Ok(reservation) => reservation,
+        Err(status) => {
+            return write_create_failure(output, status, "ANOTHER TITLE SESSION IS ACTIVE OR BEING CREATED");
         }
     };
-    *input_state = HidInputState::default();
 
-    let program_id = runtime.program_id();
-    let entry_point = runtime.entry_point();
-    sessions.insert(
-        handle,
-        ActiveTitleSession {
-            runtime,
-            entropy,
-            slices_completed: 0,
-        },
-    );
-    HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
-    drop(input_state);
-
-    *output_ref = PeanutsTitleSessionCreateReport {
-        abi_version: TITLE_SESSION_ABI_VERSION,
-        status: TITLE_SESSION_OK,
-        session_handle: handle,
-        program_id,
-        entry_point,
-        guest_memory_budget_bytes: memory_budget,
+    let base_source = match FileSource::from_file(base_file) {
+        Ok(source) => source,
+        Err(error) => {
+            return write_create_failure(
+                output,
+                TITLE_SESSION_SOURCE_OPEN_FAILED,
+                &format!("BASE PACKAGE SOURCE OPEN FAILED: {error:?}"),
+            );
+        }
     };
-    TITLE_SESSION_OK
+
+    let mut update_source_owners = Vec::new();
+    if update_source_owners.try_reserve_exact(update_files.len()).is_err() {
+        return write_create_failure(output, TITLE_SESSION_LOAD_FAILED, "UPDATE SOURCE LIST ALLOCATION FAILED");
+    }
+    for (index, file) in update_files.into_iter().enumerate() {
+        match FileSource::from_file(file) {
+            Ok(source) => update_source_owners.push(source),
+            Err(error) => {
+                return write_create_failure(
+                    output,
+                    TITLE_SESSION_SOURCE_OPEN_FAILED,
+                    &format!("UPDATE PACKAGE {} SOURCE OPEN FAILED: {error:?}", index + 1),
+                );
+            }
+        }
+    }
+
+    let mut add_on_source_owners = Vec::new();
+    if add_on_source_owners.try_reserve_exact(add_on_files.len()).is_err() {
+        return write_create_failure(output, TITLE_SESSION_LOAD_FAILED, "DLC SOURCE LIST ALLOCATION FAILED");
+    }
+    for (index, file) in add_on_files.into_iter().enumerate() {
+        match FileSource::from_file(file) {
+            Ok(source) => add_on_source_owners.push(source),
+            Err(error) => {
+                return write_create_failure(
+                    output,
+                    TITLE_SESSION_SOURCE_OPEN_FAILED,
+                    &format!("DLC PACKAGE {} SOURCE OPEN FAILED: {error:?}", index + 1),
+                );
+            }
+        }
+    }
+
+    let config = AuthenticatedTitleRuntimeConfig {
+        guest_memory_budget_bytes: cpu_guest_memory_budget_bytes,
+        ..AuthenticatedTitleRuntimeConfig::default()
+    };
+    let (runtime, _resolved_content_set) =
+        match AuthenticatedTitleRuntime::load_from_owned_content_package_set(
+            base_source,
+            update_source_owners,
+            add_on_source_owners,
+            prod_key_bytes,
+            title_key_bytes,
+            config,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                let status = runtime_error_status(&error);
+                return write_create_failure(output, status, &format!("{error:?}"));
+            }
+        };
+
+    publish_authenticated_title_runtime(runtime, cpu_guest_memory_budget_bytes, output)
 }
 
 /// Execute one bounded CPU slice for a live title session.
@@ -1379,6 +1604,8 @@ pub unsafe fn peanuts_title_session_run_slice(
         }
     };
 
+    let (cpu_exit_kind, cpu_fault_kind, fault_instruction, svc_immediate) =
+        cpu_exit_diagnostic_fields(step.cpu_exit.as_ref());
     *output_ref = PeanutsTitleSessionStepReport {
         abi_version: TITLE_SESSION_ABI_VERSION,
         status: TITLE_SESSION_OK,
@@ -1390,6 +1617,10 @@ pub unsafe fn peanuts_title_session_run_slice(
         slices_completed: session.slices_completed,
         requeued: u32::from(step.requeued),
         reserved: 0,
+        cpu_exit_kind,
+        cpu_fault_kind,
+        fault_instruction,
+        svc_immediate,
     };
     TITLE_SESSION_OK
 }
@@ -1447,6 +1678,10 @@ pub unsafe fn peanuts_title_session_query(
         slices_completed: session.slices_completed,
         requeued: 0,
         reserved: 0,
+        cpu_exit_kind: 0,
+        cpu_fault_kind: 0,
+        fault_instruction: 0,
+        svc_immediate: 0,
     };
     TITLE_SESSION_OK
 }
@@ -1953,8 +2188,8 @@ pub unsafe fn peanuts_title_session_stop_and_release(
 
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<usize>() == 8
-        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 40
-        && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
+        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 304
+        && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 72
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
         && MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES == 4 * 1024 * 1024 * 1024
@@ -2254,6 +2489,34 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_guest_instruction_is_preserved_in_cpu_diagnostics() {
+        assert_eq!(
+            cpu_exit_diagnostic_fields(Some(&CpuExit::Fault(
+                CpuFault::UnsupportedInstruction(0xD503_201F),
+            ))),
+            (4, 4, 0xD503_201F, 0),
+        );
+    }
+
+    #[test]
+    fn title_load_failure_detail_is_bounded_and_utf8_safe() {
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        write_create_report(&mut report, TITLE_SESSION_INVALID_ARGUMENT);
+        let detail = format!("{}é", "x".repeat(255));
+        assert_eq!(
+            write_create_failure(&mut report, TITLE_SESSION_LOAD_FAILED, &detail),
+            TITLE_SESSION_LOAD_FAILED,
+        );
+        assert_eq!(report.status, TITLE_SESSION_LOAD_FAILED);
+        assert_eq!(report.failure_detail_len, 255);
+        assert_eq!(
+            std::str::from_utf8(&report.failure_detail[..report.failure_detail_len as usize])
+                .unwrap(),
+            "x".repeat(255),
+        );
+    }
+
+    #[test]
     fn status_mapping_keeps_terminal_and_loader_failures_distinct() {
         assert_eq!(
             runtime_error_status(&AuthenticatedTitleRuntimeError::Released),
@@ -2261,6 +2524,18 @@ mod tests {
         );
         assert_eq!(
             runtime_error_status(&AuthenticatedTitleRuntimeError::ServiceRegistrationFailed),
+            TITLE_SESSION_LOAD_FAILED
+        );
+        assert_eq!(
+            runtime_error_status(&AuthenticatedTitleRuntimeError::ContentSetResolution(
+                crate::cnmt_content_resolver::ContentSetResolutionError::UpdatePatchIdNotDeclared,
+            )),
+            TITLE_SESSION_LOAD_FAILED
+        );
+        assert_eq!(
+            runtime_error_status(&AuthenticatedTitleRuntimeError::NcaContentHash(
+                crate::cnmt_catalog::NcaContentHashError::SourceChanged,
+            )),
             TITLE_SESSION_LOAD_FAILED
         );
     }

@@ -216,6 +216,8 @@ pub enum MemoryError {
     PhysicalMemory(PhysicalMemoryError),
     DeviceMappingBusy,
     StaleDeviceMapping,
+    GpuWriteBusy,
+    GpuSubmissionIdExhausted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +251,17 @@ struct GuestDeviceMappingRecord {
     region: GuestMemoryRegionIdentity,
     start: u64,
     end: u64,
+}
+
+/// Guest backing slots retained by a queued GPU submission. The slot owners
+/// keep the host bytes alive after CPU unmap; GPU-write pins also reject CPU
+/// writes through every virtual alias of these same page slots.
+#[derive(Debug)]
+struct GuestGpuSubmissionPin {
+    id: u64,
+    page_slots: Vec<GuestBackingSlot>,
+    _physical_pages: Vec<PhysicalPageReferenceLease>,
+    blocks_cpu_writes: bool,
 }
 
 #[derive(Debug)]
@@ -397,6 +410,8 @@ pub struct GuestMemory {
     horizon_pool: HorizonMemoryPool,
     device_mappings: Vec<GuestDeviceMappingRecord>,
     next_device_mapping_id: u64,
+    gpu_submission_pins: Vec<GuestGpuSubmissionPin>,
+    next_gpu_submission_pin_id: u64,
 }
 
 
@@ -461,7 +476,7 @@ impl GuestMemory {
     /// capacity before publication. Metadata OOM returns AllocationFailure;
     /// no partially usable snapshot is published.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
-        if !self.device_mappings.is_empty() {
+        if !self.device_mappings.is_empty() || !self.gpu_submission_pins.is_empty() {
             return Err(MemoryError::DeviceMappingBusy);
         }
         let total_page_slots = self.regions.values().try_fold(0usize, |total, region| {
@@ -535,6 +550,8 @@ impl GuestMemory {
             horizon_pool: self.horizon_pool,
             device_mappings: Vec::new(),
             next_device_mapping_id: 1,
+            gpu_submission_pins: Vec::new(),
+            next_gpu_submission_pin_id: 1,
         })
     }
 
@@ -618,6 +635,8 @@ impl GuestMemory {
             horizon_pool: HorizonMemoryPool::Application,
             device_mappings: Vec::new(),
             next_device_mapping_id: 1,
+            gpu_submission_pins: Vec::new(),
+            next_gpu_submission_pin_id: 1,
         })
     }
 
@@ -1819,6 +1838,7 @@ impl GuestMemory {
             let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
             for index in first_page..=last_page {
                 let slot = region.pages.get(index).ok_or(MemoryError::MissingMapping)?;
+                self.ensure_gpu_write_slot_available(slot)?;
                 if slot.read().unwrap_or_else(|error| error.into_inner()).is_none() {
                     return Ok(false);
                 }
@@ -2145,6 +2165,131 @@ impl GuestMemory {
 
     pub(crate) fn active_device_mapping_count(&self) -> usize {
         self.device_mappings.len()
+    }
+
+    /// Retain guest backing slots and committed physical pages for one GPU
+    /// submission. The slot references preserve host bytes across CPU unmap.
+    /// If the GPU may write the resource, CPU writes to these slots and any
+    /// shared aliases are rejected until the submission pin is retired.
+    pub(crate) fn retain_gpu_submission_range(
+        &mut self,
+        address: u64,
+        size: usize,
+        blocks_cpu_writes: bool,
+    ) -> Result<u64, MemoryError> {
+        if address == 0 || size == 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        if self.next_gpu_submission_pin_id == 0 {
+            return Err(MemoryError::GpuSubmissionIdExhausted);
+        }
+
+        let spans = self.range_regions(address, size, false, false, false)?;
+        let maximum_slots = spans.iter().try_fold(0usize, |total, (_, offset, len)| {
+            let first = *offset / PAGE_SIZE;
+            let last = offset.checked_add(*len - 1)
+                .ok_or(MemoryError::AddressOverflow)? / PAGE_SIZE;
+            total.checked_add(last - first + 1)
+                .ok_or(MemoryError::AllocationFailure)
+        })?;
+
+        let mut page_slots = Vec::new();
+        page_slots.try_reserve_exact(maximum_slots)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let mut physical_pages = Vec::new();
+
+        for (base, region_offset, len) in spans {
+            let region = self.regions.get(&base).ok_or(MemoryError::MissingMapping)?;
+            let first = region_offset / PAGE_SIZE;
+            let last = region_offset.checked_add(len - 1)
+                .ok_or(MemoryError::AddressOverflow)? / PAGE_SIZE;
+            for page_index in first..=last {
+                page_slots.push(
+                    region.pages.get(page_index)
+                        .ok_or(MemoryError::MissingMapping)?.clone(),
+                );
+            }
+
+            let guest_address = base.checked_add(region_offset as u64)
+                .ok_or(MemoryError::AddressOverflow)?;
+            let mut retained = self.retain_physical_range(
+                guest_address,
+                len,
+                PhysicalReferenceKind::GpuSubmission,
+            )?;
+            physical_pages.try_reserve(retained.len())
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            physical_pages.append(&mut retained);
+        }
+
+        self.gpu_submission_pins.try_reserve(1)
+            .map_err(|_| MemoryError::AllocationFailure)?;
+        let id = self.next_gpu_submission_pin_id;
+        self.next_gpu_submission_pin_id = id.checked_add(1).unwrap_or(0);
+        // Multiple NvGPU mappings in one submission may alias the same
+        // backing slots. Deduplicate slot owners so final retirement can
+        // account for and recycle each committed host page exactly once.
+        page_slots.sort_unstable_by_key(|slot| FallibleShared::as_ptr(slot) as usize);
+        page_slots.dedup_by(|left, right| {
+            FallibleShared::as_ptr(left) == FallibleShared::as_ptr(right)
+        });
+        self.gpu_submission_pins.push(GuestGpuSubmissionPin {
+            id,
+            page_slots,
+            _physical_pages: physical_pages,
+            blocks_cpu_writes,
+        });
+        Ok(id)
+    }
+
+    /// Retire this submission's guest backing slots and PFN references.
+    /// The caller must first observe the real Vulkan completion fence or a
+    /// successful device-idle boundary.
+    pub(crate) fn release_gpu_submission_range(&mut self, id: u64) -> bool {
+        let Some(index) = self.gpu_submission_pins.iter().position(|pin| pin.id == id) else {
+            return false;
+        };
+        let pin = self.gpu_submission_pins.remove(index);
+        let mut released_pages = 0u64;
+        // If the guest VMA was already unmapped, this pin may now be the last
+        // owner of one or more slots. Recycle those backing pages here and
+        // reconcile GuestMemory's committed-byte accounting before dropping
+        // the final slot owner. Slots still owned by a VMA/alias are left alone;
+        // their ordinary unmap path will reclaim them later.
+        for slot in &pin.page_slots {
+            if FallibleShared::strong_count(slot) == 1 {
+                let page = slot.write()
+                    .unwrap_or_else(|error| error.into_inner()).take();
+                if let Some(page) = page {
+                    self.release_backing_page(page);
+                    released_pages = released_pages.saturating_add(1);
+                }
+            }
+        }
+        self.committed_bytes = self.committed_bytes.saturating_sub(
+            released_pages.saturating_mul(PAGE_SIZE as u64),
+        );
+        drop(pin);
+        true
+    }
+
+    pub(crate) fn active_gpu_submission_pin_count(&self) -> usize {
+        self.gpu_submission_pins.len()
+    }
+
+    fn ensure_gpu_write_slot_available(
+        &self,
+        slot: &GuestBackingSlot,
+    ) -> Result<(), MemoryError> {
+        let identity = FallibleShared::as_ptr(slot) as usize;
+        if self.gpu_submission_pins.iter().any(|pin| {
+            pin.blocks_cpu_writes && pin.page_slots.iter().any(|page| {
+                FallibleShared::as_ptr(page) as usize == identity
+            })
+        }) {
+            return Err(MemoryError::GpuWriteBusy);
+        }
+        Ok(())
     }
 
     /// Retain DeviceMapping references for committed physical pages in a
@@ -2485,6 +2630,17 @@ impl GuestMemory {
         spans: Vec<(u64, usize, usize)>,
         input: &[u8],
     ) -> Result<(), MemoryError> {
+        // Reject all guest CPU writes before allocating or mutating backing pages.
+        for (base, region_offset, len) in &spans {
+            let region = self.regions.get(base).ok_or(MemoryError::MissingMapping)?;
+            let first = *region_offset / PAGE_SIZE;
+            let last = (*region_offset + *len - 1) / PAGE_SIZE;
+            for page_index in first..=last {
+                let slot = region.pages.get(page_index).ok_or(MemoryError::MissingMapping)?;
+                self.ensure_gpu_write_slot_available(slot)?;
+            }
+        }
+
         let mut maximum_touched_pages = 0usize;
         for (_, region_offset, len) in &spans {
             let first = *region_offset / PAGE_SIZE;
@@ -3632,6 +3788,50 @@ mod horizon_physical_memory_tests {
                 .pool_stats(HorizonMemoryPool::Application).allocated_pages,
             0,
         );
+    }
+
+    #[test]
+    fn gpu_write_pin_keeps_backing_alive_and_blocks_cpu_alias_writes() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).expect("guest memory");
+        memory.map(0x10000, PAGE_SIZE, Permissions::READ_WRITE, None)
+            .expect("source mapping");
+        memory.write(0x10000, &[0x11]).expect("commit source page");
+        let identity = memory.mapped_region_identity(0x10000, PAGE_SIZE)
+            .expect("source identity");
+        let shared = memory.export_shared_region(0x10000, PAGE_SIZE, identity)
+            .expect("export shared backing");
+        memory.map_shared_region_alias(0x20000, &shared, Permissions::READ_WRITE)
+            .expect("map shared alias");
+
+        let pin = memory.retain_gpu_submission_range(0x10000, PAGE_SIZE, true)
+            .expect("retain GPU-write backing");
+        assert_eq!(memory.active_gpu_submission_pin_count(), 1);
+        assert_eq!(memory.write(0x10000, &[0x22]), Err(MemoryError::GpuWriteBusy));
+        assert_eq!(memory.write(0x20000, &[0x33]), Err(MemoryError::GpuWriteBusy));
+        assert_eq!(
+            memory.write_batch_atomic(&[(0x20000, &[0x44][..])]),
+            Err(MemoryError::GpuWriteBusy),
+        );
+        assert_eq!(
+            memory.try_clone().err(),
+            Some(MemoryError::DeviceMappingBusy),
+            "a snapshot must not silently drop active GPU-write ownership",
+        );
+
+        // The GPU submission retains the actual slot, so unmapping the original
+        // CPU VMA does not discard the bytes that the GPU may still be using.
+        memory.unmap(0x10000).expect("unmap source mapping");
+        let mut output = [0u8; 1];
+        memory.read(0x20000, &mut output).expect("read backing through alias");
+        assert_eq!(output, [0x11]);
+        assert_eq!(memory.write(0x20000, &[0x55]), Err(MemoryError::GpuWriteBusy));
+
+        assert!(memory.release_gpu_submission_range(pin));
+        assert!(!memory.release_gpu_submission_range(pin));
+        assert_eq!(memory.active_gpu_submission_pin_count(), 0);
+        memory.write(0x20000, &[0x66]).expect("write after fence retirement");
+        memory.read(0x20000, &mut output).expect("read updated alias");
+        assert_eq!(output, [0x66]);
     }
 
     #[test]

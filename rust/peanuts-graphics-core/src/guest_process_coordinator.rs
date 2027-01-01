@@ -835,6 +835,48 @@ impl GuestProcessSessionCoordinator {
         Ok(step)
     }
 
+    /// Attach an authenticated read-only RomFS backend to this process's FSP-SRV.
+    /// This is process-owned IPC state; the Arc pins the backend until all FSP
+    /// sessions and their open file/directory objects are retired.
+    pub fn mount_read_only_fsp_filesystem(
+        &mut self,
+        token: &GuestProcessToken,
+        backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot]
+            .as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.mount_read_only_fsp_filesystem(backend)
+            .map_err(GuestProcessCoordinatorError::Ipc)
+    }
+
+    pub fn mount_add_on_content_filesystems(
+        &mut self,
+        token: &GuestProcessToken,
+        application_id: u64,
+        indices: Vec<u32>,
+        backends: Vec<(u64, std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>)>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.mount_add_on_content_filesystems(application_id, indices, backends)
+            .map_err(GuestProcessCoordinatorError::Ipc)
+    }
+
+    pub fn unmount_read_only_fsp_filesystem(
+        &mut self,
+        token: &GuestProcessToken,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot]
+            .as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.unmount_read_only_fsp_filesystem();
+        Ok(())
+    }
+
     pub fn nvdrv_open(
         &mut self,
         token: &GuestProcessToken,
@@ -1415,6 +1457,43 @@ impl GuestProcessSessionCoordinator {
         Ok(record.ipc_runtime.nvdrv_take_pending_gpu_submission_ids())
     }
 
+    /// Retain committed physical pages for every active guest GPU mapping
+    /// before a decoded NvDrv submission is published to the frame coordinator.
+    pub fn retain_gpu_submission(
+        &mut self,
+        token: &GuestProcessToken,
+        submission_id: u64,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let ManagedGuestProcess { session, gpu_memory_map, .. } = record.as_mut();
+        let memory = session.address_space_mut().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+        )?;
+        gpu_memory_map.retain_gpu_submission(submission_id, memory)?;
+        Ok(())
+    }
+
+    /// Retire physical-page submission references after a confirmed Vulkan
+    /// fence, or after confirmed device-idle recovery. Idempotent by design so
+    /// NvDrv syncpoint acknowledgement can be retried independently.
+    pub fn retire_gpu_submission(
+        &mut self,
+        token: &GuestProcessToken,
+        submission_id: u64,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        let ManagedGuestProcess { session, gpu_memory_map, .. } = record.as_mut();
+        let memory = session.address_space_mut().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+        )?;
+        gpu_memory_map.retire_gpu_submission(submission_id, memory);
+        Ok(())
+    }
+
     pub fn complete_gpu_submission(
         &mut self,
         token: &GuestProcessToken,
@@ -1423,11 +1502,26 @@ impl GuestProcessSessionCoordinator {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        let ManagedGuestProcess { session, sync_runtime, ipc_runtime, .. } = record.as_mut();
+        // The caller reaches this method only after the Vulkan frame fence has
+        // signaled. Release backing slots/PFNs first; a syncpoint acknowledgement
+        // failure can then be retried without retaining already-safe pages.
+        let ManagedGuestProcess {
+            session, sync_runtime, ipc_runtime, gpu_memory_map, ..
+        } = record.as_mut();
+        // This entry point is reached only after the frame fence has signaled.
+        // Drop CPU-write guards and backing-slot owners before acknowledging the
+        // NvDrv syncpoint; if acknowledgement fails, it can be retried safely.
+        let memory = session.address_space_mut().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+        )?;
+        gpu_memory_map.retire_gpu_submission(submission_id, memory);
         ipc_runtime.nvdrv_complete_gpu_submission(session, sync_runtime, submission_id)
             .map_err(|_| GuestProcessCoordinatorError::NvDrv(crate::nvdrv::NvDrvError::InvalidState))
     }
 
+    /// Cancel a submission which was never accepted by vkQueueSubmit. Do not
+    /// use this to recover a submitted batch whose Vulkan fence has not
+    /// completed; such submissions must remain pinned until device-idle proof.
     pub fn fail_gpu_submission(
         &mut self,
         token: &GuestProcessToken,
@@ -1436,8 +1530,14 @@ impl GuestProcessSessionCoordinator {
         let slot = self.process_slot_for_token(token)?;
         let record = self.processes[slot].as_mut()
             .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
-        record.ipc_runtime.nvdrv_fail_gpu_submission(submission_id)
-            .map_err(GuestProcessCoordinatorError::NvDrv)
+        let ManagedGuestProcess { session, ipc_runtime, gpu_memory_map, .. } = record.as_mut();
+        let cancelled = ipc_runtime.nvdrv_fail_gpu_submission(submission_id)
+            .map_err(GuestProcessCoordinatorError::NvDrv)?;
+        let memory = session.address_space_mut().ok_or(
+            GuestProcessCoordinatorError::Process(GuestProcessError::AddressSpaceNotOwned),
+        )?;
+        gpu_memory_map.retire_gpu_submission(submission_id, memory);
+        Ok(cancelled)
     }
 
     /// Capture one Maxwell shader launch from this exact process's GPU VA

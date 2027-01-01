@@ -227,7 +227,14 @@ jobs:
           TOOLS="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/35.0.0"
           "$TOOLS/zipalign" -c -v 4 "$APK"
           "$TOOLS/apksigner" verify --verbose --print-certs "$APK"
-          "$TOOLS/aapt2" dump badging "$APK"
+          BADGING="$("$TOOLS/aapt2" dump badging "$APK")"
+          PERMISSIONS="$("$TOOLS/aapt2" dump permissions "$APK")"
+          printf '%s\n' "$BADGING"
+          printf '%s\n' "$PERMISSIONS"
+          if ! grep -q 'android.permission.MANAGE_EXTERNAL_STORAGE' <<<"$PERMISSIONS"; then
+            echo "APK manifest is missing MANAGE_EXTERNAL_STORAGE."
+            exit 1
+          fi
       - name: Upload verified Rust-only APK
         uses: actions/upload-artifact@v4
         with:

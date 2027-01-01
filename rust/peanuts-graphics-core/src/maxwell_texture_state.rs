@@ -57,6 +57,7 @@ pub enum TexturePoolError {
     InvalidTextureDimensions,
     InvalidTextureAddress,
     InvalidMipView,
+    InvalidTextureComponentSwizzle(u8),
     UnsupportedSamplerAddressMode(u8),
     UnsupportedSamplerFilter(u8),
     UnsupportedSamplerMipFilter(u8),
@@ -221,6 +222,45 @@ pub struct MaxwellTextureHeader {
     pub storage_byte_len: u64,
 }
 
+impl MaxwellTextureHeader {
+    /// B197 TIC selector values are 0=zero, 2=R, 3=G, 4=B,
+    /// 5=A, 6=integer one and 7=floating one. Selector 1 is reserved.
+    /// Vulkan's image-view component mapping preserves these read semantics.
+    pub fn vk_component_mapping(self) -> Result<vk::ComponentMapping, TexturePoolError> {
+        let mut mapped = [vk::ComponentSwizzle::IDENTITY; 4];
+        for (index, selector) in self.component_swizzle.into_iter().enumerate() {
+            mapped[index] = match selector {
+                0 => vk::ComponentSwizzle::ZERO,
+                2 => vk::ComponentSwizzle::R,
+                3 => vk::ComponentSwizzle::G,
+                4 => vk::ComponentSwizzle::B,
+                5 => vk::ComponentSwizzle::A,
+                6 | 7 => vk::ComponentSwizzle::ONE,
+                other => return Err(TexturePoolError::InvalidTextureComponentSwizzle(other)),
+            };
+        }
+        Ok(vk::ComponentMapping {
+            r: mapped[0],
+            g: mapped[1],
+            b: mapped[2],
+            a: mapped[3],
+        })
+    }
+
+    /// Return the mip subrange exposed by this TIC view, as a Vulkan base
+    /// level and level count. Storage/upload still covers the complete image.
+    pub fn view_mip_range(self) -> Result<(u32, u32), TexturePoolError> {
+        if self.view_min_mip_level > self.view_max_mip_level
+            || self.view_max_mip_level > self.max_mip_level
+        {
+            return Err(TexturePoolError::InvalidMipView);
+        }
+        let base = u32::from(self.view_min_mip_level);
+        let count = u32::from(self.view_max_mip_level - self.view_min_mip_level) + 1;
+        Ok((base, count))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaxwellTextureAddressMode { Repeat, MirroredRepeat, ClampToEdge, ClampToBorder }
 
@@ -282,7 +322,11 @@ impl MaxwellTextureSampler {
         } else {
             return None;
         };
-        if self.cube_map_interface_filtering != 0 {
+        if self.cube_map_interface_filtering != 0
+            || self.trilinear_optimization != 0
+        {
+            // These Maxwell sampler controls are not represented by a Vulkan
+            // core sampler. Do not silently discard their guest semantics.
             return None;
         }
         let unnormalized = self.force_unnormalized_coordinates || !header_normalized_coordinates;
@@ -557,8 +601,10 @@ pub fn decode_texture_header(raw: RawTextureDescriptor) -> Result<MaxwellTexture
         ((words[0] >> 25) & 0x7) as u8,
         ((words[0] >> 28) & 0x7) as u8,
     ];
-    if component_swizzle.iter().any(|value| *value == 1) {
-        return Err(TexturePoolError::UnsupportedTextureFormat(format_code));
+    for selector in component_swizzle {
+        if selector == 1 {
+            return Err(TexturePoolError::InvalidTextureComponentSwizzle(selector));
+        }
     }
     let data_address = (u64::from(words[2] & 0xffff) << 32)
         | u64::from(words[1] & 0xffff_fe00);
@@ -1034,6 +1080,53 @@ mod tests {
     }
 
     #[test]
+    fn applies_maxwell_component_swizzle_selectors_without_losing_constants() {
+        let mut raw = sample_header_descriptor();
+        raw.words[0] &= !(
+            (0x7 << 19) | (0x7 << 22) | (0x7 << 25) | (0x7 << 28)
+        );
+        raw.words[0] |= (0 << 19) | (2 << 22) | (5 << 25) | (7 << 28);
+        let header = decode_texture_header(raw).expect("valid swizzled TIC");
+        let mapping = header.vk_component_mapping().expect("valid component mapping");
+        assert_eq!(mapping.r, vk::ComponentSwizzle::ZERO);
+        assert_eq!(mapping.g, vk::ComponentSwizzle::R);
+        assert_eq!(mapping.b, vk::ComponentSwizzle::A);
+        assert_eq!(mapping.a, vk::ComponentSwizzle::ONE);
+
+        raw.words[0] &= !(0x7 << 28);
+        raw.words[0] |= 6 << 28;
+        let integer_one = decode_texture_header(raw).expect("integer-one swizzle");
+        assert_eq!(
+            integer_one.vk_component_mapping().expect("Vulkan mapping").a,
+            vk::ComponentSwizzle::ONE,
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_component_swizzle_selector_with_its_own_error() {
+        let mut raw = sample_header_descriptor();
+        raw.words[0] = (raw.words[0] & !(0x7 << 19)) | (1 << 19);
+        assert_eq!(
+            decode_texture_header(raw),
+            Err(TexturePoolError::InvalidTextureComponentSwizzle(1)),
+        );
+    }
+
+    #[test]
+    fn exposes_only_the_tic_view_mip_subrange() {
+        let mut raw = small_2d_header(4);
+        raw.words[7] = 2 | (4 << 4);
+        let header = decode_texture_header(raw).expect("valid mip view");
+        assert_eq!(header.view_mip_range(), Ok((2, 3)));
+
+        raw.words[7] = 4 | (2 << 4);
+        assert_eq!(
+            decode_texture_header(raw),
+            Err(TexturePoolError::InvalidMipView),
+        );
+    }
+
+    #[test]
     fn decodes_block_linear_rgba8_header_geometry_and_payload_size() {
         let header = decode_texture_header(sample_header_descriptor())
             .expect("valid 2D texture header");
@@ -1127,6 +1220,14 @@ mod tests {
         assert_eq!(
             decode_texture_sampler(lod),
             Err(TexturePoolError::InvalidSamplerLodRange),
+        );
+
+        let mut trilinear = sample_sampler_descriptor();
+        trilinear.words[1] |= 1 << 26;
+        let decoded = decode_texture_sampler(trilinear).expect("descriptor fields decode");
+        assert!(
+            decoded.to_vk_create_info(true).is_none(),
+            "unsupported trilinear optimization must not be silently ignored",
         );
     }
 

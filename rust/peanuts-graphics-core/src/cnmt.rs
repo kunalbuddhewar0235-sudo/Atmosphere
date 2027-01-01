@@ -23,6 +23,45 @@ pub const CNMT_DIGEST_SIZE: usize = 0x20;
 pub const CNMT_MAXIMUM_FILE_SIZE: usize = 16 * 1024 * 1024;
 pub const CNMT_MAXIMUM_RECORD_COUNT: usize = 4096;
 
+/// CNMT PackagedContentInfo::ContentType values. These are not the same
+/// numeric enumeration as the NCA main-header ContentType field.
+pub const CNMT_CONTENT_TYPE_META: u8 = 0;
+pub const CNMT_CONTENT_TYPE_PROGRAM: u8 = 1;
+pub const CNMT_CONTENT_TYPE_DATA: u8 = 2;
+pub const CNMT_CONTENT_TYPE_CONTROL: u8 = 3;
+pub const CNMT_CONTENT_TYPE_HTML_DOCUMENT: u8 = 4;
+pub const CNMT_CONTENT_TYPE_LEGAL_INFORMATION: u8 = 5;
+pub const CNMT_CONTENT_TYPE_DELTA_FRAGMENT: u8 = 6;
+
+/// NCA main-header ContentType values (NCA header offset 0x205).
+pub const NCA_CONTENT_TYPE_PROGRAM: u8 = 0;
+pub const NCA_CONTENT_TYPE_META: u8 = 1;
+pub const NCA_CONTENT_TYPE_CONTROL: u8 = 2;
+pub const NCA_CONTENT_TYPE_MANUAL: u8 = 3;
+pub const NCA_CONTENT_TYPE_DATA: u8 = 4;
+pub const NCA_CONTENT_TYPE_PUBLIC_DATA: u8 = 5;
+
+/// Maps only known CNMT-to-NCA content-type relationships. HtmlDocument and
+/// LegalInformation both use the Manual NCA type; identifying the exact
+/// subtype requires inspecting the contained filesystem. DeltaFragment is
+/// intentionally left unmapped because it is not a directly mounted NCA
+/// filesystem type in this runtime.
+pub fn nca_content_type_matches_cnmt(cnmt_type: u8, nca_type: u8) -> bool {
+    match cnmt_type {
+        CNMT_CONTENT_TYPE_META => nca_type == NCA_CONTENT_TYPE_META,
+        CNMT_CONTENT_TYPE_PROGRAM => nca_type == NCA_CONTENT_TYPE_PROGRAM,
+        CNMT_CONTENT_TYPE_DATA => matches!(nca_type, NCA_CONTENT_TYPE_DATA | NCA_CONTENT_TYPE_PUBLIC_DATA),
+        CNMT_CONTENT_TYPE_CONTROL => nca_type == NCA_CONTENT_TYPE_CONTROL,
+        CNMT_CONTENT_TYPE_HTML_DOCUMENT | CNMT_CONTENT_TYPE_LEGAL_INFORMATION => {
+            nca_type == NCA_CONTENT_TYPE_MANUAL
+        }
+        CNMT_CONTENT_TYPE_DELTA_FRAGMENT => false,
+        _ => false,
+    }
+}
+
+
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CnmtSummaryFfi {
@@ -472,6 +511,21 @@ mod tests {
         assert_eq!(summary, CnmtSummaryFfi::default());
         assert_eq!(content_count, 0);
         assert_eq!(meta_count, 0);
+    }
+
+
+    #[test]
+    fn maps_cnmt_content_types_to_distinct_nca_header_values() {
+        assert!(nca_content_type_matches_cnmt(CNMT_CONTENT_TYPE_META, NCA_CONTENT_TYPE_META));
+        assert!(!nca_content_type_matches_cnmt(CNMT_CONTENT_TYPE_META, CNMT_CONTENT_TYPE_META));
+        assert!(nca_content_type_matches_cnmt(CNMT_CONTENT_TYPE_PROGRAM, NCA_CONTENT_TYPE_PROGRAM));
+        assert!(!nca_content_type_matches_cnmt(CNMT_CONTENT_TYPE_PROGRAM, CNMT_CONTENT_TYPE_PROGRAM));
+        assert!(nca_content_type_matches_cnmt(CNMT_CONTENT_TYPE_DATA, NCA_CONTENT_TYPE_DATA));
+        assert!(nca_content_type_matches_cnmt(CNMT_CONTENT_TYPE_DATA, NCA_CONTENT_TYPE_PUBLIC_DATA));
+        assert!(nca_content_type_matches_cnmt(CNMT_CONTENT_TYPE_CONTROL, NCA_CONTENT_TYPE_CONTROL));
+        assert!(nca_content_type_matches_cnmt(CNMT_CONTENT_TYPE_HTML_DOCUMENT, NCA_CONTENT_TYPE_MANUAL));
+        assert!(nca_content_type_matches_cnmt(CNMT_CONTENT_TYPE_LEGAL_INFORMATION, NCA_CONTENT_TYPE_MANUAL));
+        assert!(!nca_content_type_matches_cnmt(CNMT_CONTENT_TYPE_DELTA_FRAGMENT, NCA_CONTENT_TYPE_DATA));
     }
 
     #[test]

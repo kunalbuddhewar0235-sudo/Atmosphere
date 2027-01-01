@@ -48,7 +48,8 @@ impl<'a> ProcessNvDrvMemoryApi<'a> {
             | GuestGpuMemoryMapError::StaleMappingIdentity => NvDrvError::IdentityMismatch,
             GuestGpuMemoryMapError::AddressSpace(_)
             | GuestGpuMemoryMapError::GuestMemory(_)
-            | GuestGpuMemoryMapError::DeviceMappingBusy => NvDrvError::AddressSpace,
+            | GuestGpuMemoryMapError::DeviceMappingBusy
+            | GuestGpuMemoryMapError::GpuSubmissionBusy => NvDrvError::AddressSpace,
         }
     }
 }
@@ -195,6 +196,20 @@ impl NvDrvMemoryApi for ProcessNvDrvMemoryApi<'_> {
         drop(batch);
         Ok(report)
     }
+
+    fn retain_gpu_submission(&mut self, submission_id: u64) -> Result<(), NvDrvError> {
+        let process = &mut *self.process;
+        let memory = process.address_space_mut().ok_or(NvDrvError::AddressSpace)?;
+        self.gpu_memory_map.retain_gpu_submission(submission_id, memory)
+            .map_err(Self::map_error)
+    }
+
+    fn release_gpu_submission(&mut self, submission_id: u64) -> Result<(), NvDrvError> {
+        let process = &mut *self.process;
+        let memory = process.address_space_mut().ok_or(NvDrvError::AddressSpace)?;
+        self.gpu_memory_map.retire_gpu_submission(submission_id, memory);
+        Ok(())
+    }
 }
 
 pub fn abi_self_check() -> bool {
@@ -270,7 +285,7 @@ mod tests {
                 17,
                 0x1000,
                 PAGE_SIZE as u64,
-                ResourceAccess::ReadWrite,
+                ResourceAccess::ReadOnly,
             ).expect("NvMap registration");
             api.reserve_gpu_va_at(0x4000_0000, 1, PAGE_SIZE as u32)
                 .expect("reserve NVGPU VA");
@@ -298,17 +313,34 @@ mod tests {
                 &mut gpu_memory_map,
                 &mut maxwell,
             );
+            api.retain_gpu_submission(41).expect("retain PFN for GPFIFO submission");
             api.unmap_gpu_buffer(0x4000_0080).expect("NVGPU unmap ioctl");
             api.unregister_gpu_memory(identity).expect("NvMap unregister");
         }
 
         let memory = process.address_space_mut().expect("process memory");
+        assert_eq!(
+            memory.write(0x1000, &[0x77]),
+            Err(MemoryError::GpuWriteBusy),
+            "CPU writes remain blocked while the submitted GPU may write the PFN",
+        );
         memory.unmap(0x1000).expect("guest unmap after NVGPU retirement");
         memory.trim_cached_backing_pages();
         assert_eq!(
             physical.lock().unwrap_or_else(|error| error.into_inner())
                 .pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            1,
+            "GPU submission reference outlives the NvGPU mapping and CPU owner",
+        );
+        assert_eq!(gpu_memory_map.pending_gpu_submission_count(), 1);
+
+        gpu_memory_map.retire_gpu_submission(41, memory);
+        memory.trim_cached_backing_pages();
+        assert_eq!(
+            physical.lock().unwrap_or_else(|error| error.into_inner())
+                .pool_stats(HorizonMemoryPool::Application).allocated_pages,
             0,
+            "the PFN is reclaimed only after fence retirement and cache trim",
         );
     }
 }

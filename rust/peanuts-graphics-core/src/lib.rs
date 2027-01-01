@@ -6,6 +6,8 @@
 //! The application consumes it as a Rust library; it does not require a
 //! Kotlin, Java, C++, JNI, or project-owned native-language bridge.
 
+pub mod romfs;
+pub mod nca_ivfc;
 pub mod graphics_batch;
 pub mod memory;
 pub mod horizon_physical_memory;
@@ -16,6 +18,9 @@ pub mod submission_tracker;
 pub mod resource_registry;
 pub mod maxwell_pushbuffer;
 pub mod maxwell_render_state;
+pub mod maxwell_blend_state;
+pub mod maxwell_logic_op_state;
+pub mod maxwell_render_target_state;
 pub mod maxwell_texture_state;
 pub mod maxwell_b_state_core;
 pub mod maxwell_command_processor;
@@ -57,6 +62,7 @@ pub mod cnmt_patch;
 pub mod cnmt_extended_header;
 pub mod cnmt_digest;
 pub mod cnmt_title_loader;
+pub mod cnmt_content_resolver;
 pub mod nca_section_integrity;
 pub mod nca_main_header;
 pub mod nca_prod_keys;
@@ -91,6 +97,7 @@ pub mod hid_input;
 pub mod hid_shared_memory;
 pub mod kernel_shared_memory;
 pub mod horizon_ipc;
+pub mod fsp_srv;
 pub mod elf_loader;
 pub mod guest_elf_runtime;
 pub mod guest_process_runtime;
@@ -165,6 +172,7 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && hid_shared_memory::abi_self_check()
             && kernel_shared_memory::KernelSharedMemory::abi_self_check()
             && horizon_ipc::abi_self_check()
+            && fsp_srv::abi_self_check()
             && elf_loader::abi_self_check()
             && guest_elf_runtime::abi_self_check()
             && guest_process_runtime::abi_self_check()
@@ -173,6 +181,9 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && resource_registry::abi_self_check()
             && maxwell_pushbuffer::abi_self_check()
             && maxwell_render_state::abi_self_check()
+            && maxwell_blend_state::abi_self_check()
+            && maxwell_logic_op_state::abi_self_check()
+            && maxwell_render_target_state::abi_self_check()
             && maxwell_b_state_core::abi_self_check()
             && maxwell_command_processor::abi_self_check()
             && maxwell_draw_validation::abi_self_check()
@@ -207,6 +218,7 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && cnmt_extended_header::abi_self_check()
             && cnmt_digest::abi_self_check()
             && cnmt_title_loader::abi_self_check()
+            && cnmt_content_resolver::abi_self_check()
             && nca_section_integrity::abi_self_check()
             && nca_main_header::abi_self_check()
             && nca_prod_keys::abi_self_check()
@@ -215,6 +227,8 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && nca_ctr_reader::abi_self_check()
             && nca_fs_header::abi_self_check()
             && nca_filesystem::abi_self_check()
+            && nca_ivfc::abi_self_check()
+            && romfs::abi_self_check()
             && nca_title_keys::abi_self_check()
             && ticket::abi_self_check()
             && ticket_pki::abi_self_check()

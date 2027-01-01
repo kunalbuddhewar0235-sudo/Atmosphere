@@ -11,6 +11,7 @@ use crate::{
         ParsedCnmt, CNMT_MAXIMUM_FILE_SIZE,
     },
     cnmt_digest::verify_cnmt_digest,
+    cnmt_extended_header::{parse_cnmt_extended_metadata, CnmtExtendedMetadataSummaryFfi},
     nca_fs_header::NcaVerifiedDataSource,
     package::{
         pfs0::{Pfs0Archive, Pfs0Error},
@@ -29,6 +30,7 @@ pub enum VerifiedCnmtLoadError {
     SourceRead(SourceReadError),
     Digest(i32),
     Parse(i32),
+    ExtendedHeader(i32),
 }
 
 /// CNMT data exposed only after both the containing NCA section and the
@@ -36,6 +38,7 @@ pub enum VerifiedCnmtLoadError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedCnmt {
     summary: CnmtSummaryFfi,
+    extended_metadata: CnmtExtendedMetadataSummaryFfi,
     content_records: Vec<CnmtContentRecordFfi>,
     content_meta_records: Vec<CnmtContentMetaRecordFfi>,
 }
@@ -43,6 +46,10 @@ pub struct VerifiedCnmt {
 impl VerifiedCnmt {
     pub fn summary(&self) -> &CnmtSummaryFfi {
         &self.summary
+    }
+
+    pub fn extended_metadata(&self) -> &CnmtExtendedMetadataSummaryFfi {
+        &self.extended_metadata
     }
 
     pub fn content_records(&self) -> &[CnmtContentRecordFfi] {
@@ -61,8 +68,24 @@ impl VerifiedCnmt {
         content_records: Vec<CnmtContentRecordFfi>,
         content_meta_records: Vec<CnmtContentMetaRecordFfi>,
     ) -> Self {
+        Self::from_parts_for_tests_with_extended_metadata(
+            summary,
+            CnmtExtendedMetadataSummaryFfi::default(),
+            content_records,
+            content_meta_records,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_tests_with_extended_metadata(
+        summary: CnmtSummaryFfi,
+        extended_metadata: CnmtExtendedMetadataSummaryFfi,
+        content_records: Vec<CnmtContentRecordFfi>,
+        content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+    ) -> Self {
         Self {
             summary,
+            extended_metadata,
             content_records,
             content_meta_records,
         }
@@ -139,11 +162,16 @@ fn load_verified_cnmt_from_pfs0_archive(
     }
 
     verify_cnmt_digest(&bytes).map_err(VerifiedCnmtLoadError::Digest)?;
+    // Preserve the structural parser's established error precedence before
+    // interpreting any known type-specific extended header.
     let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
+    let extended_metadata = parse_cnmt_extended_metadata(&bytes)
+        .map_err(VerifiedCnmtLoadError::ExtendedHeader)?;
     parsed.summary.trailing_digest_verified = 1;
 
     Ok(VerifiedCnmt {
         summary: parsed.summary,
+        extended_metadata,
         content_records: parsed.content_records,
         content_meta_records: parsed.content_meta_records,
     })
@@ -194,15 +222,20 @@ mod tests {
     }
 
     fn make_cnmt() -> Vec<u8> {
-        let mut bytes = vec![0u8; CNMT_HEADER_SIZE + CNMT_CONTENT_RECORD_SIZE + CNMT_DIGEST_SIZE];
+        let mut bytes = vec![0u8; CNMT_HEADER_SIZE + 0x10 + CNMT_CONTENT_RECORD_SIZE + CNMT_DIGEST_SIZE];
         put64(&mut bytes, 0, 0x0100_abcd_1234_0000);
         put32(&mut bytes, 8, 42);
         bytes[0x0c] = 0x80;
         bytes[0x0d] = 1;
+        put16(&mut bytes, 0x0e, 0x10);
         put16(&mut bytes, 0x10, 1);
         put16(&mut bytes, 0x12, 0);
+        // ApplicationMetaExtendedHeader: patch_id + required system/application version.
+        put64(&mut bytes, CNMT_HEADER_SIZE, 0);
+        put32(&mut bytes, CNMT_HEADER_SIZE + 8, 0);
+        put32(&mut bytes, CNMT_HEADER_SIZE + 12, 0);
 
-        let record = CNMT_HEADER_SIZE;
+        let record = CNMT_HEADER_SIZE + 0x10;
         for index in 0..32 {
             bytes[record + index] = (index + 1) as u8;
         }

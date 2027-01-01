@@ -11,7 +11,11 @@
 //! arbitrary NSO bytes. Those values cannot bypass typed verification gates.
 
 use crate::cnmt_catalog::{
-    reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog,
+    reconcile_verified_cnmt_with_pfs0, CatalogValidationError, NcaContentHashError,
+    VerifiedPackageCatalog,
+};
+use crate::cnmt_content_resolver::{
+    resolve_verified_content_set, ContentSetResolutionError, ResolvedTitleContentSet,
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
@@ -60,13 +64,23 @@ use crate::guest_thread_create::{
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::horizon_physical_memory::HorizonPhysicalMemory;
 use crate::metadata_nca_loader::{
-    discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
+    discover_verified_cnmt_from_pfs0_package, discover_verified_cnmt_from_xci_package,
+    MetadataNcaDiscoveryError,
 };
+use crate::nca_filesystem::{
+    inspect_authenticated_nca_filesystem_header, read_authenticated_nca_romfs_file,
+    read_authenticated_nca_romfs_directory, read_authenticated_nca_romfs_entry_type,
+    with_authenticated_nca_filesystem_auto,
+    with_authenticated_nca_filesystem_auto_with_title_keys,
+    open_authenticated_nca_romfs_backing, AuthenticatedNcaRomFsBacking,
+    NcaFilesystemOpenError,
+};
+use crate::romfs::{RomFsArchive, RomFsDirectoryEntry, RomFsEntryType, RomFsError};
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{
     pfs0::{Pfs0Archive, Pfs0Error},
     xci_package_source::{XciSecurePackageSource, XciSecurePackageSourceError},
-    ReadAt,
+    FileSource, ReadAt,
 };
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
@@ -87,6 +101,10 @@ pub enum AuthenticatedTitleRuntimeError {
     MemoryPools(GuestMemoryPoolError),
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
+    ContentSetResolution(ContentSetResolutionError),
+    NcaContentHash(NcaContentHashError),
+    NcaFilesystem(NcaFilesystemOpenError),
+    NcaContentTypeMismatch { expected: u8, actual: u8 },
     Pfs0(Pfs0Error),
     XciPackageSource(XciSecurePackageSourceError),
     UnsupportedPackageFormat,
@@ -206,6 +224,1150 @@ struct GuestGraphicsShaderCacheKey {
 
 const MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES: usize = 64;
 
+/// Authenticate the unique metadata NCA from either an NSP/PFS0 package
+/// or an XCI secure partition. The returned CNMT has passed NCA Sign1,
+/// section-integrity and its own trailing digest checks.
+fn discover_verified_cnmt_from_package_source(
+    source: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<VerifiedCnmt, AuthenticatedTitleRuntimeError> {
+    if !source.is_stable() || source.len() < 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let source_len = source.len();
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0, &mut magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic == b"PFS0" {
+        return discover_verified_cnmt_from_pfs0_package(
+            source, prod_keys_contents, title_keys_contents, filesystem_index,
+        ).map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery);
+    }
+    const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+    if source_len >= XCI_CARD_MAGIC_OFFSET + 4 {
+        let mut card_magic = [0u8; 4];
+        source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+            .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+        if &card_magic == b"HEAD" {
+            return discover_verified_cnmt_from_xci_package(
+                source, prod_keys_contents, title_keys_contents, filesystem_index,
+            ).map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery);
+        }
+    }
+    Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)
+}
+
+/// Reconcile all CNMT rows against the package index. When verify_hashes is
+/// true, stream every NCA in the package against its CNMT SHA-256 record.
+/// Reconcile the complete CNMT content catalog. When requested, also stream
+/// every content NCA against its CNMT SHA-256, authenticate its NCA header
+/// Sign1, decrypt its metadata with user-supplied keys when required, and
+/// verify the selected filesystem's hierarchical integrity tree.
+fn validate_content_package_catalog(
+    source: &dyn ReadAt,
+    cnmt: &VerifiedCnmt,
+    verify_filesystems: bool,
+    allow_bktr_update_metadata: bool,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<(), AuthenticatedTitleRuntimeError> {
+    let source_len = source.len();
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0, &mut magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic == b"PFS0" {
+        let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        return validate_pfs0_catalog(
+            &package, cnmt, verify_filesystems, allow_bktr_update_metadata,
+            prod_keys_contents, title_keys_contents, filesystem_index,
+        );
+    }
+    const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+    let mut card_magic = [0u8; 4];
+    source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &card_magic != b"HEAD" {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let secure_source = XciSecurePackageSource::new(source)
+        .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
+    let package = Pfs0Archive::parse(&secure_source)
+        .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+    validate_pfs0_catalog(
+        &package, cnmt, verify_filesystems, allow_bktr_update_metadata,
+        prod_keys_contents, title_keys_contents, filesystem_index,
+    )
+}
+
+fn validate_pfs0_catalog(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    verify_filesystems: bool,
+    allow_bktr_update_metadata: bool,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<(), AuthenticatedTitleRuntimeError> {
+    let catalog = reconcile_verified_cnmt_with_pfs0(package, cnmt)
+        .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
+    if verify_filesystems {
+        for record in cnmt.content_records() {
+            let matched = catalog.verify_nca_content_hash_default(package, &record.content_id)
+                .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+            let authenticated_filesystem = match title_keys_contents {
+                Some(title_keys) => with_authenticated_nca_filesystem_auto_with_title_keys(
+                    &matched, prod_keys_contents, title_keys, filesystem_index,
+                    |_verified_data, metadata, filesystem| (metadata.content_type, filesystem),
+                ),
+                None => with_authenticated_nca_filesystem_auto(
+                    &matched, prod_keys_contents, filesystem_index,
+                    |_verified_data, metadata, filesystem| (metadata.content_type, filesystem),
+                ),
+            };
+            let (actual_content_type, filesystem_metadata) = match authenticated_filesystem {
+                Ok(value) => value,
+                Err(NcaFilesystemOpenError::FileSystemHeader(
+                    crate::nca_fs_header::NcaFsHeaderError::UnsupportedStorageTransform,
+                )) if allow_bktr_update_metadata => {
+                    // The complete NCA already matched the authenticated CNMT
+                    // content hash. Accept only its signed BKTR RomFS metadata;
+                    // never treat its relocated section as a flat IVFC mount.
+                    let (metadata, filesystem) = inspect_authenticated_nca_filesystem_header(
+                        &matched, prod_keys_contents, filesystem_index,
+                    ).map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)?;
+                    if !filesystem.has_patch_layer
+                        || filesystem.fs_type != crate::nca_fs_header::NcaFsType::RomFs
+                        || filesystem.hash_type != crate::nca_fs_header::NcaHashType::HierarchicalIntegrity
+                    {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::FileSystemHeader(
+                                crate::nca_fs_header::NcaFsHeaderError::UnsupportedStorageTransform,
+                            ),
+                        ));
+                    }
+                    (metadata.content_type, filesystem)
+                }
+                Err(error) => return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(error)),
+            };
+            if record.content_type == crate::cnmt::CNMT_CONTENT_TYPE_DELTA_FRAGMENT
+                && allow_bktr_update_metadata
+            {
+                // DeltaFragment rows are authenticated by the complete CNMT
+                // hash and NCA header Sign1, but are not standalone filesystems
+                // that this runtime mounts. Do not compare their independent
+                // CNMT enum value to an NCA header enum value.
+                let _ = actual_content_type;
+                let _ = filesystem_metadata;
+                continue;
+            }
+            if !crate::cnmt::nca_content_type_matches_cnmt(
+                record.content_type,
+                actual_content_type,
+            ) {
+                return Err(AuthenticatedTitleRuntimeError::NcaContentTypeMismatch {
+                    expected: record.content_type,
+                    actual: actual_content_type,
+                });
+            }
+            let _ = filesystem_metadata;
+            let _ = filesystem_metadata;
+        }
+    }
+    Ok(())
+}
+
+/// Reads one file from a verified RomFS NCA within a package. The outer
+/// package entry is selected by its CNMT content ID, its complete NCA hash is
+/// streamed and compared with CNMT, and the NCA opener then checks Sign1 and
+/// all IVFC levels before exposing the requested file bytes.
+fn read_romfs_file_from_pfs0_package(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+    maximum_file_bytes: u64,
+) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+    let cnmt = discover_verified_cnmt_from_pfs0_package(
+        source,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+    )
+    .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+    let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+    let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)
+        .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
+    let matched = catalog.verify_nca_content_hash_default(&package, content_id)
+        .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+    read_authenticated_nca_romfs_file(
+        &matched,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+        path,
+        maximum_file_bytes,
+    )
+    .map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)
+}
+
+/// Reads one authenticated RomFS file range from a PFS0 package.
+fn read_romfs_file_range_from_pfs0_package(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+    offset: u64,
+    maximum_bytes: u64,
+) -> Result<(u64, Vec<u8>), AuthenticatedTitleRuntimeError> {
+    let cnmt = discover_verified_cnmt_from_pfs0_package(
+        source, prod_keys_contents, title_keys_contents, filesystem_index,
+    ).map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+    let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+    let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)
+        .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
+    let matched = catalog.verify_nca_content_hash_default(&package, content_id)
+        .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+    crate::nca_filesystem::read_authenticated_nca_romfs_file_range(
+        &matched, prod_keys_contents, title_keys_contents, filesystem_index,
+        path, offset, maximum_bytes,
+    ).map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)
+}
+
+/// Reads a bounded range from an authenticated NSP/PFS0 package or XCI secure
+/// partition. The NCA and IVFC checks remain ahead of every returned range.
+fn read_romfs_file_range_from_package_source(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+    offset: u64,
+    maximum_bytes: u64,
+) -> Result<(u64, Vec<u8>), AuthenticatedTitleRuntimeError> {
+    if !source.is_stable() || source.len() < 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let source_len = source.len();
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0, &mut magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic == b"PFS0" {
+        return read_romfs_file_range_from_pfs0_package(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path, offset, maximum_bytes,
+        );
+    }
+    const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+    if source_len < XCI_CARD_MAGIC_OFFSET + 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let mut card_magic = [0u8; 4];
+    source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &card_magic != b"HEAD" {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let secure_source = XciSecurePackageSource::new(source)
+        .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
+    read_romfs_file_range_from_pfs0_package(
+        &secure_source, content_id, prod_keys_contents, title_keys_contents,
+        filesystem_index, path, offset, maximum_bytes,
+    )
+}
+
+/// Reads an authenticated RomFS file from an NSP/PFS0 package or XCI secure
+/// partition. This is a read-only content primitive; it does not register a
+/// guest filesystem object or apply BKTR patch relocation.
+fn read_romfs_file_from_package_source(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+    maximum_file_bytes: u64,
+) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+    if !source.is_stable() || source.len() < 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let source_len = source.len();
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0, &mut magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic == b"PFS0" {
+        return read_romfs_file_from_pfs0_package(
+            source,
+            content_id,
+            prod_keys_contents,
+            title_keys_contents,
+            filesystem_index,
+            path,
+            maximum_file_bytes,
+        );
+    }
+
+    const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+    if source_len < XCI_CARD_MAGIC_OFFSET + 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let mut card_magic = [0u8; 4];
+    source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &card_magic != b"HEAD" {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let secure_source = XciSecurePackageSource::new(source)
+        .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
+    read_romfs_file_from_pfs0_package(
+        &secure_source,
+        content_id,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+        path,
+        maximum_file_bytes,
+    )
+}
+
+fn read_romfs_directory_from_pfs0_package(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+) -> Result<Vec<RomFsDirectoryEntry>, AuthenticatedTitleRuntimeError> {
+    let cnmt = discover_verified_cnmt_from_pfs0_package(
+        source, prod_keys_contents, title_keys_contents, filesystem_index,
+    ).map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+    let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+    let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)
+        .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
+    let matched = catalog.verify_nca_content_hash_default(&package, content_id)
+        .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+    read_authenticated_nca_romfs_directory(
+        &matched, prod_keys_contents, title_keys_contents, filesystem_index, path,
+    ).map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)
+}
+
+fn read_romfs_entry_type_from_pfs0_package(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+) -> Result<RomFsEntryType, AuthenticatedTitleRuntimeError> {
+    let cnmt = discover_verified_cnmt_from_pfs0_package(
+        source, prod_keys_contents, title_keys_contents, filesystem_index,
+    ).map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+    let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+    let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)
+        .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
+    let matched = catalog.verify_nca_content_hash_default(&package, content_id)
+        .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+    read_authenticated_nca_romfs_entry_type(
+        &matched, prod_keys_contents, title_keys_contents, filesystem_index, path,
+    ).map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)
+}
+
+fn read_romfs_directory_from_package_source(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+) -> Result<Vec<RomFsDirectoryEntry>, AuthenticatedTitleRuntimeError> {
+    if !source.is_stable() || source.len() < 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let source_len = source.len();
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0, &mut magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic == b"PFS0" {
+        return read_romfs_directory_from_pfs0_package(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path,
+        );
+    }
+    const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+    if source_len < XCI_CARD_MAGIC_OFFSET + 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let mut card_magic = [0u8; 4];
+    source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &card_magic != b"HEAD" {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let secure_source = XciSecurePackageSource::new(source)
+        .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
+    read_romfs_directory_from_pfs0_package(
+        &secure_source, content_id, prod_keys_contents, title_keys_contents,
+        filesystem_index, path,
+    )
+}
+
+fn read_romfs_entry_type_from_package_source(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+) -> Result<RomFsEntryType, AuthenticatedTitleRuntimeError> {
+    if !source.is_stable() || source.len() < 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let source_len = source.len();
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0, &mut magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic == b"PFS0" {
+        return read_romfs_entry_type_from_pfs0_package(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path,
+        );
+    }
+    const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+    if source_len < XCI_CARD_MAGIC_OFFSET + 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let mut card_magic = [0u8; 4];
+    source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &card_magic != b"HEAD" {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let secure_source = XciSecurePackageSource::new(source)
+        .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
+    read_romfs_entry_type_from_pfs0_package(
+        &secure_source, content_id, prod_keys_contents, title_keys_contents,
+        filesystem_index, path,
+    )
+}
+
+/// Validate the root directory of a selected Data NCA before publishing it
+/// through AOC/FSP. A CNMT Data record alone does not prove that the NCA
+/// contains a valid RomFS; this forces package hash, NCA signature and IVFC
+/// validation before the title advertises the filesystem as mountable.
+fn validate_authenticated_romfs_root(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<(), AuthenticatedTitleRuntimeError> {
+    match read_romfs_entry_type_from_package_source(
+        source, content_id, prod_keys_contents, title_keys_contents,
+        filesystem_index, "",
+    )? {
+        RomFsEntryType::Directory => Ok(()),
+        RomFsEntryType::File => Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
+        )),
+    }
+}
+
+fn romfs_path_prefixes(path: &str) -> Result<Vec<String>, AuthenticatedTitleRuntimeError> {
+    let invalid = || AuthenticatedTitleRuntimeError::NcaFilesystem(
+        NcaFilesystemOpenError::RomFs(RomFsError::InvalidPath),
+    );
+    if path.len() > crate::romfs::MAX_ROMFS_PATH_BYTES || path.contains('\0') {
+        return Err(invalid());
+    }
+    let normalized = path.trim_matches('/');
+    if normalized.is_empty() {
+        return Ok(Vec::new());
+    }
+    let component_count = normalized.bytes().filter(|byte| *byte == b'/').count()
+        .checked_add(1).ok_or_else(invalid)?;
+    let mut components: Vec<&str> = Vec::new();
+    components.try_reserve_exact(component_count).map_err(|_| AuthenticatedTitleRuntimeError::NcaFilesystem(
+        NcaFilesystemOpenError::RomFs(RomFsError::AllocationFailure),
+    ))?;
+    for component in normalized.split('/') {
+        if component.is_empty() || component == "." || component == ".."
+            || component.contains('\\')
+        {
+            return Err(invalid());
+        }
+        components.push(component);
+    }
+    let mut prefixes = Vec::new();
+    prefixes.try_reserve_exact(components.len())
+        .map_err(|_| AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::AllocationFailure),
+        ))?;
+    let mut prefix = String::new();
+    for component in components {
+        if !prefix.is_empty() {
+            prefix.try_reserve(1).map_err(|_| AuthenticatedTitleRuntimeError::NcaFilesystem(
+                NcaFilesystemOpenError::RomFs(RomFsError::AllocationFailure),
+            ))?;
+            prefix.push('/');
+        }
+        prefix.try_reserve(component.len()).map_err(|_| AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::AllocationFailure),
+        ))?;
+        prefix.push_str(component);
+        let mut copy = String::new();
+        copy.try_reserve_exact(prefix.len()).map_err(|_| AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::AllocationFailure),
+        ))?;
+        copy.push_str(&prefix);
+        prefixes.push(copy);
+    }
+    Ok(prefixes)
+}
+
+fn is_missing_romfs_entry(error: &AuthenticatedTitleRuntimeError) -> bool {
+    matches!(
+        error,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(
+                RomFsError::FileNotFound | RomFsError::DirectoryNotFound
+            )
+        )
+    )
+}
+
+fn merge_romfs_directory_entries(
+    mut lower_priority: Vec<RomFsDirectoryEntry>,
+    higher_priority: Vec<RomFsDirectoryEntry>,
+) -> Result<Vec<RomFsDirectoryEntry>, AuthenticatedTitleRuntimeError> {
+    for entry in higher_priority {
+        if let Some(existing) = lower_priority.iter_mut().find(|value| value.name == entry.name) {
+            *existing = entry;
+        } else {
+            lower_priority.try_reserve(1).map_err(|_| AuthenticatedTitleRuntimeError::NcaFilesystem(
+                NcaFilesystemOpenError::RomFs(RomFsError::AllocationFailure),
+            ))?;
+            lower_priority.push(entry);
+        }
+    }
+    lower_priority.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    Ok(lower_priority)
+}
+
+
+/// Random-access NCA entry that owns its PFS0 package descriptor. The wrapper
+/// exposes only the CNMT-selected entry and preserves FileSource fingerprint
+/// checks for every read.
+struct SharedPfs0NcaEntrySource {
+    package: std::sync::Arc<FileSource>,
+    package_len: u64,
+    absolute_offset: u64,
+    entry_size: u64,
+}
+
+impl ReadAt for SharedPfs0NcaEntrySource {
+    fn len(&self) -> u64 {
+        if self.is_stable() { self.entry_size } else { 0 }
+    }
+
+    fn is_stable(&self) -> bool {
+        self.package.is_stable() && self.package.len() == self.package_len
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), crate::package::SourceReadError> {
+        <Self as ReadAt>::read_exact_at(self, offset, output, self.entry_size)
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), crate::package::SourceReadError> {
+        if expected_source_len != self.entry_size || !self.is_stable() {
+            return Err(crate::package::SourceReadError::SourceChanged);
+        }
+        let requested = u64::try_from(output.len())
+            .map_err(|_| crate::package::SourceReadError::OutOfBounds)?;
+        if offset > self.entry_size || requested > self.entry_size - offset {
+            return Err(crate::package::SourceReadError::OutOfBounds);
+        }
+        let absolute = self.absolute_offset.checked_add(offset)
+            .ok_or(crate::package::SourceReadError::OutOfBounds)?;
+        self.package.read_exact_at(absolute, output, self.package_len)
+    }
+}
+
+struct AuthenticatedRomFsFileHandle {
+    backing: std::sync::Arc<AuthenticatedNcaRomFsBacking>,
+    file_offset: u64,
+    file_size: u64,
+}
+
+impl crate::fsp_srv::FspReadOnlyFile for AuthenticatedRomFsFileHandle {
+    fn file_size(&self) -> u64 { self.file_size }
+
+    fn read_file_range(
+        &self,
+        offset: u64,
+        maximum_bytes: u64,
+    ) -> Result<Vec<u8>, crate::fsp_srv::FspError> {
+        use crate::fsp_srv::FspError;
+        if offset > self.file_size {
+            return Err(FspError::InvalidOffset);
+        }
+        let count = usize::try_from(maximum_bytes.min(self.file_size - offset))
+            .map_err(|_| FspError::FileTooLarge)?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(count).map_err(|_| FspError::AllocationFailure)?;
+        output.resize(count, 0);
+        if count != 0 {
+            let data_offset = self.file_offset.checked_add(offset)
+                .ok_or(FspError::InvalidOffset)?;
+            self.backing.read_at(data_offset, &mut output).map_err(|error| match error {
+                crate::package::SourceReadError::SourceChanged => FspError::SourceChanged,
+                crate::package::SourceReadError::OutOfBounds => FspError::InvalidOffset,
+                crate::package::SourceReadError::ReadFailed => FspError::BackendFailure,
+            })?;
+        }
+        Ok(output)
+    }
+}
+
+fn open_authenticated_romfs_file_from_pfs0(
+    package_source: &std::sync::Arc<FileSource>,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+) -> Result<std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyFile>, AuthenticatedTitleRuntimeError> {
+    if !package_source.is_stable() || package_source.len() < 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let package_len = package_source.len();
+    let mut magic = [0u8; 4];
+    package_source.read_exact_at(0, &mut magic, package_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic != b"PFS0" {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+
+    let cnmt = discover_verified_cnmt_from_pfs0_package(
+        package_source.as_ref(), prod_keys_contents, title_keys_contents, filesystem_index,
+    ).map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+    let package = Pfs0Archive::parse(package_source.as_ref())
+        .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+    let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)
+        .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
+    let matched = catalog.verify_nca_content_hash_default(&package, content_id)
+        .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+    if matched.content_id() != content_id {
+        return Err(AuthenticatedTitleRuntimeError::NcaContentHash(
+            NcaContentHashError::Catalog(CatalogValidationError::PackageEntryChanged),
+        ));
+    }
+    let content = catalog.find_content(content_id)
+        .ok_or(AuthenticatedTitleRuntimeError::NcaContentHash(
+            NcaContentHashError::Catalog(CatalogValidationError::PackageEntryChanged),
+        ))?;
+    let package_entry = package.entries().get(content.package_entry_index)
+        .ok_or(AuthenticatedTitleRuntimeError::NcaContentHash(
+            NcaContentHashError::Catalog(CatalogValidationError::PackageEntryChanged),
+        ))?;
+    if package_entry.size != matched.size() {
+        return Err(AuthenticatedTitleRuntimeError::NcaContentHash(
+            NcaContentHashError::Catalog(CatalogValidationError::PackageEntryChanged),
+        ));
+    }
+    let absolute_offset = package.data_region_offset()
+        .checked_add(package_entry.offset)
+        .ok_or(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if absolute_offset > package_len || matched.size() > package_len - absolute_offset {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+
+    let nca_entry: std::sync::Arc<dyn ReadAt + Send + Sync> =
+        std::sync::Arc::new(SharedPfs0NcaEntrySource {
+            package: std::sync::Arc::clone(package_source),
+            package_len,
+            absolute_offset,
+            entry_size: matched.size(),
+        });
+    let backing = std::sync::Arc::new(open_authenticated_nca_romfs_backing(
+        nca_entry, prod_keys_contents, title_keys_contents, filesystem_index,
+    ).map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)?);
+
+    let prefixes = romfs_path_prefixes(path)?;
+    if prefixes.is_empty() {
+        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+        ));
+    }
+    let archive = RomFsArchive::parse(backing.as_ref())
+        .map_err(|error| AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(error),
+        ))?;
+    let mut found_file = false;
+    for (index, prefix) in prefixes.iter().enumerate() {
+        match archive.entry_type(prefix) {
+            Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                    NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
+                ));
+            }
+            Ok(RomFsEntryType::File) => {
+                found_file = true;
+                break;
+            }
+            Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
+                return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                    NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+                ));
+            }
+            Ok(RomFsEntryType::Directory) => {}
+            Err(RomFsError::FileNotFound | RomFsError::DirectoryNotFound) => {}
+            Err(error) => return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                NcaFilesystemOpenError::RomFs(error),
+            )),
+        }
+    }
+    if !found_file {
+        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::FileNotFound),
+        ));
+    }
+    let file = archive.open_file(path)
+        .map_err(|error| AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(error),
+        ))?;
+    let file_offset = file.data_offset();
+    let file_size = file.file_size();
+    drop(file);
+    drop(archive);
+    Ok(std::sync::Arc::new(AuthenticatedRomFsFileHandle {
+        backing,
+        file_offset,
+        file_size,
+    }))
+}
+
+struct RetainedFspKeyBytes(Vec<u8>);
+
+impl Drop for RetainedFspKeyBytes {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+fn copy_retained_fsp_key_bytes(
+    bytes: &[u8],
+) -> Result<std::sync::Arc<RetainedFspKeyBytes>, AuthenticatedTitleRuntimeError> {
+    let mut owned = Vec::new();
+    owned.try_reserve_exact(bytes.len())
+        .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+    owned.extend_from_slice(bytes);
+    Ok(std::sync::Arc::new(RetainedFspKeyBytes(owned)))
+}
+
+fn map_authenticated_romfs_error_to_fsp(
+    error: &AuthenticatedTitleRuntimeError,
+) -> crate::fsp_srv::FspError {
+    use crate::fsp_srv::FspError;
+    match error {
+        AuthenticatedTitleRuntimeError::NcaFilesystem(NcaFilesystemOpenError::SourceChanged) => {
+            FspError::SourceChanged
+        }
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::InvalidPath),
+        ) => FspError::InvalidPath,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::FileNotFound | RomFsError::DirectoryNotFound),
+        ) => FspError::NotFound,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+        ) => FspError::NotFile,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
+        ) => FspError::NotDirectory,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::AllocationFailure),
+        ) => FspError::AllocationFailure,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::FileTooLarge),
+        ) => FspError::FileTooLarge,
+        _ => FspError::BackendFailure,
+    }
+}
+
+/// Package-backed FSP view. The only content IDs accepted by this type are
+/// selected from digest-verified CNMT Data records and re-verified against the
+/// package catalog, NCA signatures and IVFC tree on each newly opened item.
+struct AuthenticatedTitleRomFsBackend {
+    base_source: std::sync::Arc<FileSource>,
+    update_source: Option<std::sync::Arc<FileSource>>,
+    base_content_id: [u8; 16],
+    update_content_id: Option<[u8; 16]>,
+    prod_keys: std::sync::Arc<RetainedFspKeyBytes>,
+    title_keys: Option<std::sync::Arc<RetainedFspKeyBytes>>,
+    filesystem_index: usize,
+}
+
+impl AuthenticatedTitleRomFsBackend {
+    fn prod_keys_contents(&self) -> &[u8] {
+        &self.prod_keys.0
+    }
+
+    fn title_keys_contents(&self) -> Option<&[u8]> {
+        self.title_keys.as_ref().map(|keys| keys.0.as_slice())
+    }
+
+    fn entry_type_inner(&self, path: &str) -> Result<RomFsEntryType, AuthenticatedTitleRuntimeError> {
+        if let (Some(update_source), Some(update_content_id)) =
+            (self.update_source.as_ref(), self.update_content_id.as_ref())
+        {
+            let prefixes = romfs_path_prefixes(path)?;
+            for (index, prefix) in prefixes.iter().enumerate() {
+                match read_romfs_entry_type_from_package_source(
+                    update_source, update_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, prefix,
+                ) {
+                    Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
+                    Ok(entry_type) if index + 1 == prefixes.len() => return Ok(entry_type),
+                    // The final File arm is unreachable for a non-empty valid
+                    // prefix list, but keeps the guarded match exhaustive.
+                    Ok(RomFsEntryType::File) => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
+                    Ok(RomFsEntryType::Directory) => {}
+                    Err(error) if is_missing_romfs_entry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        read_romfs_entry_type_from_package_source(
+            &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+            self.title_keys_contents(), self.filesystem_index, path,
+        )
+    }
+
+    fn read_file_inner(
+        &self,
+        path: &str,
+        maximum_file_bytes: u64,
+    ) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+        if let (Some(update_source), Some(update_content_id)) =
+            (self.update_source.as_ref(), self.update_content_id.as_ref())
+        {
+            let prefixes = romfs_path_prefixes(path)?;
+            for (index, prefix) in prefixes.iter().enumerate() {
+                match read_romfs_entry_type_from_package_source(
+                    update_source, update_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, prefix,
+                ) {
+                    Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
+                    Ok(RomFsEntryType::File) => {
+                        return read_romfs_file_from_package_source(
+                            update_source, update_content_id, self.prod_keys_contents(),
+                            self.title_keys_contents(), self.filesystem_index, path,
+                            maximum_file_bytes,
+                        );
+                    }
+                    Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+                        ));
+                    }
+                    Ok(RomFsEntryType::Directory) => {}
+                    Err(error) if is_missing_romfs_entry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        read_romfs_file_from_package_source(
+            &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+            self.title_keys_contents(), self.filesystem_index, path, maximum_file_bytes,
+        )
+    }
+
+    fn read_file_range_inner(
+        &self,
+        path: &str,
+        offset: u64,
+        maximum_bytes: u64,
+    ) -> Result<(u64, Vec<u8>), AuthenticatedTitleRuntimeError> {
+        if let (Some(update_source), Some(update_content_id)) =
+            (self.update_source.as_ref(), self.update_content_id.as_ref())
+        {
+            let prefixes = romfs_path_prefixes(path)?;
+            for (index, prefix) in prefixes.iter().enumerate() {
+                match read_romfs_entry_type_from_package_source(
+                    update_source, update_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, prefix,
+                ) {
+                    Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
+                    Ok(RomFsEntryType::File) => {
+                        return read_romfs_file_range_from_package_source(
+                            update_source, update_content_id, self.prod_keys_contents(),
+                            self.title_keys_contents(), self.filesystem_index, path,
+                            offset, maximum_bytes,
+                        );
+                    }
+                    Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+                        ));
+                    }
+                    Ok(RomFsEntryType::Directory) => {}
+                    Err(error) if is_missing_romfs_entry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        read_romfs_file_range_from_package_source(
+            &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+            self.title_keys_contents(), self.filesystem_index, path, offset, maximum_bytes,
+        )
+    }
+
+    fn open_file_handle_inner(
+        &self,
+        path: &str,
+    ) -> Result<Option<std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyFile>>, AuthenticatedTitleRuntimeError> {
+        if let (Some(update_source), Some(update_content_id)) =
+            (self.update_source.as_ref(), self.update_content_id.as_ref())
+        {
+            match open_authenticated_romfs_file_from_pfs0(
+                update_source, update_content_id, self.prod_keys_contents(),
+                self.title_keys_contents(), self.filesystem_index, path,
+            ) {
+                Ok(handle) => return Ok(Some(handle)),
+                Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat) => return Ok(None),
+                Err(error) if is_missing_romfs_entry(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        match open_authenticated_romfs_file_from_pfs0(
+            &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+            self.title_keys_contents(), self.filesystem_index, path,
+        ) {
+            Ok(handle) => Ok(Some(handle)),
+            Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_directory_inner(
+        &self,
+        path: &str,
+    ) -> Result<Vec<RomFsDirectoryEntry>, AuthenticatedTitleRuntimeError> {
+        if let (Some(update_source), Some(update_content_id)) =
+            (self.update_source.as_ref(), self.update_content_id.as_ref())
+        {
+            let prefixes = romfs_path_prefixes(path)?;
+            let mut update_directory_exists = prefixes.is_empty();
+            for (index, prefix) in prefixes.iter().enumerate() {
+                match read_romfs_entry_type_from_package_source(
+                    update_source, update_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, prefix,
+                ) {
+                    Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
+                    Ok(RomFsEntryType::File) if index + 1 == prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
+                        ));
+                    }
+                    Ok(RomFsEntryType::File) => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
+                    Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
+                        update_directory_exists = true;
+                    }
+                    Ok(RomFsEntryType::Directory) => {}
+                    Err(error) if is_missing_romfs_entry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if update_directory_exists {
+                let update_entries = read_romfs_directory_from_package_source(
+                    update_source, update_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, path,
+                )?;
+                let base_entries = match read_romfs_entry_type_from_package_source(
+                    &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, path,
+                ) {
+                    Ok(RomFsEntryType::Directory) => read_romfs_directory_from_package_source(
+                        &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+                        self.title_keys_contents(), self.filesystem_index, path,
+                    )?,
+                    Ok(RomFsEntryType::File) => Vec::new(),
+                    Err(error) if is_missing_romfs_entry(&error) => Vec::new(),
+                    Err(error) => return Err(error),
+                };
+                return merge_romfs_directory_entries(base_entries, update_entries);
+            }
+        }
+        read_romfs_directory_from_package_source(
+            &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+            self.title_keys_contents(), self.filesystem_index, path,
+        )
+    }
+}
+
+impl crate::fsp_srv::FspReadOnlyBackend for AuthenticatedTitleRomFsBackend {
+    fn open_file_handle(
+        &self,
+        path: &str,
+    ) -> Result<Option<std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyFile>>, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        self.open_file_handle_inner(&path)
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))
+    }
+
+    fn entry_type(
+        &self,
+        path: &str,
+    ) -> Result<crate::fsp_srv::FspEntryType, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        self.entry_type_inner(&path)
+            .map(|entry_type| match entry_type {
+                RomFsEntryType::File => crate::fsp_srv::FspEntryType::File,
+                RomFsEntryType::Directory => crate::fsp_srv::FspEntryType::Directory,
+            })
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))
+    }
+
+    fn read_file(
+        &self,
+        path: &str,
+        maximum_bytes: u64,
+    ) -> Result<std::sync::Arc<[u8]>, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        let maximum_bytes = maximum_bytes.min(crate::fsp_srv::MAX_FSP_OPEN_FILE_BYTES);
+        let bytes = self.read_file_inner(&path, maximum_bytes)
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))?;
+        Ok(std::sync::Arc::from(bytes))
+    }
+
+    fn file_size(&self, path: &str) -> Result<u64, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        self.read_file_range_inner(&path, 0, 0)
+            .map(|(file_size, _)| file_size)
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))
+    }
+
+    fn read_file_range(
+        &self,
+        path: &str,
+        offset: u64,
+        maximum_bytes: u64,
+    ) -> Result<Vec<u8>, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        self.read_file_range_inner(&path, offset, maximum_bytes)
+            .map(|(_, bytes)| bytes)
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))
+    }
+
+    fn read_directory(
+        &self,
+        path: &str,
+    ) -> Result<Vec<crate::fsp_srv::FspDirectoryEntry>, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        let entries = self.read_directory_inner(&path)
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(entries.len())
+            .map_err(|_| crate::fsp_srv::FspError::AllocationFailure)?;
+        for entry in entries {
+            output.push(crate::fsp_srv::FspDirectoryEntry {
+                name: entry.name,
+                entry_type: match entry.entry_type {
+                    RomFsEntryType::File => crate::fsp_srv::FspEntryType::File,
+                    RomFsEntryType::Directory => crate::fsp_srv::FspEntryType::Directory,
+                },
+                file_size: entry.file_size,
+            });
+        }
+        Ok(output)
+    }
+}
+
+fn add_on_content_index(
+    application_id: u64,
+    title_id: u64,
+) -> Result<u32, AuthenticatedTitleRuntimeError> {
+    let base_title_id = (application_id & !0x1fff)
+        .checked_add(0x1000)
+        .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+    let index = title_id.checked_sub(base_title_id)
+        .filter(|value| *value > 0 && *value <= 0x7ff)
+        .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+    u32::try_from(index).map_err(|_| AuthenticatedTitleRuntimeError::InvalidConfiguration)
+}
+
+fn select_authenticated_romfs_data_content_id(
+    source: &dyn ReadAt,
+    cnmt: &VerifiedCnmt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<Option<[u8; 16]>, AuthenticatedTitleRuntimeError> {
+    let mut selected = None;
+    for record in cnmt.content_records().iter()
+        .filter(|record| record.content_type == crate::cnmt::CNMT_CONTENT_TYPE_DATA)
+    {
+        match read_romfs_directory_from_package_source(
+            source, &record.content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, "",
+        ) {
+            Ok(_) => {
+                if selected.is_some() {
+                    return Err(AuthenticatedTitleRuntimeError::InvalidConfiguration);
+                }
+                selected = Some(record.content_id);
+            }
+            Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                NcaFilesystemOpenError::UnexpectedFileSystemType { .. },
+            )) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(selected)
+}
+
 /// One authenticated title instance. The coordinator owns the process,
 /// address space, scheduler, synchronization runtime and thread resources.
 pub struct AuthenticatedTitleRuntime {
@@ -223,6 +1385,22 @@ pub struct AuthenticatedTitleRuntime {
     /// Shared pool ledger for fixed 4 GiB-mode application/applet/system limits.
     /// Test runtimes built around pre-existing synthetic GuestMemory may omit it.
     memory_pools: Option<GuestMemoryPools>,
+    /// Authenticated update/DLC relationship selection and mounted guest content.
+    /// Verified add-on Data RomFS backends are retained and registered with the
+    /// process-owned FSP-SRV/AOC routes for the active title lifetime.
+    resolved_content_set: Option<ResolvedTitleContentSet>,
+    /// Immutable package sources remain open for the complete title-session
+    /// lifetime so a guest filesystem service can expose authenticated content
+    /// without reopening mutable user-selected paths.
+    retained_base_package: Option<std::sync::Arc<FileSource>>,
+    retained_update_packages: Vec<std::sync::Arc<FileSource>>,
+    retained_add_on_packages: Vec<std::sync::Arc<FileSource>>,
+    authenticated_fsp_backend: Option<std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>>,
+    authenticated_add_on_content_indices: Vec<u32>,
+    authenticated_add_on_fsp_backends: Vec<(
+        u64,
+        std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>,
+    )>,
     released: bool,
 }
 
@@ -337,6 +1515,637 @@ impl AuthenticatedTitleRuntime {
         )
     }
 
+    /// Load a base application plus optional update and AddOnContent packages.
+    ///
+    /// Each package's metadata NCA, NCA section integrity, CNMT digest, title
+    /// relationship and package catalog are validated before selection. The
+    /// highest matching Patch version is used as the executable package; if no
+    /// update is supplied, the base package is used. Available authenticated
+    /// Data RomFS content is exposed through the process-owned FSP-SRV/AOC
+    /// filesystem routes. Unsupported or absent Data RomFS layers are not
+    /// advertised as mounted.
+    pub fn load_from_content_package_set(
+        base_source: &dyn ReadAt,
+        update_sources: &[&dyn ReadAt],
+        add_on_sources: &[&dyn ReadAt],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<(Self, ResolvedTitleContentSet), AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+
+        let base_cnmt = discover_verified_cnmt_from_package_source(
+            base_source,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )?;
+        // Validate every declared base NCA against the digest-authenticated
+        // CNMT record before selecting any replacement content.
+        validate_content_package_catalog(
+            base_source,
+            &base_cnmt,
+            true,
+            false,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )?;
+
+        let mut update_cnmt_values = Vec::new();
+        update_cnmt_values.try_reserve_exact(update_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for source in update_sources {
+            let cnmt = discover_verified_cnmt_from_package_source(
+                *source,
+                prod_keys_contents,
+                title_keys_contents,
+                config.filesystem_index,
+            )?;
+            // Updates may replace more than the executable NCA. Verify every
+            // payload so a corrupt patch cannot be partially accepted.
+            validate_content_package_catalog(
+                *source, &cnmt, true, true,
+                prod_keys_contents, title_keys_contents, config.filesystem_index,
+            )?;
+            update_cnmt_values.push(cnmt);
+        }
+
+        let mut add_on_cnmt_values = Vec::new();
+        add_on_cnmt_values.try_reserve_exact(add_on_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for source in add_on_sources {
+            let cnmt = discover_verified_cnmt_from_package_source(
+                *source,
+                prod_keys_contents,
+                title_keys_contents,
+                config.filesystem_index,
+            )?;
+            // DLC content is not considered available until every package NCA
+            // matches its authenticated CNMT SHA-256 and declared size.
+            validate_content_package_catalog(
+                *source, &cnmt, true, false,
+                prod_keys_contents, title_keys_contents, config.filesystem_index,
+            )?;
+            add_on_cnmt_values.push(cnmt);
+        }
+
+        let mut update_refs: Vec<&VerifiedCnmt> = Vec::new();
+        update_refs.try_reserve_exact(update_cnmt_values.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for cnmt in &update_cnmt_values {
+            update_refs.push(cnmt);
+        }
+        let mut add_on_refs: Vec<&VerifiedCnmt> = Vec::new();
+        add_on_refs.try_reserve_exact(add_on_cnmt_values.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for cnmt in &add_on_cnmt_values {
+            add_on_refs.push(cnmt);
+        }
+        let resolved = resolve_verified_content_set(
+            &base_cnmt,
+            &update_refs,
+            &add_on_refs,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::ContentSetResolution)?;
+
+        let selected_source = match resolved.update_package_index {
+            Some(index) => *update_sources.get(index)
+                .ok_or(AuthenticatedTitleRuntimeError::ContentSetResolution(
+                    ContentSetResolutionError::AllocationFailure,
+                ))?,
+            None => base_source,
+        };
+        let mut runtime = Self::load_from_package_source(
+            selected_source,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )?;
+        runtime.resolved_content_set = Some(resolved.clone());
+        Ok((runtime, resolved))
+    }
+
+    /// Owned-source variant of package-set launch. All source descriptors are
+    /// transferred into the runtime after validation and retained until the
+    /// title session is stopped/released.
+    pub fn load_from_owned_content_package_set(
+        base_source: FileSource,
+        update_sources: Vec<FileSource>,
+        add_on_sources: Vec<FileSource>,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<(Self, ResolvedTitleContentSet), AuthenticatedTitleRuntimeError> {
+        let mut update_refs: Vec<&dyn ReadAt> = Vec::new();
+        update_refs.try_reserve_exact(update_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for source in &update_sources {
+            update_refs.push(source);
+        }
+
+        let mut add_on_refs: Vec<&dyn ReadAt> = Vec::new();
+        add_on_refs.try_reserve_exact(add_on_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for source in &add_on_sources {
+            add_on_refs.push(source);
+        }
+
+        let filesystem_index = config.filesystem_index;
+        let (mut runtime, resolved) = Self::load_from_content_package_set(
+            &base_source,
+            &update_refs,
+            &add_on_refs,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )?;
+
+        // Select RomFS strictly from authenticated CNMT Data records. The
+        // Program NCA is never guessed to be a filesystem container.
+        let base_cnmt = discover_verified_cnmt_from_package_source(
+            &base_source, prod_keys_contents, title_keys_contents, filesystem_index,
+        )?;
+        let base_romfs_content_id = select_authenticated_romfs_data_content_id(
+            &base_source, &base_cnmt, prod_keys_contents, title_keys_contents, filesystem_index,
+        )?;
+
+        let selected_update = if let Some(index) = resolved.update_package_index {
+            let update_source = update_sources.get(index)
+                .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+            let update_cnmt = discover_verified_cnmt_from_package_source(
+                update_source, prod_keys_contents, title_keys_contents, filesystem_index,
+            )?;
+            let update_content_id = select_authenticated_romfs_data_content_id(
+                update_source, &update_cnmt, prod_keys_contents, title_keys_contents,
+                filesystem_index,
+            )?;
+            update_content_id.map(|content_id| (index, content_id))
+        } else {
+            None
+        };
+
+        let retained_base = std::sync::Arc::new(base_source);
+        let mut retained_updates = Vec::new();
+        retained_updates.try_reserve_exact(update_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+        for source in update_sources {
+            retained_updates.push(std::sync::Arc::new(source));
+        }
+        let mut retained_add_ons = Vec::new();
+        retained_add_ons.try_reserve_exact(add_on_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+        for source in add_on_sources {
+            retained_add_ons.push(std::sync::Arc::new(source));
+        }
+
+        let retained_prod_keys = if base_romfs_content_id.is_some() || !resolved.add_ons.is_empty() {
+            Some(copy_retained_fsp_key_bytes(prod_keys_contents)?)
+        } else {
+            None
+        };
+        let retained_title_keys = if retained_prod_keys.is_some() {
+            title_keys_contents.map(copy_retained_fsp_key_bytes).transpose()?
+        } else {
+            None
+        };
+
+        if let Some(base_content_id) = base_romfs_content_id {
+            validate_authenticated_romfs_root(
+                retained_base.as_ref(), &base_content_id, prod_keys_contents,
+                title_keys_contents, filesystem_index,
+            )?;
+            let (update_source, update_content_id) = match selected_update {
+                Some((index, content_id)) => (
+                    Some(retained_updates.get(index)
+                        .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?.clone()),
+                    Some(content_id),
+                ),
+                None => (None, None),
+            };
+            if let (Some(update_source), Some(update_content_id)) =
+                (update_source.as_ref(), update_content_id.as_ref())
+            {
+                validate_authenticated_romfs_root(
+                    update_source.as_ref(), update_content_id, prod_keys_contents,
+                    title_keys_contents, filesystem_index,
+                )?;
+            }
+            let prod_keys = retained_prod_keys.as_ref()
+                .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?.clone();
+            let backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend> =
+                std::sync::Arc::new(AuthenticatedTitleRomFsBackend {
+                    base_source: retained_base.clone(), update_source, base_content_id,
+                    update_content_id, prod_keys, title_keys: retained_title_keys.clone(),
+                    filesystem_index,
+                });
+            runtime.coordinator.mount_read_only_fsp_filesystem(&runtime.token, backend.clone())?;
+            runtime.authenticated_fsp_backend = Some(backend);
+        }
+
+        let mut add_on_indices = Vec::new();
+        add_on_indices.try_reserve_exact(resolved.add_ons.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+        let mut add_on_backends: Vec<(
+            u64,
+            std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>,
+        )> = Vec::new();
+        add_on_backends.try_reserve_exact(resolved.add_ons.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+        for add_on in &resolved.add_ons {
+            let add_on_index = add_on_content_index(resolved.application_id, add_on.title_id)?;
+            let add_on_source = retained_add_ons.get(add_on.package_index)
+                .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+            let add_on_cnmt = discover_verified_cnmt_from_package_source(
+                add_on_source.as_ref(), prod_keys_contents, title_keys_contents, filesystem_index,
+            )?;
+            let add_on_content_id = select_authenticated_romfs_data_content_id(
+                add_on_source.as_ref(), &add_on_cnmt, prod_keys_contents,
+                title_keys_contents, filesystem_index,
+            )?;
+            if let Some(content_id) = add_on_content_id {
+                validate_authenticated_romfs_root(
+                    add_on_source.as_ref(), &content_id, prod_keys_contents,
+                    title_keys_contents, filesystem_index,
+                )?;
+                let prod_keys = retained_prod_keys.as_ref()
+                    .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?.clone();
+                let backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend> =
+                    std::sync::Arc::new(AuthenticatedTitleRomFsBackend {
+                        base_source: add_on_source.clone(), update_source: None,
+                        base_content_id: content_id, update_content_id: None, prod_keys,
+                        title_keys: retained_title_keys.clone(), filesystem_index,
+                    });
+                // Only advertise an index after its authenticated RomFS
+                // backend exists; otherwise a game could list DLC that FSP
+                // cannot actually open.
+                add_on_indices.push(add_on_index);
+                add_on_backends.push((add_on.title_id, backend));
+            }
+        }
+        runtime.coordinator.mount_add_on_content_filesystems(
+            &runtime.token, resolved.application_id,
+            add_on_indices.clone(), add_on_backends.clone(),
+        )?;
+        runtime.authenticated_add_on_content_indices = add_on_indices;
+        runtime.authenticated_add_on_fsp_backends = add_on_backends;
+
+        runtime.retained_base_package = Some(retained_base);
+        runtime.retained_update_packages = retained_updates;
+        runtime.retained_add_on_packages = retained_add_ons;
+        Ok((runtime, resolved))
+    }
+
+    /// The authenticated base source for the active title.
+    pub fn retained_base_package_source(&self) -> Option<&dyn ReadAt> {
+        self.retained_base_package.as_ref().map(|source| source.as_ref() as &dyn ReadAt)
+    }
+
+    /// Authenticated update source by the original input-order index.
+    pub fn retained_update_package_source(&self, index: usize) -> Option<&dyn ReadAt> {
+        self.retained_update_packages.get(index).map(|source| source.as_ref() as &dyn ReadAt)
+    }
+
+    /// Authenticated add-on source by the original input-order index.
+    pub fn retained_add_on_package_source(&self, index: usize) -> Option<&dyn ReadAt> {
+        self.retained_add_on_packages.get(index).map(|source| source.as_ref() as &dyn ReadAt)
+    }
+
+    /// Mount an explicitly authenticated immutable RomFS backend into this title's
+    /// process-owned Horizon FSP-SRV. The backend must have completed package,
+    /// NCA Sign1 and IVFC verification before it is passed here.
+    pub fn mount_read_only_fsp_filesystem(
+        &mut self,
+        backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.mount_read_only_fsp_filesystem(&self.token, backend)?;
+        Ok(())
+    }
+
+    /// Reattach the package-authenticated base/update RomFS backend after an
+    /// explicit unmount. This never accepts caller-provided content IDs or keys.
+    pub fn mount_authenticated_title_filesystem(
+        &mut self,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        if let Some(backend) = self.authenticated_fsp_backend.clone() {
+            self.coordinator.mount_read_only_fsp_filesystem(&self.token, backend)?;
+        }
+        if let Some(content_set) = self.resolved_content_set.as_ref() {
+            self.coordinator.mount_add_on_content_filesystems(
+                &self.token, content_set.application_id,
+                self.authenticated_add_on_content_indices.clone(),
+                self.authenticated_add_on_fsp_backends.clone(),
+            )?;
+        }
+        if self.authenticated_fsp_backend.is_none() && self.resolved_content_set.is_none() {
+            return Err(AuthenticatedTitleRuntimeError::InvalidConfiguration);
+        }
+        Ok(())
+    }
+
+    pub fn authenticated_title_filesystem_available(&self) -> bool {
+        (self.authenticated_fsp_backend.is_some() || self.resolved_content_set.is_some())
+            && !self.released
+    }
+
+    pub fn authenticated_add_on_content_indices(&self) -> &[u32] {
+        &self.authenticated_add_on_content_indices
+    }
+
+    pub fn unmount_read_only_fsp_filesystem(
+        &mut self,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.unmount_read_only_fsp_filesystem(&self.token)?;
+        Ok(())
+    }
+
+    /// Read an authenticated file from one NCA RomFS in the base package.
+    /// content_id is a CNMT content ID from that same package.
+    pub fn read_base_romfs_file(
+        &self,
+        content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+        maximum_file_bytes: u64,
+    ) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let source = self.retained_base_package.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        read_romfs_file_from_package_source(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path, maximum_file_bytes,
+        )
+    }
+
+    /// Read an authenticated file from an originally selected update package.
+    /// BKTR patch sections are rejected until their relocation layer exists.
+    pub fn read_update_romfs_file(
+        &self,
+        package_index: usize,
+        content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+        maximum_file_bytes: u64,
+    ) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let source = self.retained_update_packages.get(package_index)
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        read_romfs_file_from_package_source(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path, maximum_file_bytes,
+        )
+    }
+
+    /// Read an authenticated file from an originally selected AddOnContent
+    /// package. Guest-visible access is separately routed through the mounted
+    /// process-owned FSP-SRV/AOC backend.
+    pub fn read_add_on_romfs_file(
+        &self,
+        package_index: usize,
+        content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+        maximum_file_bytes: u64,
+    ) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let source = self.retained_add_on_packages.get(package_index)
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        read_romfs_file_from_package_source(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path, maximum_file_bytes,
+        )
+    }
+
+    /// Enumerate the verified base RomFS directory for one CNMT content ID.
+    pub fn read_base_romfs_directory(
+        &self,
+        content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+    ) -> Result<Vec<RomFsDirectoryEntry>, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        let source = self.retained_base_package.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        read_romfs_directory_from_package_source(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path,
+        )
+    }
+
+    /// Enumerate a verified RomFS directory from an originally selected update.
+    /// BKTR-relocated sections remain fail-closed until their relocation reader exists.
+    pub fn read_update_romfs_directory(
+        &self,
+        package_index: usize,
+        content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+    ) -> Result<Vec<RomFsDirectoryEntry>, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        let source = self.retained_update_packages.get(package_index)
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        read_romfs_directory_from_package_source(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path,
+        )
+    }
+
+    /// Enumerate an authenticated add-on RomFS without merging it into the base
+    /// title namespace. Add-on content remains a separately addressed layer.
+    pub fn read_add_on_romfs_directory(
+        &self,
+        package_index: usize,
+        content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+    ) -> Result<Vec<RomFsDirectoryEntry>, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        let source = self.retained_add_on_packages.get(package_index)
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        read_romfs_directory_from_package_source(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path,
+        )
+    }
+
+    /// Read one file through the selected base-plus-update content view.
+    /// A matching selected update entry takes precedence; a missing update
+    /// entry falls through to the base, while an update file at an ancestor
+    /// blocks traversal into the lower-priority base directory.
+        #[allow(clippy::too_many_arguments)]
+    pub fn read_title_romfs_file(
+        &self,
+        update_package_index: usize,
+        base_content_id: &[u8; 16],
+        update_content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+        maximum_file_bytes: u64,
+    ) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        if self.resolved_content_set.as_ref()
+            .and_then(|set| set.update_package_index) != Some(update_package_index)
+        {
+            return Err(AuthenticatedTitleRuntimeError::InvalidConfiguration);
+        }
+        let update = self.retained_update_packages.get(update_package_index)
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        let prefixes = romfs_path_prefixes(path)?;
+        for (index, prefix) in prefixes.iter().enumerate() {
+            match read_romfs_entry_type_from_package_source(
+                update, update_content_id, prod_keys_contents,
+                title_keys_contents, filesystem_index, prefix,
+            ) {
+                Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                    return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                        NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                    ));
+                }
+                Ok(RomFsEntryType::File) => {
+                    return read_romfs_file_from_package_source(
+                        update, update_content_id, prod_keys_contents,
+                        title_keys_contents, filesystem_index, path, maximum_file_bytes,
+                    );
+                }
+                Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
+                    return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                        NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+                    ));
+                }
+                Ok(RomFsEntryType::Directory) => {}
+                Err(error) if is_missing_romfs_entry(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        read_romfs_file_from_package_source(
+            self.retained_base_package.as_ref()
+                .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?,
+            base_content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path, maximum_file_bytes,
+        )
+    }
+
+    /// Enumerate a merged base-plus-update directory. Entries with matching
+    /// names are replaced by the selected update; newly-added entries are
+    /// retained. A file/directory type change at the target path is respected.
+        #[allow(clippy::too_many_arguments)]
+    pub fn read_title_romfs_directory(
+        &self,
+        update_package_index: usize,
+        base_content_id: &[u8; 16],
+        update_content_id: &[u8; 16],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        filesystem_index: usize,
+        path: &str,
+    ) -> Result<Vec<RomFsDirectoryEntry>, AuthenticatedTitleRuntimeError> {
+        if self.released { return Err(AuthenticatedTitleRuntimeError::Released); }
+        if self.resolved_content_set.as_ref()
+            .and_then(|set| set.update_package_index) != Some(update_package_index)
+        {
+            return Err(AuthenticatedTitleRuntimeError::InvalidConfiguration);
+        }
+        let update = self.retained_update_packages.get(update_package_index)
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        let prefixes = romfs_path_prefixes(path)?;
+        let mut update_directory_exists = prefixes.is_empty();
+        for (index, prefix) in prefixes.iter().enumerate() {
+            match read_romfs_entry_type_from_package_source(
+                update, update_content_id, prod_keys_contents,
+                title_keys_contents, filesystem_index, prefix,
+            ) {
+                Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                    return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                        NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                    ));
+                }
+                Ok(RomFsEntryType::File) if index + 1 == prefixes.len() => {
+                    return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                        NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
+                    ));
+                }
+                Ok(RomFsEntryType::File) => {
+                    return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                        NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                    ));
+                }
+                Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
+                    update_directory_exists = true;
+                }
+                Ok(RomFsEntryType::Directory) => {}
+                Err(error) if is_missing_romfs_entry(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let base = self.retained_base_package.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        if !update_directory_exists {
+            return read_romfs_directory_from_package_source(
+                base, base_content_id, prod_keys_contents, title_keys_contents,
+                filesystem_index, path,
+            );
+        }
+
+        let update_entries = read_romfs_directory_from_package_source(
+            update, update_content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path,
+        )?;
+        let base_entries = match read_romfs_entry_type_from_package_source(
+            base, base_content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path,
+        ) {
+            Ok(RomFsEntryType::Directory) => read_romfs_directory_from_package_source(
+                base, base_content_id, prod_keys_contents, title_keys_contents,
+                filesystem_index, path,
+            )?,
+            Ok(RomFsEntryType::File) => Vec::new(),
+            Err(error) if is_missing_romfs_entry(&error) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        merge_romfs_directory_entries(base_entries, update_entries)
+    }
+
     /// Reconcile and load a selected program from PFS0, then publish its
     /// authenticated main thread in a process-owned address space.
     ///
@@ -449,8 +2258,22 @@ impl AuthenticatedTitleRuntime {
             dispatcher,
             guest_graphics_shader_cache: std::collections::HashMap::new(),
             memory_pools,
+            resolved_content_set: None,
+            retained_base_package: None,
+            retained_update_packages: Vec::new(),
+            retained_add_on_packages: Vec::new(),
+            authenticated_fsp_backend: None,
+            authenticated_add_on_content_indices: Vec::new(),
+            authenticated_add_on_fsp_backends: Vec::new(),
             released: false,
         })
+    }
+
+    /// Returns the authenticated content relationship used for this title.
+    /// Add-on entries are validated and retained as metadata descriptors; this
+    /// does not make their files available to guest Horizon file-system services.
+    pub fn resolved_content_set(&self) -> Option<&ResolvedTitleContentSet> {
+        self.resolved_content_set.as_ref()
     }
 
     /// Execute one bounded guest CPU slice with authenticated CreateThread
@@ -1274,6 +3097,9 @@ impl AuthenticatedTitleRuntime {
         shader_pairs
             .try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut render_state_snapshots = Vec::new();
+        render_state_snapshots.try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut offsets = Vec::new();
         offsets
             .try_reserve_exact(events.len())
@@ -1301,6 +3127,7 @@ impl AuthenticatedTitleRuntime {
                 shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
             }
             shader_pairs.push(guest_shaders.map(|(_, pair)| pair));
+            render_state_snapshots.push(event.render_state);
 
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
                 .ok_or(PendingDrawStageError::Plan(
@@ -1334,10 +3161,11 @@ impl AuthenticatedTitleRuntime {
             .try_reserve_exact(plans.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
 
-        for ((plan, upload_offset), guest_shaders) in plans
+        for (((plan, upload_offset), guest_shaders), render_state_snapshot) in plans
             .into_iter()
             .zip(offsets.into_iter())
             .zip(shader_pairs.into_iter())
+            .zip(render_state_snapshots.into_iter())
         {
             let start = usize::try_from(upload_offset)
                 .map_err(|_| PendingDrawStageError::Plan(VulkanGraphicsPlanError::ArithmeticOverflow))?;
@@ -1352,6 +3180,7 @@ impl AuthenticatedTitleRuntime {
             staged_draws.push(StagedGraphicsDraw {
                 plan,
                 upload_offset,
+                render_state_snapshot,
                 guest_shaders,
             });
         }
@@ -1420,6 +3249,33 @@ impl AuthenticatedTitleRuntime {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
         Ok(self.coordinator.pending_gpu_submission_count(&self.token)?)
+    }
+
+    /// Retain committed guest physical pages for one decoded NvDrv
+    /// submission. The process coordinator captures all currently mapped GPU
+    /// resource ranges before the submission is made visible to the renderer.
+    pub fn retain_gpu_submission(
+        &mut self,
+        submission_id: u64,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.retain_gpu_submission(&self.token, submission_id)?;
+        Ok(())
+    }
+
+    /// Retire page pins after a confirmed Vulkan fence or device-idle result.
+    /// Idempotence allows the NvDrv syncpoint acknowledgement to be retried.
+    pub fn retire_gpu_submission(
+        &mut self,
+        submission_id: u64,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.retire_gpu_submission(&self.token, submission_id)?;
+        Ok(())
     }
 
     /// Retire `submission_ids` and advance their `nvhost` syncpoints after
@@ -1542,6 +3398,12 @@ impl AuthenticatedTitleRuntime {
         }
         self.coordinator.release_process(&mut self.token)?;
         self.guest_graphics_shader_cache.clear();
+        self.authenticated_fsp_backend = None;
+        self.authenticated_add_on_content_indices.clear();
+        self.authenticated_add_on_fsp_backends.clear();
+        self.retained_base_package = None;
+        self.retained_update_packages.clear();
+        self.retained_add_on_packages.clear();
         self.released = true;
         Ok(())
     }
@@ -1652,6 +3514,59 @@ pub(crate) mod tests {
             &config,
             None,
         ).unwrap()
+    }
+
+    #[test]
+    fn romfs_path_prefixes_are_normalized_and_traversal_is_rejected() {
+        assert_eq!(
+            romfs_path_prefixes("/romfs/control/control.nacp").unwrap(),
+            vec![
+                "romfs".to_owned(),
+                "romfs/control".to_owned(),
+                "romfs/control/control.nacp".to_owned(),
+            ],
+        );
+        assert!(romfs_path_prefixes("/").unwrap().is_empty());
+        assert!(matches!(
+            romfs_path_prefixes("romfs/../main.npdm"),
+            Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                NcaFilesystemOpenError::RomFs(RomFsError::InvalidPath)
+            ))
+        ));
+    }
+
+    #[test]
+    fn update_directory_entries_replace_same_names_and_keep_new_entries() {
+        let base = vec![
+            RomFsDirectoryEntry {
+                name: "common.nacp".to_owned(),
+                entry_type: RomFsEntryType::File,
+                file_size: 4,
+            },
+            RomFsDirectoryEntry {
+                name: "base-only".to_owned(),
+                entry_type: RomFsEntryType::Directory,
+                file_size: 0,
+            },
+        ];
+        let update = vec![
+            RomFsDirectoryEntry {
+                name: "common.nacp".to_owned(),
+                entry_type: RomFsEntryType::File,
+                file_size: 7,
+            },
+            RomFsDirectoryEntry {
+                name: "update-only".to_owned(),
+                entry_type: RomFsEntryType::File,
+                file_size: 3,
+            },
+        ];
+        let merged = merge_romfs_directory_entries(base, update).unwrap();
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].name, "base-only");
+        assert_eq!(merged[1].name, "common.nacp");
+        assert_eq!(merged[1].file_size, 7);
+        assert_eq!(merged[2].name, "update-only");
     }
 
     #[test]

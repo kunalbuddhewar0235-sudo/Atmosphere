@@ -86,6 +86,7 @@ const DECORATION_BUILT_IN: u32 = 11;
 const DECORATION_NO_PERSPECTIVE: u32 = 13;
 const DECORATION_FLAT: u32 = 14;
 const DECORATION_LOCATION: u32 = 30;
+const DECORATION_INDEX: u32 = 32;
 const DECORATION_BINDING: u32 = 33;
 const DECORATION_DESCRIPTOR_SET: u32 = 34;
 const DECORATION_OFFSET: u32 = 35;
@@ -1118,6 +1119,184 @@ pub fn abi_self_check() -> bool {
         && EXECUTION_MODE_ORIGIN_UPPER_LEFT == 7
 }
 
+/// Error returned when a guest secondary color output cannot be safely
+/// remapped to Vulkan's dual-source fragment output interface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DualSourceOutputRemapError {
+    InvalidSpirv,
+    MalformedInstruction { word_offset: usize },
+    MissingPrimaryOutput,
+    MissingSecondaryOutput,
+    MultiplePrimaryOutputs,
+    MultipleSecondaryOutputs,
+    AlreadyIndexedOutput,
+    UnsupportedOutputLocation(u32),
+    TooManyInterfaceVariables,
+    AllocationFailure,
+}
+
+/// Remaps the Maxwell SPH secondary color output (guest RT1 / SPIR-V
+/// Location 1) to Vulkan's dual-source interface (Location 0, Index 1).
+///
+/// The function changes only the Location decoration of the secondary
+/// Output variable and adds its Index decoration. Its ID, stores, type and
+/// entry-point interface membership remain unchanged. It rejects ambiguous or
+/// already-indexed output interfaces rather than producing invalid SPIR-V.
+pub fn remap_dual_source_fragment_output(
+    module: &SpirvShaderModule,
+) -> Result<SpirvShaderModule, DualSourceOutputRemapError> {
+    module
+        .validate()
+        .map_err(|_| DualSourceOutputRemapError::InvalidSpirv)?;
+    let words = module.words();
+    // A GM20B fragment interface is bounded by eight color targets plus
+    // built-ins. Bound temporary metadata independently from SPIR-V module
+    // length so malformed modules cannot induce large host allocations.
+    const MAX_OUTPUT_VARIABLES: usize = 16;
+    const MAX_INTERFACE_DECORATIONS: usize = 128;
+    let mut output_ids = Vec::new();
+    let mut location_decorations = Vec::<(u32, u32, usize)>::new();
+    let mut index_targets = Vec::<u32>::new();
+    output_ids
+        .try_reserve_exact(MAX_OUTPUT_VARIABLES)
+        .map_err(|_| DualSourceOutputRemapError::AllocationFailure)?;
+    location_decorations
+        .try_reserve_exact(MAX_INTERFACE_DECORATIONS)
+        .map_err(|_| DualSourceOutputRemapError::AllocationFailure)?;
+    index_targets
+        .try_reserve_exact(MAX_OUTPUT_VARIABLES)
+        .map_err(|_| DualSourceOutputRemapError::AllocationFailure)?;
+
+    let mut cursor = 5usize;
+    while cursor < words.len() {
+        let instruction = words[cursor];
+        let word_count = (instruction >> 16) as usize;
+        let opcode = (instruction & 0xffff) as u16;
+        let end = cursor
+            .checked_add(word_count)
+            .ok_or(DualSourceOutputRemapError::MalformedInstruction {
+                word_offset: cursor,
+            })?;
+        if word_count == 0 || end > words.len() {
+            return Err(DualSourceOutputRemapError::MalformedInstruction {
+                word_offset: cursor,
+            });
+        }
+        if opcode == OP_VARIABLE && word_count >= 4 {
+            // OpVariable operands: result type, result ID, storage class.
+            if words[cursor + 3] == STORAGE_CLASS_OUTPUT {
+                if output_ids.len() >= MAX_OUTPUT_VARIABLES {
+                    return Err(DualSourceOutputRemapError::TooManyInterfaceVariables);
+                }
+                output_ids.push(words[cursor + 2]);
+            }
+        } else if opcode == OP_DECORATE && word_count >= 4 {
+            let target = words[cursor + 1];
+            let decoration = words[cursor + 2];
+            if decoration == DECORATION_LOCATION {
+                if location_decorations.len() >= MAX_INTERFACE_DECORATIONS {
+                    return Err(DualSourceOutputRemapError::TooManyInterfaceVariables);
+                }
+                location_decorations.push((target, words[cursor + 3], cursor));
+            } else if decoration == DECORATION_INDEX {
+                if index_targets.len() >= MAX_OUTPUT_VARIABLES {
+                    return Err(DualSourceOutputRemapError::TooManyInterfaceVariables);
+                }
+                index_targets.push(target);
+            }
+        }
+        cursor = end;
+    }
+
+    let mut primary = None;
+    let mut secondary = None;
+    for &(target, location, instruction_offset) in &location_decorations {
+        if !output_ids.contains(&target) {
+            continue;
+        }
+        match location {
+            0 => {
+                if primary.replace((target, instruction_offset)).is_some() {
+                    return Err(DualSourceOutputRemapError::MultiplePrimaryOutputs);
+                }
+            }
+            1 => {
+                if secondary.replace((target, instruction_offset)).is_some() {
+                    return Err(DualSourceOutputRemapError::MultipleSecondaryOutputs);
+                }
+            }
+            other => return Err(DualSourceOutputRemapError::UnsupportedOutputLocation(other)),
+        }
+    }
+    if primary.is_none() {
+        return Err(DualSourceOutputRemapError::MissingPrimaryOutput);
+    }
+    let (primary_id, _) = primary.ok_or(DualSourceOutputRemapError::MissingPrimaryOutput)?;
+    let (secondary_id, secondary_decoration_offset) =
+        secondary.ok_or(DualSourceOutputRemapError::MissingSecondaryOutput)?;
+    if index_targets.contains(&primary_id) || index_targets.contains(&secondary_id) {
+        return Err(DualSourceOutputRemapError::AlreadyIndexedOutput);
+    }
+
+    let capacity = words
+        .len()
+        .checked_add(4)
+        .ok_or(DualSourceOutputRemapError::AllocationFailure)?;
+    let mut remapped = Vec::new();
+    remapped
+        .try_reserve_exact(capacity)
+        .map_err(|_| DualSourceOutputRemapError::AllocationFailure)?;
+    remapped.extend_from_slice(&words[..5]);
+
+    cursor = 5;
+    while cursor < words.len() {
+        let instruction = words[cursor];
+        let word_count = (instruction >> 16) as usize;
+        let opcode = (instruction & 0xffff) as u16;
+        let end = cursor
+            .checked_add(word_count)
+            .ok_or(DualSourceOutputRemapError::MalformedInstruction {
+                word_offset: cursor,
+            })?;
+        if word_count == 0 || end > words.len() {
+            return Err(DualSourceOutputRemapError::MalformedInstruction {
+                word_offset: cursor,
+            });
+        }
+
+        if cursor == secondary_decoration_offset
+            && opcode == OP_DECORATE
+            && word_count == 4
+            && words[cursor + 1] == secondary_id
+            && words[cursor + 2] == DECORATION_LOCATION
+            && words[cursor + 3] == 1
+        {
+            remapped.extend_from_slice(&[
+                instruction,
+                secondary_id,
+                DECORATION_LOCATION,
+                0,
+                (4u32 << 16) | u32::from(OP_DECORATE),
+                secondary_id,
+                DECORATION_INDEX,
+                1,
+            ]);
+        } else {
+            remapped.extend_from_slice(&words[cursor..end]);
+        }
+        cursor = end;
+    }
+
+    let result = SpirvShaderModule {
+        words: remapped,
+        batch_lane_count: module.batch_lane_count,
+    };
+    result
+        .validate()
+        .map_err(|_| DualSourceOutputRemapError::InvalidSpirv)?;
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1176,6 +1355,96 @@ mod tests {
             cursor += count;
         }
         out
+    }
+
+    fn dual_source_test_fragment_module(
+        include_secondary: bool,
+        pre_index_secondary: bool,
+    ) -> SpirvShaderModule {
+        let mut body = Vec::new();
+        emit(&mut body, OP_CAPABILITY, &[CAPABILITY_SHADER]);
+        emit(
+            &mut body,
+            OP_MEMORY_MODEL,
+            &[ADDRESSING_MODEL_LOGICAL, MEMORY_MODEL_GLSL450],
+        );
+        let mut entry = vec![
+            EXECUTION_MODEL_FRAGMENT,
+            1,
+            ENTRY_MAIN_WORDS[0],
+            ENTRY_MAIN_WORDS[1],
+            5,
+        ];
+        if include_secondary {
+            entry.push(6);
+        }
+        emit(&mut body, OP_ENTRY_POINT, &entry);
+        emit(
+            &mut body,
+            OP_EXECUTION_MODE,
+            &[1, EXECUTION_MODE_ORIGIN_UPPER_LEFT],
+        );
+        emit(&mut body, OP_DECORATE, &[5, DECORATION_LOCATION, 0]);
+        if include_secondary {
+            emit(&mut body, OP_DECORATE, &[6, DECORATION_LOCATION, 1]);
+            if pre_index_secondary {
+                emit(&mut body, OP_DECORATE, &[6, DECORATION_INDEX, 0]);
+            }
+        }
+        emit(&mut body, OP_TYPE_VOID, &[2]);
+        emit(&mut body, OP_TYPE_FLOAT, &[3, 32]);
+        emit(&mut body, OP_TYPE_VECTOR, &[4, 3, 4]);
+        emit(&mut body, OP_TYPE_POINTER, &[7, STORAGE_CLASS_OUTPUT, 4]);
+        emit(&mut body, OP_TYPE_FUNCTION, &[8, 2]);
+        emit(&mut body, OP_VARIABLE, &[7, 5, STORAGE_CLASS_OUTPUT]);
+        if include_secondary {
+            emit(&mut body, OP_VARIABLE, &[7, 6, STORAGE_CLASS_OUTPUT]);
+        }
+        emit(&mut body, OP_FUNCTION, &[2, 1, FUNCTION_CONTROL_NONE, 8]);
+        emit(&mut body, OP_LABEL, &[9]);
+        emit(&mut body, OP_RETURN, &[]);
+        emit(&mut body, OP_FUNCTION_END, &[]);
+        finalize_module(10, body).expect("valid dual-source test module")
+    }
+
+    #[test]
+    fn remaps_maxwell_secondary_output_to_location_zero_index_one() {
+        let module = dual_source_test_fragment_module(true, false);
+        let remapped = remap_dual_source_fragment_output(&module)
+            .expect("dual-source fragment output remap");
+        assert_eq!(remapped.validate(), Ok(()));
+        validate_with_spirv_tools(&remapped, "dual-source-output-remap").unwrap();
+
+        let locations = find_opcodes(remapped.words(), OP_DECORATE)
+            .into_iter()
+            .filter(|decoration| decoration.len() == 3 && decoration[1] == DECORATION_LOCATION)
+            .map(|decoration| (decoration[0], decoration[2]))
+            .collect::<Vec<_>>();
+        assert!(locations.contains(&(5, 0)));
+        assert!(locations.contains(&(6, 0)));
+        assert!(!locations.iter().any(|(_, location)| *location == 1));
+
+        let indices = find_opcodes(remapped.words(), OP_DECORATE)
+            .into_iter()
+            .filter(|decoration| decoration.len() == 3 && decoration[1] == DECORATION_INDEX)
+            .map(|decoration| (decoration[0], decoration[2]))
+            .collect::<Vec<_>>();
+        assert_eq!(indices, vec![(6, 1)]);
+    }
+
+    #[test]
+    fn rejects_missing_or_already_indexed_secondary_outputs() {
+        let missing = dual_source_test_fragment_module(false, false);
+        assert_eq!(
+            remap_dual_source_fragment_output(&missing),
+            Err(DualSourceOutputRemapError::MissingSecondaryOutput),
+        );
+
+        let indexed = dual_source_test_fragment_module(true, true);
+        assert_eq!(
+            remap_dual_source_fragment_output(&indexed),
+            Err(DualSourceOutputRemapError::AlreadyIndexedOutput),
+        );
     }
 
     #[test]

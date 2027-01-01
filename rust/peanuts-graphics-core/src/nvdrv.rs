@@ -274,6 +274,17 @@ pub trait NvDrvMemoryApi {
         &mut self,
         segments: &[&[u32]],
     ) -> Result<MaxwellCommandProcessorReport, NvDrvError>;
+
+    /// Retain physical pages for every active guest GPU mapping before the
+    /// submission ID becomes visible to the frame coordinator.
+    fn retain_gpu_submission(&mut self, _submission_id: u64) -> Result<(), NvDrvError> {
+        Ok(())
+    }
+
+    /// Roll back a retained submission when queue submission was not accepted.
+    fn release_gpu_submission(&mut self, _submission_id: u64) -> Result<(), NvDrvError> {
+        Ok(())
+    }
 }
 
 impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
@@ -402,6 +413,16 @@ impl NvDrvMemoryApi for AuthenticatedTitleRuntime {
         let report = batch.report();
         drop(batch);
         Ok(report)
+    }
+
+    fn retain_gpu_submission(&mut self, submission_id: u64) -> Result<(), NvDrvError> {
+        AuthenticatedTitleRuntime::retain_gpu_submission(self, submission_id)
+            .map_err(|_| NvDrvError::AddressSpace)
+    }
+
+    fn release_gpu_submission(&mut self, submission_id: u64) -> Result<(), NvDrvError> {
+        AuthenticatedTitleRuntime::retire_gpu_submission(self, submission_id)
+            .map_err(|_| NvDrvError::AddressSpace)
     }
 }
 
@@ -1626,25 +1647,36 @@ impl NvHostGpuDevice {
         let next_submission_count = self.decoded_submission_count
             .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
         let report = memory.process_maxwell_pushbuffer_segments(&segments)?;
+        let mut output = try_clone_input(input)?;
         let submission_id = syncpoints
             .allocate_submission_id()
             .map_err(|_| NvDrvError::CounterExhausted)?;
 
-        let mut output = try_clone_input(input)?;
+        // Capture all currently mapped guest PFNs before publishing the
+        // submission. The renderer may later unmap or release a resource,
+        // but its pages remain owned until the matching Vulkan fence retires.
+        memory.retain_gpu_submission(submission_id)?;
         if wants_fence_get {
             // Only `max_value` advances here. `min_value` stays at the last
             // real GPU-completed threshold until `complete_gpu_submission`
             // runs after the Vulkan backend finishes this submission.
-            let fence = syncpoints
-                .reserve_increment(requested_fence_id, submission_id)
-                .map_err(|error| match error {
-                    NvHostSyncpointError::InvalidSyncpointId => NvDrvError::InvalidArgument,
-                    NvHostSyncpointError::LimitExceeded => NvDrvError::AllocationFailure,
-                    NvHostSyncpointError::Busy => NvDrvError::Busy,
-                    NvHostSyncpointError::Timeout => NvDrvError::Timeout,
-                    NvHostSyncpointError::SubmissionNotFound => NvDrvError::InvalidState,
-                    NvHostSyncpointError::AllocationFailure => NvDrvError::AllocationFailure,
-                })?;
+            let fence = match syncpoints.reserve_increment(requested_fence_id, submission_id) {
+                Ok(fence) => fence,
+                Err(error) => {
+                    // Roll back the GuestMemory slot/PFN pins before returning
+                    // the syncpoint reservation error. If rollback fails, keep
+                    // the caller on an explicit error path instead of hiding it.
+                    memory.release_gpu_submission(submission_id)?;
+                    return Err(match error {
+                        NvHostSyncpointError::InvalidSyncpointId => NvDrvError::InvalidArgument,
+                        NvHostSyncpointError::LimitExceeded => NvDrvError::AllocationFailure,
+                        NvHostSyncpointError::Busy => NvDrvError::Busy,
+                        NvHostSyncpointError::Timeout => NvDrvError::Timeout,
+                        NvHostSyncpointError::SubmissionNotFound => NvDrvError::InvalidState,
+                        NvHostSyncpointError::AllocationFailure => NvDrvError::AllocationFailure,
+                    });
+                }
+            };
             write_u32(&mut output, 16, fence.id)?;
             write_u32(&mut output, 20, fence.value)?;
         }

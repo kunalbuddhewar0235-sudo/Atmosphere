@@ -2,8 +2,9 @@
 //!
 //! This shell owns Activity lifecycle, native input, a Rust-rendered package
 //! library, authenticated title selection, guest execution and Vulkan presentation.
-//! Packages are selected from the app-specific games folder. The Android SAF
-//! picker is intentionally excluded while this runtime forbids Java/JNI bridges.
+//! The launcher includes a Rust-rendered filesystem browser. Android's
+//! all-files-access settings screen is invoked from Rust only; no Java/Kotlin
+//! application classes or source files are shipped.
 
 #[cfg(target_os = "android")]
 use android_activity::{
@@ -15,19 +16,26 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
+    copy_guest_gpu_memory_with_expected_identity,
+    title_guest_gpu_memory_identity_and_revision,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
-    peanuts_title_session_create_from_package_owned_fd_with_memory_sample,
+    peanuts_title_session_create_from_package_set_files_with_memory_sample,
     peanuts_title_session_run_slice, peanuts_title_session_stop_and_release,
     PeanutsGuestMemoryBudgetReport, PeanutsTitleSessionCreateReport,
     PeanutsTitleSessionStepReport, TITLE_SESSION_OK,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{
-    SwapchainPresentStatus, VulkanAndroidDevice, VulkanOverlayRect,
+    SwapchainPresentStatus, VulkanAndroidDevice, VulkanGuestColorTarget,
+    VulkanGuestTextureResource, VulkanOverlayRect,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
+#[cfg(all(target_os = "android", feature = "graphics-diagnostics"))]
+use peanuts_graphics_core::ash_vulkan_device::{
+    VulkanGuestColorTargetDiagnosticReport, VulkanGuestColorTargetDiagnosticStatus,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::guest_gpu_memory_map::{
     GuestGpuBufferIdentity, GuestGpuUploadCacheKey, GuestGpuUploadRevisionCache,
@@ -48,9 +56,12 @@ use peanuts_graphics_core::maxwell_vulkan_compute_executor::PersistentSm53FaddEx
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::MaxwellBringupTriangleFixture;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::maxwell_vulkan_graphics_pipeline::{
-    GuestBufferUploadSpec, NativeGpuBufferBinding, StagedGraphicsDrawBatch,
-    StagedGraphicsDraw, VulkanGraphicsDrawExecutor, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
+    GuestBufferUploadSpec, GuestTextureImageOwner, NativeGpuBufferBinding,
+    NativeGuestTextureBinding, StagedGraphicsDrawBatch, StagedGraphicsDraw,
+    VulkanGraphicsDrawExecutor, MAX_GRAPHICS_DRAW_UPLOAD_BYTES,
 };
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::parallel_runtime_contracts::{
     GpuAllocationIdentity, GpuWorkKind, PreparedGpuSubmission, ResourceAccess,
@@ -60,6 +71,7 @@ use peanuts_graphics_core::tegra_gpu_memory::{
     GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
 use std::time::{Duration, Instant};
+mod storage;
 #[cfg(target_os = "android")]
 use std::{
     path::{Path, PathBuf},
@@ -656,6 +668,137 @@ fn native_bindings_for_batch(
 }
 
 #[cfg(target_os = "android")]
+fn cancel_prepared_native_gpu_submission(
+    pending_serial: &mut Option<u64>,
+    pending_session: &mut Option<u64>,
+    pending_resource_ids: &mut Vec<u64>,
+    pending_write_resource_ids: &mut Vec<u64>,
+    next_serial: &mut u64,
+    manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+) -> Result<(), String> {
+    let Some(serial) = *pending_serial else {
+        return Ok(());
+    };
+    manager.cancel_submission(serial)
+        .map_err(|error| format!("prepared native GPU submission {serial} cancellation failed: {error:?}"))?;
+    *pending_serial = None;
+    *pending_session = None;
+    pending_resource_ids.clear();
+    pending_write_resource_ids.clear();
+    *next_serial = serial.checked_add(1).unwrap_or(0);
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn prepare_guest_color_target_for_batch(
+    gpu: &VulkanAndroidDevice,
+    guest_color_target: &mut Option<VulkanGuestColorTarget>,
+    pending_serial: &mut Option<u64>,
+    pending_session: &mut Option<u64>,
+    pending_resource_ids: &mut Vec<u64>,
+    pending_write_resource_ids: &mut Vec<u64>,
+    next_serial: &mut u64,
+    batch: &StagedGraphicsDrawBatch,
+    manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+) -> Result<Option<GpuAllocationIdentity>, String> {
+    if batch.draws.is_empty() {
+        if guest_color_target.is_some() {
+            cancel_prepared_native_gpu_submission(
+                pending_serial,
+                pending_session,
+                pending_resource_ids,
+                pending_write_resource_ids,
+                next_serial,
+                manager,
+            )?;
+            *guest_color_target = None;
+        }
+        return Ok(None);
+    }
+    let mut selected = None;
+    let mut saw_unconfigured = false;
+    for draw in &batch.draws {
+        let targets = peanuts_graphics_core::maxwell_render_target_state::decode_enabled_color_targets(
+            &draw.render_state_snapshot,
+        ).map_err(|error| format!("B197 render-target descriptor rejected: {error:?}"))?;
+        if targets.iter().skip(1).any(Option::is_some) {
+            return Err("guest draw batch uses unsupported MRT color targets".to_owned());
+        }
+        match targets[0] {
+            Some(descriptor) => {
+                if saw_unconfigured || selected.is_some_and(|prior| prior != descriptor) {
+                    return Err("guest draw batch changes B197 color-target state between draws".to_owned());
+                }
+                selected = Some(descriptor);
+            }
+            None => {
+                if selected.is_some() {
+                    return Err("guest draw batch mixes configured and unconfigured color targets".to_owned());
+                }
+                saw_unconfigured = true;
+            }
+        }
+    }
+
+    let Some(descriptor) = selected else {
+        if guest_color_target.is_some() {
+            cancel_prepared_native_gpu_submission(
+                pending_serial,
+                pending_session,
+                pending_resource_ids,
+                pending_write_resource_ids,
+                next_serial,
+                manager,
+            )?;
+            *guest_color_target = None;
+        }
+        return Ok(None);
+    };
+    let byte_len = descriptor.pitch_writeback_byte_len()
+        .map_err(|error| format!("B197 target layout is not executable: {error:?}"))?;
+    let resolved = manager.resolve_native_gpu_address(
+        descriptor.gpu_address,
+        byte_len,
+        ResourceAccess::ReadWrite,
+    ).map_err(|error| format!("B197 target guest range is not a native readable/writable allocation: {error:?}"))?;
+    let end = resolved.allocation_offset.checked_add(byte_len)
+        .ok_or_else(|| "B197 target allocation range overflow".to_owned())?;
+    if resolved.requested_bytes != byte_len
+        || resolved.contiguous_bytes < byte_len
+        || end > resolved.allocation.byte_len
+    {
+        return Err("B197 target guest range exceeds its exact writable allocation".to_owned());
+    }
+
+    let already_bound = guest_color_target.as_ref().is_some_and(|target| {
+        target.descriptor() == descriptor
+            && target.allocation() == resolved.allocation
+            && target.allocation_offset() == resolved.allocation_offset
+            && target.writeback_byte_len() == byte_len
+    });
+    if !already_bound {
+        cancel_prepared_native_gpu_submission(
+                pending_serial,
+                pending_session,
+                pending_resource_ids,
+                pending_write_resource_ids,
+                next_serial,
+                manager,
+            )?;
+        let target = gpu.create_guest_color_target(manager, descriptor)
+            .map_err(|error| format!("B197 guest color-target Vulkan allocation failed: {error:?}"))?;
+        if target.allocation() != resolved.allocation
+            || target.allocation_offset() != resolved.allocation_offset
+            || target.writeback_byte_len() != byte_len
+        {
+            return Err("created guest color target did not retain the resolved allocation range".to_owned());
+        }
+        *guest_color_target = Some(target);
+    }
+    Ok(Some(resolved.allocation))
+}
+
+#[cfg(target_os = "android")]
 fn prepare_native_gpu_submission(
     active: &mut ActiveVulkanWindow,
     batch: &StagedGraphicsDrawBatch,
@@ -670,13 +813,17 @@ fn prepare_native_gpu_submission(
     // coordinator replaces stale queued batches when the active session changes;
     // cancel the corresponding prepared Vulkan-memory submission before pinning
     // the replacement batch, otherwise the new buffers would not be fenced.
-    if let Some(serial) = active.pending_gpu_memory_submission_serial {
-        if active.pending_gpu_memory_session_handle != Some(session_handle) {
-            manager.cancel_submission(serial)
-                .map_err(|error| format!("stale queued native GPU submission cancellation failed: {error:?}"))?;
-            active.pending_gpu_memory_submission_serial = None;
-            active.pending_gpu_memory_session_handle = None;
-        }
+    if active.pending_gpu_memory_submission_serial.is_some()
+        && active.pending_gpu_memory_session_handle != Some(session_handle)
+    {
+        cancel_prepared_native_gpu_submission(
+                &mut active.pending_gpu_memory_submission_serial,
+                &mut active.pending_gpu_memory_session_handle,
+                &mut active.pending_gpu_memory_resource_ids,
+                &mut active.pending_gpu_memory_write_resource_ids,
+                &mut active.next_gpu_memory_submission_serial,
+                manager,
+            )?;
     }
 
     active.guest_buffer_upload_cache.retire_other_sessions(session_handle)?;
@@ -690,13 +837,65 @@ fn prepare_native_gpu_submission(
     if bindings.is_empty() {
         return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
     }
+    let guest_target_allocation = prepare_guest_color_target_for_batch(
+        &active._gpu,
+        &mut active.guest_color_target,
+        &mut active.pending_gpu_memory_submission_serial,
+        &mut active.pending_gpu_memory_session_handle,
+        &mut active.pending_gpu_memory_resource_ids,
+        &mut active.pending_gpu_memory_write_resource_ids,
+        &mut active.next_gpu_memory_submission_serial,
+        batch,
+        manager,
+    )?;
+    if let Some(target) = guest_target_allocation {
+        if bindings.iter().any(|binding| binding.allocation.resource_id == target.resource_id) {
+            return Err("guest color target aliases a vertex/index/constant-buffer read resource".to_owned());
+        }
+    }
+    let resource_capacity = bindings.len().checked_add(usize::from(guest_target_allocation.is_some()))
+        .ok_or_else(|| "GPU resource-ID count overflow".to_owned())?;
+    let mut resource_ids = Vec::new();
+    resource_ids.try_reserve_exact(resource_capacity)
+        .map_err(|_| "GPU resource-ID list allocation failed".to_owned())?;
+    resource_ids.extend(bindings.iter().map(|binding| binding.allocation.resource_id));
+    if let Some(target) = guest_target_allocation {
+        resource_ids.push(target.resource_id);
+    }
+    resource_ids.sort_unstable();
+    resource_ids.dedup();
+
+    let mut gpu_write_resource_ids = Vec::new();
+    if let Some(target) = guest_target_allocation {
+        gpu_write_resource_ids.try_reserve_exact(1)
+            .map_err(|_| "GPU write resource-ID metadata allocation failed".to_owned())?;
+        gpu_write_resource_ids.push(target.resource_id);
+    }
+
+    let mut pending_resource_ids = Vec::new();
+    pending_resource_ids.try_reserve_exact(resource_ids.len())
+        .map_err(|_| "pending GPU resource-set metadata allocation failed".to_owned())?;
+    pending_resource_ids.extend_from_slice(&resource_ids);
+    let mut pending_write_resource_ids = Vec::new();
+    pending_write_resource_ids.try_reserve_exact(gpu_write_resource_ids.len())
+        .map_err(|_| "pending GPU write-set metadata allocation failed".to_owned())?;
+    pending_write_resource_ids.extend_from_slice(&gpu_write_resource_ids);
+
+    let pending_matches = active.pending_gpu_memory_submission_serial.is_some()
+        && active.pending_gpu_memory_session_handle == Some(session_handle)
+        && active.pending_gpu_memory_resource_ids == resource_ids
+        && active.pending_gpu_memory_write_resource_ids == gpu_write_resource_ids;
+    if active.pending_gpu_memory_submission_serial.is_some() && !pending_matches {
+        cancel_prepared_native_gpu_submission(
+                &mut active.pending_gpu_memory_submission_serial,
+                &mut active.pending_gpu_memory_session_handle,
+                &mut active.pending_gpu_memory_resource_ids,
+                &mut active.pending_gpu_memory_write_resource_ids,
+                &mut active.next_gpu_memory_submission_serial,
+                manager,
+            )?;
+    }
     if active.pending_gpu_memory_submission_serial.is_none() {
-        let mut resource_ids = Vec::new();
-        resource_ids.try_reserve_exact(bindings.len())
-            .map_err(|_| "GPU resource-ID list allocation failed".to_owned())?;
-        resource_ids.extend(bindings.iter().map(|binding| binding.allocation.resource_id));
-        resource_ids.sort_unstable();
-        resource_ids.dedup();
         let serial = active.next_gpu_memory_submission_serial;
         if serial == 0 {
             return Err("native GPU submission serial space exhausted".to_owned());
@@ -710,12 +909,252 @@ fn prepare_native_gpu_submission(
             command_count,
             resource_ids,
         };
-        manager.prepare_submission(&submission, &[])
+        manager.prepare_submission(&submission, &gpu_write_resource_ids)
             .map_err(|error| format!("native GPU resource pin/flush preparation failed: {error:?}"))?;
         active.pending_gpu_memory_submission_serial = Some(serial);
         active.pending_gpu_memory_session_handle = Some(session_handle);
+        active.pending_gpu_memory_resource_ids = pending_resource_ids;
+        active.pending_gpu_memory_write_resource_ids = pending_write_resource_ids;
     }
     Ok(bindings)
+}
+
+#[cfg(target_os = "android")]
+const MAX_CACHED_GUEST_TEXTURE_IMAGES: usize = 128;
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GuestTextureCacheKey {
+    session_handle: u64,
+    texture_index: u32,
+    sampler_index: u32,
+    header_identity: GuestGpuBufferIdentity,
+    header_revision: u64,
+    sampler_identity: GuestGpuBufferIdentity,
+    sampler_revision: u64,
+    image_identity: GuestGpuBufferIdentity,
+    image_revision: u64,
+}
+
+#[cfg(target_os = "android")]
+struct CachedGuestTextureResource {
+    key: GuestTextureCacheKey,
+    resource: VulkanGuestTextureResource,
+}
+
+#[cfg(target_os = "android")]
+struct AndroidTitleGuestGpuMemoryReader {
+    session_handle: u64,
+}
+
+#[cfg(target_os = "android")]
+impl GuestGpuMemoryReader for AndroidTitleGuestGpuMemoryReader {
+    type Error = i32;
+
+    fn identity_and_revision(
+        &self,
+        gpu_va: u64,
+        byte_len: usize,
+    ) -> Result<(GuestGpuBufferIdentity, u64), Self::Error> {
+        title_guest_gpu_memory_identity_and_revision(
+            self.session_handle,
+            gpu_va,
+            byte_len,
+        )
+    }
+
+    fn read_with_identity_and_revision(
+        &self,
+        gpu_va: u64,
+        expected: GuestGpuBufferIdentity,
+        output: &mut [u8],
+    ) -> Result<u64, Self::Error> {
+        copy_guest_gpu_memory_with_expected_identity(
+            self.session_handle,
+            gpu_va,
+            expected,
+            output,
+        )
+    }
+}
+
+#[cfg(target_os = "android")]
+fn prepare_native_guest_textures<'a>(
+    gpu: &VulkanAndroidDevice,
+    resources: &'a mut Vec<CachedGuestTextureResource>,
+    batch: &StagedGraphicsDrawBatch,
+    session_handle: u64,
+) -> Result<Vec<Vec<NativeGuestTextureBinding<'a>>>, String> {
+    if session_handle == 0 {
+        return Err("guest texture resolution requires an authenticated title session".to_owned());
+    }
+    let manager = gpu.tegra_gpu_memory_manager()
+        .ok_or_else(|| "guest texture resolution has no device-owned GPU memory manager".to_owned())?;
+    let reader = AndroidTitleGuestGpuMemoryReader { session_handle };
+
+    // Resolve the B197 header, sampler and image allocations against each
+    // draw-time snapshot. All descriptor revisions participate in the key:
+    // a reused TIC/TSC index is not enough to prove identical texture state.
+    let total = batch.draws.iter().try_fold(0usize, |count, draw| {
+        count.checked_add(draw.guest_shaders.as_ref()
+            .map_or(0, |pair| pair.texture_bindings.len()))
+    }).ok_or_else(|| "guest texture binding count overflow".to_owned())?;
+    let mut requirements = Vec::<(usize, GuestTextureCacheKey)>::new();
+    requirements.try_reserve_exact(total)
+        .map_err(|_| "guest texture requirement metadata allocation failed".to_owned())?;
+
+    for (draw_index, draw) in batch.draws.iter().enumerate() {
+        let Some(pair) = draw.guest_shaders.as_deref() else {
+            continue;
+        };
+        for descriptor in &pair.texture_bindings {
+            let resolved = peanuts_graphics_core::maxwell_texture_state::resolve_texture_sampler(
+                &draw.render_state_snapshot,
+                descriptor.texture_index,
+                descriptor.sampler_index,
+                &reader,
+            ).map_err(|error| format!(
+                "guest TIC {}/TSC {} descriptor resolution failed: {error:?}",
+                descriptor.texture_index, descriptor.sampler_index,
+            ))?;
+            let key = GuestTextureCacheKey {
+                session_handle,
+                texture_index: descriptor.texture_index,
+                sampler_index: descriptor.sampler_index,
+                header_identity: resolved.header_descriptor.identity,
+                header_revision: resolved.header_descriptor.content_revision,
+                sampler_identity: resolved.sampler_descriptor.identity,
+                sampler_revision: resolved.sampler_descriptor.content_revision,
+                image_identity: resolved.image_data.identity,
+                image_revision: resolved.image_data.content_revision,
+            };
+
+            if let Some((_, prior)) = requirements.iter().find(|(prior_draw, prior)| {
+                *prior_draw == draw_index
+                    && prior.texture_index == descriptor.texture_index
+                    && prior.sampler_index == descriptor.sampler_index
+            }) {
+                if *prior != key {
+                    return Err("one draw observed changing descriptor identity/revision for the same TIC/TSC".to_owned());
+                }
+                continue;
+            }
+            if requirements.iter().any(|(prior_draw, prior)| {
+                *prior_draw == draw_index
+                    && prior.texture_index == descriptor.texture_index
+                    && prior.sampler_index != descriptor.sampler_index
+            }) {
+                return Err("one draw uses multiple unsupported samplers for the same TIC".to_owned());
+            }
+            requirements.push((draw_index, key));
+        }
+    }
+
+    // The render loop calls this only after the previous frame's Vulkan fence
+    // has retired. Drop stale versions of a TIC/TSC and resources from a
+    // previous title session before creating replacements.
+    resources.retain(|cached| {
+        cached.key.session_handle == session_handle
+            && !requirements.iter().any(|(_, required)| {
+                required.texture_index == cached.key.texture_index
+                    && required.sampler_index == cached.key.sampler_index
+                    && *required != cached.key
+            })
+    });
+
+    let mut unique_keys = Vec::<GuestTextureCacheKey>::new();
+    unique_keys.try_reserve_exact(requirements.len())
+        .map_err(|_| "guest texture cache-key metadata allocation failed".to_owned())?;
+    for (_, key) in &requirements {
+        if !unique_keys.contains(key) {
+            unique_keys.push(*key);
+        }
+    }
+    if unique_keys.len() > MAX_CACHED_GUEST_TEXTURE_IMAGES {
+        return Err(format!(
+            "guest texture batch requires {} distinct images; bounded cache limit is {}",
+            unique_keys.len(), MAX_CACHED_GUEST_TEXTURE_IMAGES,
+        ));
+    }
+
+    for key in &unique_keys {
+        if resources.iter().any(|cached| cached.key == *key) {
+            continue;
+        }
+        let draw = requirements.iter()
+            .find(|(_, required)| required == key)
+            .and_then(|(draw_index, _)| batch.draws.get(*draw_index))
+            .ok_or_else(|| "guest texture cache key has no staged draw snapshot".to_owned())?;
+        let mut resource = gpu.create_and_upload_guest_texture(
+            manager,
+            &draw.render_state_snapshot,
+            key.texture_index,
+            key.sampler_index,
+            &reader,
+        ).map_err(|error| format!(
+            "guest TIC {}/TSC {} upload failed: {error:?}",
+            key.texture_index, key.sampler_index,
+        ))?;
+        if !resource.image.retire_texture_upload()
+            .map_err(|error| format!("guest texture upload fence retirement failed: {error:?}"))?
+        {
+            return Err(format!("guest TIC {} image did not become sample-ready", key.texture_index));
+        }
+        if resource.image.guest_resource_identity() != Some(key.image_identity)
+            || resource.image.guest_content_revision() != Some(key.image_revision)
+            || resource.header_identity != key.header_identity
+            || resource.header_revision != key.header_revision
+            || resource.sampler_identity != key.sampler_identity
+            || resource.sampler_revision != key.sampler_revision
+        {
+            return Err(format!(
+                "guest TIC {}/TSC {} changed descriptor identity/revision during upload",
+                key.texture_index, key.sampler_index,
+            ));
+        }
+
+        // Keep the cache bounded. A current batch's required images are never
+        // eviction candidates; oldest unrelated images are retired first.
+        while resources.len() >= MAX_CACHED_GUEST_TEXTURE_IMAGES {
+            let Some(oldest_unused) = resources.iter().position(|cached| {
+                !unique_keys.contains(&cached.key)
+            }) else {
+                return Err("guest texture cache has no safe eviction candidate".to_owned());
+            };
+            resources.remove(oldest_unused);
+        }
+        resources.try_reserve(1)
+            .map_err(|_| "guest texture cache owner allocation failed".to_owned())?;
+        resources.push(CachedGuestTextureResource {
+            key: *key,
+            resource,
+        });
+    }
+
+    let mut groups = Vec::new();
+    groups.try_reserve_exact(batch.draws.len())
+        .map_err(|_| "per-draw texture group allocation failed".to_owned())?;
+    for _ in &batch.draws {
+        groups.push(Vec::<NativeGuestTextureBinding<'a>>::new());
+    }
+    for (draw_index, key) in requirements {
+        let image = &resources.iter()
+            .find(|cached| cached.key == key)
+            .ok_or_else(|| "guest texture cache lost a required image owner".to_owned())?
+            .resource.image;
+        let binding = NativeGuestTextureBinding::new(
+            key.texture_index,
+            key.image_identity,
+            key.image_revision,
+            image,
+        ).ok_or_else(|| "guest TIC image failed native identity/layout/readiness validation".to_owned())?;
+        let group = groups.get_mut(draw_index)
+            .ok_or_else(|| "guest texture draw group is out of range".to_owned())?;
+        group.try_reserve(1)
+            .map_err(|_| "guest texture descriptor group allocation failed".to_owned())?;
+        group.push(binding);
+    }
+    Ok(groups)
 }
 
 #[cfg(target_os = "android")]
@@ -730,12 +1169,16 @@ fn settle_native_gpu_submission(
     let pending_session_handle = active.pending_gpu_memory_session_handle;
     let Some(serial) = active.pending_gpu_memory_submission_serial.take() else {
         active.pending_gpu_memory_session_handle = None;
+        active.pending_gpu_memory_resource_ids.clear();
+        active.pending_gpu_memory_write_resource_ids.clear();
         return;
     };
     let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
         eprintln!("Native GPU manager disappeared with a prepared submission {serial}");
         if submitted {
             active.pending_gpu_memory_session_handle = None;
+            active.pending_gpu_memory_resource_ids.clear();
+            active.pending_gpu_memory_write_resource_ids.clear();
             active.in_flight_gpu_memory_submission_serial = Some(serial);
         } else {
             // This serial was prepared but never submitted. Keep it in the
@@ -748,6 +1191,8 @@ fn settle_native_gpu_submission(
     };
     if submitted {
         active.pending_gpu_memory_session_handle = None;
+        active.pending_gpu_memory_resource_ids.clear();
+        active.pending_gpu_memory_write_resource_ids.clear();
         match manager.commit_submission(serial) {
             Ok(()) => {
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
@@ -762,6 +1207,9 @@ fn settle_native_gpu_submission(
         match manager.cancel_submission(serial) {
             Ok(_) => {
                 active.pending_gpu_memory_session_handle = None;
+                active.pending_gpu_memory_resource_ids.clear();
+                active.pending_gpu_memory_write_resource_ids.clear();
+                active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
             }
             Err(error) => {
                 eprintln!("Unsubmitted native GPU submission {serial} cancellation failed: {error:?}");
@@ -777,23 +1225,22 @@ fn reconcile_guest_gpu_cache_session(
     active: &mut ActiveVulkanWindow,
     current_session: Option<u64>,
 ) {
-    if let Some(serial) = active.pending_gpu_memory_submission_serial {
-        if active.pending_gpu_memory_session_handle != current_session {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.cancel_submission(serial) {
-                    Ok(_) => {
-                        active.pending_gpu_memory_submission_serial = None;
-                        active.pending_gpu_memory_session_handle = None;
-                    }
-                    Err(error) => {
-                        // Preserve the prepared pin if the manager cannot prove
-                        // cancellation; never let a replacement title reuse it.
-                        eprintln!("Stale queued native GPU submission {serial} remains pinned: {error:?}");
-                    }
-                }
-            } else {
-                eprintln!("Native GPU manager disappeared with stale prepared submission {serial}");
+    if active.pending_gpu_memory_submission_serial.is_some()
+        && active.pending_gpu_memory_session_handle != current_session
+    {
+        if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+            if let Err(error) = cancel_prepared_native_gpu_submission(
+                &mut active.pending_gpu_memory_submission_serial,
+                &mut active.pending_gpu_memory_session_handle,
+                &mut active.pending_gpu_memory_resource_ids,
+                &mut active.pending_gpu_memory_write_resource_ids,
+                &mut active.next_gpu_memory_submission_serial,
+                manager,
+            ) {
+                eprintln!("Stale queued native GPU submission remains pinned: {error}");
             }
+        } else {
+            eprintln!("Native GPU manager disappeared with a stale prepared submission");
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
@@ -855,6 +1302,13 @@ fn retire_active_frame(
         backend,
     );
     try_retire_native_gpu_memory_submission(active, "frame");
+    // A successful fence wait (Completed), or an idle coordinator with no
+    // pending frame (Idle), proves these sampled images are no longer in use.
+    // BackendError follows a successful fence wait but failed NvDrv bookkeeping;
+    // the image owners are still safe to release.
+    // Texture owners remain cached across frames. Their keys include title
+    // session, TIC/TSC, descriptor revisions, image allocation and content
+    // revision; stale entries are replaced only after this fence retires.
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
         active.guest_buffer_upload_cache.collect_retired(manager);
     }
@@ -871,12 +1325,70 @@ fn finish_active_frame(
         backend,
     );
     try_retire_native_gpu_memory_submission(active, "shutdown");
+
+    // A failed frame-fence wait is not permission to destroy any image that
+    // may still be sampled. Try a device-wide idle boundary; if even that
+    // cannot be proven, deliberately leak the Rust image owners rather than
+    // issue Vulkan destruction calls against live driver references.
+    let frame_completion_proven = matches!(
+        &outcome,
+        FrameRetireOutcome::Idle
+            | FrameRetireOutcome::Completed { .. }
+            | FrameRetireOutcome::BackendError { .. }
+    );
+    // BackendError can follow a successful Vulkan fence but still retain the
+    // coordinator's NvDrv IDs for retry. Resolve those IDs at device-idle
+    // before tearing down the title window.
+    let coordinator_still_owns_submission = active.frame_coordinator.has_in_flight();
+    let device_idle_proven = if !coordinator_still_owns_submission
+        && frame_completion_proven
+    {
+        false
+    } else {
+        match active._gpu.wait_for_device_idle() {
+            Ok(()) => {
+                if let Err(error) = active.frame_coordinator
+                    .cancel_in_flight_after_device_idle(backend)
+                {
+                    eprintln!("Peanuts GPU submission cancellation after device-idle failed: {error:?}");
+                }
+                if let Some(serial) = active.in_flight_gpu_memory_submission_serial.take() {
+                    if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+                        if let Err(error) = manager.cancel_submission(serial) {
+                            eprintln!("Native GPU submission {serial} device-idle cancellation failed: {error:?}");
+                            active.in_flight_gpu_memory_submission_serial = Some(serial);
+                        }
+                    }
+                }
+                true
+            }
+            Err(error) => {
+                eprintln!("Peanuts Vulkan device-idle proof failed; guest texture owners will be abandoned: {error:?}");
+                false
+            }
+        }
+    };
+    if frame_completion_proven || device_idle_proven {
+        active.guest_texture_resources.clear();
+        active.guest_color_target.take();
+    } else {
+        let unsafe_to_drop = core::mem::take(&mut active.guest_texture_resources);
+        core::mem::forget(unsafe_to_drop);
+        if let Some(unsafe_target) = active.guest_color_target.take() {
+            core::mem::forget(unsafe_target);
+        }
+    }
+
     if let Some(serial) = active.pending_gpu_memory_submission_serial {
         if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
             match manager.cancel_submission(serial) {
                 Ok(_) => {
                     active.pending_gpu_memory_submission_serial = None;
                     active.pending_gpu_memory_session_handle = None;
+                    active.pending_gpu_memory_resource_ids.clear();
+                    active.pending_gpu_memory_write_resource_ids.clear();
+                    active.next_gpu_memory_submission_serial =
+                        serial.checked_add(1).unwrap_or(0);
                 }
                 Err(error) => {
                     // Keep the prepared serial visible to the session
@@ -902,10 +1414,16 @@ struct ActiveVulkanWindow {
     graphics_executor: Option<VulkanGraphicsDrawExecutor>,
     bringup_batch: Option<StagedGraphicsDrawBatch>,
     guest_buffer_upload_cache: GuestGpuUploadCache,
+    guest_color_target: Option<VulkanGuestColorTarget>,
     next_gpu_memory_submission_serial: u64,
     pending_gpu_memory_submission_serial: Option<u64>,
     pending_gpu_memory_session_handle: Option<u64>,
+    pending_gpu_memory_resource_ids: Vec<u64>,
+    pending_gpu_memory_write_resource_ids: Vec<u64>,
     in_flight_gpu_memory_submission_serial: Option<u64>,
+    // Keep images alive across the draw submission until the real frame fence
+    // signals. This field drops before VulkanAndroidDevice destroys VkDevice.
+    guest_texture_resources: Vec<CachedGuestTextureResource>,
     _gpu: VulkanAndroidDevice,
     _window: NativeWindow,
 }
@@ -946,15 +1464,53 @@ fn log_retire_outcome(outcome: FrameRetireOutcome) {
 #[cfg(target_os = "android")]
 const LAUNCHER_INSTRUCTION_BUDGET: u64 = 100_000;
 #[cfg(target_os = "android")]
-const LAUNCHER_VISIBLE_ENTRIES: usize = 7;
+const LAUNCHER_VISIBLE_ENTRIES: usize = 5;
 #[cfg(target_os = "android")]
-const LAUNCHER_MAX_ENTRIES: usize = 256;
+const LAUNCHER_DOCK_ACTIONS: usize = 7;
+#[cfg(target_os = "android")]
+const LAUNCHER_MAX_ENTRIES: usize = 4096;
 
 #[cfg(target_os = "android")]
 #[derive(Clone, Debug)]
 struct LauncherGameEntry {
     name: String,
     path: PathBuf,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LauncherScreen { Library, Browser, KeyManager, ContentManager }
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LauncherFocus {
+    GameTiles,
+    SystemDock,
+}
+
+#[cfg(target_os = "android")]
+const BROWSER_VISIBLE_ENTRIES: usize = 7;
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug)]
+struct HomeTouchState {
+    start_x: f32,
+    start_y: f32,
+    start_logical_x: f32,
+    last_x: f32,
+    drag_accumulator: f32,
+    moved: bool,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug)]
+struct BrowserTouchState {
+    start_x: f32,
+    start_y: f32,
+    start_logical_y: f32,
+    last_y: f32,
+    drag_accumulator: f32,
+    moved: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -967,79 +1523,121 @@ struct LauncherState {
     status: String,
     loading: bool,
     load_result: Option<Receiver<Result<PeanutsTitleSessionCreateReport, String>>>,
+    screen: LauncherScreen,
+    browser_mode: Option<storage::BrowserMode>,
+    browser_dir: PathBuf,
+    browser_entries: Vec<storage::BrowserEntry>,
+    browser_selected_index: usize,
+    browser_scroll_offset: usize,
+    browser_truncated: bool,
+    browser_touch: Option<BrowserTouchState>,
+    home_touch: Option<HomeTouchState>,
+    content_selected_index: usize,
+    home_focus: LauncherFocus,
+    dock_selected_index: usize,
+    shared_root_accessible: bool,
+    registry_dir: PathBuf,
+    settings_file: PathBuf,
+    #[cfg(feature = "graphics-diagnostics")]
+    diagnostics_open: bool,
+    #[cfg(feature = "graphics-diagnostics")]
+    diagnostic_requested: bool,
+    #[cfg(feature = "graphics-diagnostics")]
+    diagnostic_report: Option<VulkanGuestColorTargetDiagnosticReport>,
 }
 
 #[cfg(target_os = "android")]
 impl LauncherState {
     fn new(app: &AndroidApp) -> Self {
-        // NativeActivity exposes its app-specific external files path directly;
-        // this avoids invoking Java/SAF or adding a JNI bridge.
-        let base = app
-            .external_data_path()
-            .or_else(|| app.internal_data_path())
+        let private_base = app.internal_data_path()
+            .or_else(|| app.external_data_path())
             .unwrap_or_else(|| PathBuf::from("."));
-        let games_dir = base.join("games");
-        let keys_dir = base.join("keys");
+        let external_base = app.external_data_path().unwrap_or_else(|| private_base.clone());
+        let settings_dir = private_base.join("settings");
+        let settings_file = settings_dir.join("game-folder.path");
+        let default_games_dir = external_base.join("games");
+        let games_dir = std::fs::read_to_string(&settings_file)
+            .ok().map(PathBuf::from).filter(|path| path.is_dir())
+            .unwrap_or(default_games_dir);
+        // Console keys stay in app-private internal storage.
+        let keys_dir = private_base.join("keys");
+        let registry_dir = private_base.join("content");
+        let _ = std::fs::create_dir_all(&settings_dir);
+        let _ = std::fs::create_dir_all(&games_dir);
+        let _ = std::fs::create_dir_all(&keys_dir);
+        let shared_root_accessible = storage::shared_storage_root_is_accessible();
+        let browser_dir = if shared_root_accessible { storage::shared_storage_root() } else { games_dir.clone() };
         let mut state = Self {
-            games_dir,
-            keys_dir,
-            entries: Vec::new(),
-            selected_index: 0,
+            games_dir, keys_dir, entries: Vec::new(), selected_index: 0,
             target_fps: 60,
-            status: String::from("COPY NSP/XCI INTO THE GAMES FOLDER"),
-            loading: false,
-            load_result: None,
+            status: String::from("SELECT A GAME FOLDER AND IMPORT YOUR CONSOLE KEYS"),
+            loading: false, load_result: None,
+            screen: LauncherScreen::Library, browser_mode: None, browser_dir,
+            browser_entries: Vec::new(), browser_selected_index: 0,
+            browser_scroll_offset: 0, browser_truncated: false, browser_touch: None,
+            home_touch: None,
+            content_selected_index: 0,
+            home_focus: LauncherFocus::GameTiles,
+            dock_selected_index: 0,
+            shared_root_accessible, registry_dir, settings_file,
+            #[cfg(feature = "graphics-diagnostics")]
+            diagnostics_open: false,
+            #[cfg(feature = "graphics-diagnostics")]
+            diagnostic_requested: false,
+            #[cfg(feature = "graphics-diagnostics")]
+            diagnostic_report: None,
         };
-        if let Err(error) = std::fs::create_dir_all(&state.games_dir) {
-            state.status = format!("CANNOT CREATE GAME FOLDER: {error}");
-        }
-        if let Err(error) = std::fs::create_dir_all(&state.keys_dir) {
-            state.status = format!("CANNOT CREATE KEYS FOLDER: {error}");
-        }
         state.refresh();
         state
     }
 
     fn refresh(&mut self) {
         let previous = self.entries.get(self.selected_index).map(|entry| entry.path.clone());
-        let mut entries = Vec::new();
-        match std::fs::read_dir(&self.games_dir) {
-            Ok(read_dir) => {
-                for item in read_dir.flatten() {
-                    if entries.len() >= LAUNCHER_MAX_ENTRIES {
-                        break;
+        let mut scan_status = None;
+        let entries = match storage::discover_game_packages(&self.games_dir) {
+            Ok(scan) => {
+                let mut entries = Vec::new();
+                let visible_count = scan.packages.len().min(LAUNCHER_MAX_ENTRIES);
+                if entries.try_reserve_exact(visible_count).is_err() {
+                    scan_status = Some(String::from("GAME LIBRARY MEMORY RESERVATION FAILED"));
+                } else {
+                    for package in scan.packages.into_iter().take(LAUNCHER_MAX_ENTRIES) {
+                        entries.push(LauncherGameEntry {
+                            name: package.name,
+                            path: package.path,
+                        });
                     }
-                    let Ok(file_type) = item.file_type() else {
-                        continue;
-                    };
-                    if !file_type.is_file() || !is_supported_package_path(&item.path()) {
-                        continue;
+                    if scan.truncated {
+                        scan_status = Some(String::from("GAME SCAN LIMIT REACHED; NARROW THE SELECTED FOLDER"));
+                    } else if scan.unreadable_directories > 0 {
+                        scan_status = Some(format!(
+                            "{} SUBFOLDER(S) COULD NOT BE READ; CHECK STORAGE ACCESS",
+                            scan.unreadable_directories,
+                        ));
                     }
-                    let path = item.path();
-                    let name = path
-                        .file_name()
-                        .map(|value| value.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| String::from("UNTITLED PACKAGE"));
-                    entries.push(LauncherGameEntry { name, path });
                 }
-                entries.sort_by(|left, right| {
-                    left.name.to_ascii_lowercase().cmp(&right.name.to_ascii_lowercase())
-                });
+                entries
             }
             Err(error) => {
-                self.status = format!("CANNOT READ GAME FOLDER: {error}");
+                scan_status = Some(format!("CANNOT READ GAME FOLDER: {error}"));
+                Vec::new()
             }
-        }
+        };
+
         self.entries = entries;
         self.selected_index = previous
             .as_ref()
             .and_then(|path| self.entries.iter().position(|entry| &entry.path == path))
             .unwrap_or(self.selected_index)
             .min(self.entries.len().saturating_sub(1));
-        if self.entries.is_empty() && !self.loading {
-            self.status = String::from("COPY NSP OR XCI FILES INTO THE GAMES FOLDER");
-        } else if !self.loading {
-            self.status = format!("{} PACKAGE(S) FOUND", self.entries.len());
+        if !self.loading {
+            if let Some(status) = scan_status {
+                self.status = status;
+            } else if self.entries.is_empty() {
+                self.status = String::from("NO NSP/XCI FOUND; CHECK FOLDER, NESTED FOLDERS AND STORAGE ACCESS");
+            } else {
+                self.status = format!("{} NSP/XCI PACKAGE(S) FOUND", self.entries.len());
+            }
         }
     }
 
@@ -1071,6 +1669,41 @@ impl LauncherState {
         self.status = format!("NATIVE {} FPS SELECTED", self.target_fps);
     }
 
+    fn activate_dock_action(&mut self) {
+        match self.dock_selected_index {
+            0 => self.launch_selected(),
+            1 => self.open_browser(storage::BrowserMode::GameFolder),
+            2 => {
+                self.screen = LauncherScreen::KeyManager;
+                self.status = String::from("CONSOLE KEY MANAGER");
+            }
+            3 => {
+                if self.entries.get(self.selected_index).is_some() {
+                    self.content_selected_index = 0;
+                    self.screen = LauncherScreen::ContentManager;
+                } else {
+                    self.status = String::from("SELECT A GAME BEFORE OPENING CONTENT");
+                }
+            }
+            4 => self.toggle_fps(),
+            5 => {
+                #[cfg(feature = "graphics-diagnostics")]
+                {
+                    self.diagnostics_open = true;
+                    self.diagnostic_requested = false;
+                    self.diagnostic_report = None;
+                    self.status = String::from("GRAPHICS DIAGNOSTICS");
+                }
+                #[cfg(not(feature = "graphics-diagnostics"))]
+                {
+                    self.status = String::from("GRAPHICS DIAGNOSTICS NOT INCLUDED IN THIS BUILD");
+                }
+            }
+            6 => self.refresh(),
+            _ => {}
+        }
+    }
+
     fn launch_selected(&mut self) {
         if self.loading {
             return;
@@ -1080,6 +1713,25 @@ impl LauncherState {
             return;
         };
         let keys_dir = self.keys_dir.clone();
+        let registered_content = storage::read_content_packages(&self.registry_dir, &entry.path);
+        let update_count = registered_content.iter()
+            .filter(|(kind, _)| *kind == storage::ContentKind::Update).count();
+        let dlc_count = registered_content.iter()
+            .filter(|(kind, _)| *kind == storage::ContentKind::Dlc).count();
+        let mut update_paths = Vec::new();
+        let mut dlc_paths = Vec::new();
+        if update_paths.try_reserve_exact(update_count).is_err()
+            || dlc_paths.try_reserve_exact(dlc_count).is_err()
+        {
+            self.status = String::from("CONTENT REGISTRY MEMORY RESERVATION FAILED");
+            return;
+        }
+        for (kind, path) in registered_content {
+            match kind {
+                storage::ContentKind::Update => update_paths.push(path),
+                storage::ContentKind::Dlc => dlc_paths.push(path),
+            }
+        }
         let (sender, receiver) = mpsc::channel();
         self.load_result = Some(receiver);
         self.loading = true;
@@ -1087,7 +1739,9 @@ impl LauncherState {
         match thread::Builder::new()
             .name(String::from("peanuts-title-loader"))
             .spawn(move || {
-                let result = load_title_from_package_file(&entry.path, &keys_dir);
+                let result = load_title_from_package_file(
+                    &entry.path, &update_paths, &dlc_paths, &keys_dir,
+                );
                 let _ = sender.send(result);
             })
         {
@@ -1131,166 +1785,835 @@ impl LauncherState {
     }
 
     fn handle_tap(&mut self, x: f32, y: f32, width: u32, height: u32) -> bool {
-        let Some((logical_x, logical_y)) = launcher_logical_point(x, y, width, height) else {
-            return false;
-        };
-        if logical_y >= 28.0 && logical_y <= 84.0 && logical_x >= 790.0 {
-            self.toggle_fps();
-            return true;
+        let Some((logical_x, logical_y)) = launcher_logical_point(x, y, width, height) else { return false; };
+        if self.screen != LauncherScreen::Library {
+            return self.handle_subscreen_tap(logical_x, logical_y);
         }
-        if logical_x >= 625.0
-            && logical_x <= 920.0
-            && logical_y >= 405.0
-            && logical_y <= 480.0
-        {
-            self.launch_selected();
-            return true;
-        }
-        if logical_x >= 28.0
-            && logical_x <= 585.0
-            && logical_y >= 150.0
-            && logical_y < 150.0 + LAUNCHER_VISIBLE_ENTRIES as f32 * 42.0
-        {
-            let row = ((logical_y - 150.0) / 42.0) as usize;
-            let index = self.visible_start().saturating_add(row);
-            if index < self.entries.len() {
-                self.selected_index = index;
-                self.status = format!("SELECTED {}", self.entries[index].name);
+        #[cfg(feature = "graphics-diagnostics")]
+        if self.diagnostics_open {
+            if logical_x >= 790.0 && logical_y >= 445.0 && logical_y <= 510.0 {
+                self.diagnostics_open = false;
+                self.diagnostic_requested = false;
+                self.status = String::from("GRAPHICS DIAGNOSTICS CLOSED");
+                return true;
+            }
+            if logical_x >= 625.0 && logical_x < 790.0
+                && logical_y >= 445.0 && logical_y <= 510.0
+            {
+                if !self.diagnostic_requested {
+                    self.diagnostic_requested = true;
+                    self.diagnostic_report = None;
+                    self.status = String::from("RUNNING ISOLATED RT0 PITCH TEST");
+                }
+                return true;
             }
             return true;
         }
-        if logical_x >= 28.0
-            && logical_x <= 190.0
-            && logical_y >= 454.0
-            && logical_y <= 500.0
+
+        if (132.0..385.0).contains(&logical_y)
+            && (34.0..912.0).contains(&logical_x)
         {
-            self.refresh();
+            let slot = ((logical_x - 34.0) / 178.0) as usize;
+            if slot < LAUNCHER_VISIBLE_ENTRIES {
+                let tile_left = 34.0 + slot as f32 * 178.0;
+                if logical_x < tile_left + 164.0 {
+                    let index = self.visible_start().saturating_add(slot);
+                    if index < self.entries.len() {
+                        self.selected_index = index;
+                        self.home_focus = LauncherFocus::GameTiles;
+                        self.status = format!("SELECTED {}", self.entries[index].name);
+                    }
+                }
+            }
+            return true;
+        }
+        if (414.0..496.0).contains(&logical_y) && (30.0..942.0).contains(&logical_x) {
+            let slot = ((logical_x - 30.0) / 132.0) as usize;
+            if slot < LAUNCHER_DOCK_ACTIONS {
+                let dock_left = 30.0 + slot as f32 * 132.0;
+                if logical_x < dock_left + 120.0 {
+                    self.home_focus = LauncherFocus::SystemDock;
+                    self.dock_selected_index = slot;
+                    self.activate_dock_action();
+                }
+            }
             return true;
         }
         false
     }
 
-    fn overlay_rects(&self, width: u32, height: u32) -> Vec<VulkanOverlayRect> {
+    fn open_browser(&mut self, mode: storage::BrowserMode) {
+        self.browser_mode = Some(mode);
+        self.screen = LauncherScreen::Browser;
+        self.browser_selected_index = 0;
+        self.browser_scroll_offset = 0;
+        self.browser_truncated = false;
+        self.browser_touch = None;
+        self.browser_dir = if self.shared_root_accessible { storage::shared_storage_root() } else { self.games_dir.clone() };
+        self.refresh_browser();
+    }
+
+    fn refresh_browser(&mut self) {
+        let Some(mode) = self.browser_mode else { return; };
+        match storage::list_browser_entries(&self.browser_dir, mode) {
+            Ok(entries) => {
+                self.browser_entries = entries;
+                self.browser_truncated = self.browser_entries.len() >= storage::MAX_BROWSER_ENTRIES;
+                self.browser_selected_index = self.browser_selected_index.min(self.browser_entries.len().saturating_sub(1));
+                self.browser_scroll_offset = self.browser_scroll_offset.min(
+                    self.browser_entries.len().saturating_sub(BROWSER_VISIBLE_ENTRIES),
+                );
+                self.status = if self.browser_entries.is_empty() {
+                    String::from("NO MATCHING FILES OR FOLDERS HERE")
+                } else if self.browser_truncated {
+                    format!("FIRST {} ITEMS SHOWN; OPEN A SUBFOLDER TO NARROW THE LIST", storage::MAX_BROWSER_ENTRIES)
+                } else {
+                    format!("{} ITEMS FOUND", self.browser_entries.len())
+                };
+            }
+            Err(error) => {
+                self.browser_entries.clear();
+                self.browser_selected_index = 0;
+                self.browser_scroll_offset = 0;
+                self.browser_truncated = false;
+                self.status = format!("CANNOT READ THIS FOLDER: {error}");
+            }
+        }
+    }
+
+    fn browser_visible_start(&self) -> usize {
+        self.browser_scroll_offset.min(
+            self.browser_entries.len().saturating_sub(BROWSER_VISIBLE_ENTRIES),
+        )
+    }
+
+    fn scroll_browser_by(&mut self, rows: isize) {
+        self.browser_scroll_offset = storage::clamp_browser_scroll_offset(
+            self.browser_scroll_offset,
+            rows,
+            self.browser_entries.len(),
+            BROWSER_VISIBLE_ENTRIES,
+        );
+        if !self.browser_entries.is_empty() {
+            let first = self.browser_visible_start();
+            let last = (first + BROWSER_VISIBLE_ENTRIES - 1)
+                .min(self.browser_entries.len() - 1);
+            self.browser_selected_index = self.browser_selected_index.clamp(first, last);
+        }
+    }
+
+    fn move_browser_selection(&mut self, delta: isize) {
+        if self.browser_entries.is_empty() {
+            return;
+        }
+        let last = self.browser_entries.len() - 1;
+        self.browser_selected_index = if delta < 0 {
+            self.browser_selected_index.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.browser_selected_index.saturating_add(delta as usize).min(last)
+        };
+        self.browser_scroll_offset = storage::browser_offset_for_selection(
+            self.browser_scroll_offset,
+            self.browser_selected_index,
+            self.browser_entries.len(),
+            BROWSER_VISIBLE_ENTRIES,
+        );
+        self.status = format!(
+            "SELECTED FOLDER/FILE {} OF {}",
+            self.browser_selected_index + 1,
+            self.browser_entries.len(),
+        );
+    }
+
+    fn begin_home_touch(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if self.screen != LauncherScreen::Library {
+            return false;
+        }
+        let Some((logical_x, logical_y)) = launcher_logical_point(x, y, width, height) else {
+            return false;
+        };
+        if !(132.0..385.0).contains(&logical_y)
+            || !(34.0..912.0).contains(&logical_x)
+        {
+            return false;
+        }
+        self.home_touch = Some(HomeTouchState {
+            start_x: x,
+            start_y: y,
+            start_logical_x: logical_x,
+            last_x: logical_x,
+            drag_accumulator: 0.0,
+            moved: false,
+        });
+        true
+    }
+
+    fn move_home_touch(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some((logical_x, _)) = launcher_logical_point(x, y, width, height) else {
+            return self.home_touch.is_some();
+        };
+        let move_delta = {
+            let Some(touch) = self.home_touch.as_mut() else {
+                return false;
+            };
+            touch.drag_accumulator += logical_x - touch.last_x;
+            touch.last_x = logical_x;
+            if (logical_x - touch.start_logical_x).abs() > 12.0 {
+                touch.moved = true;
+            }
+
+            if touch.drag_accumulator <= -54.0 {
+                let steps = (-touch.drag_accumulator / 54.0).floor() as usize;
+                touch.drag_accumulator += steps as f32 * 54.0;
+                Some(steps.min(isize::MAX as usize) as isize)
+            } else if touch.drag_accumulator >= 54.0 {
+                let steps = (touch.drag_accumulator / 54.0).floor() as usize;
+                touch.drag_accumulator -= steps as f32 * 54.0;
+                Some(-(steps.min(isize::MAX as usize) as isize))
+            } else {
+                None
+            }
+        };
+        if let Some(delta) = move_delta {
+            self.move_selection(delta);
+        }
+        true
+    }
+
+    fn end_home_touch(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some(touch) = self.home_touch.take() else {
+            return false;
+        };
+        if !touch.moved {
+            self.handle_tap(touch.start_x, touch.start_y, width, height);
+        }
+        true
+    }
+
+    fn begin_browser_touch(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if self.screen != LauncherScreen::Browser {
+            return false;
+        }
+        let Some((logical_x, logical_y)) = launcher_logical_point(x, y, width, height) else {
+            return false;
+        };
+        if !(30.0..680.0).contains(&logical_x)
+            || !(150.0..444.0).contains(&logical_y)
+        {
+            return false;
+        }
+        self.browser_touch = Some(BrowserTouchState {
+            start_x: x,
+            start_y: y,
+            start_logical_y: logical_y,
+            last_y: logical_y,
+            drag_accumulator: 0.0,
+            moved: false,
+        });
+        true
+    }
+
+    fn move_browser_touch(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some((_, logical_y)) = launcher_logical_point(x, y, width, height) else {
+            return self.browser_touch.is_some();
+        };
+        let Some(touch) = self.browser_touch.as_mut() else {
+            return false;
+        };
+        let delta = touch.last_y - logical_y;
+        touch.last_y = logical_y;
+        touch.drag_accumulator += delta;
+        if (logical_y - touch.start_logical_y).abs() > 12.0 {
+            touch.moved = true;
+        }
+        let rows = if touch.drag_accumulator >= 42.0 {
+            (touch.drag_accumulator / 42.0).floor() as isize
+        } else if touch.drag_accumulator <= -42.0 {
+            (touch.drag_accumulator / 42.0).ceil() as isize
+        } else {
+            0
+        };
+        if rows != 0 {
+            touch.drag_accumulator -= rows as f32 * 42.0;
+        }
+        if rows != 0 {
+            self.scroll_browser_by(rows);
+        }
+        true
+    }
+
+    fn end_browser_touch(&mut self, width: u32, height: u32) -> bool {
+        let Some(touch) = self.browser_touch.take() else {
+            return false;
+        };
+        if !touch.moved {
+            self.handle_tap(touch.start_x, touch.start_y, width, height);
+        }
+        true
+    }
+
+    fn close_subscreen(&mut self) {
+        self.screen = match self.screen {
+            LauncherScreen::Browser => match self.browser_mode {
+                Some(storage::BrowserMode::ProdKeys | storage::BrowserMode::TitleKeys) => LauncherScreen::KeyManager,
+                Some(storage::BrowserMode::UpdatePackage | storage::BrowserMode::DlcPackage) => LauncherScreen::ContentManager,
+                _ => LauncherScreen::Library,
+            },
+            LauncherScreen::KeyManager | LauncherScreen::ContentManager | LauncherScreen::Library => LauncherScreen::Library,
+        };
+        self.browser_mode = None;
+        self.browser_touch = None;
+        self.browser_scroll_offset = 0;
+        self.refresh();
+    }
+
+    fn browser_parent(&mut self) {
+        if let Some(parent) = self.browser_dir.parent().map(Path::to_path_buf) {
+            self.browser_dir = parent;
+            self.browser_selected_index = 0;
+            self.browser_scroll_offset = 0;
+            self.browser_touch = None;
+            self.refresh_browser();
+        } else { self.close_subscreen(); }
+    }
+
+    fn choose_browser_entry(&mut self, index: usize) {
+        let Some(mode) = self.browser_mode else { return; };
+        let Some(entry) = self.browser_entries.get(index).cloned() else { return; };
+        if entry.is_directory {
+            self.browser_dir = entry.path;
+            self.browser_selected_index = 0;
+            self.browser_scroll_offset = 0;
+            self.browser_touch = None;
+            self.refresh_browser();
+            return;
+        }
+        match mode {
+            storage::BrowserMode::GameFolder => {}
+            storage::BrowserMode::ProdKeys | storage::BrowserMode::TitleKeys => {
+                match storage::import_key_file(&entry.path, &self.keys_dir, mode) {
+                    Ok(path) => self.status = format!("IMPORTED {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                    Err(error) => self.status = error,
+                }
+                self.screen = LauncherScreen::KeyManager;
+                self.browser_mode = None;
+            }
+            storage::BrowserMode::UpdatePackage | storage::BrowserMode::DlcPackage => {
+                let Some(base) = self.entries.get(self.selected_index) else {
+                    self.status = String::from("SELECT A BASE GAME FIRST");
+                    return;
+                };
+                let kind = if mode == storage::BrowserMode::UpdatePackage { storage::ContentKind::Update } else { storage::ContentKind::Dlc };
+                match storage::register_content_package(&self.registry_dir, &base.path, &entry.path, kind) {
+                    Ok(()) => self.status = String::from("REGISTERED; CNMT/NCA AUTHENTICATION AND AVAILABLE CONTENT MOUNTS OCCUR AT TITLE LAUNCH"),
+                    Err(error) => self.status = error,
+                }
+                self.screen = LauncherScreen::ContentManager;
+                self.browser_mode = None;
+                self.content_selected_index = storage::read_content_packages(
+                    &self.registry_dir,
+                    &self.entries[self.selected_index].path,
+                ).len().saturating_sub(1);
+            }
+        }
+    }
+
+    fn use_current_game_folder(&mut self) {
+        if self.browser_mode != Some(storage::BrowserMode::GameFolder) { return; }
+        if !self.browser_dir.is_dir() {
+            self.status = String::from("SELECTED GAME FOLDER IS NOT ACCESSIBLE");
+            return;
+        }
+        self.games_dir = self.browser_dir.clone();
+        match std::fs::write(&self.settings_file, self.games_dir.to_string_lossy().as_bytes()) {
+            Ok(()) => {
+                self.screen = LauncherScreen::Library;
+                self.browser_mode = None;
+                self.status = String::from("GAME FOLDER SAVED");
+                self.refresh();
+            }
+            Err(error) => self.status = format!("GAME FOLDER SETTINGS SAVE FAILED: {error}"),
+        }
+    }
+
+    fn settings_overlay_rects(&self, width: u32, height: u32) -> Vec<VulkanOverlayRect> {
+        let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else { return Vec::new(); };
+        let frame = [0.88, 0.92, 0.96, 1.0];
+        let panel = [0.98, 0.99, 1.0, 1.0];
+        let row = [0.91, 0.94, 0.97, 1.0];
+        let selected = [0.72, 0.91, 0.97, 1.0];
+        let button = [0.02, 0.62, 0.79, 1.0];
+        let white = [0.09, 0.15, 0.23, 1.0];
+        let muted = [0.34, 0.42, 0.52, 1.0];
+        let warning = [0.78, 0.30, 0.14, 1.0];
+        canvas.rect(0.0, 0.0, 960.0, 540.0, frame);
+        canvas.rect(20.0, 18.0, 920.0, 68.0, panel);
+        canvas.rect(20.0, 100.0, 680.0, 400.0, panel);
+        canvas.rect(710.0, 100.0, 230.0, 400.0, panel);
+
+        match self.screen {
+            LauncherScreen::Browser => {
+                let mode = self.browser_mode.unwrap_or(storage::BrowserMode::GameFolder);
+                let heading = match mode {
+                    storage::BrowserMode::GameFolder => "SELECT GAME FOLDER",
+                    storage::BrowserMode::ProdKeys => "IMPORT PROD.KEYS",
+                    storage::BrowserMode::TitleKeys => "IMPORT TITLE.KEYS",
+                    storage::BrowserMode::UpdatePackage => "SELECT GAME UPDATE",
+                    storage::BrowserMode::DlcPackage => "SELECT GAME DLC",
+                };
+                canvas.text(heading, 38.0, 42.0, 1.9, white, 35);
+                canvas.text(&truncate_ascii(&self.browser_dir.to_string_lossy(), 72), 40.0, 116.0, 1.0, muted, 72);
+                for visible in 0..BROWSER_VISIBLE_ENTRIES {
+                    let y = 150.0 + visible as f32 * 42.0;
+                    let index = self.browser_visible_start() + visible;
+                    let Some(entry) = self.browser_entries.get(index) else { break; };
+                    canvas.rect(30.0, y, 650.0, 38.0, if index == self.browser_selected_index { selected } else { row });
+                    canvas.text(&truncate_ascii(&format!("{} {}", if entry.is_directory { "DIR" } else { "FILE" }, entry.name), 68), 42.0, y + 8.0, 1.1, white, 68);
+                }
+                let total = self.browser_entries.len();
+                let first = self.browser_visible_start();
+                let shown = total.saturating_sub(first).min(BROWSER_VISIBLE_ENTRIES);
+                if total > BROWSER_VISIBLE_ENTRIES {
+                    let track_height = 288.0;
+                    let thumb_height = (track_height * BROWSER_VISIBLE_ENTRIES as f32 / total as f32).max(18.0);
+                    let available = (track_height - thumb_height).max(0.0);
+                    let maximum = total.saturating_sub(BROWSER_VISIBLE_ENTRIES);
+                    let thumb_y = 150.0 + if maximum == 0 { 0.0 } else {
+                        available * first as f32 / maximum as f32
+                    };
+                    canvas.rect(686.0, 150.0, 5.0, track_height, row);
+                    canvas.rect(686.0, thumb_y, 5.0, thumb_height, selected);
+                }
+                if total > 0 {
+                    canvas.text(&format!("ITEMS {}-{} / {}", first + 1, first + shown, total), 728.0, 145.0, 0.85, muted, 30);
+                }
+                canvas.text("SWIPE UP/DOWN TO SCROLL", 728.0, 174.0, 0.85, white, 32);
+                canvas.text("TAP A FOLDER TO OPEN", 728.0, 202.0, 0.85, muted, 30);
+                canvas.text("USE CURRENT FOLDER", 728.0, 230.0, 0.85, muted, 30);
+                canvas.text(if self.shared_root_accessible { "SHARED STORAGE ROOT REACHABLE" } else { "SHARED STORAGE ROOT BLOCKED" }, 728.0, 270.0, 0.72, warning, 36);
+                canvas.text("SETTINGS > APPS > SPECIAL ACCESS", 728.0, 305.0, 0.60, muted, 38);
+                canvas.text("ALL FILES ACCESS > PEANUTS", 728.0, 330.0, 0.60, muted, 38);
+                canvas.text("ENABLE, THEN REOPEN THIS BROWSER.", 728.0, 355.0, 0.56, warning, 40);
+                canvas.text("FOLDERS ARE CHECKED WHEN OPENED.", 728.0, 385.0, 0.56, muted, 40);
+                canvas.text("ANDROID/DATA AND ANDROID/OBB", 728.0, 410.0, 0.58, warning, 38);
+                if matches!(mode, storage::BrowserMode::ProdKeys | storage::BrowserMode::TitleKeys) {
+                    canvas.text("KEYS COPIED TO PRIVATE", 728.0, 410.0, 0.72, muted, 30);
+                    canvas.text("APP STORAGE AFTER IMPORT", 728.0, 431.0, 0.72, muted, 30);
+                }
+                if self.browser_truncated {
+                    canvas.text("LIST LIMIT REACHED; OPEN A SUBFOLDER", 728.0, 245.0, 0.62, warning, 40);
+                }
+                canvas.rect(28.0, 455.0, 120.0, 36.0, button);
+                canvas.rect(165.0, 455.0, 220.0, 36.0, button);
+                canvas.rect(475.0, 455.0, 170.0, 36.0, button);
+                canvas.rect(800.0, 455.0, 120.0, 36.0, button);
+                canvas.text("UP", 70.0, 466.0, 1.1, white, 8);
+                canvas.text(if mode == storage::BrowserMode::GameFolder { "USE THIS FOLDER" } else { "OPEN SELECTED" }, 190.0, 466.0, 1.0, white, 22);
+                canvas.text("RECHECK ACCESS", 486.0, 466.0, 0.78, white, 26);
+                canvas.text("CANCEL", 825.0, 466.0, 1.0, white, 12);
+            }
+            LauncherScreen::KeyManager => {
+                canvas.text("CONSOLE KEY IMPORT", 38.0, 42.0, 1.9, white, 35);
+                canvas.rect(40.0, 190.0, 600.0, 56.0, button);
+                canvas.rect(40.0, 300.0, 600.0, 56.0, button);
+                canvas.rect(800.0, 455.0, 120.0, 36.0, button);
+                canvas.text(if self.keys_dir.join("prod.keys").is_file() { "PROD.KEYS IMPORTED" } else { "PROD.KEYS MISSING" }, 48.0, 150.0, 1.3, if self.keys_dir.join("prod.keys").is_file() { white } else { warning }, 34);
+                canvas.text(if self.keys_dir.join("title.keys").is_file() { "TITLE.KEYS IMPORTED" } else { "TITLE.KEYS OPTIONAL" }, 48.0, 265.0, 1.2, muted, 36);
+                canvas.text("CHOOSE PROD.KEYS FILE", 70.0, 212.0, 1.3, white, 35);
+                canvas.text("CHOOSE TITLE.KEYS FILE", 70.0, 322.0, 1.3, white, 35);
+                canvas.text("BACK", 840.0, 466.0, 1.0, white, 10);
+                canvas.text("KEY FILES STAY IN PRIVATE APP STORAGE", 42.0, 405.0, 1.0, muted, 46);
+            }
+            LauncherScreen::ContentManager => {
+                canvas.text("GAME CONTENT MANAGER", 38.0, 42.0, 1.9, white, 36);
+                if let Some(base) = self.entries.get(self.selected_index) {
+                    canvas.text(&truncate_ascii(&base.name, 64), 42.0, 126.0, 1.1, muted, 64);
+                    let links = storage::read_content_packages(&self.registry_dir, &base.path);
+                    let updates = links.iter().filter(|(kind, _)| *kind == storage::ContentKind::Update).count();
+                    let dlc = links.iter().filter(|(kind, _)| *kind == storage::ContentKind::Dlc).count();
+                    canvas.text(&format!("REGISTERED UPDATES: {updates}"), 48.0, 185.0, 1.25, white, 32);
+                    canvas.text(&format!("REGISTERED DLC: {dlc}"), 48.0, 230.0, 1.25, white, 32);
+                    let visible_start = self.content_selected_index.saturating_sub(2)
+                        .min(links.len().saturating_sub(5));
+                    for visible in 0..5 {
+                        let index = visible_start + visible;
+                        let Some((kind, path)) = links.get(index) else { break; };
+                        let label = format!(
+                            "{} {}",
+                            if *kind == storage::ContentKind::Update { "UPDATE" } else { "DLC" },
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                        );
+                        let y = 265.0 + visible as f32 * 31.0;
+                        canvas.rect(
+                            40.0, y, 645.0, 28.0,
+                            if index == self.content_selected_index { selected } else { row },
+                        );
+                        canvas.text(&truncate_ascii(&label, 60), 48.0, y + 8.0, 0.78, white, 60);
+                    }
+                    if links.len() > 5 {
+                        canvas.text(
+                            &format!("SHOWING {}-{} OF {}: USE UP/DOWN", visible_start + 1, (visible_start + 5).min(links.len()), links.len()),
+                            48.0, 430.0, 0.62, muted, 68,
+                        );
+                    }
+                } else {
+                    canvas.text("SELECT A BASE GAME FIRST", 48.0, 185.0, 1.2, warning, 36);
+                }
+                canvas.rect(730.0, 165.0, 190.0, 52.0, button);
+                canvas.rect(730.0, 235.0, 190.0, 52.0, button);
+                canvas.rect(730.0, 305.0, 190.0, 52.0, button);
+                canvas.rect(800.0, 455.0, 120.0, 36.0, button);
+                canvas.text("ADD UPDATE", 760.0, 185.0, 1.05, white, 20);
+                canvas.text("ADD DLC", 780.0, 255.0, 1.05, white, 20);
+                canvas.text("REMOVE SELECTED", 737.0, 325.0, 0.75, white, 26);
+                canvas.text("BACK", 840.0, 466.0, 1.0, white, 10);
+                canvas.text("CNMT/NCA AUTH AT LAUNCH; AVAILABLE DLC DATA ROMFS IS MOUNTED VIA FSP", 42.0, 440.0, 0.53, warning, 86);
+            }
+            LauncherScreen::Library => {}
+        }
+        canvas.text(&truncate_ascii(&self.status, 78), 40.0, 520.0, 0.95, warning, 78);
+        canvas.into_rects()
+    }
+
+    fn handle_subscreen_tap(&mut self, x: f32, y: f32) -> bool {
+        match self.screen {
+            LauncherScreen::Library => false,
+            LauncherScreen::Browser => {
+                let mode = self.browser_mode.unwrap_or(storage::BrowserMode::GameFolder);
+                if y >= 445.0 && x >= 790.0 { self.close_subscreen(); return true; }
+                if y >= 445.0 && (475.0..645.0).contains(&x) {
+                    self.shared_root_accessible = storage::shared_storage_root_is_accessible();
+                    self.status = if self.shared_root_accessible {
+                        String::from("SHARED ROOT REACHABLE; EACH SUBFOLDER IS TESTED WHEN OPENED")
+                    } else {
+                        String::from("SHARED ROOT NOT ACCESSIBLE; CHECK ANDROID ALL-FILES ACCESS SETTINGS")
+                    };
+                    self.refresh_browser();
+                    return true;
+                }
+                if y >= 445.0 && (165.0..385.0).contains(&x) {
+                    if mode == storage::BrowserMode::GameFolder { self.use_current_game_folder(); }
+                    else { self.choose_browser_entry(self.browser_selected_index); }
+                    return true;
+                }
+                if y >= 445.0 && x <= 150.0 { self.browser_parent(); return true; }
+                if (150.0..440.0).contains(&y) && (30.0..690.0).contains(&x) {
+                    let row = ((y - 150.0) / 42.0) as usize;
+                    self.choose_browser_entry(self.browser_visible_start().saturating_add(row));
+                    return true;
+                }
+                true
+            }
+            LauncherScreen::KeyManager => {
+                if y >= 445.0 && x >= 790.0 { self.screen = LauncherScreen::Library; }
+                else if (180.0..250.0).contains(&y) && (40.0..640.0).contains(&x) { self.open_browser(storage::BrowserMode::ProdKeys); }
+                else if (290.0..360.0).contains(&y) && (40.0..640.0).contains(&x) { self.open_browser(storage::BrowserMode::TitleKeys); }
+                true
+            }
+            LauncherScreen::ContentManager => {
+                if y >= 445.0 && x >= 790.0 {
+                    self.screen = LauncherScreen::Library;
+                } else if (265.0..420.0).contains(&y) && (40.0..690.0).contains(&x) {
+                    if let Some(base) = self.entries.get(self.selected_index) {
+                        let links = storage::read_content_packages(&self.registry_dir, &base.path);
+                        let visible_start = self.content_selected_index.saturating_sub(2)
+                            .min(links.len().saturating_sub(5));
+                        let row = ((y - 265.0) / 31.0).max(0.0) as usize;
+                        let index = visible_start.saturating_add(row);
+                        if index < links.len() {
+                            self.content_selected_index = index;
+                            self.status = format!("SELECTED REGISTERED CONTENT {} OF {}", index + 1, links.len());
+                        }
+                    }
+                } else if (165.0..220.0).contains(&y) && (730.0..920.0).contains(&x) {
+                    if !self.entries.is_empty() { self.open_browser(storage::BrowserMode::UpdatePackage); }
+                } else if (235.0..290.0).contains(&y) && (730.0..920.0).contains(&x) {
+                    if !self.entries.is_empty() { self.open_browser(storage::BrowserMode::DlcPackage); }
+                } else if (305.0..360.0).contains(&y) && (730.0..920.0).contains(&x) {
+                    if let Some(base) = self.entries.get(self.selected_index) {
+                        let links = storage::read_content_packages(&self.registry_dir, &base.path);
+                        if let Some((kind, path)) = links.get(self.content_selected_index).cloned() {
+                            match storage::unregister_content_package(
+                                &self.registry_dir, &base.path, &path, kind,
+                            ) {
+                                Ok(()) => {
+                                    self.content_selected_index = self.content_selected_index
+                                        .min(links.len().saturating_sub(2));
+                                    self.status = String::from("REGISTRATION REMOVED; PACKAGE FILE WAS NOT DELETED");
+                                }
+                                Err(error) => self.status = error,
+                            }
+                        } else {
+                            self.status = String::from("SELECT A REGISTERED UPDATE OR DLC FIRST");
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    #[cfg(feature = "graphics-diagnostics")]
+    fn diagnostics_overlay_rects(&self, width: u32, height: u32) -> Vec<VulkanOverlayRect> {
         let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else {
             return Vec::new();
         };
         let frame = [0.018, 0.028, 0.050, 1.0];
         let panel = [0.055, 0.080, 0.125, 1.0];
         let row = [0.075, 0.105, 0.160, 1.0];
-        let selected = [0.12, 0.28, 0.48, 1.0];
-        let button = [0.08, 0.25, 0.42, 1.0];
         let white = [0.92, 0.95, 1.0, 1.0];
         let muted = [0.58, 0.68, 0.80, 1.0];
+        let pass_color = [0.32, 0.88, 0.58, 1.0];
+        let fail_color = [1.0, 0.38, 0.34, 1.0];
         let warning = [1.0, 0.72, 0.28, 1.0];
 
-        // Panel and row backgrounds are emitted first.
         canvas.rect(0.0, 0.0, 960.0, 540.0, frame);
         canvas.rect(20.0, 18.0, 920.0, 68.0, panel);
-        canvas.rect(20.0, 100.0, 570.0, 400.0, panel);
-        canvas.rect(600.0, 100.0, 340.0, 400.0, panel);
-        for row_index in 0..LAUNCHER_VISIBLE_ENTRIES {
-            let y = 150.0 + row_index as f32 * 42.0;
-            canvas.rect(30.0, y, 550.0, 38.0, row);
+        canvas.rect(20.0, 100.0, 590.0, 400.0, panel);
+        canvas.rect(620.0, 100.0, 320.0, 400.0, panel);
+        canvas.rect(625.0, 455.0, 160.0, 38.0, [0.08, 0.25, 0.42, 1.0]);
+        canvas.rect(800.0, 455.0, 120.0, 38.0, [0.12, 0.16, 0.23, 1.0]);
+
+        canvas.text("GRAPHICS DIAGNOSTICS", 38.0, 43.0, 1.9, white, 32);
+        canvas.text("B197 RT0 PITCH / ISOLATED VULKAN TEST", 40.0, 72.0, 1.0, muted, 44);
+        canvas.text("EXECUTION CHECKS", 40.0, 126.0, 1.25, white, 24);
+        canvas.text("LAST RUN", 642.0, 126.0, 1.25, white, 12);
+
+        let report = self.diagnostic_report.unwrap_or_default();
+        let rows = [
+            ("GUEST BUFFER ALLOCATION", report.buffer_allocation),
+            ("VULKAN IMAGE ALLOCATION", report.image_allocation),
+            ("BUFFER TO IMAGE UPLOAD", report.buffer_to_image_upload),
+            ("COLOR ATTACHMENT CLEAR", report.color_attachment_clear),
+            ("IMAGE TO BUFFER WRITEBACK", report.image_to_buffer_writeback),
+            ("GPU FENCE COMPLETION", report.fence_completion),
+            ("PIXEL READBACK VALIDATION", report.readback_validation),
+            ("RESOURCE RECLAMATION", report.resource_reclamation),
+        ];
+        for (index, (label, status)) in rows.into_iter().enumerate() {
+            let y = 151.0 + index as f32 * 36.0;
+            canvas.rect(30.0, y, 570.0, 32.0, row);
+            canvas.text(label, 42.0, y + 5.0, 1.05, white, 34);
+            let status_color = match status {
+                VulkanGuestColorTargetDiagnosticStatus::Passed => pass_color,
+                VulkanGuestColorTargetDiagnosticStatus::Failed => fail_color,
+                VulkanGuestColorTargetDiagnosticStatus::NotRun => muted,
+            };
+            canvas.text(diagnostic_status_label(status), 500.0, y + 5.0, 1.05, status_color, 8);
         }
-        if !self.entries.is_empty() {
-            let selected_row = self.selected_index.saturating_sub(self.visible_start());
-            if selected_row < LAUNCHER_VISIBLE_ENTRIES {
-                canvas.rect(
-                    30.0,
-                    150.0 + selected_row as f32 * 42.0,
-                    550.0,
-                    38.0,
-                    selected,
-                );
+
+        if let Some(report) = self.diagnostic_report {
+            canvas.text(
+                if report.passed() { "ALL CHECKS PASSED" } else { "TEST FAILED" },
+                642.0,
+                168.0,
+                1.3,
+                if report.passed() { pass_color } else { fail_color },
+                25,
+            );
+            canvas.text(
+                report.failure.unwrap_or("RT0 PITCH PATH VERIFIED"),
+                642.0,
+                205.0,
+                1.0,
+                warning,
+                42,
+            );
+            if let Some(error) = report.vulkan_error {
+                canvas.text(&format!("VULKAN: {:?}", error), 642.0, 244.0, 0.9, muted, 32);
+            }
+        } else {
+            canvas.text("NO TEST RUN YET", 642.0, 168.0, 1.2, muted, 24);
+            canvas.text("USES A TEMPORARY 4 KB", 642.0, 208.0, 0.95, white, 26);
+            canvas.text("GUEST GPU ALLOCATION", 642.0, 236.0, 0.95, white, 26);
+        }
+        canvas.text("NO TITLE MEMORY IS MODIFIED", 642.0, 300.0, 0.9, muted, 30);
+        canvas.text("PITCH RT0 SMOKE TEST ONLY", 642.0, 330.0, 0.9, muted, 30);
+        canvas.text("DOES NOT TEST GUEST SHADERS", 642.0, 360.0, 0.85, warning, 31);
+        canvas.text("RUN RT0 TEST", 645.0, 468.0, 1.05, white, 18);
+        canvas.text("BACK", 838.0, 468.0, 1.05, white, 8);
+        let status = truncate_ascii(&self.status, 76);
+        canvas.text(&status, 40.0, 520.0, 0.95, warning, 76);
+        canvas.into_rects()
+    }
+
+    fn overlay_rects(&self, width: u32, height: u32) -> Vec<VulkanOverlayRect> {
+        #[cfg(feature = "graphics-diagnostics")]
+        if self.diagnostics_open {
+            return self.diagnostics_overlay_rects(width, height);
+        }
+        if self.screen != LauncherScreen::Library {
+            return self.settings_overlay_rects(width, height);
+        }
+        let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else {
+            return Vec::new();
+        };
+        // Original Switch 1-inspired home layout in a fixed 16:9 canvas.
+        // The UI uses native Vulkan overlay rectangles and original vector-like cover art.
+        let background = [0.88, 0.92, 0.96, 1.0];
+        let surface = [0.98, 0.99, 1.0, 1.0];
+        let surface_alt = [0.91, 0.94, 0.97, 1.0];
+        let ink = [0.09, 0.15, 0.23, 1.0];
+        let muted = [0.34, 0.42, 0.52, 1.0];
+        let accent = [0.02, 0.62, 0.79, 1.0];
+        let accent_light = [0.72, 0.91, 0.97, 1.0];
+        let orange = [0.93, 0.39, 0.24, 1.0];
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let shadow = [0.76, 0.82, 0.89, 1.0];
+
+        canvas.rect(0.0, 0.0, 960.0, 540.0, background);
+
+        // Profile and console-status strip.
+        canvas.rect(0.0, 0.0, 960.0, 82.0, surface);
+        canvas.rect(28.0, 20.0, 42.0, 42.0, accent);
+        canvas.rect(33.0, 25.0, 32.0, 32.0, [0.04, 0.42, 0.57, 1.0]);
+        canvas.text("P", 42.0, 29.0, 3.1, white, 1);
+        canvas.text("PEANUTS ATMOSPHERE", 84.0, 24.0, 1.35, ink, 28);
+        canvas.text("PLAYER 1  |  ANDROID ARM64", 84.0, 49.0, 0.82, muted, 34);
+        canvas.rect(730.0, 22.0, 200.0, 40.0, surface_alt);
+        canvas.text("NATIVE", 748.0, 29.0, 0.92, muted, 12);
+        canvas.text(&format!("{} FPS", self.target_fps), 817.0, 28.0, 1.2, accent, 10);
+
+        // Main title row and horizontally browsable game tiles.
+        canvas.text("PLAY", 34.0, 99.0, 1.65, ink, 10);
+        canvas.text("RECENT GAMES", 105.0, 103.0, 0.92, muted, 20);
+        canvas.text(&format!("{} TITLES", self.entries.len()), 818.0, 103.0, 0.9, muted, 16);
+
+        let first = self.visible_start();
+        if self.entries.is_empty() {
+            canvas.rect(30.0, 132.0, 900.0, 226.0, surface);
+            canvas.rect(44.0, 146.0, 172.0, 198.0, accent_light);
+            canvas.rect(64.0, 166.0, 132.0, 158.0, [0.82, 0.91, 0.96, 1.0]);
+            canvas.text("+", 112.0, 202.0, 5.0, accent, 1);
+            canvas.text("NO GAMES IN LIBRARY", 244.0, 192.0, 1.55, ink, 30);
+            canvas.text("SELECT FOLDER TO ADD YOUR NSP OR XCI FILES", 244.0, 232.0, 0.92, muted, 52);
+            canvas.text("THEN CHOOSE A GAME TILE TO LOAD IT", 244.0, 262.0, 0.92, muted, 46);
+        } else {
+            for (slot, entry) in self.entries.iter().skip(first)
+                .take(LAUNCHER_VISIBLE_ENTRIES).enumerate()
+            {
+                let x = 34.0 + slot as f32 * 178.0;
+                let y = 136.0;
+                let is_selected = first + slot == self.selected_index;
+                let (cover, accent_a, accent_b) = launcher_cover_palette(&entry.name);
+
+                // Soft shadow and cyan focus ring surround the active game tile.
+                canvas.rect(x - 1.0, y + 5.0, 166.0, 220.0, shadow);
+                if is_selected && self.home_focus == LauncherFocus::GameTiles {
+                    canvas.rect(x - 4.0, y - 4.0, 172.0, 226.0, accent);
+                    canvas.rect(x - 1.0, y - 1.0, 166.0, 220.0, white);
+                } else {
+                    canvas.rect(x, y, 164.0, 218.0, white);
+                }
+                canvas.rect(x + 3.0, y + 3.0, 158.0, 212.0, cover);
+
+                // Abstract cover composition with a filename-derived palette.
+                canvas.rect(x + 3.0, y + 3.0, 158.0, 10.0, accent_a);
+                canvas.rect(x + 14.0, y + 29.0, 136.0, 5.0, accent_b);
+                canvas.rect(x + 14.0, y + 43.0, 92.0, 4.0, [0.88, 0.92, 0.96, 0.88]);
+                canvas.rect(x + 14.0, y + 58.0, 18.0, 82.0, accent_a);
+                canvas.rect(x + 39.0, y + 70.0, 108.0, 16.0, accent_b);
+                canvas.rect(x + 55.0, y + 94.0, 92.0, 12.0, accent_a);
+                canvas.rect(x + 39.0, y + 114.0, 64.0, 10.0, accent_b);
+                canvas.rect(x + 111.0, y + 111.0, 36.0, 24.0, accent_a);
+                canvas.rect(x + 14.0, y + 145.0, 136.0, 62.0, [0.035, 0.07, 0.12, 0.94]);
+
+                let initial = entry.name.chars().find(|character| character.is_ascii_alphanumeric())
+                    .map(|character| character.to_ascii_uppercase())
+                    .unwrap_or('G');
+                let initial = initial.to_string();
+                canvas.text(&initial, x + 64.0, y + 67.0, 6.2, white, 1);
+
+                let extension = entry.path.extension().and_then(|value| value.to_str())
+                    .unwrap_or("PKG").to_ascii_uppercase();
+                canvas.text(&truncate_ascii(&extension, 4), x + 119.0, y + 17.0, 0.72, white, 5);
+                canvas.text(&truncate_ascii(&entry.name, 20), x + 12.0, y + 164.0, 1.08, white, 22);
+                canvas.text(package_format_label(&entry.path), x + 12.0, y + 188.0, 0.58, accent_light, 24);
             }
         }
-        canvas.rect(28.0, 455.0, 158.0, 36.0, button);
-        canvas.rect(625.0, 410.0, 290.0, 60.0, button);
-        canvas.rect(800.0, 33.0, 120.0, 38.0, button);
 
-        // Keep glyphs together by color so Vulkan clears each text layer in
-        // one batched command rather than issuing a command per glyph pixel.
-        canvas.text("PEANUTS ATMOSPHERE", 38.0, 34.0, 2.2, white, 28);
-        canvas.text("RUST NATIVE LAUNCHER", 40.0, 66.0, 1.25, muted, 30);
-        canvas.text("GAME LIBRARY", 40.0, 116.0, 1.7, white, 24);
-        canvas.text("TITLE DETAILS", 622.0, 116.0, 1.7, white, 24);
-        canvas.text(
-            &format!("FPS: {}", self.target_fps),
-            813.0,
-            46.0,
-            1.8,
-            white,
-            10,
-        );
-        let first = self.visible_start();
-        for (row_index, entry) in self
-            .entries
-            .iter()
-            .skip(first)
-            .take(LAUNCHER_VISIBLE_ENTRIES)
-            .enumerate()
-        {
-            let label = truncate_ascii(&entry.name, 42);
+        // A live system-action dock inspired by the Switch home action rail.
+        canvas.rect(18.0, 402.0, 924.0, 94.0, surface);
+        let dock_labels = ["PLAY", "FOLDER", "KEYS", "CONTENT", "FPS", "DIAG", "REFRESH"];
+        let fps_glyph = if self.target_fps == 60 { "60" } else { "30" };
+        let dock_glyphs = ["A", "F", "K", "C", fps_glyph, "T", "R"];
+        for index in 0..LAUNCHER_DOCK_ACTIONS {
+            let x = 30.0 + index as f32 * 132.0;
+            let selected = self.home_focus == LauncherFocus::SystemDock
+                && self.dock_selected_index == index;
+            if selected {
+                canvas.rect(x - 3.0, 411.0, 126.0, 76.0, accent);
+                canvas.rect(x, 414.0, 120.0, 70.0, accent_light);
+            } else {
+                canvas.rect(x, 414.0, 120.0, 70.0, surface_alt);
+            }
+            let glyph_x = x + if dock_glyphs[index].len() > 1 { 48.0 } else { 54.0 };
+            canvas.rect(x + 44.0, 420.0, 32.0, 27.0, if selected { accent } else { white });
             canvas.text(
-                &format!("{} {}", if first + row_index == self.selected_index { ">" } else { " " }, label),
-                42.0,
-                162.0 + row_index as f32 * 42.0,
-                1.55,
-                white,
-                45,
+                dock_glyphs[index],
+                glyph_x,
+                426.0,
+                if dock_glyphs[index].len() > 1 { 1.05 } else { 1.75 },
+                if selected { white } else { accent },
+                2,
             );
+            canvas.text(dock_labels[index], x + 8.0, 458.0, 0.78, ink, 17);
         }
-        if let Some(entry) = self.entries.get(self.selected_index) {
-            let format = package_format_label(&entry.path);
-            canvas.text("SELECTED TITLE", 624.0, 165.0, 1.45, muted, 24);
-            canvas.text(&truncate_ascii(&entry.name, 25), 624.0, 192.0, 1.45, white, 25);
-            canvas.text(format, 624.0, 230.0, 1.45, white, 22);
-            canvas.text("AUTHENTICATED LOAD", 624.0, 266.0, 1.35, muted, 24);
-            canvas.text("PROD.KEYS REQUIRED", 624.0, 295.0, 1.35, muted, 25);
-            canvas.text("TITLE.KEYS WHEN NEEDED", 624.0, 322.0, 1.2, muted, 26);
-        } else {
-            canvas.text("NO PACKAGE SELECTED", 624.0, 180.0, 1.35, muted, 25);
-            canvas.text("COPY NSP OR XCI FILES", 624.0, 215.0, 1.2, muted, 27);
-            canvas.text("INTO THE GAMES FOLDER", 624.0, 242.0, 1.2, muted, 27);
-        }
-        canvas.text("REFRESH", 48.0, 466.0, 1.55, white, 14);
-        canvas.text(
-            if self.loading { "LOADING..." } else { "LOAD TITLE" },
-            700.0,
-            430.0,
-            1.9,
-            white,
-            20,
-        );
-        canvas.text(
-            &format!("{} TITLES", self.entries.len()),
-            40.0,
-            510.0,
-            1.2,
-            muted,
-            14,
-        );
-        canvas.text(
-            "BACK BUTTON STOPS A RUNNING TITLE",
-            240.0,
-            510.0,
-            1.2,
-            muted,
-            36,
-        );
 
-        let status = truncate_ascii(&self.status, 78);
-        canvas.text(&status, 40.0, 485.0, 1.2, warning, 78);
-        canvas.rect(0.0, 528.0, 960.0, 12.0, panel);
+        // D-pad instructions and current loading state.
         canvas.text(
-            &truncate_ascii(&format!("GAMES: {}", self.games_dir.display()), 76),
-            35.0,
-            530.0,
-            0.8,
+            "LEFT/RIGHT SELECT  UP GAMES  DOWN DOCK  A OPEN",
+            32.0,
+            508.0,
+            0.78,
             muted,
-            76,
+            58,
         );
+        let status = truncate_ascii(&self.status, 45);
+        canvas.text(&status, 650.0, 508.0, 0.72, if self.loading { orange } else { muted }, 45);
+        if self.loading {
+            canvas.rect(32.0, 493.0, 896.0, 2.0, accent_light);
+            canvas.rect(32.0, 493.0, 180.0, 2.0, accent);
+        }
+
         canvas.into_rects()
+    }
+}
+
+#[cfg(all(target_os = "android", feature = "graphics-diagnostics"))]
+fn diagnostic_status_label(status: VulkanGuestColorTargetDiagnosticStatus) -> &'static str {
+    match status {
+        VulkanGuestColorTargetDiagnosticStatus::NotRun => "NOT RUN",
+        VulkanGuestColorTargetDiagnosticStatus::Passed => "PASS",
+        VulkanGuestColorTargetDiagnosticStatus::Failed => "FAIL",
     }
 }
 
@@ -1313,6 +2636,25 @@ fn package_format_label(path: &Path) -> &'static str {
         "XCI GAME CARD"
     } else {
         "NSP PACKAGE"
+    }
+}
+
+#[cfg(target_os = "android")]
+fn launcher_cover_palette(name: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    // Original geometric cover colors derived from the selected filename.
+    // This renderer does not bundle Nintendo or third-party game cover art.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    match hash % 6 {
+        0 => ([0.08, 0.18, 0.32, 1.0], [0.12, 0.64, 0.76, 1.0], [0.92, 0.49, 0.28, 1.0]),
+        1 => ([0.22, 0.12, 0.30, 1.0], [0.72, 0.30, 0.56, 1.0], [0.95, 0.73, 0.38, 1.0]),
+        2 => ([0.08, 0.25, 0.22, 1.0], [0.32, 0.70, 0.48, 1.0], [0.82, 0.84, 0.46, 1.0]),
+        3 => ([0.20, 0.18, 0.36, 1.0], [0.40, 0.48, 0.84, 1.0], [0.90, 0.54, 0.39, 1.0]),
+        4 => ([0.28, 0.16, 0.10, 1.0], [0.84, 0.46, 0.22, 1.0], [0.92, 0.78, 0.45, 1.0]),
+        _ => ([0.09, 0.23, 0.32, 1.0], [0.22, 0.62, 0.82, 1.0], [0.77, 0.85, 0.92, 1.0]),
     }
 }
 
@@ -1482,6 +2824,8 @@ fn launcher_glyph(character: char) -> [u8; 7] {
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
         '>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
         '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
         _ => [0; 7],
@@ -1491,56 +2835,108 @@ fn launcher_glyph(character: char) -> [u8; 7] {
 #[cfg(target_os = "android")]
 fn load_title_from_package_file(
     package_path: &Path,
+    update_paths: &[PathBuf],
+    dlc_paths: &[PathBuf],
     keys_dir: &Path,
 ) -> Result<PeanutsTitleSessionCreateReport, String> {
-    use std::os::fd::IntoRawFd;
-
     let sample = current_guest_memory_sample()
         .ok_or_else(|| String::from("ANDROID MEMORY SAMPLE UNAVAILABLE"))?;
-    let prod_keys = std::fs::read(keys_dir.join("prod.keys"))
+    let mut prod_keys = std::fs::read(keys_dir.join("prod.keys"))
         .map_err(|error| format!("PROD.KEYS READ FAILED: {error}"))?;
     if prod_keys.is_empty() {
         return Err(String::from("PROD.KEYS IS EMPTY"));
     }
-    let title_keys = match std::fs::read(keys_dir.join("title.keys")) {
+    let mut title_keys = match std::fs::read(keys_dir.join("title.keys")) {
         Ok(bytes) if bytes.is_empty() => None,
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("TITLE.KEYS READ FAILED: {error}")),
     };
-    let package = std::fs::File::open(package_path)
-        .map_err(|error| format!("PACKAGE OPEN FAILED: {error}"))?;
-    let owned_fd = package.into_raw_fd();
+
+    // Open every selected file before transferring ownership to the title
+    // session API. If any open fails, all earlier File values are dropped.
+    let base_file = std::fs::File::open(package_path)
+        .map_err(|error| format!("BASE PACKAGE OPEN FAILED: {error}"))?;
+    let mut update_files = Vec::new();
+    update_files.try_reserve_exact(update_paths.len())
+        .map_err(|_| String::from("UPDATE FILE LIST ALLOCATION FAILED"))?;
+    for (index, path) in update_paths.iter().enumerate() {
+        let file = std::fs::File::open(path)
+            .map_err(|error| format!("UPDATE PACKAGE {} OPEN FAILED: {error}", index + 1))?;
+        update_files.push(file);
+    }
+    let mut dlc_files = Vec::new();
+    dlc_files.try_reserve_exact(dlc_paths.len())
+        .map_err(|_| String::from("DLC FILE LIST ALLOCATION FAILED"))?;
+    for (index, path) in dlc_paths.iter().enumerate() {
+        let file = std::fs::File::open(path)
+            .map_err(|error| format!("DLC PACKAGE {} OPEN FAILED: {error}", index + 1))?;
+        dlc_files.push(file);
+    }
 
     let mut report = PeanutsTitleSessionCreateReport::default();
     let mut plan = PeanutsGuestMemoryBudgetReport::default();
-    let (title_keys_pointer, title_keys_length) = title_keys.as_ref().map_or(
-        (std::ptr::null(), 0usize),
-        |bytes| (bytes.as_ptr(), bytes.len()),
+    let status = peanuts_title_session_create_from_package_set_files_with_memory_sample(
+        base_file,
+        update_files,
+        dlc_files,
+        &prod_keys,
+        title_keys.as_deref(),
+        sample,
+        &mut report,
+        Some(&mut plan),
     );
-    let status = unsafe {
-        peanuts_title_session_create_from_package_owned_fd_with_memory_sample(
-            owned_fd,
-            prod_keys.as_ptr(),
-            prod_keys.len(),
-            title_keys_pointer,
-            title_keys_length,
-            sample.total_memory_bytes,
-            sample.available_memory_bytes,
-            sample.memory_threshold_bytes,
-            u32::from(sample.low_memory),
-            u32::from(sample.low_ram_device),
-            &mut report,
-            &mut plan,
-        )
-    };
+
+    // Key text is no longer required after the synchronous authenticated load.
+    prod_keys.fill(0);
+    if let Some(bytes) = title_keys.as_mut() {
+        bytes.fill(0);
+    }
+
     if status != TITLE_SESSION_OK {
+        let detail_len = (report.failure_detail_len as usize)
+            .min(report.failure_detail.len());
+        let detail = String::from_utf8_lossy(&report.failure_detail[..detail_len]);
+        if detail.is_empty() {
+            return Err(format!(
+                "TITLE LOAD FAILED: status {}, guest-memory status {}",
+                status, plan.status,
+            ));
+        }
         return Err(format!(
-            "TITLE LOAD FAILED: status {}, guest-memory status {}",
-            status, plan.status,
+            "TITLE LOAD FAILED: status {}, guest-memory status {}; {}",
+            status, plan.status, detail,
         ));
     }
     Ok(report)
+}
+
+#[cfg(target_os = "android")]
+fn title_execution_failure_detail(report: PeanutsTitleSessionStepReport) -> String {
+    let reason = if report.status != TITLE_SESSION_OK {
+        format!("GUEST EXECUTION API FAILED WITH STATUS {}", report.status)
+    } else {
+        match report.cpu_fault_kind {
+            1 => String::from("GUEST MEMORY ACCESS FAULT"),
+            2 => String::from("MISALIGNED AARCH64 PROGRAM COUNTER"),
+            3 => String::from("AARCH64 PROGRAM COUNTER OVERFLOW"),
+            4 => format!(
+                "UNSUPPORTED AARCH64 INSTRUCTION 0x{:08X}",
+                report.fault_instruction,
+            ),
+            _ if report.disposition == 4 => String::from("GUEST PROCESS FAULTED"),
+            _ => format!(
+                "GUEST PROCESS STOPPED (state {}, disposition {})",
+                report.process_state,
+                report.disposition,
+            ),
+        }
+    };
+    format!(
+        "TITLE STOPPED: {}; thread {}",
+        reason,
+        report.thread_id,
+    )
 }
 
 #[cfg(target_os = "android")]
@@ -1552,31 +2948,120 @@ fn handle_launcher_input_event(
 ) -> InputStatus {
     match input {
         InputEvent::KeyEvent(key) if key.action() == KeyAction::Down => {
-            match u32::from(key.key_code()) {
-                19 => launcher.move_selection(-1),
-                20 => launcher.move_selection(1),
-                21 | 22 => launcher.toggle_fps(),
-                23 | 66 | 96 => launcher.launch_selected(),
+            let key_code = u32::from(key.key_code());
+            if launcher.screen != LauncherScreen::Library {
+                match key_code {
+                    4 => launcher.close_subscreen(),
+                    19 if launcher.screen == LauncherScreen::Browser => launcher.move_browser_selection(-1),
+                    20 if launcher.screen == LauncherScreen::Browser => launcher.move_browser_selection(1),
+                    19 if launcher.screen == LauncherScreen::ContentManager => {
+                        launcher.content_selected_index = launcher.content_selected_index.saturating_sub(1);
+                    }
+                    20 if launcher.screen == LauncherScreen::ContentManager => {
+                        if let Some(base) = launcher.entries.get(launcher.selected_index) {
+                            let len = storage::read_content_packages(&launcher.registry_dir, &base.path).len();
+                            launcher.content_selected_index = launcher.content_selected_index.saturating_add(1).min(len.saturating_sub(1));
+                        }
+                    }
+                    92 if launcher.screen == LauncherScreen::Browser => launcher.scroll_browser_by(-(BROWSER_VISIBLE_ENTRIES as isize)),
+                    93 if launcher.screen == LauncherScreen::Browser => launcher.scroll_browser_by(BROWSER_VISIBLE_ENTRIES as isize),
+                    23 | 66 | 96 if launcher.screen == LauncherScreen::Browser => launcher.choose_browser_entry(launcher.browser_selected_index),
+                    _ => return InputStatus::Unhandled,
+                }
+                return InputStatus::Handled;
+            }
+            #[cfg(feature = "graphics-diagnostics")]
+            if launcher.diagnostics_open {
+                match key_code {
+                    4 => {
+                        launcher.diagnostics_open = false;
+                        launcher.diagnostic_requested = false;
+                        launcher.status = String::from("GRAPHICS DIAGNOSTICS CLOSED");
+                    }
+                    23 | 66 | 96 => {
+                        launcher.diagnostic_requested = true;
+                        launcher.diagnostic_report = None;
+                        launcher.status = String::from("RUNNING ISOLATED RT0 PITCH TEST");
+                    }
+                    _ => return InputStatus::Unhandled,
+                }
+                return InputStatus::Handled;
+            }
+            match key_code {
+                19 => launcher.home_focus = LauncherFocus::GameTiles,
+                20 => launcher.home_focus = LauncherFocus::SystemDock,
+                21 if launcher.home_focus == LauncherFocus::GameTiles => launcher.move_selection(-1),
+                22 if launcher.home_focus == LauncherFocus::GameTiles => launcher.move_selection(1),
+                21 if launcher.home_focus == LauncherFocus::SystemDock => {
+                    launcher.dock_selected_index = launcher.dock_selected_index.saturating_sub(1);
+                }
+                22 if launcher.home_focus == LauncherFocus::SystemDock => {
+                    launcher.dock_selected_index = launcher.dock_selected_index.saturating_add(1)
+                        .min(LAUNCHER_DOCK_ACTIONS - 1);
+                }
+                23 | 66 | 96 if launcher.home_focus == LauncherFocus::GameTiles => {
+                    launcher.launch_selected();
+                }
+                23 | 66 | 96 if launcher.home_focus == LauncherFocus::SystemDock => {
+                    launcher.activate_dock_action();
+                }
                 _ => return InputStatus::Unhandled,
             }
             InputStatus::Handled
         }
         InputEvent::MotionEvent(motion) if motion.source().is_pointer_class() => {
-            if motion.action() != MotionAction::Down || motion.pointer_count() == 0 {
+            if motion.pointer_count() == 0 {
                 return InputStatus::Unhandled;
             }
             let Some(pointer) = motion.pointers().next() else {
                 return InputStatus::Unhandled;
             };
-            if launcher.handle_tap(
-                pointer.x(),
-                pointer.y(),
-                surface_width,
-                surface_height,
-            ) {
-                InputStatus::Handled
-            } else {
-                InputStatus::Unhandled
+            match motion.action() {
+                MotionAction::Down => {
+                    if launcher.begin_browser_touch(
+                        pointer.x(), pointer.y(), surface_width, surface_height,
+                    ) || launcher.begin_home_touch(
+                        pointer.x(), pointer.y(), surface_width, surface_height,
+                    ) {
+                        InputStatus::Handled
+                    } else if launcher.handle_tap(
+                        pointer.x(), pointer.y(), surface_width, surface_height,
+                    ) {
+                        InputStatus::Handled
+                    } else {
+                        InputStatus::Unhandled
+                    }
+                }
+                MotionAction::Move => {
+                    if launcher.move_browser_touch(
+                        pointer.x(), pointer.y(), surface_width, surface_height,
+                    ) || launcher.move_home_touch(
+                        pointer.x(), pointer.y(), surface_width, surface_height,
+                    ) {
+                        InputStatus::Handled
+                    } else {
+                        InputStatus::Unhandled
+                    }
+                }
+                MotionAction::Up | MotionAction::PointerUp => {
+                    if launcher.end_browser_touch(surface_width, surface_height)
+                        || launcher.end_home_touch(surface_width, surface_height)
+                    {
+                        InputStatus::Handled
+                    } else {
+                        InputStatus::Unhandled
+                    }
+                }
+                MotionAction::Cancel => {
+                    let was_browsing = launcher.browser_touch.take().is_some();
+                    let was_on_home = launcher.home_touch.take().is_some();
+                    if was_browsing || was_on_home {
+                        InputStatus::Handled
+                    } else {
+                        InputStatus::Unhandled
+                    }
+                }
+                _ => InputStatus::Unhandled,
             }
         }
         _ => InputStatus::Unhandled,
@@ -1743,7 +3228,9 @@ pub fn android_main(app: AndroidApp) {
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
     let mut frame_pacer = FramePacer::default();
     let mut launcher = LauncherState::new(&app);
+    let mut last_storage_access_check = Instant::now();
     let mut last_memory_policy_update: Option<Instant> = None;
+    let mut pending_title_fault: Option<PeanutsTitleSessionStepReport> = None;
     let memory_policy_interval = Duration::from_secs(5);
 
     while !destroy_requested {
@@ -1822,11 +3309,22 @@ pub fn android_main(app: AndroidApp) {
                                 match gpu.create_or_resize_swapchain(width, height) {
                                     Ok(swapchain) => {
                                         eprintln!(
-                                            "Peanuts Vulkan initialized: {}; swapchain {}x{} with {} images",
+                                            "Peanuts Vulkan initialized: {}; window {}x{}, swapchain {}x{} with {} images; Android surface transform {:?}, selected pre-transform {:?}{}",
                                             gpu.physical_device_name(),
+                                            window.width().max(0),
+                                            window.height().max(0),
                                             swapchain.extent.width,
                                             swapchain.extent.height,
-                                            swapchain.image_count
+                                            swapchain.image_count,
+                                            swapchain.current_transform,
+                                            swapchain.pre_transform,
+                                            if swapchain.current_transform != swapchain.pre_transform {
+                                                " (Android compositor handles display rotation)"
+                                            } else if swapchain.application_pre_rotation_required {
+                                                " (identity transform unavailable; app-side rotation required)"
+                                            } else {
+                                                ""
+                                            }
                                         );
                                     }
                                     Err(error) => {
@@ -1869,10 +3367,14 @@ pub fn android_main(app: AndroidApp) {
                                     graphics_executor,
                                     bringup_batch,
                                     guest_buffer_upload_cache: GuestGpuUploadCache::default(),
+                                    guest_color_target: None,
                                     next_gpu_memory_submission_serial: 1,
                                     pending_gpu_memory_submission_serial: None,
                                     pending_gpu_memory_session_handle: None,
+                                    pending_gpu_memory_resource_ids: Vec::new(),
+                                    pending_gpu_memory_write_resource_ids: Vec::new(),
                                     in_flight_gpu_memory_submission_serial: None,
+                                    guest_texture_resources: Vec::new(),
                                     _gpu: gpu,
                                     _window: window,
                                 });
@@ -1967,6 +3469,45 @@ pub fn android_main(app: AndroidApp) {
                             if frame_pacer.target_fps() != launcher.target_fps {
                                 frame_pacer.set_target_fps(launcher.target_fps);
                             }
+                            #[cfg(feature = "graphics-diagnostics")]
+                            if launcher.diagnostic_requested {
+                                launcher.diagnostic_requested = false;
+                                let readiness = if active_title_session_handle().is_some() {
+                                    Err("STOP THE RUNNING TITLE BEFORE TESTING")
+                                } else if let Some(active) = active_vulkan_window.as_ref() {
+                                    if active.frame_coordinator.has_queued()
+                                        || active.frame_coordinator.has_in_flight()
+                                        || active.pending_gpu_memory_submission_serial.is_some()
+                                        || active.in_flight_gpu_memory_submission_serial.is_some()
+                                    {
+                                        Err("WAIT FOR PRIOR GPU SUBMISSIONS TO RETIRE")
+                                    } else {
+                                        Ok(())
+                                    }
+                                } else {
+                                    Err("VULKAN WINDOW IS NOT READY")
+                                };
+                                match readiness {
+                                    Err(message) => launcher.status = String::from(message),
+                                    Ok(()) => {
+                                        if let Some(active) = active_vulkan_window.as_ref() {
+                                            let report = active._gpu.run_guest_color_target_pitch_diagnostic();
+                                            launcher.status = if report.passed() {
+                                                String::from("RT0 PITCH TEST PASSED")
+                                            } else {
+                                                format!(
+                                                    "RT0 TEST FAILED: {}",
+                                                    report.failure.unwrap_or("CHECK RESULTS")
+                                                )
+                                            };
+                                            if let Some(error) = report.vulkan_error {
+                                                eprintln!("Peanuts RT0 graphics diagnostic Vulkan error: {error:?}");
+                                            }
+                                            launcher.diagnostic_report = Some(report);
+                                        }
+                                    }
+                                }
+                            }
                             status
                         }) {}
                     }
@@ -1991,8 +3532,25 @@ pub fn android_main(app: AndroidApp) {
             }
         });
 
-        if destroy_requested {
-            break;
+        if destroy_requested { break; }
+
+        if last_storage_access_check.elapsed() >= Duration::from_secs(1) {
+            let accessible = storage::shared_storage_root_is_accessible();
+            if accessible != launcher.shared_root_accessible {
+                launcher.shared_root_accessible = accessible;
+                if accessible && launcher.screen == LauncherScreen::Browser {
+                    launcher.browser_dir = storage::shared_storage_root();
+                    launcher.browser_selected_index = 0;
+                    launcher.browser_scroll_offset = 0;
+                    launcher.refresh_browser();
+                }
+                launcher.status = if accessible {
+                    String::from("SHARED ROOT REACHABLE; CHILD DIRECTORIES ARE CHECKED SEPARATELY")
+                } else {
+                    String::from("SHARED ROOT NOT REACHABLE; CHECK ANDROID STORAGE SETTINGS")
+                };
+            }
+            last_storage_access_check = Instant::now();
         }
 
         // Refresh the process-owned guest backing ceiling after memory pressure
@@ -2070,6 +3628,16 @@ pub fn android_main(app: AndroidApp) {
             if active._gpu.swapchain_info().is_some() {
                 let clear = [0.012, 0.020, 0.035, 1.0];
                 if active_title_session_handle().is_none() {
+                    let mut backend = AndroidTitleSessionDrawBackend;
+                    let retire = retire_active_frame(active, &mut backend);
+                    if matches!(
+                        retire,
+                        FrameRetireOutcome::Idle
+                            | FrameRetireOutcome::Completed { .. }
+                            | FrameRetireOutcome::BackendError { .. }
+                    ) {
+                        active.guest_texture_resources.clear();
+                    }
                     let extent = active._gpu.swapchain_info()
                         .map(|info| info.extent)
                         .unwrap_or_default();
@@ -2114,9 +3682,13 @@ pub fn android_main(app: AndroidApp) {
                                 )
                             };
                             if status != TITLE_SESSION_OK {
+                                step.status = status;
+                                pending_title_fault.get_or_insert(step);
                                 eprintln!(
                                     "Peanuts guest execution slice failed for session {session_handle}: {status}"
                                 );
+                            } else if step.process_state == 7 || step.disposition == 4 {
+                                pending_title_fault.get_or_insert(step);
                             }
                         }
                     } else {
@@ -2145,18 +3717,63 @@ pub fn android_main(app: AndroidApp) {
                         } else {
                             match prepare_native_gpu_submission(active, &live_batch) {
                                 Ok(native_bindings) => {
-                                    let result = match active.graphics_executor.as_mut() {
-                                        Some(executor) => Some(
-                                            active._gpu.present_graphics_draws_with_native_buffers_tracked(
-                                                clear, executor, &live_batch, &native_bindings,
-                                            )
-                                        ),
-                                        None if live_batch.draws.is_empty() => {
-                                            Some(active._gpu.present_clear_frame_tracked(clear))
-                                        }
-                                        None => None,
+                                    let session_handle = active.frame_coordinator.queued_session_handle()
+                                        .filter(|handle| *handle != 0)
+                                        .unwrap_or(0);
+                                    let texture_groups_result = {
+                                        let gpu = &active._gpu;
+                                        let texture_resources = &mut active.guest_texture_resources;
+                                        prepare_native_guest_textures(
+                                            gpu,
+                                            texture_resources,
+                                            &live_batch,
+                                            session_handle,
+                                        )
                                     };
-                                    Some(result)
+                                    match texture_groups_result {
+                                        Ok(texture_groups) => {
+                                            let result = match active.graphics_executor.as_mut() {
+                                                Some(executor) => {
+                                                    let tracked = if let Some(target) = active.guest_color_target.as_ref() {
+                                                        active._gpu
+                                                            .present_graphics_draws_with_native_texture_groups_to_guest_color_target_tracked(
+                                                                clear,
+                                                                executor,
+                                                                &live_batch,
+                                                                &native_bindings,
+                                                                &texture_groups,
+                                                                target,
+                                                            )
+                                                    } else {
+                                                        active._gpu
+                                                            .present_graphics_draws_with_native_texture_groups_tracked(
+                                                                clear,
+                                                                executor,
+                                                                &live_batch,
+                                                                &native_bindings,
+                                                                &texture_groups,
+                                                            )
+                                                    };
+                                                    let outcome = tracked.outcome;
+                                                    // The ActiveVulkanWindow owns each image independently;
+                                                    // these leases only prevent callers from dropping a
+                                                    // referenced owner before the recorded frame is settled.
+                                                    drop(tracked.texture_leases);
+                                                    Some(outcome)
+                                                }
+                                                None if live_batch.draws.is_empty() => {
+                                                    Some(active._gpu.present_clear_frame_tracked(clear))
+                                                }
+                                                None => None,
+                                            };
+                                            Some(result)
+                                        }
+                                        Err(error) => {
+                                            eprintln!("Peanuts guest texture preparation rejected the draw batch: {error}");
+                                            active.guest_texture_resources.clear();
+                                            Some(None)
+                                        }
+                                    }
                                 }
                                 Err(error) => {
                                     eprintln!("Peanuts native guest GPU preparation rejected the draw batch: {error}");
@@ -2258,6 +3875,18 @@ pub fn android_main(app: AndroidApp) {
                         }
                     }
                 }
+                }
+            }
+        }
+        if let Some(report) = pending_title_fault {
+            let detail = title_execution_failure_detail(report);
+            match stop_active_title_session(&mut active_vulkan_window) {
+                Ok(()) => {
+                    pending_title_fault = None;
+                    launcher.status = detail;
+                }
+                Err(error) => {
+                    launcher.status = format!("{detail}; {error}");
                 }
             }
         }
