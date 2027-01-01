@@ -60,6 +60,7 @@ pub mod cnmt_patch;
 pub mod cnmt_extended_header;
 pub mod cnmt_digest;
 pub mod cnmt_title_loader;
+pub mod cnmt_content_resolver;
 pub mod nca_section_integrity;
 pub mod nca_main_header;
 pub mod nca_prod_keys;
@@ -213,6 +214,7 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && cnmt_extended_header::abi_self_check()
             && cnmt_digest::abi_self_check()
             && cnmt_title_loader::abi_self_check()
+            && cnmt_content_resolver::abi_self_check()
             && nca_section_integrity::abi_self_check()
             && nca_main_header::abi_self_check()
             && nca_prod_keys::abi_self_check()

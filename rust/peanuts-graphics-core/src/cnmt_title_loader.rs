@@ -68,9 +68,24 @@ impl VerifiedCnmt {
         content_records: Vec<CnmtContentRecordFfi>,
         content_meta_records: Vec<CnmtContentMetaRecordFfi>,
     ) -> Self {
-        Self {
-            extended_metadata: CnmtExtendedMetadataSummaryFfi::default(),
+        Self::from_parts_for_tests_with_extended_metadata(
             summary,
+            CnmtExtendedMetadataSummaryFfi::default(),
+            content_records,
+            content_meta_records,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_tests_with_extended_metadata(
+        summary: CnmtSummaryFfi,
+        extended_metadata: CnmtExtendedMetadataSummaryFfi,
+        content_records: Vec<CnmtContentRecordFfi>,
+        content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+    ) -> Self {
+        Self {
+            summary,
+            extended_metadata,
             content_records,
             content_meta_records,
         }
