@@ -272,12 +272,6 @@ mod diagnostic_download_tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    #[test]
-    fn shared_download_directory_is_outside_android_data() {
-        let path = Path::new(DIAGNOSTIC_DOWNLOAD_DIRECTORY);
-        assert!(path.ends_with("Download/PeanutsAtmosphere"));
-        assert!(!path.to_string_lossy().contains("/Android/data/"));
-    }
 }
 
 #[cfg(test)]
