@@ -11,6 +11,8 @@ use crate::maxwell_render_state::{
 use ash::vk;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub const MAX_GUEST_COLOR_TARGET_BYTES: u64 = 64 * 1024 * 1024;
+
 pub enum MaxwellColorTargetError {
     InvalidTargetIndex,
     MissingRegister(&'static str),
@@ -25,6 +27,7 @@ pub enum MaxwellColorTargetError {
     InvalidLayerOffsetRegister,
     UnsupportedRenderTargetShape,
     RenderTargetSizeOverflow,
+    RenderTargetTooLarge,
     DisabledTarget,
     UnsupportedFormat(u8),
     UnsupportedMemoryLayout(u32),
@@ -117,6 +120,9 @@ impl MaxwellColorTargetDescriptor {
         if self.width == 0 || self.height == 0 || self.format.bytes_per_pixel == 0 {
             return Err(MaxwellColorTargetError::InvalidDimensions);
         }
+        if self.gpu_address % 256 != 0 {
+            return Err(MaxwellColorTargetError::InvalidAddress);
+        }
         if self.width % 64 != 0 {
             return Err(MaxwellColorTargetError::InvalidPitchStride);
         }
@@ -134,9 +140,13 @@ impl MaxwellColorTargetDescriptor {
     /// Complete guest byte span for the PITCH surface, including its row padding.
     pub fn pitch_writeback_byte_len(self) -> Result<u64, MaxwellColorTargetError> {
         let pitch = self.pitch_bytes_per_row()?;
-        u64::from(pitch)
+        let byte_len = u64::from(pitch)
             .checked_mul(u64::from(self.height))
-            .ok_or(MaxwellColorTargetError::RenderTargetSizeOverflow)
+            .ok_or(MaxwellColorTargetError::RenderTargetSizeOverflow)?;
+        if byte_len > MAX_GUEST_COLOR_TARGET_BYTES {
+            return Err(MaxwellColorTargetError::RenderTargetTooLarge);
+        }
+        Ok(byte_len)
     }
 }
 
@@ -442,6 +452,31 @@ mod tests {
         assert_eq!(
             decode_color_target(&snapshot, 0),
             Err(MaxwellColorTargetError::InvalidLayerOffsetRegister),
+        );
+    }
+
+    #[test]
+    fn rejects_pitch_target_address_and_byte_budget_violations() {
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].format = value(0x47);
+        snapshot.color_targets[0].width = value(5120);
+        snapshot.color_targets[0].memory_layout = value(1 << 12);
+        snapshot.color_targets[0].address_lower = value(0x2001);
+        let unaligned = decode_color_target(&snapshot, 0).expect("descriptor itself decodes");
+        assert_eq!(
+            unaligned.pitch_bytes_per_row(),
+            Err(MaxwellColorTargetError::InvalidAddress),
+        );
+
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].format = value(0x47);
+        snapshot.color_targets[0].width = value(16_384);
+        snapshot.color_targets[0].height = value(4096);
+        snapshot.color_targets[0].memory_layout = value(1 << 12);
+        let oversized = decode_color_target(&snapshot, 0).expect("large descriptor decodes");
+        assert_eq!(
+            oversized.pitch_writeback_byte_len(),
+            Err(MaxwellColorTargetError::RenderTargetTooLarge),
         );
     }
 
