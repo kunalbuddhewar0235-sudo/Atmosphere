@@ -7,8 +7,12 @@
 //! program NCA's decrypted main-header program ID.
 
 use crate::{
+    guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools},
     nca_fs_header::NcaVerifiedDataSource,
-    npdm::{authenticate_retail_npdm, AuthenticatedNpdmMetadata, NpdmError},
+    npdm::{
+        authenticate_retail_npdm, authenticate_retail_npdm_with_memory_pools,
+        AuthenticatedNpdmMetadata, NpdmError,
+    },
     package::{
         pfs0::{Pfs0Archive, Pfs0Error},
         ReadAt, SourceReadError,
@@ -21,6 +25,7 @@ pub const MAXIMUM_NPDM_ENTRY_SIZE: u64 = 0x8000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NpdmTitleLoadError {
     Pfs0(Pfs0Error),
+    MemoryPool(GuestMemoryPoolError),
     EntryTooLarge,
     AllocationFailure,
     SourceChanged,
@@ -35,10 +40,17 @@ impl From<Pfs0Error> for NpdmTitleLoadError {
     }
 }
 
+impl From<GuestMemoryPoolError> for NpdmTitleLoadError {
+    fn from(value: GuestMemoryPoolError) -> Self {
+        Self::MemoryPool(value)
+    }
+}
+
 fn authenticate_npdm_entry_with<'a>(
     archive: &Pfs0Archive<'a>,
     entry_name: &str,
     expected_program_id: u64,
+    memory_pools: Option<&GuestMemoryPools>,
     authenticate: impl FnOnce(&[u8]) -> Result<AuthenticatedNpdmMetadata, NpdmError>,
 ) -> Result<AuthenticatedNpdmMetadata, NpdmTitleLoadError> {
     let entry = archive.entry_source(entry_name)?;
@@ -52,6 +64,11 @@ fn authenticate_npdm_entry_with<'a>(
     }
     let allocation_size =
         usize::try_from(entry_size).map_err(|_| NpdmTitleLoadError::EntryTooLarge)?;
+    // Reserve the exact transient NPDM entry bytes before allocating the input
+    // snapshot. The lease also covers the buffer while authentication runs.
+    let _entry_reservation = memory_pools
+        .map(|pools| pools.reserve_system_temporary(entry_size))
+        .transpose()?;
 
     let mut image = Vec::new();
     image
@@ -102,7 +119,34 @@ pub fn load_authenticated_npdm_from_verified_exefs(
         &archive,
         entry_name,
         expected_program_id,
+        None,
         authenticate_retail_npdm,
+    )?;
+    if !verified_exefs.is_stable() {
+        return Err(NpdmTitleLoadError::SourceChanged);
+    }
+    Ok(authenticated)
+}
+
+/// Pool-accounted main.npdm loader for the authenticated title path.
+/// The ExeFS index, raw NPDM bytes, parser workspace and retained policy are
+/// charged to the System pool at their respective lifetimes.
+pub fn load_authenticated_npdm_from_verified_exefs_with_memory_pools(
+    verified_exefs: &NcaVerifiedDataSource<'_>,
+    expected_program_id: u64,
+    entry_name: &str,
+    memory_pools: &GuestMemoryPools,
+) -> Result<AuthenticatedNpdmMetadata, NpdmTitleLoadError> {
+    if !verified_exefs.is_stable() {
+        return Err(NpdmTitleLoadError::SourceChanged);
+    }
+    let archive = Pfs0Archive::parse_with_memory_pools(verified_exefs, memory_pools)?;
+    let authenticated = authenticate_npdm_entry_with(
+        &archive,
+        entry_name,
+        expected_program_id,
+        Some(memory_pools),
+        |bytes| authenticate_retail_npdm_with_memory_pools(bytes, memory_pools),
     )?;
     if !verified_exefs.is_stable() {
         return Err(NpdmTitleLoadError::SourceChanged);
@@ -156,6 +200,7 @@ mod tests {
             &archive,
             DEFAULT_NPDM_ENTRY_NAME,
             0x0100_0000_0000_1234,
+            None,
             |bytes| authenticate_npdm_with_trust_modulus_for_tests(bytes, &modulus, 0),
         )
         .unwrap();
