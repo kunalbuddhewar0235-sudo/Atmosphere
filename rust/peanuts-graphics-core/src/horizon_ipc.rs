@@ -14531,6 +14531,69 @@ mod fsp_ipc_tests {
         assert_eq!(result, RESULT_SUCCESS);
         assert_eq!(read_u64(&body, 0), Some(4));
         assert_eq!(read_memory(&process, 0x10_100, 4), b"bcde");
+
+        // Open and enumerate a directory through a second FSP object. The
+        // cursor advances only after the guest output buffer is written.
+        write_memory(&mut process, 0x10_200, b"romfs\\0");
+        let mut open_directory_request = empty_request();
+        open_directory_request.pointer_count = 1;
+        open_directory_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            address: 0x10_200,
+            index: 0,
+            size: 6,
+        };
+        ipc.dispatch_fsp_cmif(
+            &mut process,
+            filesystem_index,
+            filesystem_session,
+            IpcServiceKind::FspFileSystem,
+            false,
+            0,
+            &open_directory_request,
+            9,
+            &3u32.to_le_bytes(),
+            &mut body,
+            &mut body_len,
+            &mut domain_ids,
+            &mut domain_count,
+            &mut output_handle,
+            &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        let directory_handle = output_handle.unwrap().0;
+        let directory_index = ipc.session_index_for_handle(&process, directory_handle).unwrap();
+        let directory_session = ipc.sessions[directory_index].unwrap();
+        let mut directory_read_request = empty_request();
+        directory_read_request.receive_count = 1;
+        directory_read_request.receive_buffers[0] = GuestIpcMappedBuffer {
+            address: 0x10_400,
+            size: HORIZON_DIRECTORY_ENTRY_SIZE as u64,
+        };
+        for expected_count in [1u64, 0u64] {
+            ipc.dispatch_fsp_cmif(
+                &mut process,
+                directory_index,
+                directory_session,
+                IpcServiceKind::FspDirectory,
+                false,
+                0,
+                &directory_read_request,
+                0,
+                &[],
+                &mut body,
+                &mut body_len,
+                &mut domain_ids,
+                &mut domain_count,
+                &mut output_handle,
+                &mut result,
+            ).unwrap();
+            assert_eq!(result, RESULT_SUCCESS);
+            assert_eq!(read_u64(&body, 0), Some(expected_count));
+        }
+        let directory_bytes = read_memory(&process, 0x10_400, HORIZON_DIRECTORY_ENTRY_SIZE);
+        assert_eq!(&directory_bytes[..8], b"data.bin");
+        assert_eq!(directory_bytes[0x304], 1);
+        assert_eq!(read_u64(&directory_bytes, 0x308), Some(6));
     }
 
     #[test]
