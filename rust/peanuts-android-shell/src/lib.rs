@@ -685,21 +685,27 @@ fn cancel_prepared_native_gpu_submission(
 
 #[cfg(target_os = "android")]
 fn prepare_guest_color_target_for_batch(
-    active: &mut ActiveVulkanWindow,
+    gpu: &VulkanAndroidDevice,
+    guest_color_target: &mut Option<VulkanGuestColorTarget>,
+    pending_serial: &mut Option<u64>,
+    pending_session: &mut Option<u64>,
+    pending_resource_ids: &mut Vec<u64>,
+    pending_write_resource_ids: &mut Vec<u64>,
+    next_serial: &mut u64,
     batch: &StagedGraphicsDrawBatch,
     manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
 ) -> Result<Option<GpuAllocationIdentity>, String> {
     if batch.draws.is_empty() {
-        if active.guest_color_target.is_some() {
+        if guest_color_target.is_some() {
             cancel_prepared_native_gpu_submission(
-                &mut active.pending_gpu_memory_submission_serial,
-                &mut active.pending_gpu_memory_session_handle,
-                &mut active.pending_gpu_memory_resource_ids,
-                &mut active.pending_gpu_memory_write_resource_ids,
-                &mut active.next_gpu_memory_submission_serial,
+                &mut pending_serial,
+                &mut pending_session,
+                &mut pending_resource_ids,
+                &mut pending_write_resource_ids,
+                &mut next_serial,
                 manager,
             )?;
-            active.guest_color_target = None;
+            guest_color_target = None;
         }
         return Ok(None);
     }
@@ -729,16 +735,16 @@ fn prepare_guest_color_target_for_batch(
     }
 
     let Some(descriptor) = selected else {
-        if active.guest_color_target.is_some() {
+        if guest_color_target.is_some() {
             cancel_prepared_native_gpu_submission(
-                &mut active.pending_gpu_memory_submission_serial,
-                &mut active.pending_gpu_memory_session_handle,
-                &mut active.pending_gpu_memory_resource_ids,
-                &mut active.pending_gpu_memory_write_resource_ids,
-                &mut active.next_gpu_memory_submission_serial,
+                &mut pending_serial,
+                &mut pending_session,
+                &mut pending_resource_ids,
+                &mut pending_write_resource_ids,
+                &mut next_serial,
                 manager,
             )?;
-            active.guest_color_target = None;
+            guest_color_target = None;
         }
         return Ok(None);
     };
@@ -758,7 +764,7 @@ fn prepare_guest_color_target_for_batch(
         return Err("B197 target guest range exceeds its exact writable allocation".to_owned());
     }
 
-    let already_bound = active.guest_color_target.as_ref().is_some_and(|target| {
+    let already_bound = guest_color_target.as_ref().is_some_and(|target| {
         target.descriptor() == descriptor
             && target.allocation() == resolved.allocation
             && target.allocation_offset() == resolved.allocation_offset
@@ -766,11 +772,11 @@ fn prepare_guest_color_target_for_batch(
     });
     if !already_bound {
         cancel_prepared_native_gpu_submission(
-                &mut active.pending_gpu_memory_submission_serial,
-                &mut active.pending_gpu_memory_session_handle,
-                &mut active.pending_gpu_memory_resource_ids,
-                &mut active.pending_gpu_memory_write_resource_ids,
-                &mut active.next_gpu_memory_submission_serial,
+                &mut pending_serial,
+                &mut pending_session,
+                &mut pending_resource_ids,
+                &mut pending_write_resource_ids,
+                &mut next_serial,
                 manager,
             )?;
         let target = active._gpu.create_guest_color_target(manager, descriptor)
@@ -781,7 +787,7 @@ fn prepare_guest_color_target_for_batch(
         {
             return Err("created guest color target did not retain the resolved allocation range".to_owned());
         }
-        active.guest_color_target = Some(target);
+        guest_color_target = Some(target);
     }
     Ok(Some(resolved.allocation))
 }
@@ -801,15 +807,15 @@ fn prepare_native_gpu_submission(
     // coordinator replaces stale queued batches when the active session changes;
     // cancel the corresponding prepared Vulkan-memory submission before pinning
     // the replacement batch, otherwise the new buffers would not be fenced.
-    if active.pending_gpu_memory_submission_serial.is_some()
-        && active.pending_gpu_memory_session_handle != Some(session_handle)
+    if pending_serial.is_some()
+        && pending_session != Some(session_handle)
     {
         cancel_prepared_native_gpu_submission(
-                &mut active.pending_gpu_memory_submission_serial,
-                &mut active.pending_gpu_memory_session_handle,
-                &mut active.pending_gpu_memory_resource_ids,
-                &mut active.pending_gpu_memory_write_resource_ids,
-                &mut active.next_gpu_memory_submission_serial,
+                &mut pending_serial,
+                &mut pending_session,
+                &mut pending_resource_ids,
+                &mut pending_write_resource_ids,
+                &mut next_serial,
                 manager,
             )?;
     }
@@ -826,7 +832,15 @@ fn prepare_native_gpu_submission(
         return Err("production guest draw rejected: no native vertex/index buffers were resolved".to_owned());
     }
     let guest_target_allocation = prepare_guest_color_target_for_batch(
-        active, batch, manager,
+        &active._gpu,
+        &mut active.guest_color_target,
+        &mut active.pending_gpu_memory_submission_serial,
+        &mut active.pending_gpu_memory_session_handle,
+        &mut active.pending_gpu_memory_resource_ids,
+        &mut active.pending_gpu_memory_write_resource_ids,
+        &mut active.next_gpu_memory_submission_serial,
+        batch,
+        manager,
     )?;
     if let Some(target) = guest_target_allocation {
         if bindings.iter().any(|binding| binding.allocation.resource_id == target.resource_id) {
@@ -861,22 +875,22 @@ fn prepare_native_gpu_submission(
         .map_err(|_| "pending GPU write-set metadata allocation failed".to_owned())?;
     pending_write_resource_ids.extend_from_slice(&gpu_write_resource_ids);
 
-    let pending_matches = active.pending_gpu_memory_submission_serial.is_some()
-        && active.pending_gpu_memory_session_handle == Some(session_handle)
-        && active.pending_gpu_memory_resource_ids == resource_ids
-        && active.pending_gpu_memory_write_resource_ids == gpu_write_resource_ids;
-    if active.pending_gpu_memory_submission_serial.is_some() && !pending_matches {
+    let pending_matches = pending_serial.is_some()
+        && pending_session == Some(session_handle)
+        && pending_resource_ids == resource_ids
+        && pending_write_resource_ids == gpu_write_resource_ids;
+    if pending_serial.is_some() && !pending_matches {
         cancel_prepared_native_gpu_submission(
-                &mut active.pending_gpu_memory_submission_serial,
-                &mut active.pending_gpu_memory_session_handle,
-                &mut active.pending_gpu_memory_resource_ids,
-                &mut active.pending_gpu_memory_write_resource_ids,
-                &mut active.next_gpu_memory_submission_serial,
+                &mut pending_serial,
+                &mut pending_session,
+                &mut pending_resource_ids,
+                &mut pending_write_resource_ids,
+                &mut next_serial,
                 manager,
             )?;
     }
-    if active.pending_gpu_memory_submission_serial.is_none() {
-        let serial = active.next_gpu_memory_submission_serial;
+    if pending_serial.is_none() {
+        let serial = next_serial;
         if serial == 0 {
             return Err("native GPU submission serial space exhausted".to_owned());
         }
@@ -891,10 +905,10 @@ fn prepare_native_gpu_submission(
         };
         manager.prepare_submission(&submission, &gpu_write_resource_ids)
             .map_err(|error| format!("native GPU resource pin/flush preparation failed: {error:?}"))?;
-        active.pending_gpu_memory_submission_serial = Some(serial);
-        active.pending_gpu_memory_session_handle = Some(session_handle);
-        active.pending_gpu_memory_resource_ids = pending_resource_ids;
-        active.pending_gpu_memory_write_resource_ids = pending_write_resource_ids;
+        pending_serial = Some(serial);
+        pending_session = Some(session_handle);
+        pending_resource_ids = pending_resource_ids;
+        pending_write_resource_ids = pending_write_resource_ids;
     }
     Ok(bindings)
 }
@@ -1146,37 +1160,37 @@ fn settle_native_gpu_submission(
     if !submitted && retry_unsubmitted {
         return;
     }
-    let pending_session_handle = active.pending_gpu_memory_session_handle;
-    let Some(serial) = active.pending_gpu_memory_submission_serial.take() else {
-        active.pending_gpu_memory_session_handle = None;
-        active.pending_gpu_memory_resource_ids.clear();
-        active.pending_gpu_memory_write_resource_ids.clear();
+    let pending_session_handle = pending_session;
+    let Some(serial) = pending_serial.take() else {
+        pending_session = None;
+        pending_resource_ids.clear();
+        pending_write_resource_ids.clear();
         return;
     };
     let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
         eprintln!("Native GPU manager disappeared with a prepared submission {serial}");
         if submitted {
-            active.pending_gpu_memory_session_handle = None;
-            active.pending_gpu_memory_resource_ids.clear();
-            active.pending_gpu_memory_write_resource_ids.clear();
+            pending_session = None;
+            pending_resource_ids.clear();
+            pending_write_resource_ids.clear();
             active.in_flight_gpu_memory_submission_serial = Some(serial);
         } else {
             // This serial was prepared but never submitted. Keep it in the
             // pending slot so reconciliation/teardown retries cancellation;
             // it must never be mistaken for committed in-flight GPU work.
-            active.pending_gpu_memory_submission_serial = Some(serial);
-            active.pending_gpu_memory_session_handle = pending_session_handle;
+            pending_serial = Some(serial);
+            pending_session = pending_session_handle;
         }
         return;
     };
     if submitted {
-        active.pending_gpu_memory_session_handle = None;
-        active.pending_gpu_memory_resource_ids.clear();
-        active.pending_gpu_memory_write_resource_ids.clear();
+        pending_session = None;
+        pending_resource_ids.clear();
+        pending_write_resource_ids.clear();
         match manager.commit_submission(serial) {
             Ok(()) => {
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
-                active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
+                next_serial = serial.checked_add(1).unwrap_or(0);
             }
             Err(error) => {
                 eprintln!("Native GPU submission {serial} commit failed after queue acceptance: {error:?}");
@@ -1186,15 +1200,15 @@ fn settle_native_gpu_submission(
     } else {
         match manager.cancel_submission(serial) {
             Ok(_) => {
-                active.pending_gpu_memory_session_handle = None;
-                active.pending_gpu_memory_resource_ids.clear();
-                active.pending_gpu_memory_write_resource_ids.clear();
-                active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
+                pending_session = None;
+                pending_resource_ids.clear();
+                pending_write_resource_ids.clear();
+                next_serial = serial.checked_add(1).unwrap_or(0);
             }
             Err(error) => {
                 eprintln!("Unsubmitted native GPU submission {serial} cancellation failed: {error:?}");
-                active.pending_gpu_memory_submission_serial = Some(serial);
-                active.pending_gpu_memory_session_handle = pending_session_handle;
+                pending_serial = Some(serial);
+                pending_session = pending_session_handle;
             }
         }
     }
@@ -1205,16 +1219,16 @@ fn reconcile_guest_gpu_cache_session(
     active: &mut ActiveVulkanWindow,
     current_session: Option<u64>,
 ) {
-    if active.pending_gpu_memory_submission_serial.is_some()
-        && active.pending_gpu_memory_session_handle != current_session
+    if pending_serial.is_some()
+        && pending_session != current_session
     {
         if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
             if let Err(error) = cancel_prepared_native_gpu_submission(
-                &mut active.pending_gpu_memory_submission_serial,
-                &mut active.pending_gpu_memory_session_handle,
-                &mut active.pending_gpu_memory_resource_ids,
-                &mut active.pending_gpu_memory_write_resource_ids,
-                &mut active.next_gpu_memory_submission_serial,
+                &mut pending_serial,
+                &mut pending_session,
+                &mut pending_resource_ids,
+                &mut pending_write_resource_ids,
+                &mut next_serial,
                 manager,
             ) {
                 eprintln!("Stale queued native GPU submission remains pinned: {error}");
@@ -1350,24 +1364,24 @@ fn finish_active_frame(
     };
     if frame_completion_proven || device_idle_proven {
         active.guest_texture_resources.clear();
-        active.guest_color_target.take();
+        guest_color_target.take();
     } else {
         let unsafe_to_drop = core::mem::take(&mut active.guest_texture_resources);
         core::mem::forget(unsafe_to_drop);
-        if let Some(unsafe_target) = active.guest_color_target.take() {
+        if let Some(unsafe_target) = guest_color_target.take() {
             core::mem::forget(unsafe_target);
         }
     }
 
-    if let Some(serial) = active.pending_gpu_memory_submission_serial {
+    if let Some(serial) = pending_serial {
         if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
             match manager.cancel_submission(serial) {
                 Ok(_) => {
-                    active.pending_gpu_memory_submission_serial = None;
-                    active.pending_gpu_memory_session_handle = None;
-                    active.pending_gpu_memory_resource_ids.clear();
-                    active.pending_gpu_memory_write_resource_ids.clear();
-                    active.next_gpu_memory_submission_serial =
+                    pending_serial = None;
+                    pending_session = None;
+                    pending_resource_ids.clear();
+                    pending_write_resource_ids.clear();
+                    next_serial =
                         serial.checked_add(1).unwrap_or(0);
                 }
                 Err(error) => {
@@ -2091,7 +2105,7 @@ fn stop_active_title_session(
         log_retire_outcome(outcome);
         if active.frame_coordinator.has_queued()
             || active.frame_coordinator.has_in_flight()
-            || active.pending_gpu_memory_submission_serial.is_some()
+            || pending_serial.is_some()
             || active.in_flight_gpu_memory_submission_serial.is_some()
         {
             return Err(String::from(
@@ -2614,7 +2628,7 @@ pub fn android_main(app: AndroidApp) {
                     let guest_cpu_may_advance = !active.frame_coordinator.has_in_flight()
                         && !active.frame_coordinator.has_queued()
                         && active.in_flight_gpu_memory_submission_serial.is_none()
-                        && active.pending_gpu_memory_submission_serial.is_none();
+                        && pending_serial.is_none();
                     if guest_cpu_may_advance {
                         if let Some(session_handle) = active_title_session_handle() {
                             let mut step = PeanutsTitleSessionStepReport::default();
@@ -2674,7 +2688,7 @@ pub fn android_main(app: AndroidApp) {
                                         Ok(texture_groups) => {
                                             let result = match active.graphics_executor.as_mut() {
                                                 Some(executor) => {
-                                                    let tracked = if let Some(target) = active.guest_color_target.as_ref() {
+                                                    let tracked = if let Some(target) = guest_color_target.as_ref() {
                                                         active._gpu
                                                             .present_graphics_draws_with_native_texture_groups_to_guest_color_target_tracked(
                                                                 clear,
