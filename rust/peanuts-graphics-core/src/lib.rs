@@ -75,6 +75,8 @@ pub mod nso_loader;
 pub mod nso_title_loader;
 pub mod nso_mod0;
 pub mod mod0;
+mod fallible_shared;
+pub mod guest_memory_pools;
 pub mod guest_memory;
 pub mod guest_memory_budget;
 pub mod guest_gpu_memory_map;
@@ -148,6 +150,7 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && memory::abi_self_check()
             && diagnostic_input::abi_self_check()
             && guest_memory::thread_local_abi_self_check()
+        && guest_memory_pools::abi_self_check()
             && guest_memory_budget::abi_self_check()
             && guest_gpu_memory_map::abi_self_check()
             && nvdrv::abi_self_check()
