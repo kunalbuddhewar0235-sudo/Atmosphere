@@ -69,7 +69,8 @@ use crate::metadata_nca_loader::{
 };
 use crate::nca_filesystem::{
     read_authenticated_nca_romfs_file,
-    with_authenticated_nca_filesystem, with_authenticated_nca_filesystem_with_title_keys,
+    with_authenticated_nca_filesystem_auto,
+    with_authenticated_nca_filesystem_auto_with_title_keys,
     NcaFilesystemOpenError,
 };
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
@@ -312,14 +313,14 @@ fn validate_pfs0_catalog(
             let matched = catalog.verify_nca_content_hash_default(package, &record.content_id)
                 .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
             let actual_content_type = match title_keys_contents {
-                Some(title_keys) => with_authenticated_nca_filesystem_with_title_keys(
+                Some(title_keys) => with_authenticated_nca_filesystem_auto_with_title_keys(
                     &matched,
                     prod_keys_contents,
                     title_keys,
                     filesystem_index,
                     |_verified_data, metadata, _filesystem| metadata.content_type,
                 ),
-                None => with_authenticated_nca_filesystem(
+                None => with_authenticated_nca_filesystem_auto(
                     &matched,
                     prod_keys_contents,
                     filesystem_index,
