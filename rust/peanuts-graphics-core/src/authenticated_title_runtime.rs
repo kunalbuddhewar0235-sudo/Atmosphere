@@ -1351,6 +1351,24 @@ impl AuthenticatedTitleRuntime {
         Ok(())
     }
 
+    /// Reattach the package-authenticated base/update RomFS backend after an
+    /// explicit unmount. This never accepts caller-provided content IDs or keys.
+    pub fn mount_authenticated_title_filesystem(
+        &mut self,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        let backend = self.authenticated_fsp_backend.clone()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+        self.coordinator.mount_read_only_fsp_filesystem(&self.token, backend)?;
+        Ok(())
+    }
+
+    pub fn authenticated_title_filesystem_available(&self) -> bool {
+        self.authenticated_fsp_backend.is_some() && !self.released
+    }
+
     pub fn unmount_read_only_fsp_filesystem(
         &mut self,
     ) -> Result<(), AuthenticatedTitleRuntimeError> {
@@ -2877,6 +2895,10 @@ impl AuthenticatedTitleRuntime {
         }
         self.coordinator.release_process(&mut self.token)?;
         self.guest_graphics_shader_cache.clear();
+        self.authenticated_fsp_backend = None;
+        self.retained_base_package = None;
+        self.retained_update_packages.clear();
+        self.retained_add_on_packages.clear();
         self.released = true;
         Ok(())
     }
