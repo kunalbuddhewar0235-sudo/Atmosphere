@@ -3122,6 +3122,19 @@ mod android {
                         }
                         let src = target.extent();
                         let dst = swapchain_extent;
+                        let destination_rect =
+                            crate::maxwell_vulkan_graphics_pipeline::select_16_9_viewport(dst)
+                                .map(|(_, scissor)| scissor)
+                                .unwrap_or(vk::Rect2D {
+                                    offset: vk::Offset2D { x: 0, y: 0 },
+                                    extent: dst,
+                                });
+                        let destination_left = destination_rect.offset.x;
+                        let destination_top = destination_rect.offset.y;
+                        let destination_right = destination_left
+                            .saturating_add(destination_rect.extent.width as i32);
+                        let destination_bottom = destination_top
+                            .saturating_add(destination_rect.extent.height as i32);
                         let blit = [vk::ImageBlit::default()
                             .src_subresource(vk::ImageSubresourceLayers {
                                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -3144,10 +3157,14 @@ mod android {
                                 layer_count: 1,
                             })
                             .dst_offsets([
-                                vk::Offset3D { x: 0, y: 0, z: 0 },
                                 vk::Offset3D {
-                                    x: dst.width as i32,
-                                    y: dst.height as i32,
+                                    x: destination_left,
+                                    y: destination_top,
+                                    z: 0,
+                                },
+                                vk::Offset3D {
+                                    x: destination_right,
+                                    y: destination_bottom,
                                     z: 1,
                                 },
                             ])];
