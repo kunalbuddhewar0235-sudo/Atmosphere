@@ -300,7 +300,7 @@ mod tests {
         let snapshot = MaxwellRenderStateSnapshot::default();
         let state = decode_guest_blend_attachment(&snapshot).expect("disabled by default");
         assert!(!state.enabled);
-        assert_eq!(state.to_vulkan().blend_enable, false);
+        assert_eq!(state.to_vulkan().blend_enable, 0);
     }
 
     #[test]
@@ -314,7 +314,7 @@ mod tests {
         assert_eq!(state.source_alpha, vk::BlendFactor::ONE);
         assert_eq!(state.destination_alpha, vk::BlendFactor::ZERO);
         assert_eq!(state.alpha_operation, vk::BlendOp::ADD);
-        assert!(state.to_vulkan().blend_enable);
+        assert_eq!(state.to_vulkan().blend_enable, 1);
     }
 
     #[test]
