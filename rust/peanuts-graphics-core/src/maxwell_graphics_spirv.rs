@@ -1131,6 +1131,7 @@ pub enum DualSourceOutputRemapError {
     MultipleSecondaryOutputs,
     AlreadyIndexedOutput,
     UnsupportedOutputLocation(u32),
+    TooManyInterfaceVariables,
     AllocationFailure,
 }
 
@@ -1148,18 +1149,22 @@ pub fn remap_dual_source_fragment_output(
         .validate()
         .map_err(|_| DualSourceOutputRemapError::InvalidSpirv)?;
     let words = module.words();
+    // A GM20B fragment interface is bounded by eight color targets plus
+    // built-ins. Bound temporary metadata independently from SPIR-V module
+    // length so malformed modules cannot induce large host allocations.
+    const MAX_OUTPUT_VARIABLES: usize = 16;
+    const MAX_INTERFACE_DECORATIONS: usize = 128;
     let mut output_ids = Vec::new();
     let mut location_decorations = Vec::<(u32, u32, usize)>::new();
     let mut index_targets = Vec::<u32>::new();
-    let metadata_capacity = words.len() / 4 + 1;
     output_ids
-        .try_reserve_exact(metadata_capacity)
+        .try_reserve_exact(MAX_OUTPUT_VARIABLES)
         .map_err(|_| DualSourceOutputRemapError::AllocationFailure)?;
     location_decorations
-        .try_reserve_exact(metadata_capacity)
+        .try_reserve_exact(MAX_INTERFACE_DECORATIONS)
         .map_err(|_| DualSourceOutputRemapError::AllocationFailure)?;
     index_targets
-        .try_reserve_exact(metadata_capacity)
+        .try_reserve_exact(MAX_OUTPUT_VARIABLES)
         .map_err(|_| DualSourceOutputRemapError::AllocationFailure)?;
 
     let mut cursor = 5usize;
@@ -1180,14 +1185,23 @@ pub fn remap_dual_source_fragment_output(
         if opcode == OP_VARIABLE && word_count >= 4 {
             // OpVariable operands: result type, result ID, storage class.
             if words[cursor + 3] == STORAGE_CLASS_OUTPUT {
+                if output_ids.len() >= MAX_OUTPUT_VARIABLES {
+                    return Err(DualSourceOutputRemapError::TooManyInterfaceVariables);
+                }
                 output_ids.push(words[cursor + 2]);
             }
         } else if opcode == OP_DECORATE && word_count >= 4 {
             let target = words[cursor + 1];
             let decoration = words[cursor + 2];
             if decoration == DECORATION_LOCATION {
+                if location_decorations.len() >= MAX_INTERFACE_DECORATIONS {
+                    return Err(DualSourceOutputRemapError::TooManyInterfaceVariables);
+                }
                 location_decorations.push((target, words[cursor + 3], cursor));
             } else if decoration == DECORATION_INDEX {
+                if index_targets.len() >= MAX_OUTPUT_VARIABLES {
+                    return Err(DualSourceOutputRemapError::TooManyInterfaceVariables);
+                }
                 index_targets.push(target);
             }
         }
@@ -1399,6 +1413,7 @@ mod tests {
         let remapped = remap_dual_source_fragment_output(&module)
             .expect("dual-source fragment output remap");
         assert_eq!(remapped.validate(), Ok(()));
+        validate_with_spirv_tools(&remapped, "dual-source-output-remap").unwrap();
 
         let locations = find_opcodes(remapped.words(), OP_DECORATE)
             .into_iter()
