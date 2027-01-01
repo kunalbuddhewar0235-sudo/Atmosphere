@@ -14353,3 +14353,185 @@ mod registered_service_request_reply_tests {
 pub fn abi_self_check() -> bool {
     GuestIpcRuntime::abi_self_check()
 }
+
+#[cfg(test)]
+mod fsp_ipc_tests {
+    use super::*;
+    use crate::fsp_srv::FspMemoryBackend;
+    use crate::guest_memory::{GuestMemory, Permissions};
+    use std::sync::Arc;
+
+    fn empty_request() -> ParsedHipcMessage {
+        ParsedHipcMessage {
+            message_type: HIPC_CMIF_REQUEST,
+            raw: [0; HIPC_MESSAGE_SIZE],
+            raw_len: 0,
+            has_pid: false,
+            process_id: None,
+            copy_handles: [0; MAXIMUM_COPY_HANDLES],
+            copy_count: 0,
+            move_handles: [0; MAXIMUM_MOVE_HANDLES],
+            move_count: 0,
+            pointer_buffers: [GuestIpcPointerBuffer::default(); MAXIMUM_POINTER_BUFFERS],
+            pointer_count: 0,
+            send_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            send_count: 0,
+            receive_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            receive_count: 0,
+            exchange_buffers: [GuestIpcMappedBuffer::default(); MAXIMUM_MAPPED_BUFFERS],
+            exchange_count: 0,
+            receive_static_mode: 0,
+            receive_static_buffers: [GuestIpcReceiveStatic::default(); MAXIMUM_RECEIVE_STATIC_BUFFERS],
+            receive_static_count: 0,
+        }
+    }
+
+    fn process_with_memory() -> GuestProcessSession {
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+        memory.map(0x10_000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process
+    }
+
+    fn write_memory(process: &mut GuestProcessSession, address: u64, bytes: &[u8]) {
+        process.address_space_mut().unwrap().write(address, bytes).unwrap();
+    }
+
+    fn read_memory(process: &GuestProcessSession, address: u64, size: usize) -> Vec<u8> {
+        let mut bytes = vec![0; size];
+        process.address_space().unwrap().read(address, &mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn sm_name_resolves_fsp_srv_only_with_exact_eight_byte_name() {
+        assert_eq!(builtin_service_for_name(b"fsp-srv\0"), Some(IpcServiceKind::FspProxy));
+        assert_eq!(builtin_service_for_name(b"fsp-srv "), None);
+    }
+
+    #[test]
+    fn fsp_service_opens_read_only_file_and_reads_bounded_ranges() {
+        let mut backend = FspMemoryBackend::new();
+        backend.insert_file("romfs/data.bin", Arc::<[u8]>::from(&b"abcdef"[..])).unwrap();
+
+        let mut ipc = GuestIpcRuntime::new();
+        ipc.mount_read_only_fsp_filesystem(Arc::new(backend)).unwrap();
+
+        let mut process = process_with_memory();
+        write_memory(&mut process, 0x10_000, b"romfs/data.bin\0");
+        let (filesystem_object_id, _filesystem_handle) =
+            ipc.insert_session(&mut process, IpcServiceKind::FspFileSystem).unwrap();
+        let filesystem_index = ipc.session_index_for_object(filesystem_object_id).unwrap();
+        let filesystem_session = ipc.sessions[filesystem_index].unwrap();
+
+        let mut open_request = empty_request();
+        open_request.pointer_count = 1;
+        open_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            address: 0x10_000,
+            index: 0,
+            size: 14,
+        };
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut domain_ids = [0u32; 1];
+        let mut domain_count = 0usize;
+        let mut output_handle = None;
+        let mut result = RESULT_SUCCESS;
+        ipc.dispatch_fsp_cmif(
+            &mut process,
+            filesystem_index,
+            filesystem_session,
+            IpcServiceKind::FspFileSystem,
+            false,
+            0,
+            &open_request,
+            8,
+            &1u32.to_le_bytes(),
+            &mut body,
+            &mut body_len,
+            &mut domain_ids,
+            &mut domain_count,
+            &mut output_handle,
+            &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(body_len, 0);
+        assert_eq!(output_handle.map(|(_, moved)| moved), Some(false));
+        let file_handle = output_handle.unwrap().0;
+        let file_session_index = ipc.session_index_for_handle(&process, file_handle).unwrap();
+        let file_session = ipc.sessions[file_session_index].unwrap();
+
+        ipc.dispatch_fsp_cmif(
+            &mut process,
+            file_session_index,
+            file_session,
+            IpcServiceKind::FspFile,
+            false,
+            0,
+            &empty_request(),
+            4,
+            &[],
+            &mut body,
+            &mut body_len,
+            &mut domain_ids,
+            &mut domain_count,
+            &mut output_handle,
+            &mut result,
+        ).unwrap();
+        assert_eq!(body_len, 8);
+        assert_eq!(read_u64(&body, 0), Some(6));
+
+        let mut read_request = empty_request();
+        read_request.receive_count = 1;
+        read_request.receive_buffers[0] = GuestIpcMappedBuffer {
+            address: 0x10_100,
+            size: 4,
+        };
+        let mut read_payload = [0u8; 20];
+        write_u64(&mut read_payload, 0, 1);
+        write_u64(&mut read_payload, 8, 4);
+        write_u32(&mut read_payload, 16, 0);
+        ipc.dispatch_fsp_cmif(
+            &mut process,
+            file_session_index,
+            file_session,
+            IpcServiceKind::FspFile,
+            false,
+            0,
+            &read_request,
+            0,
+            &read_payload,
+            &mut body,
+            &mut body_len,
+            &mut domain_ids,
+            &mut domain_count,
+            &mut output_handle,
+            &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(read_u64(&body, 0), Some(4));
+        assert_eq!(read_memory(&process, 0x10_100, 4), b"bcde");
+    }
+
+    #[test]
+    fn fsp_runtime_rejects_duplicate_mount_and_unmounts_all_open_objects() {
+        let mut backend = FspMemoryBackend::new();
+        backend.insert_file("asset.bin", Arc::<[u8]>::from(&b"x"[..])).unwrap();
+        let mut ipc = GuestIpcRuntime::new();
+        ipc.mount_read_only_fsp_filesystem(Arc::new(backend.clone())).unwrap();
+        assert_eq!(
+            ipc.mount_read_only_fsp_filesystem(Arc::new(backend)),
+            Err(HorizonIpcError::InvalidState),
+        );
+        ipc.fsp_objects.push(FspObjectEntry {
+            session_object_id: 1,
+            domain_object_id: 2,
+            state: FspObjectState::File(Arc::from(&b"x"[..])),
+        });
+        ipc.unmount_read_only_fsp_filesystem();
+        assert!(ipc.fsp_backend.is_none());
+        assert!(ipc.fsp_objects.is_empty());
+    }
+}
+
