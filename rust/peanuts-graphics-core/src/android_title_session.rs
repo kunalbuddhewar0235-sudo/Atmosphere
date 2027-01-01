@@ -161,6 +161,24 @@ struct ActiveTitleSession {
 
 static NEXT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(1);
 static SESSION_CREATION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static LAST_TITLE_SESSION_LOAD_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn last_title_session_load_error_slot() -> &'static Mutex<Option<String>> {
+    LAST_TITLE_SESSION_LOAD_ERROR.get_or_init(|| Mutex::new(None))
+}
+
+/// Take the detailed reason from the most recent failed authenticated title
+/// load. The single-session creation reservation makes this diagnostic
+/// unambiguous across concurrent title-start attempts.
+pub fn take_last_title_session_load_error() -> Option<String> {
+    last_title_session_load_error_slot().lock().ok()?.take()
+}
+
+fn set_last_title_session_load_error(detail: Option<String>) {
+    if let Ok(mut last_error) = last_title_session_load_error_slot().lock() {
+        *last_error = detail;
+    }
+}
 static SESSION_REGISTRY: OnceLock<Mutex<HashMap<u64, ActiveTitleSession>>> = OnceLock::new();
 
 // Host input must not contend with the session registry: bounded guest CPU
@@ -1112,6 +1130,7 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         return TITLE_SESSION_INVALID_ARGUMENT;
     };
     write_create_report(output_ref, TITLE_SESSION_INVALID_ARGUMENT);
+    set_last_title_session_load_error(None);
 
     if prod_keys.is_null()
         || prod_keys_size == 0
@@ -1119,6 +1138,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
         || (title_keys_size != 0 && title_keys.is_null())
     {
+        set_last_title_session_load_error(Some(format!(
+            "KEY_INPUT_VALIDATION_FAILED: prod_keys_bytes={prod_keys_size}; title_keys_bytes={title_keys_size}"
+        )));
         output_ref.status = TITLE_SESSION_INVALID_KEYS;
         return TITLE_SESSION_INVALID_KEYS;
     }
@@ -1129,6 +1151,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     let _creation_reservation = match SessionCreationReservation::try_acquire() {
         Ok(reservation) => reservation,
         Err(status) => {
+            set_last_title_session_load_error(Some(format!(
+                "SESSION_CREATION_RESERVATION_FAILED: status={status}"
+            )));
             output_ref.status = status;
             return status;
         }
@@ -1143,7 +1168,10 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
 
     let source = match FileSource::from_file(file) {
         Ok(source) => source,
-        Err(_) => {
+        Err(error) => {
+            set_last_title_session_load_error(Some(format!(
+                "PACKAGE_SOURCE_OPEN_FAILED: {error:?}"
+            )));
             output_ref.status = TITLE_SESSION_SOURCE_OPEN_FAILED;
             return TITLE_SESSION_SOURCE_OPEN_FAILED;
         }
@@ -1155,6 +1183,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         guest_memory_budget_bytes
     };
     if memory_budget == 0 || memory_budget > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES {
+        set_last_title_session_load_error(Some(format!(
+            "GUEST_MEMORY_BUDGET_INVALID: {memory_budget}"
+        )));
         output_ref.status = TITLE_SESSION_INVALID_ARGUMENT;
         return TITLE_SESSION_INVALID_ARGUMENT;
     }
@@ -1172,6 +1203,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         Ok(runtime) => runtime,
         Err(error) => {
             let status = runtime_error_status(&error);
+            set_last_title_session_load_error(Some(format!(
+                "AUTHENTICATED_RUNTIME_LOAD_FAILED: {error:?}"
+            )));
             output_ref.status = status;
             return status;
         }
