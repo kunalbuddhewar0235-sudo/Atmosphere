@@ -754,7 +754,7 @@ impl DiagnosticUiModel {
                 g.rect(52.0, y + 31.0, 560.0, 6.0, [0.14, 0.18, 0.24, 1.0])?;
                 g.rect(52.0, y + 31.0, bar_width, 6.0, color)?;
             }
-            g.text(52.0, 445.0, "LIVE TITLE ALLOCATION IS SHOWN AFTER A TITLE SESSION STARTS.", 1.1, muted, 830.0)?;
+            g.text(52.0, 445.0, "POOL CAPACITY ONLY; LIVE USAGE IS NOT AVAILABLE WITHOUT A TITLE SESSION.", 1.1, muted, 830.0)?;
             g.text(52.0, 470.0, &format!("APPLICATION EMERGENCY CEILING: {} MIB",
                 plan.application_emergency_borrow_bytes / (1024 * 1024)), 1.1, accent, 550.0)?;
         } else {
@@ -801,13 +801,13 @@ impl DiagnosticUiModel {
         panel_alt: [f32; 4],
     ) -> Result<(), DiagnosticUiError> {
         g.text(36.0, 122.0, "LIVE DIAGNOSTIC LOG", 1.8, white, 400.0)?;
-        let start = self.logs.len().saturating_sub(12);
+        let start = self.logs.len().saturating_sub(10);
         for (index, entry) in self.logs[start..].iter().enumerate() {
-            let y = 150.0 + index as f32 * 24.0;
+            let y = 150.0 + index as f32 * 27.0;
             g.rect(36.0, y - 5.0, 878.0, 21.0, panel_alt)?;
             g.text(48.0, y, &format!("#{:04} {}", entry.sequence, entry.level.label()),
                 1.0, entry.level.color(), 115.0)?;
-            g.text(176.0, y, &entry.message, 1.0, white, 725.0)?;
+            g.text(176.0, y, &entry.message, 1.0, white, 400.0)?;
         }
         g.rect(36.0, 440.0, 195.0, 42.0, [0.10, 0.32, 0.50, 1.0])?;
         g.text(55.0, 455.0, "EXPORT LOGS", 1.35, white, 170.0)?;
@@ -843,24 +843,6 @@ impl DiagnosticUiModel {
         g.text(48.0, 452.0, &self.status_message, 1.1, muted, 820.0)?;
         Ok(())
     }
-}
-
-pub fn export_diagnostics_to_app_directory(
-    app: &android_activity::AndroidApp,
-    model: &mut DiagnosticUiModel,
-) -> Result<String, String> {
-    let directory = app.external_data_path()
-        .or_else(|| app.internal_data_path())
-        .ok_or_else(|| "ANDROID APP DATA DIRECTORY UNAVAILABLE".to_owned())?;
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("CREATE DIRECTORY: {error}"))?;
-    let path = directory.join("peanuts-diagnostics.txt");
-    let report = model.export_text();
-    std::fs::write(&path, report.as_bytes())
-        .map_err(|error| format!("WRITE REPORT: {error}"))?;
-    let path_text = path.to_string_lossy().into_owned();
-    model.export_succeeded(&path_text);
-    Ok(path_text)
 }
 
 fn glyph_rows(character: char) -> [u8; 7] {
@@ -934,8 +916,10 @@ mod tests {
         assert_eq!(draw.plan.attributes.len(), 2);
         assert_eq!(draw.plan.attributes[0].format, vk::Format::R32G32B32_SFLOAT);
         assert_eq!(draw.plan.attributes[1].format, vk::Format::R32G32B32A32_SFLOAT);
-        assert_eq!(draw.plan.element_count as usize, batch.staging_bytes.len().saturating_sub(
-            draw.plan.vertex_uploads[0].byte_len as usize
-        ) / 2 * 3 / 3);
+        assert_eq!(
+            draw.plan.element_count as u64,
+            draw.plan.index_upload.unwrap().byte_len / 2,
+        );
+        assert!(draw.plan.element_count > 0);
     }
 }
