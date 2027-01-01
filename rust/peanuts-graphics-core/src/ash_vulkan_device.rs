@@ -761,6 +761,7 @@ mod android {
         render_pass: vk::RenderPass,
         framebuffer: vk::Framebuffer,
         descriptor: MaxwellColorTargetDescriptor,
+        logical_width_pixels: u32,
         allocation: GpuAllocationIdentity,
         guest_buffer: vk::Buffer,
         guest_buffer_offset: u64,
@@ -778,7 +779,99 @@ mod android {
         pub fn framebuffer(&self) -> vk::Framebuffer { self.framebuffer }
         pub fn format(&self) -> vk::Format { self.descriptor.format.vk_format }
         pub fn extent(&self) -> vk::Extent2D {
-            vk::Extent2D { width: self.descriptor.width, height: self.descriptor.height }
+            vk::Extent2D {
+                width: self.logical_width_pixels,
+                height: self.descriptor.height,
+            }
+        }
+
+        /// Initialize the offscreen image from the complete guest PITCH
+        /// surface before rendering. WIDTH is a byte stride, so image width is
+        /// pitch / bytes-per-pixel and a tightly packed buffer row matches the
+        /// exact guest byte stride, including padding pixels.
+        pub unsafe fn record_pitch_upload(
+            &self,
+            device: &Device,
+            command_buffer: vk::CommandBuffer,
+        ) {
+            let regions = [vk::BufferImageCopy::default()
+                .buffer_offset(self.guest_buffer_offset)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width: self.logical_width_pixels,
+                    height: self.descriptor.height,
+                    depth: 1,
+                })];
+            let to_transfer = [vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(self.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })];
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_transfer,
+                );
+                device.cmd_copy_buffer_to_image(
+                    command_buffer,
+                    self.guest_buffer,
+                    self.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &regions,
+                );
+            }
+            let to_color_attachment = [vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                )
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(self.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })];
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_color_attachment,
+                );
+            }
         }
 
         /// Record image-to-guest-buffer writeback after ending this target's
@@ -801,11 +894,28 @@ mod android {
                 })
                 .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
                 .image_extent(vk::Extent3D {
-                    width: self.descriptor.width,
+                    width: self.logical_width_pixels,
                     height: self.descriptor.height,
                     depth: 1,
                 })];
             unsafe {
+                let read_before_write = [vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(self.guest_buffer)
+                    .offset(self.guest_buffer_offset)
+                    .size(self.writeback_byte_len)];
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &read_before_write,
+                    &[],
+                );
                 device.cmd_copy_image_to_buffer(
                     command_buffer,
                     self.image,
@@ -1257,7 +1367,7 @@ mod android {
             let resolved = memory_manager.resolve_native_gpu_address(
                 descriptor.gpu_address,
                 writeback_byte_len,
-                ResourceAccess::WriteOnly,
+                ResourceAccess::ReadWrite,
             ).map_err(|_| VulkanAndroidBootstrapError::InvalidGuestRenderTargetRange)?;
             let alignment = u64::from(descriptor.format.bytes_per_pixel).max(4);
             if resolved.allocation_offset % alignment != 0
@@ -1270,12 +1380,15 @@ mod android {
             if guest_buffer == vk::Buffer::null() {
                 return Err(VulkanAndroidBootstrapError::InvalidGuestRenderTargetRange);
             }
+            let logical_width_pixels = descriptor.logical_width_pixels()
+                .map_err(|_| VulkanAndroidBootstrapError::UnsupportedGuestRenderTargetLayout)?;
             let format = descriptor.format.vk_format;
             let properties = unsafe {
                 self.instance.get_physical_device_format_properties(self.physical_device, format)
             };
             let required = vk::FormatFeatureFlags::COLOR_ATTACHMENT
-                | vk::FormatFeatureFlags::TRANSFER_SRC;
+                | vk::FormatFeatureFlags::TRANSFER_SRC
+                | vk::FormatFeatureFlags::TRANSFER_DST;
             if !properties.optimal_tiling_features.contains(required) {
                 return Err(VulkanAndroidBootstrapError::UnsupportedGuestRenderTargetFormat);
             }
@@ -1283,7 +1396,7 @@ mod android {
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
                 .extent(vk::Extent3D {
-                    width: descriptor.width,
+                    width: logical_width_pixels,
                     height: descriptor.height,
                     depth: 1,
                 })
@@ -1291,7 +1404,11 @@ mod android {
                 .array_layers(1)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
-                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                .usage(
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                )
                 .sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .initial_layout(vk::ImageLayout::UNDEFINED);
             let image = unsafe { self.device.create_image(&image_info, None)? };
@@ -1354,11 +1471,11 @@ mod android {
             let attachments = [vk::AttachmentDescription::default()
                 .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)];
             let color_reference = vk::AttachmentReference::default()
                 .attachment(0)
@@ -1400,7 +1517,7 @@ mod android {
             let framebuffer_info = vk::FramebufferCreateInfo::default()
                 .render_pass(render_pass)
                 .attachments(&framebuffer_attachments)
-                .width(descriptor.width)
+                .width(logical_width_pixels)
                 .height(descriptor.height)
                 .layers(1);
             let framebuffer = match unsafe { self.device.create_framebuffer(&framebuffer_info, None) } {
@@ -1424,6 +1541,7 @@ mod android {
                 render_pass,
                 framebuffer,
                 descriptor,
+                logical_width_pixels,
                 allocation: resolved.allocation,
                 guest_buffer,
                 guest_buffer_offset: resolved.allocation_offset,
