@@ -1379,9 +1379,11 @@ impl DiagnosticUiModel {
         g.text(650.0, 259.0, &format!("{} PASS   {} FAIL   {} SKIP",
             self.passed_count(), self.failed_count(), self.skipped_count()), 1.25, accent, 250.0)?;
         for (index, test) in self.tests.iter().enumerate() {
-            let y = 286.0 + index as f32 * 27.0;
-            g.text(42.0, y, test.title, 1.25, muted, 480.0)?;
-            g.text(620.0, y, test.state.label(), 1.25, test.state.color(), 100.0)?;
+            // Six diagnostics fit above the dashboard controls without
+            // obscuring the final row or the Run All button.
+            let y = 286.0 + index as f32 * 22.0;
+            g.text(42.0, y, test.title, 1.15, muted, 480.0)?;
+            g.text(620.0, y, test.state.label(), 1.15, test.state.color(), 100.0)?;
         }
         g.rect(36.0, 414.0, 195.0, 54.0, [0.10, 0.32, 0.50, 1.0])?;
         g.text(56.0, 435.0, "RUN ALL TESTS", 1.55, white, 165.0)?;
@@ -1627,10 +1629,11 @@ impl DiagnosticUiModel {
             g.text(x + 14.0, 190.0, &count.to_string(), 2.2, color, 220.0)?;
         }
         for (index, test) in self.tests.iter().enumerate() {
-            let y = 260.0 + index as f32 * 42.0;
-            g.text(48.0, y, test.title, 1.2, white, 430.0)?;
-            g.text(575.0, y, test.state.label(), 1.2, test.state.color(), 100.0)?;
-            g.text(700.0, y, &test.elapsed_micros.to_string(), 1.0, muted, 120.0)?;
+            // Keep all six results above the final status line.
+            let y = 260.0 + index as f32 * 30.0;
+            g.text(48.0, y, test.title, 1.1, white, 430.0)?;
+            g.text(575.0, y, test.state.label(), 1.1, test.state.color(), 100.0)?;
+            g.text(700.0, y, &test.elapsed_micros.to_string(), 0.95, muted, 120.0)?;
         }
         g.text(48.0, 452.0, &self.status_message, 1.1, muted, 820.0)?;
         Ok(())
